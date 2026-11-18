@@ -117,6 +117,13 @@ pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 /// frame, and a server that predates it never sends one.
 pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
 
+/// The peer decodes a refused commit's storage failure
+/// (`WireError::Storage` in the sync layer, Postcard tag 3). A peer without
+/// it cannot decode that fate and drops the link, so a server sends one
+/// only over a link that negotiated this, and the same failure as the
+/// generic `Other` otherwise.
+pub const FEATURE_STORAGE_VERDICTS: WireFeatures = 1 << 21;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -690,6 +697,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_REPLACE_HOLDS
         | FEATURE_ENCRYPTION_STAGE
         | FEATURE_ROWS_V1
+        | FEATURE_STORAGE_VERDICTS
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }
