@@ -1,0 +1,369 @@
+//! A replica that skipped a catalogue version it could not read stored that
+//! version's rows without the columns it did not know. Once it can read the
+//! version, those rows read as the authority holds them (SPEC 8.10).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use jazz::db::{
+    CatalogueSchema, CatalogueUpdate, Db, DbConfig, DbIdentity, FileOptions, InsertOptions,
+    ReadOpts, SyncMessage, Transport, TransportError, block_on, decode_message, encode_frames,
+};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::protocol::{LensOp, MigrationLens, TableLens};
+use jazz::query::Query;
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+use crate::common::{allow_all_policies, compile_schema};
+
+fn v1() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+/// `v1` plus a column whose type an older build lacks (see `OlderBuild`).
+fn v2() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .nullable_column("shape", ColumnType::Bytea)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+fn add_shape() -> MigrationLens {
+    MigrationLens::new(
+        v1().version_id(),
+        v2().version_id(),
+        vec![TableLens {
+            source_table: "notes".into(),
+            target_table: "notes".into(),
+            ops: vec![LensOp::AddColumn {
+                column: "shape".into(),
+                default: Value::Nullable(None),
+            }],
+        }],
+    )
+    .unwrap()
+}
+
+fn config(node: u8, schema: JazzSchema) -> DbConfig {
+    DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([node; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )
+}
+
+fn deployed_at_v2(node: u8) -> DbConfig {
+    config(node, v2()).with_migrations(vec![v1()], vec![add_shape()])
+}
+
+/// The link of a build without `v2`'s column type: that version decodes as
+/// unsupported, every message passed through the real wire encoding.
+struct OlderBuild {
+    inner: Box<dyn Transport>,
+}
+
+impl Transport for OlderBuild {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        let mut message = self.inner.try_recv()?;
+        if let SyncMessage::Catalogue(CatalogueUpdate { versions, .. })
+        | SyncMessage::Welcome {
+            catalogue: CatalogueUpdate { versions, .. },
+            ..
+        } = &mut message
+        {
+            for version in versions {
+                let CatalogueSchema::Known(known) = &version.schema else {
+                    continue;
+                };
+                let json = serde_json::to_string(known.schema.public_schema()).unwrap();
+                if !json.contains(r#"{"type":"Bytea"}"#) {
+                    continue;
+                }
+                version.schema = CatalogueSchema::Unsupported {
+                    id: known.id,
+                    json: json
+                        .replace(r#"{"type":"Bytea"}"#, r#"{"type":"Hologram"}"#)
+                        .into_bytes(),
+                    error: String::new(),
+                };
+            }
+        }
+        let frames = encode_frames(message).unwrap();
+        Some(decode_message(&frames[0]).unwrap())
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.inner.features()
+    }
+}
+
+/// An authority at `v2` holding one note with a shape.
+fn authority() -> Db {
+    let server = block_on(Db::open(deployed_at_v2(0))).unwrap();
+    server.set_authority();
+    block_on(server.insert(
+        "notes",
+        BTreeMap::from([
+            ("title".to_owned(), Value::String("first".into())),
+            (
+                "shape".to_owned(),
+                Value::Nullable(Some(Box::new(Value::Bytes(vec![7; 8])))),
+            ),
+        ]),
+        InsertOptions {
+            row_id: Some(RowUuid::from_bytes([1; 16])),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    server
+}
+
+fn open_at(path: &Path, config: DbConfig) -> Db {
+    block_on(Db::open_at(config, path, FileOptions::default())).unwrap()
+}
+
+type Cells = Vec<Vec<(String, Option<Value>)>>;
+
+fn notes(db: &Db) -> Cells {
+    let all = db.prepare_query(&Query::from("notes")).unwrap();
+    block_on(db.all(&all, ReadOpts::default()))
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.cells()
+                .map(|(column, value)| (column.to_owned(), value.cloned()))
+                .collect()
+        })
+        .collect()
+}
+
+/// `replica` subscribes to every note through `upstream` (which itself
+/// follows `behind`, if given) until it is quiet, and returns what it reads.
+fn synced(replica: &Db, upstream: &Db, behind: Option<&Db>, older: bool) -> Cells {
+    let (up, down) = jazz::db::duplex();
+    let up: Box<dyn Transport> = if older {
+        Box::new(OlderBuild { inner: up })
+    } else {
+        up
+    };
+    let link = block_on(replica.connect_upstream(up));
+    let session = upstream
+        .accept_subscriber(down, AuthorSubject::SYSTEM)
+        .unwrap();
+    let all = replica.prepare_query(&Query::from("notes")).unwrap();
+    let sub = block_on(replica.subscribe(&all, ReadOpts::default())).unwrap();
+    for _ in 0..16 {
+        block_on(replica.tick()).unwrap();
+        block_on(upstream.tick()).unwrap();
+        if let Some(behind) = behind {
+            block_on(behind.tick()).unwrap();
+        }
+    }
+    assert!(replica.upstream_refusal(&link).is_none());
+    let read = notes(replica);
+    drop(sub);
+    replica.detach_connection(&link);
+    let _ = session;
+    read
+}
+
+/// Leaves at `path` what an older build at `v1` stores after syncing the
+/// authority's note: the title, at the version the authority holds.
+fn synced_by_an_older_build(path: &Path, server: &Db) {
+    let bob = open_at(path, config(1, v1()));
+    let read = synced(&bob, server, None, true);
+    assert_eq!(read.len(), 1, "the older build holds the row");
+    assert_eq!(bob.unsupported_schema_versions().len(), 1);
+}
+
+/// The control: bob never skipped `v2`, and reads what the authority holds.
+#[test]
+fn a_replica_that_skipped_nothing_reads_the_authoritys_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority();
+    let bob = open_at(&dir.path().join("bob.sqlite"), deployed_at_v2(1));
+    assert_eq!(synced(&bob, &server, None, false), notes(&server));
+}
+
+/// Bob's app upgrades with Jazz, so his store admits `v2` before it syncs.
+///
+/// ```
+/// server ──row{title, shape}──► bob (older build)  keeps title
+/// bob ──reopens at v2──► syncs                     reads title, shape
+/// ```
+#[test]
+fn an_app_upgraded_before_it_syncs_reads_the_cells_it_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+
+    let bob = open_at(&path, deployed_at_v2(1));
+    assert_eq!(synced(&bob, &server, None, false), notes(&server));
+}
+
+/// Bob upgrades Jazz and syncs, so his store learns `v2` from the
+/// catalogue, and only then upgrades his app.
+///
+/// ```
+/// server ──row{title, shape}──► bob (older build)  keeps title
+/// bob ──reopens at v1──► syncs, learns v2
+/// bob ──reopens at v2──► syncs                     reads title, shape
+/// ```
+#[test]
+fn an_app_upgraded_after_it_syncs_reads_the_cells_it_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+
+    let bob = open_at(&path, config(1, v1()));
+    synced(&bob, &server, None, false);
+    drop(bob);
+    let bob = open_at(&path, deployed_at_v2(1));
+    assert_eq!(synced(&bob, &server, None, false), notes(&server));
+}
+
+/// A relay upgrades Jazz only, and carol, new and at `v2`, syncs through it.
+///
+/// ```
+/// server ──row{title, shape}──► relay (older build)  keeps title
+/// server ◄──► relay (upgraded) ◄──► carol (v2)       reads title, shape
+/// ```
+#[test]
+fn an_upgraded_relay_serves_the_cells_it_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+
+    let relay = open_at(&path, config(1, v1()));
+    let (up, down) = jazz::db::duplex();
+    let _link = block_on(relay.connect_upstream(up));
+    server
+        .accept_subscriber(down, AuthorSubject::SYSTEM)
+        .unwrap();
+    for _ in 0..16 {
+        block_on(relay.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    let carol = block_on(Db::open(deployed_at_v2(2))).unwrap();
+    assert_eq!(synced(&carol, &relay, Some(&server), false), notes(&server));
+}
+
+/// Offline after the upgrade, bob does not know the note's shape: whatever
+/// his read answers, it is not that the shape is null.
+///
+/// ```
+/// server ──row{title, shape}──► bob (older build)  keeps title
+/// bob ──reopens at v2, offline──► reads            never shape = null
+/// ```
+#[test]
+fn an_upgraded_offline_replica_does_not_read_a_skipped_cell_as_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+
+    let bob = open_at(&path, deployed_at_v2(1));
+    let all = bob.prepare_query(&Query::from("notes")).unwrap();
+    for row in block_on(bob.all(&all, ReadOpts::default())).unwrap_or_default() {
+        let shape = row.cell("shape");
+        assert_ne!(
+            shape,
+            Some(Value::Nullable(None)),
+            "a missing cell read as null"
+        );
+    }
+}
+
+/// `v1` plus a copy of `title` beside the column an older build lacks.
+fn v2_copy() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .column("heading", ColumnType::Text)
+                    .nullable_column("shape", ColumnType::Bytea)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+/// A copy lens fills only rows from before its version: a row written under
+/// the skipped version keeps the copy its writer gave it.
+///
+/// ```
+/// server ──row{title: first, heading: second}──► bob (older build) keeps title
+/// bob ──reopens at v2──► syncs                   heading = second, not first
+/// ```
+#[test]
+fn a_skipped_copy_column_is_not_refilled_from_its_source() {
+    let deployed = |node| {
+        let copy = MigrationLens::new(
+            v1().version_id(),
+            v2_copy().version_id(),
+            vec![TableLens {
+                source_table: "notes".into(),
+                target_table: "notes".into(),
+                ops: vec![
+                    LensOp::CopyColumn {
+                        from: "title".into(),
+                        to: "heading".into(),
+                    },
+                    LensOp::AddColumn {
+                        column: "shape".into(),
+                        default: Value::Nullable(None),
+                    },
+                ],
+            }],
+        )
+        .unwrap();
+        config(node, v2_copy()).with_migrations(vec![v1()], vec![copy])
+    };
+    let server = block_on(Db::open(deployed(0))).unwrap();
+    server.set_authority();
+    block_on(server.insert(
+        "notes",
+        BTreeMap::from([
+            ("title".to_owned(), Value::String("first".into())),
+            ("heading".to_owned(), Value::String("second".into())),
+        ]),
+        InsertOptions {
+            row_id: Some(RowUuid::from_bytes([1; 16])),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    synced_by_an_older_build(&path, &server);
+
+    let bob = open_at(&path, deployed(1));
+    assert_eq!(synced(&bob, &server, None, false), notes(&server));
+}

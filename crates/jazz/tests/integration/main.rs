@@ -205,6 +205,8 @@ mod session_write_checks;
 mod shard_role;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
+#[path = "../skipped_version_refetch.rs"]
+mod skipped_version_refetch;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
 #[path = "../snapshots.rs"]
