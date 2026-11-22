@@ -19,6 +19,8 @@ const DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_unknown_cells_1 \
      _clock INTEGER NOT NULL, _writer BLOB NOT NULL, \
      PRIMARY KEY (tbl, id, _branch, _clock, _writer, col)) WITHOUT ROWID";
 
+const RECORD: &str = "_jazz_unknown_cells_1";
+
 fn has_table(conn: &Storage, name: &str) -> Result<bool, Error> {
     Ok(conn
         .query_row(
@@ -145,4 +147,106 @@ pub(crate) fn record(
         .map_err(storage)?;
     }
     Ok(())
+}
+
+/// The stored tables with a current version holding an unknown cell of a
+/// column this store now has: those whose reads open fresh.
+pub(crate) fn incomplete_tables(conn: &Storage) -> Result<Vec<String>, Error> {
+    if !has_table(conn, RECORD)? {
+        return Ok(Vec::new());
+    }
+    let named: Vec<(String, String)> = {
+        let mut statement = conn
+            .prepare("SELECT DISTINCT tbl, col FROM _jazz_unknown_cells_1")
+            .map_err(storage)?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?
+    };
+    let mut tables = std::collections::BTreeSet::new();
+    for (table, column) in named {
+        if tables.contains(&table) || filled_with(conn, &table, &column)?.is_none() {
+            continue;
+        }
+        let current: bool = conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM _jazz_unknown_cells_1 AS u JOIN {} AS t \
+                     ON t.id = u.id AND t._branch = u._branch AND t._clock = u._clock \
+                     AND t._writer = u._writer WHERE u.tbl = ?1 AND u.col = ?2)",
+                    quote(&table)
+                ),
+                [&table, &column],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if current {
+            tables.insert(table);
+        }
+    }
+    Ok(tables.into_iter().collect())
+}
+
+/// The columns recorded unknown in the accepted version `image` is of.
+pub(crate) fn of_version(
+    conn: &Storage,
+    image: &crate::db::sync::Image,
+) -> Result<Vec<String>, Error> {
+    if !has_table(conn, RECORD)? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT col FROM _jazz_unknown_cells_1 \
+             WHERE tbl = ?1 AND id = ?2 AND _branch = ?3 AND _clock = ?4 AND _writer = X''",
+        )
+        .map_err(storage)?;
+    statement
+        .query_map(
+            rusqlite::params![image.table, image.id.to_vec(), image.key, image.at.t()],
+            |row| row.get(0),
+        )
+        .map_err(storage)?
+        .collect::<Result<_, _>>()
+        .map_err(storage)
+}
+
+/// Give the accepted version `image` is of its `values`, each of a column
+/// recorded unknown in it. No other version, and no other cell, is written.
+pub(crate) fn fill(
+    conn: &Storage,
+    image: &crate::db::sync::Image,
+    values: &[(String, crate::values::Sql)],
+) -> Result<(), Error> {
+    conn.scope("jazz_unknown_fill", |conn| {
+        for (column, value) in values {
+            for held in [image.table.clone(), format!("{}__h", image.table)] {
+                conn.execute(
+                    &format!(
+                        "UPDATE {} SET {} = ?1 \
+                         WHERE id = ?2 AND _branch = ?3 AND _clock = ?4 AND _writer = X''",
+                        quote(&held),
+                        quote(column)
+                    ),
+                    rusqlite::params![value, image.id.to_vec(), image.key, image.at.t()],
+                )
+                .map_err(storage)?;
+            }
+            conn.execute(
+                "DELETE FROM _jazz_unknown_cells_1 WHERE tbl = ?1 AND col = ?2 AND id = ?3 \
+                 AND _branch = ?4 AND _clock = ?5 AND _writer = X''",
+                rusqlite::params![
+                    image.table,
+                    column,
+                    image.id.to_vec(),
+                    image.key,
+                    image.at.t()
+                ],
+            )
+            .map_err(storage)?;
+        }
+        Ok(())
+    })
 }

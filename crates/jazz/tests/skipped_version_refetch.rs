@@ -119,8 +119,15 @@ impl Transport for OlderBuild {
     }
 }
 
+/// Until a type newer than v2.0.0-beta.0 exists, `v2`'s stands in for one:
+/// a replica with no record judges what it may have skipped by that.
+fn beta0_lacks_the_type() {
+    jazz::db::set_beta0_lacks_for_test(Some("Bytea"));
+}
+
 /// An authority at `v2` holding one note with a shape.
 fn authority() -> Db {
+    beta0_lacks_the_type();
     let server = block_on(Db::open(deployed_at_v2(0))).unwrap();
     server.set_authority();
     block_on(server.insert(
@@ -346,6 +353,7 @@ fn a_skipped_copy_column_is_not_refilled_from_its_source() {
         .unwrap();
         config(node, v2_copy()).with_migrations(vec![v1()], vec![copy])
     };
+    beta0_lacks_the_type();
     let server = block_on(Db::open(deployed(0))).unwrap();
     server.set_authority();
     block_on(server.insert(

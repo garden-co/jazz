@@ -7096,6 +7096,111 @@ impl Inner {
         pending::write(&self.conn, tx, commit, rows)
     }
 
+    /// An accepted image fills what is recorded unknown in the stored
+    /// version at its position (SPEC 8.10): never another cell or version,
+    /// so a known cell, a pending write and a replayed image change nothing.
+    fn fill_unknown(&mut self, image: &Image) -> Result<(), Error> {
+        let unknown = crate::unknown::of_version(&self.conn, image)?;
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let values: Vec<(String, Sql)> = self
+            .stored_cells(image)?
+            .into_iter()
+            .filter(|(column, _)| unknown.contains(column))
+            .collect();
+        if values.is_empty() {
+            return Ok(());
+        }
+        crate::unknown::fill(&self.conn, image, &values)?;
+        let row = RowUuid::from_bytes(image.id);
+        let key = (image.table.clone(), row, image.key.clone());
+        self.forget_current(&image.table, row, &image.key);
+        // A pending write's baseline is that version too.
+        if let Some(client) = self.client.as_mut()
+            && let Some(Some(base)) = client.baselines.get_mut(&key)
+            && base.at == image.at
+        {
+            for (column, cell) in &image.cells {
+                if !values.iter().any(|(filled, _)| filled == column) {
+                    continue;
+                }
+                base.cells.retain(|(held, _)| held != column);
+                base.cells.push((column.clone(), cell.clone()));
+            }
+        }
+        self.changed.borrow_mut().push(key);
+        Ok(())
+    }
+
+    /// Whether `query` may read one of stored `tables`. By name anywhere in
+    /// it, so it errs only towards reading fresh.
+    fn may_read(&self, query: &Query, tables: &[String]) -> bool {
+        fn names(value: &serde_json::Value, wanted: &HashSet<&str>) -> bool {
+            match value {
+                serde_json::Value::String(text) => wanted.contains(text.as_str()),
+                serde_json::Value::Array(items) => items.iter().any(|v| names(v, wanted)),
+                serde_json::Value::Object(map) => map.values().any(|v| names(v, wanted)),
+                _ => false,
+            }
+        }
+        if tables.is_empty() {
+            return false;
+        }
+        let mut wanted: HashSet<&str> = tables.iter().map(String::as_str).collect();
+        for (_, version) in self.names.in_order() {
+            for (table, (stored, _)) in &version.tables {
+                if tables.contains(stored) {
+                    wanted.insert(table);
+                }
+            }
+        }
+        serde_json::to_value(query).map_or(true, |query| names(&query, &wanted))
+    }
+
+    /// A catalogue just taught this replica columns its held rows have no
+    /// value of: the live reads of those tables are asked again, fresh.
+    fn refetch_incomplete(&mut self) -> Result<(), Error> {
+        let tables = crate::unknown::incomplete_tables(&self.conn)?;
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let Some(client) = self.client.as_ref() else {
+            return Ok(());
+        };
+        let again: Vec<u64> = client
+            .reads
+            .iter()
+            .filter(|(_, read)| {
+                read.through.is_some()
+                    && read.live().is_some()
+                    && self.may_read(&read.query, &tables)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let client = self.client.as_mut().expect("client");
+        for id in again {
+            let read = client.reads.get_mut(&id).expect("read");
+            read.through = None;
+            read.context = None;
+            let Some(live) = read.live() else { continue };
+            let ask = SyncMessage::Read {
+                id,
+                query: Box::new(read.query.clone()),
+                binding: read.binding.clone(),
+                include_deleted: read.include_deleted,
+                tier: live.reach.tier,
+                wait: live.reach.wait,
+                view: Box::new(read.view.clone()),
+                since: None,
+                span: ReadSpan::Live,
+            };
+            client.outbox.push(SyncMessage::Unsubscribe { id });
+            client.outbox.push(ask);
+        }
+        Ok(())
+    }
+
     /// Where a remote query's result was last settled through, and the
     /// read context it was settled in ([`Since`]).
     fn watermark(&self, key: &[u8; 32]) -> Result<Option<(u64, Option<[u8; 32]>)>, Error> {
@@ -7149,8 +7254,13 @@ impl Inner {
             )
         });
         // A replica that cannot read its watermark opens fresh.
+        // Nor does one that holds unknown cells of a table the read names:
+        // resuming would count those rows as held.
+        let incomplete = crate::unknown::incomplete_tables(&self.conn)
+            .map_or(true, |tables| self.may_read(&query, &tables));
         let (through, context) = watermark
             .as_ref()
+            .filter(|_| !incomplete)
             .and_then(|key| self.watermark(key).ok().flatten())
             .map_or((None, None), |(through, context)| (Some(through), context));
         ActiveRead {
@@ -10688,6 +10798,7 @@ impl Db {
                                 if mirrored {
                                     rebase = true;
                                     changed = None;
+                                    inner.refetch_incomplete()?;
                                 }
                                 // The authority may apply commits already
                                 // sent under a version this store just
@@ -12419,6 +12530,9 @@ impl Inner {
         let at = rank(&image);
         let row = RowUuid::from_bytes(image.id);
         let overlaid = (image.table.clone(), row, image.key.clone());
+        if image.at.accepted() {
+            self.fill_unknown(&image)?;
+        }
         let old = match self
             .client
             .as_ref()
