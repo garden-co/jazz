@@ -2243,7 +2243,9 @@ impl Db {
             physical
         };
         names.admit(&conn, &schema)?;
-        if crate::unknown::is_replica(&conn)? {
+        // Kept up for tables this open adds; created only when the store
+        // syncs (`connect_upstream`), so an open alone writes nothing.
+        if crate::whole::installed(&conn)? {
             crate::whole::install(&conn, physical.tables.keys().map(String::as_str))?;
         }
         conn.execute_batch(sync::PENDING_DDL).map_err(storage)?;
@@ -4680,7 +4682,7 @@ impl Inner {
         }
         let ddl = self.physical.union(target)?;
         execute_script(&self.conn, &ddl)?;
-        if crate::unknown::is_replica(&self.conn)? {
+        if crate::whole::installed(&self.conn)? {
             crate::whole::install(
                 &self.conn,
                 target.tables.values().map(|table| table.stored.as_str()),

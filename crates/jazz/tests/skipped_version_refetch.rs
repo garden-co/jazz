@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use jazz::db::{
-    CatalogueSchema, CatalogueUpdate, Db, DbConfig, DbIdentity, FileOptions, InsertOptions,
+    CatalogueSchema, CatalogueUpdate, Db, SyncCell, DbConfig, DbIdentity, FileOptions, InsertOptions,
     ReadOpts, SyncMessage, Transport, TransportError, block_on, decode_message, encode_frames,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -590,4 +590,114 @@ fn a_rollback_after_the_seal_leaves_the_store_unclean() {
     drop(bob);
     jazz::db::set_older_build_for_test(false);
     assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 2);
+}
+
+/// A link that rewrites what the upstream sends of `notes`: every title
+/// in an image says "tampered", and each image comes after a copy of
+/// itself at an earlier position with another shape, as a replayed older
+/// image would.
+struct Tampering {
+    inner: Box<dyn Transport>,
+}
+
+impl Transport for Tampering {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        let mut message = self.inner.try_recv()?;
+        if let SyncMessage::Rows { images, .. } = &mut message {
+            let mut replayed = Vec::new();
+            for image in images.iter_mut() {
+                let mut older = image.clone();
+                older.at = jazz::db::Pos::at(image.at.seq.saturating_sub(1));
+                for (column, cell) in &mut older.cells {
+                    if column.starts_with("shape~") {
+                        *cell = SyncCell::Blob(vec![9; 8]);
+                    }
+                }
+                replayed.push(older);
+                for (column, cell) in &mut image.cells {
+                    if column.starts_with("title~") {
+                        *cell = SyncCell::Text(b"tampered".to_vec());
+                    }
+                }
+            }
+            replayed.append(images);
+            *images = replayed;
+        }
+        Some(message)
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.inner.features()
+    }
+}
+
+/// A refetched image fills only the cells recorded unknown, in the version
+/// at its own position: a known cell keeps its value whatever the image
+/// says, and an image of an older position fills nothing of the current
+/// version.
+///
+/// ```
+/// server ──row{title, shape}──► bob (older build)      keeps title
+/// server ──older copy{shape: 9}, row{title: tampered, shape}──► bob (v2)
+///   bob: title "first" (known), shape as the server holds it
+/// ```
+#[test]
+fn a_fill_writes_only_unknown_cells_of_its_own_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+
+    let bob = open_at(&path, deployed_at_v2(1));
+    let (up, down) = jazz::db::duplex();
+    let _link = block_on(bob.connect_upstream(Box::new(Tampering { inner: up })));
+    server
+        .accept_subscriber(down, AuthorSubject::SYSTEM)
+        .unwrap();
+    let all = bob.prepare_query(&Query::from("notes")).unwrap();
+    let _sub = block_on(bob.subscribe(&all, ReadOpts::default())).unwrap();
+    for _ in 0..16 {
+        block_on(bob.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    assert_eq!(notes(&bob), notes(&server));
+}
+
+/// Bob, upgraded and offline, edits the note's title before its shape is
+/// refetched: the edit stays his, and the refetched shape fills in under it.
+///
+/// ```
+/// server ──row{title, shape}──► bob (older build)
+/// bob (v2, offline): title := "mine"           pending
+/// bob ──syncs──► server: title "mine", shape kept; bob reads the same
+/// ```
+#[test]
+fn a_fill_keeps_a_pending_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+
+    let bob = open_at(&path, deployed_at_v2(1));
+    block_on(bob.update(
+        "notes",
+        RowUuid::from_bytes([1; 16]),
+        BTreeMap::from([("title".to_owned(), Value::String("mine".into()))]),
+        Default::default(),
+    ))
+    .unwrap();
+    let read = synced(&bob, &server, None, false);
+    let expected = vec![vec![
+        ("title".to_owned(), Some(Value::String("mine".into()))),
+        (
+            "shape".to_owned(),
+            Some(Value::Nullable(Some(Box::new(Value::Bytes(vec![7; 8]))))),
+        ),
+    ]];
+    assert_eq!(read, expected, "bob");
+    assert_eq!(notes(&server), expected, "server");
 }

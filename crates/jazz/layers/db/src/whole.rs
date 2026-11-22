@@ -76,6 +76,11 @@ fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// Whether this store keeps marks.
+pub(crate) fn installed(conn: &Storage) -> Result<bool, Error> {
+    exists(conn, "table", MARKS)
+}
+
 /// Mark each of stored `tables` this store holds, once. A table that has
 /// rows when it is first marked, or lost a trigger, is not clean: a build
 /// that keeps no mark may have written it.

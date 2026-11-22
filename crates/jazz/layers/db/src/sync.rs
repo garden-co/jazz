@@ -9091,6 +9091,10 @@ impl Db {
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
         self.become_replica();
         let mut inner = self.inner.borrow_mut();
+        // Before anything this link sends is stored (SPEC 8.10).
+        let tables: Vec<String> = inner.physical.tables.keys().cloned().collect();
+        crate::whole::install(&inner.conn, tables.iter().map(String::as_str))
+            .expect("mark the replica's tables");
         let client = inner.client.as_mut().expect("client");
         // Detaching already ended the one-shot requests sent on the last
         // link; those queued since were never sent and go out on this one.
