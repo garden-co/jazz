@@ -14379,6 +14379,27 @@ impl Db {
                             if images.is_empty() && tx_ids.is_empty())
                 });
             }
+            // A version with a cell this store holds no value of is not
+            // forwarded (SPEC 8.10): sent, the column's fill would stand as
+            // the version's value. Its fill, when it comes, is a change and
+            // ships it. Before the shipped versions are noted below.
+            if crate::unknown::recorded(&inner.conn)? {
+                for message in &mut out {
+                    if let SyncMessage::Rows { images, .. } = message {
+                        let mut complete = Vec::with_capacity(images.len());
+                        for image in std::mem::take(images) {
+                            if !crate::unknown::carries_unknown(&inner.conn, &image)? {
+                                complete.push(image);
+                            }
+                        }
+                        *images = complete;
+                    }
+                }
+                out.retain(|message| {
+                    !matches!(message, SyncMessage::Rows { images, tx_ids }
+                            if images.is_empty() && tx_ids.is_empty())
+                });
+            }
             for message in &mut out {
                 if let SyncMessage::Rows { images, .. } = message {
                     inner.mark_written(images)?;

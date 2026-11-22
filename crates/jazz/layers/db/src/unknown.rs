@@ -250,3 +250,41 @@ pub(crate) fn fill(
         Ok(())
     })
 }
+
+/// Whether this store has a record at all.
+pub(crate) fn recorded(conn: &Storage) -> Result<bool, Error> {
+    has_table(conn, RECORD)
+}
+
+/// Whether `image`, as this store would send it, carries a cell recorded
+/// unknown in its version: the column's fill, not the version's value.
+pub(crate) fn carries_unknown(
+    conn: &Storage,
+    image: &crate::db::sync::Image,
+) -> Result<bool, Error> {
+    let writer = match image.written {
+        Some((_, node, tx)) if !image.at.accepted() => crate::db::sync::writer_bytes(node, tx),
+        _ => Vec::new(),
+    };
+    let mut statement = conn
+        .prepare(
+            "SELECT col FROM _jazz_unknown_cells_1 \
+             WHERE tbl = ?1 AND id = ?2 AND _branch = ?3 AND _clock = ?4 AND _writer = ?5",
+        )
+        .map_err(storage)?;
+    let unknown: Vec<String> = statement
+        .query_map(
+            rusqlite::params![
+                image.table,
+                image.id.to_vec(),
+                image.key,
+                image.at.t(),
+                writer
+            ],
+            |row| row.get(0),
+        )
+        .map_err(storage)?
+        .collect::<Result<_, _>>()
+        .map_err(storage)?;
+    Ok(image.cells.iter().any(|(name, _)| unknown.contains(name)))
+}
