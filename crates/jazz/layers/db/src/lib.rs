@@ -53,6 +53,7 @@ mod sql_trace;
 pub mod storage;
 pub mod thin_transactions;
 pub(crate) mod unknown;
+pub(crate) mod whole;
 pub mod values;
 
 #[cfg(feature = "testing")]

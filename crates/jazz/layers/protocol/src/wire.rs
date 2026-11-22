@@ -78,6 +78,12 @@ pub const FEATURE_TYPED_ERROR_REASON: WireFeatures = 1 << 14;
 /// The replica accepts the ReplaceHolds sync message (v1, tag 21) on an existing link.
 pub const FEATURE_REPLACE_HOLDS: WireFeatures = 1 << 15;
 
+/// The peer sends [`SyncMessage::Attested`] (sync tag 22): the stored
+/// tables whose rows it holds whole, as its own upstream path attested
+/// them (SPEC 8.10). A replica seals a table only on that attestation; an
+/// upstream without the bit, or a table it leaves out, attests nothing.
+pub const FEATURE_ATTESTED_TABLES: WireFeatures = 1 << 17;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -974,6 +980,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_SERIALIZABLE_BRANCH_READS
         | FEATURE_TEXT_AFFIX_PREDICATES
         | FEATURE_REPLACE_HOLDS
+        | FEATURE_ATTESTED_TABLES
         | runtime_transport_compression_features()
 }
 

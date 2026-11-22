@@ -66,6 +66,22 @@ fn replace_holds_v1_bytes() {
     ));
 }
 
+/// Pin the negotiated v1 extension that attests the tables a sender holds
+/// whole (SPEC 8.10): `writer-mark/1`'s message, under bit 17.
+#[test]
+fn attested_v1_bytes() {
+    assert_eq!(jazz::wire::FEATURE_ATTESTED_TABLES, 1 << 17);
+    let message = SyncMessage::Attested {
+        tables: vec!["notes".into()],
+    };
+    let bytes = b"\x16\x01\x05notes".to_vec();
+    assert_eq!(encode_frames(message).unwrap(), [bytes.clone()]);
+    assert!(matches!(
+        jazz::db::decode_message(&bytes),
+        Ok(SyncMessage::Attested { tables }) if tables == ["notes"]
+    ));
+}
+
 /// Every `SyncMessage` variant, in declaration order. A message too
 /// large for one frame travels in parts below the message layer
 /// (binding_host's frame-split test covers it).

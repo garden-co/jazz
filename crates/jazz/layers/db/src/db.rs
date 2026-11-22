@@ -37,6 +37,8 @@ pub use fanout::FanoutStats;
 #[cfg(any(test, feature = "testing"))]
 pub use crate::beta0::set_beta0_lacks_for_test;
 #[cfg(any(test, feature = "testing"))]
+pub use crate::whole::set_older_build_for_test;
+#[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_rechecks_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
     set_policy_pins_for_test,
@@ -2131,6 +2133,10 @@ impl Db {
         if let Some(native) = conn.native_conn() {
             crate::sql_trace::install(native);
         }
+        // This build's inserts keep a replica's clean tables clean.
+        if !crate::whole::older_build() {
+            conn.execute_batch(crate::whole::GATE).map_err(storage)?;
+        }
         // A version this file admitted keeps its names; another one is
         // named against the most recently admitted.
         let mut names = crate::names::Names::load(&conn)?;
@@ -2237,6 +2243,9 @@ impl Db {
             physical
         };
         names.admit(&conn, &schema)?;
+        if crate::unknown::is_replica(&conn)? {
+            crate::whole::install(&conn, physical.tables.keys().map(String::as_str))?;
+        }
         conn.execute_batch(sync::PENDING_DDL).map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).map_err(storage)?;
         let withheld: i64 = conn
@@ -4671,6 +4680,12 @@ impl Inner {
         }
         let ddl = self.physical.union(target)?;
         execute_script(&self.conn, &ddl)?;
+        if crate::unknown::is_replica(&self.conn)? {
+            crate::whole::install(
+                &self.conn,
+                target.tables.values().map(|table| table.stored.as_str()),
+            )?;
+        }
         // A new copy holds its source's values, in every row version.
         for cell in &cells {
             if let crate::names::LensCellRule::Copy(source) = &cell.rule {

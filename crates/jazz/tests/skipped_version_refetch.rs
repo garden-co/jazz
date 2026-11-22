@@ -197,13 +197,62 @@ fn synced(replica: &Db, upstream: &Db, behind: Option<&Db>, older: bool) -> Cell
     read
 }
 
-/// Leaves at `path` what an older build at `v1` stores after syncing the
-/// authority's note: the title, at the version the authority holds.
-fn synced_by_an_older_build(path: &Path, server: &Db) {
+/// Leaves at `path` what a build at `v1` without `v2`'s type stores after
+/// syncing the authority's note: the title, at the version the authority
+/// holds. This build records the cell it strips; a release before it
+/// (`released`) records nothing and keeps no mark.
+fn synced_without_the_type(path: &Path, server: &Db, released: bool) {
+    jazz::db::set_older_build_for_test(released);
     let bob = open_at(path, config(1, v1()));
     let read = synced(&bob, server, None, true);
-    assert_eq!(read.len(), 1, "the older build holds the row");
-    assert_eq!(bob.unsupported_schema_versions().len(), 1);
+    drop(bob);
+    jazz::db::set_older_build_for_test(false);
+    assert_eq!(read.len(), 1, "the row reached the store");
+}
+
+fn synced_by_an_older_build(path: &Path, server: &Db) {
+    synced_without_the_type(path, server, true);
+}
+
+/// The cells recorded unknown in the store at `path`. White-box: what a read
+/// of one answers is not decided yet (SPEC 8.10), so no public API shows it.
+fn unknown_cells(path: &Path) -> i64 {
+    let file = jazz::storage::Storage::open(path).unwrap();
+    let recorded: i64 = file
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = '_jazz_unknown_cells_1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if recorded == 0 {
+        return 0;
+    }
+    file.query_row("SELECT count(*) FROM _jazz_unknown_cells_1", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+/// A link that leaves out the peer's offer of `bits`: an upstream that
+/// says nothing of them, as an older relay does.
+struct Without {
+    inner: Box<dyn Transport>,
+    bits: u64,
+}
+
+impl Transport for Without {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inner.try_recv()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.inner.features() & !self.bits
+    }
 }
 
 /// The control: bob never skipped `v2`, and reads what the authority holds.
@@ -374,4 +423,171 @@ fn a_skipped_copy_column_is_not_refilled_from_its_source() {
 
     let bob = open_at(&path, deployed(1));
     assert_eq!(synced(&bob, &server, None, false), notes(&server));
+}
+
+/// An authority at `v1` holding one note: no version yet that a release
+/// before this one cannot read.
+fn authority_at_v1() -> Db {
+    beta0_lacks_the_type();
+    let server = block_on(Db::open(config(0, v1()))).unwrap();
+    server.set_authority();
+    block_on(server.insert(
+        "notes",
+        BTreeMap::from([("title".to_owned(), Value::String("first".into()))]),
+        InsertOptions {
+            row_id: Some(RowUuid::from_bytes([1; 16])),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    server
+}
+
+/// `replica` follows `server` over a link offering `drop`-less features
+/// until quiet, subscribed to every note.
+fn followed(replica: &Db, server: &Db, without: u64) {
+    let (up, down) = jazz::db::duplex();
+    let link = block_on(replica.connect_upstream(Box::new(Without {
+        inner: up,
+        bits: without,
+    })));
+    server
+        .accept_subscriber(down, AuthorSubject::SYSTEM)
+        .unwrap();
+    let all = replica.prepare_query(&Query::from("notes")).unwrap();
+    let _sub = block_on(replica.subscribe(&all, ReadOpts::default())).unwrap();
+    for _ in 0..16 {
+        block_on(replica.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    replica.detach_connection(&link);
+}
+
+/// The server deploys `v2` after bob's last sync; bob, offline, upgrades
+/// his app to it. Returns how many cells his store then holds unknown.
+fn upgraded_offline_after_v2_deploys(path: &Path, server: &Db) -> i64 {
+    block_on(server.admit_schema_with_lenses(v2(), &[add_shape()])).unwrap();
+    let bob = open_at(path, deployed_at_v2(1));
+    drop(bob);
+    unknown_cells(path)
+}
+
+/// A replica only this build ever wrote takes an upgrade to a version a
+/// release before it could not read with nothing unknown: no refetch, and
+/// nothing to wait for offline.
+///
+/// ```
+/// server(v1) ──note──► bob (this build)
+/// server admits v2; bob, offline, reopens at v2  ──►  nothing unknown
+/// ```
+#[test]
+fn a_replica_only_this_build_wrote_takes_the_upgrade_with_nothing_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority_at_v1();
+    followed(&open_at(&path, config(1, v1())), &server, 0);
+    assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 0);
+}
+
+/// A store a release before this one wrote may have been stripped of any
+/// column a version it could not read introduced: learning one, its rows
+/// hold those cells unknown, unless it was sealed in between.
+///
+/// ```
+/// server(v1) ──note──► bob (released build)
+/// server admits v2; bob, offline, reopens at v2  ──►  the note's shape unknown
+/// ```
+#[test]
+fn a_store_an_older_build_wrote_holds_the_new_columns_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority_at_v1();
+    jazz::db::set_older_build_for_test(true);
+    followed(&open_at(&path, config(1, v1())), &server, 0);
+    jazz::db::set_older_build_for_test(false);
+    assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 1);
+}
+
+/// Bob's older store is sealed when this build first syncs it over a link
+/// that attests his table whole, with nothing in the catalogue a release
+/// before it could not read: the later upgrade leaves nothing unknown.
+///
+/// ```
+/// server(v1) ──note──► bob (released build)
+/// server(v1) ══attested══► bob (this build)           sealed
+/// server admits v2; bob, offline, reopens at v2  ──►  nothing unknown
+/// ```
+#[test]
+fn an_older_store_synced_once_over_an_attested_link_is_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority_at_v1();
+    jazz::db::set_older_build_for_test(true);
+    followed(&open_at(&path, config(1, v1())), &server, 0);
+    jazz::db::set_older_build_for_test(false);
+    followed(&open_at(&path, config(1, v1())), &server, 0);
+    assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 0);
+}
+
+/// An upstream that says nothing of whole tables (a release before this
+/// one, as a relay) seals nothing, and its rows leave the table unclean.
+///
+/// ```
+/// server(v1) ──note──► bob (released build)
+/// server(v1) ──no attestation──► bob (this build)      not sealed
+/// server admits v2; bob, offline, reopens at v2  ──►  the note's shape unknown
+/// ```
+#[test]
+fn a_silent_upstream_seals_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority_at_v1();
+    jazz::db::set_older_build_for_test(true);
+    followed(&open_at(&path, config(1, v1())), &server, 0);
+    jazz::db::set_older_build_for_test(false);
+    followed(
+        &open_at(&path, config(1, v1())),
+        &server,
+        jazz::wire::FEATURE_ATTESTED_TABLES,
+    );
+    assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 1);
+}
+
+/// Rows a silent upstream sends a clean store make it unclean: they may have
+/// been stripped on the way.
+#[test]
+fn rows_from_a_silent_upstream_leave_a_clean_store_unclean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority_at_v1();
+    followed(
+        &open_at(&path, config(1, v1())),
+        &server,
+        jazz::wire::FEATURE_ATTESTED_TABLES,
+    );
+    assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 1);
+}
+
+/// A rollback after the seal: the release before this one writes the store
+/// again, so it is unclean again, and the upgrade holds the shape unknown.
+#[test]
+fn a_rollback_after_the_seal_leaves_the_store_unclean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let server = authority_at_v1();
+    followed(&open_at(&path, config(1, v1())), &server, 0);
+    jazz::db::set_older_build_for_test(true);
+    let bob = open_at(&path, config(1, v1()));
+    block_on(bob.insert(
+        "notes",
+        BTreeMap::from([("title".to_owned(), Value::String("offline".into()))]),
+        InsertOptions {
+            row_id: Some(RowUuid::from_bytes([2; 16])),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    drop(bob);
+    jazz::db::set_older_build_for_test(false);
+    assert_eq!(upgraded_offline_after_v2_deploys(&path, &server), 2);
 }

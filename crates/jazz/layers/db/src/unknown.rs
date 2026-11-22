@@ -34,7 +34,7 @@ fn has_table(conn: &Storage, name: &str) -> Result<bool, Error> {
 }
 
 /// Whether this store ever followed an upstream.
-fn is_replica(conn: &Storage) -> Result<bool, Error> {
+pub(crate) fn is_replica(conn: &Storage) -> Result<bool, Error> {
     if !has_table(conn, "_jazz_meta")? {
         return Ok(false);
     }
@@ -71,7 +71,8 @@ pub(crate) fn learn(
     names: &crate::names::Names,
     schema: &Schema,
 ) -> Result<(), Error> {
-    if names.get(&schema.version).is_some()
+    if crate::whole::older_build()
+        || names.get(&schema.version).is_some()
         || crate::beta0::reads(&schema.jazz)
         || !is_replica(conn)?
     {
@@ -80,7 +81,8 @@ pub(crate) fn learn(
     let introducing = schema.jazz.compatibility_id();
     let mut created = false;
     for table in schema.tables.values() {
-        if !has_table(conn, &table.stored)? {
+        // No older build wrote it: it holds every cell it was sent.
+        if !has_table(conn, &table.stored)? || crate::whole::is_clean(conn, &table.stored)? {
             continue;
         }
         for column in &table.columns {
@@ -127,6 +129,9 @@ pub(crate) fn record(
     image: &crate::db::sync::Image,
     columns: &[String],
 ) -> Result<(), Error> {
+    if crate::whole::older_build() {
+        return Ok(());
+    }
     conn.execute_batch(DDL).map_err(storage)?;
     let writer = match image.written {
         Some((_, node, tx)) if !image.at.accepted() => crate::db::sync::writer_bytes(node, tx),

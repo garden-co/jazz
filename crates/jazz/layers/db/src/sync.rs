@@ -1753,6 +1753,12 @@ pub enum SyncMessage {
         id: u64,
         rows: Vec<(String, [u8; 16])>,
     },
+    /// The stored tables the sender holds whole (SPEC 8.10): no cell of
+    /// theirs is stripped or unknown there, by any build, on its path from
+    /// the authority. Sent only over a link with
+    /// `FEATURE_ATTESTED_TABLES`, after the catalogue and before rows, and
+    /// again when the set changes. A table it leaves out is not whole.
+    Attested { tables: Vec<String> },
 }
 
 /// The catalogue entries a [`SyncMessage::Catalogue`] or
@@ -1946,6 +1952,7 @@ impl SyncMessage {
             Self::Settled { .. } => "Settled",
             Self::Holds { .. } => "Holds",
             Self::ReplaceHolds { .. } => "ReplaceHolds",
+            Self::Attested { .. } => "Attested",
             Self::Refused { .. } => "Refused",
             Self::Fate { .. } => "Fate",
             Self::CheckAllowed { .. } => "CheckAllowed",
@@ -2822,6 +2829,11 @@ pub(crate) struct Client {
     /// knows every version the authority deployed, so its own sessions'
     /// commits under a version it still lacks are refused (INV-SYNC-52).
     catalogued: bool,
+    /// The stored tables this connection's upstream attested whole, once it
+    /// said (`SyncMessage::Attested`).
+    attested: Option<HashSet<String>>,
+    /// The versions the upstream's last catalogue confirmed.
+    upstream_confirmed: Vec<[u8; 16]>,
     /// The read context the upstream named for this connection, once its
     /// `Welcome` said (`Some(None)`: none). Results settled on it are
     /// stamped with it ([`Since::context`]); none is stored before it is known.
@@ -3203,6 +3215,8 @@ pub(crate) struct Session {
     deferred_pulls: Vec<WirePull>,
     /// The client was told its declared version is not admitted.
     told_unadmitted: bool,
+    /// The tables last attested to this session (`SyncMessage::Attested`).
+    told_attested: Option<Vec<String>>,
     /// The versions the client keeps names for, with their digests
     /// (`None` until its `Join`), and whether it is owed a `Catalogue`.
     known_catalogue: Option<HashMap<[u8; 16], [u8; 16]>>,
@@ -3290,6 +3304,7 @@ impl Session {
             store_failed_pulls: Vec::new(),
             deferred_pulls: Vec::new(),
             told_unadmitted: false,
+            told_attested: None,
             known_catalogue: None,
             catalogue_owed: false,
             welcome_owed: false,
@@ -7133,6 +7148,69 @@ impl Inner {
         Ok(())
     }
 
+    /// Seal what this connection's upstream attested whole (SPEC 8.10): over
+    /// a link with `FEATURE_ATTESTED_TABLES`, with the upstream's whole
+    /// catalogue here, none of it skipped and all of it a version
+    /// v2.0.0-beta.0 reads. Versions are never removed from a catalogue and
+    /// the namespace is pinned, so no build can have stripped a cell of
+    /// these tables' rows, whatever wrote them before.
+    pub(crate) fn seal_attested(&mut self) -> Result<(), Error> {
+        let Some(client) = self.client.as_ref() else {
+            return Ok(());
+        };
+        let attesting = client
+            .transport
+            .as_ref()
+            .is_some_and(|t| t.features() & crate::wire::FEATURE_ATTESTED_TABLES != 0);
+        let Some(attested) = client.attested.as_ref().filter(|_| attesting && client.catalogued)
+        else {
+            return Ok(());
+        };
+        if !self.unsupported_versions.is_empty() {
+            return Ok(());
+        }
+        for version in &client.upstream_confirmed {
+            let version = crate::ids::SchemaVersionId::from_bytes(*version);
+            let schema = if version == self.owner_version {
+                Some(&self.owner.jazz)
+            } else {
+                self.admitted
+                    .iter()
+                    .find(|(id, _)| *id == version)
+                    .map(|(_, schema)| schema)
+            };
+            if !schema.is_some_and(crate::beta0::reads) {
+                return Ok(());
+            }
+        }
+        let tables: Vec<String> = attested
+            .iter()
+            .filter(|table| self.physical.tables.contains_key(*table))
+            .cloned()
+            .collect();
+        for table in tables {
+            crate::whole::seal(&self.conn, &table)?;
+        }
+        Ok(())
+    }
+
+    /// The stored tables this store attests whole to a session: every one
+    /// on an authority; on a replica, the clean ones with no unknown cell.
+    fn attestable(&self) -> Result<Vec<String>, Error> {
+        let mut tables: Vec<String> = self.physical.tables.keys().cloned().collect();
+        if self.client.is_some() {
+            let incomplete = crate::unknown::incomplete_tables(&self.conn)?;
+            let mut clean = Vec::with_capacity(tables.len());
+            for table in tables {
+                if !incomplete.contains(&table) && crate::whole::is_clean(&self.conn, &table)? {
+                    clean.push(table);
+                }
+            }
+            tables = clean;
+        }
+        Ok(tables)
+    }
+
     /// Whether `query` may read one of stored `tables`. By name anywhere in
     /// it, so it errs only towards reading fresh.
     fn may_read(&self, query: &Query, tables: &[String]) -> bool {
@@ -8943,6 +9021,8 @@ impl Client {
             uncatalogued: None,
             refusal: None,
             catalogued: false,
+            attested: None,
+            upstream_confirmed: Vec::new(),
             context: None,
             whole: HashMap::new(),
             deferred: VecDeque::new(),
@@ -9136,6 +9216,7 @@ impl Db {
         client.wanted.extend(asked);
         client.unadmitted = false;
         client.catalogued = false;
+        client.attested = None;
         client.context = None;
         let connection = client.connection;
         if client.stranded {
@@ -9351,6 +9432,9 @@ impl Db {
         inner
             .persist_meta("client", 1)
             .expect("persist replica flag");
+        let tables: Vec<String> = inner.physical.tables.keys().cloned().collect();
+        crate::whole::install(&inner.conn, tables.iter().map(String::as_str))
+            .expect("mark the replica's tables");
     }
 
     pub fn set_remote_link_hint(&self, hint: RemoteLinkHint) {
@@ -10670,6 +10754,27 @@ impl Db {
                         for (at, node, tx) in tx_ids {
                             inner.record_settled(node, tx, Some(at))?;
                         }
+                        // Rows its upstream did not attest whole may be
+                        // stripped already (a release before this one
+                        // relays them so): their tables are not clean.
+                        let client = inner.client.as_ref().expect("client");
+                        let attesting = client.transport.as_ref().is_some_and(|t| {
+                            t.features() & crate::wire::FEATURE_ATTESTED_TABLES != 0
+                        });
+                        let untrusted: BTreeSet<String> = images
+                            .iter()
+                            .filter(|image| {
+                                !attesting
+                                    || !client
+                                        .attested
+                                        .as_ref()
+                                        .is_some_and(|tables| tables.contains(&image.table))
+                            })
+                            .map(|image| image.table.clone())
+                            .collect();
+                        for table in &untrusted {
+                            crate::whole::taint(&inner.conn, table)?;
+                        }
                         let mut kept = Vec::with_capacity(images.len());
                         for image in images {
                             // On record before the row is stored without them.
@@ -10810,6 +10915,8 @@ impl Db {
                                 }
                                 let client = inner.client.as_mut().expect("client");
                                 client.catalogued = true;
+                                client.upstream_confirmed =
+                                    confirmed.iter().map(|(version, _)| *version).collect();
                                 // Mirrored at last: the reads attached under
                                 // the last link's refusal are no longer
                                 // refused, before their answers come.
@@ -11237,6 +11344,11 @@ impl Db {
                         let known = client.known;
                         client.own_accepted.retain(|&(seq, _)| seq > known);
                         client.visibility_moved = true;
+                    }
+                    SyncMessage::Attested { tables } => {
+                        let client = inner.client.as_mut().expect("client");
+                        client.attested = Some(tables.into_iter().collect());
+                        inner.seal_attested()?;
                     }
                     other => return Err(unsupported(format!("client received {other:?}"))),
                 }
@@ -14152,6 +14264,23 @@ impl Db {
                 } else {
                     SyncMessage::Catalogue(catalogue)
                 });
+            }
+            // Which tables this store holds whole, before any row of theirs
+            // (SPEC 8.10), to a session that reads it.
+            if !crate::whole::older_build()
+                && inner.sessions[index].transport.features()
+                    & crate::wire::FEATURE_ATTESTED_TABLES
+                    != 0
+                && (inner.sessions[index].told_attested.is_none()
+                    || !images.is_empty()
+                    || !out.is_empty())
+            {
+                let tables = inner.attestable()?;
+                let session = &mut inner.sessions[index];
+                if session.told_attested.as_ref() != Some(&tables) {
+                    session.told_attested = Some(tables.clone());
+                    out.push(SyncMessage::Attested { tables });
+                }
             }
             let tx_ids = if history_seqs.is_empty() {
                 Vec::new()
