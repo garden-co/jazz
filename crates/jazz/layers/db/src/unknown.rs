@@ -8,8 +8,8 @@
 
 use rusqlite::OptionalExtension as _;
 
-use crate::storage::Storage;
 use crate::options::Error;
+use crate::storage::Storage;
 use crate::values::{Schema, quote, storage};
 
 /// One row per unknown cell of one stored version of a row: stored table
