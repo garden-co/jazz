@@ -30,6 +30,7 @@ mod tools {
     pub use jazz_model::model::transaction::OpenTransactionId;
 }
 
+pub(crate) mod beta0;
 pub mod binding_args;
 pub mod binding_codec;
 pub mod binding_host;
@@ -51,6 +52,7 @@ pub mod slow;
 mod sql_trace;
 pub mod storage;
 pub mod thin_transactions;
+pub(crate) mod unknown;
 pub mod values;
 
 #[cfg(feature = "testing")]

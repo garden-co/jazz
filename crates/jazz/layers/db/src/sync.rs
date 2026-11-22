@@ -10560,10 +10560,16 @@ impl Db {
                         for (at, node, tx) in tx_ids {
                             inner.record_settled(node, tx, Some(at))?;
                         }
-                        let images: Vec<Image> = images
-                            .into_iter()
-                            .filter_map(|image| inner.stored_image(image))
-                            .collect();
+                        let mut kept = Vec::with_capacity(images.len());
+                        for image in images {
+                            // On record before the row is stored without them.
+                            let stripped = inner.stripped_cells(&image);
+                            if !stripped.is_empty() {
+                                crate::unknown::record(&inner.conn, &image, &stripped)?;
+                            }
+                            kept.extend(inner.stored_image(image));
+                        }
+                        let images: Vec<Image> = kept;
                         inner.begin_current_batch(images.iter().map(|image| {
                             (
                                 image.table.clone(),

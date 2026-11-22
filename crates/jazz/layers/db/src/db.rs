@@ -35,6 +35,8 @@ use crate::tools::{CmpOp, PolicyExpr};
 mod fanout;
 pub use fanout::FanoutStats;
 #[cfg(any(test, feature = "testing"))]
+pub use crate::beta0::set_beta0_lacks_for_test;
+#[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_rechecks_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
     set_policy_pins_for_test,
@@ -2191,6 +2193,10 @@ impl Db {
         .map_err(storage)?;
         let owned_tables = names.stored_tables();
         let fresh = owned_tables.is_empty();
+        if !fresh {
+            // Before the DDL: which cells the new columns have no value of.
+            crate::unknown::learn(&conn, &names, &schema)?;
+        }
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
         let physical = if fresh {
@@ -4603,6 +4609,20 @@ impl Inner {
         Some(image)
     }
 
+    /// The cells [`Self::stored_image`] leaves out of a stored table's
+    /// image: this replica will hold that version without a value of them.
+    pub(crate) fn stripped_cells(&self, image: &sync::Image) -> Vec<String> {
+        let Some(table) = self.physical.by_stored(&image.table) else {
+            return Vec::new();
+        };
+        image
+            .cells
+            .iter()
+            .filter(|(name, _)| !name.starts_with('$') && table.by_stored(name).is_none())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Write an admitted version's stored tables and columns, its lens
     /// copies, names, lens cells and enum tags: whole or not at all, in the
     /// file and in memory. A `current` target (the schema made current)
@@ -4643,6 +4663,7 @@ impl Inner {
             }
         }
         self.names.mint(&self.conn, target)?;
+        crate::unknown::learn(&self.conn, &self.names, target)?;
         // The current schema's declaration order is tag order, before any
         // DDL, so a column added with a default stores the default's tag.
         if current {
