@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use common::*;
-use jazz::db::{Db, block_on};
+use jazz::db::{Db, Outcome, SyncMessage, WireError, block_on};
 use jazz::e2ee::{EncryptionSettings, SpaceAddress};
 use jazz::ids::AuthorSubject;
 use jazz::query::{Query, col, eq, lit};
@@ -722,6 +722,83 @@ fn a_refused_compaction_stops_nothing_else() {
     });
 }
 
+/// A denied delete as an authority without compaction sends it: its core
+/// guard refuses before any policy, with a message and no reason.
+fn without_reason(mut message: SyncMessage) -> SyncMessage {
+    if let SyncMessage::Fate {
+        outcome:
+            Outcome::Refused {
+                error: WireError::Rejected { reason, message },
+                ..
+            },
+        ..
+    } = &mut message
+        && message.contains("DELETE policy denied")
+    {
+        *reason = None;
+        *message = format!(
+            "rows of `{SPACE_DELIVERIES}` are never deleted: it is one of Jazz's system tables"
+        );
+    }
+    message
+}
+
+/// Contract: a refusal without a reason, as an older authority's core guard
+/// sends, is remembered like a policy's: alice's pass reports it once and
+/// later passes make no further attempt in this run.
+#[test]
+fn a_refusal_without_a_reason_is_remembered() {
+    within(|| {
+        let server = authority_refusing_delivery_deletes();
+        let settings = EncryptionSettings::default();
+        let who = account(0xa1);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let (db, link, _) = session_with(
+            &client,
+            &server,
+            who,
+            &settings,
+            1,
+            None,
+            Some(without_reason),
+        );
+        let alice = Device {
+            who,
+            client,
+            db,
+            _link: link,
+        };
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let reports = observe_reports(&alice.client);
+        let failures = || {
+            reports
+                .borrow()
+                .iter()
+                .filter(|report| matches!(report, Report::CompactionFailed { .. }))
+                .count()
+        };
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1, "no further attempt in this run");
+
+        let refused = alice.compact(&server, space).unwrap_err();
+        assert!(
+            matches!(&refused, ClientError::Database(error)
+                if error.reason.is_none() && error.message.contains("never deleted")),
+            "{refused:?}"
+        );
+    });
+}
+
 /// Contract: a version a recovery rotation skipped keeps every delivery.
 /// Bob, removed while alice rotated to version 1 and then added back, holds
 /// only version 0 and makes a recovery rotation to version 2 that wraps
@@ -790,5 +867,94 @@ fn a_version_a_recovery_rotation_skipped_keeps_its_deliveries() {
             carols_new.bodies(&server, space),
             BTreeSet::from(["under v0".to_owned(), "under v1".to_owned()])
         );
+    });
+}
+
+/// The accounts `db` holds a member row of `space` for: on a client, its
+/// own copy, which can be behind the authority.
+fn member_rows(db: &Db, space: uuid::Uuid) -> BTreeSet<String> {
+    all(
+        db,
+        Query::from(MEMBERS).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+    )
+    .unwrap()
+    .iter()
+    .map(|row| match row.cell("accountId") {
+        Some(Value::Uuid(account)) => account.to_string(),
+        other => panic!("a member row without an account: {other:?}"),
+    })
+    .collect()
+}
+
+/// Contract: a member removed while a holder does not watch the space gets
+/// no key from that holder's next rotation or delivery pass, and the
+/// rotation or pass still serves the remaining members. The holder's own
+/// copy still has the removed member's row when each of them starts.
+///
+/// What keeps the removed member out on purpose is the authority: it
+/// refuses a delivery to an account without a member row (R17), whatever a
+/// client's copy says.
+///
+/// For the rotation or pass to succeed, the client must also pick the right
+/// recipients, and there we rely on something nothing promises: fetching the
+/// space's roots, which comes first, also drops the removed member's row
+/// from the client's copy. That did not depend on the fetch being unpinned;
+/// it also happened with another read ahead of it. The pinned read of the
+/// member rows cannot be counted on to drop anything
+/// (https://github.com/garden-co/jazz/issues/6399). If the row stayed, the
+/// client would address the removed member, the authority would refuse the
+/// whole commit, and this test would fail.
+///
+/// ```text
+/// authority: delete bob's member row      alice (not watching): still has it
+/// alice rotate ──► v2 to carol only
+///
+/// authority: delete bob's member row      bob, dave: no account yet
+/// bob, dave found accounts
+/// alice pass ──► v1 to dave only
+/// ```
+#[test]
+fn a_member_removed_unseen_gets_no_key_from_a_rotation_or_a_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xca), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+
+        remove_member(&server, space, &bob.id());
+        pump(&server, &alice.db);
+        assert!(member_rows(&alice.db, space).contains(&bob.id()));
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(live(&server, space), [ids(&[&bob, &carol]), ids(&[&carol])]);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert!(!live(&server, space)[1].contains(&bob.id()));
+    });
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let (bobs, daves) = (account(0xb0), account(0xda));
+        add_member(&server, &alice, space, &account_id(bobs));
+        add_member(&server, &alice, space, &account_id(daves));
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        // Neither has an account to seal to yet.
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+
+        remove_member(&server, space, &account_id(bobs));
+        pump(&server, &alice.db);
+        let _bob = active(&server, bobs, 2);
+        let dave = active(&server, daves, 4);
+        assert!(member_rows(&alice.db, space).contains(&account_id(bobs)));
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(live(&server, space), [ids(&[&dave])]);
     });
 }

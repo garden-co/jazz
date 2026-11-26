@@ -153,7 +153,8 @@ under the current key, which the removed member may hold. The runtime sends `onR
 `rotation-failed` report with the space and the `reason`.
 
 If background delivery after a rotation fails, `onReport` receives a `delivery-failed` report
-with the space and the reason.
+with the space and the reason. If removing old key deliveries fails, it receives
+`compaction-failed` (see [Old key deliveries](#old-key-deliveries)).
 
 The next write can retry after a transient rotation failure. After a permission denial, this client stops
 trying to rotate that space automatically for the rest of the session. A member with permission can
@@ -168,6 +169,8 @@ db.encryption.onReport((report) => {
     console.warn("key not rotated", report.space, report.reason);
   if (report.type === "delivery-failed")
     console.warn("key delivery failed", report.space, report.reason);
+  if (report.type === "compaction-failed")
+    console.warn("old key deliveries not removed", report.space, report.reason);
 });
 ```
 
@@ -180,3 +183,66 @@ displaces the oldest, Jazz can report the evicted conflict again. See the
 [conflicting account key test](https://github.com/garden-co/jazz/blob/5a4121130c/crates/jazz-e2ee-client/tests/accounts.rs#L110).
 
 The backend holds no encryption keys. Use a device client to rotate keys or manage devices and recovery.
+
+## Old key deliveries
+
+Each rotation delivers the new key to every member. The older deliveries are soon unnecessary,
+because the new key also opens earlier versions, so Jazz deletes them. This is called compaction.
+After a rotation, once the new key has been delivered, the device of the account that rotated the
+space deletes the replaced version's deliveries. If that device goes offline partway, it finishes
+on a later delivery pass. You don't need to do anything for this.
+
+Call `db.encryption.keys.compact(space)` to clear older deliveries that this step doesn't reach:
+in spaces rotated before your app had compaction, or where the account that rotated never came
+back. Any member can call it; it removes what the keys on its device let it check. It works
+through the space's versions from the oldest, and needs a connection to the server.
+
+```ts
+let complete = false;
+while (!complete) {
+  ({ complete } = await db.encryption.keys.compact(space));
+}
+```
+
+It returns `{ deleted, complete }`. One call does a limited amount of work, and `complete` is
+`false` when there may be more to delete. The call reads more on a space with a long history of
+rotations that was never compacted. A rejected call throws. The call is available from TypeScript.
+
+Compaction never takes a key away from a member. These deliveries are kept:
+
+- every delivery of the current key version;
+- a member's older delivery while they have no newer one, for example because they haven't been
+  sent the new key yet;
+- every delivery of a version that a [recovery rotation](#remove-a-member) skipped;
+- older deliveries below a broken part of the key history.
+
+A member can only delete a delivery if its recipient has a later key version, reached through
+ordinary rotations, or is no longer a member. The server enforces this: as long as the key history
+is genuine, no member can delete the current delivery of anyone in the space, including their own.
+The server can't check that a delivered key actually works. A malicious member could send someone a
+broken newer delivery and delete the older one. That person's new devices then wait for keys until
+the next rotation, so remove such a member.
+
+A malicious member who is allowed to rotate the space can also get around the server's check on
+current deliveries, by adding a broken key version. Your backend can delete any delivery directly.
+Deleting a delivery never gives anyone a key, because only its recipient can open it.
+
+- **For a current member**, the effect is on availability: a device that doesn't already have the
+  key waits for it. Another member who has the key can send it again, but this doesn't reliably
+  happen yet, because their app first has to learn about the delete.
+  It does if it was watching the space when the delivery was deleted, or if it starts with no
+  local data. Restarting an app that keeps its local data on disk isn't enough.
+- **For a removed member**, deleting their delivery can stop Jazz from noticing that the space
+  needs rotating. Someone who is allowed to rotate could already get in the way of that, by adding
+  the removed member back, or by rotating without sending anyone else the new key. Only let people
+  you trust rotate a space.
+
+If automatic compaction fails, `onReport` receives `compaction-failed` with the space and the
+reason. Keys and deliveries still work. The next delivery pass tries again, unless the server
+refused the delete; then this client stops trying for that space until it restarts. An explicit
+`compact` call always tries.
+
+The server keeps each deleted delivery for 30 days, then removes it for good. Set
+`JAZZ_PURGE_HORIZON_MS` on the server to change this. A device that was offline while the server
+removed some reads the affected deliveries again in full when it reconnects. Devices don't remove
+anything they already have.

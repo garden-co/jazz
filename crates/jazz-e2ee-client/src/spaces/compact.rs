@@ -31,7 +31,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jazz::db::{Db, DeleteOptions, Reason};
+use jazz::db::{Db, DeleteOptions, ErrorCode};
 use jazz::e2ee::SpaceAddress as DbSpaceAddress;
 use jazz::ids::RowUuid;
 use jazz::query::{OrderDirection, col, eq, lit};
@@ -165,8 +165,10 @@ impl E2eeClient {
                     });
                 }
                 Ok(count) => deleted += count,
+                // Any rejection but a conflict is a refusal: an older
+                // authority refuses these deletes without a reason.
                 Err(ClientError::Database(error))
-                    if error.reason == Some(Reason::AuthorizationDenied) =>
+                    if error.code == ErrorCode::WriteRejected && !error.is_conflict() =>
                 {
                     self.shared
                         .keys
