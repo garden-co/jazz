@@ -958,3 +958,52 @@ fn a_member_removed_unseen_gets_no_key_from_a_rotation_or_a_pass() {
         assert_eq!(live(&server, space), [ids(&[&dave])]);
     });
 }
+
+/// Contract: a rotation that delivers to every member in its own
+/// transaction still leads to the author's step. Alice rotates a space of
+/// ten members; the rotation delivers to all nine others at once, so no
+/// batch is left for the background. With no space in use and no explicit
+/// pass, the runtime's next sync deletes the replaced version's deliveries;
+/// a further sync changes nothing.
+///
+/// ```text
+/// alice ──successor + 9 deliveries──► server        (nothing left to deliver)
+/// alice sync, no space in use ──pass: 0 deliveries──► server
+///                              ──delete v0→9 members──► server
+/// ```
+#[test]
+fn a_rotation_that_delivers_to_everyone_at_once_compacts_on_the_next_sync() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 2..=10 {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 9);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.sync_spaces(&alice.db, &mut watch),
+        )
+        .unwrap();
+
+        assert_eq!(alice.rotate(&server, space), 9);
+        assert_eq!(live(&server, space), [members.clone(), members.clone()]);
+        for _ in 0..2 {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap();
+            assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+        }
+    });
+}
