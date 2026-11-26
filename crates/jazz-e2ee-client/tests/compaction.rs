@@ -310,8 +310,9 @@ fn new_device(server: &Db, first: &Device, node: u8) -> Device {
 
 /// Contract (the issue's example): carol creates the space and delivers
 /// version 1 to alice and bob; bob writes a row; alice rotates to version 2
-/// and delivers it to bob and carol. Once alice's pass has nothing left to
-/// deliver, both version-1 deliveries are gone, version 2's two remain, and
+/// and delivers it to bob and carol. Bob's and carol's passes delete
+/// nothing; once alice's pass has nothing left to deliver, both version-1
+/// deliveries are gone, version 2's two remain, and
 /// a new device of bob, with no local state, opens version 2 from his
 /// delivery, version 1 through the successor's history, and reads every
 /// row. Two further passes by every holder deliver nothing.
@@ -339,6 +340,15 @@ fn the_issue_example_leaves_one_versions_deliveries_and_a_new_device_reads_every
 
         assert_eq!(alice.rotate(&server, space), 2);
         alice.write(&server, space, "alice under v2");
+        assert_eq!(
+            live(&server, space),
+            [ids(&[&alice, &bob]), ids(&[&bob, &carol])]
+        );
+        // Only the rotation's author compacts after a pass: the other
+        // holders' passes leave version 1 alone.
+        for holder in [&bob, &carol] {
+            assert_eq!(holder.pass(&server, space).unwrap(), 0);
+        }
         assert_eq!(
             live(&server, space),
             [ids(&[&alice, &bob]), ids(&[&bob, &carol])]
