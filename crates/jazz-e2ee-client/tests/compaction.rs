@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use common::*;
-use jazz::db::{Db, block_on};
+use jazz::db::{Db, Outcome, SyncMessage, WireError, block_on};
 use jazz::e2ee::{EncryptionSettings, SpaceAddress};
 use jazz::ids::AuthorSubject;
 use jazz::query::{Query, col, eq, lit};
@@ -719,6 +719,83 @@ fn a_refused_compaction_stops_nothing_else() {
             "{refused:?}"
         );
         assert_eq!(live(&server, space), vec![ids(&[&bob]); 3]);
+    });
+}
+
+/// A denied delete as an authority without compaction sends it: its core
+/// guard refuses before any policy, with a message and no reason.
+fn without_reason(mut message: SyncMessage) -> SyncMessage {
+    if let SyncMessage::Fate {
+        outcome:
+            Outcome::Refused {
+                error: WireError::Rejected { reason, message },
+                ..
+            },
+        ..
+    } = &mut message
+        && message.contains("DELETE policy denied")
+    {
+        *reason = None;
+        *message = format!(
+            "rows of `{SPACE_DELIVERIES}` are never deleted: it is one of Jazz's system tables"
+        );
+    }
+    message
+}
+
+/// Contract: a refusal without a reason, as an older authority's core guard
+/// sends, is remembered like a policy's: alice's pass reports it once and
+/// later passes make no further attempt in this run.
+#[test]
+fn a_refusal_without_a_reason_is_remembered() {
+    within(|| {
+        let server = authority_refusing_delivery_deletes();
+        let settings = EncryptionSettings::default();
+        let who = account(0xa1);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let (db, link, _) = session_with(
+            &client,
+            &server,
+            who,
+            &settings,
+            1,
+            None,
+            Some(without_reason),
+        );
+        let alice = Device {
+            who,
+            client,
+            db,
+            _link: link,
+        };
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let reports = observe_reports(&alice.client);
+        let failures = || {
+            reports
+                .borrow()
+                .iter()
+                .filter(|report| matches!(report, Report::CompactionFailed { .. }))
+                .count()
+        };
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1, "no further attempt in this run");
+
+        let refused = alice.compact(&server, space).unwrap_err();
+        assert!(
+            matches!(&refused, ClientError::Database(error)
+                if error.reason.is_none() && error.message.contains("never deleted")),
+            "{refused:?}"
+        );
     });
 }
 

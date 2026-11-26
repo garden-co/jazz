@@ -265,12 +265,21 @@ struct Recorded {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     wire: Rc<RefCell<Vec<u8>>>,
     refusals: Option<ReadRefusals>,
+    /// Changes each message before it is sent, as another build would
+    /// have sent it.
+    rewrite: Option<Rewrite>,
 }
+
+pub type Rewrite = fn(SyncMessage) -> SyncMessage;
 
 type ReadRefusals = Rc<RefCell<BTreeMap<String, &'static str>>>;
 
 impl Transport for Recorded {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        let message = match self.rewrite {
+            Some(rewrite) => rewrite(message),
+            None => message,
+        };
         for frame in encode_frames(message.clone())? {
             self.wire.borrow_mut().extend(frame);
         }
@@ -310,6 +319,16 @@ pub fn link_as_refusing_reads(
     who: AuthorSubject,
     refusals: Option<ReadRefusals>,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    link_with(client, server, who, refusals, None)
+}
+
+fn link_with(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    refusals: Option<ReadRefusals>,
+    rewrite: Option<Rewrite>,
+) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -318,6 +337,7 @@ pub fn link_as_refusing_reads(
         inbound: down.clone(),
         wire: wire.clone(),
         refusals,
+        rewrite: None,
     })));
     jazz::db::block_on(server.accept_subscriber(
         Box::new(Recorded {
@@ -325,6 +345,7 @@ pub fn link_as_refusing_reads(
             inbound: up,
             wire: wire.clone(),
             refusals: None,
+            rewrite,
         }),
         who,
     ))
@@ -753,6 +774,20 @@ pub fn recorded_session(
     node: u8,
     path: Option<&Path>,
 ) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
+    session_with(client, server, who, settings, node, path, None)
+}
+
+/// [`recorded_session`], with every message from `server` passed through
+/// `rewrite`.
+pub fn session_with(
+    client: &E2eeClient,
+    server: &Db,
+    who: AuthorSubject,
+    settings: &EncryptionSettings,
+    node: u8,
+    path: Option<&Path>,
+    rewrite: Option<Rewrite>,
+) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
     let config = DbConfig::new(
         secure_schema_with(settings),
         DbIdentity {
@@ -765,7 +800,7 @@ pub fn recorded_session(
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
     };
-    let (link, wire) = link_as(&db, server, who);
+    let (link, wire) = link_with(&db, server, who, None, rewrite);
     pump(server, &db);
     assert!(
         jazz::db::block_on(client.prepare(&db)).unwrap(),
