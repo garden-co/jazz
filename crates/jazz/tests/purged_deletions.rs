@@ -23,8 +23,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, DeleteOptions, FileOptions, InsertOptions, ReadOpts, SyncMessage,
-    Transport, TransportError, block_on,
+    Db, DbConfig, DbIdentity, DeleteOptions, FileOptions, InsertOptions, ReadOpts, ReadTier,
+    SyncMessage, Transport, TransportError, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -132,6 +132,59 @@ fn link(client: &Db, server: &Db) -> jazz::db::Upstream {
     link
 }
 
+/// A client's end of a link that also logs what it receives.
+struct Recording {
+    pipe: Pipe,
+    log: Rc<RefCell<Vec<SyncMessage>>>,
+}
+
+impl Transport for Recording {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.pipe.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        let message = self.pipe.try_recv()?;
+        self.log.borrow_mut().push(message.clone());
+        Some(message)
+    }
+}
+
+/// [`link`], also handing back the log of what the client receives.
+fn recorded_link(client: &Db, server: &Db) -> (jazz::db::Upstream, Rc<RefCell<Vec<SyncMessage>>>) {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let link = block_on(client.connect_upstream(Box::new(Recording {
+        pipe: Pipe {
+            out: up.clone(),
+            inbound: down.clone(),
+        },
+        log: log.clone(),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+            }),
+            AuthorSubject::SYSTEM,
+        )
+        .unwrap();
+    (link, log)
+}
+
+/// The row images a client was shipped, per [`recorded_link`]'s log.
+fn shipped(log: &RefCell<Vec<SyncMessage>>) -> usize {
+    log.borrow()
+        .iter()
+        .map(|message| match message {
+            SyncMessage::Rows { images, .. } => images.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn pump(server: &Db, clients: &[&Db]) {
     for _ in 0..6 {
         for client in clients {
@@ -195,10 +248,11 @@ fn deliveries() -> Query {
     Query::from(SPACE_DELIVERIES)
 }
 
-/// The delivery rows `db` reads.
+/// The delivery rows `db` holds: a local read, which asks no upstream (a
+/// one-shot read the server answers would itself evict stale copies).
 fn held(db: &Db) -> BTreeSet<RowUuid> {
     let prepared = db.prepare_query(&deliveries()).unwrap();
-    block_on(db.all(&prepared, ReadOpts::default()))
+    block_on(db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly)))
         .unwrap()
         .iter()
         .map(|row| row.row_uuid())
@@ -291,16 +345,19 @@ fn purged_deliveries_store_about_one_versions_bytes() {
     );
 }
 
-/// Bob watches the deliveries throughout; Carol watched them, went away,
-/// and comes back after the authority purged version 1's deliveries; Dave
-/// reads them for the first time. A resume from before the purge cannot
-/// see the purged deletes, so Carol's read opens fresh, and all three end
-/// with the same rows as the authority.
+/// Bob watches the deliveries throughout; Carol watched them, closed her
+/// app, and opens it again after the authority purged version 1's
+/// deliveries; Dave reads them for the first time. Carol's read would
+/// resume from the position it last settled, which the purged deletes
+/// left no trace after, so it opens fresh instead and is shipped its
+/// whole result; all three end with the same rows as the authority.
+/// (Today an opening's member list would evict her stale copies anyway;
+/// the fresh opening does not rely on it.)
 ///
 /// ```text
-/// carol ──leaves──┐
+/// carol ──closes──┐
 /// server: delete v1 ── tick (fan out to bob, purge) ──┐
-/// carol ──returns, Read{since}──► fresh opening drops v1 ┘
+/// carol ──reopens, Read{since}──► fresh opening drops v1 ┘
 /// ```
 #[test]
 fn a_replica_away_across_a_purge_ends_like_a_new_one() {
@@ -325,23 +382,35 @@ fn resume_across_a_purge(rotate: bool) {
     let carol_link = link(&carol, &server);
     deliver(&server, 1, [1, 2, 3]);
     let watch = |db: &Db| {
-        block_on(db.subscribe(&db.prepare_query(&deliveries()).unwrap(), ReadOpts::default()))
-            .unwrap()
+        block_on(db.subscribe(
+            &db.prepare_query(&deliveries()).unwrap(),
+            ReadOpts::default(),
+        ))
+        .unwrap()
     };
     let _bob_watch = watch(&bob);
-    let _carol_watch = watch(&carol);
+    let carol_watch = watch(&carol);
     pump(&server, &[&bob, &carol]);
     assert_eq!(held(&carol).len(), 3);
 
+    // Carol's app closes: what her reads held was kept in memory only.
     assert!(carol.detach_connection(&carol_link));
+    drop(carol_watch);
+    drop(carol);
     if rotate {
         deliver(&server, 2, [1, 2, 3]);
     }
     supersede(&server, 1, [1, 2]);
     pump(&server, &[&bob]);
-    assert_eq!(stored_rows(&dir.path().join("server.sqlite")).1, 0, "purged");
+    assert_eq!(
+        stored_rows(&dir.path().join("server.sqlite")).1,
+        0,
+        "purged"
+    );
 
-    let _carol_link = link(&carol, &server);
+    let carol = replica(3, &dir.path().join("carol.sqlite"));
+    let (_carol_link, carol_log) = recorded_link(&carol, &server);
+    let _carol_watch = watch(&carol);
     let dave = replica(4, &dir.path().join("dave.sqlite"));
     let _dave_link = link(&dave, &server);
     let _dave_watch = watch(&dave);
@@ -352,11 +421,16 @@ fn resume_across_a_purge(rotate: bool) {
     assert_eq!(held(&bob), expected, "online throughout");
     assert_eq!(held(&carol), expected, "away across the purge");
     assert_eq!(held(&dave), expected, "new");
+    // Her read resumed from before the purge, so it opened fresh: it was
+    // shipped its whole result, not only what changed after it settled.
+    assert_eq!(shipped(&carol_log), expected.len(), "a fresh opening");
 }
 
-/// Bob watches the deliveries when Alice's device deletes one. The
-/// authority purges it only after the tick that sends Bob the delete, even
-/// with no horizon, so Bob's copy goes too.
+/// Bob watches the deliveries when Alice's device deletes one, and when
+/// the authority deletes another. Each tick fans deletes out before it
+/// purges, even with no horizon, so Bob is sent each deleted image: his
+/// copies become tombstones, as for any delete, rather than vanishing as a
+/// row the server no longer has would.
 #[test]
 fn a_watching_replica_is_sent_the_delete_before_the_purge() {
     let dir = tempfile::tempdir().unwrap();
@@ -368,8 +442,11 @@ fn a_watching_replica_is_sent_the_delete_before_the_purge() {
     let _bob_link = link(&bob, &server);
     deliver(&server, 1, [1, 2]);
     let watch = |db: &Db| {
-        block_on(db.subscribe(&db.prepare_query(&deliveries()).unwrap(), ReadOpts::default()))
-            .unwrap()
+        block_on(db.subscribe(
+            &db.prepare_query(&deliveries()).unwrap(),
+            ReadOpts::default(),
+        ))
+        .unwrap()
     };
     let _alice_watch = watch(&alice);
     let _bob_watch = watch(&bob);
@@ -380,9 +457,29 @@ fn a_watching_replica_is_sent_the_delete_before_the_purge() {
     // Alice uploads; one authority tick applies the delete.
     block_on(alice.tick()).unwrap();
     block_on(server.tick()).unwrap();
+    supersede(&server, 1, [2]);
+    block_on(server.tick()).unwrap();
     pump(&server, &[&alice, &bob]);
-    assert_eq!(stored_rows(&dir.path().join("server.sqlite")), (1, 0));
-    assert_eq!(held(&bob), BTreeSet::from([delivery_id(1, 2)]));
+    assert_eq!(stored_rows(&dir.path().join("server.sqlite")), (0, 0));
+    assert_eq!(held(&bob), BTreeSet::new());
+    let with_deleted = ReadOpts {
+        read_view: jazz::protocol::ReadViewSpec {
+            source: jazz::protocol::ReadViewSourceSpec::Current,
+            include_deleted: true,
+        },
+        ..ReadOpts::for_read_tier(ReadTier::LocalOnly)
+    };
+    let tombstones: BTreeSet<RowUuid> =
+        block_on(bob.all(&bob.prepare_query(&deliveries()).unwrap(), with_deleted))
+            .unwrap()
+            .iter()
+            .filter(|row| row.is_deleted())
+            .map(|row| row.row_uuid())
+            .collect();
+    assert_eq!(
+        tombstones,
+        BTreeSet::from([delivery_id(1, 1), delivery_id(1, 2)])
+    );
 }
 
 /// With a one-hour horizon, a deleted delivery stays until the
@@ -464,7 +561,11 @@ fn a_transaction_snapshot_below_a_purge_conflicts() {
     };
     assert!(read(&Query::from("rooms")).is_ok());
     let error = read(&deliveries()).unwrap_err();
-    assert_eq!(error.code, jazz::db::ErrorCode::TransactionConflict, "{error}");
+    assert_eq!(
+        error.code,
+        jazz::db::ErrorCode::TransactionConflict,
+        "{error}"
+    );
     assert!(error.message.contains("purged"), "{error}");
 
     let retry = OpenTransactionId::new();
@@ -514,10 +615,8 @@ fn a_snapshot_or_history_read_past_a_purge_is_refused() {
         .is_ok()
     );
 
-    let history = Query::from(format!("history.{SPACE_DELIVERIES}")).filter(eq(
-        col("id"),
-        lit(Value::Uuid(delivery_id(1, 2).0)),
-    ));
+    let history = Query::from(format!("history.{SPACE_DELIVERIES}"))
+        .filter(eq(col("id"), lit(Value::Uuid(delivery_id(1, 2).0))));
     let error = block_on(server.all(
         &server.prepare_query(&history).unwrap(),
         ReadOpts::default(),
@@ -579,9 +678,11 @@ fn the_purge_state_is_stored_as_encoding_version_1() {
     );
     let stored = stored_name(&conn, SPACE_DELIVERIES);
     let (table, walked, purged): (String, i64, i64) = conn
-        .query_row("SELECT tbl, walked, purged FROM _jazz_purged_v1", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+        .query_row(
+            "SELECT tbl, walked, purged FROM _jazz_purged_v1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .unwrap();
     assert_eq!(table, stored);
     assert_eq!(purged, deleted_at, "the newest purged delete's position");
@@ -601,4 +702,66 @@ fn the_purge_state_is_stored_as_encoding_version_1() {
         block_on(server.all(&server.prepare_query(&deliveries()).unwrap(), at_snapshot)).is_err(),
         "the reopened store still knows what it purged"
     );
+}
+
+/// Carol's device runs a serializable transaction that reads the
+/// deliveries, among them one the authority deletes and purges before her
+/// commit arrives. The authority validates her reads against its current
+/// state, where that delivery is gone, so the commit conflicts: a snapshot
+/// from before a purge needs no rule of its own.
+#[test]
+fn a_serializable_commit_that_read_a_purged_delivery_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Clock::now();
+    let server = authority(&dir.path().join("server.sqlite"), &clock, 0);
+    let carol = replica(3, &dir.path().join("carol.sqlite"));
+    let _link = link(&carol, &server);
+    deliver(&server, 1, [1, 2]);
+    let prepared = carol.prepare_query(&deliveries()).unwrap();
+    let _watch = block_on(carol.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &[&carol]);
+
+    let tx = OpenTransactionId::new();
+    block_on(carol.begin_serializable(tx)).unwrap();
+    let read = drive(&server, &carol, carol.tx_ref(tx).all_prepared(&prepared)).unwrap();
+    assert_eq!(read.len(), 2);
+    drive(
+        &server,
+        &carol,
+        carol.tx_ref(tx).insert(
+            "rooms",
+            BTreeMap::from([("name".to_owned(), Value::String("lobby".to_owned()))]),
+            Default::default(),
+        ),
+    )
+    .unwrap();
+    let receipt = drive(&server, &carol, carol.commit_serializable_handle(tx)).unwrap();
+    supersede(&server, 1, [1]);
+    block_on(server.tick()).unwrap();
+    assert_eq!(
+        stored_rows(&dir.path().join("server.sqlite")),
+        (1, 0),
+        "purged"
+    );
+
+    let error = drive(
+        &server,
+        &carol,
+        carol.wait_for_transaction(receipt.0, jazz::tx::DurabilityTier::Global),
+    )
+    .unwrap_err();
+    crate::common::assert_serialization_conflict(&error);
+}
+
+/// Poll `future`, pumping `client`'s link to `server` between polls.
+fn drive<T>(server: &Db, client: &Db, future: impl std::future::Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..64 {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        pump(server, &[client]);
+    }
+    panic!("operation did not complete");
 }

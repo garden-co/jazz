@@ -66,13 +66,10 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
-#[path = "shard.rs"]
-pub mod shard;
 #[path = "purge.rs"]
 mod purge;
-pub use purge::DEFAULT_PURGE_HORIZON_MS;
-#[cfg(any(test, feature = "testing"))]
-pub use purge::purge_rows_walked_for_test;
+#[path = "shard.rs"]
+pub mod shard;
 pub use crate::names::LensEffects;
 pub use crate::options::REMOTE_LINK_ATTEMPT_WINDOW;
 use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
@@ -82,6 +79,9 @@ use crate::values::{
     begin_savepoint, cell_from_sql, column_from_sql, end_savepoint, quote, storage, to_sql,
     unsupported,
 };
+pub use purge::DEFAULT_PURGE_HORIZON_MS;
+#[cfg(any(test, feature = "testing"))]
+pub use purge::purge_rows_walked_for_test;
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
@@ -2232,7 +2232,6 @@ impl Db {
                 batches: RefCell::default(),
                 prior_seq: Cell::new(0),
                 prior_served: Cell::default(),
-                fanned_through: Cell::default(),
                 purged: RefCell::default(),
                 purge_horizon_ms: config.purge_horizon_ms,
                 prior_hold: Cell::default(),
@@ -2795,6 +2794,9 @@ impl Db {
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
+            // After `sync_tick`: every delete accepted so far was fanned
+            // out, so a session watching a row is sent its deleted image
+            // before the row is purged. This order is the guarantee.
             self.inner
                 .without_overlay()
                 .purge_deleted(purge::PURGE_ROWS_PER_TICK)
@@ -5718,7 +5720,11 @@ impl Store {
     /// row. Both are refused rather than answered with another state
     /// ([`purge`]). In a serializable transaction the cut is its snapshot,
     /// and a retry reads a newer one. A replica purges nothing.
-    pub(crate) fn refuse_purged_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
+    pub(crate) fn refuse_purged_cut(
+        &self,
+        compiled: &Compiled,
+        read: &ReadSpec,
+    ) -> Result<(), Error> {
         if self.client().is_some() {
             return Ok(());
         }
@@ -11615,10 +11621,6 @@ struct Store {
     fanout_stats: Rc<RefCell<fanout::FanoutStats>>,
     coalesced: Rc<Cell<u64>>,
     prior_served: Cell<u64>,
-    /// The position the last completed sync tick fanned out through: every
-    /// session watching a row written at or below it was sent the write.
-    /// Purges wait for it ([`purge`]).
-    fanned_through: Cell<u64>,
     /// What this store purged, by stored table ([`purge`]).
     purged: RefCell<BTreeMap<String, purge::Purged>>,
     /// How long a deleted row of a purged table is kept (ms).

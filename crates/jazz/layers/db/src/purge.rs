@@ -4,8 +4,10 @@
 //! neither is ever collected, so deleting a row stores more, not less. For
 //! the tables in [`PURGED_TABLES`] an authority removes a deleted row
 //! whole, its tombstone and every history image, once the delete is older
-//! than the store's horizon ([`crate::db::DbConfig::purge_horizon_ms`]) and
-//! the tick's fanout has shipped it to every session watching the row.
+//! than the store's horizon ([`crate::db::DbConfig::purge_horizon_ms`]).
+//! The pass runs in `Db::tick` after its sync tick, which fanned out every
+//! delete accepted so far: a session watching the row is sent its deleted
+//! image first. That order is the guarantee.
 //!
 //! Commit positions are the authority's own hybrid-clock time
 //! ([`super::shard::hlc`]), so a deleted row's `_clock`, which nothing
@@ -140,7 +142,8 @@ impl Store {
     }
 
     /// Purge deleted rows of [`PURGED_TABLES`] whose delete is past the
-    /// horizon and was fanned out, walking at most about `budget` rows.
+    /// horizon, walking at most about `budget` rows. `Db::tick` runs it
+    /// after its sync tick fanned the deletes out.
     /// Only an authority purges, and only outside an open transaction, so
     /// what it removed is never rolled back under the readers that rely on
     /// [`Store::purged_through`]. Returns how many rows it removed.
@@ -149,8 +152,9 @@ impl Store {
             return Ok(0);
         }
         // The last position of the millisecond the horizon reaches back to.
-        // With no horizon, the fanout alone bounds the pass: a node may
-        // number past its clock (more than a millisecond's positions).
+        // With no horizon, what the store serves as settled bounds the pass:
+        // a node may number past its clock (more than a millisecond's
+        // positions), and a cross-shard hold keeps what is above it.
         let horizon = match self.purge_horizon_ms {
             0 => u64::MAX,
             ms => {
@@ -158,7 +162,7 @@ impl Store {
                 shard::hlc(at.saturating_add(1)).saturating_sub(1)
             }
         };
-        let bound = Pos::at(horizon.min(self.fanned_through.get())).t();
+        let bound = Pos::at(horizon.min(self.served_through())).t();
         let mut removed = 0;
         for name in PURGED_TABLES {
             let Some(stored) = self

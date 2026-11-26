@@ -8949,10 +8949,10 @@ impl Store {
         }
         // A row this store purged after `since` left no version to find:
         // the replica may hold it live, so the read opens fresh.
-        if inputs
-            .iter()
-            .any(|table| self.purged_through(table).is_some_and(|at| at.t() > since as i64))
-        {
+        if inputs.iter().any(|table| {
+            self.purged_through(table)
+                .is_some_and(|at| at.t() > since as i64)
+        }) {
             return Ok(None);
         }
         let mut moved = false;
@@ -17489,9 +17489,6 @@ impl Db {
     /// One tick for both roles.
     pub(crate) async fn sync_tick(&self) -> Result<(), Error> {
         let _operation = self.write_operation().await;
-        // Every write at or below this position is fanned out by the
-        // server tick below: its sessions are sent it, or what it changed.
-        let fanned = self.inner.without_overlay().served_through();
         self.server_tick().await?;
         self.client_tick().await?;
         // Relayed fates and reads the upstream just answered go out now.
@@ -17511,7 +17508,6 @@ impl Db {
         if !Rc::ptr_eq(&self.inner.published_schema.borrow(), &inner.owner()) {
             self.inner.publish_schema();
         }
-        self.inner.fanned_through.set(fanned);
         Ok(())
     }
 }

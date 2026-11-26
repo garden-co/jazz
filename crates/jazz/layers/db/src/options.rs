@@ -138,7 +138,7 @@ impl DbConfig {
 
     /// Keep deleted rows of purged tables for `ms` before the authority
     /// removes them ([`DbConfig::purge_horizon_ms`]). Zero purges a row in
-    /// the tick after its delete was fanned out.
+    /// the tick after its delete, once that tick fanned it out.
     pub fn with_purge_horizon_ms(mut self, ms: u64) -> Self {
         self.purge_horizon_ms = ms;
         self

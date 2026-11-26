@@ -22,7 +22,7 @@ Invariant digest:
 - `INV-HIST-26`: For each row of a latest-only table a node MUST keep its current version, the newest accepted version it superseded, and every version above that (its own or a relay's unsettled ones), and SHOULD drop the older accepted versions when it writes or receives the next one. A value large enough to be chunked MUST be refused there with a typed not-supported error, since its chunks name versions the table drops.
 - `INV-HIST-27`: A read of a table any admitted version declares latest-only that needs a version the table may have dropped MUST fail with a typed not-supported error or ship whole, never answer with another version; a subscription resuming over a latest-only input that changed since it settled MUST open fresh; and a write to a latest-only table is never maybe conflicting.
 - `INV-HIST-28`: On the authority, the dedupe entry of an accepted commit that wrote only tables its version declares latest-only MAY be dropped once the same node's next commit is accepted; each node's newest entry, every rejected commit's entry and every cross-shard part's entry MUST be kept. A resend of a commit whose entry was dropped, at or below the node's newest dropped tx, MUST be answered as accepted without being applied again, a cross-shard part the shard still awaits MUST be applied instead, and a later write built on such a commit MUST be accepted as a blind write.
-- `INV-HIST-30`: An authority MAY purge a deleted row of a table whose deleted rows it purges (superseded space-key deliveries only), removing its tombstone and every history image together, and only once its delete position is at or below both the position of the store's wall clock less the purge horizon and the position its last completed sync tick fanned out through. A replica MUST NOT purge.
+- `INV-HIST-30`: An authority MAY purge a deleted row of a table whose deleted rows it purges (superseded space-key deliveries only), removing its tombstone and every history image together, and only once its delete position is at or below the position of the store's wall clock less the purge horizon, in a tick's purge pass that runs after that tick's fanout. A replica MUST NOT purge.
 - `INV-HIST-31`: Once an authority purged a row of a table, a read that would need it MUST NOT be answered without it: a read resuming from a `since` below the table's newest purged delete MUST open fresh, a read at a cut below it MUST be refused (a conflict in a serializable transaction, a snapshot-unavailable error otherwise), and a history read of the table MUST be refused.
 - `INV-HIST-29`: A replica's read of a latest-only table under per-query visibility (SPEC 8 §8.4) MUST read the table as the replica holds it rather than at its read's settled position, as a branch view does (a known limit): the table keeps no version to read back to.
 - `INV-HIST-11`: Content and deletion state MUST be separate layers; content writes MUST NOT change the deletion register, and a current `DeletionEvent::Deleted` MUST hide the content-current row until a current `DeletionEvent::Restored` reveals it.
@@ -933,9 +933,10 @@ and their index entries, once the delete is older than a horizon
 (`INV-HIST-30`). Rows of a system table are never updated or restored, so
 a deleted delivery's position is its delete's, and commit positions are
 the authority's hybrid-clock time (SPEC 15 §15.3): the position of the
-store's clock less the horizon bounds what may go. Rows also wait for the
-sync tick that fans their delete out, so a session watching one is sent
-the deleted image first. A row's `$updatedAt` plays no part: a writer may
+store's clock less the horizon bounds what may go. The purge pass runs
+in each tick after the sync tick, which fanned out every delete accepted
+so far, so a session watching a row is sent its deleted image before the
+row goes: that order is the guarantee. A row's `$updatedAt` plays no part: a writer may
 set it.
 
 The horizon is a server setting, `JAZZ_PURGE_HORIZON_MS` (30 days by
