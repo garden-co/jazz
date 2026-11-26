@@ -68,6 +68,11 @@ mod e2ee_read;
 mod e2ee_write;
 #[path = "shard.rs"]
 pub mod shard;
+#[path = "purge.rs"]
+mod purge;
+pub use purge::DEFAULT_PURGE_HORIZON_MS;
+#[cfg(any(test, feature = "testing"))]
+pub use purge::purge_rows_walked_for_test;
 pub use crate::names::LensEffects;
 pub use crate::options::REMOTE_LINK_ATTEMPT_WINDOW;
 use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
@@ -465,6 +470,9 @@ struct ReadSpec {
     settled_only: bool,
     view: Option<View>,
     cut: Option<Cut>,
+    /// The cut is a serializable transaction's snapshot: a cut that cannot
+    /// be read is a conflict, which a retry at a newer snapshot resolves.
+    in_transaction: bool,
     /// The upstream position the read observes (see
     /// [`Store::visible_read`]).
     position: Position,
@@ -528,6 +536,7 @@ impl ReadSpec {
             settled_only: inner.client().is_some() && opts.tier == ReadTier::Remote,
             view,
             cut,
+            in_transaction: false,
             position: if inner.client().is_some() {
                 Position::Known
             } else {
@@ -1972,6 +1981,7 @@ impl Db {
             );
             inner.client.replace(None);
             inner.load_client().await?;
+            inner.load_purged().await?;
             db.inner
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
@@ -2209,6 +2219,9 @@ impl Db {
                 batches: RefCell::default(),
                 prior_seq: Cell::new(0),
                 prior_served: Cell::default(),
+                fanned_through: Cell::default(),
+                purged: RefCell::default(),
+                purge_horizon_ms: config.purge_horizon_ms,
                 prior_hold: Cell::default(),
                 prior_ack_point: Cell::default(),
                 released_reads: RefCell::default(),
@@ -2331,6 +2344,7 @@ impl Db {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
+            inner.load_purged().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
         }
@@ -2767,6 +2781,10 @@ impl Db {
             };
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
+                .await?;
+            self.inner
+                .without_overlay()
+                .purge_deleted(purge::PURGE_ROWS_PER_TICK)
                 .await?;
         }
         self.pump_chunk_store().await
@@ -5677,7 +5695,44 @@ impl Store {
             )
             .compile_query(&prepared.query, read.include_deleted)?;
         self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_purged_cut(&compiled, read)?;
         Ok(compiled)
+    }
+
+    /// A read of a table whose deleted rows this authority purges, at a cut
+    /// below its newest purged delete, would show a row deleted after the
+    /// cut as never there; a history read of one would miss every purged
+    /// row. Both are refused rather than answered with another state
+    /// ([`purge`]). In a serializable transaction the cut is its snapshot,
+    /// and a retry reads a newer one. A replica purges nothing.
+    pub(crate) fn refuse_purged_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
+        if self.client().is_some() {
+            return Ok(());
+        }
+        let tables = &compiled.tables;
+        if compiled.versioned
+            && let Some(stored) = tables.iter().find(|table| self.is_purged_table(table))
+        {
+            let owner_schema = self.owner();
+            let name = owner_schema
+                .by_stored(stored)
+                .map_or(stored.as_str(), |t| &t.name);
+            return Err(unsupported(format!(
+                "reading the history of `{name}`, whose deleted rows the server purges"
+            )));
+        }
+        let Some(cut) = read.cut.as_ref().filter(|_| !read.settled_only) else {
+            return Ok(());
+        };
+        match self.purged_past(tables, cut.seq) {
+            Some(name) if read.in_transaction => Err(conflict(format!(
+                "the server purged deleted rows of `{name}` after the transaction's snapshot"
+            ))),
+            Some(name) => Err(sync::snapshot_unavailable(&format!(
+                "the server purged deleted rows of `{name}` after it"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// A read at a past cut (a serializable snapshot, a snapshot reference,
@@ -11273,6 +11328,14 @@ struct Store {
     fanout_stats: Rc<RefCell<fanout::FanoutStats>>,
     coalesced: Rc<Cell<u64>>,
     prior_served: Cell<u64>,
+    /// The position the last completed sync tick fanned out through: every
+    /// session watching a row written at or below it was sent the write.
+    /// Purges wait for it ([`purge`]).
+    fanned_through: Cell<u64>,
+    /// What this store purged, by stored table ([`purge`]).
+    purged: RefCell<BTreeMap<String, purge::Purged>>,
+    /// How long a deleted row of a purged table is kept (ms).
+    purge_horizon_ms: u64,
     prior_hold: Cell<Option<u64>>,
     next_advice: Cell<u64>,
     upstream: RefCell<Option<Rc<sync::UpstreamPort>>>,
@@ -13234,6 +13297,7 @@ impl Db {
         let read = ReadSpec {
             include_deleted,
             cut: Some(inner.serializable_cut(snapshot, &own).await?),
+            in_transaction: true,
             view: through.view.clone(),
             ..ReadSpec::default()
         };
@@ -13758,6 +13822,7 @@ impl TxRef<'_> {
                         let read = ReadSpec {
                             include_deleted,
                             cut,
+                            in_transaction: snapshot.is_some(),
                             view: through.view.clone(),
                             ..ReadSpec::default()
                         };

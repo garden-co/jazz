@@ -50,6 +50,12 @@ pub struct DbConfig {
     pub e2ee: Option<std::rc::Rc<dyn crate::e2ee::E2eeHooks>>,
     /// Add the signed-in creator to a new encryption space.
     pub add_creator_as_member: bool,
+    /// How long an authority keeps a deleted row of a table whose deleted
+    /// rows it purges, such as superseded space-key deliveries (ms):
+    /// [`crate::db::DEFAULT_PURGE_HORIZON_MS`] unless set. A replica back
+    /// within it resumes its reads of those tables; one away longer reads
+    /// them afresh.
+    pub purge_horizon_ms: u64,
 }
 
 /// Schema versions and the lenses between them (see
@@ -75,6 +81,7 @@ impl DbConfig {
             #[cfg(feature = "e2ee-client")]
             e2ee: None,
             add_creator_as_member: false,
+            purge_horizon_ms: crate::db::DEFAULT_PURGE_HORIZON_MS,
         }
     }
 
@@ -126,6 +133,14 @@ impl DbConfig {
     /// synchronous, so a slow bucket never stalls sync.
     pub fn with_host_chunk_io(mut self) -> Self {
         self.host_chunk_io = true;
+        self
+    }
+
+    /// Keep deleted rows of purged tables for `ms` before the authority
+    /// removes them ([`DbConfig::purge_horizon_ms`]). Zero purges a row in
+    /// the tick after its delete was fanned out.
+    pub fn with_purge_horizon_ms(mut self, ms: u64) -> Self {
+        self.purge_horizon_ms = ms;
         self
     }
 
