@@ -29,9 +29,9 @@ pub const MEMBERS: &str = crate::schema::MEMBERS_TABLE;
 /// A space root candidate: a space's first key version.
 pub const SPACES: &str = "__e2ee_spaces";
 /// A space rotation: the next key version.
-pub const SPACE_SUCCESSORS: &str = "__e2ee_space_successors";
+pub const SPACE_SUCCESSORS: &str = crate::schema::SPACE_SUCCESSORS_TABLE;
 /// A key version sealed to a member's account.
-pub const SPACE_DELIVERIES: &str = "__e2ee_space_deliveries";
+pub const SPACE_DELIVERIES: &str = crate::schema::SPACE_DELIVERIES_TABLE;
 
 pub const DEVICE_REQUESTS: &str = "__e2ee_device_requests";
 pub const DEVICE_KEYS: &str = "__e2ee_device_keys";
@@ -790,17 +790,36 @@ pub fn derive_e2ee_policies(
         SPACE_SUCCESSORS,
         immutable(me_member.clone(), create_or_rotate("authorAccountId")),
     );
+    // A delivery is never updated, and is deleted only once superseded:
+    // by a member, when an ordinary rotation (one whose `history` wraps
+    // this very version) follows its version. Core checks the recipient
+    // beside this policy: it holds a later version that a run of such
+    // rotations reaches, or is no longer a member (protocol R1).
     put(
         SPACE_DELIVERIES,
-        immutable(
-            me_member.clone(),
-            PolicyExpr::And(vec![
+        TablePolicies {
+            delete: OperationPolicy::using(PolicyExpr::And(vec![
                 me_member.clone(),
-                member(this("recipientAccountId")),
-                eq("senderAccountId", me()),
-                created_by_me(),
-            ]),
-        ),
+                exists(
+                    SPACE_SUCCESSORS,
+                    vec![
+                        same("scopeId"),
+                        same("identifier"),
+                        eq("predecessor", this("keyEpochId")),
+                        eq("historyEpochId", this("keyEpochId")),
+                    ],
+                ),
+            ])),
+            ..immutable(
+                me_member.clone(),
+                PolicyExpr::And(vec![
+                    me_member.clone(),
+                    member(this("recipientAccountId")),
+                    eq("senderAccountId", me()),
+                    created_by_me(),
+                ]),
+            )
+        },
     );
 
     // Account and device tables (R2–R11). They check access only; clients
