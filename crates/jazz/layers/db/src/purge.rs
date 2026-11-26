@@ -31,7 +31,7 @@ use crate::values::{STATE_DELETED, quote, storage};
 
 /// The tables whose deleted rows an authority purges: delivery rows of
 /// superseded space keys, which compaction deletes (E2EE protocol R1).
-pub(crate) const PURGED_TABLES: &[&str] = &["__e2ee_space_deliveries"];
+pub(crate) const PURGED_TABLES: &[&str] = &[jazz_model::schema::SPACE_DELIVERIES_TABLE];
 
 /// How long an authority keeps a deleted row of a [`PURGED_TABLES`] table
 /// by default: 30 days. A replica back within it resumes its reads as
@@ -148,8 +148,16 @@ impl Store {
         if self.client().is_some() || !self.conn.is_autocommit() {
             return Ok(0);
         }
-        let now = self.hlc_clock_ms();
-        let horizon = shard::hlc(now.saturating_sub(self.purge_horizon_ms));
+        // The last position of the millisecond the horizon reaches back to.
+        // With no horizon, the fanout alone bounds the pass: a node may
+        // number past its clock (more than a millisecond's positions).
+        let horizon = match self.purge_horizon_ms {
+            0 => u64::MAX,
+            ms => {
+                let at = self.hlc_clock_ms().saturating_sub(ms);
+                shard::hlc(at.saturating_add(1)).saturating_sub(1)
+            }
+        };
         let bound = Pos::at(horizon.min(self.fanned_through.get())).t();
         let mut removed = 0;
         for name in PURGED_TABLES {

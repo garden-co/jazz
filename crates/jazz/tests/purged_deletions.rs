@@ -27,7 +27,7 @@ use jazz::db::{
     Transport, TransportError, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::Query;
+use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::deployment::artifact::system_tables::{SPACE_DELIVERIES, with_e2ee_fragment};
@@ -164,10 +164,10 @@ fn deliver(db: &Db, version: u8, recipients: impl IntoIterator<Item = u8>) {
             BTreeMap::from([
                 ("scopeId".to_owned(), uuid(1)),
                 ("identifier".to_owned(), uuid(2)),
-                ("keyEpochId".to_owned(), uuid(100 + version)),
+                ("keyEpochId".to_owned(), uuid(version | 0x80)),
                 ("senderAccountId".to_owned(), uuid(3)),
                 ("recipientAccountId".to_owned(), uuid(recipient)),
-                ("recipientAccountEpochId".to_owned(), uuid(200 + recipient)),
+                ("recipientAccountEpochId".to_owned(), uuid(!recipient)),
                 ("envelope".to_owned(), Value::Bytes(vec![version; 200])),
             ]),
             InsertOptions {
@@ -262,12 +262,12 @@ fn purged_deliveries_store_about_one_versions_bytes() {
         }
     };
 
+    let one_path = dir.path().join("one.sqlite");
+    let one = authority(&one_path, &clock, 0);
+    deliver(&one, 1, members.clone());
+    let one_version = stored_bytes(&one_path);
+
     let path = dir.path().join("purged.sqlite");
-    let server = authority(&path, &clock, 0);
-    deliver(&server, 1, members.clone());
-    let one_version = stored_bytes(&path);
-    supersede(&server, 1, members.clone());
-    drop(server);
     let server = authority(&path, &clock, 0);
     rotate(&server);
     for _ in 0..3 {
@@ -514,7 +514,10 @@ fn a_snapshot_or_history_read_past_a_purge_is_refused() {
         .is_ok()
     );
 
-    let history = Query::from(format!("history.{SPACE_DELIVERIES}"));
+    let history = Query::from(format!("history.{SPACE_DELIVERIES}")).filter(eq(
+        col("id"),
+        lit(Value::Uuid(delivery_id(1, 2).0)),
+    ));
     let error = block_on(server.all(
         &server.prepare_query(&history).unwrap(),
         ReadOpts::default(),
