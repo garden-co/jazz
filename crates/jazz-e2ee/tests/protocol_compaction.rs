@@ -20,7 +20,8 @@ use jazz_e2ee::agility::MechanismConfig;
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::error::UnsupportedCapability;
 use jazz_e2ee::protocol::space::compact::{
-    KeptVersion, VersionCompaction, compactable, compaction_epochs,
+    FurtherRead, KeptVersion, NarrowCompaction, VersionCompaction, compactable, compactable_narrow,
+    compaction_epochs, narrow_compaction_epochs,
 };
 use jazz_e2ee::protocol::space::members::{UnsupportedMember, lacking_held, rotation_mark};
 use jazz_e2ee::protocol::space::{AccountDirectory, SpaceChain, SpaceLedger};
@@ -45,7 +46,9 @@ fn space(seed: u64, members: &[&str]) -> World {
 }
 
 /// The rule for the version at `depth`, by `compactor`, over a read of
-/// exactly the epochs [`compaction_epochs`] names.
+/// exactly the epochs [`compaction_epochs`] names. A narrow read (the
+/// version, the next one, then the rest only for members still waiting)
+/// gives the same answer.
 fn compaction(world: &World, compactor: &str, depth: usize) -> VersionCompaction {
     let read = world.read();
     let directory = read.directory(world);
@@ -53,7 +56,42 @@ fn compaction(world: &World, compactor: &str, depth: usize) -> VersionCompaction
     let keys = world.acquire(compactor).keys;
     let epochs = compaction_epochs(&chain, &keys, depth).unwrap();
     let ledger = read.space.clone().for_epochs(epochs);
-    compactable(&chain, &ledger, &directory, &keys, depth).unwrap()
+    let found = compactable(&chain, &ledger, &directory, &keys, depth).unwrap();
+    let first = read
+        .space
+        .clone()
+        .for_epochs(narrow_compaction_epochs(&chain, &keys, depth).unwrap());
+    let narrow = match compactable_narrow(&chain, &first, &[], &directory, &keys, depth).unwrap() {
+        NarrowCompaction::Decided(narrow) => narrow,
+        NarrowCompaction::Further(further) => {
+            let reads = further_reads(&read.space, &further);
+            match compactable_narrow(&chain, &first, &reads, &directory, &keys, depth).unwrap() {
+                NarrowCompaction::Decided(narrow) => narrow,
+                NarrowCompaction::Further(again) => panic!("asked twice: {again:?}"),
+            }
+        }
+    };
+    assert_eq!(narrow, found, "a narrow read decides as a read of the run");
+    found
+}
+
+/// For each account `further` names, its deliveries of the named epochs,
+/// read from `space` at the same cut.
+fn further_reads(space: &SpaceLedger, further: &FurtherRead) -> Vec<SpaceLedger> {
+    further
+        .accounts
+        .iter()
+        .map(|account| {
+            let mut read = SpaceLedger::one_account(address(), space.through, account);
+            read.deliveries = space
+                .deliveries
+                .iter()
+                .filter(|delivery| &delivery.row.recipient_account_id == account)
+                .cloned()
+                .collect();
+            read.for_epochs(further.epochs.clone())
+        })
+        .collect()
 }
 
 /// Deletes what the rule allows for the version at `depth`.
@@ -676,4 +714,105 @@ fn a_member_this_client_cannot_read_keeps_its_rows_and_is_reported() {
         }]
     );
     assert!(found.waiting.is_empty());
+}
+
+/// A backlog's narrow read does not grow with the versions above it: for
+/// every version it covers that version and the next, while a read of the
+/// whole run covers every later version. Only a member the next version
+/// leaves waiting is read further, and only its own deliveries: Bob,
+/// removed for v1, is read up the run and found holding v2, so his v0
+/// delivery goes as with a read of the whole run. A read further that
+/// misses an epoch, or is for no single account, is inconsistent evidence.
+///
+/// ```text
+/// v0 → alice, bob, carol; bob removed; v1 → carol; bob back; v2..v8 → bob, carol
+/// compact v0: read v0, v1 for all; Further {bob} → bob's v2..v8 ⇒ bob, carol deletable
+/// compact v3: read v3, v4 only ⇒ bob, carol deletable
+/// ```
+#[test]
+fn a_backlogs_narrow_read_takes_two_versions_and_reads_waiting_members_alone() {
+    let mut world = space(13, &[ALICE, BOB, CAROL]);
+    world.remove_member(BOB);
+    world.rotate(ALICE);
+    world.add_member(BOB);
+    for _ in 2..=8 {
+        world.rotate(ALICE);
+    }
+    let read = world.read();
+    let directory = read.directory(&world);
+    let chain = read.chain(&world).unwrap();
+    let keys = world.acquire(ALICE).keys;
+    for depth in 0..8 {
+        assert_eq!(
+            narrow_compaction_epochs(&chain, &keys, depth)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            compaction_epochs(&chain, &keys, depth).unwrap().len(),
+            9 - depth
+        );
+    }
+    assert_eq!(narrow_compaction_epochs(&chain, &keys, 8).unwrap().len(), 1);
+
+    let first = read
+        .space
+        .clone()
+        .for_epochs(narrow_compaction_epochs(&chain, &keys, 0).unwrap());
+    let NarrowCompaction::Further(further) =
+        compactable_narrow(&chain, &first, &[], &directory, &keys, 0).unwrap()
+    else {
+        panic!("bob holds no v1");
+    };
+    let rest: BTreeSet<_> = chain.versions[2..]
+        .iter()
+        .map(|version| version.epoch_id.clone())
+        .collect();
+    assert_eq!(
+        further,
+        FurtherRead {
+            accounts: BTreeSet::from([BOB.to_owned()]),
+            epochs: rest.clone(),
+        }
+    );
+    let reads = further_reads(&read.space, &further);
+    let NarrowCompaction::Decided(found) =
+        compactable_narrow(&chain, &first, &reads, &directory, &keys, 0).unwrap()
+    else {
+        panic!("bob's read settles him");
+    };
+    assert_eq!(recipients(&found), [BOB, CAROL]);
+    assert!(found.waiting.is_empty());
+
+    let inconsistent = Err(ProtocolError::InconsistentEvidence);
+    let mut short = further.clone();
+    short.epochs.pop_last();
+    assert_eq!(
+        compactable_narrow(
+            &chain,
+            &first,
+            &further_reads(&read.space, &short),
+            &directory,
+            &keys,
+            0
+        ),
+        inconsistent
+    );
+    let unfiltered = read.space.clone().for_epochs(rest);
+    assert_eq!(
+        compactable_narrow(&chain, &first, &[unfiltered], &directory, &keys, 0),
+        inconsistent
+    );
+
+    let first = read
+        .space
+        .clone()
+        .for_epochs(narrow_compaction_epochs(&chain, &keys, 3).unwrap());
+    let NarrowCompaction::Decided(found) =
+        compactable_narrow(&chain, &first, &[], &directory, &keys, 3).unwrap()
+    else {
+        panic!("every member holds v4");
+    };
+    assert_eq!(recipients(&found), [BOB, CAROL]);
 }

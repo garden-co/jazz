@@ -18,10 +18,14 @@
 //!
 //! Each transaction is serializable and reads, at one cut, the chain, every
 //! member row, the deliveries of the versions the rule looks at and the
-//! public histories of the members: a rotation, a membership change or an
-//! account reset after that cut refuses the commit, and the step reads
-//! again. Two compactors race safely the same way: the second finds its
-//! read changed and then nothing to delete. Deletes are never in the
+//! public histories of the members. For a version, the rule looks at its
+//! deliveries and the next version's, and further up the run only at the
+//! deliveries of members the next version leaves waiting, so what a
+//! transaction reads does not grow with the versions above it. A
+//! rotation, a membership change or an account reset after that cut
+//! refuses the commit, and the step reads again. Two compactors race
+//! safely the same way: the second finds its read changed and then nothing
+//! to delete. Deletes are never in the
 //! transaction of the delivery or successor that justifies them, since the
 //! authority checks a delete against the state before the transaction's own
 //! writes. A refusal by the authority (an older server, or a policy that
@@ -40,7 +44,9 @@ use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::error::RefusalCode;
 use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery};
 use jazz_e2ee::protocol::space::chain::SpaceChain;
-use jazz_e2ee::protocol::space::compact::{compactable, compaction_epochs};
+use jazz_e2ee::protocol::space::compact::{
+    NarrowCompaction, compactable_narrow, narrow_compaction_epochs,
+};
 use jazz_e2ee::protocol::space::members::{DELIVERY_BATCH, DeliveryChain, ReplayedSpaceChain};
 use jazz_e2ee::protocol::space::{AccountDirectory, SpaceLedger};
 use jazz_e2ee::protocol::{Accepted, Position};
@@ -336,20 +342,21 @@ impl E2eeClient {
             Target::All => 0..current,
         };
         for depth in depths {
-            let epochs = compaction_epochs(&chain, keys, depth)?;
+            let epochs = narrow_compaction_epochs(&chain, keys, depth)?;
             if epochs.len() < 2 {
                 // Kept whole: the current, a skipped or a recovery-followed
                 // version, or one whose link this device has not verified.
                 continue;
             }
             let epoch = &chain.versions[depth].epoch_id;
+            // The version first: one with no deliveries left needs no more
+            // reads. Then the next version.
             for epoch_id in std::iter::once(epoch).chain(epochs.iter()) {
                 if !read.contains_key(epoch_id) {
                     let query = epoch_deliveries_query(address, epoch_id, None)?;
                     let (found, _) = self.read_rows(db, tx, &skipped, query).await?;
                     read.insert(epoch_id.clone(), found);
                 }
-                // A version with no deliveries left needs no more reads.
                 if epoch_id == epoch && read[epoch_id].is_empty() {
                     break;
                 }
@@ -357,13 +364,40 @@ impl E2eeClient {
             if read[epoch].is_empty() {
                 continue;
             }
-            let mut ledger = whole.clone();
-            ledger.deliveries = epochs
+            let mut first = whole.clone();
+            first.deliveries = epochs
                 .iter()
                 .flat_map(|epoch_id| read[epoch_id].iter().cloned())
                 .collect();
-            let ledger = ledger.for_epochs(epochs);
-            let mut deletable = compactable(&chain, &ledger, &directory, keys, depth)?.deletable;
+            let first = first.for_epochs(epochs);
+            let found = match compactable_narrow(&chain, &first, &[], &directory, keys, depth)? {
+                NarrowCompaction::Decided(found) => found,
+                NarrowCompaction::Further(further) => {
+                    // Members the next version leaves waiting: each one's
+                    // own deliveries of the space, in one indexed read per
+                    // member.
+                    let mut reads = Vec::with_capacity(further.accounts.len());
+                    for account in &further.accounts {
+                        let query = space_query(rows::SPACE_DELIVERIES, address)?.filter(eq(
+                            col("recipientAccountId"),
+                            lit(account_id_cell(account)?),
+                        ));
+                        let mut ledger =
+                            SpaceLedger::one_account(address.clone(), whole.through, account);
+                        (ledger.deliveries, _) = self
+                            .read_rows::<SpaceDelivery>(db, tx, &skipped, query)
+                            .await?;
+                        reads.push(ledger.for_epochs(further.epochs.clone()));
+                    }
+                    match compactable_narrow(&chain, &first, &reads, &directory, keys, depth)? {
+                        NarrowCompaction::Decided(found) => found,
+                        NarrowCompaction::Further(_) => {
+                            return Err(ProtocolError::InconsistentEvidence.into());
+                        }
+                    }
+                }
+            };
+            let mut deletable = found.deletable;
             if skipped_members.get() > 0 {
                 // Only a recipient's newer envelope counts then, never the
                 // absence of its member row.

@@ -557,6 +557,69 @@ fn compact_clears_versions_an_author_left_behind() {
     });
 }
 
+/// Contract: compacting a backlog reads, per transaction, the deliveries
+/// of the version it compacts and of the next one, however many versions
+/// lie above. Alice rotates eight times without a pass; her `compact` then
+/// deletes v0..v7 in eight transactions, each reading two versions of two
+/// deliveries: 32 delivery rows in all, where reading the whole run above
+/// each version would read 86. Bob, removed for v1 and back from v2, is
+/// read further alone (his own deliveries), and his v0 delivery still goes.
+///
+/// ```text
+/// v0 → bob, carol; bob removed; v1 → carol; bob back; v2..v8 → bob, carol
+/// alice compact ──8 transactions, each: read v(k), v(k+1)──► only v8 live
+/// ```
+#[test]
+fn compacting_a_backlog_reads_two_versions_per_transaction() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, "under v0");
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        for version in 1..=8 {
+            if version == 1 {
+                remove_member(&server, space, &bob.id());
+                pump(&server, &alice.db);
+            }
+            assert_eq!(
+                alice.rotate(&server, space),
+                if version == 1 { 1 } else { 2 }
+            );
+            if version == 1 {
+                add_member(&server, &alice, space, &bob.id());
+                pump(&server, &alice.db);
+            }
+        }
+        let both = ids(&[&bob, &carol]);
+        let mut backlog = vec![both.clone(); 9];
+        backlog[1] = ids(&[&carol]);
+        assert_eq!(live(&server, space), backlog);
+
+        alice.client.take_delivery_reads();
+        assert_eq!(
+            alice.compact(&server, space).unwrap(),
+            Compaction {
+                deleted: 15,
+                complete: true
+            }
+        );
+        let mut compacted = vec![BTreeSet::new(); 8];
+        compacted.push(both);
+        assert_eq!(live(&server, space), compacted);
+        // v0: 2 + 1 rows, and bob's own 8 deliveries; v1: 1 + 2; v2..v7:
+        // 2 + 2 each. Alice wrote every successor, so her own read is
+        // empty, as is every read of a compacted version.
+        let (rows, _, _) = alice.client.take_delivery_reads();
+        assert_eq!(rows, 3 + 8 + 3 + 6 * 4);
+    });
+}
+
 /// Contract: live deliveries stay proportional to members. After each of
 /// eight rotations of a four-member space and the author's pass, exactly
 /// the current version's three deliveries are live.
