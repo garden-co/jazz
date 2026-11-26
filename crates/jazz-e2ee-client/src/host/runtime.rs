@@ -1347,6 +1347,11 @@ impl Encryption {
                 })?;
                 json!({ "delivered": delivered })
             }
+            "keysCompact" => {
+                let space = self.space_address(&text("table")?, &text("id")?).await?;
+                let done = client.compact(db, &space).await.map_err(describe)?;
+                json!({ "deleted": done.deleted, "complete": done.complete })
+            }
             other => return Err(format!("unknown encryption operation `{other}`")),
         })
     }
@@ -1933,6 +1938,9 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         }
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
+        }
+        Report::CompactionFailed { space: at, reason } => {
+            json!({ "type": "compaction-failed", "space": space(at), "reason": reason })
         }
         Report::Withdrawn {
             table,

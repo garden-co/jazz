@@ -2640,8 +2640,26 @@ fn a_delivery_pass_replays_a_chain_that_advances_between_batches() {
         });
         assert_eq!(drive(&server, &dbs, pass).unwrap(), 1);
         assert_eq!(alice.client.delivery_chain_replays() - before, 2);
-        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
-        assert_eq!(count(&server, "__e2ee_space_deliveries"), 2);
+        let successors = all(&server, Query::from("__e2ee_space_successors")).unwrap();
+        assert_eq!(successors.len(), 1);
+        // Once the pass has nothing left to deliver, alice, who rotated,
+        // deletes Bob's root delivery: his v1 delivery is the only one live.
+        let deliveries = all(&server, Query::from("__e2ee_space_deliveries")).unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(
+            deliveries[0].cell("recipientAccountId"),
+            Some(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap()))
+        );
+        assert_eq!(
+            deliveries[0].cell("keyEpochId"),
+            successors[0].cell("epochId")
+        );
+        // The delete lost nothing: Bob, holding no key of the space yet,
+        // opens v1 from his delivery and the root's note through its history.
+        assert!(marks(&bob, space).is_empty());
+        let rows = read_notes(&server, &bob, space).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cell("body"), Some(text(SECRET)));
     });
 }
 

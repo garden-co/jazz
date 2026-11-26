@@ -142,6 +142,14 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// The compaction this device runs after a delivery pass over a space
+    /// whose current version it rotated to failed or was refused, with its
+    /// reason. Keys and deliveries are unaffected; the next pass tries again
+    /// unless the authority refused.
+    CompactionFailed {
+        space: DbSpaceAddress,
+        reason: String,
+    },
     /// A rotation the runtime tried before a write to `space`, which failed
     /// or was refused, with its reason. The write is sealed under the
     /// space's current version all the same (protocol §3.5), which a
@@ -517,6 +525,10 @@ pub(crate) struct KeyState {
     /// Spaces whose rotation by this device was refused while the client
     /// runs: no automatic rotation, and no evaluation of the mark.
     pub(crate) rotation_refused: BTreeSet<SpaceAddress>,
+    /// Spaces whose delivery compaction by this device was refused while
+    /// the client runs: the author's step after a pass stops compacting
+    /// them; an explicit call always attempts.
+    pub(crate) compaction_refused: BTreeSet<SpaceAddress>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
 }

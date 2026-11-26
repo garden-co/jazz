@@ -61,7 +61,9 @@ pub use account::{
 pub use client::{ClientConfig, E2eeClient};
 pub use error::ClientError;
 pub use keyless::KeylessHooks;
-pub use spaces::{MEMBER_LIMIT, SpaceKeyState, SpaceWatch, account_watch_queries, watch_queries};
+pub use spaces::{
+    Compaction, MEMBER_LIMIT, SpaceKeyState, SpaceWatch, account_watch_queries, watch_queries,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use spaces::{epoch_deliveries_query, successor_probe};
 pub use state::{MAX_REPORTS, Report};

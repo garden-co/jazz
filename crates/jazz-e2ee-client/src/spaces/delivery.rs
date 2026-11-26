@@ -235,7 +235,12 @@ impl E2eeClient {
             })
             .await;
             match outcome {
-                Ok(0) => return Ok(total),
+                Ok(0) => {
+                    // Nothing left to deliver: the rotation's author removes
+                    // what the version it replaced no longer needs.
+                    self.compact_after_pass(db, space, previous.as_ref()).await;
+                    return Ok(total);
+                }
                 Ok(written) => total += written,
                 Err(error) => return Err(self.forget_account_on(error)),
             }
