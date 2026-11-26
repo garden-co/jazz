@@ -2275,7 +2275,8 @@ So a client keeps:
 - every delivery of a **version a recovery rotation skipped**, including
   versions further inside the skipped range that a kept delivery would open:
   holders deliver a skipped version to any member without an envelope of that
-  exact version (§3.4), so the next pass would undo the delete;
+  exact version (§3.4), so a holder that learns of the delete would send it
+  again (§8);
 - the deliveries below a **link the compactor has not verified**, such as a
   broken history (§3.4): devices there may depend on older deliveries;
 - the deliveries of a member that holds nothing newer in the run, and of a
@@ -3341,22 +3342,44 @@ Limits:
   from a valid rotation, and it does not know skipped versions. Any member
   can also insert a junk delivery of a later version to a recipient (R17) and
   then delete that recipient's older one. A recipient with a working later
-  envelope loses nothing. One still waiting for a version receives it from
-  any holder's next pass, and devices keep the keys they hold. One whose only
-  later envelope is junk loses the older delivery its new devices could have
-  used: they stay `key-pending`, for older content too, until the next
-  rotation. Holders deliver a deleted skipped-version delivery again, and the
-  member can repeat the delete: a cost limit, like bad deliveries (§3.4).
-  The remedy is removing the member. Nothing here reveals a key.
+  envelope loses nothing. One still waiting for a version that was never
+  delivered to it receives it from a holder's pass, and devices keep the keys
+  they hold. One whose only later envelope is junk loses the older delivery
+  its new devices could have used: they stay `key-pending`, for older content
+  too, until the next rotation. A deleted skipped-version delivery returns
+  only when a holder delivers it again (below, "When a deleted delivery is
+  sent again"), and the member can repeat the delete: a cost limit, like bad
+  deliveries (§3.4). The remedy is removing the member. Nothing here reveals
+  a key.
 - **An updater can make current deliveries look superseded.** The server
   counts any successor row, valid or not. A member that may rotate can insert
   a junk successor naming the current version as `predecessor` and
-  `historyEpochId`, then delete a removed member's current delivery at once,
-  or a current member's after adding a junk delivery of the junk version to
-  it. Holders deliver a current member's deleted delivery again; a removed
-  member's is not restored, and with it goes the needs-rotation mark it was
-  evidence for (§3.5). Such an updater could already give any key to anyone,
-  or never rotate.
+  `historyEpochId`. After that, any member can delete a removed member's
+  current delivery, or a current member's once it has added a junk delivery
+  of the junk version to that member. Backend writes, which no policy or
+  delete rule checks, can delete any delivery directly.
+  - No delete gives anyone a key: a delivery is sealed to its recipient. For
+    a current member this is an availability limit only. A device of theirs
+    that does not hold the key stays `key-pending` until a member that holds
+    it delivers it again.
+  - A removed member's delivery is not restored, and with it can go the
+    needs-rotation mark it was evidence for (§3.5). We accept this. A member
+    that may rotate can already undermine rotation after a removal: by adding
+    the removed member again (whoever may rotate may write member rows), or
+    by publishing a rotation whose key it delivers to nobody else, so that
+    other devices do not hold the current version, do not check the mark and
+    keep writing under the version they hold. Compaction does not change who
+    can start this: it takes a member that may rotate, or a backend write.
+    Once the junk successor exists, any member can make the delete.
+- **When a deleted delivery is sent again.** A holder delivers it again only
+  once its client has learned of the delete, and today that is not automatic:
+  a read after the first in a serializable transaction does not drop rows
+  deleted on the server from the client's replica
+  ([#6399](https://github.com/garden-co/jazz/issues/6399)), so a delivery
+  pass can still count the recipient as holding the version. A client that
+  was watching the space when the delivery was deleted learns of it, as does
+  one that subscribes to the space's deliveries afterwards or starts with an
+  empty replica. Restarting with a replica stored on disk is not enough.
 - **Supported size.** The first release supports up to 1,000 members per
   space. Nothing enforces it (§3.8); beyond it, costs grow past what the
   first release is designed for, and members' apps are told

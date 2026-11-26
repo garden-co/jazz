@@ -221,8 +221,21 @@ ordinary rotations, or is no longer a member. The server enforces this: as long 
 is genuine, no member can delete the current delivery of anyone in the space, including their own.
 The server can't check that a delivered key actually works. A malicious member could send someone a
 broken newer delivery and delete the older one. That person's new devices then wait for keys until
-the next rotation, so remove such a member. A malicious member who is also allowed to rotate the
-space can get around the server's check on current deliveries too.
+the next rotation, so remove such a member.
+
+A malicious member who is allowed to rotate the space can also get around the server's check on
+current deliveries, by adding a broken key version. Your backend can delete any delivery directly.
+Deleting a delivery never gives anyone a key, because only its recipient can open it.
+
+- **For a current member**, the effect is on availability: a device that doesn't already have the
+  key waits for it. Another member who has the key can send it again, but this doesn't reliably
+  happen yet, because their app first has to learn about the delete.
+  It does if it was watching the space when the delivery was deleted, or if it starts with no
+  local data. Restarting an app that keeps its local data on disk isn't enough.
+- **For a removed member**, deleting their delivery can stop Jazz from noticing that the space
+  needs rotating. Someone who is allowed to rotate could already get in the way of that, by adding
+  the removed member back, or by rotating without sending anyone else the new key. Only let people
+  you trust rotate a space.
 
 If automatic compaction fails, `onReport` receives `compaction-failed` with the space and the
 reason. Keys and deliveries still work. The next delivery pass tries again, unless the server
