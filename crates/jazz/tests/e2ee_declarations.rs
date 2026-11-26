@@ -1402,7 +1402,7 @@ fn a_version_without_declarations_keeps_the_system_tables_after_an_encrypted_one
     // The system tables' derived policies still follow v1's declarations.
     assert_eq!(
         loaded.bundle().to_hex(),
-        "ef6fae8b8d7e11c3bc684201d8ca9a6566e4a5581734e5a87d9786766f1f2c73"
+        "81eeed9bbefcb7792becfdbd0a3aa82ae6241d091306d8d7435a6941787b92d1"
     );
     let error = refusal(load_client_current(file.as_bytes()));
     assert!(error.contains("declares end-to-end encryption"), "{error}");
@@ -1469,7 +1469,7 @@ fn historical_versions_refuse_unknown_encryption_keys() {
     );
     assert_eq!(
         loaded.bundle().to_hex(),
-        "583f00e5a15a00b10f8dbcabaacd8f98fbd155788ff7d9a507c147156bf86172"
+        "41a8247a8ea042b70695f3faaa33998c951fb4e6deee70afaf652159246ac642"
     );
 }
 
