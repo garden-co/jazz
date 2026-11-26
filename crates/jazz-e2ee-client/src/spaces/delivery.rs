@@ -377,7 +377,10 @@ impl E2eeClient {
             }
             Err(error) => return Err(self.forget_account_on(error)),
         };
-        if kind == Rotation::Ordinary && !rest.is_empty() {
+        // The background pass delivers what the first transaction left and
+        // then runs the author's step, so it follows every ordinary
+        // rotation, including one that delivered to every member at once.
+        if kind == Rotation::Ordinary {
             self.shared
                 .member_watch
                 .borrow_mut()

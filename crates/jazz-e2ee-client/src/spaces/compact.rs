@@ -6,8 +6,8 @@
 //! Two moments compact, both online only:
 //!
 //! - **The author's step.** When a delivery pass over a space ends with
-//!   nothing left to deliver (after a rotation's background batches, and in
-//!   every later pass, including the one at start), the device of the
+//!   nothing left to deliver (the background pass after each rotation,
+//!   and every later pass, including the one at start), the device of the
 //!   account that wrote the current version's successor deletes what the
 //!   rule allows of the version that successor replaced. Nothing is tracked:
 //!   authorship comes from the chain, so an author that went offline
