@@ -845,12 +845,14 @@ const FIRST_RELEASE_FORMAT: &str = "jazz-e2ee-held-space-v1";
 /// release does: it reads a document of its format only, loads only the
 /// records present, writes one record per held key against the revision it
 /// read and, on a conflict, reads the document again, keeps its keys with
-/// the ones it holds and retries. Of the newer client it shares only the
-/// device, which both read from the store; it never sees the newer
-/// client's held keys.
+/// the ones it holds and retries. Like the client, it keeps the scope's
+/// incarnation from when it opened, so a save after a wipe is `Wiped`.
+/// Of the newer client it shares only the device, which both read from
+/// the store; it never sees the newer client's held keys.
 struct OlderRuntime {
     store: MemoryStore,
     scope: String,
+    incarnation: u64,
     name: String,
     registry: Registry,
     domain: AppDomain,
@@ -877,9 +879,11 @@ impl OlderRuntime {
             .into_iter()
             .find(|name| name.starts_with("held-"))
             .unwrap();
+        let incarnation = block_on(store.open_scope(&scope)).unwrap();
         let mut older = Self {
             store: store.clone(),
             scope,
+            incarnation,
             name,
             registry: Registry::builtin(),
             domain: AppDomain::new(
@@ -952,7 +956,7 @@ impl OlderRuntime {
     /// Writes one record per held key against the revision it read; on a
     /// conflict reads again, keeps the stored keys with its own and
     /// retries.
-    async fn save(&mut self) -> Result<(), String> {
+    async fn save(&mut self) -> Result<(), StoreError> {
         let mut staged = self.held.clone().unwrap();
         for _ in 0..3 {
             set_derives_held_keys(false);
@@ -963,11 +967,16 @@ impl OlderRuntime {
                 &mut OsRandom,
             );
             set_derives_held_keys(true);
-            let bytes = bytes.map_err(|error| error.to_string())?;
-            let incarnation = self.store.open_scope(&self.scope).await.unwrap();
+            let bytes = bytes.map_err(|error| StoreError::Failed(error.to_string()))?;
             match self
                 .store
-                .save(&self.scope, incarnation, &self.name, &bytes, self.revision)
+                .save(
+                    &self.scope,
+                    self.incarnation,
+                    &self.name,
+                    &bytes,
+                    self.revision,
+                )
                 .await
             {
                 Ok(revision) => {
@@ -977,18 +986,23 @@ impl OlderRuntime {
                 }
                 Err(StoreError::Conflict) => {
                     self.conflicts += 1;
-                    let (mut theirs, carried, removals, revision) =
-                        self.read().await?.ok_or("the document was deleted")?;
-                    theirs.keep(staged).map_err(|error| error.to_string())?;
+                    let (mut theirs, carried, removals, revision) = self
+                        .read()
+                        .await
+                        .map_err(StoreError::Failed)?
+                        .ok_or_else(|| StoreError::Failed("the document was deleted".into()))?;
+                    theirs
+                        .keep(staged)
+                        .map_err(|error| StoreError::Failed(error.to_string()))?;
                     staged = theirs;
                     self.carried = carried;
                     self.removals = removals;
                     self.revision = Some(revision);
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error),
             }
         }
-        Err("the save kept meeting another writer's".into())
+        Err(StoreError::Conflict)
     }
 }
 
@@ -1096,4 +1110,10 @@ fn an_older_and_a_newer_runtime_race_a_save_on_one_store() {
     drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
     assert_eq!(stored_depths(&store), [5]);
     reopened(&[0, 1, 2, 3, 4, 5]);
+
+    // Alice's private state is wiped: the older runtime's next save is
+    // refused as wiped, and it does not create the scope again.
+    block_on(store.delete(&older.scope)).unwrap();
+    assert!(matches!(block_on(older.save()), Err(StoreError::Wiped)));
+    assert!(store.scopes().is_empty());
 }
