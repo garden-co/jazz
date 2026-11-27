@@ -31,10 +31,17 @@
 //! Everything here is a pure function of one read: the chain, the member
 //! rows, the deliveries of `k` and of the versions above it in that run,
 //! and the public account histories of the members those deliveries name.
+//! A narrow read is enough for the same answer: the deliveries of `k` and
+//! of the first version of the run for every recipient, and the rest of the
+//! run only for the members that first version leaves waiting
+//! ([`compactable_narrow`]). Reading a long backlog then costs two versions
+//! per version compacted, not the whole run above it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::super::Accepted;
 use super::super::error::{ProtocolError, ProtocolResult};
+use super::super::records::space::SpaceDelivery;
 use super::chain::SpaceChain;
 use super::keys::SpaceKeys;
 use super::ledger::{AccountDirectory, SpaceLedger};
@@ -99,6 +106,28 @@ impl VersionCompaction {
     }
 }
 
+/// What [`compactable_narrow`] needs beyond a read of a version and the
+/// first version of its run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FurtherRead {
+    /// Members with a delivery of the version that hold no version the read
+    /// reached: read each one's deliveries of `epochs`.
+    pub accounts: BTreeSet<String>,
+    /// The versions of the run after its first, by epoch.
+    pub epochs: BTreeSet<String>,
+}
+
+/// What [`compactable_narrow`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NarrowCompaction {
+    /// The rule applied to every delivery of the version: the same answer
+    /// as [`compactable`] over a read of the whole run.
+    Decided(VersionCompaction),
+    /// The read does not settle these members: call again with their
+    /// deliveries of the rest of the run.
+    Further(FurtherRead),
+}
+
 /// The versions after `depth` whose envelopes can stand in for a delivery
 /// of `depth`: from `depth + 1` up, while each successor is ordinary and
 /// its key is held. Empty, with the reason, when nothing can.
@@ -152,6 +181,29 @@ pub fn compaction_epochs(
     keys: &SpaceKeys,
     depth: usize,
 ) -> ProtocolResult<BTreeSet<String>> {
+    epochs_up_to(chain, keys, depth, usize::MAX)
+}
+
+/// The epochs a narrow compaction of the version at `depth` reads for
+/// every recipient: that version and the first version of the ordinary run
+/// above it. Restrict a read with [`SpaceLedger::for_epochs`] to these and
+/// pass it to [`compactable_narrow`]. Only the version itself when nothing
+/// of it can be deleted.
+pub fn narrow_compaction_epochs(
+    chain: &SpaceChain,
+    keys: &SpaceKeys,
+    depth: usize,
+) -> ProtocolResult<BTreeSet<String>> {
+    epochs_up_to(chain, keys, depth, 1)
+}
+
+/// The version at `depth` and at most `limit` versions of its run.
+fn epochs_up_to(
+    chain: &SpaceChain,
+    keys: &SpaceKeys,
+    depth: usize,
+    limit: usize,
+) -> ProtocolResult<BTreeSet<String>> {
     keys.check_chain(chain)?;
     let mut epochs = BTreeSet::new();
     epochs.insert(
@@ -164,6 +216,7 @@ pub fn compaction_epochs(
     if let Ok(run) = ordinary_run(chain, keys, depth)? {
         epochs.extend(
             run.into_iter()
+                .take(limit)
                 .map(|at| chain.versions[at].epoch_id.clone()),
         );
     }
@@ -196,6 +249,50 @@ pub fn compactable(
     keys: &SpaceKeys,
     depth: usize,
 ) -> ProtocolResult<VersionCompaction> {
+    match decide(chain, ledger, &[], accounts, keys, depth, true)? {
+        NarrowCompaction::Decided(found) => Ok(found),
+        NarrowCompaction::Further(_) => Err(ProtocolError::InconsistentEvidence),
+    }
+}
+
+/// [`compactable`] over a narrow read: `first` covers, for every
+/// recipient, the epochs [`narrow_compaction_epochs`] names, with the same
+/// requirements as `ledger` there. When members of the version hold no
+/// envelope of the run's first version, the answer is
+/// [`NarrowCompaction::Further`]: read each named member's deliveries of
+/// the named epochs at the same cut into a ledger filtered for that member
+/// ([`SpaceLedger::one_account`], optionally restricted with
+/// [`SpaceLedger::for_epochs`]) and call again with them as `further`.
+/// The second answer is the one [`compactable`] gives over a read of the
+/// whole run; a `further` read that does not cover its member's deliveries
+/// of those epochs, or is not of the same cut, is
+/// [`ProtocolError::InconsistentEvidence`].
+///
+/// The caller's read set must hold every row read, `further` included, as
+/// for [`compactable`].
+pub fn compactable_narrow(
+    chain: &SpaceChain,
+    first: &SpaceLedger,
+    further: &[SpaceLedger],
+    accounts: &AccountDirectory<'_>,
+    keys: &SpaceKeys,
+    depth: usize,
+) -> ProtocolResult<NarrowCompaction> {
+    decide(chain, first, further, accounts, keys, depth, false)
+}
+
+/// The rule over `ledger`, which covers the version and the run's first
+/// version for every recipient (`whole_run`: every version of the run),
+/// and over `further`, each the rest of the run for one account.
+fn decide(
+    chain: &SpaceChain,
+    ledger: &SpaceLedger,
+    further: &[SpaceLedger],
+    accounts: &AccountDirectory<'_>,
+    keys: &SpaceKeys,
+    depth: usize,
+    whole_run: bool,
+) -> ProtocolResult<NarrowCompaction> {
     chain.check_read(ledger, Some(accounts))?;
     keys.check_chain(chain)?;
     if ledger.filtered_for().is_some() {
@@ -207,28 +304,63 @@ pub fn compactable(
         .epoch_id;
     let run = match ordinary_run(chain, keys, depth)? {
         Ok(run) => run,
-        Err(reason) => return Ok(VersionCompaction::kept(epoch_id, reason)),
+        Err(reason) => {
+            return Ok(NarrowCompaction::Decided(VersionCompaction::kept(
+                epoch_id, reason,
+            )));
+        }
     };
     ledger.require_epoch(epoch_id)?;
-    // Each version's own `accountEnvelope`, then its deliveries after the
-    // root's position, which acquisition skips (§3.3): (account, epoch).
-    let mut newer: Vec<(&str, &str)> = Vec::new();
-    for at in &run {
-        let version = &chain.versions[*at];
-        ledger.require_epoch(&version.epoch_id)?;
-        newer.push(version.writer(&chain.root.row));
+    // Deliveries after the root's position, which acquisition skips (§3.3),
+    // as (account, epoch).
+    let envelope = |delivery: &&Accepted<SpaceDelivery>| delivery.position > chain.root.position;
+    // Each version's own `accountEnvelope`, from the chain, then the
+    // deliveries the read holds of the run's versions.
+    let mut newer: Vec<(&str, &str)> = run
+        .iter()
+        .map(|at| chain.versions[*at].writer(&chain.root.row))
+        .collect();
+    let rest: BTreeSet<String> = run[1..]
+        .iter()
+        .map(|at| chain.versions[*at].epoch_id.clone())
+        .collect();
+    let mut whole = true;
+    for (index, at) in run.iter().enumerate() {
+        let version = &chain.versions[*at].epoch_id;
+        if index == 0 || whole_run {
+            ledger.require_epoch(version)?;
+        } else if ledger.require_epoch(version).is_err() {
+            whole = false;
+            continue;
+        }
         newer.extend(
             ledger
-                .deliveries_of(&version.epoch_id)
+                .deliveries_of(version)
                 .into_iter()
-                .filter(|delivery| delivery.position > chain.root.position)
-                .map(|delivery| {
-                    (
-                        delivery.row.recipient_account_id.as_str(),
-                        delivery.row.recipient_account_epoch_id.as_str(),
-                    )
-                }),
+                .filter(envelope)
+                .map(named),
         );
+    }
+    // The rest of the run for single members.
+    let mut read_for = BTreeSet::new();
+    for read in further {
+        chain.check_read(read, Some(accounts))?;
+        let account = read
+            .filtered_for()
+            .ok_or(ProtocolError::InconsistentEvidence)?;
+        if rest.iter().any(|epoch| !read.covers(account, epoch)) {
+            return Err(ProtocolError::InconsistentEvidence);
+        }
+        read_for.insert(account);
+        for epoch in &rest {
+            newer.extend(
+                read.deliveries_of(epoch)
+                    .into_iter()
+                    .filter(envelope)
+                    .filter(|delivery| delivery.row.recipient_account_id == account)
+                    .map(named),
+            );
+        }
     }
     let members = ledger.member_accounts();
     let mut out = VersionCompaction {
@@ -258,7 +390,31 @@ pub fn compactable(
             });
         }
     }
-    Ok(out)
+    if !whole {
+        // A member the read leaves waiting may hold a later version of the
+        // run: only its own deliveries of the rest decide.
+        let accounts: BTreeSet<String> = out
+            .waiting
+            .iter()
+            .filter(|account| !read_for.contains(account.as_str()))
+            .cloned()
+            .collect();
+        if !accounts.is_empty() {
+            return Ok(NarrowCompaction::Further(FurtherRead {
+                accounts,
+                epochs: rest,
+            }));
+        }
+    }
+    Ok(NarrowCompaction::Decided(out))
+}
+
+/// The account and account epoch a delivery names.
+fn named(delivery: &Accepted<SpaceDelivery>) -> (&str, &str) {
+    (
+        delivery.row.recipient_account_id.as_str(),
+        delivery.row.recipient_account_epoch_id.as_str(),
+    )
 }
 
 /// Condition 2 for one recipient; a member that cannot be evaluated, or
