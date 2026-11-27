@@ -279,6 +279,14 @@ pub fn schemas_are_compatible(left_json: String, right_json: String) -> js::Resu
     .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
 }
 
+/// The newest version of the policies Jazz derives for its system tables
+/// (`encryption.systemPolicies`): what `migrations create` moves an
+/// encrypted app to.
+#[napi(js_name = "latestSystemPolicies")]
+pub fn latest_system_policies() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_policies()
+}
+
 /// What the migration between two schemas in the engine's JSON form
 /// (`{ "tables": … }`) does, as `migrations create` decides it, as JSON:
 /// `{ createTables, dropTables, renameTables: [{ from, to }], migrate:

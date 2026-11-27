@@ -718,6 +718,13 @@ export type JsonValue =
   any
 
 /**
+ * The newest version of the policies Jazz derives for its system tables
+ * (`encryption.systemPolicies`): what `migrations create` moves an
+ * encrypted app to.
+ */
+export declare function latestSystemPolicies(): number
+
+/**
  * Read and check an app's `jazz.app.json` (`app`) and
  * `jazz.permissions.json` (`permissions`) as a backend does. Returns the
  * current schema hash and the bundle id the two files make.

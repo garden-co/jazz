@@ -259,7 +259,7 @@ describe("later versions of an encrypted app", () => {
     );
     expect(
       JSON.parse(await readFile(join(root, "migrations", "snapshots", sidecar), "utf8")),
-    ).toEqual({ tables: { messages: TEXT_ENTRY } });
+    ).toEqual({ tables: { messages: TEXT_ENTRY }, systemPolicies: expect.any(Number) });
 
     const files = await secondVersion(root, chat({ rooms: ", topic: s.string().optional()" }));
     const app = JSON.parse(files.app) as {

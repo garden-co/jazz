@@ -304,6 +304,74 @@ describe("createMigration", () => {
   });
 });
 
+describe("schema.ts system policies version", () => {
+  async function encryptedApp() {
+    const cwd = await tempDir();
+    await writeFile(join(cwd, "package.json"), '{"type":"module"}');
+    const writeSchema = (columns: string) =>
+      writeFile(
+        join(cwd, "schema.ts"),
+        `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted()${columns} }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+      );
+    await writeSchema("");
+    await createAppMigration({ cwd, name: "initial" });
+    await generateApp({ cwd });
+    return { cwd, appFile: join(cwd, "jazz.app.json"), writeSchema };
+  }
+
+  async function sidecars(cwd: string): Promise<string[]> {
+    const dir = join(cwd, "migrations", "snapshots");
+    return (await readdir(dir)).filter((file) => file.endsWith(".encryption.json")).sort();
+  }
+
+  async function latest(): Promise<number> {
+    const specifier = "jazz-napi";
+    return (
+      (await import(/* @vite-ignore */ specifier)) as { latestSystemPolicies(): number }
+    ).latestSystemPolicies();
+  }
+
+  it("records the newest version each time migrations create writes a version", async () => {
+    const { cwd, writeSchema } = await encryptedApp();
+    await writeSchema(", rank: s.int().optional()");
+    await createAppMigration({ cwd, name: "add-rank" });
+    const files = await sidecars(cwd);
+    expect(files).toHaveLength(2);
+    for (const file of files) {
+      const sidecar = JSON.parse(
+        await readFile(join(cwd, "migrations", "snapshots", file), "utf8"),
+      );
+      expect(sidecar.systemPolicies).toBe(await latest());
+    }
+  });
+
+  it("carries the recorded version into jazz.app.json, and refuses one it doesn't know", async () => {
+    const { cwd, appFile } = await encryptedApp();
+    // The first release's version is left out of the file.
+    expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toBeUndefined();
+    const [file] = await sidecars(cwd);
+    const path = join(cwd, "migrations", "snapshots", file!);
+    const later = (await latest()) + 1;
+    const sidecar = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...sidecar, systemPolicies: later }));
+    const { loadTsApp } = await import("./ts-project.js");
+    expect((await loadTsApp(cwd, { loadModule })).app.encryption).toEqual({
+      systemPolicies: later,
+    });
+    // Generated with this Jazz, the version is refused, never dropped.
+    await expect(generateApp({ cwd, force: true })).rejects.toThrow(
+      `unknown system policies version ${later}`,
+    );
+  });
+});
+
 describe("schema.ts encrypted enums", () => {
   async function encryptedEnumApp() {
     const cwd = await tempDir();

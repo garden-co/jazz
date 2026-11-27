@@ -159,7 +159,7 @@ export async function loadTsApp(
   const migrationsDir = join(dir, MIGRATIONS_DIR);
   if (existsSync(migrationsDir)) {
     const tooling = await migrationsTooling();
-    const { tables, history, migrations } = await tooling.loadMigrationHistory({
+    const { tables, history, migrations, systemPolicies } = await tooling.loadMigrationHistory({
       migrationsDir,
       currentTables: readable.tables as Parameters<
         Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
@@ -169,6 +169,8 @@ export async function loadTsApp(
     app.tables = tables;
     if (Object.keys(history).length > 0) app.history = history;
     if (migrations.length > 0) app.migrations = migrations;
+    // Left out at the first release's version, so its files stay byte for byte.
+    if (systemPolicies > 1) app.encryption = { ...app.encryption, systemPolicies };
   }
   if (readable.transforms && Object.keys(readable.transforms).length > 0)
     app.transforms = readable.transforms;

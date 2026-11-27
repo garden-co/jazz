@@ -24,6 +24,7 @@ async function jazzNapi(): Promise<{
   migrationDiff(fromJson: string, toJson: string): string;
   versionTables(engineSchemaJson: string): string;
   checkEncryptionMigration(fromJson: string, toJson: string): void;
+  latestSystemPolicies(): number;
 }> {
   // A specifier bundlers can't follow: this module is Node tooling only.
   const specifier = "jazz-napi";
@@ -785,8 +786,42 @@ function entriesFile(snapshotFile: string): string {
   return snapshotFile.replace(/\.json$/i, ".encryption.json");
 }
 
-export function encryptionEntriesText(entries: Record<string, unknown>): string {
-  return `${JSON.stringify({ tables: entries }, null, 2)}\n`;
+/**
+ * A `<snapshot>.encryption.json`'s text. `systemPolicies`, when given, records
+ * the version of the policies Jazz derives for its system tables that
+ * `migrations create` moved the app to (see {@link recordedSystemPolicies}).
+ */
+export function encryptionEntriesText(
+  entries: Record<string, unknown>,
+  systemPolicies?: number,
+): string {
+  const file =
+    systemPolicies === undefined ? { tables: entries } : { tables: entries, systemPolicies };
+  return `${JSON.stringify(file, null, 2)}\n`;
+}
+
+/**
+ * The app's `encryption.systemPolicies`: the newest version any
+ * `<snapshot>.encryption.json` records, 1 (the first release's) when none
+ * does. `migrations create` records the newest version Jazz has in the
+ * sidecar it writes, so the app moves only there, and never back.
+ */
+export async function recordedSystemPolicies(migrationsDir: string): Promise<number> {
+  const dir = join(migrationsDir, "snapshots");
+  let version = 1;
+  for (const file of await listDir(dir)) {
+    if (!file.toLowerCase().endsWith(".encryption.json")) continue;
+    const recorded = (
+      JSON.parse(await readFile(join(dir, file), "utf8")) as { systemPolicies?: unknown }
+    ).systemPolicies;
+    if (recorded === undefined) continue;
+    if (typeof recorded !== "number" || !Number.isInteger(recorded) || recorded < 1)
+      throw new Error(
+        `migrations/snapshots/${file}: \`systemPolicies\` must be a positive integer. It is written by \`jazz-tools migrations create\`; don't edit it.`,
+      );
+    version = Math.max(version, recorded);
+  }
+  return version;
 }
 
 /**
@@ -989,6 +1024,8 @@ export interface MigrationHistory {
   migrations: ReadableMigration[];
   /** The current schema's full hash. */
   current: string;
+  /** `jazz.app.json`'s `encryption.systemPolicies` ({@link recordedSystemPolicies}). */
+  systemPolicies: number;
 }
 
 /**
@@ -1020,7 +1057,9 @@ export async function loadMigrationHistory(options: {
     tables = withEntries(tables, currentEntries, currentShort);
     await checkSnapshotEncryption(currentSnapshot, previousEntries, tables, currentEntries);
   }
-  if (files.length === 0) return { tables, history: {}, migrations: [], current: current.hash };
+  const systemPolicies = await recordedSystemPolicies(options.migrationsDir);
+  if (files.length === 0)
+    return { tables, history: {}, migrations: [], current: current.hash, systemPolicies };
 
   const versions = new Map<string, Record<string, ReadableTable>>();
   versions.set(
@@ -1120,7 +1159,7 @@ export async function loadMigrationHistory(options: {
       ...(entry.migration.steps as Omit<ReadableMigration, "from" | "to">),
     });
   }
-  return { tables, history, migrations, current: current.hash };
+  return { tables, history, migrations, current: current.hash, systemPolicies };
 }
 
 // ============================================================================
@@ -1223,7 +1262,7 @@ export async function createMigration(options: {
     if (Object.keys(currentEntries).length > 0)
       await writeFile(
         join(migrationsDir, "snapshots", entriesFile(snapshotFile)),
-        encryptionEntriesText(currentEntries),
+        encryptionEntriesText(currentEntries, (await jazzNapi()).latestSystemPolicies()),
       );
     return `snapshots/${snapshotFile}`;
   };
