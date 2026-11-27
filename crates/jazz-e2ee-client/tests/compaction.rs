@@ -2,7 +2,9 @@
 //! the rotation's author removes the deliveries of the version it replaced
 //! once its delivery pass has nothing left to deliver, any member clears
 //! older versions with `compact`, and a member never loses a key it could
-//! obtain before. Every test runs on its own thread with a time limit.
+//! obtain before. Every test runs on system policies version 2, the first
+//! that lets members delete a superseded delivery, and on its own thread
+//! with a time limit.
 
 mod common;
 
@@ -18,13 +20,23 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::PolicyExpr;
 use jazz::tools::deployment::artifact::system_tables::{
-    MEMBERS, SPACE_DELIVERIES, SPACE_SUCCESSORS, SPACES, derive_e2ee_policies, with_e2ee_fragment,
+    COMPACTION_SYSTEM_POLICIES, MEMBERS, SPACE_DELIVERIES, SPACE_SUCCESSORS, SPACES,
+    derive_e2ee_policies, with_e2ee_fragment,
 };
 use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
 use jazz_e2ee_client::{
     AccountStatus, ClientError, Compaction, E2eeClient, MemoryStore, PendingApproval, PrivateStore,
     Report,
 };
+
+/// The app's encryption settings on the system policies version that lets
+/// members delete superseded deliveries: every test here runs on it.
+fn compacting() -> EncryptionSettings {
+    EncryptionSettings {
+        system_policies: COMPACTION_SYSTEM_POLICIES,
+        ..Default::default()
+    }
+}
 
 /// Runs `test` on its own thread; a hang fails after five minutes, saying so.
 fn within(test: impl FnOnce() + Send + 'static) {
@@ -49,7 +61,7 @@ struct Device {
 }
 
 fn device_on(server: &Db, who: AuthorSubject, store: Rc<dyn PrivateStore>, node: u8) -> Device {
-    let settings = EncryptionSettings::default();
+    let settings = compacting();
     let client = open_account(store, who, settings.clone(), None);
     let (db, link) = session(&client, server, who, &settings, node, None);
     Device {
@@ -326,7 +338,7 @@ fn new_device(server: &Db, first: &Device, node: u8) -> Device {
 #[test]
 fn the_issue_example_leaves_one_versions_deliveries_and_a_new_device_reads_everything() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let carol = active(&server, account(0xc0), 3);
         let alice = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
@@ -398,7 +410,7 @@ fn the_issue_example_leaves_one_versions_deliveries_and_a_new_device_reads_every
 #[test]
 fn an_author_offline_after_the_first_batch_compacts_on_its_next_start() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let store: Rc<dyn PrivateStore> = Rc::new(MemoryStore::new());
         let alice = device_on(&server, account(0xa1), store.clone(), 0xa1);
         assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
@@ -446,7 +458,7 @@ fn an_author_offline_after_the_first_batch_compacts_on_its_next_start() {
 #[test]
 fn two_devices_compacting_at_once_delete_each_delivery_once() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let first = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
         let carol = active(&server, account(0xc0), 3);
@@ -499,7 +511,7 @@ fn two_devices_compacting_at_once_delete_each_delivery_once() {
 #[test]
 fn compact_clears_versions_an_author_left_behind() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
         let carol = active(&server, account(0xc0), 3);
@@ -572,7 +584,7 @@ fn compact_clears_versions_an_author_left_behind() {
 #[test]
 fn compacting_a_backlog_reads_two_versions_per_transaction() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
         let carol = active(&server, account(0xc0), 3);
@@ -626,7 +638,7 @@ fn compacting_a_backlog_reads_two_versions_per_transaction() {
 #[test]
 fn rotations_leave_only_the_current_versions_deliveries_live() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let others: Vec<_> = (2..=4)
             .map(|seed| active(&server, account(seed), seed))
@@ -668,7 +680,7 @@ fn rotations_leave_only_the_current_versions_deliveries_live() {
 #[test]
 fn a_members_newest_delivery_and_the_current_versions_are_kept() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
         let carol = active(&server, account(0xc0), 3);
@@ -712,10 +724,12 @@ fn a_members_newest_delivery_and_the_current_versions_are_kept() {
     });
 }
 
-/// The secure schema with delivery deletes refused, as an authority
-/// without compaction refuses them.
+/// The secure schema with delivery deletes refused by a policy that allows
+/// nothing. It is not the literal `false`, which core refuses before any
+/// policy as under the first system policies, so the refusal is a policy
+/// denial.
 fn authority_refusing_delivery_deletes() -> Db {
-    let settings = EncryptionSettings::default();
+    let settings = compacting();
     let mut schema = with_e2ee_fragment(&app_schema());
     for (table, policies) in
         derive_e2ee_policies(&schema, &declarations().tables, &settings).unwrap()
@@ -727,7 +741,10 @@ fn authority_refusing_delivery_deletes() -> Db {
             SPACE_DELIVERIES,
         ))
         .unwrap();
-    deliveries.policies = deliveries.policies.clone().with_delete(PolicyExpr::False);
+    deliveries.policies = deliveries
+        .policies
+        .clone()
+        .with_delete(PolicyExpr::And(vec![PolicyExpr::False]));
     let server = block_on(Db::open(jazz::db::DbConfig::new(
         JazzSchema::new(&schema).unwrap(),
         identity(0),
@@ -813,7 +830,7 @@ fn without_reason(mut message: SyncMessage) -> SyncMessage {
 fn a_refusal_without_a_reason_is_remembered() {
     within(|| {
         let server = authority_refusing_delivery_deletes();
-        let settings = EncryptionSettings::default();
+        let settings = compacting();
         let who = account(0xa1);
         let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
         let (db, link, _) = session_with(
@@ -880,7 +897,7 @@ fn a_refusal_without_a_reason_is_remembered() {
 #[test]
 fn a_version_a_recovery_rotation_skipped_keeps_its_deliveries() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
         let carol = active(&server, account(0xc0), 3);
@@ -979,7 +996,7 @@ fn member_rows(db: &Db, space: uuid::Uuid) -> BTreeSet<String> {
 #[test]
 fn a_member_removed_unseen_gets_no_key_from_a_rotation_or_a_pass() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let bob = active(&server, account(0xb0), 2);
         let carol = active(&server, account(0xca), 3);
@@ -1000,7 +1017,7 @@ fn a_member_removed_unseen_gets_no_key_from_a_rotation_or_a_pass() {
         assert!(!live(&server, space)[1].contains(&bob.id()));
     });
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let space = new_project(&server, &alice);
         let (bobs, daves) = (account(0xb0), account(0xda));
@@ -1037,7 +1054,7 @@ fn a_member_removed_unseen_gets_no_key_from_a_rotation_or_a_pass() {
 #[test]
 fn a_rotation_that_delivers_to_everyone_at_once_compacts_on_the_next_sync() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 1);
         let space = new_project(&server, &alice);
         let mut members = BTreeSet::new();
@@ -1087,7 +1104,7 @@ fn a_rotation_that_delivers_to_everyone_at_once_compacts_on_the_next_sync() {
 #[test]
 fn a_rotation_that_leaves_a_rest_compacts_once_the_rest_is_sent() {
     within(|| {
-        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 0xa1);
         let space = new_project(&server, &alice);
         let mut members = BTreeSet::new();

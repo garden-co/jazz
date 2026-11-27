@@ -189,8 +189,12 @@ fn first_version_public() -> Schema {
 
 /// The server's or a client's config for the app whose encryption came
 /// with a later version: it ships both versions and the lens between them.
-fn late_config(node: NodeUuid, author: AuthorSubject) -> DbConfig {
-    let (first, second) = (first_version(), schema_with(&late_settings()));
+fn late_config(
+    node: NodeUuid,
+    author: AuthorSubject,
+    settings: &jazz::tools::public_schema::EncryptionSettings,
+) -> DbConfig {
+    let (first, second) = (first_version(), schema_with(settings));
     let lens = jazz::protocol::MigrationLens::new(first.version_id(), second.version_id(), vec![])
         .unwrap();
     DbConfig::new(second, DbIdentity { node, author }).with_migrations(vec![first], vec![lens])
@@ -200,6 +204,24 @@ fn late_settings() -> jazz::tools::public_schema::EncryptionSettings {
     jazz::tools::public_schema::EncryptionSettings {
         allow_account_reset: true,
         ..Default::default()
+    }
+}
+
+/// The settings of an app on system policies version 2, the first that
+/// lets members delete a superseded key delivery: what every compaction
+/// test here runs on.
+fn compacting() -> jazz::tools::public_schema::EncryptionSettings {
+    jazz::tools::public_schema::EncryptionSettings {
+        system_policies: system_tables::COMPACTION_SYSTEM_POLICIES,
+        ..Default::default()
+    }
+}
+
+/// [`late_settings`] on system policies version 2.
+fn late_compacting() -> jazz::tools::public_schema::EncryptionSettings {
+    jazz::tools::public_schema::EncryptionSettings {
+        system_policies: system_tables::COMPACTION_SYSTEM_POLICIES,
+        ..late_settings()
     }
 }
 
@@ -285,9 +307,15 @@ impl World {
     /// holds the version without the fragment and the lens into the one
     /// with it, so the system tables are stored under `name~hash`.
     fn late_fragment() -> Self {
+        Self::late_fragment_with(&late_settings())
+    }
+
+    /// [`World::late_fragment`] under the app-wide encryption `settings`.
+    fn late_fragment_with(settings: &jazz::tools::public_schema::EncryptionSettings) -> Self {
         let server = block_on(Db::open_history_complete(late_config(
             NodeUuid::from_bytes([0xee; 16]),
             AuthorSubject::SYSTEM,
+            settings,
         )))
         .unwrap();
         let world = Self::around(server, true);
@@ -306,6 +334,14 @@ impl World {
     /// pinned to, and the server's first schema stays its owner. Every
     /// write is then an upload from a replica.
     fn late_fragment_deployed() -> Self {
+        Self::late_fragment_deployed_with(&late_settings())
+    }
+
+    /// [`World::late_fragment_deployed`] under the app-wide encryption
+    /// `settings`.
+    fn late_fragment_deployed_with(
+        settings: &jazz::tools::public_schema::EncryptionSettings,
+    ) -> Self {
         use jazz::catalogue::CataloguePut;
         use jazz::tools::deployment::{DeploymentRequest, prepare_catalogue_change};
         use jazz::tools::public_schema::{SchemaHash, TablePolicies};
@@ -316,7 +352,7 @@ impl World {
             }
             schema
         };
-        let (first, second) = (first_version_public(), public_schema_with(&late_settings()));
+        let (first, second) = (first_version_public(), public_schema_with(settings));
         let (first_hash, second_hash) = (
             SchemaHash::compute(&structural(&first)),
             SchemaHash::compute(&structural(&second)),
@@ -335,7 +371,7 @@ impl World {
             .map(|(name, table)| (*name, table.policies.clone()))
             .collect();
         let declared = DeclaredEncryption {
-            settings: late_settings(),
+            settings: settings.clone(),
             versions: BTreeMap::from([(second_hash.to_string(), entries())]),
         };
         let (prepared, _) = prepare_encrypted_deployment(
@@ -559,7 +595,7 @@ impl World {
         self.next_node.set(node);
         let db = std::rc::Rc::new(
             block_on(Db::open(if self.late_fragment {
-                late_config(NodeUuid::from_bytes([node; 16]), who)
+                late_config(NodeUuid::from_bytes([node; 16]), who, &late_settings())
             } else {
                 DbConfig::new(
                     schema(),
@@ -3371,31 +3407,63 @@ fn only_superseded_deliveries_are_deleted(world: World, unit: Unit) {
     assert!(restore.message.contains("never restored"), "{restore:?}");
 }
 
+/// Under system policies version 1, the first release's, nobody deletes a
+/// delivery, even one its recipient has superseded: the derived DELETE
+/// rule is `false` and core refuses before any policy. Bob holds version 1,
+/// so version 2 would let carol delete his version 0 delivery.
+///
+/// ```text
+/// v0 ──ordinary──► v1        bob: v0, v1
+/// carol ──delete bob's v0──► ✗ never deleted (policies 1)
+/// ```
+///
+/// The same through a deployed bundle is in the client's mixed-version
+/// test, where a first-release session's delete is refused.
+#[test]
+fn superseded_deliveries_are_kept_under_the_first_policies() {
+    let world = World::new();
+    let mut space = world.space(&[alice(), bob(), carol()]);
+    let bobs = world.deliver(&space, 0, alice(), bob());
+    world.rotate(&mut space, 0);
+    world.deliver(&space, 1, alice(), bob());
+    for who in [carol(), alice(), bob()] {
+        let error = world
+            .delete_in(Unit::Alone, who, SPACE_DELIVERIES, bobs)
+            .expect_err("policies 1 keep every delivery");
+        assert!(error.contains("never deleted"), "{error}");
+    }
+    world.pump();
+    assert!(world.holds(SPACE_DELIVERIES, bobs));
+}
+
 #[test]
 fn only_superseded_deliveries_are_deleted_alone() {
-    only_superseded_deliveries_are_deleted(World::new(), Unit::Alone);
+    only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Alone);
 }
 
 #[test]
 fn only_superseded_deliveries_are_deleted_in_a_mergeable_transaction() {
-    only_superseded_deliveries_are_deleted(World::new(), Unit::Mergeable);
+    only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Mergeable);
 }
 
 #[test]
 fn only_superseded_deliveries_are_deleted_in_a_serializable_transaction() {
-    only_superseded_deliveries_are_deleted(World::new(), Unit::Serializable);
+    only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Serializable);
 }
 
 #[test]
 fn only_superseded_deliveries_are_deleted_over_sync_from_a_later_fragment() {
-    let world = World::late_fragment();
+    let world = World::late_fragment_with(&late_compacting());
     world.uploading.set(true);
     only_superseded_deliveries_are_deleted(world, Unit::Alone);
 }
 
 #[test]
 fn only_superseded_deliveries_are_deleted_over_sync_after_a_deployed_fragment() {
-    only_superseded_deliveries_are_deleted(World::late_fragment_deployed(), Unit::Alone);
+    only_superseded_deliveries_are_deleted(
+        World::late_fragment_deployed_with(&late_compacting()),
+        Unit::Alone,
+    );
 }
 
 /// A later version counts only through ordinary rotations: a recovery
@@ -3414,7 +3482,7 @@ fn only_superseded_deliveries_are_deleted_over_sync_after_a_deployed_fragment() 
 /// ```
 #[test]
 fn a_later_version_counts_only_through_ordinary_rotations() {
-    let world = World::new();
+    let world = World::with_settings(&compacting());
     let mut space = world.space(&[alice(), bob(), carol(), dave()]);
     let bobs = world.deliver(&space, 0, alice(), bob());
     let daves = world.deliver(&space, 0, alice(), dave());
@@ -3467,7 +3535,7 @@ fn a_later_version_counts_only_through_ordinary_rotations() {
 /// ```
 #[test]
 fn a_delete_counts_only_what_was_committed_before_it() {
-    let world = World::new();
+    let world = World::with_settings(&compacting());
     let mut space = world.space(&[alice(), bob()]);
     let bobs = world.deliver(&space, 0, alice(), bob());
     let in_one_unit = |inserts: &[(&str, RowUuid, Cells)]| -> Result<(), String> {
@@ -3543,7 +3611,7 @@ fn a_delete_counts_only_what_was_committed_before_it() {
 /// ```
 #[test]
 fn older_deliveries_go_after_newer_ones() {
-    let world = World::new();
+    let world = World::with_settings(&compacting());
     let mut space = world.space(&[alice(), bob()]);
     let mut bobs = vec![world.deliver(&space, 0, alice(), bob())];
     for version in 1..=6 {
@@ -3572,7 +3640,7 @@ fn the_recipient_check_costs_the_versions_it_walks() {
     use jazz::db::take_check_vm_steps_for_test as steps;
     const VERSIONS: usize = 1_000;
     const RECIPIENTS: usize = 100;
-    let world = World::new();
+    let world = World::with_settings(&compacting());
     // A version-by-version space of bob's, built by the system (which no
     // policy binds) to keep the test fast.
     let build = |versions: usize, recipients: usize| -> (Versions, Vec<RowUuid>) {

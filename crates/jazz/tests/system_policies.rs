@@ -11,8 +11,9 @@
 //! app (systemPolicies: 9) ── "upgrade the loader" / "upgrade the server"
 //! ```
 //!
-//! Version 2 here is the test fixture's: a member may delete a key delivery
-//! it sent. Core refuses that delete under version 1, before any policy.
+//! Version 2 lets a member delete a key delivery its recipient has
+//! superseded (delivery compaction). Core refuses that delete under
+//! version 1, before any policy.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +24,7 @@ use jazz::db::{
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::records::Value;
 use jazz::tools::deployment::artifact::system_tables::{
-    MEMBERS, SPACE_DELIVERIES, TEST_FIXTURE_SYSTEM_POLICIES, derive_e2ee_policies,
+    COMPACTION_SYSTEM_POLICIES, MEMBERS, SPACE_DELIVERIES, SPACE_SUCCESSORS, derive_e2ee_policies,
 };
 use jazz::tools::deployment::artifact::{LoadedApp, load};
 use jazz::tools::deployment::{
@@ -78,13 +79,13 @@ fn the_first_system_policies_version_keeps_the_first_release_bundle() {
 fn a_later_system_policies_version_changes_the_bundle_not_the_schema() {
     let first = app_at(serde_json::json!({})).unwrap();
     let later =
-        app_at(serde_json::json!({ "systemPolicies": TEST_FIXTURE_SYSTEM_POLICIES })).unwrap();
+        app_at(serde_json::json!({ "systemPolicies": COMPACTION_SYSTEM_POLICIES })).unwrap();
     assert_eq!(first.current_hash(), later.current_hash());
     assert_ne!(first.bundle(), later.bundle());
     let body = later.deployment_body(false);
     assert_eq!(
         body["encryption"]["settings"]["systemPolicies"],
-        TEST_FIXTURE_SYSTEM_POLICIES
+        COMPACTION_SYSTEM_POLICIES
     );
     assert!(
         first.deployment_body(false)["encryption"]["settings"]
@@ -150,7 +151,7 @@ fn pin(server: &Db, bundle: BundleId) -> Result<(), String> {
 fn both_system_policies_versions_stay_live_on_one_store() {
     let first = app_at(serde_json::json!({})).unwrap();
     let later =
-        app_at(serde_json::json!({ "systemPolicies": TEST_FIXTURE_SYSTEM_POLICIES })).unwrap();
+        app_at(serde_json::json!({ "systemPolicies": COMPACTION_SYSTEM_POLICIES })).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let server = block_on(Db::open_at(
         config(&first.deployment_request(false).schemas[0].1),
@@ -236,7 +237,7 @@ fn a_setting_the_decoders_do_not_know_is_refused() {
         #[serde(default)]
         mechanisms: Option<serde_json::Value>,
     }
-    let body = app_at(serde_json::json!({ "systemPolicies": TEST_FIXTURE_SYSTEM_POLICIES }))
+    let body = app_at(serde_json::json!({ "systemPolicies": COMPACTION_SYSTEM_POLICIES }))
         .unwrap()
         .deployment_body(false);
     let error =
@@ -286,62 +287,79 @@ fn delete(db: &Db, table: &str, row: RowUuid, who: AuthorSubject) -> Result<(), 
     .map_err(|error| error.message)
 }
 
-/// Alice and Bob are members of a space; Alice sent Bob a key delivery.
-/// Under the first version nobody deletes it: core refuses before any
-/// policy. Under the fixture's version Alice may, and Bob, who did not send
-/// it, is refused by the policy.
+/// Alice and Bob are members of a space at version k0; Alice rotated it to
+/// k1 (an ordinary rotation) and sent Bob both versions. Under the first
+/// version nobody deletes a delivery: core refuses before any policy. Under
+/// version 2 any member deletes Bob's superseded k0 delivery, and nobody
+/// deletes his current k1 one.
 ///
 /// ```text
-///                    alice (sender)        bob (member)
-/// version 1          ✗ never deleted       ✗ never deleted
-/// fixture version    ✓                     ✗ not allowed
+///                    bob's k0 (superseded)     bob's k1 (current)
+/// version 1          ✗ never deleted           ✗ never deleted
+/// version 2          ✓ by bob or alice         ✗ not allowed
 /// ```
 #[test]
 fn key_deliveries_are_deleted_only_under_a_version_that_allows_it() {
     let app = app_at(serde_json::json!({})).unwrap();
     let [alice, bob] = [0xa1, 0xb0].map(|byte| AuthorSubject::for_test_bytes([byte; 16]));
     let id = |who: AuthorSubject| Value::Uuid(who.account_id().unwrap().0);
-    for version in [1, TEST_FIXTURE_SYSTEM_POLICIES] {
+    for version in [1, COMPACTION_SYSTEM_POLICIES] {
         let db = block_on(Db::open_history_complete(config(&policed(&app, version)))).unwrap();
         let (scope, space) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let at = |mut cells: Cells| {
+            cells.insert("scopeId".to_owned(), Value::Uuid(scope));
+            cells.insert("identifier".to_owned(), Value::Uuid(space));
+            cells
+        };
         for who in [alice, bob] {
             insert(
                 &db,
                 MEMBERS,
-                Cells::from([
-                    ("scopeId".to_owned(), Value::Uuid(scope)),
-                    ("identifier".to_owned(), Value::Uuid(space)),
-                    ("accountId".to_owned(), id(who)),
-                ]),
+                at(Cells::from([("accountId".to_owned(), id(who))])),
             );
         }
-        let delivery = insert(
+        let [k0, k1] = [(); 2].map(|()| Value::Uuid(uuid::Uuid::new_v4()));
+        let random = || Value::Uuid(uuid::Uuid::new_v4());
+        insert(
             &db,
-            SPACE_DELIVERIES,
-            Cells::from([
-                ("scopeId".to_owned(), Value::Uuid(scope)),
-                ("identifier".to_owned(), Value::Uuid(space)),
-                ("keyEpochId".to_owned(), Value::Uuid(uuid::Uuid::new_v4())),
-                ("senderAccountId".to_owned(), id(alice)),
-                ("recipientAccountId".to_owned(), id(bob)),
-                (
-                    "recipientAccountEpochId".to_owned(),
-                    Value::Uuid(uuid::Uuid::new_v4()),
-                ),
-                ("envelope".to_owned(), Value::Bytes(vec![1])),
-            ]),
+            SPACE_SUCCESSORS,
+            at(Cells::from([
+                ("predecessor".to_owned(), k0.clone()),
+                ("historyEpochId".to_owned(), k0.clone()),
+                ("epochId".to_owned(), k1.clone()),
+                ("authorAccountId".to_owned(), id(alice)),
+                ("authorDeviceId".to_owned(), random()),
+                ("authorEpochId".to_owned(), random()),
+                ("verification".to_owned(), Value::Bytes(vec![1])),
+                ("history".to_owned(), Value::Bytes(vec![1])),
+                ("accountEnvelope".to_owned(), Value::Bytes(vec![1])),
+                ("signature".to_owned(), Value::Bytes(vec![1])),
+            ])),
         );
-        let by_bob = delete(&db, SPACE_DELIVERIES, delivery, bob);
-        let by_alice = delete(&db, SPACE_DELIVERIES, delivery, alice);
+        let [old, current] = [k0, k1].map(|epoch| {
+            insert(
+                &db,
+                SPACE_DELIVERIES,
+                at(Cells::from([
+                    ("keyEpochId".to_owned(), epoch),
+                    ("senderAccountId".to_owned(), id(alice)),
+                    ("recipientAccountId".to_owned(), id(bob)),
+                    ("recipientAccountEpochId".to_owned(), random()),
+                    ("envelope".to_owned(), Value::Bytes(vec![1])),
+                ])),
+            )
+        });
         if version == 1 {
-            for result in [by_bob, by_alice] {
-                let error = result.unwrap_err();
+            for (row, who) in [(old, alice), (old, bob), (current, alice), (current, bob)] {
+                let error = delete(&db, SPACE_DELIVERIES, row, who).unwrap_err();
                 assert!(error.contains("never deleted"), "{error}");
             }
         } else {
-            let error = by_bob.unwrap_err();
-            assert!(!error.contains("never deleted"), "{error}");
-            by_alice.unwrap();
+            for who in [alice, bob] {
+                let error = delete(&db, SPACE_DELIVERIES, current, who).unwrap_err();
+                assert!(!error.contains("never deleted"), "{error}");
+            }
+            delete(&db, SPACE_DELIVERIES, old, bob).unwrap();
         }
     }
 }

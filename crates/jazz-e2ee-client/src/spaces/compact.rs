@@ -32,6 +32,12 @@
 //! writes. A refusal by the authority (an older server, or a policy that
 //! does not allow it) stops the author's step for that space while the
 //! client runs; an explicit call always attempts.
+//!
+//! Only an app on system policies version 2 or later
+//! (`encryption.systemPolicies`) compacts: version 1's policies keep every
+//! delivery. On version 1 the author's step does nothing and reports
+//! nothing, and [`E2eeClient::compact`] returns
+//! [`ClientError::Unsupported`] without reading or writing anything.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +47,7 @@ use jazz::e2ee::SpaceAddress as DbSpaceAddress;
 use jazz::ids::RowUuid;
 use jazz::query::{OrderDirection, col, eq, lit};
 use jazz::tools::OpenTransactionId;
+use jazz::tools::deployment::artifact::system_tables::COMPACTION_SYSTEM_POLICIES;
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::error::RefusalCode;
 use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery};
@@ -112,12 +119,24 @@ impl E2eeClient {
     /// it is. A refusal by the authority is returned; it also stops the
     /// automatic compaction of the space after rotations while the client
     /// runs. Needs the authority.
+    ///
+    /// An app on system policies version 1 cannot compact: the call returns
+    /// [`ClientError::Unsupported`], naming the version it needs, and
+    /// touches nothing.
     pub async fn compact(
         &self,
         db: &Db,
         space: &DbSpaceAddress,
     ) -> Result<Compaction, ClientError> {
         self.ensure_open()?;
+        if !self.compaction_allowed() {
+            return Err(ClientError::Unsupported(format!(
+                "compacting key deliveries needs encryption.systemPolicies \
+                 {COMPACTION_SYSTEM_POLICIES}, but this app is on {}: move the app to it with \
+                 `migrations create`",
+                self.system_policies()
+            )));
+        }
         self.compact_with(db, &protocol_address(space)?, Target::All)
             .await
     }
@@ -136,7 +155,8 @@ impl E2eeClient {
         let Some(chain) = chain else {
             return;
         };
-        if !replaced_by(&chain.verified(), &self.shared.account_id)
+        if !self.compaction_allowed()
+            || !replaced_by(&chain.verified(), &self.shared.account_id)
             || self.shared.keys.borrow().compaction_refused.contains(space)
         {
             return;
@@ -154,7 +174,9 @@ impl E2eeClient {
     /// whether this account wrote the current successor. Failures are
     /// handled as after a pass.
     pub(super) async fn compact_after_rotation(&self, db: &Db, space: &SpaceAddress) {
-        if self.shared.keys.borrow().compaction_refused.contains(space) {
+        if !self.compaction_allowed()
+            || self.shared.keys.borrow().compaction_refused.contains(space)
+        {
             return;
         }
         if let Err(error) = self.compact_with(db, space, Target::Replaced).await {

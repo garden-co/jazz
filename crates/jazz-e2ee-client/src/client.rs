@@ -9,7 +9,9 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
-use jazz::tools::deployment::artifact::system_tables::system_tables_version;
+use jazz::tools::deployment::artifact::system_tables::{
+    COMPACTION_SYSTEM_POLICIES, system_tables_version,
+};
 use jazz_e2ee::RandomSource;
 use jazz_e2ee::agility::SecretKey;
 use jazz_e2ee::protocol::ProtocolError;
@@ -579,6 +581,18 @@ impl E2eeClient {
     /// settings).
     pub(crate) fn allow_account_reset(&self) -> bool {
         self.hooks.declarations.settings.allow_account_reset
+    }
+
+    /// The app's system policies version (its encryption settings'
+    /// `systemPolicies`).
+    pub(crate) fn system_policies(&self) -> u32 {
+        self.hooks.declarations.settings.system_policies
+    }
+
+    /// Whether the app's system policies let members delete a superseded
+    /// key delivery (version 2 and later), so this client compacts.
+    pub(crate) fn compaction_allowed(&self) -> bool {
+        self.system_policies() >= COMPACTION_SYSTEM_POLICIES
     }
 
     /// The hooks to open the account's database with

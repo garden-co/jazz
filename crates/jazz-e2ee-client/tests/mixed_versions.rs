@@ -1,24 +1,27 @@
 //! An app's backend upgrades while some of its users still run its first
 //! version. Alice's client is on the first release's system tables and
-//! system policies; Bob's is on the newest of both (here the test
-//! fixture's: a later table, a later optional `label` column on member
-//! rows, and a rule that lets a member delete a key delivery it sent). One
-//! server serves both bundles, each session pinned to its own.
+//! system policies; Bob's is on the newest of both: the test fixture's
+//! tables (a later table and a later optional `label` column on member
+//! rows) and system policies version 2, which lets a member delete a key
+//! delivery its recipient has superseded (delivery compaction). One server
+//! serves both bundles, each session pinned to its own.
 //!
 //! ```text
 //! alice (tables 1, policies 1) ──bundle A──┐
 //!                                          ├── one store
-//! bob   (tables N, policies N) ──bundle B──┘
+//! bob   (tables N, policies 2) ──bundle B──┘
 //!
 //! alice's room: alice ──key──► bob; both read and write
 //! bob's room (member rows labelled): bob ──key──► alice; both read and write
-//! bob deletes his delivery to alice: accepted, alice's replica drops it
-//! alice deletes her delivery to bob: refused, policies 1 never allow it
+//! bob rotates his room: his client deletes alice's old delivery; she reads on
+//! alice rotates hers: her client compacts nothing, compact() is unsupported,
+//!   and her own delete of the old delivery is refused (policies 1)
+//! bob compacts alice's room: his session's policies 2 allow it; both read on
 //! ```
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use common::*;
@@ -30,7 +33,7 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::deployment::artifact::json::{self, Json};
 use jazz::tools::deployment::artifact::system_tables::{
-    MEMBERS, SPACE_DELIVERIES, TEST_FIXTURE_SYSTEM_POLICIES, test_fixture_system_tables_version,
+    COMPACTION_SYSTEM_POLICIES, MEMBERS, SPACE_DELIVERIES, test_fixture_system_tables_version,
 };
 use jazz::tools::deployment::artifact::{
     LoadedApp, declared_history_version, load, load_app, load_client_encrypted,
@@ -42,7 +45,8 @@ use jazz::tools::{SchemaHash, TablePolicies};
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee_client::{
-    AccountStatus, ClientConfig, ClientError, E2eeClient, MemoryStore, SpaceKeyState,
+    AccountStatus, ClientConfig, ClientError, Compaction, E2eeClient, MemoryStore, Report,
+    SpaceKeyState, SpaceWatch,
 };
 
 const APP: &str = r#"{
@@ -102,7 +106,7 @@ fn later_app() -> String {
         (
             "encryption".into(),
             json::parse(
-                format!(r#"{{ "systemPolicies": {TEST_FIXTURE_SYSTEM_POLICIES} }}"#).as_bytes(),
+                format!(r#"{{ "systemPolicies": {COMPACTION_SYSTEM_POLICIES} }}"#).as_bytes(),
             )
             .unwrap(),
         ),
@@ -320,6 +324,43 @@ impl Device {
         .unwrap()
     }
 
+    /// Rotates `room` to a new version, returning how many deliveries the
+    /// rotation wrote.
+    fn rotate(&self, server: &Db, room: uuid::Uuid) -> usize {
+        drive(
+            server,
+            &[&self.db],
+            self.client.rotate(&self.db, &self.address(room)),
+        )
+        .unwrap()
+    }
+
+    /// The spaces this device watches, synced once.
+    fn watch(&self, server: &Db) -> SpaceWatch {
+        let mut watch = block_on(self.client.watch_spaces(&self.db)).unwrap();
+        self.sync(server, &mut watch);
+        watch
+    }
+
+    /// A sync of the watched spaces: the runtime's background work, which
+    /// after a rotation runs the author's step with no space in use.
+    fn sync(&self, server: &Db, watch: &mut SpaceWatch) {
+        drive(
+            server,
+            &[&self.db],
+            self.client.sync_spaces(&self.db, watch),
+        )
+        .unwrap();
+    }
+
+    fn compact(&self, server: &Db, room: uuid::Uuid) -> Result<Compaction, ClientError> {
+        drive(
+            server,
+            &[&self.db],
+            self.client.compact(&self.db, &self.address(room)),
+        )
+    }
+
     fn acquire(&self, server: &Db, room: uuid::Uuid) -> SpaceKeyState {
         drive(
             server,
@@ -329,15 +370,15 @@ impl Device {
         .unwrap()
     }
 
-    /// The delivery `from` sent `to` in `room`, as this device's replica
-    /// holds it after a read from the server covers it.
-    fn delivery(
+    /// The deliveries `from` sent `to` in `room`, one per version, as this
+    /// device's replica holds them after a read from the server covers them.
+    fn deliveries(
         &self,
         server: &Db,
         room: uuid::Uuid,
         from: &Device,
         to: &Device,
-    ) -> Option<RowUuid> {
+    ) -> BTreeSet<RowUuid> {
         let query = Query::from(SPACE_DELIVERIES)
             .filter(eq(col("identifier"), lit(Value::Uuid(room))))
             .filter(eq(col("senderAccountId"), lit(from.account())))
@@ -349,9 +390,11 @@ impl Device {
         .unwrap();
         pump(server, &self.db);
         drop(stream);
-        let rows = all(&self.db, query).unwrap();
-        assert!(rows.len() <= 1);
-        rows.first().map(|row| row.row_uuid())
+        all(&self.db, query)
+            .unwrap()
+            .iter()
+            .map(|row| row.row_uuid())
+            .collect()
     }
 }
 
@@ -369,8 +412,11 @@ fn deliveries_on(server: &Db, room: uuid::Uuid, from: &Device, to: &Device) -> u
 
 /// Alice on the first version and Bob on the newest share a room each way;
 /// Bob's labelled member rows and later table leave Alice's client
-/// working; a delete only the newest policies allow reaches Alice's replica
-/// cleanly, and the same delete under the first policies is refused.
+/// working. Delivery compaction runs only where system policies version 2
+/// govern: Bob's rotation compacts and Alice's replica drops the deleted
+/// delivery cleanly; Alice's client never compacts and her delete is
+/// refused; Bob, a member of Alice's room, compacts it under his own
+/// session's policies, and both keep reading.
 #[test]
 fn first_release_and_newest_clients_share_spaces() {
     let first_file = APP.to_owned();
@@ -421,26 +467,64 @@ fn first_release_and_newest_clients_share_spaces() {
     assert_eq!(alice.read(&server, his), both);
     assert_eq!(bob.read(&server, his), both);
 
-    // Bob deletes the delivery he sent Alice: the newest policies allow it.
-    let sent = bob
-        .delivery(&server, his, &bob, &alice)
-        .expect("bob's delivery");
-    assert!(alice.delivery(&server, his, &bob, &alice).is_some());
-    block_on(bob.db.delete(SPACE_DELIVERIES, sent, Default::default())).unwrap();
-    pump(&server, &bob.db);
-    pump(&server, &alice.db);
-    assert_eq!(deliveries_on(&server, his, &bob, &alice), 0);
-    assert_eq!(alice.delivery(&server, his, &bob, &alice), None);
-    assert_eq!(alice.read(&server, his), both, "alice keeps reading");
+    // Bob rotates his room. His client, on policies 2, deletes the
+    // delivery of the version he replaced once his pass has nothing left
+    // to deliver: Alice's replica drops it, and she opens the new version
+    // and keeps reading and writing.
+    let old = alice.deliveries(&server, his, &bob, &alice);
+    assert_eq!(old.len(), 1);
+    assert_eq!(bob.rotate(&server, his), 1);
+    assert_eq!(deliveries_on(&server, his, &bob, &alice), 2);
+    assert_eq!(bob.deliver(&server, &[&alice], his), 0);
+    assert_eq!(deliveries_on(&server, his, &bob, &alice), 1);
+    let new = alice.deliveries(&server, his, &bob, &alice);
+    assert_eq!(new.len(), 1);
+    assert!(new.is_disjoint(&old), "alice's replica dropped the old one");
+    assert_eq!(alice.acquire(&server, his), SpaceKeyState::Held);
+    alice.write(&server, his, "after bob's rotation");
+    let three = vec![
+        text("after bob's rotation"),
+        text("from alice"),
+        text("from bob"),
+    ];
+    assert_eq!(alice.read(&server, his), three);
+    assert_eq!(bob.read(&server, his), three);
 
-    // Alice deletes the delivery she sent Bob: the first policies never
-    // allow it, and the server keeps it.
-    let sent = alice
-        .delivery(&server, hers, &alice, &bob)
-        .expect("alice's delivery");
+    // Alice rotates her room. Her client, on policies 1, compacts nothing
+    // after the rotation or her pass and reports nothing; `compact` says
+    // it is unsupported and touches nothing.
+    let reports = observe_reports(&alice.client);
+    let old = alice.deliveries(&server, hers, &alice, &bob);
+    assert_eq!(old.len(), 1);
+    let mut watch = alice.watch(&server);
+    assert_eq!(alice.rotate(&server, hers), 1);
+    for _ in 0..2 {
+        alice.sync(&server, &mut watch);
+    }
+    assert_eq!(alice.deliver(&server, &[&bob], hers), 0);
+    assert_eq!(deliveries_on(&server, hers, &alice, &bob), 2);
+    let error = alice.compact(&server, hers).unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Unsupported(message)
+            if message.contains("systemPolicies 2") && message.contains("migrations create")),
+        "{error:?}"
+    );
+    assert_eq!(deliveries_on(&server, hers, &alice, &bob), 2);
+    assert!(
+        !reports
+            .borrow()
+            .iter()
+            .any(|report| matches!(report, Report::CompactionFailed { .. })),
+        "{:?}",
+        reports.borrow()
+    );
+
+    // Alice deletes the superseded delivery herself: the first policies
+    // never allow it, and the server keeps it.
+    let sent = *old.first().unwrap();
     block_on(alice.db.delete(SPACE_DELIVERIES, sent, Default::default())).unwrap();
     pump(&server, &alice.db);
-    assert_eq!(deliveries_on(&server, hers, &alice, &bob), 1);
+    assert_eq!(deliveries_on(&server, hers, &alice, &bob), 2);
     let refused = alice.db.take_upstream_rejections();
     assert!(
         refused
@@ -452,5 +536,19 @@ fn first_release_and_newest_clients_share_spaces() {
             .map(|rejection| &rejection.error.message)
             .collect::<Vec<_>>()
     );
+
+    // Bob, a member of Alice's room, compacts it: his session's policies 2
+    // allow the delete, and both keep reading.
+    assert_eq!(bob.acquire(&server, hers), SpaceKeyState::Held);
+    assert_eq!(
+        bob.compact(&server, hers).unwrap(),
+        Compaction {
+            deleted: 1,
+            complete: true
+        }
+    );
+    assert_eq!(deliveries_on(&server, hers, &alice, &bob), 1);
+    pump(&server, &alice.db);
     assert_eq!(bob.read(&server, hers), both);
+    assert_eq!(alice.read(&server, hers), both);
 }
