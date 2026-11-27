@@ -85,7 +85,7 @@ fn insert(db: &Db, table: &str, n: usize, who: &AuthorSubject, target: ExactWrit
         BTreeMap::from([("body".to_owned(), Value::String(format!("n{n}")))]),
         InsertOptions {
             row_id: Some(row(n)),
-            identity: WriteIdentity::Attribution(who.clone()),
+            identity: WriteIdentity::Attribution(*who),
             target,
             ..Default::default()
         },
@@ -116,11 +116,11 @@ struct Cost {
 fn read_cost(db: &Db, query: Query, reader: &AuthorSubject, opts: ReadOpts) -> Cost {
     let prepared = db.prepare_query(&query).unwrap();
     // Warm the statement cache once, then measure.
-    block_on(db.all_for_identity(&prepared, opts.clone(), reader.clone())).unwrap();
+    block_on(db.all_for_identity(&prepared, opts.clone(), *reader)).unwrap();
     db.set_slow_query_threshold(Some(Duration::ZERO));
     let _ = db.take_slow_queries();
     jazz::db::take_vm_steps_for_test();
-    let rows = block_on(db.all_for_identity(&prepared, opts, reader.clone()))
+    let rows = block_on(db.all_for_identity(&prepared, opts, *reader))
         .unwrap()
         .len();
     let steps = jazz::db::take_vm_steps_for_test();
@@ -331,7 +331,7 @@ fn a_branched_table_seeks_by_creator_within_a_branch() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_at(compile_schema(&schema), &dir.path().join("store.sqlite"));
     for n in 0..52 {
-        let who = if n < 2 { alice.clone() } else { person(n) };
+        let who = if n < 2 { alice } else { person(n) };
         insert(
             &db,
             "notes",

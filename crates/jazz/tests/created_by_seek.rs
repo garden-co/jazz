@@ -130,7 +130,7 @@ fn creator_account_checks_match_exactly_the_rows_each_account_wrote() {
                 BTreeMap::from([("body".to_owned(), Value::String(body.to_owned()))]),
                 InsertOptions {
                     row_id: Some(row(n)),
-                    identity: WriteIdentity::Attribution(writer.who.clone()),
+                    identity: WriteIdentity::Attribution(writer.who),
                     ..Default::default()
                 },
             ))
@@ -179,11 +179,10 @@ fn creator_account_checks_match_exactly_the_rows_each_account_wrote() {
         for (table, rows) in expected {
             let prepared = db.prepare_query(&Query::from(table)).unwrap();
             let read =
-                block_on(db.all_for_identity(&prepared, ReadOpts::default(), reader.who.clone()))
-                    .unwrap();
+                block_on(db.all_for_identity(&prepared, ReadOpts::default(), reader.who)).unwrap();
             assert_eq!(ids(&read), rows, "{table} read by {:?}", reader.who);
             // A subscription starts from the same rows.
-            let mut live = subscribe(db, table, Query::from(table), Some(reader.who.clone()));
+            let mut live = subscribe(db, table, Query::from(table), Some(reader.who));
             apply(&mut live);
             let seen: BTreeSet<RowUuid> = live.rows.iter().map(|(row, _)| *row).collect();
             assert_eq!(seen, rows, "{table} subscribed by {:?}", reader.who);
