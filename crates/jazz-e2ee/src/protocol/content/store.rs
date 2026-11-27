@@ -1746,6 +1746,138 @@ mod tests {
         assert_eq!(held_keys(&reopened), held_keys(&space));
     }
 
+    /// Rewrites the `history` link of the version at `depth` of `space` to
+    /// name `target`'s epoch and wrap `wrapped` under that version's key
+    /// (`[depth; 32]`, as [`Alice::chain`] writes it), with the built-in
+    /// key wrapper.
+    fn relink(
+        alice: &Alice,
+        space: &mut HeldSpace,
+        depth: usize,
+        target: usize,
+        wrapped: [u8; 32],
+        rng: &mut dyn RandomSource,
+    ) {
+        let suite = alice.registry.select(&MechanismConfig::default()).unwrap();
+        let epoch = space.epoch_at(target).unwrap().to_owned();
+        let successor = &mut space.successors[depth - 1];
+        successor.history_epoch_id = epoch;
+        let context = successor
+            .history_context(&space.application, &space.scope)
+            .unwrap();
+        successor.history = suite
+            .key_wrap
+            .wrap(&[depth as u8; 32], &context, &wrapped, rng)
+            .unwrap();
+    }
+
+    /// A derived key must pass its version's marker. Version 2's `history`
+    /// link opens, but to a key that is not version 1's. Alice holds key 2
+    /// only: after a reopen she holds key 2 and nothing below it.
+    #[test]
+    fn a_link_that_opens_to_a_wrong_key_derives_nothing() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let mut space = alice.chain(&[Link::Predecessor, Link::Predecessor], &mut rng);
+        relink(&alice, &mut space, 2, 1, [0xee; 32], &mut rng);
+        space.keys.retain(|&depth, _| depth == 2);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [2]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+    }
+
+    /// A derived key whose version's marker is of a mechanism the reader
+    /// does not route ends that walk, and is not a rejection. Version 1's
+    /// marker is of a mechanism only the wide registry routes; Alice holds
+    /// key 2 only. A runtime without it holds key 2 alone; with it, every
+    /// key returns.
+    #[test]
+    fn an_unrouted_marker_on_a_derived_key_ends_its_walk() {
+        let mut rng = cycling_random();
+        let mut alice = Alice::new(&mut rng);
+        alice.registry = wide_registry();
+        let wide = alice.owner();
+        let builtin = Registry::builtin();
+        let narrow = StoreOwner {
+            registry: &builtin,
+            ..wide
+        };
+        let mut full = alice.chain(&[Link::Predecessor, Link::Predecessor], &mut rng);
+        let context = full.successors[0]
+            .marker_context(&full.application, &full.scope)
+            .unwrap();
+        full.successors[0].verification = key_envelope::Sibling(UNROUTED)
+            .wrap(&[1; 32], &context, &[0; 32], &mut rng)
+            .unwrap();
+        let mut space = full.clone();
+        space.keys.retain(|&depth, _| depth == 2);
+        let bytes = wide.seal_stored_document(&space, &[], 0, &mut rng).unwrap();
+        let (partial, _) = reopen(&narrow, &bytes);
+        assert_eq!(held_keys(&partial), held_keys(&space));
+        let (reopened, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&full));
+    }
+
+    /// A `history` link derives only an earlier version's key. Version 2's
+    /// link names version 3 and wraps its key; version 4's link does not
+    /// open. Alice holds keys 2 and 4: after a reopen she holds those two
+    /// only, never key 3.
+    #[test]
+    fn a_link_to_a_later_version_derives_nothing() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let mut space = alice.chain(
+            &[
+                Link::Predecessor,
+                Link::Predecessor,
+                Link::Predecessor,
+                Link::Broken,
+            ],
+            &mut rng,
+        );
+        relink(&alice, &mut space, 2, 3, [3; 32], &mut rng);
+        space.keys.retain(|&depth, _| depth == 2 || depth == 4);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [2, 4]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(
+            reopened.keys.keys().copied().collect::<Vec<_>>(),
+            [2, 4],
+            "a link names version 3 from version 2"
+        );
+    }
+
+    /// A depth with a carried record keeps this device's own record, so
+    /// that a reader that opens both holds this device's key and mark, not
+    /// the carried one's. Alice's root, unpublished in a carried record,
+    /// is now published and derived from key 1: the document keeps her
+    /// record of it, and a reopen holds it as published.
+    #[test]
+    fn a_carried_depth_keeps_its_own_record() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let space = alice.chain(&[Link::Predecessor], &mut rng);
+        let mut unpublished = truncated(&space, 0);
+        unpublished.keys.get_mut(&0).unwrap().mark = KeyMark::Unpublished {
+            transaction: "alice's creation".into(),
+        };
+        let carried = owner.seal_key(&unpublished, 0, &mut rng).unwrap();
+        let bytes = owner
+            .seal_stored_document(&space, &[carried], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [0, 0, 1]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+    }
+
     /// Saving and reopening look up the version each recovery rotation's
     /// link names once, not by scanning the lineage per link. Every
     /// rotation of Alice's space after the first is a recovery rotation
