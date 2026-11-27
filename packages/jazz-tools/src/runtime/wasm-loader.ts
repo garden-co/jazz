@@ -43,8 +43,9 @@ function importWasmGlue(variant: WasmVariant): Promise<unknown> {
  */
 function admittedSealedWasmPackage(variant: WasmVariant): string | undefined {
   const packaged = nodePackagedWasm[variant];
-  const sealedWasmPackage = process.env[packaged.sealedEnv];
-  if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
+  // A bundler's `process` shim can claim a Node version and have no `env`.
+  const sealedWasmPackage = process.env?.[packaged.sealedEnv];
+  if (process.env?.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
     throw new Error(`sealed correctness consumer is missing its admitted ${packaged.label}`);
   return sealedWasmPackage;
 }

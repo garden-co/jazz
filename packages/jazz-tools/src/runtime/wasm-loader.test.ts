@@ -232,6 +232,21 @@ describe("the plain build under a bundler that names its binary (Metro)", () => 
   });
 });
 
+describe("a browser whose bundler shims `process`", () => {
+  it.each(["full", "plain"] as const)(
+    "loads the %s browser glue when the shim has a Node version and nothing else",
+    async (variant) => {
+      vi.stubGlobal("process", { versions: { node: "24.0.0" } });
+
+      await expect(loadWasmModule(undefined, variant)).resolves.toBeDefined();
+
+      const glue = variant === "plain" ? initializePlain : initialize;
+      expect(glue).toHaveBeenCalledTimes(1);
+      expect(glue).toHaveBeenCalledWith();
+    },
+  );
+});
+
 describe("a sealed correctness run in Node", () => {
   const realProcess = process;
   beforeEach(() => {
