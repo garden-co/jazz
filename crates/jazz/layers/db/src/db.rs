@@ -4790,7 +4790,8 @@ impl Store {
     /// the writer for one table at a time. An open and a store that is
     /// opened, read and ticked but never written keep the file. Until a
     /// table has its index, its creator checks read the same rows and scan.
-    /// A failed build leaves the index missing, for the next tick.
+    /// A build that fails is logged and given up until the store next opens,
+    /// admits a version or takes a deploy.
     async fn build_next_creator_index(&self) -> Result<(), Error> {
         if !self.creator_armed.get() {
             return Ok(());
@@ -4808,11 +4809,22 @@ impl Store {
             return Ok(());
         };
         let conn = self.conn.clone();
-        conn.db_scope("jazz_creator_index", async || {
-            execute_script(&self.conn, &ddl).await
-        })
-        .await?;
+        let built = conn
+            .db_scope("jazz_creator_index", async || {
+                execute_script(&self.conn, &ddl).await
+            })
+            .await;
+        // Built or not, the table leaves the queue: a build that fails (a
+        // storage quota, a name in the way) is not retried on every tick
+        // nor holds up the tables behind it. Its creator checks keep
+        // scanning, and the next open, admission or deploy tries again.
         self.creator_missing.borrow_mut().remove(&table);
+        if let Err(error) = built {
+            tracing::warn!(
+                table = %table,
+                "skipping the creator index of a table, which could not be built: {error}"
+            );
+        }
         Ok(())
     }
 

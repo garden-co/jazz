@@ -269,6 +269,26 @@ fn a_store_that_predates_the_creator_index_gets_it_on_a_tick_after_its_first_wri
     assert_eq!(schema_objects(&path), after);
 }
 
+/// `notes` and `logs`, readable by the account that created each row when
+/// `creator_policy`, else by everyone, and `plain`, readable by everyone.
+fn notes_logs_plain(creator_policy: bool) -> JazzSchema {
+    let policies = || {
+        if creator_policy {
+            read_and_allow_all_writes(own())
+        } else {
+            allow_all_policies()
+        }
+    };
+    let body = |name: &str| TableSchemaBuilder::new(name).column("body", ColumnType::Text);
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(body("notes").policies(policies()))
+            .table(body("logs").policies(policies()))
+            .table(body("plain").policies(allow_all_policies()))
+            .build(),
+    )
+}
+
 /// A store written before two of its tables had a creator policy: a write
 /// to a third, unrelated table builds no index, and each tick after it
 /// builds one table's. alice's reads of both tables return the same rows
@@ -282,23 +302,7 @@ fn a_store_that_predates_the_creator_index_gets_it_on_a_tick_after_its_first_wri
 #[test]
 fn a_write_builds_no_creator_index_and_each_tick_builds_one() {
     let alice = person(0);
-    let schema = |creator_policy: bool| {
-        let policies = || {
-            if creator_policy {
-                read_and_allow_all_writes(own())
-            } else {
-                allow_all_policies()
-            }
-        };
-        let body = |name: &str| TableSchemaBuilder::new(name).column("body", ColumnType::Text);
-        compile_schema(
-            &SchemaBuilder::new()
-                .table(body("notes").policies(policies()))
-                .table(body("logs").policies(policies()))
-                .table(body("plain").policies(allow_all_policies()))
-                .build(),
-        )
-    };
+    let schema = notes_logs_plain;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     {
@@ -562,6 +566,47 @@ fn a_failed_creator_refresh_holds_up_no_other_tick_work() {
         creator_indexes(&path),
         BTreeSet::from([creator_index("notes")])
     );
+}
+
+/// A creator index that cannot be built (here a table already holds its
+/// name; a storage quota would do the same) is logged and given up: the
+/// tick succeeds, the next table's index is still built, and creator
+/// checks on the first table read the same rows by scanning.
+///
+/// ```
+/// store (notes, logs; "logs__ix($createdBy)" taken) ──write, tick──► ok, logs skipped
+///                                                   ──tick─────────► ok, notes indexed
+/// ```
+#[test]
+fn a_creator_index_that_cannot_be_built_holds_up_nothing() {
+    let alice = person(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let db = open_at(notes_logs_plain(false), &path);
+        fill(&db, "notes", 20, &alice);
+        fill(&db, "logs", 20, &alice);
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            &format!("CREATE TABLE \"{}\" (x)", creator_index("logs")),
+            [],
+        )
+        .unwrap();
+    let db = open_at(notes_logs_plain(true), &path);
+    insert(&db, "plain", 100, &person(50), ExactWriteTarget::Root);
+    for _ in 0..3 {
+        block_on(db.tick()).unwrap();
+    }
+    assert_eq!(
+        creator_indexes(&path),
+        BTreeSet::from([creator_index("notes")])
+    );
+    for table in ["notes", "logs"] {
+        let cost = read_cost(&db, Query::from(table), &alice, ReadOpts::default());
+        assert_eq!(cost.rows, 2, "{table}");
+    }
 }
 
 /// Only tables whose rows a policy checks by creator get the index: the
