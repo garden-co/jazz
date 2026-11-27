@@ -167,6 +167,13 @@ enum Term {
     Large(LargeColumn),
     /// An enum column's cell ([`EnumColumn`]).
     Enum(EnumColumn),
+    /// `$createdBy.account`: the account looked up from the row's stored
+    /// creator code (`cell`), and that code (`code`). Equality with a bound
+    /// account seeks the codes first (see [`creator_seek`]).
+    Creator {
+        cell: String,
+        code: String,
+    },
     /// A bound value (literal, parameter, session or claim value): its
     /// placeholder and the value itself.
     Bound(String, Sql),
@@ -183,6 +190,7 @@ impl Term {
             Term::Sql(sql) | Term::Bound(sql, _) => Some(sql),
             Term::Large(column) => Some(&column.cell),
             Term::Enum(column) => Some(&column.cell),
+            Term::Creator { cell, .. } => Some(cell),
             Term::Missing | Term::NaN => None,
         }
     }
@@ -3870,6 +3878,22 @@ fn is_range(op: &CmpOp) -> bool {
     matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
 }
 
+/// `$createdBy.account` equal to a bound (non-null) account, as the
+/// creator codes interned for that account and then the rows that carry one
+/// of them. With an index on the stored code, a read seeks: it costs the
+/// rows it matches, not the rows the table holds. An account has one code
+/// per login identity; `IN` takes them all.
+///
+/// `+n` drops the key's integer affinity, which would otherwise stop SQLite
+/// using the index on the untyped stored column. The `IS NOT NULL` guard
+/// keeps the result true or false, as the `IS` comparison it replaces is,
+/// so `NOT` and `OR` around it read the same.
+fn creator_seek(code: &str, account: &str) -> String {
+    format!(
+        "({code} IS NOT NULL AND {code} IN (SELECT +n FROM _jazz_authors WHERE account = {account}))"
+    )
+}
+
 fn cmp_plain(op: &CmpOp, l: &str, r: &str) -> String {
     match op {
         CmpOp::Eq => format!("({l} IS {r})"),
@@ -3929,6 +3953,12 @@ impl Ctx<'_> {
     /// A column as an operand: a large-capable column compares by its cell.
     fn column_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
         let sql = column_sql(table, alias, column)?;
+        if column == "$createdBy.account" {
+            return Ok(Term::Creator {
+                cell: sql,
+                code: stored_sql(alias, "$createdBy"),
+            });
+        }
         Ok(self.large_term(table, sql, column))
     }
 
@@ -4093,6 +4123,12 @@ impl Ctx<'_> {
         }
         Ok(match (left, right) {
             (Term::Missing | Term::NaN, _) | (_, Term::Missing | Term::NaN) => "0".to_owned(),
+            (Term::Creator { code, .. }, Term::Bound(value, sql))
+            | (Term::Bound(value, sql), Term::Creator { code, .. })
+                if op == CmpOp::Eq && !matches!(sql, Sql::Null) =>
+            {
+                creator_seek(&code, &value)
+            }
             // A range in a schema whose order is not tag order compares
             // ranks.
             (Term::Enum(column), right @ Term::Bound(..))
