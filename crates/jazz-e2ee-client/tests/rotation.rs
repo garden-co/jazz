@@ -10,10 +10,12 @@ use jazz::e2ee::{EncryptionSettings, SpaceAddress};
 use jazz::ids::{AuthorSubject, NodeUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
-use jazz_e2ee::agility::MechanismAllowList;
 use jazz_e2ee::protocol::ProtocolError;
+use jazz_e2ee::protocol::account::build::LocalDevice;
 use jazz_e2ee::protocol::content::HeldSpace;
-use jazz_e2ee::protocol::content::store::{StoreOwner, decode_document};
+use jazz_e2ee::protocol::content::store::{
+    HeldKeyRecord, StoreOwner, decode_document, set_derives_held_keys,
+};
 use jazz_e2ee::protocol::domain::AppDomain;
 use jazz_e2ee::protocol::space::members::{DELIVERY_BATCH, holders};
 use jazz_e2ee::registry::Registry;
@@ -23,6 +25,7 @@ use jazz_e2ee_client::host::runtime::{Built, Encryption};
 use jazz_e2ee_client::testing::StoreWithSaveHook;
 use jazz_e2ee_client::{
     AccountStatus, ClientConfig, E2eeClient, MemoryStore, PrivateStore, Report, SpaceKeyState,
+    StoreError,
 };
 
 /// Alice's rotation reads all deliveries for the current epoch only.
@@ -833,63 +836,197 @@ fn a_member_who_joined_late_reads_the_root_version_offline_after_a_restart() {
     assert_eq!(rows[0].cell("body"), Some(text(SECRET)));
 }
 
-/// The held-key document a runtime that predates derivation writes for
-/// `space`: one record per held key, in the same format. A store owner
-/// whose registry routes no key wrapper opens no history link, so it keeps
-/// every record, as that runtime does.
-fn first_release_document(client: &E2eeClient, space: &HeldSpace, removals: u64) -> Vec<u8> {
-    let mut allowed = MechanismAllowList::default();
-    allowed.key_wrap.clear();
-    let registry = Registry::builtin().allowing(&allowed).unwrap();
-    let domain = AppDomain::new(
-        &app_id().as_object_id().uuid().to_string(),
-        Some(ENVIRONMENT),
-    )
-    .unwrap();
-    let device = client.device().unwrap();
-    StoreOwner {
-        registry: &registry,
-        domain: &domain,
-        account_id: client.account_id(),
-        device: &device,
-    }
-    .seal_stored_document(space, &[], removals, &mut OsRandom)
-    .unwrap()
+/// The format name of the held-key document the first release reads.
+const FIRST_RELEASE_FORMAT: &str = "jazz-e2ee-held-space-v1";
+
+/// A runtime that predates derived held keys, on Alice's private store
+/// beside the newer client (two tabs across a deploy). It keeps its own
+/// held space and the store revision it last read, and does what the first
+/// release does: it reads a document of its format only, loads only the
+/// records present, writes one record per held key against the revision it
+/// read and, on a conflict, reads the document again, keeps its keys with
+/// the ones it holds and retries. Of the newer client it shares only the
+/// device, which both read from the store; it never sees the newer
+/// client's held keys.
+struct OlderRuntime {
+    store: MemoryStore,
+    scope: String,
+    name: String,
+    registry: Registry,
+    domain: AppDomain,
+    account_id: String,
+    device: LocalDevice,
+    held: Option<HeldSpace>,
+    carried: Vec<HeldKeyRecord>,
+    removals: u64,
+    revision: Option<u64>,
+    /// Saves that met another writer's.
+    conflicts: usize,
 }
 
-/// Alice's newer runtime and an older one that writes one record per key
-/// share her private store (two tabs across a deploy). Each save that
-/// meets the other's reads it, merges and saves both, and either document
-/// opens with every key and no skipped record:
+/// What the older runtime read from the store: the held space, the
+/// records it could not open, the removal counter and the store revision.
+type OlderRead = (HeldSpace, Vec<HeldKeyRecord>, u64, u64);
+
+impl OlderRuntime {
+    /// Opens the store's one held-key document.
+    fn open(store: &MemoryStore, client: &E2eeClient) -> Self {
+        let scope = store.scopes().pop().unwrap();
+        let name = block_on(store.list(&scope))
+            .unwrap()
+            .into_iter()
+            .find(|name| name.starts_with("held-"))
+            .unwrap();
+        let mut older = Self {
+            store: store.clone(),
+            scope,
+            name,
+            registry: Registry::builtin(),
+            domain: AppDomain::new(
+                &app_id().as_object_id().uuid().to_string(),
+                Some(ENVIRONMENT),
+            )
+            .unwrap(),
+            account_id: client.account_id().to_owned(),
+            device: client.device().unwrap().clone(),
+            held: None,
+            carried: Vec::new(),
+            removals: 0,
+            revision: None,
+            conflicts: 0,
+        };
+        let (held, carried, removals, revision) = block_on(older.read()).unwrap().unwrap();
+        older.held = Some(held);
+        older.carried = carried;
+        older.removals = removals;
+        older.revision = Some(revision);
+        older
+    }
+
+    fn owner(&self) -> StoreOwner<'_> {
+        StoreOwner {
+            registry: &self.registry,
+            domain: &self.domain,
+            account_id: &self.account_id,
+            device: &self.device,
+        }
+    }
+
+    /// The depths it holds.
+    fn depths(&self) -> Vec<u64> {
+        self.held
+            .iter()
+            .flat_map(|held| held.held().map(|(depth, _)| depth as u64))
+            .collect()
+    }
+
+    /// Reads the stored document as the first release does. A document
+    /// of another format, or a record it skips, is an error here.
+    async fn read(&self) -> Result<Option<OlderRead>, String> {
+        let Some(stored) = self.store.load(&self.scope, &self.name).await.unwrap() else {
+            return Ok(None);
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&stored.bytes).map_err(|error| error.to_string())?;
+        if value["format"] != FIRST_RELEASE_FORMAT {
+            return Err(format!("unrecognised document: {}", value["format"]));
+        }
+        set_derives_held_keys(false);
+        let loaded = self.owner().load_stored_document(&stored.bytes);
+        set_derives_held_keys(true);
+        let loaded = loaded
+            .map_err(|error| error.to_string())?
+            .ok_or("undecodable document")?;
+        if !loaded.rejected.is_empty() {
+            return Err(format!("skipped records: {:?}", loaded.rejected));
+        }
+        let space = loaded.space.ok_or("no lineage")?;
+        Ok(Some((
+            space,
+            loaded.unsupported,
+            loaded.revision,
+            stored.revision,
+        )))
+    }
+
+    /// Writes one record per held key against the revision it read; on a
+    /// conflict reads again, keeps the stored keys with its own and
+    /// retries.
+    async fn save(&mut self) -> Result<(), String> {
+        let mut staged = self.held.clone().unwrap();
+        for _ in 0..3 {
+            set_derives_held_keys(false);
+            let bytes = self.owner().seal_stored_document(
+                &staged,
+                &self.carried,
+                self.removals,
+                &mut OsRandom,
+            );
+            set_derives_held_keys(true);
+            let bytes = bytes.map_err(|error| error.to_string())?;
+            let incarnation = self.store.open_scope(&self.scope).await.unwrap();
+            match self
+                .store
+                .save(&self.scope, incarnation, &self.name, &bytes, self.revision)
+                .await
+            {
+                Ok(revision) => {
+                    self.revision = Some(revision);
+                    self.held = Some(staged);
+                    return Ok(());
+                }
+                Err(StoreError::Conflict) => {
+                    self.conflicts += 1;
+                    let (mut theirs, carried, removals, revision) =
+                        self.read().await?.ok_or("the document was deleted")?;
+                    theirs.keep(staged).map_err(|error| error.to_string())?;
+                    staged = theirs;
+                    self.carried = carried;
+                    self.removals = removals;
+                    self.revision = Some(revision);
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Err("the save kept meeting another writer's".into())
+    }
+}
+
+/// Alice's newer runtime and an older one share her private store. The
+/// older runtime opens after the first rotation and holds key 1 only. Each
+/// save that meets the other's reads it, merges and saves, and every
+/// document opens in the newer runtime with every key:
 ///
 /// ```text
-/// older ──save one record per key──► store ◄──save (conflict)── newer
-///                                      newer: read, merge, save one record
-/// newer ──save one record──► store ◄──save (conflict)── older
-///                              older: read (key 4 only), merge, save all
+/// newer ──rotate to 3──► store [3]
+/// older ──save {1}, conflict, read [3]──► store [1, 3]
+///                       ◄──save 4, conflict── newer: read, merge, save [4]
+/// older ──save {1, 3}, conflict, read [4]──► store [1, 3, 4]
+/// newer ──rotate to 5, conflict, read, merge──► store [5]
 /// ```
+///
+/// The older runtime reaches key 4 only by reading the newer runtime's
+/// compact document, so a newer save it cannot read fails here.
 #[test]
 fn an_older_and_a_newer_runtime_race_a_save_on_one_store() {
     let settings = EncryptionSettings::default();
     let server = secure_authority_with(&settings, None);
     let alice = account(0xa1);
     let store = MemoryStore::new();
-    let racing: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
+    let racing: Rc<RefCell<Option<OlderRuntime>>> = Rc::default();
+    let raced: Rc<RefCell<Option<OlderRuntime>>> = Rc::default();
     let wrapped = StoreWithSaveHook::new(store.clone(), {
-        let (store, racing) = (store.clone(), racing.clone());
-        move |scope, doc, _, expected| {
-            let store = store.clone();
+        let (racing, raced) = (racing.clone(), raced.clone());
+        move |_, doc, _, _| {
             let older = doc
                 .starts_with("held-")
                 .then(|| racing.borrow_mut().take())
                 .flatten();
+            let raced = raced.clone();
             Box::pin(async move {
-                if let Some(older) = older {
-                    let incarnation = store.open_scope(scope).await.unwrap();
-                    store
-                        .save(scope, incarnation, doc, &older, expected)
-                        .await
-                        .unwrap();
+                if let Some(mut older) = older {
+                    older.save().await.unwrap();
+                    *raced.borrow_mut() = Some(older);
                 }
                 Ok(())
             })
@@ -914,24 +1051,6 @@ fn an_older_and_a_newer_runtime_race_a_save_on_one_store() {
     )
     .unwrap();
     let address = space_address(&db, space);
-    for _ in 0..3 {
-        drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
-    }
-    assert_eq!(stored_depths(&store), [3]);
-    let held = || {
-        client.with_held(|held| {
-            let [space] = held.spaces() else {
-                panic!("one space root is held");
-            };
-            space.clone()
-        })
-    };
-    let removals = || {
-        let name = format!("held-{}", held().root_id());
-        let scope = store.scopes().pop().unwrap();
-        let stored = block_on(store.load(&scope, &name)).unwrap().unwrap();
-        decode_document(&stored.bytes).unwrap().revision
-    };
     let reopened = |expected: &[u64]| {
         let reopened = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
         assert!(skipped(&reopened).is_empty());
@@ -944,26 +1063,36 @@ fn an_older_and_a_newer_runtime_race_a_save_on_one_store() {
         assert_eq!(depths, expected);
     };
 
-    // The older runtime saves first: the newer one's save of the fourth
-    // key meets it, reads all four records, and saves one.
-    *racing.borrow_mut() = Some(first_release_document(&client, &held(), removals()));
     drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
-    assert!(racing.borrow().is_none(), "the older runtime saved first");
+    let older = OlderRuntime::open(&store, &client);
+    assert_eq!(older.depths(), [1]);
+    for _ in 0..2 {
+        drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    }
+    assert_eq!(stored_depths(&store), [3]);
+
+    // The older runtime saves first, from a stale revision: it reads the
+    // newer document, holds key 3 beside its own and writes both. The
+    // newer runtime's save of the fourth key then meets that document.
+    *racing.borrow_mut() = Some(older);
+    drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    let mut older = raced.borrow_mut().take().expect("the older runtime saved");
+    assert_eq!(older.conflicts, 1);
+    assert_eq!(older.depths(), [1, 3]);
     assert_eq!(stored_depths(&store), [4]);
     reopened(&[0, 1, 2, 3, 4]);
 
-    // The older runtime saves after it: its save meets the newer document,
-    // whose one record it loads, and it writes one record per key it holds.
-    let scope = store.scopes().pop().unwrap();
-    let name = format!("held-{}", held().root_id());
-    let current = block_on(store.load(&scope, &name)).unwrap().unwrap();
-    let older = first_release_document(&client, &held(), removals());
-    let incarnation = block_on(store.open_scope(&scope)).unwrap();
-    block_on(store.save(&scope, incarnation, &name, &older, Some(current.revision))).unwrap();
-    assert_eq!(stored_depths(&store), [0, 1, 2, 3, 4]);
+    // The older runtime saves after it: its save meets the newer
+    // document, from which it loads key 4, and it writes every key it
+    // holds.
+    block_on(older.save()).unwrap();
+    assert_eq!(older.conflicts, 2);
+    assert_eq!(older.depths(), [1, 3, 4]);
+    assert_eq!(stored_depths(&store), [1, 3, 4]);
     reopened(&[0, 1, 2, 3, 4]);
 
-    // The newer runtime's next save leaves the derived records out again.
+    // The newer runtime's next save meets the older document and leaves
+    // the derived records out again.
     drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
     assert_eq!(stored_depths(&store), [5]);
     reopened(&[0, 1, 2, 3, 4, 5]);

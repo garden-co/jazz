@@ -877,14 +877,29 @@ fn derive_below(
 /// the load derives them. Tests turn it off to act as a runtime that
 /// predates derivation: it writes one record per held key and loads only
 /// the records present.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "conformance")))]
 fn derives_held_keys() -> bool {
     true
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "conformance"))]
 fn derives_held_keys() -> bool {
     DERIVES_HELD_KEYS.get()
+}
+
+/// For tests only: makes every [`StoreOwner`] on this thread act as a
+/// runtime that predates derived held keys (`false`), writing one record
+/// per held key and loading only the records present, or as this one
+/// (`true`, the default).
+#[doc(hidden)]
+#[cfg(any(test, feature = "conformance"))]
+pub fn set_derives_held_keys(derives: bool) {
+    DERIVES_HELD_KEYS.set(derives);
+}
+
+#[cfg(any(test, feature = "conformance"))]
+std::thread_local! {
+    static DERIVES_HELD_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 pub(super) fn verify_stored_signature(
@@ -909,7 +924,6 @@ std::thread_local! {
     static KEY_RECORDS_VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_RECORDS_SEALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_ENVELOPES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static DERIVES_HELD_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Lineage epochs compared or indexed to find a version's depth.
     pub(super) static EPOCHS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
