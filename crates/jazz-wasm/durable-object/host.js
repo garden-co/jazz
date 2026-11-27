@@ -324,7 +324,7 @@ export function jazzCoreClass(wasm) {
       this.core = null;
       this.sockets = new Map();
       this.flushTimer = undefined;
-      this.alarmSet = false;
+      this.alarmAt = undefined;
       this.handlers = new WeakMap();
       // Large values in the R2 bucket, if bound (see the top of this file).
       this.bucket = null;
@@ -778,17 +778,31 @@ export function jazzCoreClass(wasm) {
         const delay = core.wantsTick() ? 0 : core.nextChunkPullTickMs();
         if (delay !== undefined) this.flushTimer = setTimeout(() => this.flush(), delay);
       }
-      if (needsIdleTick && !this.alarmSet) {
-        this.alarmSet = true;
-        this.ctx.storage.setAlarm(Date.now() + wasm.DurableObjectCore.idleTickMs());
+      // One alarm serves both: the idle tick while sockets are open, and
+      // work the core has due later (a retried creator index step), which
+      // wakes even an object with no socket. The earlier one is kept.
+      let wakeAt;
+      if (needsIdleTick) wakeAt = Date.now() + wasm.DurableObjectCore.idleTickMs();
+      const dueIn = this.current() === core ? this.guard(() => core.nextTickMs()) : undefined;
+      if (dueIn !== undefined && dueIn > 0) {
+        wakeAt = Math.min(wakeAt ?? Infinity, Date.now() + dueIn);
+      }
+      if (wakeAt !== undefined && (this.alarmAt === undefined || wakeAt < this.alarmAt)) {
+        this.alarmAt = wakeAt;
+        this.ctx.storage.setAlarm(wakeAt);
       }
       if (this.current() === core) this.pumpBucket(core);
     }
 
-    /** The core's idle tick: time-based engine work, while sockets are open. */
+    /**
+     * The core's alarm: its idle tick while sockets are open, or work it
+     * had due later (see `flush`).
+     */
     async alarm() {
-      this.alarmSet = false;
-      if (this.current() !== null && this.sockets.size > 0) this.flush();
+      this.alarmAt = undefined;
+      const core = this.current();
+      if (core === null) return;
+      if (this.sockets.size > 0 || this.guard(() => core.wantsTick())) this.flush();
     }
   };
 }

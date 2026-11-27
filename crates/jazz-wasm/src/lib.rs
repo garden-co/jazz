@@ -610,6 +610,13 @@ impl WasmDbInner {
                 let _ = scheduler.call1(&JsValue::NULL, &JsValue::from_str("immediate"));
             }
         }));
+        let later = Rc::clone(&host);
+        *binding.hooks.schedule_tick_after.borrow_mut() = Some(Box::new(move |ms| {
+            let scheduler = later.tick_scheduler.borrow().clone();
+            if let Some(scheduler) = scheduler {
+                let _ = scheduler.call1(&JsValue::NULL, &JsValue::from_str(&format!("after:{ms}")));
+            }
+        }));
         let reporter = Rc::clone(&host);
         *binding.hooks.rejected.borrow_mut() =
             Some(Box::new(move |tx_id, error, serializable, claimed| {
@@ -1583,7 +1590,8 @@ impl WasmDb {
     }
 
     /// The host's tick callback: called with `"immediate"` whenever there
-    /// is sync work (a local write to upload, frames to apply).
+    /// is sync work (a local write to upload, frames to apply), and with
+    /// `"after:<ms>"` for work that comes due later.
     #[wasm_bindgen(js_name = setTickScheduler)]
     pub fn set_tick_scheduler(&self, callback: js_sys::Function) {
         if let Ok(inner) = self.open_inner() {

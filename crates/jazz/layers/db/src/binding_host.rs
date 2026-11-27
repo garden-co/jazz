@@ -767,6 +767,10 @@ pub struct Hooks {
     pub progress: Progress,
     /// Asks the host for a tick: there is sync work to send or apply.
     pub schedule_tick: RefCell<Option<Box<dyn Fn()>>>,
+    /// Asks the host for a tick after the given milliseconds: work comes
+    /// due then (a creator index step retried after a failure). A host
+    /// without it does that work at its next tick.
+    pub schedule_tick_after: RefCell<Option<Box<dyn Fn(u64)>>>,
     /// Told of an upload the authority refused that no wait claimed yet,
     /// whether it was a serializable transaction, and the write's claim
     /// if it has one: a wait the caller makes before the host delivers the
@@ -784,6 +788,13 @@ impl Hooks {
     pub fn schedule_tick(&self) {
         if let Some(schedule) = self.schedule_tick.borrow().as_ref() {
             schedule();
+        }
+    }
+
+    /// Ask the host for a tick after `ms` milliseconds.
+    pub fn schedule_tick_after(&self, ms: u64) {
+        if let Some(schedule) = self.schedule_tick_after.borrow().as_ref() {
+            schedule(ms);
         }
     }
 
@@ -1806,6 +1817,13 @@ impl Binding {
         }
         .await;
         self.hooks.progress.wake_all();
+        // Creator index work the tick left (one table's index per tick, or
+        // a failed step's retry): the host ticks for it, now or when due.
+        match self.db.creator_index_due_in_ms() {
+            Some(0) => self.hooks.schedule_tick(),
+            Some(ms) => self.hooks.schedule_tick_after(ms),
+            None => {}
+        }
         result?;
         requeued?;
         Ok(discarded?)

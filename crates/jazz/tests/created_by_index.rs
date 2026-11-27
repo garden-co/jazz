@@ -324,16 +324,20 @@ fn a_write_builds_no_creator_index_and_each_tick_builds_one() {
         "the write built an index"
     );
     assert_eq!(reads(&db), [2, 2]);
+    assert!(db.creator_index_pending());
 
     block_on(db.tick()).unwrap();
     assert_eq!(creator_indexes(&path).len(), 1, "a tick builds one table's");
     assert_eq!(reads(&db), [2, 2]);
+    assert!(db.creator_index_pending(), "one table is still missing");
 
     block_on(db.tick()).unwrap();
     assert_eq!(
         creator_indexes(&path),
         ["logs", "notes"].map(creator_index).into()
     );
+    // Nothing missing: an idle host is not asked for another tick.
+    assert_eq!(db.creator_index_due_in_ms(), None);
     assert_eq!(reads(&db), [2, 2]);
     for table in ["notes", "logs"] {
         let cost = read_cost(&db, Query::from(table), &alice, ReadOpts::default());
@@ -503,15 +507,16 @@ fn an_undecodable_catalogue_entry_fails_no_open_and_no_other_entrys_index() {
     }
 }
 
-/// A failed recomputation of the missing creator indexes fails the tick
-/// only once the rest of it ran: settled leaves of a large value still move
-/// to the chunk store. It backs off (one tick after a first failure,
-/// doubling after each further one), then a tick builds the index.
+/// A failed recomputation of the missing creator indexes does not fail
+/// the tick, and holds up none of its work: settled leaves of a large value
+/// still move to the chunk store. It is retried when its retry is due (a
+/// second after a first failure, doubling after each further one), and
+/// that tick builds the index.
 ///
 /// ```
-/// tick (creator refresh fails) ──► leaves moved, tick errs
-/// tick ─────────────────────────► backing off
-/// tick ─────────────────────────► index built
+/// T0     tick (creator refresh fails) ──► ok, leaves moved
+/// T0     tick ─────────────────────────► ok, backing off
+/// T0+1s  tick ─────────────────────────► index built
 /// ```
 #[test]
 fn a_failed_creator_refresh_holds_up_no_other_tick_work() {
@@ -551,29 +556,188 @@ fn a_failed_creator_refresh_holds_up_no_other_tick_work() {
     .unwrap();
     assert_eq!(std::fs::read_dir(&chunks).unwrap().count(), 0);
 
+    db.set_clock_for_test(Some(T0));
     jazz::db::fail_creator_refreshes_for_test(1);
-    let error = block_on(db.tick()).unwrap_err();
-    assert!(
-        error.to_string().contains("creator index refresh"),
-        "{error}"
-    );
+    // Logged, not returned: a client stops on a storage error from a tick.
+    block_on(db.tick()).unwrap();
     assert!(
         std::fs::read_dir(&chunks).unwrap().count() > 0,
         "no leaf moved"
     );
     assert!(creator_indexes(&path).is_empty());
-    // The failure backs off a tick: nothing wants one meanwhile.
+    // Retried when its retry is due, not at the next tick.
+    assert_eq!(db.creator_index_due_in_ms(), Some(1_000));
     assert!(!db.creator_index_pending());
     block_on(db.tick()).unwrap();
     assert!(creator_indexes(&path).is_empty());
-    assert!(db.creator_index_pending());
 
+    db.set_clock_for_test(Some(T0 + 1_000));
+    assert!(db.creator_index_pending());
     block_on(db.tick()).unwrap();
     assert_eq!(
         creator_indexes(&path),
         BTreeSet::from([creator_index("notes")])
     );
+    assert_eq!(db.creator_index_due_in_ms(), None);
+}
+
+/// A wall clock for the tests that step it (Unix ms).
+const T0: i64 = 1_800_000_000_000;
+
+/// A store that predates its creator indexes and is opened, read and
+/// ticked but never written has no creator work: a host that ticks on
+/// demand is never asked for a tick for it, and its file is kept.
+#[test]
+fn an_opened_store_that_is_not_written_has_no_creator_work() {
+    let alice = person(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let db = open_at(notes_logs_plain(false), &path);
+        fill(&db, "notes", 20, &alice);
+    }
+    let db = open_at(notes_logs_plain(true), &path);
+    assert_eq!(db.creator_index_due_in_ms(), None);
     assert!(!db.creator_index_pending());
+    read_cost(&db, Query::from("notes"), &alice, ReadOpts::default());
+    block_on(db.tick()).unwrap();
+    assert_eq!(db.creator_index_due_in_ms(), None);
+    assert!(creator_indexes(&path).is_empty());
+}
+
+/// Each creator step in a row that does not complete doubles the wait
+/// before the next (1s, 2s, ...), and one that completes resets it: a
+/// later failure waits the first interval again.
+///
+/// ```
+/// T0     tick: refresh ✗ ──► due in 1s
+/// T0+1s  tick: refresh ✗ ──► due in 2s
+/// T0+3s  tick ✓ notes indexed ──► due now
+/// T0+3s  tick fails early ──► due in 1s (reset), not 4s
+/// T0+4s  tick ✓ logs indexed ──► nothing due
+/// ```
+#[test]
+fn a_creator_step_backs_off_doubling_and_resets_once_one_completes() {
+    let alice = person(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let db = open_at(notes_logs_plain(false), &path);
+        fill(&db, "notes", 20, &alice);
+        fill(&db, "logs", 20, &alice);
+    }
+    let db = open_at(notes_logs_plain(true), &path);
+    db.set_clock_for_test(Some(T0));
+    insert(&db, "plain", 100, &person(50), ExactWriteTarget::Root);
+    jazz::db::fail_creator_refreshes_for_test(2);
+
+    block_on(db.tick()).unwrap();
+    assert_eq!(db.creator_index_due_in_ms(), Some(1_000));
+    db.set_clock_for_test(Some(T0 + 1_000));
+    block_on(db.tick()).unwrap();
+    assert_eq!(
+        db.creator_index_due_in_ms(),
+        Some(2_000),
+        "the wait doubles"
+    );
+    assert!(creator_indexes(&path).is_empty());
+
+    db.set_clock_for_test(Some(T0 + 3_000));
+    block_on(db.tick()).unwrap();
+    assert_eq!(creator_indexes(&path).len(), 1);
+    assert_eq!(db.creator_index_due_in_ms(), Some(0));
+
+    db.fail_next_ticks_for_test([jazz::db::ErrorCode::Storage]);
+    block_on(db.tick()).unwrap_err();
+    assert_eq!(
+        db.creator_index_due_in_ms(),
+        Some(1_000),
+        "a completed step resets the wait"
+    );
+    db.set_clock_for_test(Some(T0 + 4_000));
+    block_on(db.tick()).unwrap();
+    assert_eq!(
+        creator_indexes(&path),
+        ["logs", "notes"].map(creator_index).into()
+    );
+    assert_eq!(db.creator_index_due_in_ms(), None);
+}
+
+/// A client host ticks its binding only when the binding asks (the
+/// browser's and Node's tick scheduler): a store with two tables to index
+/// asks for the ticks that build both, with no tick from anything else.
+/// A failed step asks for a tick when its retry is due, not at once.
+///
+/// ```
+/// write ──tick ✗──► asks for a tick in 1s
+/// 1s later ──tick──► notes indexed, asks again ──tick──► logs indexed, asks nothing
+/// ```
+#[test]
+fn a_binding_asks_for_the_ticks_that_build_its_creator_indexes() {
+    use jazz::binding_host::Binding;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    let alice = person(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let db = open_at(notes_logs_plain(false), &path);
+        fill(&db, "notes", 20, &alice);
+        fill(&db, "logs", 20, &alice);
+    }
+    let identity = DbIdentity {
+        node: NodeUuid::from_bytes([7; 16]),
+        author: AuthorSubject::SYSTEM,
+    };
+    let binding = block_on(Binding::new(
+        open_at(notes_logs_plain(true), &path),
+        identity,
+        false,
+    ));
+    binding.db.set_clock_for_test(Some(T0));
+    let asked = Rc::new(Cell::new(false));
+    let later = Rc::new(RefCell::new(Vec::new()));
+    {
+        let asked = Rc::clone(&asked);
+        *binding.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || asked.set(true)));
+        let later = Rc::clone(&later);
+        *binding.hooks.schedule_tick_after.borrow_mut() =
+            Some(Box::new(move |ms| later.borrow_mut().push(ms)));
+    }
+    // The host ticks while the binding asks.
+    let host = || {
+        let mut ticks = 0;
+        while asked.replace(false) {
+            assert!(ticks < 8, "still asking after {ticks} ticks: it spins");
+            block_on(binding.tick()).unwrap();
+            ticks += 1;
+        }
+    };
+
+    insert(
+        &binding.db,
+        "plain",
+        100,
+        &person(50),
+        ExactWriteTarget::Root,
+    );
+    jazz::db::fail_creator_refreshes_for_test(1);
+    // The write's own request.
+    asked.set(true);
+    host();
+    assert!(creator_indexes(&path).is_empty());
+    assert_eq!(*later.borrow(), [1_000]);
+
+    // The host's timer fires.
+    binding.db.set_clock_for_test(Some(T0 + 1_000));
+    asked.set(true);
+    host();
+    assert_eq!(
+        creator_indexes(&path),
+        ["logs", "notes"].map(creator_index).into()
+    );
+    assert_eq!(*later.borrow(), [1_000]);
 }
 
 /// A creator index that cannot be built (here a table already holds its
@@ -653,6 +817,19 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
                 &["identity", "subject"],
             ))),
         )
+        .table(
+            body("update_checked")
+                .policies(allow_all_policies().with_update(Some(PolicyExpr::True), own())),
+        )
+        .table(body("moved_to").policies(allow_all_policies()))
+        .table(
+            TableSchemaBuilder::new("moved")
+                .fk_column("target", "moved_to")
+                .policies(allow_all_policies().with_update(
+                    Some(PolicyExpr::True),
+                    exists("moved_to", vec![outer_eq("id", "target"), own()]),
+                )),
+        )
         .table(body("parents").policies(allow_all_policies()))
         .table(
             TableSchemaBuilder::new("children")
@@ -666,13 +843,14 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let db = open_at(compile_schema(&schema), &path);
-    tick_until_indexed(&db, 6);
+    tick_until_indexed(&db, 7);
     assert_eq!(
         creator_indexes(&path),
         [
             "by_account",
             "by_record",
             "deleted_by_owner",
+            "moved_to",
             "not_by_account",
             "parents",
             "vetted"

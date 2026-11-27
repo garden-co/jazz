@@ -993,6 +993,17 @@ impl Host {
             self.tick_requested.store(false, Ordering::Release);
         }
     }
+
+    /// Ask for a tick after `ms` milliseconds (`"after:<ms>"`; the host
+    /// keeps the earliest such wake).
+    fn request_tick_after(&self, ms: u64) {
+        if let Some(scheduler) = self.tick_scheduler.borrow().as_ref() {
+            scheduler.call(
+                Ok(format!("after:{ms}")),
+                ThreadsafeFunctionCallMode::NonBlocking,
+            );
+        }
+    }
 }
 
 /// A bound database (or one of its schema views) and the Node hooks.
@@ -1034,6 +1045,9 @@ impl Inner {
         let scheduler = Rc::clone(&host);
         *binding.hooks.schedule_tick.borrow_mut() =
             Some(Box::new(move || scheduler.request_tick()));
+        let later = Rc::clone(&host);
+        *binding.hooks.schedule_tick_after.borrow_mut() =
+            Some(Box::new(move |ms| later.request_tick_after(ms)));
         let reporter = Rc::clone(&host);
         *binding.hooks.rejected.borrow_mut() =
             Some(Box::new(move |tx_id, error, serializable, _| {
@@ -2416,7 +2430,8 @@ impl NapiDb {
     }
 
     /// The host's tick callback: called with `"immediate"` whenever there
-    /// is sync work (a local write to upload, frames to apply).
+    /// is sync work (a local write to upload, frames to apply), and with
+    /// `"after:<ms>"` for work that comes due later.
     #[napi(
         js_name = "setTickScheduler",
         ts_args_type = "callback: ((err: Error | null, arg: string) => void)"

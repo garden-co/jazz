@@ -703,6 +703,10 @@ enum Decode {
 /// Large-value nodes one tick may reclaim.
 const RECLAIM_NODES_PER_TICK: usize = 256;
 
+/// The first and longest waits (ms) before a creator index step that did
+/// not complete is tried again ([`Store::claim_creator_step`]).
+const CREATOR_RETRY_MS: (i64, i64) = (1_000, 60_000);
+
 /// Leaves one tick may move to, or delete from, the chunk store.
 const CHUNK_STORE_NODES_PER_TICK: usize = 256;
 
@@ -2079,7 +2083,7 @@ impl Db {
                 creator_armed: Cell::new(false),
                 creator_stale: Cell::new(true),
                 creator_failures: Cell::new(0),
-                creator_retry_in: Cell::new(0),
+                creator_retry_at: Cell::new(None),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2576,10 +2580,23 @@ impl Db {
     /// when there is work ticks for this too, or an idle store never builds
     /// them.
     pub fn creator_index_pending(&self) -> bool {
-        self.inner.creator_index_pending()
+        self.creator_index_due_in_ms() == Some(0)
+    }
+
+    /// When a tick next has creator index work to do: `None` when it has
+    /// none, `Some(0)` when it is due now, else the milliseconds until a
+    /// failed step's retry is due. A host that ticks only on demand ticks
+    /// then (a timer, a Durable Object's alarm), so an idle store retries
+    /// when the retry is due and never sooner.
+    pub fn creator_index_due_in_ms(&self) -> Option<u64> {
+        self.inner.creator_index_due_in_ms()
     }
 
     pub async fn tick(&self) -> Result<(), Error> {
+        // A due creator step is claimed first: a tick that fails before it
+        // reaches the step backs it off as a failed step does, so a host
+        // that ticks while work is due does not retry the failure at once.
+        let claimed = self.inner.claim_creator_step();
         #[cfg(any(test, feature = "testing"))]
         if let Some(code) = {
             let _operation = self.write_operation().await;
@@ -2600,16 +2617,18 @@ impl Db {
                 .await?;
         }
         let pumped = self.pump_chunk_store().await;
-        // Last, and its failure returned only once the rest ran: a creator
-        // index is an optimisation, and must never hold up a tick's work.
-        let built = {
+        // Last, and never failing the tick: a creator index is an
+        // optimisation, so its failure is logged and retried later, and
+        // holds up no other work. A step that came due during this tick (a
+        // write it applied) runs too.
+        {
             let _operation = self.write_operation().await;
-            self.inner
-                .without_overlay()
-                .build_next_creator_index()
-                .await
-        };
-        pumped.and(built)
+            let inner = self.inner.without_overlay();
+            if claimed || inner.claim_creator_step() {
+                inner.build_next_creator_index().await;
+            }
+        }
+        pumped
     }
 
     /// Fetch the offloaded nodes reads wait on, move settled leaves to the
@@ -4792,6 +4811,46 @@ impl Store {
         Ok(())
     }
 
+    /// When a tick next has creator index work: `None` when there is none
+    /// (the store was not written since it opened, or nothing is missing
+    /// and nothing is due a recomputation), `Some(0)` when it is due now,
+    /// else the milliseconds until a failed step's retry.
+    fn creator_index_due_in_ms(&self) -> Option<u64> {
+        if !self.creator_armed.get()
+            || (!self.creator_stale.get() && self.creator_missing.borrow().is_empty())
+        {
+            return None;
+        }
+        let Some(at) = self.creator_retry_at.get() else {
+            return Some(0);
+        };
+        let wait = at.saturating_sub(self.now_ms());
+        // A clock set back past the longest wait: due now, not stuck.
+        Some(if wait > CREATOR_RETRY_MS.1 {
+            0
+        } else {
+            wait.max(0) as u64
+        })
+    }
+
+    /// Claim this tick's creator step if one is due: its retry is pushed
+    /// back (doubling with each claim in a row, up to
+    /// [`CREATOR_RETRY_MS`]) until [`Self::build_next_creator_index`]
+    /// completes it. A tick that fails before the step, or a step that
+    /// fails, leaves the retry pushed back.
+    fn claim_creator_step(&self) -> bool {
+        if self.creator_index_due_in_ms() != Some(0) {
+            return false;
+        }
+        let failures = self.creator_failures.get();
+        let (first, longest) = CREATOR_RETRY_MS;
+        let wait = first.saturating_mul(1 << failures.min(20)).min(longest);
+        self.creator_failures.set(failures.saturating_add(1));
+        self.creator_retry_at
+            .set(Some(self.now_ms().saturating_add(wait)));
+        true
+    }
+
     /// Build one missing creator-code index, in a scope of its own, once
     /// the store has been written since it opened (by a write, its
     /// creation, an admission or a deploy, which only mark the index
@@ -4802,40 +4861,31 @@ impl Store {
     /// table has its index, its creator checks read the same rows and scan.
     /// A build that fails is logged and given up until the store next opens,
     /// admits a version or takes a deploy.
-    /// Whether a tick would do creator index work now: the store was written
-    /// since it opened, the missing set is due a recomputation or holds a
-    /// table, and no failed recomputation is backing off.
-    fn creator_index_pending(&self) -> bool {
-        self.creator_armed.get()
-            && self.creator_retry_in.get() == 0
-            && (self.creator_stale.get() || !self.creator_missing.borrow().is_empty())
-    }
-
-    async fn build_next_creator_index(&self) -> Result<(), Error> {
-        if !self.creator_armed.get() {
-            return Ok(());
-        }
-        if self.creator_retry_in.get() > 0 {
-            self.creator_retry_in.set(self.creator_retry_in.get() - 1);
-            return Ok(());
-        }
+    ///
+    /// It runs as a claimed step ([`Self::claim_creator_step`]): it first
+    /// recomputes the missing set if that is stale. A failed recomputation
+    /// is logged and leaves the claim's retry in place; once it succeeds
+    /// the retry is cleared.
+    async fn build_next_creator_index(&self) {
         if self.creator_stale.get() {
             if let Err(error) = self.refresh_creator_indexes().await {
-                let failures = self.creator_failures.get().saturating_add(1);
-                self.creator_failures.set(failures);
-                self.creator_retry_in.set((1 << failures.min(10)) - 1);
-                return Err(error);
+                tracing::warn!(
+                    failures = self.creator_failures.get(),
+                    "could not find which creator indexes are missing; retrying later: {error}"
+                );
+                return;
             }
-            self.creator_failures.set(0);
             self.creator_stale.set(false);
         }
+        self.creator_failures.set(0);
+        self.creator_retry_at.set(None);
         let Some((table, ddl)) = self
             .creator_missing
             .borrow()
             .first_key_value()
             .map(|(table, ddl)| (table.clone(), ddl.clone()))
         else {
-            return Ok(());
+            return;
         };
         let conn = self.conn.clone();
         let built = conn
@@ -4854,7 +4904,6 @@ impl Store {
                 "skipping the creator index of a table, which could not be built: {error}"
             );
         }
-        Ok(())
     }
 
     async fn write_admission_steps(
@@ -10733,11 +10782,13 @@ struct Store {
     /// Whether `creator_missing` must be recomputed before a tick builds
     /// from it: the store opened, or admitted a version or deploy, since.
     creator_stale: Cell<bool>,
-    /// Failed recomputations of `creator_missing` in a row, and the ticks
-    /// left before the next try: each failure doubles the wait (up to 1,023
-    /// ticks), so a host that ticks while work is pending does not spin.
+    /// Creator steps claimed in a row without completing (see
+    /// [`Store::claim_creator_step`]), and when the next one is due (Unix
+    /// ms; `None`: now). Each such step doubles the wait, up to
+    /// [`CREATOR_RETRY_MS`], so a host that ticks while work is due does
+    /// not spin, and one that ticks on demand wakes when it is due.
     creator_failures: Cell<u32>,
-    creator_retry_in: Cell<u32>,
+    creator_retry_at: Cell<Option<i64>>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests
