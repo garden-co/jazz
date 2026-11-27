@@ -17,17 +17,28 @@ function fixture() {
   return root;
 }
 
-function writeWasm(root, profile = "release") {
-  const pkg = join(root, "crates/jazz-wasm/pkg");
+// One browser build's package: the full one, or the plain one without encryption.
+function writeWasmBuild(root, kind, profile = "release") {
+  const plain = kind === "wasm-plain";
+  const pkg = join(root, plain ? "crates/jazz-wasm/plain/pkg" : "crates/jazz-wasm/pkg");
   mkdirSync(pkg, { recursive: true });
-  const artifacts = wasmFiles.map((file) => {
+  const files = plain
+    ? wasmFiles.map((file) => file.replace("jazz_wasm", "jazz_wasm_plain"))
+    : wasmFiles;
+  const artifacts = files.map((file) => {
     writeFileSync(join(pkg, file), `bytes of ${file}`);
     return { file, sha256: createHash("sha256").update(`bytes of ${file}`).digest("hex") };
   });
   writeFileSync(
     join(pkg, ".jazz-artifact-manifest.json"),
-    JSON.stringify({ kind: "wasm", profile, nativeArtifactFingerprint: fingerprint, artifacts }),
+    JSON.stringify({ kind, profile, nativeArtifactFingerprint: fingerprint, artifacts }),
   );
+}
+
+// Both browser builds, as `jazz-wasm build` makes them.
+function writeWasm(root, profile = "release") {
+  writeWasmBuild(root, "wasm", profile);
+  writeWasmBuild(root, "wasm-plain", profile);
 }
 
 function writeNapi(root) {
@@ -48,7 +59,7 @@ function fakeBuild(root, calls, { status = 0 } = {}) {
   return (_command, args) => {
     const kind = args[1];
     calls.push(`${kind}:${args[2]}`);
-    if (status === 0) (kind === "wasm" ? writeWasm : writeNapi)(root);
+    if (status === 0) kind === "napi" ? writeNapi(root) : writeWasmBuild(root, kind);
     return { status };
   };
 }
@@ -60,11 +71,16 @@ test("a fresh checkout builds the host's WASM and NAPI inputs and stages them wi
   try {
     const calls = [];
     const steps = ensureNativeInputs(root, { env: {}, run: fakeBuild(root, calls), log: quiet });
-    assert.deepEqual(calls, ["wasm:release", "napi:release"]);
-    assert.deepEqual(steps, ["wasm", "napi", "stage:workspace"]);
+    assert.deepEqual(calls, ["wasm:release", "wasm-plain:release", "napi:release"]);
+    assert.deepEqual(steps, ["wasm", "wasm-plain", "napi", "stage:workspace"]);
     for (const kind of ["napi", "wasm"])
       assert.match(readFileSync(fingerprintFile(root, kind), "utf8"), new RegExp(fingerprint));
-    assert.deepEqual(missingNativeInputs(root), { wasm: false, napi: false, fingerprints: false });
+    assert.deepEqual(missingNativeInputs(root), {
+      wasm: false,
+      wasmPlain: false,
+      napi: false,
+      fingerprints: false,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -124,7 +140,12 @@ test("a CI release assembly counts as having every native input", () => {
       JSON.stringify({ kind: "napi", profile: "release", nativeArtifactFingerprint: fingerprint }),
     );
     for (const kind of ["napi", "wasm"]) writeFileSync(fingerprintFile(root, kind), "staged");
-    assert.deepEqual(missingNativeInputs(root), { wasm: false, napi: false, fingerprints: false });
+    assert.deepEqual(missingNativeInputs(root), {
+      wasm: false,
+      wasmPlain: false,
+      napi: false,
+      fingerprints: false,
+    });
     assert.deepEqual(
       ensureNativeInputs(root, {
         env: { CI: "true" },
@@ -148,7 +169,7 @@ test("CI never builds native inputs implicitly", () => {
           run: () => assert.fail("must not build"),
           log: quiet,
         }),
-      /missing native inputs in CI \(jazz-wasm package, jazz-napi binding, native fingerprints\)/,
+      /missing native inputs in CI \(jazz-wasm package, plain jazz-wasm package, jazz-napi binding, native fingerprints\)/,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -170,6 +191,24 @@ test("a failed native build stops before staging", () => {
     );
     assert.deepEqual(calls, ["wasm:release"]);
     assert.equal(existsSync(fingerprintFile(root, "napi")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a checkout with only the full WASM build builds the plain one before staging", () => {
+  const root = fixture();
+  try {
+    writeWasmBuild(root, "wasm");
+    writeNapi(root);
+    const calls = [];
+    const steps = ensureNativeInputs(root, { env: {}, run: fakeBuild(root, calls), log: quiet });
+    assert.deepEqual(calls, ["wasm-plain:release"]);
+    assert.deepEqual(steps, ["wasm-plain", "stage:workspace"]);
+    assert.match(
+      readFileSync(fingerprintFile(root, "wasm"), "utf8"),
+      /EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

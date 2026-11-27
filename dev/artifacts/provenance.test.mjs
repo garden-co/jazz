@@ -844,3 +844,39 @@ test("dirty-input path batches keep every path, in order, under the argument bud
   assert.deepEqual(pathBatches(["a-very-long-path"], 4), [["a-very-long-path"]]);
   assert.deepEqual(pathBatches([]), []);
 });
+
+test("the plain WASM build has its own sealed manifest, features and fingerprint", () => {
+  const root = fixture();
+  const plainDir = join(root, "crates/jazz-wasm/plain/pkg");
+  mkdirSync(plainDir, { recursive: true });
+  for (const file of [
+    "jazz_wasm_plain_bg.wasm",
+    "jazz_wasm_plain.js",
+    "jazz_wasm_plain.d.ts",
+    "jazz_wasm_plain_bg.wasm.d.ts",
+  ])
+    writeFileSync(join(plainDir, file), "current");
+  writeManifest(root, "wasm-plain", "fast");
+  assert.equal(manifestPath(root, "wasm-plain"), join(plainDir, ".jazz-artifact-manifest.json"));
+  const manifest = JSON.parse(readFileSync(manifestPath(root, "wasm-plain"), "utf8"));
+  assert.equal(manifest.kind, "wasm-plain");
+  assert.equal(manifest.target, "wasm32-unknown-unknown");
+  assert.equal(manifest.features, "console_error_panic_hook,transport-compression-ruzstd");
+  assert.deepEqual(
+    manifest.artifacts.map(({ file }) => file),
+    [
+      "jazz_wasm_plain.d.ts",
+      "jazz_wasm_plain.js",
+      "jazz_wasm_plain_bg.wasm",
+      "jazz_wasm_plain_bg.wasm.d.ts",
+    ],
+  );
+  assert.equal(verifyManifest(root, "wasm-plain", "fast"), null);
+  // Same sources, other features: a full binary never passes for a plain one.
+  assert.notEqual(
+    manifest.nativeArtifactFingerprint,
+    nativeArtifactFingerprint(root, "wasm", "fast"),
+  );
+  writeFileSync(join(plainDir, "jazz_wasm_plain.js"), "stale glue");
+  assert.match(verifyManifest(root, "wasm-plain", "fast"), /artifacts differs/);
+});

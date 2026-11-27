@@ -195,6 +195,7 @@ function releaseFixture() {
   for (const path of [
     "crates/jazz-napi/.native-artifacts/generation-test",
     "crates/jazz-wasm/pkg",
+    "crates/jazz-wasm/plain/pkg",
     "crates/jazz-napi/provenance",
     "packages/jazz-tools/src/runtime",
   ])
@@ -216,6 +217,28 @@ function writeWasmRelease(root, { artifacts = undefined } = {}) {
       profile: "release",
       nativeArtifactFingerprint: fingerprint,
       artifacts: artifacts ?? generated,
+    }),
+  );
+  writeWasmPlainRelease(root);
+}
+
+// The plain build (no end-to-end encryption) is staged beside the full one.
+const plainFingerprint = "c".repeat(64);
+const wasmPlainFiles = wasmFiles.map((file) => file.replace("jazz_wasm", "jazz_wasm_plain"));
+function writeWasmPlainRelease(root, { profile = "release" } = {}) {
+  const wasmDir = join(root, "crates/jazz-wasm/plain/pkg");
+  const artifacts = wasmPlainFiles.map((file) => {
+    const bytes = `expected ${file}`;
+    writeFileSync(join(wasmDir, file), bytes);
+    return { file, sha256: createHash("sha256").update(bytes).digest("hex") };
+  });
+  writeFileSync(
+    join(wasmDir, ".jazz-artifact-manifest.json"),
+    JSON.stringify({
+      kind: "wasm-plain",
+      profile,
+      nativeArtifactFingerprint: plainFingerprint,
+      artifacts,
     }),
   );
 }
@@ -627,6 +650,7 @@ test("profiling fingerprint staging requires explicit admission, matching hashes
   const wasmManifest = JSON.parse(readFileSync(wasmManifestPath, "utf8"));
   wasmManifest.profile = "profiling";
   writeFileSync(wasmManifestPath, JSON.stringify(wasmManifest));
+  writeWasmPlainRelease(root, { profile: "profiling" });
   const generation = join(root, "crates/jazz-napi/.native-artifacts/generation-profiling-test");
   mkdirSync(generation, { recursive: true });
   writeFileSync(
@@ -876,3 +900,60 @@ for (const [name, mutate, expected] of [
       rmSync(fixture.root, { recursive: true, force: true });
     }
   });
+
+test("fingerprint staging stages the plain build's expectation beside the full one", () => {
+  const root = releaseFixture();
+  try {
+    writeWasmRelease(root);
+    writeReleaseNapiManifest(root);
+    stageNativeFingerprints(root);
+    const staged = readFileSync(
+      join(root, "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"),
+      "utf8",
+    );
+    assert.match(
+      staged,
+      new RegExp(
+        `export const EXPECTED_WASM_ARTIFACT_FINGERPRINT =\\n  "${fingerprint}" as const;`,
+      ),
+    );
+    assert.match(
+      staged,
+      new RegExp(
+        `export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT =\\n  "${plainFingerprint}" as const;`,
+      ),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fingerprint staging refuses a missing, mislabelled or tampered plain build", () => {
+  const root = releaseFixture();
+  try {
+    writeWasmRelease(root);
+    writeReleaseNapiManifest(root);
+    const plainDir = join(root, "crates/jazz-wasm/plain/pkg");
+    const manifestPath = join(plainDir, ".jazz-artifact-manifest.json");
+    const manifest = readFileSync(manifestPath, "utf8");
+    rmSync(manifestPath);
+    assert.throws(
+      () => stageNativeFingerprints(root),
+      /plain jazz-wasm build manifest is missing[\s\S]*build:runtime/,
+    );
+    // The full build's manifest in the plain directory is not a plain build.
+    writeFileSync(manifestPath, manifest.replace('"wasm-plain"', '"wasm"'));
+    assert.throws(
+      () => stageNativeFingerprints(root),
+      /downloaded plain WASM manifest has the wrong kind\/profile/,
+    );
+    writeFileSync(manifestPath, manifest);
+    writeFileSync(join(plainDir, "jazz_wasm_plain_bg.wasm"), "tampered bytes");
+    assert.throws(
+      () => stageNativeFingerprints(root),
+      /downloaded plain WASM artifact hash mismatch: jazz_wasm_plain_bg.wasm/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

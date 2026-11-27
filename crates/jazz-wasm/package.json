@@ -19,6 +19,9 @@
     "pkg/jazz_wasm_bg.wasm",
     "pkg/jazz_wasm.js",
     "pkg/jazz_wasm.d.ts",
+    "plain/pkg/jazz_wasm_plain_bg.wasm",
+    "plain/pkg/jazz_wasm_plain.js",
+    "plain/pkg/jazz_wasm_plain.d.ts",
     "durable-object/index.js",
     "durable-object/index.d.ts",
     "durable-object/host.js",
@@ -39,6 +42,10 @@
       "types": "./pkg/jazz_wasm.d.ts",
       "default": "./pkg/jazz_wasm.js"
     },
+    "./plain": {
+      "types": "./plain/pkg/jazz_wasm_plain.d.ts",
+      "default": "./plain/pkg/jazz_wasm_plain.js"
+    },
     "./durable-object": {
       "types": "./durable-object/index.d.ts",
       "workerd": "./durable-object/index.js"
@@ -55,9 +62,9 @@
     "tag": "latest"
   },
   "scripts": {
-    "build": "node ../../dev/artifacts/build.mjs wasm release",
-    "build:fast": "node ../../dev/artifacts/build.mjs wasm fast",
-    "build:profiling": "node ../../dev/artifacts/build.mjs wasm profiling",
+    "build": "node ../../dev/artifacts/build.mjs wasm release && node ../../dev/artifacts/build.mjs wasm-plain release",
+    "build:fast": "node ../../dev/artifacts/build.mjs wasm fast && node ../../dev/artifacts/build.mjs wasm-plain fast",
+    "build:profiling": "node ../../dev/artifacts/build.mjs wasm profiling && node ../../dev/artifacts/build.mjs wasm-plain profiling",
     "test:durable-objects": "tests/durable-objects/run.sh",
     "build:durable-object": "node durable-object/build.mjs",
     "build:backend": "node backend/build.mjs",

@@ -27,6 +27,7 @@ import {
 } from "../gates/build-test-artifacts.mjs";
 import {
   assertNoBackendExports,
+  assertNoEncryptionExports,
   assertNoOmittedSqliteExtensions,
   stripSymbolHashesInFile,
 } from "./wasm-names.mjs";
@@ -34,29 +35,65 @@ import { wasmBuildEnvironment } from "./wasm-toolchain.mjs";
 import { nativeBuildCache } from "./native-build-cache.mjs";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
-const commands = {
-  wasm: {
-    fast: ["wasm-pack", ["build", "crates/jazz-wasm", "--target", "web", "--dev"]],
-    // Browser releases link the whole engine with fat LTO in one codegen unit.
-    // That removes duplicate generic instantiations across crates: about 28%
-    // smaller raw and 22% smaller gzip, with no measured read/write slowdown.
-    // jazz-wasm, the final crate, is built for size: its opt-level picks the
-    // whole LTO pipeline, which makes the bundle about 9% smaller gzip for
-    // IndexedDB reads up to 7% slower. Native release builds are unaffected.
-    release: [
-      "wasm-pack",
-      ["build", "crates/jazz-wasm", "--target", "web", "--release"],
-      [
-        "--config",
-        'profile.release.lto="fat"',
-        "--config",
-        "profile.release.codegen-units=1",
-        "--config",
-        'profile.release.package.jazz-wasm.opt-level="s"',
-      ],
+/**
+ * The two browser builds of jazz-wasm. `wasm` has the crate's default
+ * features, end-to-end encryption included; `wasm-plain` leaves encryption
+ * out, for apps whose schema declares none. Each is a separate package
+ * directory with its own file names and sealed manifest.
+ */
+export const wasmBuilds = {
+  wasm: { packageDir: "pkg", outName: "jazz_wasm", cargoFeatureArgs: [] },
+  "wasm-plain": {
+    packageDir: "plain/pkg",
+    outName: "jazz_wasm_plain",
+    cargoFeatureArgs: [
+      "--no-default-features",
+      "--features",
+      "console_error_panic_hook,transport-compression-ruzstd",
     ],
-    profiling: ["wasm-pack", ["build", "crates/jazz-wasm", "--target", "web", "--profiling"]],
   },
+};
+/** The files one complete package of the given build holds. */
+export const wasmPackageFilesFor = (kind = "wasm") => {
+  const { outName } = wasmBuilds[kind];
+  return [
+    `${outName}_bg.wasm`,
+    `${outName}_bg.wasm.d.ts`,
+    `${outName}.d.ts`,
+    `${outName}.js`,
+    "package.json",
+    ".jazz-artifact-manifest.json",
+  ];
+};
+// Browser releases link the whole engine with fat LTO in one codegen unit.
+// That removes duplicate generic instantiations across crates: about 28%
+// smaller raw and 22% smaller gzip, with no measured read/write slowdown.
+// jazz-wasm, the final crate, is built for size: its opt-level picks the
+// whole LTO pipeline, which makes the bundle about 9% smaller gzip for
+// IndexedDB reads up to 7% slower. Native release builds are unaffected.
+const wasmReleaseCargoArgs = [
+  "--config",
+  'profile.release.lto="fat"',
+  "--config",
+  "profile.release.codegen-units=1",
+  "--config",
+  'profile.release.package.jazz-wasm.opt-level="s"',
+];
+/** wasm-pack's command, its arguments and cargo's, for each profile of a browser build. */
+export const wasmBuildCommands = (kind) => {
+  const { outName, cargoFeatureArgs } = wasmBuilds[kind];
+  // The full build keeps wasm-pack's default name (the crate's).
+  const name = kind === "wasm" ? [] : ["--out-name", outName];
+  const pack = (flag) => ["build", "crates/jazz-wasm", "--target", "web", flag, ...name];
+  return {
+    fast: ["wasm-pack", pack("--dev"), cargoFeatureArgs],
+    release: ["wasm-pack", pack("--release"), [...cargoFeatureArgs, ...wasmReleaseCargoArgs]],
+    profiling: ["wasm-pack", pack("--profiling"), cargoFeatureArgs],
+  };
+};
+const commands = {
+  wasm: wasmBuildCommands("wasm"),
+  "wasm-plain": wasmBuildCommands("wasm-plain"),
   napi: {
     debug: ["pnpm", ["--dir", "crates/jazz-napi", "exec", "napi", "build", "--platform"]],
     release: [
@@ -83,23 +120,20 @@ const hostTarget = {
   "darwin-x64": "x86_64-apple-darwin",
   "darwin-arm64": "aarch64-apple-darwin",
 }[`${process.platform}-${process.arch}`];
-export const wasmPackageFiles = [
-  "jazz_wasm_bg.wasm",
-  "jazz_wasm_bg.wasm.d.ts",
-  "jazz_wasm.d.ts",
-  "jazz_wasm.js",
-  "package.json",
-  ".jazz-artifact-manifest.json",
-];
+export const wasmPackageFiles = wasmPackageFilesFor("wasm");
 const hash = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const journalPath = (dir) => join(dir, ".pkg-transaction.json");
 
-export function createWasmPackageStage(rootDir = root, profile = "release") {
-  const packageDir = join(rootDir, "crates", "jazz-wasm");
+export function createWasmPackageStage(rootDir = root, profile = "release", kind = "wasm") {
+  const crateDir = join(rootDir, "crates", "jazz-wasm");
+  // The stage sits beside the package it replaces, so publishing is a rename.
+  const packageDir = resolve(crateDir, wasmBuilds[kind].packageDir, "..");
+  mkdirSync(packageDir, { recursive: true });
   const path = mkdtempSync(join(packageDir, `.pkg-stage-${profile}-`));
-  return { path, outDir: basename(path) };
+  // wasm-pack resolves --out-dir against the crate.
+  return { path, outDir: relative(crateDir, path).replaceAll("\\", "/") };
 }
-export function assertCompleteWasmPackage(path) {
+export function assertCompleteWasmPackage(path, wasmPackageFiles = wasmPackageFilesFor("wasm")) {
   if (!existsSync(path) || !lstatSync(path).isDirectory() || lstatSync(path).isSymbolicLink())
     throw new Error(`WASM build package directory is not a real directory (${basename(path)})`);
   const invalid = wasmPackageFiles.filter((file) => {
@@ -127,9 +161,9 @@ function writeJournal(path, value) {
   writeFileSync(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600 });
   renameSync(temporary, path);
 }
-function matches(path, hashes) {
+function matches(path, hashes, files) {
   try {
-    const actual = assertCompleteWasmPackage(path);
+    const actual = assertCompleteWasmPackage(path, files);
     return Object.entries(hashes).every(([file, value]) => actual[file] === value);
   } catch {
     return false;
@@ -184,7 +218,7 @@ function realDirectory(path, label, { required = false } = {}) {
     throw new Error(`WASM package transaction ${label} must be a real directory`);
   return true;
 }
-function validateJournal(journal) {
+function validateJournal(journal, wasmPackageFiles) {
   if (
     !journal ||
     journal.schema !== 1 ||
@@ -201,10 +235,10 @@ function validateJournal(journal) {
     throw new Error("WASM package transaction journal has invalid generation hashes");
 }
 /** Recover an interrupted old→new directory swap. Must run while holding the clone lock. */
-export function recoverWasmPackageTransaction(packageDir) {
+export function recoverWasmPackageTransaction(packageDir, files = wasmPackageFilesFor("wasm")) {
   const journal = readJournal(journalPath(packageDir));
   if (!journal) return;
-  validateJournal(journal);
+  validateJournal(journal, files);
   const pkg = join(packageDir, "pkg");
   const stage = journalChild(packageDir, journal.stage, ".pkg-stage-");
   const backup = journal.backup
@@ -214,7 +248,7 @@ export function recoverWasmPackageTransaction(packageDir) {
     realDirectory(pkg, "pkg");
     realDirectory(stage, "stage");
     if (backup) realDirectory(backup, "backup");
-    if (existsSync(pkg) && matches(pkg, journal.hashes)) {
+    if (existsSync(pkg) && matches(pkg, journal.hashes, files)) {
       if (backup && existsSync(backup)) rmSync(backup, { recursive: true, force: true });
     }
     // `prepared` is journaled before the first rename. A crash here leaves the
@@ -241,15 +275,15 @@ export function recoverWasmPackageTransaction(packageDir) {
 export function publishWasmPackage(
   stagePath,
   packagePath,
-  { profile = "release", lease = undefined } = {},
+  { profile = "release", lease = undefined, files = wasmPackageFilesFor("wasm") } = {},
 ) {
   const packageDir = resolve(packagePath, "..");
   const held = lease ? { lease: verifyArtifactBuildLease(lease) } : acquireArtifactLease();
   try {
-    recoverWasmPackageTransaction(packageDir);
+    recoverWasmPackageTransaction(packageDir, files);
     realDirectory(stagePath, "stage", { required: true });
     realDirectory(packagePath, "pkg");
-    const hashes = assertCompleteWasmPackage(stagePath);
+    const hashes = assertCompleteWasmPackage(stagePath, files);
     const backupPath = join(
       packageDir,
       `.pkg-backup-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -272,22 +306,39 @@ export function publishWasmPackage(
     renameSync(stagePath, packagePath);
     transaction.state = "new-published";
     writeJournal(journalPath(packageDir), transaction);
-    if (!matches(packagePath, hashes))
+    if (!matches(packagePath, hashes, files))
       throw new Error("published package does not match staged hashes");
     if (existsSync(backupPath)) rmSync(backupPath, { recursive: true, force: true });
     rmSync(journalPath(packageDir), { force: true });
   } catch (error) {
-    recoverWasmPackageTransaction(packageDir);
+    recoverWasmPackageTransaction(packageDir, files);
     throw new Error(`WASM package publish transaction failed: ${error.message}`);
   } finally {
     if (existsSync(stagePath)) rmSync(stagePath, { recursive: true, force: true });
     held.release?.();
   }
 }
-export function writeWasmStageManifest(stagePath, profile) {
+export function writeWasmStageManifest(stagePath, profile, kind = "wasm") {
   if (process.env.JAZZ_WASM_BUILD_FAULT === "manifest-write")
     throw new Error("planted staged manifest write failure");
-  writeManifest(root, "wasm", profile, undefined, { wasmPackageDir: stagePath });
+  writeManifest(root, kind, profile, undefined, { wasmPackageDir: stagePath });
+}
+/**
+ * Refuse a staged browser package that holds code its build leaves out: the
+ * backend's exports in either build, and the encryption runtime in the plain
+ * one. Release builds also drop symbol hashes and must not link the SQLite
+ * extensions the browser build omits.
+ */
+export function sealWasmStage(stagePath, kind, profile) {
+  const wasm = join(stagePath, `${wasmBuilds[kind].outName}_bg.wasm`);
+  if (profile === "release") {
+    stripSymbolHashesInFile(wasm);
+    assertNoOmittedSqliteExtensions(readFileSync(wasm));
+  }
+  const module = readFileSync(wasm);
+  assertNoBackendExports(module);
+  if (kind === "wasm-plain") assertNoEncryptionExports(module);
+  writeWasmStageManifest(stagePath, profile, kind);
 }
 function atomicWrite(path, contents) {
   const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
@@ -517,7 +568,10 @@ export function requireWasmPack(env = process.env, { run = spawnSync } = {}) {
 export function buildArtifact(kind, profile = "release", extraArgs = []) {
   const selected = commands[kind]?.[profile];
   if (!selected)
-    throw new Error("usage: build.mjs <wasm fast|release|profiling | napi debug|release>");
+    throw new Error(
+      "usage: build.mjs <wasm fast|release|profiling | wasm-plain fast|release|profiling | napi debug|release>",
+    );
+  const isWasm = kind in wasmBuilds;
   if (kind !== "napi" && extraArgs.length)
     throw new Error("only napi builds accept extra napi CLI arguments");
   const [command, selectedArgs, cargoArgs = []] = selected;
@@ -533,7 +587,7 @@ export function buildArtifact(kind, profile = "release", extraArgs = []) {
         "like musl (e.g. Alpine). Build on a glibc distribution or pass an explicit --target.",
     );
   // Resolve prerequisites before taking the lease or staging any output.
-  const buildEnv = kind === "wasm" ? wasmBuildEnvironment() : process.env;
+  const buildEnv = isWasm ? wasmBuildEnvironment() : process.env;
   if (command === "wasm-pack") requireWasmPack(buildEnv);
   // No reader-facing generated file is touched before holding the clone-wide
   // lease. The fingerprint is pure source/tool metadata at this point.
@@ -542,7 +596,7 @@ export function buildArtifact(kind, profile = "release", extraArgs = []) {
     kind === "napi"
       ? nativeArtifactFingerprint(root, kind, profile, resolvedNapiTarget)
       : nativeArtifactFingerprint(root, kind, profile);
-  const wasmStage = kind === "wasm" ? createWasmPackageStage(root, profile) : undefined;
+  const wasmStage = isWasm ? createWasmPackageStage(root, profile, kind) : undefined;
   const napiStage =
     kind === "napi" ? mkdtempSync(join(root, "crates", "jazz-napi", ".napi-stage-")) : undefined;
   const napiPath = expectedNapiBinding && join(napiStage, expectedNapiBinding);
@@ -596,17 +650,16 @@ export function buildArtifact(kind, profile = "release", extraArgs = []) {
       captured = cache?.capture(stagePath);
     }
     if (wasmStage) {
-      if (profile === "release") {
-        const wasm = join(wasmStage.path, "jazz_wasm_bg.wasm");
-        stripSymbolHashesInFile(wasm);
-        assertNoOmittedSqliteExtensions(readFileSync(wasm));
-      }
-      assertNoBackendExports(readFileSync(join(wasmStage.path, "jazz_wasm_bg.wasm")));
-      writeWasmStageManifest(wasmStage.path, profile);
-      publishWasmPackage(wasmStage.path, join(root, "crates", "jazz-wasm", "pkg"), {
-        profile,
-        lease: artifactLock.lease,
-      });
+      sealWasmStage(wasmStage.path, kind, profile);
+      publishWasmPackage(
+        wasmStage.path,
+        join(root, "crates", "jazz-wasm", wasmBuilds[kind].packageDir),
+        {
+          profile,
+          lease: artifactLock.lease,
+          files: wasmPackageFilesFor(kind),
+        },
+      );
       publishExpectedFingerprint(kind, fingerprint);
       const problem = verifyManifest(root, kind, profile);
       if (problem) throw new Error(`published WASM manifest verification failed: ${problem}`);
