@@ -373,6 +373,10 @@ impl E2eeClient {
                     .finish_rotation(db, &space)
                     .await
                     .map(|rest| written + rest);
+                // The pass ran before the rest was sent.
+                if outcome.is_ok() {
+                    self.queue_author_step(&space);
+                }
             }
             if outcome.is_ok()
                 && self.holds_refused_key(&space)
@@ -481,8 +485,8 @@ impl E2eeClient {
         if kind == Rotation::Ordinary {
             // The rest is delivered in the background; a newer rotation by
             // this device replaces an older one's rest. A rotation that
-            // delivered to every member at once is queued with no rest, for
-            // the background pass and the author's step that ends it.
+            // delivered to every member at once is queued with no rest: the
+            // next sync runs only the author's step.
             self.shared
                 .member_watch
                 .borrow_mut()
@@ -602,6 +606,31 @@ impl E2eeClient {
                 }
             }
         }
+    }
+
+    /// Leaves the author's step of this device's rotation of `space` for
+    /// the next sync, once every delivery of it is sent; a newer rotation's
+    /// rest is kept.
+    pub(crate) fn queue_author_step(&self, space: &SpaceAddress) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .pending_deliveries
+            .entry(space.clone())
+            .or_default();
+    }
+
+    /// Whether the next sync has an author's step to run, which the
+    /// runtime runs without waiting for another trigger.
+    pub(crate) fn author_step_due(&self) -> bool {
+        self.shared.keys.borrow().online
+            && self
+                .shared
+                .member_watch
+                .borrow()
+                .pending_deliveries
+                .values()
+                .any(|pending| pending.accounts.is_empty() && pending.retry_at.is_none())
     }
 
     /// Tells the app `delivery-failed` for `space`, at most once per round:

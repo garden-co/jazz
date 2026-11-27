@@ -5,11 +5,12 @@
 //!
 //! Two moments compact, both online only:
 //!
-//! - **The author's step.** When a delivery pass over a space ends with
-//!   nothing left to deliver (the background pass after each rotation,
-//!   and every later pass, including the one at start), the device of the
-//!   account that wrote the current version's successor deletes what the
-//!   rule allows of the version that successor replaced. Nothing is tracked:
+//! - **The author's step.** When every delivery of a rotation is sent (in
+//!   the sync after the rotation, or after the batches of its rest), and
+//!   when a delivery pass over a space ends with nothing left to deliver
+//!   (every pass, including the one at start), the device of the account
+//!   that wrote the current version's successor deletes what the rule
+//!   allows of the version that successor replaced. Nothing is tracked:
 //!   authorship comes from the chain, so an author that went offline
 //!   finishes on its next pass. One account acts, so members do not race.
 //! - **[`E2eeClient::compact`]**, for any member: every superseded version,
@@ -138,6 +139,22 @@ impl E2eeClient {
         if !replaced_by(&chain.verified(), &self.shared.account_id)
             || self.shared.keys.borrow().compaction_refused.contains(space)
         {
+            return;
+        }
+        if let Err(error) = self.compact_with(db, space, Target::Replaced).await {
+            self.shared.flush(vec![Report::CompactionFailed {
+                space: db_address(space),
+                reason: error.to_string(),
+            }]);
+        }
+    }
+
+    /// The author's step for `space` after a rotation by this device whose
+    /// deliveries are all sent, when no pass ran it: the step itself reads
+    /// whether this account wrote the current successor. Failures are
+    /// handled as after a pass.
+    pub(super) async fn compact_after_rotation(&self, db: &Db, space: &SpaceAddress) {
+        if self.shared.keys.borrow().compaction_refused.contains(space) {
             return;
         }
         if let Err(error) = self.compact_with(db, space, Target::Replaced).await {
