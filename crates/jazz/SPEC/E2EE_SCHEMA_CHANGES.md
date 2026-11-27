@@ -106,7 +106,8 @@ app encrypts data it already stores. References: the
   does the deploy ("upgrade the server"); a first-release decoder refuses
   the key outright. Core refuses deleting key deliveries unless the derived
   policies give them a DELETE rule other than `false`, which version 1
-  never does.
+  never does. Version 2 adds that rule, delivery compaction's (E2EE
+  protocol R19); the client compacts only on version 2 or later.
 - What each loader returns:
   - `load` (the app files) and `load_backend` (generated bindings), which
     deploy or serve the app: the declarations of every shipped version.

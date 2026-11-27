@@ -746,7 +746,9 @@ read policy).
   session that is not a member never holds a space key it wrote itself.
 - R17. **Deliver.** Insert into `__e2ee_space_deliveries` iff
   member(session account) and member(`recipientAccountId`).
-- R19. **Delete a delivery.** A successor of the delivery's address is
+- R19. **Delete a delivery** (system policies version 2 and later; under
+  version 1 core refuses every delivery delete before any policy). A
+  successor of the delivery's address is
   **ordinary after** version `k` when its `predecessor` and `historyEpochId`
   are both `k`. A session may delete a delivery of version `k` to account `R`
   iff all of these hold in the state before the transaction's own writes
@@ -2407,6 +2409,11 @@ does not check envelopes or generations and does not know which versions were
 skipped, so keeping skipped versions' deliveries is the client's rule alone.
 Past a successor the client cannot evaluate (§3.3, "Unresolved history") the
 space is left as it is.
+
+Only an app on system policies version 2 or later (`encryption.systemPolicies`,
+R19) compacts. On version 1 neither moment below does anything or reports
+anything, and an explicit call fails as unsupported without reading or
+writing.
 
 Compaction is online only, and nothing is queued. Each transaction is
 serializable, deletes at most 100 deliveries, and reads at one cut the chain,

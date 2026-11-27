@@ -210,6 +210,19 @@ The backend holds no encryption keys. Use a device client to rotate keys or mana
 Each rotation sends the new key to every member. The new key also opens the older versions, so
 Jazz deletes the older deliveries. This is called compaction.
 
+Compaction needs `encryption.systemPolicies` 2 in `jazz.app.json`. Apps start on 1, which keeps
+every delivery. On 1, Jazz doesn't compact, and `compact` throws an error that says what to do.
+
+To move your app to 2:
+
+1. Upgrade your Jazz server.
+2. Run `npx jazz-tools migrations create` with your next schema change. It also moves the app to
+   the newest system policies, and prints a line saying so. It doesn't move an app whose schema
+   hasn't changed.
+3. Run `npx jazz-tools generate` and deploy.
+
+Clients built before the move keep working, and don't compact. Clients built after it do.
+
 After a rotation, once the new key is delivered, the account that rotated deletes the deliveries
 of the key it replaced. If it goes offline first, it finishes on a later delivery pass. If this
 fails, `onReport` receives `compaction-failed`.

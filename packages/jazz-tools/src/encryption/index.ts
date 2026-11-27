@@ -932,7 +932,9 @@ export class Keys {
    * for spaces that existed before, or whose rotation's author never
    * finished. Deliveries of the current version, and of a member that holds
    * nothing newer, are kept. `complete` is false when the call stopped at
-   * its bound and another call can delete more.
+   * its bound and another call can delete more. Needs
+   * `encryption.systemPolicies` 2 in `jazz.app.json`: on 1 it throws,
+   * touching nothing, and Jazz never compacts.
    */
   compact(space: SpaceRef): Promise<{ deleted: number; complete: boolean }> {
     return this.call("keysCompact", { ...space });
