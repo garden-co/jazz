@@ -413,35 +413,72 @@ pub fn e2ee_system_tables_v1() -> Schema {
         .collect()
 }
 
+/// The test fixture version's added table.
 #[cfg(feature = "testing")]
-const TEST_EVENTS: &str = "__e2ee_test_events";
+pub const TEST_EVENTS: &str = "__e2ee_test_events";
 
-// Entries are append-only. Each successor adds tables or optional columns
-// to its predecessor. Position + 1 is the version in jazz.app.json.
+// The released versions, oldest first. Entries are append-only: each
+// successor adds tables or optional columns to its predecessor, and a
+// released entry never changes. Position + 1 is the version in
+// jazz.app.json.
+fn released_fragments() -> Vec<Schema> {
+    vec![e2ee_system_tables_v1()]
+}
+
+// The released versions, then (with the `testing` feature) the test
+// fixture, built on the newest release. The fixture is always last, so the
+// released list is a prefix of this one and a new release never takes the
+// fixture's number from a stored file.
 static FRAGMENTS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
-    vec![
-        e2ee_system_tables_v1(),
-        #[cfg(feature = "testing")]
+    #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
+    let mut fragments = released_fragments();
+    #[cfg(feature = "testing")]
+    {
+        let mut schema = fragments.last().expect("one release").clone();
+        for (_, table, column) in crate::schema::system_table_column_additions()
+            .filter(|(added, _, _)| *added == crate::schema::SystemTablesAddition::TestFixture)
         {
-            let mut schema = e2ee_system_tables_v1();
-            for (_, table, column) in crate::schema::system_table_column_additions()
-                .filter(|(version, _, _)| *version == 2)
-            {
-                schema
-                    .get_mut(&TableName::from(table))
-                    .unwrap()
-                    .columns
-                    .columns
-                    .push(column);
-            }
-            schema.insert(
-                TableName::from(TEST_EVENTS),
-                table(&[req("event", Text)], &[], &[]),
-            );
             schema
-        },
-    ]
+                .get_mut(&TableName::from(table))
+                .unwrap()
+                .columns
+                .columns
+                .push(column);
+        }
+        schema.insert(
+            TableName::from(TEST_EVENTS),
+            table(&[req("event", Text)], &[], &[]),
+        );
+        fragments.push(schema);
+    }
+    fragments
 });
+
+/// The system tables version `schema` carries, as `jazz.app.json` numbers
+/// it: `None` when it has no system tables. Refuses tables that match no
+/// version this build knows.
+pub fn system_tables_version(schema: &Schema) -> Result<Option<usize>, String> {
+    fragment_version(schema).map(|version| version.map(FragmentVersion::number))
+}
+
+/// The newest system tables version Jazz released.
+pub fn latest_released_system_tables_version() -> usize {
+    FRAGMENTS.len() - usize::from(cfg!(feature = "testing"))
+}
+
+/// The test-only system tables version: one past the newest release. It
+/// adds the optional `label` column to the members table and the
+/// `__e2ee_test_events(event)` table.
+#[cfg(feature = "testing")]
+pub fn test_fixture_system_tables_version() -> usize {
+    FRAGMENTS.len()
+}
+
+/// `schema` with the system tables of `version`, or an error naming a
+/// version this build does not know.
+pub fn with_system_tables_version(schema: &Schema, version: usize) -> Result<Schema, String> {
+    FragmentVersion::known(version).map(|version| version.add_to(schema))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::tools::deployment) struct FragmentVersion(usize);

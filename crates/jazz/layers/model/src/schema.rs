@@ -87,12 +87,21 @@ pub fn is_system_table(name: &str) -> bool {
 /// deleted (rows of every system table are never updated).
 pub const MEMBERS_TABLE: &str = "__e2ee_members";
 
+/// The system tables version that added a column or table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemTablesAddition {
+    /// A version Jazz released, numbered as in `jazz.app.json`.
+    Release(usize),
+    /// The test-only version, which always follows the newest release.
+    TestFixture,
+}
+
 /// Optional, null-defaulted columns added by Jazz, by fragment version
 /// and table. Schema construction and runtime lens admission share the
 /// full descriptor so that a different type or default cannot be admitted.
 pub fn system_table_column_additions() -> impl Iterator<
     Item = (
-        usize,
+        SystemTablesAddition,
         &'static str,
         crate::model::public_schema::ColumnDescriptor,
     ),
@@ -100,7 +109,7 @@ pub fn system_table_column_additions() -> impl Iterator<
     [
         #[cfg(any(test, feature = "testing"))]
         (
-            2,
+            SystemTablesAddition::TestFixture,
             MEMBERS_TABLE,
             crate::model::public_schema::ColumnDescriptor::new(
                 "label",

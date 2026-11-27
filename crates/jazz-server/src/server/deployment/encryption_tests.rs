@@ -2505,7 +2505,12 @@ async fn encryption_turned_on_by_a_later_deployment_refuses_foreign_founders_at_
 async fn system_table_upgrade_accepts_legacy_history_and_refuses_rollback() {
     let old = loaded("ownerId = session.user");
     let perms = permissions(MEMBERS_RULE, "ownerId = session.user");
-    let file = APP_V2.replacen(r#""tables""#, r#""systemTablesVersion": 2, "tables""#, 1);
+    let fixture = artifact::system_tables::test_fixture_system_tables_version();
+    let file = APP_V2.replacen(
+        r#""tables""#,
+        &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+        1,
+    );
     let new = artifact::load(file.as_bytes(), perms.as_bytes()).unwrap();
     assert_eq!(new.schemas()[0].0, old.current_hash());
     let canonical = artifact::rewrite(file.as_bytes(), perms.as_bytes(), None).unwrap();
