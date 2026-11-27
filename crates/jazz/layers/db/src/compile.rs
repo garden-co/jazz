@@ -4670,6 +4670,44 @@ mod tests {
             assert_eq!(plain_exists(sql), None, "{sql}");
         }
     }
+
+    /// A creator seek has the value of the comparison it replaced on every
+    /// row, a row whose stored code is NULL included: true or false, never
+    /// NULL, so a bare `NOT` or `OR` around it selects the same rows.
+    /// (The compiler's own `NOT` is `NOT COALESCE(.., 0)`, which would hide
+    /// a NULL; the seek does not lean on that.)
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_creator_seek_reads_as_the_comparison_it_replaced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _jazz_authors (n INTEGER PRIMARY KEY, account BLOB);
+             INSERT INTO _jazz_authors VALUES (1, X'0A'), (2, X'0A'), (3, X'0B');
+             CREATE TABLE t (id INTEGER, code);
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, NULL), (5, 9);",
+        )
+        .unwrap();
+        let old = "((SELECT account FROM _jazz_authors WHERE n = t.code) IS ?1)";
+        let new = super::creator_seek("t.code", "?1");
+        // alice (two codes), bob, and an account with no code.
+        for account in [[0x0a], [0x0b], [0x0c]] {
+            for wrap in ["{}", "NOT {}", "({} OR 0)", "NOT ({} OR 0)", "({} AND 1)"] {
+                let values = |check: &str| -> Vec<(i64, Option<i64>)> {
+                    let sql = format!(
+                        "SELECT id, {} FROM t ORDER BY id",
+                        wrap.replace("{}", check)
+                    );
+                    let mut statement = conn.prepare(&sql).unwrap();
+                    statement
+                        .query_map([account.to_vec()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect()
+                };
+                assert_eq!(values(&new), values(old), "{wrap} for account {account:?}");
+            }
+        }
+    }
 }
 
 /// `target`'s `operation` policy split as a parent chain: when `table`
