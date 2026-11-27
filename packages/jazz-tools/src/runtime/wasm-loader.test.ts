@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { initialize, assertCompatible, setJsonSchemaValidator } = vi.hoisted(() => ({
-  initialize: vi.fn(),
-  assertCompatible: vi.fn(),
-  setJsonSchemaValidator: vi.fn(),
-}));
+const { initialize, initializePlain, assertCompatible, setJsonSchemaValidator } = vi.hoisted(
+  () => ({
+    initialize: vi.fn(),
+    initializePlain: vi.fn(),
+    assertCompatible: vi.fn(),
+    setJsonSchemaValidator: vi.fn(),
+  }),
+);
 
 vi.mock("jazz-wasm", () => ({ default: initialize, setJsonSchemaValidator }));
+vi.mock("jazz-wasm/plain", () => ({ default: initializePlain, setJsonSchemaValidator }));
 vi.mock("./native-artifact-compatibility.js", () => ({
   assertNativeArtifactCompatibility: assertCompatible,
 }));
@@ -14,14 +18,17 @@ vi.mock("./native-artifact-compatibility.js", () => ({
 const wasmBinary = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 const runtime = { baseUrl: "/assets/jazz/", wasmVersion: "test-build" };
 let loadWasmModule: typeof import("./wasm-loader.js").loadWasmModule;
+let plainWasmGlue: typeof import("./wasm-glue-plain.js").plainWasmGlue;
 let fetchWasm: ReturnType<typeof vi.fn<typeof fetch>>;
 
 beforeEach(async () => {
   vi.resetModules();
   initialize.mockReset().mockResolvedValue(undefined);
+  initializePlain.mockReset().mockResolvedValue(undefined);
   assertCompatible.mockReset();
   setJsonSchemaValidator.mockReset();
   ({ loadWasmModule } = await import("./wasm-loader.js"));
+  ({ plainWasmGlue } = await import("./wasm-glue-plain.js"));
   vi.stubGlobal("process", { ...process, versions: {} });
   vi.stubGlobal("location", { href: "https://example.com/app/" });
   fetchWasm = vi.fn<typeof fetch>().mockImplementation(async () => new Response(wasmBinary));
@@ -140,5 +147,43 @@ describe("browser WASM streaming compilation", () => {
     expect(initialize).not.toHaveBeenCalled();
     await expect(loadWasmModule(runtime)).resolves.toBeDefined();
     expect(fetchWasm).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the plain build", () => {
+  it("loads only the plain glue, through the bundler's own URL, and checks its own fingerprint", async () => {
+    const plain = await loadWasmModule(undefined, plainWasmGlue);
+    expect(initializePlain).toHaveBeenCalledTimes(1);
+    expect(initializePlain).toHaveBeenCalledWith();
+    expect(initialize).not.toHaveBeenCalled();
+    expect(fetchWasm).not.toHaveBeenCalled();
+    expect(assertCompatible).toHaveBeenCalledWith(plain, "plain WASM", expect.any(Array));
+    // The full build in the same realm is its own module, checked as the full build.
+    const full = await loadWasmModule(undefined);
+    expect(full).not.toBe(plain);
+    expect(initialize).toHaveBeenCalledTimes(1);
+    expect(assertCompatible).toHaveBeenLastCalledWith(full, "WASM", expect.any(Array));
+  });
+
+  it("refuses a binary the app names, which is the full build's", async () => {
+    for (const named of [
+      runtime,
+      { wasmUrl: "/assets/jazz_wasm_bg.wasm" },
+      { wasmSource: wasmBinary },
+      { wasmModule: {} as WebAssembly.Module },
+    ])
+      await expect(loadWasmModule(named, plainWasmGlue)).rejects.toThrow(
+        /plain WASM build cannot load a binary the app names/,
+      );
+    expect(initializePlain).not.toHaveBeenCalled();
+    expect(fetchWasm).not.toHaveBeenCalled();
+  });
+
+  it("refuses a host that ships only the full build's binary", async () => {
+    vi.stubGlobal("location", { href: "file:///srv/app/index.html" });
+    await expect(loadWasmModule(undefined, plainWasmGlue)).rejects.toThrow(
+      /plain WASM build cannot load file:\/\/\/jazz_wasm_bg.wasm/,
+    );
+    expect(initializePlain).not.toHaveBeenCalled();
   });
 });

@@ -7,11 +7,40 @@ import { assertNativeArtifactCompatibility } from "./native-artifact-compatibili
 import { installJsonSchemaValidator } from "./json-schema-validator.js";
 import { browserRuntimeModuleUrl, bundledWasmUrl } from "./browser-worker-assets.js";
 import { isMetroBundle, METRO_SETUP_ERROR } from "./metro-setup-error.js";
+import { namesOwnWasm, type WasmVariant } from "./wasm-variant.js";
 
 /** WASM-only loader, deliberately outside the shared client implementation. */
 export type WasmModule = typeof import("jazz-wasm");
+export type { WasmVariant } from "./wasm-variant.js";
 
-async function tryLoadNodePackagedWasmBinary(): Promise<Uint8Array | null> {
+/** Each build's binary in its package, and the sealed package a correctness run admits. */
+const nodePackagedWasm = {
+  full: {
+    path: "pkg/jazz_wasm_bg.wasm",
+    file: "jazz_wasm_bg.wasm",
+    sealedEnv: "JAZZ_CORRECTNESS_WASM_PACKAGE",
+    label: "WASM package",
+  },
+  plain: {
+    path: "plain/pkg/jazz_wasm_plain_bg.wasm",
+    file: "jazz_wasm_plain_bg.wasm",
+    sealedEnv: "JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE",
+    label: "plain WASM package",
+  },
+} as const;
+
+/**
+ * One build's wasm-bindgen glue. Each glue is a literal import, so bundlers
+ * ship its binary beside it; the browser fetches only the one it imports.
+ */
+export interface WasmGlue {
+  variant: WasmVariant;
+  import(): Promise<unknown>;
+}
+
+const fullWasmGlue: WasmGlue = { variant: "full", import: () => import("jazz-wasm") };
+
+async function tryLoadNodePackagedWasmBinary(variant: WasmVariant): Promise<Uint8Array | null> {
   const moduleBuiltin = process.getBuiltinModule?.("module");
   const fsBuiltin = process.getBuiltinModule?.("fs");
   const pathBuiltin = process.getBuiltinModule?.("path");
@@ -22,26 +51,35 @@ async function tryLoadNodePackagedWasmBinary(): Promise<Uint8Array | null> {
   const { existsSync, readFileSync } = fsBuiltin;
   const { dirname, resolve } = pathBuiltin;
 
-  const sealedWasmPackage = process.env.JAZZ_CORRECTNESS_WASM_PACKAGE;
+  const packaged = nodePackagedWasm[variant];
+  const sealedWasmPackage = process.env[packaged.sealedEnv];
   if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
-    throw new Error("sealed correctness consumer is missing its admitted WASM package");
+    throw new Error(`sealed correctness consumer is missing its admitted ${packaged.label}`);
   if (sealedWasmPackage) {
-    const wasmPath = resolve(sealedWasmPackage, "jazz_wasm_bg.wasm");
+    const wasmPath = resolve(sealedWasmPackage, packaged.file);
     return existsSync(wasmPath) ? readFileSync(wasmPath) : null;
   }
 
   const require = createRequire(import.meta.url);
   const packageJsonPath = require.resolve("jazz-wasm/package.json");
-  const wasmPath = resolve(dirname(packageJsonPath), "pkg/jazz_wasm_bg.wasm");
+  const wasmPath = resolve(dirname(packageJsonPath), packaged.path);
   return existsSync(wasmPath) ? readFileSync(wasmPath) : null;
 }
 
 let wasmInitializationTail: Promise<void> = Promise.resolve();
-let initializedWasmUrl: string | undefined;
+/** The URL each build's glue was last initialized from. */
+const initializedWasmUrls = new Map<WasmVariant, string>();
 
-/** Load and initialize the browser/Node WASM runtime. */
-export function loadWasmModule(runtime?: RuntimeSourcesConfig): Promise<WasmModule> {
-  const initialization = wasmInitializationTail.then(() => initializeWasmModule(runtime));
+/**
+ * Load and initialize the browser/Node WASM runtime: the full build, or the
+ * one `glue` names (`plainWasmGlue`, without end-to-end encryption, when
+ * `wasmVariantFor` picks it).
+ */
+export function loadWasmModule(
+  runtime?: RuntimeSourcesConfig,
+  glue: WasmGlue = fullWasmGlue,
+): Promise<WasmModule> {
+  const initialization = wasmInitializationTail.then(() => initializeWasmModule(runtime, glue));
   wasmInitializationTail = initialization.then(
     () => undefined,
     () => undefined,
@@ -49,18 +87,28 @@ export function loadWasmModule(runtime?: RuntimeSourcesConfig): Promise<WasmModu
   return initialization;
 }
 
-async function initializeWasmModule(runtime?: RuntimeSourcesConfig): Promise<WasmModule> {
-  const wasmModule: any = await import("jazz-wasm");
+async function initializeWasmModule(
+  runtime: RuntimeSourcesConfig | undefined,
+  glue: WasmGlue,
+): Promise<WasmModule> {
+  const { variant } = glue;
+  // The sources an app names are the full build's binary: plain glue would
+  // instantiate it against the wrong imports.
+  if (variant === "plain" && namesOwnWasm(runtime))
+    throw new Error(
+      "The plain WASM build cannot load a binary the app names (wasmUrl, baseUrl, wasmSource or wasmModule); those load the full build",
+    );
+  const wasmModule: any = await glue.import();
   const syncInitInput = resolveRuntimeConfigSyncInitInput(runtime);
   if (syncInitInput) {
     wasmModule.initSync(syncInitInput);
-    return readyWasmModule(wasmModule);
+    return readyWasmModule(wasmModule, variant);
   }
 
   let nodeInitDone = false;
   if (typeof process !== "undefined" && process.versions?.node) {
     try {
-      const wasmBinary = await tryLoadNodePackagedWasmBinary();
+      const wasmBinary = await tryLoadNodePackagedWasmBinary(variant);
       if (wasmBinary) {
         wasmModule.initSync({ module: wasmBinary });
         nodeInitDone = true;
@@ -77,16 +125,22 @@ async function initializeWasmModule(runtime?: RuntimeSourcesConfig): Promise<Was
         ? (resolveRuntimeConfigWasmUrl(browserRuntimeModuleUrl, location.href, runtime) ??
           bundledWasmUrl())
         : null;
-    if (wasmUrl) await initializeWasmFromUrl(wasmModule, wasmUrl);
+    // Those URLs name the full build's file; the plain build is only chosen
+    // where the bundler resolves the glue's own URL.
+    if (wasmUrl && variant === "plain")
+      throw new Error(
+        `The plain WASM build cannot load ${wasmUrl}: this host ships only the full build's binary`,
+      );
+    if (wasmUrl) await initializeWasmFromUrl(wasmModule, wasmUrl, variant);
     else if (typeof location !== "undefined" && isMetroBundle()) throw new Error(METRO_SETUP_ERROR);
     else await wasmModule.default();
   }
 
-  return readyWasmModule(wasmModule);
+  return readyWasmModule(wasmModule, variant);
 }
 
-function readyWasmModule(wasmModule: any): WasmModule {
-  assertNativeArtifactCompatibility(wasmModule, "WASM", [
+function readyWasmModule(wasmModule: any, variant: WasmVariant): WasmModule {
+  assertNativeArtifactCompatibility(wasmModule, variant === "plain" ? "plain WASM" : "WASM", [
     "initSync",
     "WasmDb",
     "setJsonSchemaValidator",
@@ -95,10 +149,14 @@ function readyWasmModule(wasmModule: any): WasmModule {
   return wasmModule;
 }
 
-async function initializeWasmFromUrl(wasmModule: any, wasmUrl: string): Promise<void> {
+async function initializeWasmFromUrl(
+  wasmModule: any,
+  wasmUrl: string,
+  variant: WasmVariant,
+): Promise<void> {
   // The initialization tail serializes callers within this realm. Reuse a
   // successful URL load across account-manager and database initialization.
-  if (initializedWasmUrl === wasmUrl) return;
+  if (initializedWasmUrls.get(variant) === wasmUrl) return;
 
   const response = await fetch(wasmUrl);
   if (!response.ok) {
@@ -123,7 +181,7 @@ async function initializeWasmFromUrl(wasmModule: any, wasmUrl: string): Promise<
       throw error;
     }
     await wasmModule.default({ module_or_path: compiled });
-    initializedWasmUrl = wasmUrl;
+    initializedWasmUrls.set(variant, wasmUrl);
     return;
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -139,7 +197,7 @@ async function initializeWasmFromUrl(wasmModule: any, wasmUrl: string): Promise<
     );
   }
   await wasmModule.default({ module_or_path: bytes });
-  initializedWasmUrl = wasmUrl;
+  initializedWasmUrls.set(variant, wasmUrl);
 }
 
 function canCompileStreaming(contentType: string | null): boolean {

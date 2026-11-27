@@ -2,6 +2,8 @@ import { clientScope } from "./client-scope.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
 import { loadWasmModule, type WasmModule } from "./wasm-loader.js";
+import { wasmVariantFor } from "./wasm-variant.js";
+import { plainWasmGlue } from "./wasm-glue-plain.js";
 import { textAnchorsFrom, type TextAnchors } from "./text-anchors.js";
 import type { AppContext } from "./context.js";
 import { resolveDefaultPersistentDbName, type DbConfig } from "./db.js";
@@ -182,7 +184,10 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     | undefined;
 
   override async load(config: DbConfig): Promise<void> {
-    this.module ??= await loadWasmModule(config.runtimeSources);
+    this.module ??= await loadWasmModule(
+      config.runtimeSources,
+      wasmVariantFor(config) === "plain" ? plainWasmGlue : undefined,
+    );
     if (config.encryption && !this.encryption) {
       if (!config.accountId) {
         throw new Error("End-to-end encryption needs an account: sign in before opening the app");
