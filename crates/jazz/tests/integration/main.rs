@@ -45,6 +45,8 @@ mod composite_indexes;
 mod created_by_index;
 #[path = "../created_by_seek.rs"]
 mod created_by_seek;
+#[path = "../created_by_wake.rs"]
+mod created_by_wake;
 #[path = "../deferred_durability_acks.rs"]
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]

@@ -748,6 +748,11 @@ pub(super) struct Fanout {
     pub(super) backlog_limit: Rc<std::cell::Cell<Option<NonZeroUsize>>>,
 }
 
+/// The stored column a creator-account key watches. Its value is the
+/// creator's account, not the stored code: a reader may have no code when
+/// it subscribes, and an account has one code per login identity.
+const CREATOR_KEY: &str = "$createdBy";
+
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
     value.key()
@@ -1410,8 +1415,17 @@ impl Store {
                 })
                 .and_then(|(column, value)| {
                     let governing = policies.by_stored(&root.stored)?;
+                    // A creator account (or the whole creator against
+                    // `session.user`, compared by account) keys by the
+                    // account, which a changed row's stored creator code is
+                    // read as (see `Store::images`): a row's creator never
+                    // changes, so a row by another account is never in the
+                    // result.
+                    if column == "$createdBy.account" || column == "$createdBy" {
+                        return Some((CREATOR_KEY.to_owned(), value));
+                    }
                     // As for a query key: only an application column is in
-                    // a changed row's image (`$createdBy.account` is not).
+                    // a changed row's image.
                     if !governing.columns.iter().any(|c| c.name == column) {
                         return None;
                     }
@@ -1777,18 +1791,24 @@ impl Store {
             if let Some(groups) = self.fan.borrow().tables.get(&image.table) {
                 wake(groups, &image.table, row, &image.key);
             }
-            let fan = self.fan.borrow();
-            let Some(columns) = fan.key_columns.get(&image.table) else {
+            let Some(columns) = self.fan.borrow().key_columns.get(&image.table).cloned() else {
                 continue;
             };
             for (column, cell) in &image.cells {
-                if columns.contains(column)
-                    && let Some(groups) = self.fan.borrow().keys.get(&(
-                        image.table.clone(),
-                        column.clone(),
-                        canon(&Sql::from(cell)),
-                    ))
-                {
+                // A dropped image carries its authors resolved: the creator
+                // key matches its account cell.
+                let column = match column.as_str() {
+                    "$createdBy.account" => CREATOR_KEY,
+                    column => column,
+                };
+                if !columns.contains(column) {
+                    continue;
+                }
+                if let Some(groups) = self.fan.borrow().keys.get(&(
+                    image.table.clone(),
+                    column.to_owned(),
+                    canon(&Sql::from(cell)),
+                )) {
                     wake(groups, &image.table, row, &image.key);
                 }
             }
@@ -2179,17 +2199,33 @@ impl Store {
         key: &[u8],
         columns: &BTreeSet<String>,
     ) -> Vec<Vec<(String, String)>> {
-        self.stored_images(table, row, key, columns)
+        let mut images = Vec::new();
+        for image in self
+            .stored_images(table, row, key, columns)
             .await
             .unwrap_or_default()
-            .into_iter()
-            .map(|image| {
-                image
-                    .into_iter()
-                    .map(|(column, cell)| (column, canon(&cell)))
-                    .collect()
-            })
-            .collect()
+        {
+            let mut canons = Vec::with_capacity(image.len());
+            for (column, cell) in image {
+                let value = self.key_canon(&column, &cell).await;
+                canons.push((column, value));
+            }
+            images.push(canons);
+        }
+        images
+    }
+
+    /// A stored cell's canonical form as a key on `column` matches it: the
+    /// creator code as its account ([`CREATOR_KEY`]), anything else as
+    /// stored.
+    async fn key_canon(&self, column: &str, cell: &Sql) -> String {
+        if column == CREATOR_KEY
+            && let Sql::Integer(code) = cell
+            && let Ok((account, _, _)) = self.author_parts(*code).await
+        {
+            return canon(&Sql::Blob(account.as_bytes().to_vec()));
+        }
+        canon(cell)
     }
 
     /// [`Self::images`] as stored cells; `None` when they could not be read.
