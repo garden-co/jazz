@@ -501,6 +501,35 @@ async fn exists(conn: &Storage) -> Result<bool, Error> {
     .map_err(storage)
 }
 
+/// The policies of every permissions revision and published bundle the
+/// store holds, each decoded on its own: one this build cannot decode (a
+/// newer build's, say) is left out, and the rest are still returned. For
+/// derived structures that are only an optimisation, such as the creator
+/// indexes.
+pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permissions>, Error> {
+    let mut granted = Vec::new();
+    if !exists(conn).await? {
+        return Ok(granted);
+    }
+    let mut sources = vec!["SELECT def FROM _jazz_permissions ORDER BY revision"];
+    if has_bundles(conn).await? {
+        sources.push("SELECT def FROM _jazz_bundles ORDER BY id");
+    }
+    for sql in sources {
+        let mut statement = conn.prepare(sql).map_err(storage)?;
+        let mut found = statement
+            .query_map([], |r| r.get::<_, String>(0))
+            .await
+            .map_err(storage)?;
+        while let Some(def) = found.next().await {
+            if let Ok(permissions) = serde_json::from_str(&def.map_err(storage)?) {
+                granted.push(permissions);
+            }
+        }
+    }
+    Ok(granted)
+}
+
 /// The whole catalogue. A file with none (a store no version was admitted
 /// to yet) reads empty.
 pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {

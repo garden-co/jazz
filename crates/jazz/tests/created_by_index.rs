@@ -422,6 +422,78 @@ fn a_deploy_or_admission_that_adds_a_creator_policy_leaves_its_index_to_a_tick()
     }
 }
 
+/// A catalogue entry this build cannot decode (one a newer build wrote
+/// before a rollback, say) fails neither the open nor the creator index of
+/// another entry: the open reads no catalogue for the index, and the tick
+/// that builds it skips what it cannot decode. Here a good bundle brings
+/// the creator policy, beside a junk schema, lens, permissions revision or
+/// bundle.
+///
+/// ```
+/// store + bundle (creator policy) ──plant junk entry──► reopen: ok, reads ok
+///                                 ──write, tick───────► index built
+/// ```
+#[test]
+fn an_undecodable_catalogue_entry_fails_no_open_and_no_other_entrys_index() {
+    let alice = person(0);
+    let plants = [
+        "INSERT INTO _jazz_schemas (hash, n, published_at, def) \
+         VALUES (randomblob(32), NULL, 1, 'junk{')",
+        "INSERT INTO _jazz_lenses (source, target, published_at, def) \
+         SELECT hash, randomblob(32), 1, 'junk{' FROM _jazz_schemas LIMIT 1",
+        "INSERT INTO _jazz_permissions (revision, hash, published_at, activated_seq, def) \
+         SELECT 1000, hash, 1, NULL, 'junk{' FROM _jazz_schemas LIMIT 1",
+        "INSERT INTO _jazz_bundles (id, hash, published_at, def) \
+         SELECT randomblob(32), hash, published_at, 'junk{' FROM _jazz_bundles LIMIT 1",
+    ];
+    for plant in plants {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let db = open_at(compile_schema(&notes(false)), &path);
+            fill(&db, "notes", 20, &alice);
+            block_on(db.publish_bundle(&notes(true))).unwrap();
+        }
+        assert!(creator_indexes(&path).is_empty());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(plant, [])
+            .unwrap();
+
+        let db = block_on(Db::open_at(
+            DbConfig::new(
+                compile_schema(&notes(false)),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([7; 16]),
+                    author: AuthorSubject::SYSTEM,
+                },
+            ),
+            &path,
+            FileOptions::default(),
+        ))
+        .unwrap_or_else(|error| panic!("open after {plant}: {error}"));
+        let account = Value::Uuid(alice.account_id().unwrap().0);
+        let by_alice = Query::from("notes").filter(eq(col("$createdBy.account"), lit(account)));
+        let cost = read_cost(
+            &db,
+            by_alice.clone(),
+            &AuthorSubject::SYSTEM,
+            ReadOpts::default(),
+        );
+        assert_eq!(cost.rows, 2, "{plant}");
+        insert(&db, "notes", 100, &person(50), ExactWriteTarget::Root);
+        block_on(db.tick()).unwrap_or_else(|error| panic!("tick after {plant}: {error}"));
+        assert_eq!(
+            creator_indexes(&path),
+            BTreeSet::from([creator_index("notes")]),
+            "{plant}"
+        );
+        let cost = read_cost(&db, by_alice, &AuthorSubject::SYSTEM, ReadOpts::default());
+        assert_eq!(cost.rows, 2, "{plant}");
+        assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
+    }
+}
+
 /// Only tables whose rows a policy checks by creator get the index: the
 /// table's own read, update or delete policy, the whole `$createdBy`
 /// record against `session.user`, or another table's `EXISTS` into it. A

@@ -2065,6 +2065,7 @@ impl Db {
                 seq_uncovered: Cell::new(seq_uncovered),
                 creator_missing: RefCell::default(),
                 creator_armed: Cell::new(false),
+                creator_stale: Cell::new(true),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2196,10 +2197,10 @@ impl Db {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
-            // An open only reads an existing store's file, so its missing
-            // creator indexes wait for ticks after its first write; a fresh
-            // store is being created, so its ticks may build them now.
-            inner.refresh_creator_indexes().await?;
+            // An open does no creator index work, not even reading the
+            // catalogue for it: ticks after an existing store's first write
+            // find and build what is missing; a fresh store is being
+            // created, so its ticks may do that now.
             if fresh {
                 inner.creator_armed.set(true);
             }
@@ -4089,7 +4090,6 @@ impl Db {
                 inner.admitted(),
                 inner.owner(),
                 inner.owner_version.get(),
-                inner.creator_missing.borrow().clone(),
             )
         };
         let conn = self.inner.without_overlay().conn.clone();
@@ -4102,15 +4102,14 @@ impl Db {
                 // A permissions revision or bundle may bring a creator
                 // policy without a new version: the ticks build its index.
                 let inner = self.inner.without_overlay();
-                inner.refresh_creator_indexes().await?;
+                inner.creator_stale.set(true);
                 inner.creator_armed.set(true);
                 Ok(())
             })
             .await;
         if result.is_err() {
             let inner = self.inner.without_overlay();
-            let (physical, names, admitted, owner, owner_version, creator_missing) = saved;
-            inner.creator_missing.replace(creator_missing);
+            let (physical, names, admitted, owner, owner_version) = saved;
             inner.physical.replace(physical);
             inner.names.replace(names);
             inner.admitted.replace(admitted);
@@ -4236,7 +4235,7 @@ impl Db {
             }
             // Admitting writes the file: the ticks build an index the
             // version's policies call for.
-            inner.refresh_creator_indexes().await?;
+            inner.creator_stale.set(true);
             inner.creator_armed.set(true);
         }
         let inner = self.inner.without_overlay();
@@ -4695,9 +4694,9 @@ impl Store {
     /// one when a policy checked on its rows compares the creator's account
     /// (see [`crate::values::creator_checked`]), whether the policy comes
     /// from the current schema, an admitted version, a permissions revision
-    /// or a published bundle. Only reads the file.
-    pub(crate) async fn refresh_creator_indexes(&self) -> Result<(), Error> {
-        let catalogue = crate::catalogue::read(&self.conn).await?;
+    /// or a published bundle. Only reads the file. A permissions revision or
+    /// bundle this build cannot decode is skipped: its tables keep scanning.
+    async fn refresh_creator_indexes(&self) -> Result<(), Error> {
         let mut schemas = vec![(*self.owner()).clone()];
         schemas.extend(
             self.admitted()
@@ -4713,12 +4712,7 @@ impl Store {
                     .map(|table| (table.name.as_str(), &table.policies)),
             ));
         }
-        let granted = catalogue
-            .permissions
-            .iter()
-            .map(|revision| &revision.permissions)
-            .chain(catalogue.bundles.iter().map(|bundle| &bundle.permissions));
-        for permissions in granted {
+        for permissions in &crate::catalogue::granted_permissions(&self.conn).await? {
             wanted.extend(crate::values::creator_checked(
                 permissions
                     .iter()
@@ -4771,6 +4765,10 @@ impl Store {
     async fn build_next_creator_index(&self) -> Result<(), Error> {
         if !self.creator_armed.get() {
             return Ok(());
+        }
+        if self.creator_stale.get() {
+            self.refresh_creator_indexes().await?;
+            self.creator_stale.set(false);
         }
         let Some((table, ddl)) = self
             .creator_missing
@@ -10662,6 +10660,9 @@ struct Store {
     /// Whether the store has been written since it opened, so a tick may
     /// build a missing creator index ([`Store::build_next_creator_index`]).
     creator_armed: Cell<bool>,
+    /// Whether `creator_missing` must be recomputed before a tick builds
+    /// from it: the store opened, or admitted a version or deploy, since.
+    creator_stale: Cell<bool>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests
