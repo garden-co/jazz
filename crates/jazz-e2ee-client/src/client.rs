@@ -19,7 +19,9 @@ use jazz_e2ee::protocol::content::local::{
     DeviceSecrets, FLOOR_FORMAT, FloorRecord, FloorVerifier, StoredApproval, StoredDevice,
     decode_device_document,
 };
-use jazz_e2ee::protocol::content::store::{HeldKeyRecord, Rejected, RejectedRecord, StoreOwner};
+use jazz_e2ee::protocol::content::store::{
+    HeldKeyRecord, Rejected, RejectedRecord, SealedKeys, StoreOwner,
+};
 use jazz_e2ee::protocol::derive;
 use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
 use jazz_e2ee::protocol::domain::AppDomain;
@@ -81,6 +83,9 @@ struct HeldDocumentState {
     carried: Vec<HeldKeyRecord>,
     /// The checked lineage when no key of the document loaded.
     lineage: Option<HeldSpace>,
+    /// The key records last read or written, reused by the next rewrite
+    /// for keys that did not change.
+    sealed: SealedKeys,
 }
 
 #[derive(Default)]
@@ -468,6 +473,7 @@ impl E2eeClient {
             removals: loaded.revision,
             carried: loaded.unsupported,
             lineage: None,
+            sealed: loaded.sealed,
         };
         if advance_verification
             && let Some(bytes) = loaded.updated_document
@@ -673,6 +679,55 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn take_delivery_reads(&self) -> (usize, usize, usize) {
         std::mem::take(&mut self.shared.member_watch.borrow_mut().delivery_reads)
+    }
+
+    /// Runs the rest of this device's last rotation of `space` now, as the
+    /// runtime's background pass would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn finish_rotation_for_test(
+        &self,
+        db: &jazz::db::Db,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<usize, ClientError> {
+        self.finish_rotation(db, &crate::spaces::protocol_address(space)?)
+            .await
+    }
+
+    /// Leaves the rest of a rotation of `space` pending, with a retry time
+    /// already past: what a failed batch leaves when its wait ends while
+    /// the client is offline, where nothing serves it.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn stale_rotation_retry_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<(), ClientError> {
+        let now = self.shared.now();
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .pending_deliveries
+            .insert(
+                crate::spaces::protocol_address(space)?,
+                crate::state::PendingRotation {
+                    accounts: vec![uuid::Uuid::new_v4().to_string()],
+                    failures: 1,
+                    retry_at: Some(
+                        now.checked_sub(std::time::Duration::from_secs(1))
+                            .unwrap_or(now),
+                    ),
+                },
+            );
+        Ok(())
+    }
+
+    /// Makes the next [`E2eeClient::sync_spaces`] fail before it serves
+    /// anything, as a failed read of the local store would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_sync_for_test(&self) {
+        self.shared.member_watch.borrow_mut().fail_next_sync = true;
     }
 
     /// Public account histories requested since the last call.
@@ -894,17 +949,19 @@ impl E2eeClient {
                     .space(&root_id)
                     .is_some_and(|held| held.same_stored_state(&staged))
             };
-            let bytes = if let Some(bytes) = state.confirmed_bytes.take().filter(|_| unchanged()) {
-                bytes
-            } else {
-                let device = self.shared.device()?;
-                Self::owner_of(&self.shared, &device).seal_stored_document(
-                    &staged,
-                    &state.carried,
-                    state.removals,
-                    &mut **self.shared.random.borrow_mut(),
-                )?
-            };
+            let (bytes, sealed) =
+                if let Some(bytes) = state.confirmed_bytes.take().filter(|_| unchanged()) {
+                    (bytes, state.sealed.clone())
+                } else {
+                    let device = self.shared.device()?;
+                    Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
+                        &staged,
+                        &state.carried,
+                        state.removals,
+                        &state.sealed,
+                        &mut **self.shared.random.borrow_mut(),
+                    )?
+                };
             // The store still checks the incarnation and revision for reused bytes.
             match retry_save(
                 self.store
@@ -920,6 +977,7 @@ impl E2eeClient {
                 Ok(Some(revision)) => {
                     state.revision = Some(revision);
                     state.lineage = None;
+                    state.sealed = sealed;
                     self.ensure_open()?;
                     self.shared.keys.borrow_mut().held.hold(staged.clone())?;
                     state.confirmed_bytes = unchanged().then_some(bytes);

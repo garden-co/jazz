@@ -20,9 +20,7 @@ use super::{SpaceKeyState, space_query};
 use crate::account::rows::{self, account_id_cell, row_account_id, uuid_cell};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
-use crate::state::{
-    MEMBER_CHANGE_WAIT, Report, WatchedRows, db_address, row_space, unchecked_address,
-};
+use crate::state::{MEMBER_CHANGE_WAIT, WatchedRows, db_address, row_space, unchecked_address};
 
 /// Live subscriptions to the rows that bring this device its keys: always
 /// its own member rows and the deliveries addressed to it, and, for the
@@ -458,10 +456,22 @@ impl E2eeClient {
         db: &Db,
         watch: &mut SpaceWatch,
     ) -> Result<Vec<(DbSpaceAddress, Result<SpaceKeyState, ClientError>)>, ClientError> {
+        // A new round of `delivery-failed` reports starts here, before
+        // anything that can fail: a sync that stops early must not leave
+        // the last round's spaces muted in this round's sweep.
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .delivery_failures_told
+            .clear();
         self.ensure_open()?;
         let mut interest = self.shared.published.borrow().pending_spaces();
         interest.extend(watch.uses.keys().cloned());
         self.refresh_shared(db, watch, &interest).await?;
+        #[cfg(any(test, feature = "testing"))]
+        if std::mem::take(&mut self.shared.member_watch.borrow_mut().fail_next_sync) {
+            return Err(crate::StoreError::Failed("sync failed for the test".into()).into());
+        }
         // Member rows this client wrote that have committed: their spaces
         // are served now, in use or not (protocol §3.4).
         let committed = self.committed_member_changes(db).await?;
@@ -483,11 +493,31 @@ impl E2eeClient {
         watch.interest.clone_from(&interest);
         watch.unserved.retain(|space| interest.contains(space));
         served.extend(members_changed.intersection(&interest).cloned());
-        let pending_deliveries = if self.shared.keys.borrow().online {
-            std::mem::take(&mut self.shared.member_watch.borrow_mut().pending_deliveries)
+        // Rotations this device made, each due now or after its retry wait
+        // (protocol §3.5), and whether members are left to deliver to.
+        let due: BTreeMap<SpaceAddress, bool> = if self.shared.keys.borrow().online {
+            let now = self.shared.now();
+            self.shared
+                .member_watch
+                .borrow()
+                .pending_deliveries
+                .iter()
+                .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
+                .map(|(space, pending)| (space.clone(), !pending.accounts.is_empty()))
+                .collect()
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
+        let pending_deliveries: BTreeSet<SpaceAddress> = due.keys().cloned().collect();
+        // A space served only because its rotation's rest is due runs that
+        // batch alone, which reads only its accounts' histories: the pass
+        // would read every member's (protocol §3.5). A rotation with no
+        // rest is queued for the pass, which ends with the author's step.
+        let retry_only: BTreeSet<SpaceAddress> = due
+            .iter()
+            .filter(|(space, rest)| **rest && !served.contains(*space))
+            .map(|(space, _)| space.clone())
+            .collect();
         served.extend(pending_deliveries.iter().cloned());
         let mut results = Vec::new();
         for space in served {
@@ -529,17 +559,26 @@ impl E2eeClient {
                     Err(error) => state = Err(error),
                 }
             }
-            // The pass: members that lack a version this device holds.
-            if needs_pass && let Err(error) = self.deliver_pass(db, &space).await {
+            // The rest of this device's rotation: every remaining member,
+            // whether or not another member's delivery reached it.
+            if pending_deliveries.contains(&space)
+                && state.is_ok()
+                && let Err(error) = self.finish_rotation(db, &space).await
+            {
                 state = Err(error);
             }
-            if (needs_pass || pending_deliveries.contains(&space))
+            // The pass: members that lack a version this device holds.
+            let pass = needs_pass && !retry_only.contains(&space);
+            if pass
+                && let Err(error) = self.deliver_pass(db, &space).await
+                && state.is_ok()
+            {
+                state = Err(error);
+            }
+            if (pass || pending_deliveries.contains(&space))
                 && let Err(error) = &state
             {
-                self.shared.flush(vec![Report::DeliveryFailed {
-                    space: db_address(&space),
-                    reason: error.to_string(),
-                }]);
+                self.tell_delivery_failed(&space, error);
             }
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).
@@ -549,7 +588,7 @@ impl E2eeClient {
             {
                 state = Err(error);
             }
-            if interest.contains(&space) {
+            if interest.contains(&space) && !retry_only.contains(&space) {
                 if !needs_pass || state.is_err() {
                     watch.unserved.insert(space.clone());
                 } else {

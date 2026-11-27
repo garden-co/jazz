@@ -1,7 +1,8 @@
 import { mkdtemp, readFile } from "node:fs/promises";
+import { createServer as createNetServer, connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NapiDb } from "jazz-napi";
+import { EncryptionRuntime, NapiDb } from "jazz-napi";
 import { app } from "../../tests/fixtures/encrypted/jazz.generated.js";
 import appFile from "../../tests/fixtures/encrypted/jazz.app.json";
 import permissions from "../../tests/fixtures/encrypted/jazz.permissions.json";
@@ -44,7 +45,7 @@ const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(() => cleanUpTestApp(cleanups));
 
 async function serve(
-  again?: { dir: string; port: number },
+  again?: { dir: string; port?: number },
   served = permissions,
   storage: "sqlite" | "memory" = "sqlite",
 ) {
@@ -97,13 +98,31 @@ it("adds the creator and manages members through typed tables and transactions",
   ]);
 
   const write = members.add(app.projects, id, bob.account);
-  expect((await write.wait({ tier: "global" })).accountId).toBe(bob.account);
-  expect(await members.remove(app.projects, id, bob.account)).toBe(1);
-
-  const space = { table: "projects", id };
-  const transaction = await alice.db.transaction((tx) =>
+  const admitted = await write.wait({ tier: "global" });
+  expect(admitted.accountId).toBe(bob.account);
+  // Adding Bob again returns his existing row and writes nothing.
+  expect(await members.add(app.projects, id, bob.account)).toEqual(admitted);
+  expect(await members.add(app.projects, id, bob.account).wait({ tier: "global" })).toEqual(
+    admitted,
+  );
+  const again = await alice.db.transaction((tx) =>
     tx.encryption.members.add(app.projects, id, bob.account),
   );
+  expect(again.value).toEqual(admitted);
+  // So does adding Alice, the creator, after the space was created.
+  const [creator] = await members.list(app.projects, id);
+  expect(await members.add(app.projects, id, alice.account)).toEqual(creator);
+  expect(await members.list(app.projects, id)).toHaveLength(2);
+  expect(await members.remove(app.projects, id, bob.account)).toBe(1);
+  expect(await members.remove(app.projects, id, bob.account)).toBe(0);
+
+  const space = { table: "projects", id };
+  const transaction = await alice.db.transaction(async (tx) => {
+    const staged = await tx.encryption.members.add(app.projects, id, bob.account);
+    // The transaction sees its own staged member row.
+    expect(await tx.encryption.members.add(app.projects, id, bob.account)).toEqual(staged);
+    return staged;
+  });
   expect(transaction.value.accountId).toBe(bob.account);
   await transaction.wait({ tier: "global" });
   expect((await members.list(space)).map((row) => row.accountId).sort()).toEqual(
@@ -257,15 +276,19 @@ async function addMember(owner: Device, project: string, account: string) {
 function observeStoreClock() {
   const armed: number[] = [];
   const fired: number[] = [];
+  /** When each fired timer was due (`Date.now()` when armed plus its delay). */
+  const firedDue: number[] = [];
   const timeout = globalThis.setTimeout;
   const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
     if (callback.name !== "wakeAtDeadline" || delay === undefined) {
       return timeout(callback, delay, ...args);
     }
     armed.push(delay);
+    const due = Date.now() + delay;
     return timeout(
       (...values) => {
         fired.push(delay);
+        firedDue.push(due);
         callback(...values);
       },
       delay,
@@ -275,27 +298,204 @@ function observeStoreClock() {
   cleanups.push(async () => {
     spy.mockRestore();
   });
-  return { armed, fired };
+  return { armed, fired, firedDue };
+}
+
+/**
+ * What the runtime asks of the app's private store, observed at the native
+ * boundary: its wakes by urgency, the requests taken and the answers given.
+ * Each request arms the runtime's 30 s answer deadline (`after:30000`) and
+ * the answer cancels it.
+ */
+function watchPrivateStore() {
+  const wakes: string[] = [];
+  /** What each `setStoreWake` call installed: a wake, or `null` to clear it. */
+  const installed: Array<"function" | "null"> = [];
+  let taken = 0;
+  let answered = 0;
+  const proto = EncryptionRuntime.prototype as unknown as {
+    setStoreWake(wake: ((urgency: string) => void) | null): void;
+    takeStoreRequests(): string[];
+    replyStore(id: string, ok: boolean, payload: string): boolean;
+  };
+  const setStoreWake = proto.setStoreWake;
+  const takeStoreRequests = proto.takeStoreRequests;
+  const replyStore = proto.replyStore;
+  const spies = [
+    vi.spyOn(proto, "setStoreWake").mockImplementation(function (this: unknown, wake) {
+      installed.push(typeof wake === "function" ? "function" : "null");
+      return setStoreWake.call(
+        this,
+        wake &&
+          ((urgency: string) => {
+            wakes.push(urgency);
+            wake(urgency);
+          }),
+      );
+    }),
+    vi.spyOn(proto, "takeStoreRequests").mockImplementation(function (this: unknown) {
+      const requests = takeStoreRequests.call(this);
+      taken += requests.length;
+      return requests;
+    }),
+    vi.spyOn(proto, "replyStore").mockImplementation(function (this: unknown, ...args) {
+      answered += 1;
+      return replyStore.apply(this, args);
+    }),
+  ];
+  cleanups.push(async () => {
+    for (const spy of spies) spy.mockRestore();
+  });
+  return {
+    wakes,
+    installed,
+    get inFlight() {
+      return taken - answered;
+    },
+    get taken() {
+      return taken;
+    },
+    /**
+     * Resolves once every request taken is answered and no wake arrives for
+     * ten host turns. napi delivers each wake on a later turn, so a chain of
+     * requests (the next asked once the last is answered) shows within one.
+     */
+    async idle(): Promise<void> {
+      const hostTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+      for (let quiet = 0, seen = -1; quiet < 10;) {
+        await hostTurn();
+        quiet = taken === answered && wakes.length === seen ? quiet + 1 : 0;
+        seen = wakes.length;
+      }
+    },
+  };
+}
+
+/**
+ * A fixed loopback address in front of a server that goes away and comes
+ * back. The server can return on any port: a released port can be taken by
+ * any other connection in the meantime (`EADDRINUSE` when the server tries
+ * to listen on it again). Until opened, it drops each connection on accept.
+ */
+async function serverGate() {
+  let target: number | undefined;
+  const sockets = new Set<Socket>();
+  const track = (socket: Socket) => {
+    sockets.add(socket);
+    socket.on("error", () => undefined);
+    socket.once("close", () => sockets.delete(socket));
+  };
+  const gate = createNetServer((client) => {
+    track(client);
+    if (target === undefined) return void client.destroy();
+    const upstream = connect(target, "127.0.0.1");
+    track(upstream);
+    client.once("close", () => upstream.destroy());
+    upstream.once("close", () => client.destroy());
+    client.pipe(upstream).pipe(client);
+  });
+  await new Promise<void>((resolve, reject) => {
+    gate.once("error", reject);
+    gate.listen(0, "127.0.0.1", () => {
+      gate.off("error", reject);
+      resolve();
+    });
+  });
+  cleanups.push(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => gate.close(resolve));
+  });
+  const { port } = gate.address() as AddressInfo;
+  return {
+    serverUrl: `http://127.0.0.1:${port}/jazz`,
+    open(server: { port: number }) {
+      target = server.port;
+    },
+  };
+}
+
+/**
+ * Runs the test's steps against one generous deadline for a real hang, and
+ * names the step that stalled instead of timing out anonymously.
+ */
+function stepsWithin(totalMs: number) {
+  const started = Date.now();
+  const done: string[] = [];
+  return async <T>(name: string, work: Promise<T>): Promise<T> => {
+    const left = totalMs - (Date.now() - started);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stepStarted = Date.now();
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(
+                  `stalled in ${name} for ${Date.now() - stepStarted} ms (after ${done.join(", ")})`,
+                ),
+              ),
+            Math.max(0, left),
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      done.push(`${name} ${Date.now() - stepStarted} ms`);
+    }
+  };
 }
 
 it("waits for the first catalogue without waking the private-store clock", async () => {
-  const first = await serve();
-  await first.stop();
-  const { fired } = observeStoreClock();
-  const alice = await device(first, { wait: false });
-  await alice.db.disconnect();
+  // Real timers throughout, except one fully controlled minute below; the
+  // only time budget is this one, for a real hang.
+  const step = stepsWithin(80_000);
+  const store = watchPrivateStore();
+  const gate = await serverGate();
+  const first = await step("serve", serve());
+  await step("stop", first.stop());
+  const alice = await step(
+    "open the device",
+    device({ ...first, serverUrl: gate.serverUrl }, { wait: false }),
+  );
+  await step("disconnect", alice.db.disconnect());
   const state = () => JSON.parse(alice.db.encryption["native"].encryptionState());
+
+  // Waiting for its first catalogue, the device asks nothing more of its
+  // store, and has no store deadline armed that could wake it later.
+  await step("store idle", store.idle());
+  // The idle checks below hold vacuously if no store wake was ever installed
+  // (no wakes, so no deadline either): first prove the wake is live.
+  expect(store.installed, "setStoreWake installed a wake").toContain("function");
+  expect(store.wakes, "the private store was woken for its requests").toContain("immediate");
+  expect(state().readable).toBe(false);
+  const wakesWhenIdle = [...store.wakes];
+  const deadlines = wakesWhenIdle.filter((urgency) => /^(after:|cancel$)/.test(urgency));
+  expect(deadlines.at(-1) ?? "cancel", JSON.stringify(wakesWhenIdle)).toBe("cancel");
+
+  // A minute offline on a clock only the test moves. No store request is in
+  // flight, so the jump can't expire one; nothing may wake the store.
+  expect(store.inFlight).toBe(0);
+  const takenWhenIdle = store.taken;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  try {
+    await vi.advanceTimersByTimeAsync(60_000);
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(store.wakes).toEqual(wakesWhenIdle);
+  expect(store.taken).toBe(takenWhenIdle);
   expect(state().readable).toBe(false);
 
-  await new Promise((resolve) => setTimeout(resolve, 60_000));
-  expect(fired).toHaveLength(0);
-
-  await serve({ dir: first.dir, port: first.port });
+  gate.open(await step("serve again", serve({ dir: first.dir })));
   try {
-    await alice.db.reconnect();
-    await expect.poll(() => state().status, { timeout: 5_000 }).toBe("active");
+    await step("reconnect", alice.db.reconnect());
+    await step("first catalogue", alice.db.encryption.readable());
+    // Verification has no budget of its own: the step deadline is for a hang.
+    expect(await step("ready", alice.db.encryption.ready({ timeoutMs: Infinity }))).toBe("active");
   } finally {
-    await alice.session.close();
+    await step("close", alice.session.close());
   }
 }, 90_000);
 
@@ -320,7 +520,7 @@ it("arms verification backoff after a transient private-store error", async () =
   expect(fired.some((delay) => delay >= 240 && delay <= 501)).toBe(true);
 }, 60_000);
 
-it("detects a challenge through the approval watch, without a polling timer", async () => {
+it("arms the next two-second approval probe and detects a challenge", async () => {
   const { armed, fired } = observeStoreClock();
   const schema = testApp(appFile);
   const host = await startTestJazz({
@@ -353,18 +553,20 @@ it("detects a challenge through the approval watch, without a polling timer", as
   try {
     await first.devices.challenge(await waiting.deviceId());
     await expect.poll(() => challenge.mock.calls.length, { timeout: 6_000 }).toBe(1);
-    // The watch woke the loop: no two-second approval probe was armed.
     expect(
       armed.some((delay) => delay > 500 && delay <= 2001),
       JSON.stringify({ armed, fired }),
-    ).toBe(false);
+    ).toBe(true);
+    await expect
+      .poll(() => fired.some((delay) => delay > 500 && delay <= 2001), { timeout: 8_000 })
+      .toBe(true);
   } finally {
     stop();
   }
 }, 60_000);
 
 it("wakes for a write deadline while the active device is offline", async () => {
-  const { fired } = observeStoreClock();
+  const { fired, firedDue } = observeStoreClock();
   const host = await serve(undefined, permissions, "memory");
   const store = memoryPrivateStore();
   const alice = await device(host, { privateStore: store });
@@ -385,15 +587,25 @@ it("wakes for a write deadline while the active device is offline", async () => 
   });
   try {
     const remaining = 5_000;
+    const startedAt = Date.now() - (10_000 - remaining);
+    // A write retry gives up 10 s after it started.
+    const deadline = startedAt + 10_000;
     const result = await alice.db.encryption["native"].encryptionCall("retryWrite", {
       scopeId,
       identifier: id,
-      startedAt: Date.now() - (10_000 - remaining),
+      startedAt,
       repeated: false,
     });
+    const returned = Date.now();
     expect(JSON.parse(result)).toBe("stop");
     expect(delayed.mock.calls.some(([, , name]) => name.startsWith("held-"))).toBe(true);
-    expect(fired.some((delay) => delay > 0 && delay <= remaining + 1)).toBe(true);
+    // The timer that fired was due at the write's own deadline, not at some
+    // earlier wake: due no sooner than the deadline (less clock rounding)
+    // and no later than the call's return.
+    expect(
+      firedDue.some((due) => due >= deadline - 5 && due <= returned),
+      JSON.stringify({ deadline, fired, firedDue }),
+    ).toBe(true);
   } finally {
     release();
     delayed.mockRestore();
@@ -1378,6 +1590,29 @@ describe("encryption on Node, end to end", () => {
         blockedReadable.mockRestore();
       }
     },
+  );
+
+  it.each(["all", "one"] as const)(
+    "%s waiting for readability ends with closed when the database closes",
+    async (method) => {
+      const first = await serve();
+      await first.stop();
+      const alice = await device(first, { wait: false });
+      await alice.db.disconnect();
+      const read = alice.db[method](app.tasks.where({ id: crypto.randomUUID() }), {
+        tier: "local-first",
+      });
+      const settled = vi.fn();
+      void read.then(settled, settled);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(settled).not.toHaveBeenCalled();
+
+      const closing = Date.now();
+      await alice.session.close();
+      await expect(read).rejects.toMatchObject({ code: "closed" });
+      expect(Date.now() - closing).toBeLessThan(1_000);
+    },
+    30_000,
   );
 
   it("a returning device reads its encrypted rows offline, and its live query goes on once the server is back", async () => {
