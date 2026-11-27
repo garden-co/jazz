@@ -480,3 +480,19 @@ test("sealing the plain build drops wasm-pack's .gitignore, which would keep it 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("jazz-wasm publishes the plain build's files and exports it as jazz-wasm/plain", () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL("../../crates/jazz-wasm/package.json", import.meta.url), "utf8"),
+  );
+  const { packageDir, outName } = wasmBuilds["wasm-plain"];
+  for (const file of [`${outName}_bg.wasm`, `${outName}.js`, `${outName}.d.ts`])
+    assert.ok(
+      manifest.files.includes(`${packageDir}/${file}`),
+      `jazz-wasm's files list ${packageDir}/${file}`,
+    );
+  assert.deepEqual(manifest.exports["./plain"], {
+    types: `./${packageDir}/${outName}.d.ts`,
+    default: `./${packageDir}/${outName}.js`,
+  });
+});
