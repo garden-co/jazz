@@ -712,7 +712,7 @@ describe("SharedWorker bridge with IndexedDB", () => {
     };
     const first = track(await createDb(config));
     try {
-      const physicalDbName = resolveDefaultPersistentDbName(first.config);
+      const physicalDbName = resolveDefaultPersistentDbName(first.getConfig());
       await first.all(encryptedApp.notes, { tier: "local-first" });
       const workerName = createBrowserSharedWorkerBaseName(undefined, physicalDbName);
       localStorage.setItem(`jazz:shared-worker-generation:${workerName}`, "1");
