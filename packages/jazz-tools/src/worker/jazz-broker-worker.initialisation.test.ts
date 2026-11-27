@@ -2130,6 +2130,29 @@ describe("broker worker context initialization", () => {
     expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses an encrypted app's keyless open under the plain WASM build", async () => {
+    // The plain build's WasmDb has no keyless open (plain-build-refusals.test.ts).
+    mocks.loadWasmModule.mockResolvedValue({
+      WasmDb: {
+        openBrowser: mocks.openBrowser,
+        openBrowserWithSelfSignedProof: mocks.openBrowserWithSelfSignedProof,
+      },
+    });
+    const keyless = {
+      ...options("plain-keyless"),
+      runtimeSources: { wasmVariant: "plain" as const },
+      keyless: { bindings: "{}", environment: "dev" },
+    };
+    expect((await connect(keyless, "keyless-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        message:
+          "WASM runtime does not support encrypted apps; rebuild the matching Jazz WASM artifact",
+      },
+    });
+    expect(mocks.openBrowser).not.toHaveBeenCalled();
+  });
+
   it("never aliases distinct supplied WASM byte arrays to the first worker realm", async () => {
     const firstOptions = {
       ...options("first-source"),

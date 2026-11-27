@@ -136,6 +136,18 @@ const sealedPlainDir = sealedWasmPlainPackage ?? correctnessSnapshot?.wasmPlainP
 const jazzWasmPlainTestEntry = sealedPlainDir
   ? resolve(sealedPlainDir, "jazz_wasm_plain.js")
   : resolve(__dirname, "../../crates/jazz-wasm/plain/pkg/jazz_wasm_plain.js");
+// Every WASM request the dev server gets, from pages and their workers, for
+// tests that check which build a worker loaded.
+const wasmRequests: string[] = [];
+const wasmRequestLog = {
+  name: "jazz-wasm-request-log",
+  configureServer(server: { middlewares: { use(handler: Function): void } }) {
+    server.middlewares.use((request: { url?: string }, _response: unknown, next: () => void) => {
+      if ((request.url ?? "").split("?")[0]!.endsWith(".wasm")) wasmRequests.push(request.url!);
+      next();
+    });
+  },
+};
 const workerFaultBundle = createWorkerFaultBundleFixture(
   sealedWasmPackage ?? correctnessSnapshot?.wasmPackage,
   sealedPlainDir,
@@ -158,6 +170,7 @@ export default defineConfig({
   },
   plugins: [
     jazzBrowserServerLifecycle,
+    wasmRequestLog,
     workerFaultBundle.plugin,
     ...(sealedWasmPackage || correctnessSnapshot
       ? [
@@ -243,6 +256,7 @@ export default defineConfig({
           return JSON.parse(readFileSync(resolve(directory, file), "utf8"));
         },
         workerFaultBundleUrl: async () => workerFaultBundle.url(),
+        wasmRequests: async () => [...wasmRequests],
         // Chromium only: caps (or, with `null`, restores) the storage quota of
         // `origin` through CDP, so a test can run IndexedDB out of space.
         overrideStorageQuota: async ({ page }, origin: string, quotaSize: number | null) =>
