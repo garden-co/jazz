@@ -99,60 +99,82 @@ pub struct HeldRowsSample {
     pub bytes: u64,
 }
 
-/// The file a store lives in.
-#[derive(Clone)]
-pub(super) enum Source {
-    /// The database file containing rows and host tables.
-    File(PathBuf),
-    /// An in-memory store shared by name within this process.
-    Memory(String),
-    Managed(ManagedStore),
+/// Opens the store-thread writer and reads of committed host tables for one database.
+/// Reopening the writer during runtime recovery must reach that same database.
+trait SqliteProvider: Send + Sync {
+    fn open_writer(&self) -> Result<StoreFile, String>;
+    fn open_reader(&self) -> Result<HostReader, String>;
 }
 
-impl Source {
-    pub(super) fn new(storage: &SqliteSource) -> Self {
-        static NEXT_MEMORY_STORE: AtomicU64 = AtomicU64::new(0);
-        match storage {
-            SqliteSource::Managed(store) => Self::Managed(store.clone()),
-            SqliteSource::InMemory => Self::Memory(format!(
-                "jazz-server-{}-{}",
-                std::process::id(),
-                NEXT_MEMORY_STORE.fetch_add(1, Ordering::Relaxed)
-            )),
-            SqliteSource::File(path) => Self::File(path.clone()),
+struct FileStore(PathBuf);
+
+impl SqliteProvider for FileStore {
+    fn open_writer(&self) -> Result<StoreFile, String> {
+        let path = &self.0;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
         }
+        // Every commit (rows, catalogue, account registry) is durable when it returns.
+        block_on(StoreFile::open(
+            path,
+            FileOptions {
+                synchronous_full: true,
+                ..FileOptions::default()
+            },
+        ))
+        .map_err(writer_error)
     }
 
-    pub(super) fn open(&self) -> Result<StoreFile, String> {
-        match self {
-            Self::Managed(store) => jazz::db::block_on(StoreFile::from_storage((store.0)())),
-            Self::Memory(name) => jazz::db::block_on(StoreFile::shared_memory(name)),
-            Self::File(path) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| format!("create {}: {error}", parent.display()))?;
-                }
-                // Every commit (rows, catalogue, account registry) is durable
-                // when it returns.
-                jazz::db::block_on(StoreFile::open(
-                    path,
-                    FileOptions {
-                        synchronous_full: true,
-                        ..FileOptions::default()
-                    },
-                ))
+    fn open_reader(&self) -> Result<HostReader, String> {
+        HostReader::open(&self.0, None).map_err(reader_error)
+    }
+}
+
+struct MemoryStore(String);
+
+impl SqliteProvider for MemoryStore {
+    fn open_writer(&self) -> Result<StoreFile, String> {
+        block_on(StoreFile::shared_memory(&self.0)).map_err(writer_error)
+    }
+
+    fn open_reader(&self) -> Result<HostReader, String> {
+        HostReader::shared_memory(&self.0).map_err(reader_error)
+    }
+}
+
+impl SqliteProvider for ManagedConnections {
+    fn open_writer(&self) -> Result<StoreFile, String> {
+        block_on(StoreFile::from_storage(self()?)).map_err(writer_error)
+    }
+
+    fn open_reader(&self) -> Result<HostReader, String> {
+        HostReader::from_storage(self()?).map_err(reader_error)
+    }
+}
+
+fn writer_error(error: jazz::db::Error) -> String {
+    format!("open server store: {error}")
+}
+
+fn reader_error(error: jazz::db::Error) -> String {
+    format!("open server store reader: {error}")
+}
+
+impl StorageConfig {
+    fn provider(&self) -> Result<Arc<dyn SqliteProvider>, String> {
+        Ok(match &self.backend {
+            StorageBackend::Persistent { path } => Arc::new(FileStore(path.join("jazz.sqlite"))),
+            StorageBackend::Managed(store) => Arc::new(store.0.clone().open()?),
+            StorageBackend::InMemory => {
+                static NEXT_MEMORY_STORE: AtomicU64 = AtomicU64::new(0);
+                Arc::new(MemoryStore(format!(
+                    "jazz-server-{}-{}",
+                    std::process::id(),
+                    NEXT_MEMORY_STORE.fetch_add(1, Ordering::Relaxed)
+                )))
             }
-        }
-        .map_err(|error| format!("open server store: {error}"))
-    }
-
-    pub(super) fn reader(&self) -> Result<HostReader, String> {
-        match self {
-            Self::Managed(store) => HostReader::from_storage((store.0)()),
-            Self::Memory(name) => HostReader::shared_memory(name),
-            Self::File(path) => HostReader::open(path, None),
-        }
-        .map_err(|error| format!("open server store reader: {error}"))
+        })
     }
 }
 
@@ -462,7 +484,7 @@ impl ChunkIoRunner {
 impl AppStore {
     /// Open the store `storage` names on its own thread.
     pub fn open(storage: &StorageConfig) -> Result<Self, String> {
-        let source = Source::new(&storage.source);
+        let provider = storage.provider()?;
         let blobs = storage.blobs.clone();
         let (work, receiver) = std_mpsc::channel::<Work>();
         let thread_wake = work.clone();
@@ -472,8 +494,8 @@ impl AppStore {
         let fault = Arc::new(Mutex::new(None));
         let app = Arc::new(Mutex::new(None));
         let held = HeldGauge::default();
-        let (thread_source, thread_ticks, thread_fault, thread_app, thread_held) = (
-            source.clone(),
+        let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
+            Arc::clone(&provider),
             Arc::clone(&tick_queued),
             Arc::clone(&fault),
             Arc::clone(&app),
@@ -489,7 +511,7 @@ impl AppStore {
         }
         let join = thread
             .spawn(move || {
-                let file = match thread_source.open() {
+                let file = match thread_provider.open_writer() {
                     Ok(file) => {
                         let _ = opened_tx.send(Ok(()));
                         file
@@ -500,7 +522,7 @@ impl AppStore {
                     }
                 };
                 StoreLoop {
-                    source: thread_source,
+                    provider: thread_provider,
                     blobs,
                     work: receiver,
                     wake: thread_wake,
@@ -523,7 +545,7 @@ impl AppStore {
             .recv()
             .map_err(|_| "server store thread exited before opening".to_owned())
             .and_then(|opened| opened)
-            .and_then(|()| source.reader());
+            .and_then(|()| provider.open_reader());
         let reader = match opened {
             Ok(reader) => Arc::new(reader),
             Err(error) => {
@@ -805,7 +827,7 @@ impl Unavailable {
 
 /// The store thread.
 pub(super) struct StoreLoop {
-    pub(super) source: Source,
+    provider: Arc<dyn SqliteProvider>,
     blobs: Blobs,
     pub(super) work: std_mpsc::Receiver<Work>,
     /// Hands runtime work back to this loop (a network chunk store's
@@ -905,7 +927,7 @@ impl StoreLoop {
 
     pub(super) fn host_job(&mut self, job: HostJob) {
         if let State::Idle(Err(_)) = self.state {
-            self.state = State::Idle(self.source.open());
+            self.state = State::Idle(self.provider.open_writer());
         }
         let ran = match &self.state {
             State::Idle(Ok(file)) => catch_unwind(AssertUnwindSafe(|| job(file))),
@@ -926,7 +948,7 @@ impl StoreLoop {
                 State::Idle(_) => {
                     tracing::error!(%panic, "server store host work panicked");
                     self.state = State::Idle(Err(String::new()));
-                    self.state = State::Idle(self.source.open());
+                    self.state = State::Idle(self.provider.open_writer());
                 }
             }
         }
@@ -981,7 +1003,7 @@ impl StoreLoop {
                     self.wake.clone(),
                     runtime.any_stored_catalogue,
                     self.app.lock().ok().and_then(|app| app.clone()),
-                    self.source.reader().is_ok(),
+                    self.provider.open_reader().is_ok(),
                     initial,
                 )
             }))
@@ -1001,7 +1023,7 @@ impl StoreLoop {
                 Ok(())
             }
             Err(error) => {
-                self.state = State::Idle(self.source.open());
+                self.state = State::Idle(self.provider.open_writer());
                 Err(error)
             }
         }
@@ -1070,7 +1092,7 @@ impl StoreLoop {
         // A runtime that panicked may panic again on its way down; the file
         // is reopened either way.
         let _ = catch_unwind(AssertUnwindSafe(move || owner.close()));
-        self.state = State::Idle(self.source.open());
+        self.state = State::Idle(self.provider.open_writer());
     }
 }
 

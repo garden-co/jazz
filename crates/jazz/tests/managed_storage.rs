@@ -210,7 +210,7 @@ fn a_transaction_handles_stage_is_refused_on_managed_storage() {
 /// ```
 #[test]
 fn a_write_failing_partway_leaves_nothing_on_managed_storage() {
-    use jazz::storage::Backend as _;
+    use jazz::storage::{Backend as _, Cursor as _};
     let sql = EmulatedObjectSql::open_in_memory().unwrap();
     let db = open_on(sql.clone());
     let mut first = seat("A", false);

@@ -575,6 +575,7 @@ fn rejected_initialization_leaves_no_jazz_objects() {
                 observer
                     .prepare(
                         "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+                        false,
                     )
                     .unwrap()
                     .query_map([], |row| {

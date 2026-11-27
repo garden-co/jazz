@@ -90,7 +90,7 @@ pub(crate) async fn check(conn: &Storage) -> Result<bool, Error> {
         return Err(unsupported("Jazz format stamp is not a table"));
     }
     let versions: Vec<crate::storage::Value> = (async {
-        let mut statement = conn.prepare(&format!("SELECT version FROM {STAMP_TABLE}"))?;
+        let mut statement = conn.prepare(&format!("SELECT version FROM {STAMP_TABLE}"), false)?;
         {
             statement
                 .query_map([], |row| row.get(0))
@@ -123,7 +123,7 @@ async fn is_groove_sqlite(conn: &Storage) -> Result<bool, Error> {
         return Ok(false);
     }
     let columns: Vec<(String, i64)> = (async {
-        let mut statement = conn.prepare("PRAGMA table_info('meta')")?;
+        let mut statement = conn.prepare("PRAGMA table_info('meta')", false)?;
         {
             statement
                 .query_map([], |row| Ok((row.get(1)?, row.get(5)?)))

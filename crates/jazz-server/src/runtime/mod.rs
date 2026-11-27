@@ -8,7 +8,7 @@
 //! Shutdown joins the owner, so the store is closed when it returns.
 //!
 //! One app's state is one SQLite file: the owner thread is also the only
-//! connection to it. It starts before the runtime does (an [`AppStore`]),
+//! writer. It starts before the runtime does (an [`AppStore`]),
 //! serving the server's host tables (catalogue, account registry), and the
 //! runtime's [`Db`] opens on the same connection once a schema is known.
 
@@ -69,9 +69,33 @@ use tokio::sync::{oneshot, watch};
 /// Encoded frames exchanged with a host transport.
 pub type AbiBytes = Vec<u8>;
 
-/// Opens connections to the same host-managed SQLite database.
+/// Opens independent connections to one database, including during writer recovery.
+pub type ManagedConnections = Arc<dyn Fn() -> Result<jazz::storage::Storage, String> + Send + Sync>;
+
+/// Configuration for a host-provided Jazz SQL store.
+pub trait ManagedDatabase: Send + Sync + 'static {
+    fn open(self: Arc<Self>) -> Result<ManagedConnections, String>;
+
+    /// Check host-specific deployment constraints before opening the database.
+    #[cfg(feature = "native")]
+    fn validate_server(
+        &self,
+        _app: jazz::tools::AppId,
+        _blobs: &crate::server::BlobStore,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl<F: Fn() -> jazz::storage::Storage + Send + Sync + 'static> ManagedDatabase for F {
+    fn open(self: Arc<Self>) -> Result<ManagedConnections, String> {
+        Ok(Arc::new(move || Ok(self())))
+    }
+}
+
+/// A configured managed database.
 #[derive(Clone)]
-pub struct ManagedStore(pub Arc<dyn Fn() -> jazz::storage::Storage + Send + Sync>);
+pub struct ManagedStore(pub Arc<dyn ManagedDatabase>);
 
 impl std::fmt::Debug for ManagedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,17 +113,30 @@ impl Eq for ManagedStore {}
 /// Where the runtime keeps its store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageConfig {
-    source: SqliteSource,
+    backend: StorageBackend,
     blobs: Blobs,
     /// The store thread's stack, if not Rust's default for spawned threads.
     store_stack: Option<usize>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SqliteSource {
-    InMemory,
+/// Where the server and runtime open their row store.
+///
+/// `Persistent` keeps the runtime's rows, the catalogue and the account
+/// registry in one SQLite file, `jazz.sqlite`, in the data directory.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum StorageBackend {
+    /// The host supplies the SQLite connection, as Rivet does for each actor.
     Managed(ManagedStore),
-    File(PathBuf),
+    InMemory,
+    Persistent {
+        path: PathBuf,
+    },
+}
+
+impl StorageBackend {
+    pub fn managed(store: impl ManagedDatabase) -> Self {
+        Self::Managed(ManagedStore(Arc::new(store)))
+    }
 }
 
 /// Where a SQLite store keeps settled large-value bytes.
@@ -139,29 +176,26 @@ impl PartialEq for NetworkChunkStore {
 impl Eq for NetworkChunkStore {}
 
 impl StorageConfig {
-    pub fn in_memory() -> Self {
+    /// Configure a row store with in-database blobs.
+    pub fn new(backend: StorageBackend) -> Self {
         Self {
-            source: SqliteSource::InMemory,
+            backend,
             blobs: Blobs::InFile,
             store_stack: None,
         }
     }
 
+    pub fn in_memory() -> Self {
+        Self::new(StorageBackend::InMemory)
+    }
+
     pub fn managed(store: ManagedStore) -> Self {
-        Self {
-            source: SqliteSource::Managed(store),
-            blobs: Blobs::InFile,
-            store_stack: None,
-        }
+        Self::new(StorageBackend::Managed(store))
     }
 
     /// The durable store inside a server data directory.
     pub fn data_dir(path: impl Into<PathBuf>) -> Self {
-        Self {
-            source: SqliteSource::File(path.into().join("jazz.sqlite")),
-            blobs: Blobs::InFile,
-            store_stack: None,
-        }
+        Self::new(StorageBackend::Persistent { path: path.into() })
     }
 
     /// The same store, with settled large-value bytes kept as files in
@@ -173,7 +207,7 @@ impl StorageConfig {
     /// The same store, with settled large-value bytes in `blobs`. In memory
     /// it changes nothing.
     pub fn with_blobs(mut self, blobs: Blobs) -> Self {
-        if !matches!(self.source, SqliteSource::InMemory) {
+        if !matches!(self.backend, StorageBackend::InMemory) {
             self.blobs = blobs;
         }
         self

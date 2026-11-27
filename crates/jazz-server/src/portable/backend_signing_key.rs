@@ -60,16 +60,18 @@ pub async fn stored(storage: &Storage, fresh: impl FnOnce() -> Key) -> Result<Ke
         .scope("jazz_backend_signing_key", async |storage| {
             storage.execute_batch(CREATE).await.map_err(storage_error)?;
             async {
-                let mut statement = storage.prepare_cached(
+                let mut statement = storage.prepare(
                     "INSERT OR IGNORE INTO _jazz_host_backend_signing_key (id, key) VALUES (1, ?1)",
+                    true,
                 )?;
                 statement.execute([fresh.as_slice()]).await
             }
             .await
             .map_err(storage_error)?;
             async {
-                let mut statement = storage.prepare_cached(
+                let mut statement = storage.prepare(
                     "SELECT key FROM _jazz_host_backend_signing_key WHERE id = 1",
+                    true,
                 )?;
                 statement
                     .query_row([], |row| row.get::<_, Vec<u8>>(0))

@@ -182,9 +182,10 @@ pub async fn revoke_sessions(
     storage
         .scope("jazz_account_session_revocation", async |storage| {
             async {
-                let mut statement = storage.prepare_cached(
+                let mut statement = storage.prepare(
                     "DELETE FROM _jazz_host_account_session_revocations \
                      WHERE revoked_before_ms < ?1",
+                    true,
                 )?;
                 statement.execute([signed(forget_before)?]).await
             }
@@ -194,11 +195,12 @@ pub async fn revoke_sessions(
             // a data-modifying statement. The scope reads its own write.
             let before = signed(before_ms).map_err(storage_error)?;
             async {
-                let mut statement = storage.prepare_cached(
+                let mut statement = storage.prepare(
                     "INSERT INTO _jazz_host_account_session_revocations \
                      (issuer, subject, revoked_before_ms) VALUES (?1, ?2, ?3) \
                      ON CONFLICT (issuer, subject) DO UPDATE SET revoked_before_ms = \
                      max(revoked_before_ms, excluded.revoked_before_ms)",
+                    true,
                 )?;
                 statement
                     .execute([&principal.issuer as &dyn ToSql, &principal.subject, &before])
@@ -237,9 +239,10 @@ pub fn session_revoked(mark: Option<u64>, authenticated_at_ms: u64) -> bool {
 
 async fn stored_mark(storage: &Storage, principal: &Principal) -> Result<Option<i64>, SqlError> {
     async {
-        let mut statement = storage.prepare_cached(
+        let mut statement = storage.prepare(
             "SELECT revoked_before_ms FROM _jazz_host_account_session_revocations \
              WHERE issuer = ?1 AND subject = ?2",
+            true,
         )?;
         statement
             .query_row([&principal.issuer, &principal.subject], |row| {
@@ -262,9 +265,10 @@ impl AccountState for Sql<'_> {
         principal: &Principal,
     ) -> Result<Option<Assignment>, RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "SELECT account, active, manage_identities, generation \
                  FROM _jazz_host_account_identities WHERE issuer = ?1 AND subject = ?2",
+                true,
             )?;
             statement
                 .query_row([&principal.issuer, &principal.subject], |row| {
@@ -293,8 +297,9 @@ impl AccountState for Sql<'_> {
 
     async fn account_assigned(&mut self, account: AccountId) -> Result<bool, RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities WHERE account = ?1)",
+                true,
             )?;
             statement
                 .query_row([account.0.as_bytes()], |row| row.get(0))
@@ -306,10 +311,11 @@ impl AccountState for Sql<'_> {
 
     async fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "SELECT account, approver_issuer, approver_subject, approver_generation, \
                  candidate_issuer, candidate_subject, expires_at, completed \
                  FROM _jazz_host_account_links WHERE nonce = ?1",
+                true,
             )?;
             statement
                 .query_row([nonce.as_bytes()], |row| {
@@ -355,10 +361,11 @@ impl AccountState for Sql<'_> {
     ) -> Result<(), RegistryError> {
         let generation = signed(assignment.generation).map_err(unavailable)?;
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "INSERT OR REPLACE INTO _jazz_host_account_identities \
                  (issuer, subject, account, active, manage_identities, generation) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                true,
             )?;
             statement
                 .execute([
@@ -380,11 +387,12 @@ impl AccountState for Sql<'_> {
         let approver_generation = signed(link.approver_generation).map_err(unavailable)?;
         let expires_at = signed(link.expires_at).map_err(unavailable)?;
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "INSERT OR REPLACE INTO _jazz_host_account_links \
                  (nonce, account, approver_issuer, approver_subject, approver_generation, \
                  candidate_issuer, candidate_subject, expires_at, completed) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                true,
             )?;
             statement
                 .execute([
@@ -407,8 +415,9 @@ impl AccountState for Sql<'_> {
 
     async fn prune_links(&mut self, now: u64) -> Result<(), RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "DELETE FROM _jazz_host_account_links WHERE completed = 0 AND expires_at <= ?1",
+                true,
             )?;
             statement.execute([signed(now)?]).await
         }
@@ -1028,8 +1037,9 @@ async fn identities_of(
     account: AccountId,
 ) -> Result<Vec<(String, String)>, jazz::db::Error> {
     let mut statement = conn
-        .prepare_cached(
+        .prepare(
             "SELECT issuer, subject FROM _jazz_host_account_identities WHERE account = ?1",
+            true,
         )
         .map_err(storage_error)?;
     statement

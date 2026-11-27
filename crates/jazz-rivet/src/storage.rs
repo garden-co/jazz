@@ -55,7 +55,8 @@ impl Connection {
         if self.failed.load(Ordering::Acquire) {
             return Err(error("Rivet transaction failed; reopen the actor database"));
         }
-        let mut future = std::pin::pin!(future);
+        // Keep Rivet I/O futures off the store thread stack during nested Jazz operations.
+        let mut future = Box::pin(future);
         std::future::poll_fn(|cx| {
             let _entered = self.runtime.enter();
             future.as_mut().poll(cx)
@@ -105,13 +106,12 @@ fn bind(params: &[Value]) -> SqlResult<Option<Vec<BindParam>>> {
         .map(Some)
 }
 
-struct Rows {
+pub struct Rows {
     columns: Vec<String>,
     rows: std::vec::IntoIter<Vec<ColumnValue>>,
     current: Vec<Value>,
 }
 
-#[async_trait::async_trait(?Send)]
 impl Cursor for Rows {
     fn columns(&self) -> &[String] {
         &self.columns
@@ -132,9 +132,9 @@ impl Cursor for Rows {
     }
 }
 
-#[async_trait::async_trait(?Send)]
 impl Backend for Connection {
-    async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+    type Rows<'a> = Rows;
+    async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<Self::Rows<'_>> {
         let sql = sql.trim().trim_end_matches(';');
         let upper = sql
             .split_whitespace()
@@ -157,11 +157,11 @@ impl Backend for Connection {
             Some(tx) => self.run(tx.execute(sql, args)).await?.into_query_result(),
             None => self.run(self.db.query(sql, args)).await?,
         };
-        Ok(Box::new(Rows {
+        Ok(Rows {
             columns: result.columns,
             rows: result.rows.into_iter(),
             current: Vec::new(),
-        }))
+        })
     }
 
     async fn execute(&self, sql: &str, params: &[Value]) -> SqlResult<usize> {
@@ -181,7 +181,7 @@ impl Backend for Connection {
         Ok(())
     }
 
-    async fn transaction(&self, body: TransactionBody<'_>) -> SqlResult<()> {
+    async fn transaction(&self, body: TransactionBody<'_, Self>) -> SqlResult<()> {
         let outer = self.transaction.is_none();
         let name = format!("jazz_scope_{}", self.depth);
         let tx = match &self.transaction {

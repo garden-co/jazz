@@ -239,7 +239,6 @@ mod tests {
         .await;
     }
 
-    #[async_trait::async_trait(?Send)]
     impl Cursor for RegistryRows {
         async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
             yield_to_caller(&self.caller_resumed).await;
@@ -252,9 +251,10 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait(?Send)]
     impl Backend for SuspendingRegistrySql {
-        async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+        type Rows<'a> = RegistryRows;
+
+        async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<Self::Rows<'_>> {
             yield_to_caller(&self.caller_resumed).await;
             let conn = self.conn.lock().unwrap();
             let mut statement = conn.prepare_cached(sql)?;
@@ -272,12 +272,12 @@ mod tests {
                     .collect::<Result<_, _>>()?;
                 result.push_back(cells);
             }
-            Ok(Box::new(RegistryRows {
+            Ok(RegistryRows {
                 columns,
                 rows: result,
                 current: None,
                 caller_resumed: Arc::clone(&self.caller_resumed),
-            }))
+            })
         }
 
         async fn execute(&self, _: &str, _: &[Value]) -> SqlResult<usize> {
@@ -288,7 +288,7 @@ mod tests {
             unreachable!()
         }
 
-        async fn transaction(&self, _: TransactionBody<'_>) -> SqlResult<()> {
+        async fn transaction(&self, _: TransactionBody<'_, Self>) -> SqlResult<()> {
             unreachable!()
         }
 

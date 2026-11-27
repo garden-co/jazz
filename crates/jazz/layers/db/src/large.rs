@@ -197,13 +197,14 @@ pub(crate) async fn begin_offload(
 ) -> Result<Vec<(NodeKey, Vec<u8>)>, Error> {
     conn.scope("jazz_lv_offload", async |conn| {
         let picked: Vec<(Vec<u8>, Vec<u8>)> = (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "SELECT o.hash, n.bytes FROM _jazz_lv_offload o \
                  JOIN _jazz_lv_node n ON n.hash = o.hash \
                  WHERE NOT EXISTS (SELECT 1 FROM _jazz_lv_unpushed WHERE hash = o.hash) \
                  AND NOT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE hash = o.hash) \
                  AND NOT EXISTS (SELECT 1 FROM _jazz_lv_upload_node WHERE hash = o.hash) \
                  LIMIT ?1",
+                true,
             )?;
             {
                 statement
@@ -216,7 +217,10 @@ pub(crate) async fn begin_offload(
         .await
         .map_err(storage)?;
         let mut mark = conn
-            .prepare_cached("UPDATE _jazz_lv_offload SET state = 1 WHERE hash = ?1")
+            .prepare(
+                "UPDATE _jazz_lv_offload SET state = 1 WHERE hash = ?1",
+                true,
+            )
             .map_err(storage)?;
         let mut out = Vec::with_capacity(picked.len());
         for (hash, bytes) in picked {
@@ -233,13 +237,16 @@ pub(crate) async fn begin_offload(
 pub(crate) async fn offloaded(conn: &Storage, node: &NodeKey) -> Result<(), Error> {
     let hash = node.hash.as_slice();
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "UPDATE _jazz_lv_node SET bytes = X'' WHERE hash = ?1 AND EXISTS \
          (SELECT 1 FROM _jazz_lv_offload WHERE hash = ?1 AND state = 1)",
+            true,
         )?;
         statement.execute([hash]).await?;
-        let mut statement =
-            conn.prepare_cached("DELETE FROM _jazz_lv_offload WHERE hash = ?1 AND state = 1")?;
+        let mut statement = conn.prepare(
+            "DELETE FROM _jazz_lv_offload WHERE hash = ?1 AND state = 1",
+            true,
+        )?;
         statement.execute([hash]).await
     })
     .await
@@ -251,7 +258,7 @@ pub(crate) async fn offloaded(conn: &Storage, node: &NodeKey) -> Result<(), Erro
 pub(crate) async fn pending_deletes(conn: &Storage, limit: usize) -> Result<Vec<NodeKey>, Error> {
     let rows: Vec<Vec<u8>> = (async {
         let mut statement =
-            conn.prepare_cached("SELECT hash FROM _jazz_lv_offload_delete LIMIT ?1")?;
+            conn.prepare("SELECT hash FROM _jazz_lv_offload_delete LIMIT ?1", true)?;
         {
             statement
                 .query_map([limit as i64], |r| r.get(0))
@@ -269,7 +276,7 @@ pub(crate) async fn pending_deletes(conn: &Storage, limit: usize) -> Result<Vec<
 pub(crate) async fn deleted(conn: &Storage, node: &NodeKey) -> Result<(), Error> {
     (async {
         let mut statement =
-            conn.prepare_cached("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1")?;
+            conn.prepare("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1", true)?;
         statement.execute([node.hash.as_slice()]).await
     })
     .await
@@ -415,6 +422,7 @@ pub(crate) async fn stored_large_columns(
     let sqls: Vec<(String, String)> = (async {
         let mut statement = conn.prepare(
             "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1",
+            false,
         )?;
         {
             statement
@@ -669,51 +677,13 @@ struct Cached {
 }
 
 impl Chunks {
-    /// Chunks of a store in memory (`path` is `None`) or the file at
-    /// `path`, on its VFS.
-    #[cfg(test)]
-    pub(crate) fn install(
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+    /// With a reader the cache can evict persisted nodes and reload them on demand.
+    pub(crate) fn new(
+        reader: Option<Storage>,
         store: Option<Arc<dyn ChunkStore>>,
         host_io: bool,
-    ) -> Result<Arc<Self>, Error> {
-        Self::install_reading(path, None, store, host_io)
-    }
-
-    /// [`Self::install`] for a store read through `shared` when it has one:
-    /// a managed store's own backend ([`Storage::shared_reader`]), which is
-    /// durable, so the cache is bounded as a file's is and reads what it
-    /// lacks back through it (after a Durable Object restarts, say).
-    /// Without one, a store with no path is in memory and the cache is its
-    /// only readable copy of its nodes.
-    pub(crate) fn install_reading(
-        path: Option<(&std::path::Path, Option<&'static str>)>,
-        shared: Option<Storage>,
-        store: Option<Arc<dyn ChunkStore>>,
-        host_io: bool,
-    ) -> Result<Arc<Self>, Error> {
-        let reader = match (path, shared) {
-            (_, Some(shared)) => Some(shared),
-            (None, None) => None,
-            #[cfg(not(feature = "sqlite"))]
-            (Some(_), None) => {
-                return Err(crate::values::unsupported(
-                    "file chunk reader requires sqlite",
-                ));
-            }
-            #[cfg(feature = "sqlite")]
-            (Some((path, vfs)), None) => {
-                let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                let reader = match vfs {
-                    None => Storage::open_with_flags(path, flags),
-                    Some(vfs) => Storage::open_with_flags_and_vfs(path, flags, vfs),
-                }
-                .map_err(storage)?;
-                Some(reader)
-            }
-        };
-        let chunks = Arc::new(Self {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(State {
                 nodes: HashMap::new(),
                 epochs: HashMap::new(),
@@ -732,8 +702,7 @@ impl Chunks {
             }),
             store,
             host_io,
-        });
-        Ok(chunks)
+        })
     }
 
     /// Cache a node the open transaction wrote.
@@ -1008,8 +977,10 @@ impl Chunks {
         };
         let reader = reader.lock().await;
         let found: Option<(Vec<u8>, Vec<u8>, i64)> = (async {
-            let mut statement = reader
-                .prepare_cached("SELECT base, edits, count FROM _jazz_lv_epoch WHERE id = ?1")?;
+            let mut statement = reader.prepare(
+                "SELECT base, edits, count FROM _jazz_lv_epoch WHERE id = ?1",
+                true,
+            )?;
             {
                 statement
                     .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1168,8 +1139,10 @@ impl Chunks {
         };
         let reader = reader.lock().await;
         let found: Option<(Vec<u8>, Vec<u8>)> = (async {
-            let mut statement =
-                reader.prepare_cached("SELECT hash, bytes FROM _jazz_lv_node WHERE hash = ?1")?;
+            let mut statement = reader.prepare(
+                "SELECT hash, bytes FROM _jazz_lv_node WHERE hash = ?1",
+                true,
+            )?;
             {
                 statement
                     .query_row([&request.object_hash.as_slice()], |r| {
@@ -1417,9 +1390,10 @@ async fn record_base(conn: &Storage, value: &LargeValueRef) -> Result<(), Error>
     let base = lv::tail_base_descriptor(value).map_err(corrupt)?;
     let encoded = lv::encode_large_value_ref(&base).map_err(corrupt)?;
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT INTO _jazz_lv_root (root, base) VALUES (?1, ?2) \
          ON CONFLICT (root) DO UPDATE SET base = excluded.base",
+            true,
         )?;
         {
             statement
@@ -1462,8 +1436,9 @@ pub(crate) async fn intern(
     }
     let root = value.root.object_hash.as_bytes().as_slice();
     let candidates: Vec<(i64, Vec<u8>, i64)> = (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2",
+            true,
         )?;
         {
             statement
@@ -1491,8 +1466,9 @@ pub(crate) async fn intern(
     let id = match extend {
         Some((id, _)) => {
             (async {
-                let mut statement = conn.prepare_cached(
+                let mut statement = conn.prepare(
                     "UPDATE _jazz_lv_epoch SET edits = ?2, count = ?3 WHERE id = ?1",
+                    true,
                 )?;
                 statement
                     .execute(crate::storage::params![id, edits, n as i64])
@@ -1504,8 +1480,9 @@ pub(crate) async fn intern(
         }
         None => {
             (async {
-                let mut statement = conn.prepare_cached(
+                let mut statement = conn.prepare(
                     "INSERT INTO _jazz_lv_epoch (root, base, edits, count) VALUES (?1, ?2, ?3, ?4)",
+                    true,
                 )?;
                 {
                     statement
@@ -1524,8 +1501,10 @@ pub(crate) async fn intern(
 
 pub(crate) async fn mark_unpushed(conn: &Storage, hash: &lv::ContentHash) -> Result<(), Error> {
     (async {
-        let mut statement =
-            conn.prepare_cached("INSERT OR IGNORE INTO _jazz_lv_unpushed (hash) VALUES (?1)")?;
+        let mut statement = conn.prepare(
+            "INSERT OR IGNORE INTO _jazz_lv_unpushed (hash) VALUES (?1)",
+            true,
+        )?;
         statement.execute([hash.as_bytes().as_slice()]).await
     })
     .await
@@ -1545,9 +1524,10 @@ async fn store_chunk(
 ) -> Result<(), Error> {
     let hash = chunk.node_ref.object_hash.0;
     let inserted = (async {
-        let mut insert = conn.prepare_cached(
+        let mut insert = conn.prepare(
             "INSERT INTO _jazz_lv_node (hash, bytes) VALUES (?1, ?2) \
              ON CONFLICT (hash) DO NOTHING",
+            true,
         )?;
         insert
             .execute(crate::storage::params![hash.as_slice(), chunk.encoded])
@@ -1567,7 +1547,10 @@ async fn store_chunk(
     let node = lv::decode_node_untyped_verified(&chunk.encoded).map_err(corrupt)?;
     if let ChunkNode::Branch { children, .. } = node {
         let mut edge = conn
-            .prepare_cached("INSERT OR IGNORE INTO _jazz_lv_edge (child, parent) VALUES (?1, ?2)")
+            .prepare(
+                "INSERT OR IGNORE INTO _jazz_lv_edge (child, parent) VALUES (?1, ?2)",
+                true,
+            )
             .map_err(storage)?;
         for child in children {
             edge.execute([
@@ -1581,10 +1564,11 @@ async fn store_chunk(
         // Stored again after it was reclaimed: the chunk store keeps it.
         (async {
             let mut statement =
-                conn.prepare_cached("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1")?;
+                conn.prepare("DELETE FROM _jazz_lv_offload_delete WHERE hash = ?1", true)?;
             statement.execute([hash.as_slice()]).await?;
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT OR IGNORE INTO _jazz_lv_offload (hash, state) VALUES (?1, 0)",
+                true,
             )?;
             statement.execute([hash.as_slice()]).await
         })
@@ -1611,8 +1595,10 @@ pub(crate) async fn begin_upload(conn: &Storage, id: &[u8; 32], now: i64) -> Res
 /// Renew `id`'s lease; false once it was ended or expired.
 pub(crate) async fn touch_upload(conn: &Storage, id: &[u8; 32], now: i64) -> Result<bool, Error> {
     let renewed = (async {
-        let mut statement =
-            conn.prepare_cached("UPDATE _jazz_lv_upload SET touched = ?2 WHERE id = ?1")?;
+        let mut statement = conn.prepare(
+            "UPDATE _jazz_lv_upload SET touched = ?2 WHERE id = ?1",
+            true,
+        )?;
         statement
             .execute(crate::storage::params![id.as_slice(), now])
             .await
@@ -1644,9 +1630,8 @@ pub(crate) async fn stage_upload(
                             mark_unpushed(conn, &chunk.node_ref.object_hash).await?;
                         }
                         (async {
-                            let mut statement = conn.prepare_cached(
-                "INSERT OR IGNORE INTO _jazz_lv_upload_node (id, hash) VALUES (?1, ?2)",
-            )?;
+                            let mut statement = conn.prepare(
+                "INSERT OR IGNORE INTO _jazz_lv_upload_node (id, hash) VALUES (?1, ?2)", true)?;
                             {
                                 statement
                                     .execute([
@@ -1707,7 +1692,8 @@ pub(crate) async fn end_upload(conn: &Storage, id: &[u8; 32]) -> Result<(), Erro
 /// End every upload not touched since `before` (ms); returns how many.
 pub(crate) async fn expire_uploads(conn: &Storage, before: i64) -> Result<usize, Error> {
     let ids: Vec<Vec<u8>> = (async {
-        let mut statement = conn.prepare("SELECT id FROM _jazz_lv_upload WHERE touched <= ?1")?;
+        let mut statement =
+            conn.prepare("SELECT id FROM _jazz_lv_upload WHERE touched <= ?1", false)?;
         {
             statement
                 .query_map([before], |row| row.get(0))
@@ -1733,7 +1719,7 @@ pub(crate) async fn expire_uploads(conn: &Storage, before: i64) -> Result<usize,
 pub(crate) async fn node(conn: &Storage, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
     (async {
         let mut statement =
-            conn.prepare_cached("SELECT bytes FROM _jazz_lv_node WHERE hash = ?1")?;
+            conn.prepare("SELECT bytes FROM _jazz_lv_node WHERE hash = ?1", true)?;
         {
             statement
                 .query_row([hash.as_slice()], |r| r.get(0))
@@ -1857,7 +1843,7 @@ pub(crate) async fn to_push(
 /// pushed for.
 pub(crate) async fn mark_pushed(conn: &Storage, hashes: &[lv::ContentHash]) -> Result<(), Error> {
     let mut statement = conn
-        .prepare_cached("DELETE FROM _jazz_lv_unpushed WHERE hash = ?1")
+        .prepare("DELETE FROM _jazz_lv_unpushed WHERE hash = ?1", true)
         .map_err(storage)?;
     for hash in hashes {
         statement
@@ -1903,9 +1889,10 @@ pub(crate) async fn receive_pushed(
 ) -> Result<(), Error> {
     install_fetched(conn, chunks, request, bytes).await?;
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT INTO _jazz_lv_receipt (hash, author, expires) VALUES (?1, ?2, ?3) \
          ON CONFLICT (hash, author) DO UPDATE SET expires = MAX(expires, excluded.expires)",
+            true,
         )?;
         {
             statement
@@ -1932,12 +1919,13 @@ pub(crate) async fn settle_receipts(
     author: &[u8],
 ) -> Result<(), Error> {
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "WITH RECURSIVE pushed (hash) AS ( \
            SELECT hash FROM _jazz_lv_receipt WHERE hash = ?1 AND author = ?2 \
            UNION SELECT e.child FROM _jazz_lv_edge e JOIN pushed p ON e.parent = p.hash \
            WHERE EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE hash = e.child AND author = ?2)) \
          DELETE FROM _jazz_lv_receipt WHERE author = ?2 AND hash IN (SELECT hash FROM pushed)",
+            true,
         )?;
         {
             statement
@@ -1966,13 +1954,14 @@ pub(crate) async fn expire_receipts(conn: &Storage, now: i64) -> Result<(), Erro
         return Ok(());
     }
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \
          SELECT hash FROM _jazz_lv_receipt WHERE expires <= ?1",
+            true,
         )?;
         statement.execute([now]).await?;
         let mut statement =
-            conn.prepare_cached("DELETE FROM _jazz_lv_receipt WHERE expires <= ?1")?;
+            conn.prepare("DELETE FROM _jazz_lv_receipt WHERE expires <= ?1", true)?;
         statement.execute([now]).await
     })
     .await
@@ -2022,8 +2011,7 @@ pub(crate) async fn admit(
     let base = lv::tail_base_descriptor(value).map_err(|e| rejected(e.to_string()))?;
     let encoded = lv::encode_large_value_ref(&base).map_err(corrupt)?;
     let known: Option<Option<Vec<u8>>> = (async {
-        let mut statement =
-            conn.prepare_cached("SELECT base FROM _jazz_lv_root WHERE root = ?1")?;
+        let mut statement = conn.prepare("SELECT base FROM _jazz_lv_root WHERE root = ?1", true)?;
         {
             statement
                 .query_row([value.root.object_hash.as_bytes().as_slice()], |r| r.get(0))
@@ -2186,9 +2174,10 @@ pub(crate) struct Via {
 /// nodes cite.
 pub(crate) async fn record_via(conn: &Storage, root: &[u8; 32], via: &Via) -> Result<(), Error> {
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT OR REPLACE INTO _jazz_lv_via (root, tbl, id, key, t) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
+            true,
         )?;
         {
             statement
@@ -2219,10 +2208,13 @@ pub(crate) async fn via_of(
     hash: &[u8; 32],
 ) -> Result<Option<([u8; 32], Via)>, Error> {
     let mut via = conn
-        .prepare_cached("SELECT tbl, id, key, t FROM _jazz_lv_via WHERE root = ?1")
+        .prepare(
+            "SELECT tbl, id, key, t FROM _jazz_lv_via WHERE root = ?1",
+            true,
+        )
         .map_err(storage)?;
     let mut parents = conn
-        .prepare_cached("SELECT parent FROM _jazz_lv_edge WHERE child = ?1")
+        .prepare("SELECT parent FROM _jazz_lv_edge WHERE child = ?1", true)
         .map_err(storage)?;
     let mut stack = vec![*hash];
     let mut seen = BTreeSet::new();
@@ -2283,7 +2275,7 @@ async fn under(
         return Ok(down.contains(hash));
     }
     let mut parents = conn
-        .prepare_cached("SELECT parent FROM _jazz_lv_edge WHERE child = ?1")
+        .prepare("SELECT parent FROM _jazz_lv_edge WHERE child = ?1", true)
         .map_err(storage)?;
     let mut stack = vec![*hash];
     let mut seen = BTreeSet::new();
@@ -2458,7 +2450,7 @@ async fn named_nodes(
     let mut out = std::collections::HashSet::new();
     let mut stack: Vec<[u8; 32]> = roots.iter().copied().collect();
     let mut children = conn
-        .prepare_cached("SELECT child FROM _jazz_lv_edge WHERE parent = ?1")
+        .prepare("SELECT child FROM _jazz_lv_edge WHERE parent = ?1", true)
         .map_err(storage)?;
     while let Some(hash) = stack.pop() {
         if !out.insert(hash) {
@@ -2516,14 +2508,14 @@ pub(crate) async fn reclaim(
     // An epoch interned for a write that then stored another cell is named
     // by none: free it, releasing its root.
     (async {
-        let mut statement = conn.prepare_cached("DELETE FROM _jazz_lv_epoch WHERE refs <= 0")?;
+        let mut statement = conn.prepare("DELETE FROM _jazz_lv_epoch WHERE refs <= 0", true)?;
         statement.execute([]).await
     })
     .await
     .map_err(storage)?;
     let mut deleted = 0;
     let mut queue: Vec<Vec<u8>> = (async {
-        let mut statement = conn.prepare_cached("SELECT root FROM _jazz_lv_reclaim LIMIT ?1")?;
+        let mut statement = conn.prepare("SELECT root FROM _jazz_lv_reclaim LIMIT ?1", true)?;
         {
             statement
                 .query_map([budget as i64], |r| r.get(0))
@@ -2647,7 +2639,7 @@ mod tests {
 
     fn chunks() -> (crate::storage::Storage, Arc<Chunks>) {
         let conn = Storage::open_in_memory().unwrap();
-        let chunks = Chunks::install(None, None, false).unwrap();
+        let chunks = Chunks::new(None, None, false);
         crate::options::block_on(conn.execute_batch(DDL)).unwrap();
         (conn, chunks)
     }
@@ -3270,7 +3262,11 @@ mod tests {
         let conn = Storage::open(&path).unwrap();
         let store: Arc<dyn ChunkStore> =
             Arc::new(crate::chunk_store::FileChunkStore::new(dir.join("chunks")).unwrap());
-        let chunks = Chunks::install(Some((&path, None)), Some(store.clone()), false).unwrap();
+        let chunks = Chunks::new(
+            Some(Storage::open_read_only(&path, None).unwrap()),
+            Some(store.clone()),
+            false,
+        );
         crate::options::block_on(conn.execute_batch(DDL)).unwrap();
         crate::options::block_on(open_offload(&conn, &chunks)).unwrap();
         crate::options::block_on(conn.execute_batch(
@@ -3397,7 +3393,11 @@ mod tests {
             leaves
         );
         assert_eq!(o.count("SELECT count(*) FROM _jazz_lv_offload"), 0);
-        let cold = Chunks::install(Some((&o.path, None)), Some(o.store.clone()), false).unwrap();
+        let cold = Chunks::new(
+            Some(Storage::open_read_only(&o.path, None).unwrap()),
+            Some(o.store.clone()),
+            false,
+        );
         assert_eq!(
             crate::options::block_on(cold.materialize(cell.as_ref())).unwrap(),
             logical
@@ -3480,7 +3480,11 @@ mod tests {
             keys(&crate::options::block_on(begin_offload(&o.conn, 1_000)).unwrap()),
             keys(&batch)
         );
-        let cold = Chunks::install(Some((&o.path, None)), Some(o.store.clone()), false).unwrap();
+        let cold = Chunks::new(
+            Some(Storage::open_read_only(&o.path, None).unwrap()),
+            Some(o.store.clone()),
+            false,
+        );
         assert_eq!(
             crate::options::block_on(cold.materialize(cell.as_ref())).unwrap(),
             logical

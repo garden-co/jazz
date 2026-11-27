@@ -239,7 +239,7 @@ impl Store {
         let codes: HashMap<String, u32> = (async {
             let mut statement = self
                 .conn
-                .prepare_cached(&format!("PRAGMA table_info({})", quote(table)))?;
+                .prepare(&format!("PRAGMA table_info({})", quote(table)), true)?;
             {
                 statement
                     .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, u32>(0)?)))
@@ -603,7 +603,7 @@ impl Store {
         row: RowUuid,
     ) -> Result<Vec<(Vec<u8>, Pos)>, Error> {
         let sql = format!("SELECT _branch, _clock FROM {} WHERE id = ?1", quote(table));
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let versions = statement
             .query_map([row.0.as_bytes().to_vec()], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, Pos::from_t(r.get(1)?)))
@@ -631,7 +631,7 @@ impl Store {
             quote(&format!("{table}__h")),
             upstream = super::band_start(super::PENDING),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let versions = statement
             .query_map(
                 crate::storage::params![row.0.as_bytes().to_vec(), key],
@@ -998,7 +998,7 @@ impl Store {
             quote(table),
             quote(&format!("{table}__h")),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let after: Vec<i64> = statement
             .query_map(
                 crate::storage::params![id, key, floor as i64, before as i64],
@@ -1146,7 +1146,7 @@ impl Db {
             "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 ORDER BY _clock, _writer",
             quote(&format!("{}__h", schema_table.stored)),
         );
-        let mut statement = inner.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = inner.conn.prepare(&sql, true).map_err(storage)?;
         statement
             .query_map(
                 crate::storage::params![row.0.as_bytes().to_vec(), Vec::<u8>::new()],

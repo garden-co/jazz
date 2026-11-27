@@ -4325,7 +4325,7 @@ thread_local! {
 /// Tests only: what [`set_follow_read_hook_for_test`] runs, given the
 /// store's connection and the table and column just read.
 #[cfg(any(test, feature = "testing"))]
-pub type FollowReadHook = Box<dyn FnMut(&rusqlite::Connection, &str, &str)>;
+pub type FollowReadHook = Box<dyn FnMut(&Storage, &str, &str)>;
 
 fn follow_memo_count(f: impl FnOnce(&mut FollowMemoStats)) {
     #[cfg(any(test, feature = "testing"))]
@@ -4374,7 +4374,7 @@ pub fn set_follow_read_hook_for_test(hook: Option<FollowReadHook>) {
 #[cfg(any(test, feature = "testing"))]
 fn follow_read_hook(conn: &Storage, table: &str, column: &str) {
     FOLLOW_READ_HOOK.with(|cell| {
-        if let (Some(hook), Some(conn)) = (cell.borrow_mut().as_mut(), conn.native_conn()) {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
             hook(conn, table, column);
         }
     });
@@ -5445,9 +5445,10 @@ impl Store {
             // A version's seq: as `_jazz_transactions` recorded its upload,
             // else this authority's own commit (whose tx is its seq).
             let recorded = (async {
-                let mut statement = self.conn.prepare_cached(
+                let mut statement = self.conn.prepare(
                     "SELECT t.t FROM _jazz_transactions AS t JOIN _jazz_nodes AS n \
                      ON n.n = t.n WHERE t.tx = ?1 AND n.node = ?2 AND t.t < ?3",
+                    true,
                 )?;
                 {
                     statement
@@ -5508,9 +5509,10 @@ impl Store {
     async fn tx_ids(&self, seqs: &BTreeSet<u64>) -> Result<Vec<TxName>, Error> {
         let mut statement = self
             .conn
-            .prepare_cached(
+            .prepare(
                 "SELECT n.node, t.tx FROM _jazz_transactions AS t JOIN _jazz_nodes AS n \
                  ON n.n = t.n WHERE t.t = ?1",
+                true,
             )
             .map_err(storage)?;
         let mut out = Vec::with_capacity(seqs.len());
@@ -6130,7 +6132,7 @@ impl Store {
         } else {
             format!("SELECT * FROM {} WHERE {filter}", quote(&name))
         };
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         // A cached `SELECT *` prepared before its table gained a column
         // names the old columns until a step re-prepares it: the names are
         // read from the first row.
@@ -6660,7 +6662,10 @@ impl Store {
         }
         let mut statement = self
             .conn
-            .prepare_cached("SELECT id FROM _jazz_withheld WHERE tbl = ?1 AND _branch = ?2")
+            .prepare(
+                "SELECT id FROM _jazz_withheld WHERE tbl = ?1 AND _branch = ?2",
+                true,
+            )
             .map_err(storage)?;
         let mut rows = statement
             .query_map(crate::storage::params![table, key], |r| {
@@ -7379,7 +7384,7 @@ impl Store {
                 quote(table),
                 quote(&format!("{table}__h"))
             );
-            let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+            let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
             let keys: Vec<Vec<u8>> = statement
                 .query_map(
                     crate::storage::params![row.0.as_bytes().to_vec(), at.t()],
@@ -7408,7 +7413,7 @@ impl Store {
             let Some(row) = op.row() else { continue };
             let table = op.table();
             let sql = format!("SELECT _branch FROM {} WHERE {ID_AT}", quote(table));
-            let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+            let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
             let keys: Vec<Vec<u8>> = statement
                 .query_map(
                     crate::storage::params![row.0.as_bytes().to_vec(), self.own_pos(seq).t()],
@@ -8037,7 +8042,7 @@ impl Store {
                 {
                     let mut statement = self
                         .conn
-                        .prepare("SELECT key FROM _jazz_watermarks")
+                        .prepare("SELECT key FROM _jazz_watermarks", false)
                         .map_err(storage)?;
                     let mut keys = statement
                         .query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -8151,7 +8156,10 @@ impl Store {
         }
         let mut statement = self
             .conn
-            .prepare_cached("SELECT tx, error, serializable FROM _jazz_rejected ORDER BY tx")
+            .prepare(
+                "SELECT tx, error, serializable FROM _jazz_rejected ORDER BY tx",
+                true,
+            )
             .map_err(storage)?;
         let rows = statement
             .query_map([], |r| {
@@ -8228,7 +8236,10 @@ impl Store {
     async fn pending_rows(&self, tx: u64) -> Result<Vec<RowKey>, Error> {
         let mut statement = self
             .conn
-            .prepare_cached("SELECT tbl, id, key FROM _jazz_pending_rows WHERE tx = ?1 ORDER BY n")
+            .prepare(
+                "SELECT tbl, id, key FROM _jazz_pending_rows WHERE tx = ?1 ORDER BY n",
+                true,
+            )
             .map_err(storage)?;
         let rows = statement
             .query_map([tx as i64], |r| {
@@ -8854,8 +8865,9 @@ impl Store {
         let expired: Vec<(i64, i64, i64)> = {
             let mut statement = self
                 .conn
-                .prepare_cached(
+                .prepare(
                     "SELECT at, n, tx FROM _jazz_origin_entries WHERE at < ?1 ORDER BY at LIMIT ?2",
+                    true,
                 )
                 .map_err(storage)?;
             (async {
@@ -9647,9 +9659,10 @@ impl Store {
         let node = self.node_code(*self.identity.node.as_bytes()).await?;
         let mut statement = self
             .conn
-            .prepare_cached(
+            .prepare(
                 "SELECT t, tx FROM _jazz_transactions \
                  WHERE n = ?1 AND t > ?2 AND t < ?3",
+                true,
             )
             .map_err(storage)?;
         let own = statement
@@ -19421,7 +19434,6 @@ mod tests {
     /// pruned (no "no such table" error, no stale "exists").
     #[test]
     fn the_pruned_table_bit_follows_a_rolled_back_create() {
-        use crate::values::{begin_savepoint, end_savepoint};
         let conn = Storage::open_in_memory().unwrap();
         let known = std::cell::Cell::new(None);
         let on_disk = |conn: &Storage| -> bool {
@@ -19434,11 +19446,11 @@ mod tests {
         };
         assert!(!crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
 
-        begin_savepoint(&conn, "upload").unwrap();
+        conn.begin_savepoint("upload").unwrap();
         crate::options::block_on(conn.execute_batch(super::PRUNED_TXS_DDL)).unwrap();
         super::pruned_txs_created(&conn, &known);
         assert!(crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
-        end_savepoint(&conn, "upload", false).unwrap();
+        conn.end_savepoint("upload", false).unwrap();
         assert!(!on_disk(&conn));
         assert!(
             !crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap(),
@@ -19449,8 +19461,8 @@ mod tests {
         super::pruned_txs_created(&conn, &known);
         assert!(crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
         // A rollback that undid nothing of it keeps the table.
-        begin_savepoint(&conn, "other").unwrap();
-        end_savepoint(&conn, "other", false).unwrap();
+        conn.begin_savepoint("other").unwrap();
+        conn.end_savepoint("other", false).unwrap();
         assert!(on_disk(&conn));
         assert!(crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
     }

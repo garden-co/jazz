@@ -1,6 +1,7 @@
 use super::Connection;
 use jazz::{
     db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, duplex},
+    host::{HostTable, HostTables, StoreFile},
     ids::{AuthorSubject, NodeUuid},
     query::Query,
     records::Value,
@@ -53,6 +54,25 @@ async fn titles(db: &Db) -> Vec<String> {
 }
 
 async fn exercise(connection: Connection) {
+    // Exercise the same cached prefix read as the native host, including stopping
+    // at the first nonmatching key in Rivet's buffered result.
+    {
+        let store = StoreFile::from_storage(Storage::from_backend(connection.clone()))
+            .await
+            .unwrap();
+        let table = HostTable::new("notes_index");
+        let entries = [
+            (b"alice:1".to_vec(), b"first".to_vec()),
+            (b"alice:2".to_vec(), b"second".to_vec()),
+            (b"bob:1".to_vec(), b"other".to_vec()),
+        ];
+        store.host_put_many(table, &entries).await.unwrap();
+        assert_eq!(
+            store.host_prefix(table, b"alice:").await.unwrap(),
+            entries[..2]
+        );
+    }
+
     let core = Db::open_storage(
         config(1, AuthorSubject::SYSTEM),
         Storage::from_backend(connection.clone()),

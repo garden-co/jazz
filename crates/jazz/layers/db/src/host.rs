@@ -114,34 +114,6 @@ pub trait HostTables {
     async fn host_sql(&self, f: &mut dyn HostSqlBody) -> Result<(), Error>;
 }
 
-/// Turn on SQLite's query planner stability guarantee
-/// (`SQLITE_DBCONFIG_ENABLE_QPSG`) for every statement `conn` prepares from
-/// now on.
-///
-/// Without it, SQLite folds the value bound to `LIMIT ?` into the plan and
-/// marks the statement as depending on it, and *any* rebind of that
-/// parameter, even to the same value, expires the statement. Every compiled
-/// read ends in `LIMIT ? OFFSET ?` and rusqlite rebinds every parameter on
-/// each run, so each cached read was parsed and planned again on every run
-/// (thousands of reprepares per write on a busy client). The engine never
-/// runs `ANALYZE`, uses no `LIKE` on bound patterns and no partial indexes,
-/// so the guarantee costs no plan it would otherwise pick.
-pub(crate) fn stable_plans(_conn: &Storage) -> Result<(), Error> {
-    // Managed SQL plans as its host does.
-    #[cfg(feature = "sqlite")]
-    {
-        let Some(conn) = _conn.native_conn() else {
-            return Ok(());
-        };
-        conn.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
-            true,
-        )
-        .map_err(storage)?;
-    }
-    Ok(())
-}
-
 /// A store's file opened and format-checked, before a [`Db`] is opened on it:
 /// [`StoreFile::open`] then [`Db::open_file`] is [`Db::open_at`].
 pub struct StoreFile {
@@ -151,6 +123,16 @@ pub struct StoreFile {
 }
 
 impl StoreFile {
+    pub(crate) fn chunk_reader(&self) -> Result<Option<Storage>, Error> {
+        #[cfg(feature = "sqlite")]
+        if let Some((path, vfs)) = &self.path {
+            return Storage::open_read_only(path, *vfs)
+                .map(Some)
+                .map_err(storage);
+        }
+        Ok(self.conn.shared_reader())
+    }
+
     /// Open (creating) the file at `path` with `options`, and admit its
     /// storage format (see [`crate::format`]); a refused file is left as it
     /// was. New stores are stamped transactionally with their first write,
@@ -477,7 +459,7 @@ impl Db {
         pairs: &[HostPair],
     ) -> Result<(), Error> {
         self.with_host_connection(async |conn| {
-            crate::values::begin_savepoint(conn, "host_write")?;
+            conn.begin_savepoint("host_write")?;
             create(conn, table).await?;
             for (key, value) in pairs {
                 conn.execute(
@@ -499,8 +481,9 @@ impl Db {
 /// Whether `table` exists yet; reads of one that does not find nothing.
 async fn exists(conn: &Storage, table: HostTable) -> Result<bool, Error> {
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            true,
         )?;
         statement
             .query_row([table.sql_name()], |row| row.get(0))
@@ -524,8 +507,10 @@ async fn get(conn: &Storage, table: HostTable, key: &[u8]) -> Result<Option<Vec<
         return Ok(None);
     }
     (async {
-        let mut statement =
-            conn.prepare_cached(&format!("SELECT v FROM {} WHERE k = ?1", table.sql_name()))?;
+        let mut statement = conn.prepare(
+            &format!("SELECT v FROM {} WHERE k = ?1", table.sql_name()),
+            true,
+        )?;
         statement
             .query_row([key], |row| row.get(0))
             .await
@@ -543,25 +528,7 @@ async fn prefix_scan(
     if !exists(conn, table).await? {
         return Ok(Vec::new());
     }
-    let mut statement = conn
-        .prepare_cached(&format!(
-            "SELECT k, v FROM {} WHERE k >= ?1 ORDER BY k",
-            table.sql_name()
-        ))
-        .map_err(storage)?;
-    let mut rows = statement
-        .query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))
-        .await
-        .map_err(storage)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().await {
-        let (key, value): HostPair = row.map_err(storage)?;
-        if !key.starts_with(prefix) {
-            break;
-        }
-        out.push((key, value));
-    }
-    Ok(out)
+    conn.read_host_prefix(table, prefix).await.map_err(storage)
 }
 
 async fn put_many(conn: &Storage, table: HostTable, pairs: &[HostPair]) -> Result<(), Error> {
@@ -572,10 +539,13 @@ async fn put_many(conn: &Storage, table: HostTable, pairs: &[HostPair]) -> Resul
         crate::format::admit(conn).await?;
         create(conn, table).await?;
         let mut statement = conn
-            .prepare_cached(&format!(
-                "INSERT OR REPLACE INTO {} (k, v) VALUES (?1, ?2)",
-                table.sql_name()
-            ))
+            .prepare(
+                &format!(
+                    "INSERT OR REPLACE INTO {} (k, v) VALUES (?1, ?2)",
+                    table.sql_name()
+                ),
+                true,
+            )
             .map_err(storage)?;
         for (key, value) in pairs {
             statement
@@ -598,8 +568,10 @@ pub(crate) async fn put_if_absent(
         crate::format::admit(conn).await?;
         create(conn, table).await?;
         let existing: Option<Vec<u8>> = (async {
-            let mut statement =
-                conn.prepare_cached(&format!("SELECT v FROM {} WHERE k = ?1", table.sql_name()))?;
+            let mut statement = conn.prepare(
+                &format!("SELECT v FROM {} WHERE k = ?1", table.sql_name()),
+                true,
+            )?;
             statement
                 .query_row([key], |row| row.get(0))
                 .await
@@ -609,10 +581,10 @@ pub(crate) async fn put_if_absent(
         .map_err(storage)?;
         if existing.is_none() {
             (async {
-                let mut statement = conn.prepare_cached(&format!(
-                    "INSERT INTO {} (k, v) VALUES (?1, ?2)",
-                    table.sql_name()
-                ))?;
+                let mut statement = conn.prepare(
+                    &format!("INSERT INTO {} (k, v) VALUES (?1, ?2)", table.sql_name()),
+                    true,
+                )?;
                 statement.execute(params![key, value]).await
             })
             .await
@@ -628,8 +600,10 @@ async fn delete(conn: &Storage, table: HostTable, key: &[u8]) -> Result<(), Erro
         return Ok(());
     }
     (async {
-        let mut statement =
-            conn.prepare_cached(&format!("DELETE FROM {} WHERE k = ?1", table.sql_name()))?;
+        let mut statement = conn.prepare(
+            &format!("DELETE FROM {} WHERE k = ?1", table.sql_name()),
+            true,
+        )?;
         statement.execute([key]).await
     })
     .await
@@ -650,7 +624,7 @@ mod tests {
         .unwrap();
         let sql = "SELECT x FROM t ORDER BY x LIMIT ?1 OFFSET ?2";
         for _ in 0..runs {
-            let mut stmt = conn.prepare_cached(sql).unwrap();
+            let mut stmt = conn.prepare(sql, true).unwrap();
             let rows: Vec<i64> = crate::options::block_on(
                 crate::options::block_on(stmt.query_map([2i64, 0], |r| r.get::<_, i64>(0)))
                     .unwrap()
@@ -659,7 +633,7 @@ mod tests {
             .unwrap();
             assert_eq!(rows, [1, 2]);
         }
-        conn.prepare_cached(sql)
+        conn.prepare(sql, true)
             .unwrap()
             .get_status(StatementStatus::RePrepare)
     }
@@ -674,7 +648,7 @@ mod tests {
         );
 
         let conn = Storage::open_in_memory().unwrap();
-        super::stable_plans(&conn).unwrap();
+        conn.configure_for_db().unwrap();
         assert_eq!(reprepares(&conn, 5), 0);
     }
 }

@@ -2535,7 +2535,7 @@ impl Store {
         let read = async |sql: String,
                           params: &[&dyn crate::storage::ToSql]|
                -> Option<Vec<(i64, Vec<u8>, Vec<(String, Sql)>)>> {
-            let mut statement = self.conn.prepare_cached(&sql).ok()?;
+            let mut statement = self.conn.prepare(&sql, true).ok()?;
             // Names from the first row: a cached `SELECT *` prepared before
             // its table gained a column names the old columns until a step
             // re-prepares it.
@@ -3081,7 +3081,7 @@ impl Store {
         );
         let ids = crate::compile::json_ids(rows.iter().map(|row| row.id.0.as_bytes().as_slice()));
         let read = async || -> crate::storage::SqlResult<HashMap<Vec<u8>, Vec<Sql>>> {
-            let mut statement = self.conn.prepare_cached(&sql)?;
+            let mut statement = self.conn.prepare(&sql, true)?;
             let found = statement
                 .query_map([&ids], |r| {
                     let id: Vec<u8> = r.get(0)?;

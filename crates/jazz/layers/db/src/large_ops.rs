@@ -384,7 +384,7 @@ impl Store {
             self.read_namespace(&cell.query).await?,
         )?;
         let value: Option<Sql> = (async {
-            let mut statement = self.conn.prepare_cached(&compiled.sql)?;
+            let mut statement = self.conn.prepare(&compiled.sql, true)?;
             {
                 statement
                     .query_row(params_from_iter(compiled.params.iter()), |r| r.get(3))

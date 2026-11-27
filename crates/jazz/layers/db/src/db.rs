@@ -77,8 +77,7 @@ use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
 pub use crate::values::CurrentRow;
 use crate::values::{
     AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, author_key,
-    begin_savepoint, cell_from_sql, column_from_sql, end_savepoint, quote, storage, to_sql,
-    unsupported,
+    cell_from_sql, column_from_sql, quote, storage, to_sql, unsupported,
 };
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
@@ -1289,7 +1288,8 @@ async fn stored_schema(
     let mut tables = BTreeMap::new();
     for name in names {
         let columns: Vec<String> = (async {
-            let mut statement = conn.prepare(&format!("PRAGMA table_info({})", quote(name)))?;
+            let mut statement =
+                conn.prepare(&format!("PRAGMA table_info({})", quote(name)), false)?;
             {
                 statement
                     .query_map([], |row| row.get(1))
@@ -1339,7 +1339,7 @@ async fn stored_schema(
 /// the default's SQL text.
 async fn ddl_defaults(conn: &Storage, table: &str) -> Result<BTreeMap<String, String>, Error> {
     let mut statement = conn
-        .prepare(&format!("PRAGMA table_info({})", quote(table)))
+        .prepare(&format!("PRAGMA table_info({})", quote(table)), false)
         .map_err(storage)?;
     let mut rows = statement
         .query_map([], |row| {
@@ -1412,27 +1412,7 @@ pub(crate) async fn execute_script(conn: &Storage, script: &str) -> Result<(), E
         if script.contains('\0') {
             return Err(Error::new(ErrorCode::Storage, "NUL in SQL"));
         }
-        #[cfg(feature = "sqlite")]
-        if !conn.is_managed() {
-            let mut start = 0;
-            for (end, _) in script.match_indices(';') {
-                let statement = &script[start..=end];
-                let text = std::ffi::CString::new(statement)
-                    .map_err(|_| Error::new(ErrorCode::Storage, "NUL in SQL"))?;
-                // SAFETY: a NUL-terminated string; `sqlite3_complete` only reads
-                // it. A `;` inside a trigger body or a literal leaves it incomplete.
-                if unsafe { rusqlite::ffi::sqlite3_complete(text.as_ptr()) } != 0 {
-                    conn.execute_batch(statement).await.map_err(storage)?;
-                    start = end + 1;
-                }
-            }
-            let rest = &script[start..];
-            if !rest.trim().is_empty() {
-                conn.execute_batch(rest).await.map_err(storage)?;
-            }
-            return Ok(());
-        }
-        conn.execute_batch(script).await.map_err(storage)
+        conn.execute_schema_script(script).await.map_err(storage)
     })
     .await
 }
@@ -1838,7 +1818,8 @@ impl Db {
     /// Open on `storage` (a host's SQL: [`Storage::from_backend`]), with
     /// no file: chunks live in the store itself.
     pub async fn open_storage(config: DbConfig, storage: Storage) -> Result<Self, Error> {
-        Self::open_on(config, storage, None).await
+        let chunk_reader = storage.shared_reader();
+        Self::open_on(config, storage, chunk_reader, false).await
     }
 
     /// A durable store in one SQLite file (WAL unless `options.journal`
@@ -1857,13 +1838,8 @@ impl Db {
     /// Open on a file [`crate::host::StoreFile::open`] admitted, whose host
     /// tables may already have been read or written.
     pub async fn open_file(config: DbConfig, file: crate::host::StoreFile) -> Result<Self, Error> {
-        let crate::host::StoreFile { conn, path, .. } = file;
-        Self::open_on(
-            config,
-            conn,
-            path.as_ref().map(|(path, vfs)| (path.as_path(), *vfs)),
-        )
-        .await
+        let chunk_reader = file.chunk_reader()?;
+        Self::open_on(config, file.conn, chunk_reader, file.path.is_some()).await
     }
 
     /// Initialize the real store and publish its first catalogue atomically.
@@ -1886,16 +1862,12 @@ impl Db {
         kept: &[(crate::host::HostTable, Vec<u8>, Vec<u8>)],
         check: impl AsyncFnOnce(&Db) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let crate::host::StoreFile { conn, path, .. } = file;
-        let conn = Rc::new(conn);
+        let chunk_reader = file.chunk_reader()?;
+        let reopenable = file.path.is_some();
+        let conn = Rc::new(file.conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            let db = Self::open_initialized(
-                config,
-                conn.clone(),
-                path.as_ref().map(|(path, vfs)| (path.as_path(), *vfs)),
-            )
-            .await?;
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
             db.apply_catalogue_checked(change, kept, check).await?;
             Ok(db)
         })
@@ -1916,12 +1888,13 @@ impl Db {
     async fn open_on(
         config: DbConfig,
         conn: crate::storage::Storage,
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+        chunk_reader: Option<Storage>,
+        reopenable: bool,
     ) -> Result<Self, Error> {
         let conn = Rc::new(conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            Self::open_initialized(config, conn.clone(), path).await
+            Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await
         })
         .await
     }
@@ -1929,7 +1902,8 @@ impl Db {
     async fn open_initialized(
         mut config: DbConfig,
         conn: Rc<crate::storage::Storage>,
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+        chunk_reader: Option<Storage>,
+        reopenable: bool,
     ) -> Result<Self, Error> {
         #[cfg(feature = "e2ee-client")]
         if let Some(hooks) = &config.e2ee {
@@ -1937,7 +1911,7 @@ impl Db {
         }
         // Before the first statement is prepared: the flag is read at
         // prepare time.
-        crate::host::stable_plans(&conn)?;
+        conn.configure_for_db()?;
         // A schema this store has not admitted is reached along the lenses
         // the app ships: from a version it admitted, else from the first
         // version, each admitted as the authority admits it.
@@ -1948,14 +1922,17 @@ impl Db {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
                 return Err(error);
             }
-            return Self::open_named(config, conn, path).await;
+            return Self::open_named(config, conn, chunk_reader, reopenable).await;
         };
         let target = std::mem::replace(&mut config.schema, first.clone());
-        let db = Self::open_named(config, conn, path).await?;
+        let db = Self::open_named(config, conn, chunk_reader, reopenable).await?;
         // Installing the schema: admitted along the lenses, checked against
         // the one the store opened under, and its declaration order made
         // tag order, all or nothing.
-        begin_savepoint(&db.inner.without_overlay().conn, "jazz_install")?;
+        db.inner
+            .without_overlay()
+            .conn
+            .begin_savepoint("jazz_install")?;
         let installed: Result<_, Error> = (async {
             let _ = db.admit_along_migrations(&target).await?;
             {
@@ -1971,11 +1948,10 @@ impl Db {
             }
         })
         .await;
-        end_savepoint(
-            &db.inner.without_overlay().conn,
-            "jazz_install",
-            installed.is_ok(),
-        )?;
+        db.inner
+            .without_overlay()
+            .conn
+            .end_savepoint("jazz_install", installed.is_ok())?;
         let owner = installed?;
         {
             let inner = db.inner.without_overlay();
@@ -2031,17 +2007,9 @@ impl Db {
     async fn open_named(
         config: DbConfig,
         conn: Rc<crate::storage::Storage>,
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+        chunk_reader: Option<Storage>,
+        reopenable: bool,
     ) -> Result<Self, Error> {
-        // Before the first statement, so both see all of them.
-        #[cfg(feature = "durable-object-limits")]
-        if let Some(native) = conn.native_conn() {
-            crate::durable_object_limits::apply(native);
-        }
-        #[cfg(feature = "sql-trace")]
-        if let Some(native) = conn.native_conn() {
-            crate::sql_trace::install(native);
-        }
         // A version this file admitted keeps its names; another one is
         // named against the most recently admitted.
         let mut names = crate::names::Names::load(&conn).await?;
@@ -2075,12 +2043,11 @@ impl Db {
         }
         // Variants are tagged before any DDL: an enum default is its tag.
         names.mint(&conn, &schema).await?;
-        let chunks = crate::large::Chunks::install_reading(
-            path,
-            conn.shared_reader(),
+        let chunks = crate::large::Chunks::new(
+            chunk_reader,
             config.chunk_store.clone(),
             config.host_chunk_io,
-        )?;
+        );
         // Statements are keyed per table and verb; the default 16 entries
         // thrash as soon as a schema has a few tables.
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
@@ -2322,7 +2289,7 @@ impl Db {
                 non_durable: Default::default(),
                 pins_required: Default::default(),
                 pruned_txs: std::cell::Cell::new(None),
-                reopenable: path.is_some(),
+                reopenable,
                 seed_floor: Default::default(),
                 slow: Default::default(),
                 system_node: config.system_node.unwrap_or(config.identity.node),
@@ -3499,7 +3466,7 @@ impl Db {
         )?;
         let mut statement = inner
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", compiled.sql))
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", compiled.sql), false)
             .map_err(storage)?;
         let mut rows = statement
             .query_map(params_from_iter(compiled.params.iter()), |r| {
@@ -3578,7 +3545,7 @@ impl Db {
             columns.concat(),
             ids.join(", "),
         );
-        let mut statement = inner.conn.prepare(&sql).map_err(storage)?;
+        let mut statement = inner.conn.prepare(&sql, false).map_err(storage)?;
         let count = clauses.len();
         let mut found = statement
             .query_map(params_from_iter(params.iter()), |r| {
@@ -4700,9 +4667,10 @@ impl Db {
         // Read the transaction's catalogue: another instance can have
         // admitted this version since the runtime loaded its own names.
         let mut statement = conn
-            .prepare_cached(
+            .prepare(
                 "SELECT tbl, col, stored_tbl, stored_col FROM _jazz_names \
              WHERE n = (SELECT n FROM _jazz_versions WHERE version = ?1)",
+                true,
             )
             .map_err(storage)?;
         let rows: Vec<(String, String, String, String)> = statement
@@ -5318,7 +5286,7 @@ impl Store {
         let existing: BTreeSet<String> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'", false)
                 .map_err(storage)?;
             statement
                 .query_map([], |row| row.get::<_, String>(0))
@@ -6005,7 +5973,7 @@ impl Store {
         sql: &str,
         params: P,
     ) -> crate::storage::SqlResult<usize> {
-        self.conn.prepare_cached(sql)?.execute(params).await
+        self.conn.prepare(sql, true)?.execute(params).await
     }
 
     fn session(&self, author: AuthorSubject) -> Session {
@@ -6312,7 +6280,7 @@ impl Store {
     async fn query_plan(&self, sql: &str, params: &[Sql]) -> Result<String, Error> {
         let mut statement = self
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"), false)
             .map_err(storage)?;
         let mut steps = statement
             .query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(3))
@@ -6334,7 +6302,7 @@ impl Store {
         mut keys: Option<&mut Vec<i64>>,
         decode: Decode,
     ) -> Result<Vec<CurrentRow>, Error> {
-        let mut statement = self.conn.prepare_cached(sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(sql, true).map_err(storage)?;
         // Cached statements keep counting across runs: start this one at 0.
         statement.reset_status(crate::storage::StatementStatus::FullscanStep);
         statement.reset_status(crate::storage::StatementStatus::Sort);
@@ -6905,7 +6873,7 @@ impl Store {
             let (cell, _) = run
                 .ctx(self)
                 .compile_cells(table, &array.outer_column, ids)?;
-            let mut statement = self.conn.prepare_cached(&cell.sql).map_err(storage)?;
+            let mut statement = self.conn.prepare(&cell.sql, true).map_err(storage)?;
             let mut cells = statement
                 .query(params_from_iter(cell.params.iter()))
                 .await
@@ -7395,7 +7363,7 @@ impl Store {
             Target::Root if table.branch_by.is_empty() => at(Vec::new(), BTreeMap::new()).await,
             Target::Root => {
                 let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored));
-                let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+                let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
                 let keys: Vec<Vec<u8>> = statement
                     .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
                     .await
@@ -7593,7 +7561,7 @@ impl Store {
             .await?;
         let mut statement = self
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"), false)
             .map_err(storage)?;
         let mut rows = statement
             .query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(3))
@@ -7784,10 +7752,13 @@ impl Store {
     /// Whether stored table `table` holds `row` at branch key `key`.
     async fn row_at(&self, table: &Table, row: RowUuid, key: &[u8]) -> Result<bool, Error> {
         (async {
-            let mut statement = self.conn.prepare_cached(&format!(
-                "SELECT 1 FROM {} WHERE id = ?1 AND _branch = ?2",
-                quote(&table.stored)
-            ))?;
+            let mut statement = self.conn.prepare(
+                &format!(
+                    "SELECT 1 FROM {} WHERE id = ?1 AND _branch = ?2",
+                    quote(&table.stored)
+                ),
+                true,
+            )?;
             {
                 statement
                     .query_row(
@@ -10113,7 +10084,9 @@ impl Store {
             return;
         };
         self.changed.borrow_mut().truncate(overlay.mark);
-        end_savepoint(&self.conn, "overlay", false).expect("rolling back a transaction overlay");
+        self.conn
+            .end_savepoint("overlay", false)
+            .expect("rolling back a transaction overlay");
         self.start_unit_heads();
     }
 
@@ -13422,7 +13395,7 @@ impl Db {
         if let Some(ops) = ops {
             inner.settle_overlay();
             inner.start_unit_heads();
-            begin_savepoint(&inner.conn, "overlay")?;
+            inner.conn.begin_savepoint("overlay")?;
             #[cfg(any(test, feature = "testing"))]
             {
                 self.inner
@@ -13433,7 +13406,7 @@ impl Db {
             if let Err(error) = inner.apply_all_checking(&ops, ops.len(), own).await {
                 inner.clear_derived();
                 inner.changed.borrow_mut().truncate(mark);
-                end_savepoint(&inner.conn, "overlay", false)?;
+                inner.conn.end_savepoint("overlay", false)?;
                 return Err(error);
             }
             inner.overlay.replace(Some(Overlay {
@@ -13442,7 +13415,7 @@ impl Db {
                 mark,
             }));
         }
-        if let Err(error) = begin_savepoint(&inner.conn, "overlay_step") {
+        if let Err(error) = inner.conn.begin_savepoint("overlay_step") {
             inner.clear_derived();
             inner.settle_overlay();
             return Err(error);
@@ -13505,7 +13478,7 @@ impl Db {
             inner.changed.borrow_mut().truncate(mark);
             *inner.inherited_heads.borrow_mut() = heads;
         }
-        if let Err(error) = end_savepoint(&inner.conn, "overlay_step", keep) {
+        if let Err(error) = inner.conn.end_savepoint("overlay_step", keep) {
             inner.settle_overlay();
             return Err(error);
         }
@@ -13582,7 +13555,7 @@ impl Db {
             None => None,
         };
         let own = inner.seq.get() + 1;
-        begin_savepoint(&inner.conn, "overlay")?;
+        inner.conn.begin_savepoint("overlay")?;
         #[cfg(any(test, feature = "testing"))]
         {
             self.inner
@@ -13599,7 +13572,7 @@ impl Db {
         })
         .await;
         inner.changed.borrow_mut().truncate(mark);
-        end_savepoint(&inner.conn, "overlay", false)?;
+        inner.conn.end_savepoint("overlay", false)?;
         result
     }
 
@@ -14830,10 +14803,10 @@ impl Db {
         let keys: Vec<Vec<u8>> = {
             let mut statement = inner
                 .conn
-                .prepare(&format!(
-                    "SELECT _branch FROM {} WHERE id = ?1",
-                    quote(&table.stored)
-                ))
+                .prepare(
+                    &format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored)),
+                    false,
+                )
                 .map_err(storage)?;
             let rows = statement
                 .query_map([row.0.as_bytes().as_slice()], |r| r.get::<_, Vec<u8>>(0))

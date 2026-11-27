@@ -244,6 +244,7 @@ async fn existing(conn: &Storage) -> Result<BTreeMap<String, (String, String)>, 
         let mut statement = conn.prepare(
             "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' \
              AND (name GLOB ('*' || ?1) OR name GLOB ('*' || ?2))",
+            false,
         )?;
         {
             statement

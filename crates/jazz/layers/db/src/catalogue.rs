@@ -332,10 +332,11 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
     for (schema, published_at) in &put.schemas {
         let (hash, def) = structural_def(schema)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, NULL, ?2, ?3) \
              ON CONFLICT (hash) DO UPDATE SET \
              published_at = max(coalesce(published_at, 0), excluded.published_at)",
+                true,
             )?;
             {
                 statement
@@ -349,9 +350,10 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
     for lens in &put.lenses {
         let def = canonical_json(&lens.forward)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT OR REPLACE INTO _jazz_lenses (source, target, published_at, def) \
              VALUES (?1, ?2, ?3, ?4)",
+                true,
             )?;
             {
                 statement
@@ -375,10 +377,11 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
             .collect();
         let def = canonical_json(&permissions)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_permissions (revision, hash, published_at, def) \
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT (revision) DO UPDATE SET \
              hash = excluded.hash, published_at = excluded.published_at, def = excluded.def",
+                true,
             )?;
             {
                 statement
@@ -415,24 +418,24 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
         let at = last.map_or(*published_at as i64, |last| {
             (*published_at as i64).max(last + 1)
         });
-        let inserted = (async {
-            let mut statement = conn.prepare_cached(
+        let inserted =
+            (async {
+                let mut statement = conn.prepare(
                 "INSERT INTO _jazz_bundles (id, hash, published_at, def) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (id) DO NOTHING",
-            )?;
-            {
-                statement
-                    .execute(params![
-                        id.as_bytes().to_vec(),
-                        schema.as_bytes().to_vec(),
-                        at,
-                        def
-                    ])
-                    .await
-            }
-        })
-        .await
-        .map_err(storage)?;
+                 ON CONFLICT (id) DO NOTHING", true)?;
+                {
+                    statement
+                        .execute(params![
+                            id.as_bytes().to_vec(),
+                            schema.as_bytes().to_vec(),
+                            at,
+                            def
+                        ])
+                        .await
+                }
+            })
+            .await
+            .map_err(storage)?;
         if inserted > 0 {
             last = Some(at);
         }
@@ -469,7 +472,7 @@ pub(crate) async fn bundle_ids(conn: &Storage) -> Result<Vec<BundleId>, Error> {
         return Ok(Vec::new());
     }
     let mut statement = conn
-        .prepare_cached("SELECT id FROM _jazz_bundles")
+        .prepare("SELECT id FROM _jazz_bundles", true)
         .map_err(storage)?;
     let ids: Vec<Vec<u8>> = statement
         .query_map([], |row| row.get(0))
@@ -546,7 +549,7 @@ pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permission
         sources.push("SELECT def FROM _jazz_bundles ORDER BY id");
     }
     for sql in sources {
-        let mut statement = conn.prepare(sql).map_err(storage)?;
+        let mut statement = conn.prepare(sql, false).map_err(storage)?;
         // As a raw cell: a definition that is not text is skipped like
         // one that does not parse, not taken for a failed read.
         let mut found = statement
@@ -585,7 +588,7 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
     } else {
         "SELECT hash, NULL, published_at, def, NULL FROM _jazz_schemas ORDER BY hash"
     };
-    let mut statement = conn.prepare(sql).map_err(storage)?;
+    let mut statement = conn.prepare(sql, false).map_err(storage)?;
     let mut found = statement
         .query_map([], |r| {
             Ok((
@@ -631,6 +634,7 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
     let mut statement = conn
         .prepare(
             "SELECT source, target, published_at, def FROM _jazz_lenses ORDER BY source, target",
+            false,
         )
         .map_err(storage)?;
     let mut found = statement
@@ -666,6 +670,7 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
         .prepare(
             "SELECT revision, hash, published_at, activated_seq, def FROM _jazz_permissions \
              ORDER BY revision",
+            false,
         )
         .map_err(storage)?;
     let mut found = statement
@@ -697,7 +702,10 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
     drop(statement);
     if has_bundles(conn).await? {
         let mut statement = conn
-            .prepare("SELECT id, hash, published_at, def FROM _jazz_bundles ORDER BY id")
+            .prepare(
+                "SELECT id, hash, published_at, def FROM _jazz_bundles ORDER BY id",
+                false,
+            )
             .map_err(storage)?;
         let mut found = statement
             .query_map([], |r| {
@@ -737,9 +745,10 @@ pub(crate) async fn record_admitted(
     }
     let (hash, def) = structural_def(schema.public_schema())?;
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, ?2, NULL, ?3) \
          ON CONFLICT (hash) DO UPDATE SET n = excluded.n WHERE n IS NULL",
+            true,
         )?;
         statement
             .execute(params![hash.as_bytes().to_vec(), n, def])
@@ -761,9 +770,10 @@ pub(crate) async fn record_equivalent(conn: &Storage, schema: &JazzSchema) -> Re
     }
     let (hash, def) = structural_def(schema.public_schema())?;
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, NULL, NULL, ?2) \
          ON CONFLICT (hash) DO NOTHING",
+            true,
         )?;
         statement
             .execute(params![hash.as_bytes().to_vec(), def])
@@ -839,7 +849,7 @@ async fn forward_targets(
     source: &SchemaHash,
     sql: &str,
 ) -> Result<HashSet<SchemaHash>, Error> {
-    let mut statement = conn.prepare_cached(sql).map_err(storage)?;
+    let mut statement = conn.prepare(sql, true).map_err(storage)?;
     let hashes: Vec<Vec<u8>> = statement
         .query_map([source.as_bytes().as_slice()], |row| {
             row.get::<_, Vec<u8>>(0)
@@ -862,6 +872,7 @@ pub(crate) async fn admitted(conn: &Storage) -> Result<Vec<(SchemaVersionId, Jaz
         .prepare(
             "SELECT v.version, s.def FROM _jazz_schemas s JOIN _jazz_versions v ON v.n = s.n \
              ORDER BY s.n",
+            false,
         )
         .map_err(storage)?;
     let mut found = statement

@@ -362,7 +362,7 @@ impl Store {
         let holds: Vec<(u64, CommitRef, Option<u64>)> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT at, node, tx, fixed FROM _jazz_shard_holds")
+                .prepare("SELECT at, node, tx, fixed FROM _jazz_shard_holds", false)
                 .map_err(storage)?;
             statement
                 .query_map([], |r| {
@@ -385,7 +385,7 @@ impl Store {
         let rows: Vec<(HeldRow, CommitRef)> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT node, tx, tbl, id FROM _jazz_shard_held_rows")
+                .prepare("SELECT node, tx, tbl, id FROM _jazz_shard_held_rows", false)
                 .map_err(storage)?;
             statement
                 .query_map([], |r| {
@@ -446,7 +446,10 @@ impl Store {
         let queued: Vec<(CommitRef, Vec<u8>)> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT node, tx, part FROM _jazz_shard_queued ORDER BY asked")
+                .prepare(
+                    "SELECT node, tx, part FROM _jazz_shard_queued ORDER BY asked",
+                    false,
+                )
                 .map_err(storage)?;
             statement
                 .query_map([], |r| {
@@ -477,6 +480,7 @@ impl Store {
                     .conn
                     .prepare(
                         "SELECT tbl, id FROM _jazz_shard_queued_rows WHERE node = ?1 AND tx = ?2",
+                        false,
                     )
                     .map_err(storage)?;
                 statement

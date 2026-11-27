@@ -100,7 +100,6 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
         .await
     }
 
-    #[async_trait::async_trait(?Send)]
     impl Cursor for CounterRow {
         async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
             yield_once().await;
@@ -116,8 +115,8 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
         }
     }
 
-    #[async_trait::async_trait(?Send)]
     impl Backend for Counter {
+        type Rows<'a> = CounterRow;
         async fn execute(&self, sql: &str, params: &[Value]) -> SqlResult<usize> {
             assert_eq!(sql, "UPDATE counter SET value = ?1");
             let [Value::Integer(value)] = params else {
@@ -131,7 +130,7 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
             Ok(1)
         }
 
-        async fn query(&self, sql: &str, _: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+        async fn query(&self, sql: &str, _: &[Value]) -> SqlResult<Self::Rows<'_>> {
             assert_eq!(sql, "SELECT value FROM counter");
             yield_once().await;
             let value = self
@@ -139,13 +138,13 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
                 .as_ref()
                 .unwrap_or(&self.committed)
                 .load(Ordering::SeqCst);
-            Ok(Box::new(CounterRow {
+            Ok(CounterRow {
                 value: Some([Value::Integer(value)]),
                 returned: false,
-            }))
+            })
         }
 
-        async fn transaction(&self, body: TransactionBody<'_>) -> SqlResult<()> {
+        async fn transaction(&self, body: TransactionBody<'_, Self>) -> SqlResult<()> {
             let scoped = Arc::new(Self {
                 committed: self.committed.clone(),
                 transaction: Some(AtomicI64::new(self.committed.load(Ordering::SeqCst))),

@@ -45,44 +45,6 @@ pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
     Error::new(ErrorCode::Storage, error.to_string())
 }
 
-/// Open `SAVEPOINT name`; [`end_savepoint`] closes it.
-#[cfg(feature = "sqlite")]
-pub(crate) fn begin_savepoint(conn: &Storage, name: &str) -> Result<(), Error> {
-    if conn.is_managed() {
-        return Err(not_on_managed_storage(name));
-    }
-    conn.native_conn()
-        .expect("native savepoint")
-        .execute_batch(&format!("SAVEPOINT {name}"))
-        .map_err(storage)?;
-    open_tag_undo(conn);
-    Ok(())
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub(crate) fn begin_savepoint(_conn: &Storage, name: &str) -> Result<(), Error> {
-    Err(not_on_managed_storage(name))
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub(crate) fn end_savepoint(_conn: &Storage, name: &str, _keep: bool) -> Result<(), Error> {
-    Err(not_on_managed_storage(name))
-}
-
-/// The typed refusal for what managed storage (a Durable Object's SQL)
-/// cannot do: keep savepoint `name` open past the call that opened it. A
-/// transaction handle's staged writes stay open between calls; on managed
-/// storage they are refused.
-pub(crate) fn not_on_managed_storage(name: &str) -> Error {
-    Error::new(
-        ErrorCode::Query,
-        format!(
-            "keeping a transaction open between calls (savepoint `{name}`) is not supported on \
-             managed storage (Durable Objects) yet: a core there only accepts finished transactions"
-        ),
-    )
-}
-
 /// Open a tag-undo log for a scope opening on `conn` ([`close_tag_undo`]
 /// closes it).
 pub(crate) fn open_tag_undo(conn: &Storage) {
@@ -193,49 +155,6 @@ pub(crate) fn close_tag_undo(conn: &Storage, kept: bool, all: bool) {
             undo.remove(&key);
         }
     });
-}
-
-/// Release `SAVEPOINT name` (`keep`), or roll back everything since it. SQLite
-/// rolls a whole transaction back by itself after some errors (a full disk,
-/// an I/O error); then the savepoint is gone and there is nothing to undo.
-#[cfg(feature = "sqlite")]
-pub(crate) fn end_savepoint(conn: &Storage, name: &str, keep: bool) -> Result<(), Error> {
-    let sql = if keep {
-        format!("RELEASE {name}")
-    } else {
-        format!("ROLLBACK TO {name}; RELEASE {name}")
-    };
-    match conn
-        .native_conn()
-        .ok_or_else(|| not_on_managed_storage(name))?
-        .execute_batch(&sql)
-    {
-        Ok(()) => {
-            close_tag_undo(conn, keep, false);
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            Ok(())
-        }
-        Err(error) => {
-            // In autocommit mode SQLite already rolled everything back;
-            // otherwise the savepoint is still open (a busy RELEASE, say),
-            // and so is its log.
-            if conn.is_autocommit() {
-                close_tag_undo(conn, false, true);
-            }
-            // The `ROLLBACK TO` may have run before its `RELEASE` failed:
-            // counting one too many only drops a cache entry.
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            if !keep && conn.is_autocommit() {
-                Ok(())
-            } else {
-                Err(storage(error))
-            }
-        }
-    }
 }
 
 /// One SQLite value, as bound or read. Text holds raw bytes, which SQLite

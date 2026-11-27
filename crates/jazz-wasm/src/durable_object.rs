@@ -292,7 +292,6 @@ struct ObjectCursor {
     columns: Vec<String>,
     row: Vec<Value>,
 }
-#[async_trait::async_trait(?Send)]
 impl Cursor for ObjectCursor {
     fn columns(&self) -> &[String] {
         &self.columns
@@ -339,11 +338,11 @@ impl ObjectSql {
     }
 }
 
-#[async_trait::async_trait(?Send)]
 impl Backend for ObjectSql {
-    async fn query(&self, sql: &str, parameters: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+    type Rows<'a> = ObjectCursor;
+    async fn query(&self, sql: &str, parameters: &[Value]) -> SqlResult<Self::Rows<'_>> {
         storage::durable_object_refusal(sql, true)?;
-        Ok(Box::new(self.cursor(sql, parameters, true)?))
+        self.cursor(sql, parameters, true)
     }
     async fn execute(&self, sql: &str, parameters: &[Value]) -> SqlResult<usize> {
         storage::durable_object_refusal(sql, false)?;
@@ -385,7 +384,7 @@ impl Backend for ObjectSql {
         }
         Ok(())
     }
-    async fn transaction(&self, body: storage::TransactionBody<'_>) -> SqlResult<()> {
+    async fn transaction(&self, body: storage::TransactionBody<'_, Self>) -> SqlResult<()> {
         storage::transaction_sync(std::sync::Arc::new(self.clone()), body, |body| {
             let mut callback = || body();
             let closure = wasm_bindgen::closure::ScopedClosure::borrow_mut_aborting(&mut callback);
@@ -681,7 +680,7 @@ mod smoke {
         let rows: Vec<i64> = jazz::db::block_on(
             jazz::db::block_on(
                 storage
-                    .prepare("SELECT v FROM smoke_scopes ORDER BY v")
+                    .prepare("SELECT v FROM smoke_scopes ORDER BY v", false)
                     .map_err(sql)?
                     .query_map([], |row| row.get::<_, i64>(0)),
             )
@@ -2131,7 +2130,7 @@ mod core_host {
                 "test/panic-rows" => {
                     use jazz::storage::OptionalExtension;
                     let rows = storage
-                        .prepare_cached("SELECT count(*) FROM _jazz_test_panic")
+                        .prepare("SELECT count(*) FROM _jazz_test_panic", true)
                         .and_then(|mut statement| {
                             jazz::db::block_on(statement.query_row([], |row| row.get::<_, i64>(0)))
                                 .optional()
@@ -2147,7 +2146,7 @@ mod core_host {
                 "test/inline-large-values" => {
                     let count = |sql: &str| {
                         storage
-                            .prepare_cached(sql)
+                            .prepare(sql, true)
                             .and_then(|mut statement| {
                                 jazz::db::block_on(
                                     statement.query_row([], |row| row.get::<_, i64>(0)),
@@ -2483,7 +2482,7 @@ mod core_host {
         )
         .map_err(|error| error.to_string())?;
         let stored = storage
-            .prepare_cached("SELECT id FROM _jazz_host_app LIMIT 1")
+            .prepare("SELECT id FROM _jazz_host_app LIMIT 1", true)
             .and_then(|mut statement| {
                 jazz::db::block_on(statement.query_row([], |row| row.get::<_, String>(0)))
                     .optional()
@@ -2511,7 +2510,7 @@ mod core_host {
         )
         .map_err(|error| error.to_string())?;
         let stored = storage
-            .prepare_cached("SELECT secret FROM _jazz_host_secret LIMIT 1")
+            .prepare("SELECT secret FROM _jazz_host_secret LIMIT 1", true)
             .and_then(|mut statement| {
                 jazz::db::block_on(statement.query_row([], |row| row.get::<_, String>(0)))
                     .optional()

@@ -294,7 +294,7 @@ impl Names {
         let bad = |what: &str| Error::new(ErrorCode::Storage, format!("bad {what}"));
         let mut by_n = HashMap::new();
         let mut statement = conn
-            .prepare("SELECT n, version, confirmed FROM _jazz_versions")
+            .prepare("SELECT n, version, confirmed FROM _jazz_versions", false)
             .map_err(storage)?;
         let mut rows = statement
             .query_map([], |r| {
@@ -325,7 +325,10 @@ impl Names {
         drop(rows);
         drop(statement);
         let mut statement = conn
-            .prepare("SELECT n, tbl, col, stored_tbl, stored_col FROM _jazz_names")
+            .prepare(
+                "SELECT n, tbl, col, stored_tbl, stored_col FROM _jazz_names",
+                false,
+            )
             .map_err(storage)?;
         let mut rows = statement
             .query_map([], |r| {
@@ -358,7 +361,10 @@ impl Names {
         drop(rows);
         drop(statement);
         let mut statement = conn
-            .prepare("SELECT tbl, col, ty, branch, has_dflt, dflt FROM _jazz_stored_columns")
+            .prepare(
+                "SELECT tbl, col, ty, branch, has_dflt, dflt FROM _jazz_stored_columns",
+                false,
+            )
             .map_err(storage)?;
         let mut rows = statement
             .query_map([], |r| {
@@ -391,7 +397,7 @@ impl Names {
         drop(statement);
         if table_exists(conn, "_jazz_enum_tags").await? {
             let mut statement = conn
-                .prepare("SELECT tbl, col, tag, name FROM _jazz_enum_tags")
+                .prepare("SELECT tbl, col, tag, name FROM _jazz_enum_tags", false)
                 .map_err(storage)?;
             let mut rows = statement
                 .query_map([], |r| {
@@ -415,7 +421,7 @@ impl Names {
         }
         if table_exists(conn, "_jazz_enum_defaults").await? {
             let mut statement = conn
-                .prepare("SELECT tbl, col, name FROM _jazz_enum_defaults")
+                .prepare("SELECT tbl, col, name FROM _jazz_enum_defaults", false)
                 .map_err(storage)?;
             let mut rows = statement
                 .query_map([], |r| {
@@ -433,7 +439,10 @@ impl Names {
             }
         }
         let mut statement = conn
-            .prepare("SELECT tbl, col, since, src, dflt FROM _jazz_lens_cells")
+            .prepare(
+                "SELECT tbl, col, since, src, dflt FROM _jazz_lens_cells",
+                false,
+            )
             .map_err(storage)?;
         let mut rows = statement
             .query_map([], |r| {
@@ -480,9 +489,10 @@ impl Names {
             return Ok(());
         }
         let mut insert = conn
-            .prepare_cached(
+            .prepare(
                 "INSERT OR IGNORE INTO _jazz_lens_cells (tbl, col, since, src, dflt) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
+                true,
             )
             .map_err(storage)?;
         for cell in cells {
@@ -879,8 +889,9 @@ impl Names {
         conn.scope("jazz_tags", async |conn| {
             conn.execute_batch(ENUM_DDL).await.map_err(storage)?;
             let mut insert = conn
-                .prepare_cached(
+                .prepare(
                     "INSERT INTO _jazz_enum_tags (tbl, col, tag, name) VALUES (?1, ?2, ?3, ?4)",
+                    true,
                 )
                 .map_err(storage)?;
             for (tag, name) in &new {
@@ -960,8 +971,9 @@ impl Names {
             .await
             .map_err(storage)?;
             let mut insert = conn
-                .prepare_cached(
+                .prepare(
                     "INSERT INTO _jazz_enum_tags (tbl, col, tag, name) VALUES (?1, ?2, ?3, ?4)",
+                    true,
                 )
                 .map_err(storage)?;
             for (tag, name) in renumbered.iter() {
@@ -1053,7 +1065,10 @@ impl Names {
         }
         conn.scope("jazz_names", async |conn| {
             let mut update = conn
-                .prepare_cached("UPDATE _jazz_versions SET confirmed = ?2 WHERE version = ?1")
+                .prepare(
+                    "UPDATE _jazz_versions SET confirmed = ?2 WHERE version = ?1",
+                    true,
+                )
                 .map_err(storage)?;
             for (version, digest) in &new {
                 update
@@ -1479,10 +1494,10 @@ async fn table_exists(conn: &Storage, name: &str) -> Result<bool, Error> {
 
 async fn ddl_default(conn: &Storage, table: &str, column: &str) -> Result<Option<i64>, Error> {
     let mut statement = conn
-        .prepare(&format!(
-            "PRAGMA table_info({})",
-            crate::values::quote(table)
-        ))
+        .prepare(
+            &format!("PRAGMA table_info({})", crate::values::quote(table)),
+            false,
+        )
         .map_err(storage)?;
     let mut rows = statement
         .query_map([], |r| {
@@ -1501,9 +1516,10 @@ async fn ddl_default(conn: &Storage, table: &str, column: &str) -> Result<Option
 
 async fn write_names(conn: &Storage, n: i64, names: &StoredNames) -> Result<(), Error> {
     let mut insert = conn
-        .prepare_cached(
+        .prepare(
             "INSERT INTO _jazz_names (n, tbl, col, stored_tbl, stored_col) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
+            true,
         )
         .map_err(storage)?;
     for (table, (stored, columns)) in &names.tables {
@@ -1538,9 +1554,10 @@ struct NewStoredColumn {
 
 async fn write_stored_columns(conn: &Storage, columns: &[NewStoredColumn]) -> Result<(), Error> {
     let mut insert = conn
-        .prepare_cached(
+        .prepare(
             "INSERT OR IGNORE INTO _jazz_stored_columns (tbl, col, ty, branch, has_dflt, dflt) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            true,
         )
         .map_err(storage)?;
     for column in columns {
@@ -1663,7 +1680,6 @@ mod tests {
     /// inside a kept savepoint stays in both.
     #[test]
     fn a_rolled_back_savepoint_takes_its_interned_tags_with_it() {
-        use crate::values::{begin_savepoint, end_savepoint};
         let conn = Storage::open_in_memory().unwrap();
         let names = crate::options::block_on(Names::load(&conn)).unwrap();
         let file = || -> Vec<(i64, String)> {
@@ -1671,7 +1687,7 @@ mod tests {
                 return Vec::new();
             }
             let mut statement = conn
-                .prepare("SELECT tag, name FROM _jazz_enum_tags ORDER BY tag")
+                .prepare("SELECT tag, name FROM _jazz_enum_tags ORDER BY tag", false)
                 .unwrap();
             crate::options::block_on(
                 crate::options::block_on(statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))
@@ -1681,18 +1697,18 @@ mod tests {
             .unwrap()
         };
         let tag = |name: &str| names.tags().column("t", "c").borrow().tag(name);
-        begin_savepoint(&conn, "outer").unwrap();
-        begin_savepoint(&conn, "inner").unwrap();
+        conn.begin_savepoint("outer").unwrap();
+        conn.begin_savepoint("inner").unwrap();
         crate::options::block_on(names.intern(&conn, "t", "c", &["lost"])).unwrap();
-        end_savepoint(&conn, "inner", true).unwrap();
+        conn.end_savepoint("inner", true).unwrap();
         assert_eq!(tag("lost"), Some(0));
-        end_savepoint(&conn, "outer", false).unwrap();
+        conn.end_savepoint("outer", false).unwrap();
         assert_eq!(tag("lost"), None);
         assert_eq!(file(), []);
 
-        begin_savepoint(&conn, "outer").unwrap();
+        conn.begin_savepoint("outer").unwrap();
         crate::options::block_on(names.intern(&conn, "t", "c", &["kept"])).unwrap();
-        end_savepoint(&conn, "outer", true).unwrap();
+        conn.end_savepoint("outer", true).unwrap();
         assert_eq!(tag("kept"), Some(0));
         assert_eq!(file(), [(0, "kept".to_owned())]);
     }
@@ -1702,7 +1718,7 @@ mod tests {
     /// snapshot restored.
     #[test]
     fn every_change_of_enum_tags_moves_the_tag_epoch() {
-        use crate::values::{begin_savepoint, end_savepoint, tag_epoch};
+        use crate::values::tag_epoch;
         let conn = Storage::open_in_memory().unwrap();
         let names = crate::options::block_on(Names::load(&conn)).unwrap();
         let moved = |what: &str, change: &dyn Fn()| {
@@ -1726,10 +1742,10 @@ mod tests {
             .unwrap();
             assert!(!changed.is_empty());
         });
-        begin_savepoint(&conn, "outer").unwrap();
+        conn.begin_savepoint("outer").unwrap();
         crate::options::block_on(names.intern(&conn, "t", "c", &["lost"])).unwrap();
         moved("a rollback", &|| {
-            end_savepoint(&conn, "outer", false).unwrap();
+            conn.end_savepoint("outer", false).unwrap();
         });
         let snapshot = std::cell::Cell::new(Some(names.tags().snapshot()));
         crate::options::block_on(names.intern(&conn, "t", "c", &["later"])).unwrap();
