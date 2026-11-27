@@ -246,10 +246,16 @@ impl HeldSpace {
         if self.root.epoch_id == epoch_id {
             return Some(0);
         }
-        self.successors
+        let position = self
+            .successors
             .iter()
-            .position(|successor| successor.epoch_id == epoch_id)
-            .map(|index| index + 1)
+            .position(|successor| successor.epoch_id == epoch_id);
+        #[cfg(test)]
+        super::store::EPOCHS_VISITED.set(
+            super::store::EPOCHS_VISITED.get()
+                + position.map_or(self.successors.len(), |at| at + 1),
+        );
+        position.map(|index| index + 1)
     }
 
     /// The held depths, ascending, with their marks.

@@ -29,7 +29,7 @@
 //! never a rejection. A runtime that does not derive loads the records that
 //! are present and regains the rest at its next acquisition.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -372,6 +372,7 @@ impl StoreOwner<'_> {
         let carried: BTreeSet<u64> = carried.iter().map(|record| record.depth).collect();
         // What the load holds at each depth once the walk reaches it.
         let mut loaded: BTreeMap<usize, Zeroizing<[u8; 32]>> = BTreeMap::new();
+        let mut depths = EpochDepths::default();
         for depth in (0..=deepest).rev() {
             if let Some(entry) = space.keys.get(&depth) {
                 let reproduced = loaded
@@ -389,7 +390,8 @@ impl StoreOwner<'_> {
             let Some(key) = loaded.get(&depth) else {
                 continue;
             };
-            if let Some((target, derived)) = derive_below(self.registry, space, depth, key)?
+            if let Some((target, derived)) =
+                derive_below(self.registry, space, &mut depths, depth, key)?
                 && !loaded.contains_key(&target)
             {
                 loaded.insert(target, derived);
@@ -432,11 +434,13 @@ impl StoreOwner<'_> {
         if !derives_held_keys() {
             return Ok(());
         }
+        let mut depths = EpochDepths::default();
         for depth in (1..=space.successors.len()).rev() {
             let Some(entry) = space.keys.get(&depth) else {
                 continue;
             };
-            if let Some((target, key)) = derive_below(self.registry, space, depth, &entry.key)?
+            if let Some((target, key)) =
+                derive_below(self.registry, space, &mut depths, depth, &entry.key)?
                 && !space.keys.contains_key(&target)
             {
                 space.keep_entry(
@@ -791,13 +795,39 @@ impl StoreOwner<'_> {
 /// The depth whose key the `history` link of the version at `depth` wraps:
 /// its predecessor's, except after a recovery rotation (§3.5). `None` for
 /// the root, and for a link that names no earlier version of the lineage.
-fn history_target(space: &HeldSpace, depth: usize) -> Option<usize> {
+fn history_target(space: &HeldSpace, depths: &mut EpochDepths, depth: usize) -> Option<usize> {
     let successor = space.successors.get(depth.checked_sub(1)?)?;
     let epoch = successor.history_epoch_id.as_str();
     if space.epoch_at(depth - 1) == Some(epoch) {
         return Some(depth - 1);
     }
-    space.depth_of(epoch).filter(|&target| target < depth)
+    depths
+        .depth_of(space, epoch)
+        .filter(|&target| target < depth)
+}
+
+/// The depth of each epoch of one walk's lineage, indexed on the first
+/// link that skips a version, so that a walk over many recovery rotations
+/// looks each one up once instead of scanning the lineage. The lineage
+/// must not change during the walk. Where an epoch repeats, its shallowest
+/// depth, as [`HeldSpace::depth_of`] gives.
+#[derive(Default)]
+struct EpochDepths(Option<HashMap<String, usize>>);
+
+impl EpochDepths {
+    fn depth_of(&mut self, space: &HeldSpace, epoch: &str) -> Option<usize> {
+        self.0
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                EPOCHS_VISITED.set(EPOCHS_VISITED.get() + space.successors.len() + 1);
+                (0..=space.successors.len())
+                    .rev()
+                    .filter_map(|depth| Some((space.epoch_at(depth)?.to_owned(), depth)))
+                    .collect()
+            })
+            .get(epoch)
+            .copied()
+    }
 }
 
 /// Opens the `history` link of the version at `depth` with `key`, that
@@ -809,10 +839,11 @@ fn history_target(space: &HeldSpace, depth: usize) -> Option<usize> {
 fn derive_below(
     registry: &Registry,
     space: &HeldSpace,
+    depths: &mut EpochDepths,
     depth: usize,
     key: &[u8; 32],
 ) -> ProtocolResult<Option<(usize, Zeroizing<[u8; 32]>)>> {
-    let Some(target) = history_target(space, depth) else {
+    let Some(target) = history_target(space, depths, depth) else {
         return Ok(None);
     };
     let successor = &space.successors[depth - 1];
@@ -879,6 +910,8 @@ std::thread_local! {
     static KEY_RECORDS_SEALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_ENVELOPES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DERIVES_HELD_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Lineage epochs compared or indexed to find a version's depth.
+    pub(super) static EPOCHS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1697,6 +1730,51 @@ mod tests {
         assert_eq!(stored_depths(&bytes), [0, 1]);
         let (reopened, _) = reopen(&wide, &bytes);
         assert_eq!(held_keys(&reopened), held_keys(&space));
+    }
+
+    /// Saving and reopening look up the version each recovery rotation's
+    /// link names once, not by scanning the lineage per link. Every
+    /// rotation of Alice's space after the first is a recovery rotation
+    /// that skips one version: the save and each reopen visit each epoch of
+    /// the lineage at most once, and every key returns.
+    #[test]
+    fn many_recovery_rotations_look_up_each_epoch_once() {
+        const ROTATIONS: usize = 300;
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let links: Vec<Link> = (1..=ROTATIONS)
+            .map(|depth| match depth {
+                1 => Link::Predecessor,
+                _ => Link::Recovery(depth - 2),
+            })
+            .collect();
+        let space = alice.chain(&links, &mut rng);
+        EPOCHS_VISITED.set(0);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert!(
+            EPOCHS_VISITED.get() <= ROTATIONS + 1,
+            "save visited {} epochs",
+            EPOCHS_VISITED.get()
+        );
+        assert_eq!(
+            stored_depths(&bytes),
+            [ROTATIONS as u64 - 1, ROTATIONS as u64]
+        );
+        let mut next = bytes;
+        for _ in 0..2 {
+            EPOCHS_VISITED.set(0);
+            let (reopened, marked) = reopen(&owner, &next);
+            assert!(
+                EPOCHS_VISITED.get() <= ROTATIONS + 1,
+                "reopen visited {} epochs",
+                EPOCHS_VISITED.get()
+            );
+            assert_eq!(held_keys(&reopened), held_keys(&space));
+            next = marked;
+        }
     }
 
     /// Saving and reopening no longer cost one record per version: Alice's
