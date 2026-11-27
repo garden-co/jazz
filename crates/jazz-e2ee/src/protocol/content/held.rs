@@ -78,8 +78,8 @@ pub(crate) struct HeldEntry {
 /// successors up to the deepest of them (§6.2). Built only from an
 /// authenticated acquisition ([`HeldSpace::from_acquisition`]), this
 /// device's own creation ([`HeldSpace::from_creation`]) or held-key records
-/// that pass their load-time checks ([`super::store`]), so every key passed
-/// its version's marker. Keys are cleared on drop and never printed; a
+/// that pass their load-time checks and the keys their `history` links open
+/// ([`super::store`]), so every key passed its version's marker. Keys are cleared on drop and never printed; a
 /// clone holds its own copies, cleared on its own drop.
 #[derive(Clone)]
 pub struct HeldSpace {

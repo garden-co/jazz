@@ -599,11 +599,11 @@ fn startup_reports_a_watched_space_delivery_failure_once() {
 }
 
 /// Alice rotates her space. Her device rewrites the held-key document with
-/// the new key, keeping the records of her earlier keys byte for byte
-/// rather than sealing and signing them again (sealing is randomised, so a
-/// resealed record would differ).
+/// the new key's record only: each rotation's history link opens the
+/// earlier keys again on load, so their records are left out rather than
+/// sealed and signed once per version.
 #[test]
-fn a_rotation_rewrites_only_the_new_key_record() {
+fn a_rotation_stores_only_the_new_key_record() {
     let settings = EncryptionSettings::default();
     let server = secure_authority_with(&settings, None);
     let alice = account(0xa1);
@@ -664,15 +664,16 @@ fn a_rotation_rewrites_only_the_new_key_record() {
         scope_id: scope.to_string(),
         identifier: space.to_string(),
     };
-    // The first rotation also publishes the creation's key, so its record
-    // changes; the second changes neither earlier key.
+    // The first rotation also publishes the creation's key, so the root's
+    // record, unpublished until then, is left out too.
     drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
     let before = records();
-    assert_eq!(before.len(), 2);
-    assert!(before.iter().all(|record| !record.contains("unpublished")));
+    assert_eq!(before.len(), 1);
+    assert!(before[0].contains(r#""depth":"1""#));
+    assert!(!before[0].contains("unpublished"));
 
     drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
     let after = records();
-    assert_eq!(after.len(), 3);
-    assert_eq!(after[..2], before[..], "an earlier key was sealed again");
+    assert_eq!(after.len(), 1);
+    assert!(after[0].contains(r#""depth":"2""#));
 }
