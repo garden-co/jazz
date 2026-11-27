@@ -352,10 +352,11 @@ impl ServerCore {
     }
 
     /// Whether the core wants a tick now: input was accepted since the last
-    /// tick (a thin write's effects on other sessions move at a tick), or
-    /// output taken brought a session back under its egress budget.
+    /// tick (a thin write's effects on other sessions move at a tick),
+    /// output taken brought a session back under its egress budget, or the
+    /// store has a creator index to build ([`Db::creator_index_pending`]).
     pub fn wants_tick(&self) -> bool {
-        self.tick_wanted || self.inbound_pending()
+        self.tick_wanted || self.inbound_pending() || self.db().creator_index_pending()
     }
 
     /// `session`'s output so far, in order: frame batches to send, or the
@@ -492,6 +493,62 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// An idle core whose store has a creator index to build wants a tick
+    /// until it is built, so a host that ticks only on demand (a Durable
+    /// Object with nothing else to do) still builds it; then it is idle.
+    ///
+    /// ```
+    /// open (notes read by creator) ──wants_tick──► tick ... ──► index used, idle
+    /// ```
+    #[test]
+    fn an_idle_core_ticks_until_its_creator_indexes_are_built() {
+        let own = TablePolicies::new()
+            .with_select(PolicyExpr::eq_session(
+                "$createdBy.account",
+                vec!["user".to_owned()],
+            ))
+            .with_insert(PolicyExpr::True);
+        let source = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("notes")
+                    .column("body", ColumnType::Bytea)
+                    .policies(own),
+            )
+            .build();
+        let mut core = ServerCore::open(
+            JazzSchema::new(&source).unwrap(),
+            jazz::db::block_on(StoreFile::memory()).unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let alice = AuthorSubject::authenticated("urn:jazz:test", "alice")
+            .unwrap()
+            .with_account(jazz::account_registry::AccountId(uuid::Uuid::from_u128(
+                0xa,
+            )));
+        let prepared = core
+            .db()
+            .prepare_query(&jazz::query::Query::from("notes"))
+            .unwrap();
+        let plan = |core: &ServerCore| {
+            jazz::db::block_on(core.db().explain_query_plan(&prepared, Some(alice)))
+                .unwrap()
+                .1
+        };
+        assert!(!plan(&core).contains("notes__ix($createdBy)"));
+        let mut ticks = 0;
+        while core.wants_tick() {
+            assert!(ticks < 8, "still wants a tick after {ticks}");
+            core.tick();
+            ticks += 1;
+        }
+        assert!(ticks > 0);
+        let after = plan(&core);
+        assert!(after.contains("notes__ix($createdBy)"), "{after}");
+        core.close();
     }
 
     /// Alice initializes a managed store, then Bob's table blocks a later

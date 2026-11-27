@@ -505,10 +505,12 @@ fn an_undecodable_catalogue_entry_fails_no_open_and_no_other_entrys_index() {
 
 /// A failed recomputation of the missing creator indexes fails the tick
 /// only once the rest of it ran: settled leaves of a large value still move
-/// to the chunk store, and the next tick builds the index.
+/// to the chunk store. It backs off (one tick after a first failure,
+/// doubling after each further one), then a tick builds the index.
 ///
 /// ```
 /// tick (creator refresh fails) ──► leaves moved, tick errs
+/// tick ─────────────────────────► backing off
 /// tick ─────────────────────────► index built
 /// ```
 #[test]
@@ -560,12 +562,18 @@ fn a_failed_creator_refresh_holds_up_no_other_tick_work() {
         "no leaf moved"
     );
     assert!(creator_indexes(&path).is_empty());
+    // The failure backs off a tick: nothing wants one meanwhile.
+    assert!(!db.creator_index_pending());
+    block_on(db.tick()).unwrap();
+    assert!(creator_indexes(&path).is_empty());
+    assert!(db.creator_index_pending());
 
     block_on(db.tick()).unwrap();
     assert_eq!(
         creator_indexes(&path),
         BTreeSet::from([creator_index("notes")])
     );
+    assert!(!db.creator_index_pending());
 }
 
 /// A creator index that cannot be built (here a table already holds its

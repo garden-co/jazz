@@ -2078,6 +2078,8 @@ impl Db {
                 creator_missing: RefCell::default(),
                 creator_armed: Cell::new(false),
                 creator_stale: Cell::new(true),
+                creator_failures: Cell::new(0),
+                creator_retry_in: Cell::new(0),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2567,6 +2569,14 @@ impl Db {
         inner.claims.borrow_mut().insert(identity, claims);
         inner.refresh_identity(identity).await;
         true
+    }
+
+    /// Whether a tick has creator index work to do now (one table's index
+    /// to build, or which ones are missing to find): a host that ticks only
+    /// when there is work ticks for this too, or an idle store never builds
+    /// them.
+    pub fn creator_index_pending(&self) -> bool {
+        self.inner.creator_index_pending()
     }
 
     pub async fn tick(&self) -> Result<(), Error> {
@@ -4792,12 +4802,31 @@ impl Store {
     /// table has its index, its creator checks read the same rows and scan.
     /// A build that fails is logged and given up until the store next opens,
     /// admits a version or takes a deploy.
+    /// Whether a tick would do creator index work now: the store was written
+    /// since it opened, the missing set is due a recomputation or holds a
+    /// table, and no failed recomputation is backing off.
+    fn creator_index_pending(&self) -> bool {
+        self.creator_armed.get()
+            && self.creator_retry_in.get() == 0
+            && (self.creator_stale.get() || !self.creator_missing.borrow().is_empty())
+    }
+
     async fn build_next_creator_index(&self) -> Result<(), Error> {
         if !self.creator_armed.get() {
             return Ok(());
         }
+        if self.creator_retry_in.get() > 0 {
+            self.creator_retry_in.set(self.creator_retry_in.get() - 1);
+            return Ok(());
+        }
         if self.creator_stale.get() {
-            self.refresh_creator_indexes().await?;
+            if let Err(error) = self.refresh_creator_indexes().await {
+                let failures = self.creator_failures.get().saturating_add(1);
+                self.creator_failures.set(failures);
+                self.creator_retry_in.set((1 << failures.min(10)) - 1);
+                return Err(error);
+            }
+            self.creator_failures.set(0);
             self.creator_stale.set(false);
         }
         let Some((table, ddl)) = self
@@ -10704,6 +10733,11 @@ struct Store {
     /// Whether `creator_missing` must be recomputed before a tick builds
     /// from it: the store opened, or admitted a version or deploy, since.
     creator_stale: Cell<bool>,
+    /// Failed recomputations of `creator_missing` in a row, and the ticks
+    /// left before the next try: each failure doubles the wait (up to 1,023
+    /// ticks), so a host that ticks while work is pending does not spin.
+    creator_failures: Cell<u32>,
+    creator_retry_in: Cell<u32>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests
