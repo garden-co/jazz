@@ -187,6 +187,49 @@ fn a_write_whose_creator_cannot_be_read_wakes_every_creator_key_under(form: &str
     assert_eq!(woken(&db, &mut last), 2);
 }
 
+/// Only a creator check against `session.user` compares by account. A read
+/// policy comparing the creator record with a claim (`$createdBy =
+/// session.claims.owner`) compares the record's text, so its live query is
+/// not keyed by account: a write by the session's own login still reaches
+/// it, as a fresh read does.
+#[test]
+fn a_creator_record_checked_against_a_claim_still_wakes_its_live_query() {
+    let alice = login("alice", 0xa);
+    let bob = login("bob", 0xb);
+    let db = open(
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("notes")
+                        .column("body", ColumnType::Text)
+                        .policies(read_and_allow_all_writes(session_eq(
+                            "$createdBy",
+                            &["claims", "owner"],
+                        ))),
+                )
+                .build(),
+        ),
+        1,
+    );
+    // The record's text, as the policy compares it: the account in hex,
+    // then the login.
+    let record = format!(
+        r#"["{}",["urn:jazz:test","alice"]]"#,
+        uuid::Uuid::from_u128(0xa).simple()
+    );
+    block_on(db.set_identity_claims(
+        alice,
+        BTreeMap::from([("\0claims:owner".to_owned(), Value::String(record))]),
+    ));
+    insert(&db, 0, &bob);
+    let mut lives = vec![subscribe(&db, "alice", Query::from("notes"), Some(alice))];
+    check(&db, &mut lives, "subscribing");
+
+    insert(&db, 1, &alice);
+    check(&db, &mut lives, "alice inserts");
+    assert_eq!(rows(&lives[0]), [row(1)]);
+}
+
 /// What one insert by a stranger costs while `watchers` accounts each
 /// hold a live query on the table: the same with 10 or 1,000 of them.
 #[test]

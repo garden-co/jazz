@@ -1426,16 +1426,17 @@ impl Store {
                     root.policy(Operation::Select)
                         .and_then(|p| row_pin(governing, p, &session))
                 })
-                .and_then(|(column, value)| {
+                .and_then(|(column, value, user)| {
                     let governing = policies.by_stored(&root.stored)?;
-                    // A creator account (or the whole creator against
-                    // `session.user`, compared by account) keys by the
-                    // account, which a changed row's stored creator code is
-                    // read as (see `Store::images`): a row's creator never
-                    // changes, so a row by another account is never in the
-                    // result.
+                    // The creator's account, or the whole creator record,
+                    // against `session.user` compares by account, and keys
+                    // by the account, which a changed row's stored creator
+                    // code is read as (see `Store::images`): a row's creator
+                    // never changes, so a row by another account is never
+                    // in the result. Against anything else (a claim) the
+                    // record compares by its text: no key.
                     if column == "$createdBy.account" || column == "$createdBy" {
-                        return Some((CREATOR_KEY.to_owned(), value));
+                        return user.then(|| (CREATOR_KEY.to_owned(), value));
                     }
                     // As for a query key: only an application column is in
                     // a changed row's image.
@@ -4754,7 +4755,12 @@ pub(super) fn stored_pins(
 
 /// `column = session value` required of the protected row itself: the
 /// policy is that comparison, or a conjunction containing it.
-fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(String, String)> {
+/// Also whether the value is `session.user` itself.
+fn row_pin(
+    table: &Table,
+    policy: &PolicyExpr,
+    session: &Session,
+) -> Option<(String, String, bool)> {
     use crate::tools::PolicyValue;
     match policy {
         PolicyExpr::Cmp {
@@ -4765,7 +4771,7 @@ fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(Str
             session_value_for(path, table.column_type(column), session)
                 .as_ref()
                 .and_then(canon_value)
-                .map(|value| (column.clone(), value))
+                .map(|value| (column.clone(), value, path.as_slice() == ["user"]))
         }
         PolicyExpr::And(list) => list.iter().find_map(|p| row_pin(table, p, session)),
         _ => None,
