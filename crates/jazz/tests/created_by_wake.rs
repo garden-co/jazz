@@ -157,17 +157,24 @@ fn a_write_wakes_only_its_creators_live_queries_under(form: &str) {
     assert_eq!(woken(&db, &mut last), 1);
 }
 
-/// When a changed row's creator account cannot be read, the write wakes
-/// every live query keyed by a creator of the table, and so still reaches
-/// its creator's: an unknown account is never taken as no account.
+/// When a changed row's creator account cannot be read (its lookup fails,
+/// or the read of the row itself does), the write wakes every live query
+/// keyed by a creator of the table, and so still reaches its creator's: an
+/// unknown account is never taken as no account.
 #[test]
 fn a_write_whose_creator_cannot_be_read_wakes_every_creator_key() {
     for form in FORMS {
-        a_write_whose_creator_cannot_be_read_wakes_every_creator_key_under(form);
+        for fail in [
+            jazz::db::fail_creator_lookups_for_test,
+            jazz::db::fail_row_images_for_test,
+        ] {
+            a_write_whose_creator_cannot_be_read_wakes_every_creator_key_under(form, fail);
+        }
     }
 }
 
-fn a_write_whose_creator_cannot_be_read_wakes_every_creator_key_under(form: &str) {
+/// `fail` makes the account lookup fail, or the read of the row itself.
+fn a_write_whose_creator_cannot_be_read_wakes_every_creator_key_under(form: &str, fail: fn(bool)) {
     let alice = login("alice", 0xa);
     let bob = login("bob", 0xb);
     let db = open(schema(form), 1);
@@ -178,9 +185,9 @@ fn a_write_whose_creator_cannot_be_read_wakes_every_creator_key_under(form: &str
     check(&db, &mut lives, "subscribing");
     let mut last = db.fanout_stats().woken;
 
-    jazz::db::fail_creator_lookups_for_test(true);
+    fail(true);
     insert(&db, 1, &alice);
-    jazz::db::fail_creator_lookups_for_test(false);
+    fail(false);
     check(&db, &mut lives, "alice inserts, her account unread");
     assert_eq!(rows(&lives[0]), [row(1)]);
     assert!(rows(&lives[1]).is_empty());

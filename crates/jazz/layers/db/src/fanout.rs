@@ -416,6 +416,18 @@ pub fn fail_creator_lookups_for_test(on: bool) {
     FAIL_CREATOR_LOOKUPS.with(|cell| cell.set(on));
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_ROW_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every read of a changed row's stored images on this thread fail,
+/// as a failed read of the table would. For tests of the wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_row_images_for_test(on: bool) {
+    FAIL_ROW_IMAGES.with(|cell| cell.set(on));
+}
+
 fn policy_pins_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
     {
@@ -2218,7 +2230,8 @@ impl Store {
     /// watched key columns of one changed row. "New" covers the row on every
     /// branch: a copy-on-write head row replaces, in a branch view, the base
     /// row a subscription saw, so the base image must wake it too. A value
-    /// is `None` when it could not be known (see [`Self::key_canon`]).
+    /// is `None` when it could not be known (see [`Self::key_canon`]); when
+    /// the row could not be read at all, its creator is unknown.
     pub(super) async fn images(
         &self,
         table: &str,
@@ -2227,11 +2240,22 @@ impl Store {
         columns: &BTreeSet<String>,
     ) -> Vec<Vec<(String, Option<String>)>> {
         let mut images = Vec::new();
-        for image in self
-            .stored_images(table, row, key, columns)
-            .await
-            .unwrap_or_default()
-        {
+        #[cfg(any(test, feature = "testing"))]
+        let failed = FAIL_ROW_IMAGES.with(std::cell::Cell::get);
+        #[cfg(not(any(test, feature = "testing")))]
+        let failed = false;
+        let stored = if failed {
+            None
+        } else {
+            self.stored_images(table, row, key, columns).await
+        };
+        let Some(stored) = stored else {
+            if columns.contains(CREATOR_KEY) {
+                images.push(vec![(CREATOR_KEY.to_owned(), None)]);
+            }
+            return images;
+        };
+        for image in stored {
             let mut canons = Vec::with_capacity(image.len());
             for (column, cell) in image {
                 let value = self.key_canon(&column, &cell).await;
