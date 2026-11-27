@@ -876,8 +876,9 @@ added by an updater.
 
 Application-wide encryption settings live in an optional top-level
 `encryption` object of `jazz.app.json`, beside `tables`: `allowAccountReset`
-(boolean, default `false`, §2.11) and `mechanisms` (selection and
-allow-list, §0). Like the per-table entries, it is client and deploy
+(boolean, default `false`, §2.11), `mechanisms` (selection and
+allow-list, §0) and `systemPolicies` (the version of the derived
+policies R1–R17, default 1; E2EE_SCHEMA_CHANGES.md §2). Like the per-table entries, it is client and deploy
 metadata, outside the schema hash, carried in the deploy request:
 
 ```json

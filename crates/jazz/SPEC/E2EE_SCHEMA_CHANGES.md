@@ -94,6 +94,19 @@ app encrypts data it already stores. References: the
   accepts known versions and refuses downgrades or unknown versions. An
   unknown version requires a server upgrade. See the
   [versioned system table tests](../tests/system_table_upgrade.rs#L39-L152).
+- `encryption.systemPolicies` in `jazz.app.json` is the version of the
+  policies Jazz derives for its system tables, for the whole app. Omission
+  means version 1, the first release's, and an app at version 1 keeps that
+  release's permissions bundle and deploy body byte for byte. A released
+  version never changes: a change to what the derived policies allow is the
+  next version, and the app moves to it at its next `migrations create`
+  (which prints one line saying so; `generate` never moves it). A new version
+  changes the bundle, not the schema hash, so it needs no migration. The
+  loader refuses a version it does not know ("upgrade the loader") and so
+  does the deploy ("upgrade the server"); a first-release decoder refuses
+  the key outright. Core refuses deleting key deliveries unless the derived
+  policies give them a DELETE rule other than `false`, which version 1
+  never does.
 - What each loader returns:
   - `load` (the app files) and `load_backend` (generated bindings), which
     deploy or serve the app: the declarations of every shipped version.

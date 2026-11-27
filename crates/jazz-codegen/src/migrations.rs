@@ -26,7 +26,9 @@ pub struct Created {
     pub changed: bool,
     /// JSON paths of the TODOs the author must resolve, in file order.
     pub todos: Vec<String>,
-    /// Why nothing was written, when it isn't simply that nothing changed.
+    /// Why nothing was written, when it isn't simply that nothing changed;
+    /// after a write, that it moved the app to newer system tables or
+    /// system policies.
     pub note: Option<String>,
 }
 
@@ -108,11 +110,57 @@ pub fn create(
     let Json::Object(top) = &mut root else {
         unreachable!("read above")
     };
+    let number = |value: Option<&Json>| match value {
+        Some(Json::Number(number)) => number.parse::<u64>().ok(),
+        _ => None,
+    };
+    let tables_before = number(
+        top.iter()
+            .find(|(k, _)| k == "systemTablesVersion")
+            .map(|(_, v)| v),
+    )
+    .unwrap_or(1);
     if let Some(version) = fragment.filter(|version| *version > 1) {
         *entry(top, "systemTablesVersion", || Json::Null, "tables") =
             Json::Number(version.to_string());
     } else {
         top.retain(|(key, _)| key != "systemTablesVersion");
+    }
+    // An encrypted app moves to the newest system tables and system
+    // policies here, and only here: `generate` never moves it.
+    let mut moved = None;
+    if let Some(tables) = fragment {
+        let policies = artifact::system_tables::latest_system_policies();
+        let settings = entry(top, "encryption", || Json::Object(Vec::new()), "transforms");
+        let Json::Object(fields) = settings else {
+            return Err(CodegenError::new(format!(
+                "{}: `encryption` must be an object",
+                artifact::APP_FILE
+            )));
+        };
+        let policies_before = number(
+            fields
+                .iter()
+                .find(|(k, _)| k == "systemPolicies")
+                .map(|(_, v)| v),
+        )
+        .unwrap_or(1);
+        fields.retain(|(key, _)| key != "systemPolicies");
+        if policies > 1 {
+            fields.push((
+                "systemPolicies".to_string(),
+                Json::Number(policies.to_string()),
+            ));
+        }
+        if fields.is_empty() {
+            top.retain(|(key, _)| key != "encryption");
+        }
+        if tables as u64 > tables_before || u64::from(policies) > policies_before {
+            moved = Some(format!(
+                "moved the app to Jazz's system tables version {tables} and system policies \
+                 version {policies}"
+            ));
+        }
     }
     let history = entry(top, "history", || Json::Object(Vec::new()), "tables");
     let Json::Object(versions) = history else {
@@ -186,7 +234,7 @@ pub fn create(
         app: out,
         changed: true,
         todos,
-        note: None,
+        note: moved,
     })
 }
 

@@ -75,6 +75,19 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
     let new_version = create(Lang::TypeScript, edit.as_bytes(), Some(shipped), "archive").unwrap();
     let source: serde_json::Value = serde_json::from_str(&new_version.app).unwrap();
     assert_eq!(source["systemTablesVersion"], fixture);
+    // The app moves to the newest system policies too, with one line saying so.
+    let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+    assert_eq!(source["encryption"]["systemPolicies"], policies);
+    assert_eq!(
+        new_version.note.as_deref(),
+        Some(
+            format!(
+                "moved the app to Jazz's system tables version {fixture} and system policies \
+                 version {policies}"
+            )
+            .as_str()
+        )
+    );
     assert!(new_version.todos.is_empty());
 
     let edited = file.replacen(
@@ -107,6 +120,8 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
         "add_done",
     )
     .unwrap();
+    // Already at the newest versions: nothing moves, and nothing is said.
+    assert_eq!(next.note, None);
     let file: serde_json::Value = serde_json::from_str(&next.app).unwrap();
     assert!(
         file["history"][&old_hash[..12]]

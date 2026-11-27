@@ -297,6 +297,7 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
     outcome
         .notes
         .push(format!("wrote migration `{name}` in {}", shown(&app_path)));
+    outcome.notes.extend(created.note.clone());
     if created.todos.is_empty() {
         let generated = generate(dir, langs, false)?;
         outcome.notes.extend(generated.notes);
