@@ -610,9 +610,11 @@ fn a_creator_index_that_cannot_be_built_holds_up_nothing() {
 }
 
 /// Only tables whose rows a policy checks by creator get the index: the
-/// table's own read, update or delete policy, the whole `$createdBy`
-/// record against `session.user`, or another table's `EXISTS` into it. A
-/// table with none pays no extra index entry per write.
+/// table's own read, update or delete policy (under `NOT` too), the whole
+/// `$createdBy` record against `session.user`, or another table's `EXISTS`
+/// into it, in any of its policies. A check on the row being written (an
+/// insert's `with_check`) reads no stored rows, so gets none. A table with
+/// none pays no extra index entry per write.
 #[test]
 fn only_tables_checked_by_creator_get_the_creator_index() {
     let body = |name: &str| TableSchemaBuilder::new(name).column("body", ColumnType::Text);
@@ -626,6 +628,17 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
         )
         .table(body("deleted_by_owner").policies(allow_all_policies().with_delete(own())))
         .table(body("plain").policies(allow_all_policies()))
+        .table(body("not_by_account").policies(read_and_allow_all_writes(PolicyExpr::not(own()))))
+        .table(body("insert_checked").policies(allow_all_policies().with_insert(own())))
+        .table(body("vetted").policies(allow_all_policies()))
+        .table(
+            TableSchemaBuilder::new("vetted_children")
+                .fk_column("parent", "vetted")
+                .policies(
+                    allow_all_policies()
+                        .with_insert(exists("vetted", vec![outer_eq("id", "parent"), own()])),
+                ),
+        )
         .table(
             body("by_identity").policies(read_and_allow_all_writes(session_eq(
                 "$createdBy.identity.subject",
@@ -645,12 +658,19 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let db = open_at(compile_schema(&schema), &path);
-    tick_until_indexed(&db, 4);
+    tick_until_indexed(&db, 6);
     assert_eq!(
         creator_indexes(&path),
-        ["by_account", "by_record", "deleted_by_owner", "parents"]
-            .map(creator_index)
-            .into(),
+        [
+            "by_account",
+            "by_record",
+            "deleted_by_owner",
+            "not_by_account",
+            "parents",
+            "vetted"
+        ]
+        .map(creator_index)
+        .into(),
     );
 }
 
