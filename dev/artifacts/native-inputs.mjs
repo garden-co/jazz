@@ -70,9 +70,9 @@ export function ensureNativeInputs(
         "before building jazz-tools",
     );
   const steps = [];
-  const build = (kind) => {
+  const build = (kind, profile = "release") => {
     log(`jazz-tools: building missing ${packageNames[kind]} for this host`);
-    const result = run(process.execPath, [join(root, "dev/artifacts/build.mjs"), kind, "release"], {
+    const result = run(process.execPath, [join(root, "dev/artifacts/build.mjs"), kind, profile], {
       cwd: root,
       env,
       stdio: "inherit",
@@ -81,12 +81,17 @@ export function ensureNativeInputs(
     if (result.status !== 0) throw new Error(`the ${kind} build failed (exit ${result.status})`);
     steps.push(kind);
   };
+  const wasmProfile = () => {
+    const profile = JSON.parse(readFileSync(join(root, wasmManifestPath), "utf8")).profile;
+    if (!stageModeForProfile[profile])
+      throw new Error(`jazz-wasm package has an unknown profile ${JSON.stringify(profile)}`);
+    return profile;
+  };
   if (missing.wasm) build("wasm");
-  if (missing.wasmPlain) build("wasm-plain");
+  // Staging seals both browser builds at one profile: the full one's.
+  if (missing.wasmPlain) build("wasm-plain", wasmProfile());
   if (missing.napi) build("napi");
-  const profile = JSON.parse(readFileSync(join(root, wasmManifestPath), "utf8")).profile;
-  const mode = stageModeForProfile[profile];
-  if (!mode) throw new Error(`jazz-wasm package has an unknown profile ${JSON.stringify(profile)}`);
+  const mode = stageModeForProfile[wasmProfile()];
   log(`jazz-tools: staging native fingerprints (--${mode})`);
   stageNativeFingerprints(root, { [mode]: true });
   steps.push(`stage:${mode}`);

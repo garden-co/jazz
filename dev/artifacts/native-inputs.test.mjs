@@ -54,12 +54,12 @@ function writeNapi(root) {
   );
 }
 
-// Stands in for `node dev/artifacts/build.mjs <kind> release`.
+// Stands in for `node dev/artifacts/build.mjs <kind> <profile>`.
 function fakeBuild(root, calls, { status = 0 } = {}) {
   return (_command, args) => {
-    const kind = args[1];
-    calls.push(`${kind}:${args[2]}`);
-    if (status === 0) kind === "napi" ? writeNapi(root) : writeWasmBuild(root, kind);
+    const [, kind, profile] = args;
+    calls.push(`${kind}:${profile}`);
+    if (status === 0) kind === "napi" ? writeNapi(root) : writeWasmBuild(root, kind, profile);
     return { status };
   };
 }
@@ -208,6 +208,51 @@ test("a checkout with only the full WASM build builds the plain one before stagi
     assert.match(
       readFileSync(fingerprintFile(root, "wasm"), "utf8"),
       /EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Staging seals both browser builds at the full one's profile, so the plain
+// build a checkout gains on upgrade must match it.
+for (const [profile, mode] of [
+  ["fast", "local"],
+  ["release", "workspace"],
+  ["profiling", "profiling"],
+]) {
+  test(`a checkout with only a ${profile} full WASM build builds a ${profile} plain one`, () => {
+    const root = fixture();
+    try {
+      writeWasmBuild(root, "wasm", profile);
+      writeNapi(root);
+      const calls = [];
+      const steps = ensureNativeInputs(root, { env: {}, run: fakeBuild(root, calls), log: quiet });
+      assert.deepEqual(calls, [`wasm-plain:${profile}`]);
+      assert.deepEqual(steps, ["wasm-plain", `stage:${mode}`]);
+      assert.match(
+        readFileSync(fingerprintFile(root, "wasm"), "utf8"),
+        /EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a full WASM build of an unknown profile fails before any build", () => {
+  const root = fixture();
+  try {
+    writeWasmBuild(root, "wasm", "mystery");
+    writeNapi(root);
+    assert.throws(
+      () =>
+        ensureNativeInputs(root, {
+          env: {},
+          run: () => assert.fail("must not build"),
+          log: quiet,
+        }),
+      /jazz-wasm package has an unknown profile "mystery"/,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
