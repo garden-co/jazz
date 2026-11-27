@@ -355,7 +355,10 @@ export const permissions = definePermissions({
   it("carries the recorded version into jazz.app.json, and refuses one it doesn't know", async () => {
     const { cwd, appFile } = await encryptedApp();
     // The first release's version is left out of the file.
-    expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toBeUndefined();
+    const policies = await latest();
+    expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toEqual(
+      policies > 1 ? { systemPolicies: policies } : undefined,
+    );
     const [file] = await sidecars(cwd);
     const path = join(cwd, "migrations", "snapshots", file!);
     const later = (await latest()) + 1;
@@ -370,6 +373,83 @@ export const permissions = definePermissions({
       `unknown system policies version ${later}`,
     );
   });
+});
+
+const napiModule = async () => {
+  const specifier = "jazz-napi";
+  return (await import(/* @vite-ignore */ specifier)) as {
+    latestSystemTablesVersion(): number;
+  };
+};
+// Only a binding built with Jazz's test-only system tables has a version
+// after the first: `node dev/artifacts/build.mjs napi debug --features jazz/testing`.
+const LATER_SYSTEM_TABLES = (await napiModule()).latestSystemTablesVersion() > 1;
+
+describe("schema.ts system tables version", () => {
+  it.skipIf(!LATER_SYSTEM_TABLES)(
+    "moves an app a first release made to the newest system tables at migrations create",
+    async () => {
+      const latest = (await napiModule()).latestSystemTablesVersion();
+      const cwd = await tempDir();
+      await writeFile(join(cwd, "package.json"), '{"type":"module"}');
+      const appFile = join(cwd, "jazz.app.json");
+      const writeSchema = (columns: string) =>
+        writeFile(
+          join(cwd, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted()${columns} }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+        );
+      await writeSchema("");
+      // The first version, as the first release's `migrations create` wrote
+      // it: a snapshot with the first system tables.
+      const { loadTsApp } = await import("./ts-project.js");
+      const { encryptionEntries, encryptionEntriesText } = await import("./migrations.js");
+      const { shortSchemaHash } = await import("./schema-utils.js");
+      const tables = (await loadTsApp(cwd, { loadModule })).app.tables as Record<
+        string,
+        ReadableTable
+      >;
+      const first = await snapshotFromVersion(tables, 1);
+      const snapshots = join(cwd, "migrations", "snapshots");
+      await mkdir(snapshots, { recursive: true });
+      const name = `20260101T000000-${shortSchemaHash(first.hash)}`;
+      await writeFile(
+        join(snapshots, `${name}.json`),
+        `${JSON.stringify(first.schema, null, 2)}\n`,
+      );
+      await writeFile(
+        join(snapshots, `${name}.encryption.json`),
+        encryptionEntriesText(encryptionEntries(tables)),
+      );
+      await generateApp({ cwd });
+      expect(JSON.parse(await readFile(appFile, "utf8")).systemTablesVersion).toBeUndefined();
+
+      await writeSchema(", rank: s.int().optional()");
+      const created = await createAppMigration({ cwd, name: "add-rank" });
+      expect(created.todos).toEqual([]);
+      expect(created.note).toMatch(`moved the app to Jazz's system tables version ${latest} `);
+      await generateApp({ cwd });
+      const app = JSON.parse(await readFile(appFile, "utf8"));
+      expect(app.systemTablesVersion).toBe(latest);
+      // The first version keeps the system tables it was published with.
+      expect(
+        Object.values(app.history as Record<string, { systemTablesVersion?: number }>).map(
+          (version) => version.systemTablesVersion,
+        ),
+      ).toEqual([undefined]);
+      // Nothing more moves once the app is on the newest.
+      await writeSchema(", rank: s.int().optional(), done: s.boolean().optional()");
+      expect((await createAppMigration({ cwd, name: "add-done" })).note).toBeUndefined();
+      await generateApp({ cwd });
+      expect(JSON.parse(await readFile(appFile, "utf8")).systemTablesVersion).toBe(latest);
+    },
+  );
 });
 
 describe("schema.ts encrypted enums", () => {

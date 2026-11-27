@@ -208,6 +208,8 @@ export interface CreateMigrationResult {
   snapshot?: string;
   /** What the stub leaves to resolve. */
   todos: string[];
+  /** That the app moved to newer system tables or system policies. */
+  note?: string;
 }
 
 /**
@@ -239,6 +241,7 @@ export async function createAppMigration(
     ...(result.file ? { file: join(migrationsDir, result.file) } : {}),
     ...(result.snapshot ? { snapshot: join(migrationsDir, result.snapshot) } : {}),
     todos: result.todos ?? [],
+    ...(result.note ? { note: result.note } : {}),
   };
 }
 

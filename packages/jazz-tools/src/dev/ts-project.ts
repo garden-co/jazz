@@ -64,6 +64,7 @@ export function findSchemaDir(cwd: string): string {
 export interface ReadableAppFile {
   $schema: typeof APP_SCHEMA_URL;
   tables: Record<string, unknown>;
+  systemTablesVersion?: number;
   history?: Record<string, unknown>;
   migrations?: unknown[];
   transforms?: Record<string, unknown>;
@@ -159,18 +160,20 @@ export async function loadTsApp(
   const migrationsDir = join(dir, MIGRATIONS_DIR);
   if (existsSync(migrationsDir)) {
     const tooling = await migrationsTooling();
-    const { tables, history, migrations, systemPolicies } = await tooling.loadMigrationHistory({
-      migrationsDir,
-      currentTables: readable.tables as Parameters<
-        Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
-      >[0]["currentTables"],
-      loadModule,
-    });
+    const { tables, history, migrations, systemPolicies, systemTablesVersion } =
+      await tooling.loadMigrationHistory({
+        migrationsDir,
+        currentTables: readable.tables as Parameters<
+          Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
+        >[0]["currentTables"],
+        loadModule,
+      });
     app.tables = tables;
     if (Object.keys(history).length > 0) app.history = history;
     if (migrations.length > 0) app.migrations = migrations;
     // Left out at the first release's version, so its files stay byte for byte.
     if (systemPolicies > 1) app.encryption = { ...app.encryption, systemPolicies };
+    if (systemTablesVersion > 1) app.systemTablesVersion = systemTablesVersion;
   }
   if (readable.transforms && Object.keys(readable.transforms).length > 0)
     app.transforms = readable.transforms;

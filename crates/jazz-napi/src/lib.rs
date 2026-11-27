@@ -287,6 +287,23 @@ pub fn latest_system_policies() -> u32 {
     jazz::tools::deployment::artifact::system_tables::latest_system_policies()
 }
 
+/// The newest system tables version (`systemTablesVersion`): what
+/// `migrations create` moves an encrypted app to.
+#[napi(js_name = "latestSystemTablesVersion")]
+pub fn latest_system_tables_version() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_tables_version() as u32
+}
+
+/// The system tables version a schema in the engine's JSON form
+/// (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+/// that match no version this Jazz knows.
+#[napi(js_name = "systemTablesVersion")]
+pub fn system_tables_version(engine_schema_json: String) -> js::Result<Option<u32>> {
+    jazz::tools::deployment::artifact::system_tables_version_json(engine_schema_json.as_bytes())
+        .map(|version| version.map(|version| version as u32))
+        .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
+}
+
 /// What the migration between two schemas in the engine's JSON form
 /// (`{ "tables": … }`) does, as `migrations create` decides it, as JSON:
 /// `{ createTables, dropTables, renameTables: [{ from, to }], migrate:

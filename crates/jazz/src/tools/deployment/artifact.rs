@@ -936,6 +936,14 @@ pub fn schema_hash(schema_json: &[u8]) -> Result<SchemaHash, ArtifactError> {
     Ok(SchemaHash::compute(&structural(schema)))
 }
 
+/// [`system_tables::system_tables_version`] of a schema in the engine's JSON
+/// form, as [`schema_hash`] reads it.
+pub fn system_tables_version_json(schema_json: &[u8]) -> Result<Option<usize>, ArtifactError> {
+    let schema: Schema = serde_json::from_slice(schema_json)
+        .map_err(|error| ArtifactError::new(format!("not an engine schema: {error}")))?;
+    system_tables::system_tables_version(&schema).map_err(ArtifactError::new)
+}
+
 /// [`super::schemas_are_compatible`] of two schemas in the engine's JSON
 /// form, as [`schema_hash`] reads them.
 pub fn schemas_are_compatible(left_json: &[u8], right_json: &[u8]) -> Result<bool, ArtifactError> {

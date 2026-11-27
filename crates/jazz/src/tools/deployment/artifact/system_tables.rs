@@ -461,6 +461,12 @@ pub fn system_tables_version(schema: &Schema) -> Result<Option<usize>, String> {
     fragment_version(schema).map(|version| version.map(FragmentVersion::number))
 }
 
+/// The newest system tables version this build knows: the test fixture's
+/// with the `testing` feature.
+pub fn latest_system_tables_version() -> usize {
+    FragmentVersion::latest().number()
+}
+
 /// The newest system tables version Jazz released.
 pub fn latest_released_system_tables_version() -> usize {
     FRAGMENTS.len() - usize::from(cfg!(feature = "testing"))

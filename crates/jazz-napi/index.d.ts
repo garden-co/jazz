@@ -725,6 +725,12 @@ export type JsonValue =
 export declare function latestSystemPolicies(): number
 
 /**
+ * The newest system tables version (`systemTablesVersion`): what
+ * `migrations create` moves an encrypted app to.
+ */
+export declare function latestSystemTablesVersion(): number
+
+/**
  * Read and check an app's `jazz.app.json` (`app`) and
  * `jazz.permissions.json` (`permissions`) as a backend does. Returns the
  * current schema hash and the bundle id the two files make.
@@ -882,6 +888,13 @@ export interface SubscriptionServerFailureReason {
    */
   errorCode: string
 }
+
+/**
+ * The system tables version a schema in the engine's JSON form
+ * (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+ * that match no version this Jazz knows.
+ */
+export declare function systemTablesVersion(engineSchemaJson: string): number | null
 
 /**
  * One step a [`NapiThinRouter`] releases: a message for the core, or a

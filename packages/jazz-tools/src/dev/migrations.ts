@@ -1,5 +1,5 @@
 import { appendsEnumVariants } from "../encryption/sealed-enum.js";
-import { hasSystemTables } from "../encryption/table-names.js";
+import { SYSTEM_PREFIX, hasSystemTables } from "../encryption/table-names.js";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { structuralBigInt } from "../runtime/structural-values.js";
@@ -25,6 +25,8 @@ async function jazzNapi(): Promise<{
   versionTables(engineSchemaJson: string): string;
   checkEncryptionMigration(fromJson: string, toJson: string): void;
   latestSystemPolicies(): number;
+  latestSystemTablesVersion(): number;
+  systemTablesVersion(engineSchemaJson: string): number | null;
 }> {
   // A specifier bundlers can't follow: this module is Node tooling only.
   const specifier = "jazz-napi";
@@ -502,6 +504,8 @@ ${sections.join("\n")}
 /** A schema version in `jazz.app.json`'s readable form: `{ tables }`. */
 export interface ReadableVersion {
   tables: Record<string, ReadableTable>;
+  /** Left out at 1, as `jazz.app.json` leaves it out. */
+  systemTablesVersion?: number;
 }
 
 /** A `migrations` entry of `jazz.app.json` (SPEC §10.10). */
@@ -558,10 +562,12 @@ function withoutTransforms(tables: Record<string, ReadableTable>): Record<string
  */
 export async function snapshotFromVersion(
   versionTables: Record<string, ReadableTable>,
+  systemTablesVersion = 1,
 ): Promise<{ hash: string; schema: WasmSchema }> {
   const compiled = (await compileApp(
     JSON.stringify({
       $schema: "https://jazz.tools/schemas/jazz.app.v1.json",
+      ...(systemTablesVersion > 1 ? { systemTablesVersion } : {}),
       tables: withoutTransforms(versionTables),
     }),
   )) as {
@@ -599,6 +605,21 @@ export async function snapshotFromVersion(
 export async function snapshotToVersion(schema: WasmSchema): Promise<ReadableVersion> {
   const tables = (await jazzNapi()).versionTables(JSON.stringify({ tables: schema }));
   return { tables: JSON.parse(tables) as Record<string, ReadableTable> };
+}
+
+/**
+ * The system tables version a snapshot's schema has (`systemTablesVersion`
+ * in `jazz.app.json`): 1 without system tables, as the file omits it.
+ */
+export async function systemTablesVersionOf(schema: WasmSchema): Promise<number> {
+  return (await jazzNapi()).systemTablesVersion(JSON.stringify({ tables: schema })) ?? 1;
+}
+
+/** `schema` without Jazz's system tables: what an author's migration covers. */
+function authoredTables(schema: WasmSchema): WasmSchema {
+  return Object.fromEntries(
+    Object.entries(schema).filter(([name]) => !name.startsWith(SYSTEM_PREFIX)),
+  );
 }
 
 /** A migration witness table as a readable version table (references, no relations). */
@@ -1026,6 +1047,8 @@ export interface MigrationHistory {
   current: string;
   /** `jazz.app.json`'s `encryption.systemPolicies` ({@link recordedSystemPolicies}). */
   systemPolicies: number;
+  /** The current version's `systemTablesVersion`: its newest snapshot's. */
+  systemTablesVersion: number;
 }
 
 /**
@@ -1041,10 +1064,18 @@ export async function loadMigrationHistory(options: {
   currentTables: Record<string, ReadableTable>;
   loadModule: ModuleLoader;
 }): Promise<MigrationHistory> {
-  const current = await snapshotFromVersion(options.currentTables);
+  const snapshots = await listSnapshots(options.migrationsDir);
+  // The current version has the system tables `migrations create` last
+  // wrote a snapshot with.
+  const newest =
+    snapshots
+      .filter((snapshot) => snapshot.timestamp)
+      .sort((a, b) => (a.file < b.file ? -1 : 1))
+      .at(-1) ?? snapshots.at(-1);
+  const systemTablesVersion = newest ? await systemTablesVersionOf(newest.schema) : 1;
+  const current = await snapshotFromVersion(options.currentTables, systemTablesVersion);
   const currentShort = shortSchemaHash(current.hash);
   const currentEntries = encryptionEntries<ReadableJson>(options.currentTables);
-  const snapshots = await listSnapshots(options.migrationsDir);
   const files = await loadMigrationFiles(options.migrationsDir, options.loadModule);
   // The current version's snapshot must declare what schema.ts declares:
   // the hash doesn't cover a plaintext type.
@@ -1059,15 +1090,26 @@ export async function loadMigrationHistory(options: {
   }
   const systemPolicies = await recordedSystemPolicies(options.migrationsDir);
   if (files.length === 0)
-    return { tables, history: {}, migrations: [], current: current.hash, systemPolicies };
+    return {
+      tables,
+      history: {},
+      migrations: [],
+      current: current.hash,
+      systemPolicies,
+      systemTablesVersion,
+    };
 
+  const latestTables = (await jazzNapi()).latestSystemTablesVersion();
   const versions = new Map<string, Record<string, ReadableTable>>();
+  // Each version's system tables version, as its snapshot has them.
+  const tablesVersions = new Map<string, number>([[currentShort, systemTablesVersion]]);
   versions.set(
     currentShort,
     withEntries((await snapshotToVersion(current.schema)).tables, currentEntries, currentShort),
   );
   for (const snapshot of snapshots) {
     const short = shortSchemaHash(snapshot.hash);
+    tablesVersions.set(short, await systemTablesVersionOf(snapshot.schema));
     versions.set(
       short,
       withEntries(
@@ -1118,14 +1160,31 @@ export async function loadMigrationHistory(options: {
           failures.set(unknown, `${entry.file}: ${(error as Error).message}`);
           continue;
         }
-        let hash: string;
+        // A version keeps its own system tables: those of the version it is
+        // derived from, unless `migrations create` moved the app between
+        // them, so each version this Jazz knows is tried.
+        const knownVersion = tablesVersions.get(known) ?? 1;
+        const candidates = [
+          knownVersion,
+          ...Array.from({ length: latestTables }, (_, index) => index + 1).filter(
+            (version) => version !== knownVersion,
+          ),
+        ];
+        let hash: string | undefined;
+        let matched: number | undefined;
         try {
-          hash = shortSchemaHash((await snapshotFromVersion(derived)).hash);
+          for (const version of candidates) {
+            hash = shortSchemaHash((await snapshotFromVersion(derived, version)).hash);
+            if (hash === unknown) {
+              matched = version;
+              break;
+            }
+          }
         } catch (error) {
           failures.set(unknown, `${entry.file}: ${(error as Error).message}`);
           continue;
         }
-        if (hash !== unknown) {
+        if (matched === undefined) {
           failures.set(
             unknown,
             `${entry.file}: its ${direction === "backward" ? "from" : "to"} tables give version ${hash}, not ${unknown}`,
@@ -1133,6 +1192,7 @@ export async function loadMigrationHistory(options: {
           continue;
         }
         versions.set(unknown, derived);
+        tablesVersions.set(unknown, matched);
         progress = true;
       }
     }
@@ -1151,7 +1211,8 @@ export async function loadMigrationHistory(options: {
             (failures.has(hash) ? ` (${failures.get(hash)})` : "") +
             ".",
         );
-      history[hash] = { tables };
+      const version = tablesVersions.get(hash) ?? 1;
+      history[hash] = version > 1 ? { tables, systemTablesVersion: version } : { tables };
     }
     migrations.push({
       from: entry.fromHash,
@@ -1159,7 +1220,14 @@ export async function loadMigrationHistory(options: {
       ...(entry.migration.steps as Omit<ReadableMigration, "from" | "to">),
     });
   }
-  return { tables, history, migrations, current: current.hash, systemPolicies };
+  return {
+    tables,
+    history,
+    migrations,
+    current: current.hash,
+    systemPolicies,
+    systemTablesVersion,
+  };
 }
 
 // ============================================================================
@@ -1219,6 +1287,8 @@ export interface CreateMigrationResult {
   snapshot?: string;
   /** The stub's TODO lines, left for the author. */
   todos?: string[];
+  /** That the app moved to newer system tables or system policies. */
+  note?: string;
 }
 
 /**
@@ -1234,7 +1304,6 @@ export async function createMigration(options: {
   now?: Date;
 }): Promise<CreateMigrationResult> {
   const { migrationsDir } = options;
-  const current = await snapshotFromVersion(options.currentTables);
   const currentEntries = encryptionEntries<ReadableJson>(options.currentTables);
   const snapshots = await listSnapshots(migrationsDir);
   const timestamped = snapshots
@@ -1250,19 +1319,27 @@ export async function createMigration(options: {
       (last && snapshots.find((entry) => shortSchemaHash(entry.hash) === last)) ||
       (snapshots.length === 1 ? snapshots[0] : undefined);
   }
+  // The edited tables, at the system tables the latest snapshot has: the
+  // first release's without one, as the loader reads a migrations directory
+  // without snapshots. The app moves only with a migration, below.
+  const napi = await jazzNapi();
+  const latestTables = napi.latestSystemTablesVersion();
+  let current = await snapshotFromVersion(
+    options.currentTables,
+    baseline ? await systemTablesVersionOf(baseline.schema) : 1,
+  );
   const latestTimestamp = timestamped.at(-1)?.timestamp;
   let timestamp = createTimestamp(options.now);
   if (latestTimestamp && timestamp <= latestTimestamp)
     timestamp = createTimestamp(new Date(timestampDate(latestTimestamp).getTime() + 1000));
-  const toShort = shortSchemaHash(current.hash);
-  const snapshotFile = `${timestamp}-${toShort}.json`;
   const writeSnapshot = async () => {
+    const snapshotFile = `${timestamp}-${shortSchemaHash(current.hash)}.json`;
     await mkdir(join(migrationsDir, "snapshots"), { recursive: true });
     await writeFile(join(migrationsDir, "snapshots", snapshotFile), snapshotText(current.schema));
     if (Object.keys(currentEntries).length > 0)
       await writeFile(
         join(migrationsDir, "snapshots", entriesFile(snapshotFile)),
-        encryptionEntriesText(currentEntries, (await jazzNapi()).latestSystemPolicies()),
+        encryptionEntriesText(currentEntries, napi.latestSystemPolicies()),
       );
     return `snapshots/${snapshotFile}`;
   };
@@ -1281,7 +1358,7 @@ export async function createMigration(options: {
     Object.keys(previousEntries).length > 0 &&
     Object.keys(currentEntries).some((table) => !Object.hasOwn(baseline.schema, table))
   ) {
-    diff = await migrationDiff(baseline.schema, current.schema);
+    diff = await migrationDiff(authoredTables(baseline.schema), authoredTables(current.schema));
     // Preflight checks the stub's suggested renames. The snapshot keeps the
     // declarations until the author chooses which renames to keep.
     checkedEntries = { ...currentEntries };
@@ -1292,11 +1369,11 @@ export async function createMigration(options: {
   await checkSnapshotEncryption(
     baseline,
     previousEntries,
-    withEntries(options.currentTables, checkedEntries, toShort),
+    withEntries(options.currentTables, checkedEntries, shortSchemaHash(current.hash)),
     checkedEntries,
   );
   if (baseline.hash === current.hash) return { changed: false };
-  if (!(await requiresMigration(baseline.schema, current.schema))) {
+  if (!(await requiresMigration(authoredTables(baseline.schema), authoredTables(current.schema)))) {
     return {
       changed: true,
       migrationRequired: false,
@@ -1305,6 +1382,19 @@ export async function createMigration(options: {
       snapshot: await writeSnapshot(),
     };
   }
+  // An encrypted app moves to the newest system tables and system policies
+  // here, and only here: Jazz's loader adds the system tables' steps, so the
+  // author's migration covers the app's own tables alone.
+  let note: string | undefined;
+  if (hasSystemTables(current.schema)) {
+    const policiesBefore = await recordedSystemPolicies(migrationsDir);
+    const policies = napi.latestSystemPolicies();
+    const moved = latestTables > (await systemTablesVersionOf(current.schema));
+    if (moved) current = await snapshotFromVersion(options.currentTables, latestTables);
+    if (moved || policies > policiesBefore)
+      note = `moved the app to Jazz's system tables version ${latestTables} and system policies version ${policies}`;
+  }
+  const toShort = shortSchemaHash(current.hash);
   const name = options.name ? normalizeMigrationName(options.name) : "unnamed";
   const file = `${timestamp}-${name}-${shortSchemaHash(baseline.hash)}-${toShort}.ts`;
   const stub = renderMigrationStub(
@@ -1315,7 +1405,7 @@ export async function createMigration(options: {
       toSchema: current.schema,
       toEncryption: currentEntries,
     },
-    diff ?? (await migrationDiff(baseline.schema, current.schema)),
+    diff ?? (await migrationDiff(authoredTables(baseline.schema), authoredTables(current.schema))),
   );
   await mkdir(migrationsDir, { recursive: true });
   await writeFile(join(migrationsDir, file), stub);
@@ -1328,5 +1418,6 @@ export async function createMigration(options: {
     file,
     snapshot,
     todos: stub.split("\n").filter((line) => UNFILLED_STUB_TODO.test(line)),
+    ...(note ? { note } : {}),
   };
 }

@@ -384,6 +384,7 @@ export async function createMigration(options: CreateMigrationOptions): Promise<
   console.log(
     `Wrote the migration ${file}${result.snapshot ? ` and the snapshot ${relative(process.cwd(), result.snapshot) || result.snapshot}` : ""}.`,
   );
+  if (result.note) console.log(`It ${result.note}.`);
   if (result.todos.length > 0) {
     console.log("");
     console.log(
