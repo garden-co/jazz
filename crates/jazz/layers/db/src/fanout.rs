@@ -403,6 +403,19 @@ pub fn fail_rechecks_for_test(n: u32) {
     FAIL_RECHECKS.with(|cell| cell.set(n));
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_LOOKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every lookup of a changed row's creator account on this thread
+/// fail, as a failed read of the author table would. For tests of the
+/// wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_lookups_for_test(on: bool) {
+    FAIL_CREATOR_LOOKUPS.with(|cell| cell.set(on));
+}
+
 fn policy_pins_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
     {
@@ -1777,10 +1790,22 @@ impl Store {
             };
             for image in self.images(table, *row, key, &columns).await {
                 for (column, value) in image {
-                    if let Some(groups) =
-                        self.fan.borrow().keys.get(&(table.clone(), column, value))
-                    {
-                        wake(groups, table, *row, key);
+                    let fan = self.fan.borrow();
+                    match value {
+                        Some(value) => {
+                            if let Some(groups) = fan.keys.get(&(table.clone(), column, value)) {
+                                wake(groups, table, *row, key);
+                            }
+                        }
+                        // The creator's account is unknown: every live
+                        // query keyed by a creator of the table wakes.
+                        None => {
+                            for ((t, c, _), groups) in &fan.keys {
+                                if t == table && *c == column {
+                                    wake(groups, table, *row, key);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2191,14 +2216,15 @@ impl Store {
     /// Old (pre-commit, from history) and new (current) values of the
     /// watched key columns of one changed row. "New" covers the row on every
     /// branch: a copy-on-write head row replaces, in a branch view, the base
-    /// row a subscription saw, so the base image must wake it too.
+    /// row a subscription saw, so the base image must wake it too. A value
+    /// is `None` when it could not be known (see [`Self::key_canon`]).
     pub(super) async fn images(
         &self,
         table: &str,
         row: RowUuid,
         key: &[u8],
         columns: &BTreeSet<String>,
-    ) -> Vec<Vec<(String, String)>> {
+    ) -> Vec<Vec<(String, Option<String>)>> {
         let mut images = Vec::new();
         for image in self
             .stored_images(table, row, key, columns)
@@ -2217,15 +2243,20 @@ impl Store {
 
     /// A stored cell's canonical form as a key on `column` matches it: the
     /// creator code as its account ([`CREATOR_KEY`]), anything else as
-    /// stored.
-    async fn key_canon(&self, column: &str, cell: &Sql) -> String {
+    /// stored. `None` when the code's account could not be read: no key
+    /// can be named, so the caller wakes every creator key of the table.
+    async fn key_canon(&self, column: &str, cell: &Sql) -> Option<String> {
         if column == CREATOR_KEY
             && let Sql::Integer(code) = cell
-            && let Ok((account, _, _)) = self.author_parts(*code).await
         {
-            return canon(&Sql::Blob(account.as_bytes().to_vec()));
+            #[cfg(any(test, feature = "testing"))]
+            if FAIL_CREATOR_LOOKUPS.with(std::cell::Cell::get) {
+                return None;
+            }
+            let (account, _, _) = self.author_parts(*code).await.ok()?;
+            return Some(canon(&Sql::Blob(account.as_bytes().to_vec())));
         }
-        canon(cell)
+        Some(canon(cell))
     }
 
     /// [`Self::images`] as stored cells; `None` when they could not be read.
