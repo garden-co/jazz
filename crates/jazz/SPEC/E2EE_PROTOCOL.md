@@ -2902,11 +2902,12 @@ walk continues from the key it reaches. A key held from a record is kept,
 never replaced by a derived one. A link that does not unwrap, a marker that
 fails, or a mechanism this client lacks ends that walk only, and is not
 reported as a rejection. When the device writes the document, it leaves
-out the record of a key only if the same walk, from the records it writes,
-reproduces that exact key and the key is published. So a version no link
-reaches (skipped by a recovery rotation, §3.5), the keys below a link that
-does not open, unpublished and refused keys, and the depth of a carried
-record keep their records. A runtime that does not derive holds the keys
+out the record of a key only if the same walk, from the records it writes
+that its own load holds, reproduces that exact key and the key is
+published. So a version no link reaches (skipped by a recovery rotation,
+§3.5), the keys below a link that does not open, the keys below a record
+whose marker is of a mechanism this client lacks, unpublished and refused
+keys, and the depth of a carried record keep their records. A runtime that does not derive holds the keys
 that have records, and obtains the others at its next acquisition: until
 it has been online, it cannot open cells under the versions left out.
 

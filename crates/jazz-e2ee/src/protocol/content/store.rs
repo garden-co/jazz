@@ -354,8 +354,9 @@ impl StoreOwner<'_> {
     /// load ([`Self::derive_held_keys`]) derives each of them again, as the
     /// same key and as `published`, from the records kept. This runs the
     /// load's walk, deepest first: at each depth the load holds the stored
-    /// key if there is one, else the key derived from above, and the walk
-    /// continues from it. A depth with a carried record keeps its own.
+    /// key if this owner's load holds its record, else the key derived
+    /// from above, and the walk continues from it. A depth with a carried
+    /// record keeps its own.
     fn derived_on_load(
         &self,
         space: &HeldSpace,
@@ -381,7 +382,7 @@ impl StoreOwner<'_> {
                     && !carried.contains(&(depth as u64))
                 {
                     left_out.insert(depth);
-                } else {
+                } else if self.record_loads(space, depth, &entry.key)? {
                     loaded.insert(depth, entry.key.clone());
                 }
             }
@@ -395,6 +396,31 @@ impl StoreOwner<'_> {
             }
         }
         Ok(left_out)
+    }
+
+    /// Whether this owner's load holds the record it seals of `key` at
+    /// `depth`: the record opens with the device's own sealing key, so the
+    /// load holds it exactly when the key passes its version's marker under
+    /// this owner's mechanisms. A record whose marker this owner does not
+    /// route is kept but not held, so the walk does not continue from it.
+    fn record_loads(
+        &self,
+        space: &HeldSpace,
+        depth: usize,
+        key: &[u8; 32],
+    ) -> ProtocolResult<bool> {
+        let version = depth.checked_sub(1).map(|at| &space.successors[at]);
+        Ok(matches!(
+            marker(
+                self.registry,
+                key,
+                &space.application,
+                &space.scope,
+                &space.root,
+                version,
+            )?,
+            Outcome::Ok(())
+        ))
     }
 
     /// Derives, deepest first, the key each held key's `history` link
@@ -1622,6 +1648,55 @@ mod tests {
             let (reopened, _) = reopen(owner, &bytes);
             assert_eq!(held_keys(&reopened), held_keys(&space));
         }
+    }
+
+    /// A record is left out only when the saving owner's own load holds
+    /// the key it is derived from. Version 1's marker is of a mechanism
+    /// only the wide registry routes; its `history` link, to the root, is
+    /// built in. Alice's space was loaded wide and holds both keys. A save
+    /// by a runtime without that mechanism keeps the root's record: the
+    /// load skips record 1 as unsupported and still holds the root, as the
+    /// full document gave it. With the mechanism back, both keys return.
+    #[test]
+    fn a_record_is_kept_when_its_deriving_record_does_not_load() {
+        let mut rng = cycling_random();
+        let mut alice = Alice::new(&mut rng);
+        alice.registry = wide_registry();
+        let wide = alice.owner();
+        let builtin = Registry::builtin();
+        let narrow = StoreOwner {
+            registry: &builtin,
+            ..wide
+        };
+        let mut space = alice.chain(&[Link::Predecessor], &mut rng);
+        let context = space.successors[0]
+            .marker_context(&space.application, &space.scope)
+            .unwrap();
+        space.successors[0].verification = key_envelope::Sibling(UNROUTED)
+            .wrap(&[1; 32], &context, &[0; 32], &mut rng)
+            .unwrap();
+        let bytes = wide.seal_stored_document(&space, &[], 0, &mut rng).unwrap();
+        let (wide_loaded, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&wide_loaded), held_keys(&space));
+
+        let bytes = narrow
+            .seal_stored_document(&wide_loaded, &[], 0, &mut rng)
+            .unwrap();
+        let loaded = narrow.load_stored_document(&bytes).unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .rejected
+                .iter()
+                .map(|rejected| rejected.reason)
+                .collect::<Vec<_>>(),
+            [Rejection::Unsupported]
+        );
+        assert_eq!(loaded.unsupported.len(), 1);
+        let narrow_loaded = loaded.space.unwrap();
+        assert_eq!(held_keys(&narrow_loaded), held_keys(&truncated(&space, 0)));
+        assert_eq!(stored_depths(&bytes), [0, 1]);
+        let (reopened, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
     }
 
     /// Saving and reopening no longer cost one record per version: Alice's
