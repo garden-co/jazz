@@ -37,7 +37,22 @@ function importWasmGlue(variant: WasmVariant): Promise<unknown> {
   return variant === "plain" ? import("jazz-wasm/plain") : import("jazz-wasm");
 }
 
-async function tryLoadNodePackagedWasmBinary(variant: WasmVariant): Promise<Uint8Array | null> {
+/**
+ * The sealed package a correctness run admits for `variant`, if any. A sealed
+ * run without one fails here, never falling back to another binary.
+ */
+function admittedSealedWasmPackage(variant: WasmVariant): string | undefined {
+  const packaged = nodePackagedWasm[variant];
+  const sealedWasmPackage = process.env[packaged.sealedEnv];
+  if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
+    throw new Error(`sealed correctness consumer is missing its admitted ${packaged.label}`);
+  return sealedWasmPackage;
+}
+
+async function tryLoadNodePackagedWasmBinary(
+  variant: WasmVariant,
+  sealedWasmPackage: string | undefined,
+): Promise<Uint8Array | null> {
   const moduleBuiltin = process.getBuiltinModule?.("module");
   const fsBuiltin = process.getBuiltinModule?.("fs");
   const pathBuiltin = process.getBuiltinModule?.("path");
@@ -49,9 +64,6 @@ async function tryLoadNodePackagedWasmBinary(variant: WasmVariant): Promise<Uint
   const { dirname, resolve } = pathBuiltin;
 
   const packaged = nodePackagedWasm[variant];
-  const sealedWasmPackage = process.env[packaged.sealedEnv];
-  if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
-    throw new Error(`sealed correctness consumer is missing its admitted ${packaged.label}`);
   if (sealedWasmPackage) {
     const wasmPath = resolve(sealedWasmPackage, packaged.file);
     return existsSync(wasmPath) ? readFileSync(wasmPath) : null;
@@ -104,14 +116,24 @@ async function initializeWasmModule(
 
   let nodeInitDone = false;
   if (typeof process !== "undefined" && process.versions?.node) {
+    // Outside the catch below: a sealed run loads its admitted package or fails.
+    const sealedWasmPackage = admittedSealedWasmPackage(variant);
+    let wasmBinary: Uint8Array | null = null;
     try {
-      const wasmBinary = await tryLoadNodePackagedWasmBinary(variant);
-      if (wasmBinary) {
-        wasmModule.initSync({ module: wasmBinary });
-        nodeInitDone = true;
-      }
-    } catch {
+      wasmBinary = await tryLoadNodePackagedWasmBinary(variant, sealedWasmPackage);
+    } catch (error) {
+      if (sealedWasmPackage) throw error;
       // Node builtins can be polyfilled but unavailable in browser-like hosts.
+    }
+    if (sealedWasmPackage && !wasmBinary) {
+      const { label, file } = nodePackagedWasm[variant];
+      throw new Error(
+        `sealed correctness consumer cannot read ${file} from its admitted ${label} (${sealedWasmPackage})`,
+      );
+    }
+    if (wasmBinary) {
+      wasmModule.initSync({ module: wasmBinary });
+      nodeInitDone = true;
     }
   }
   if (!nodeInitDone && typeof wasmModule.default === "function") {

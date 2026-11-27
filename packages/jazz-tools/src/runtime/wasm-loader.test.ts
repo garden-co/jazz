@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { initialize, initializePlain, assertCompatible, setJsonSchemaValidator } = vi.hoisted(
@@ -33,7 +36,10 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", fetchWasm);
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("browser WASM URL initialization", () => {
   it("shares one fetch and initialization across concurrent and later callers", async () => {
@@ -222,6 +228,41 @@ describe("the plain build under a bundler that names its binary (Metro)", () => 
       expect(initialize).not.toHaveBeenCalled();
     } finally {
       vi.doUnmock("./browser-worker-assets.js");
+    }
+  });
+});
+
+describe("a sealed correctness run in Node", () => {
+  const realProcess = process;
+  beforeEach(() => {
+    vi.stubGlobal("process", realProcess);
+    vi.stubEnv("JAZZ_CORRECTNESS_ARTIFACT_RUN", "1");
+    vi.stubEnv("JAZZ_CORRECTNESS_WASM_PACKAGE", undefined);
+    vi.stubEnv("JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE", undefined);
+  });
+
+  it("rejects a load with no admitted package, for either build, before any initialization", async () => {
+    await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
+      "sealed correctness consumer is missing its admitted plain WASM package",
+    );
+    await expect(loadWasmModule(undefined, "full")).rejects.toThrow(
+      "sealed correctness consumer is missing its admitted WASM package",
+    );
+    expect(initializePlain).not.toHaveBeenCalled();
+    expect(initialize).not.toHaveBeenCalled();
+    expect(fetchWasm).not.toHaveBeenCalled();
+  });
+
+  it("rejects an admitted package without its binary", async () => {
+    const empty = mkdtempSync(join(tmpdir(), "jazz-sealed-wasm-"));
+    try {
+      vi.stubEnv("JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE", empty);
+      await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
+        `sealed correctness consumer cannot read jazz_wasm_plain_bg.wasm from its admitted plain WASM package (${empty})`,
+      );
+      expect(initializePlain).not.toHaveBeenCalled();
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
     }
   });
 });
