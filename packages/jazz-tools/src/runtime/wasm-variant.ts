@@ -64,13 +64,21 @@ export function currentWasmVariantHost(): WasmVariantHost {
  * The runtime sources a page hands its broker worker (both the foreground
  * lease and the runtime connection, and a store delete): the app's, naming
  * the plain build when the page loads it. The build is part of the worker
- * realm's name, so the page and its worker load the same build.
+ * realm's name, so the page and its worker load the same build. The schema
+ * decides it: a build named in the app's sources (a stale or forwarded
+ * `wasmVariant`) is replaced, so an app that declares encryption never hands
+ * its worker the plain build.
  */
 export function workerRuntimeSourcesFor(
   config: WasmVariantConfig,
   host?: WasmVariantHost,
 ): RuntimeSourcesConfig | undefined {
-  return wasmVariantFor(config, host) === "plain"
-    ? { ...config.runtimeSources, wasmVariant: "plain" }
-    : config.runtimeSources;
+  if (wasmVariantFor(config, host) === "plain") {
+    return { ...config.runtimeSources, wasmVariant: "plain" };
+  }
+  if (!config.runtimeSources || !("wasmVariant" in config.runtimeSources)) {
+    return config.runtimeSources;
+  }
+  const { wasmVariant: _forwarded, ...sources } = config.runtimeSources;
+  return sources;
 }
