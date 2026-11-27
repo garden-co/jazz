@@ -3,10 +3,10 @@
 //! gets an index on its stored creator code, so a read under such a policy
 //! costs the rows it returns, not the rows the table holds. The index is
 //! derived from the policies the store knows (the schema's, each admitted
-//! version's, and each deployed permissions bundle's); it is built when a
-//! store is created, when a version or bundle is admitted, and otherwise by
-//! the ticks after a store's first write, one table per tick: never by an
-//! open, and never inside a write.
+//! version's, and each deployed permissions bundle's). It is built by the
+//! ticks after a store is created, written, or admits a version or bundle,
+//! one table per tick: never by an open, and never inside a write, an
+//! admission or a deploy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -155,6 +155,14 @@ fn creator_indexes(path: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// Tick `db` until it has built every creator index it lacks (one table
+/// per tick).
+fn tick_until_indexed(db: &Db, tables: usize) {
+    for _ in 0..tables {
+        block_on(db.tick()).unwrap();
+    }
+}
+
 /// The schema objects the file at `path` holds, by type and name.
 fn schema_objects(path: &Path) -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open(path).unwrap();
@@ -188,6 +196,7 @@ fn a_creator_policy_read_costs_its_matches_not_the_table() {
                 &dir.path().join("store.sqlite"),
             );
             fill(&db, "notes", others, &alice);
+            tick_until_indexed(&db, 1);
             read_cost(&db, Query::from("notes"), &alice, ReadOpts::default())
         })
         .collect();
@@ -329,31 +338,61 @@ fn a_write_builds_no_creator_index_and_each_tick_builds_one() {
 }
 
 /// A deploy that only adds a creator policy (a new permissions bundle for
-/// the same schema) builds the index as it is published, before anything
-/// writes: a creator check on the table then seeks.
+/// the same schema), or the admission of a version that adds one, builds
+/// no index as it is applied: a client applies both as it syncs, so a
+/// large table's build would stall it there. It marks the table, and the
+/// next tick builds the index: a creator check on the table then seeks.
 ///
 /// ```
-/// server (notes, no creator policy) ──publish bundle (creator policy)──► index built
+/// store (notes, no creator policy) ──publish bundle | admit version──► no index
+///                                  ──tick──────────────────────────► index built
 /// ```
 #[test]
-fn a_deploy_that_adds_a_creator_policy_builds_its_index() {
+fn a_deploy_or_admission_that_adds_a_creator_policy_leaves_its_index_to_a_tick() {
     let alice = person(0);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("store.sqlite");
-    let db = open_at(compile_schema(&notes(false)), &path);
-    fill(&db, "notes", 20, &alice);
-    assert!(creator_indexes(&path).is_empty());
-
-    block_on(db.publish_bundle(&notes(true))).unwrap();
-    assert_eq!(
-        creator_indexes(&path),
-        BTreeSet::from([creator_index("notes")])
-    );
     let account = Value::Uuid(alice.account_id().unwrap().0);
-    let by_alice = Query::from("notes").filter(eq(col("$createdBy.account"), lit(account)));
-    let cost = read_cost(&db, by_alice, &AuthorSubject::SYSTEM, ReadOpts::default());
-    assert_eq!(cost.rows, 2);
-    assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
+    let by_alice =
+        || Query::from("notes").filter(eq(col("$createdBy.account"), lit(account.clone())));
+    for admit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let db = open_at(compile_schema(&notes(false)), &path);
+        fill(&db, "notes", 20, &alice);
+        tick_until_indexed(&db, 1);
+        assert!(creator_indexes(&path).is_empty());
+
+        if admit {
+            // A new version (a nullable column more) with the creator policy.
+            let version = SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("notes")
+                        .column("body", ColumnType::Text)
+                        .nullable_column("tag", ColumnType::Text)
+                        .policies(read_and_allow_all_writes(own())),
+                )
+                .build();
+            block_on(db.admit_schema_with_lenses(compile_schema(&version), &[])).unwrap();
+        } else {
+            block_on(db.publish_bundle(&notes(true))).unwrap();
+        }
+        assert!(
+            creator_indexes(&path).is_empty(),
+            "built inline (admit: {admit})"
+        );
+        let cost = read_cost(&db, by_alice(), &AuthorSubject::SYSTEM, ReadOpts::default());
+        assert_eq!(cost.rows, 2);
+        assert!(cost.scanned > 0, "{}", cost.plan);
+
+        block_on(db.tick()).unwrap();
+        assert_eq!(
+            creator_indexes(&path),
+            BTreeSet::from([creator_index("notes")]),
+            "admit: {admit}"
+        );
+        let cost = read_cost(&db, by_alice(), &AuthorSubject::SYSTEM, ReadOpts::default());
+        assert_eq!(cost.rows, 2);
+        assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
+    }
 }
 
 /// Only tables whose rows a policy checks by creator get the index: the
@@ -391,7 +430,8 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
         .build();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
-    let _db = open_at(compile_schema(&schema), &path);
+    let db = open_at(compile_schema(&schema), &path);
+    tick_until_indexed(&db, 4);
     assert_eq!(
         creator_indexes(&path),
         ["by_account", "by_record", "deleted_by_owner", "parents"]
@@ -427,6 +467,7 @@ fn a_branched_table_seeks_by_creator_within_a_branch() {
             ExactWriteTarget::Branch(branch.clone()),
         );
     }
+    tick_until_indexed(&db, 1);
     let opts = ReadOpts::default().branch_view(branch, None);
     let cost = read_cost(&db, Query::from("notes"), &alice, opts);
     assert_eq!(cost.rows, 2);
@@ -447,6 +488,7 @@ fn measure_creator_policy_read_cost() {
             &dir.path().join("store.sqlite"),
         );
         fill(&db, "notes", others, &alice);
+        tick_until_indexed(&db, 1);
         let cost = read_cost(&db, Query::from("notes"), &alice, ReadOpts::default());
         println!(
             "MEASURE rows={} returned={} vm_steps={} scanned={}\n  PLAN {}",

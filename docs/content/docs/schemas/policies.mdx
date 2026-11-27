@@ -1175,8 +1175,8 @@ A read under such a rule costs the rows it returns, not the rows the table holds
 whose `read` rule is that check, alone or inside `allOf`, wakes only for rows its own account
 creates.
 
-The index is built when a deploy adds such a rule. A store written before it existed builds it in
-the background once it has been written, one table at a time, never during a write. Until then reads
+The index is built in the background, one table at a time, after a deploy adds such a rule or a
+store written before it existed is written again; never during a write or a deploy. Until then reads
 return the same rows but check every row.
 
 These checks are correct but still check every row of the table:
