@@ -332,6 +332,38 @@ pub fn link_as_refusing_reads(
     (link, wire)
 }
 
+/// `client` connected to `server` as `who`'s session pinned to `bundle`:
+/// the server checks its writes by that bundle's policies.
+pub fn link_pinned(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    bundle: jazz::catalogue::BundleId,
+) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let wire = Rc::new(RefCell::new(Vec::new()));
+    let link = block_on(client.connect_upstream(Box::new(Recorded {
+        out: up.clone(),
+        inbound: down.clone(),
+        wire: wire.clone(),
+        refusals: None,
+    })));
+    block_on(server.accept_pinned_subscriber(
+        Box::new(Recorded {
+            out: down,
+            inbound: up,
+            wire: wire.clone(),
+            refusals: None,
+        }),
+        who,
+        None,
+        Some(bundle),
+    ))
+    .unwrap();
+    (link, wire)
+}
+
 pub fn pump(server: &Db, client: &Db) {
     for _ in 0..10 {
         block_on(client.tick()).unwrap();
