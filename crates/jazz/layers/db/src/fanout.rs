@@ -4215,6 +4215,7 @@ pub(crate) fn view_masks<'t>(
             base_cut: None,
         }),
         cut: view.base_cut.clone(),
+        in_transaction: read.in_transaction,
         splices: Vec::new(),
     };
     let mut out: Vec<ViewMask> = Vec::new();

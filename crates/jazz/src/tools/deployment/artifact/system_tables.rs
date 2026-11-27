@@ -29,7 +29,7 @@ pub const MEMBERS: &str = crate::schema::MEMBERS_TABLE;
 /// A space root candidate: a space's first key version.
 pub const SPACES: &str = "__e2ee_spaces";
 /// A space rotation: the next key version.
-pub const SPACE_SUCCESSORS: &str = "__e2ee_space_successors";
+pub const SPACE_SUCCESSORS: &str = crate::schema::SPACE_SUCCESSORS_TABLE;
 /// A key version sealed to a member's account.
 pub const SPACE_DELIVERIES: &str = crate::schema::SPACE_DELIVERIES_TABLE;
 
@@ -796,20 +796,15 @@ pub fn space_tables(
 /// `encryption.systemPolicies`). A released version's derived policies never
 /// change: a change to what they allow is the next version, which an app
 /// opts into, and it may differ only from that version on.
-pub const LATEST_RELEASED_SYSTEM_POLICIES: u32 = 1;
+pub const LATEST_RELEASED_SYSTEM_POLICIES: u32 = 2;
 
-/// The test-only system policies version, one past the newest release. It
-/// derives the newest release's policies, except that a member may delete
-/// a key delivery it sent: a stand-in for a later version's delete rule.
-#[cfg(feature = "testing")]
-pub const TEST_FIXTURE_SYSTEM_POLICIES: u32 = LATEST_RELEASED_SYSTEM_POLICIES + 1;
+/// The first system policies version that lets a member delete a space key
+/// delivery its recipient has superseded (delivery compaction). Version 1,
+/// the first release's, keeps every delivery.
+pub const COMPACTION_SYSTEM_POLICIES: u32 = 2;
 
-/// The newest system policies version this build derives: the test
-/// fixture's with the `testing` feature.
+/// The newest system policies version this build derives.
 pub fn latest_system_policies() -> u32 {
-    #[cfg(feature = "testing")]
-    return TEST_FIXTURE_SYSTEM_POLICIES;
-    #[cfg(not(feature = "testing"))]
     LATEST_RELEASED_SYSTEM_POLICIES
 }
 
@@ -889,7 +884,6 @@ pub fn derive_e2ee_policies(
         SPACE_SUCCESSORS,
         immutable(me_member.clone(), create_or_rotate("authorAccountId")),
     );
-    #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
     let mut deliveries = immutable(
         me_member.clone(),
         PolicyExpr::And(vec![
@@ -899,13 +893,24 @@ pub fn derive_e2ee_policies(
             created_by_me(),
         ]),
     );
-    // The test fixture's stand-in for a later version's delete rule: a
-    // member may delete a delivery it sent.
-    #[cfg(feature = "testing")]
-    if settings.system_policies == TEST_FIXTURE_SYSTEM_POLICIES {
+    // From version 2, a delivery is deleted once superseded: by a member,
+    // when an ordinary rotation (one whose `history` wraps this very
+    // version) follows its version. Core checks the recipient beside this
+    // policy: it holds a later version that a run of such rotations
+    // reaches, or is no longer a member (protocol R1). Version 1 keeps
+    // every delivery.
+    if settings.system_policies >= COMPACTION_SYSTEM_POLICIES {
         deliveries.delete = OperationPolicy::using(PolicyExpr::And(vec![
             me_member.clone(),
-            eq("senderAccountId", me()),
+            exists(
+                SPACE_SUCCESSORS,
+                vec![
+                    same("scopeId"),
+                    same("identifier"),
+                    eq("predecessor", this("keyEpochId")),
+                    eq("historyEpochId", this("keyEpochId")),
+                ],
+            ),
         ]));
     }
     put(SPACE_DELIVERIES, deliveries);

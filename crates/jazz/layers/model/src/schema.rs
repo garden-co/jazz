@@ -83,13 +83,18 @@ pub fn is_system_table(name: &str) -> bool {
     name.starts_with(SYSTEM_TABLE_PREFIX)
 }
 
-/// The system table of space members: the only one whose rows are ever
+/// The system table of space members, one of the two whose rows are ever
 /// deleted (rows of every system table are never updated).
 pub const MEMBERS_TABLE: &str = "__e2ee_members";
 
+/// The system table of a space's rotations, which core reads to decide a
+/// delete of a delivery.
+pub const SPACE_SUCCESSORS_TABLE: &str = "__e2ee_space_successors";
+
 /// The system table of space key deliveries. Core refuses deleting its
 /// rows unless the policies Jazz derived for it name a DELETE rule other
-/// than `false`, which only a later system policies version does.
+/// than `false`, which only system policies version 2 and later do: a
+/// delivery a newer one of its recipient supersedes (E2EE protocol R1).
 pub const SPACE_DELIVERIES_TABLE: &str = "__e2ee_space_deliveries";
 
 /// The system tables version that added a column or table.

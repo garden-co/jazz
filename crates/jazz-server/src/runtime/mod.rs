@@ -1002,6 +1002,18 @@ fn config(schema: JazzSchema) -> DbConfig {
             author: AuthorSubject::SYSTEM,
         },
     )
+    .with_purge_horizon_ms(purge_horizon_ms())
+}
+
+/// How long the server keeps a deleted row of a table whose deleted rows
+/// it purges, such as superseded space-key deliveries: `JAZZ_PURGE_HORIZON_MS`,
+/// else [`jazz::db::DEFAULT_PURGE_HORIZON_MS`] (30 days). A device offline
+/// for longer rereads those rows in full when it returns.
+fn purge_horizon_ms() -> u64 {
+    std::env::var("JAZZ_PURGE_HORIZON_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .unwrap_or(jazz::db::DEFAULT_PURGE_HORIZON_MS)
 }
 
 /// `schema` with each table's policies replaced by `permissions` (a table

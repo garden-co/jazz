@@ -66,6 +66,8 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
+#[path = "purge.rs"]
+mod purge;
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -77,6 +79,9 @@ use crate::values::{
     begin_savepoint, cell_from_sql, column_from_sql, end_savepoint, quote, storage, to_sql,
     unsupported,
 };
+pub use purge::DEFAULT_PURGE_HORIZON_MS;
+#[cfg(any(test, feature = "testing"))]
+pub use purge::purge_rows_walked_for_test;
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
@@ -465,6 +470,9 @@ struct ReadSpec {
     settled_only: bool,
     view: Option<View>,
     cut: Option<Cut>,
+    /// The cut is a serializable transaction's snapshot: a cut that cannot
+    /// be read is a conflict, which a retry at a newer snapshot resolves.
+    in_transaction: bool,
     /// The upstream position the read observes (see
     /// [`Store::visible_read`]).
     position: Position,
@@ -528,6 +536,7 @@ impl ReadSpec {
             settled_only: inner.client().is_some() && opts.tier == ReadTier::Remote,
             view,
             cut,
+            in_transaction: false,
             position: if inner.client().is_some() {
                 Position::Known
             } else {
@@ -1261,6 +1270,19 @@ pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static CHECK_VM_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: the SQLite virtual-machine steps this thread's policy check
+/// statements have run since the last call, then zero: the work a write's
+/// checks did, which grows with the rows they visit.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_check_vm_steps_for_test() -> u64 {
+    CHECK_VM_STEPS.with(|cell| cell.replace(0))
+}
+
 /// The application tables a store holds, by their stored columns.
 async fn stored_schema(
     conn: &Storage,
@@ -1984,6 +2006,7 @@ impl Db {
             );
             inner.client.replace(None);
             inner.load_client().await?;
+            inner.load_purged().await?;
             db.inner
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
@@ -2221,6 +2244,8 @@ impl Db {
                 batches: RefCell::default(),
                 prior_seq: Cell::new(0),
                 prior_served: Cell::default(),
+                purged: RefCell::default(),
+                purge_horizon_ms: config.purge_horizon_ms,
                 prior_hold: Cell::default(),
                 prior_ack_point: Cell::default(),
                 released_reads: RefCell::default(),
@@ -2343,6 +2368,7 @@ impl Db {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
+            inner.load_purged().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
         }
@@ -2779,6 +2805,13 @@ impl Db {
             };
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
+                .await?;
+            // After `sync_tick`: every delete accepted so far was fanned
+            // out, so a session watching a row is sent its deleted image
+            // before the row is purged. This order is the guarantee.
+            self.inner
+                .without_overlay()
+                .purge_deleted(purge::PURGE_ROWS_PER_TICK)
                 .await?;
         }
         self.pump_chunk_store().await
@@ -5687,7 +5720,48 @@ impl Store {
             )
             .compile_query(&prepared.query, read.include_deleted)?;
         self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_purged_cut(&compiled, read)?;
         Ok(compiled)
+    }
+
+    /// A read of a table whose deleted rows this authority purges, at a cut
+    /// below its newest purged delete, would show a row deleted after the
+    /// cut as never there; a history read of one would miss every purged
+    /// row. Both are refused rather than answered with another state
+    /// ([`purge`]). In a serializable transaction the cut is its snapshot,
+    /// and a retry reads a newer one. A replica purges nothing.
+    pub(crate) fn refuse_purged_cut(
+        &self,
+        compiled: &Compiled,
+        read: &ReadSpec,
+    ) -> Result<(), Error> {
+        if self.client().is_some() {
+            return Ok(());
+        }
+        let tables = &compiled.tables;
+        if compiled.versioned
+            && let Some(stored) = tables.iter().find(|table| self.is_purged_table(table))
+        {
+            let owner_schema = self.owner();
+            let name = owner_schema
+                .by_stored(stored)
+                .map_or(stored.as_str(), |t| &t.name);
+            return Err(unsupported(format!(
+                "reading the history of `{name}`, whose deleted rows the server purges"
+            )));
+        }
+        let Some(cut) = read.cut.as_ref().filter(|_| !read.settled_only) else {
+            return Ok(());
+        };
+        match self.purged_past(tables, cut.seq) {
+            Some(name) if read.in_transaction => Err(conflict(format!(
+                "the server purged deleted rows of `{name}` after the transaction's snapshot"
+            ))),
+            Some(name) => Err(sync::snapshot_unavailable(&format!(
+                "the server purged deleted rows of `{name}` after it"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// A read at a past cut (a serializable snapshot, a snapshot reference,
@@ -7097,6 +7171,49 @@ impl Store {
     }
 
     /// Evaluate a policy SQL boolean against one stored row.
+    /// Run a policy check statement, as [`crate::values::CachedRow`] does,
+    /// counting its work for tests ([`take_check_vm_steps_for_test`]).
+    async fn check_row<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        f: impl FnOnce(&crate::storage::Row<'_>) -> crate::storage::SqlResult<T>,
+    ) -> crate::storage::SqlResult<T> {
+        let mut statement = self.conn.prepare_cached(sql)?;
+        let value = statement
+            .query_row(params_from_iter(params.iter()), f)
+            .await;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+            CHECK_VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+        }
+        value
+    }
+
+    /// [`Store::check_row`] for a statement of any number of rows.
+    async fn check_rows<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        mut f: impl FnMut(&crate::storage::Row<'_>) -> crate::storage::SqlResult<T>,
+    ) -> crate::storage::SqlResult<Vec<T>> {
+        let mut statement = self.conn.prepare_cached(sql)?;
+        let mut out = Vec::new();
+        {
+            let mut rows = statement.query(params_from_iter(params.iter())).await?;
+            while let Some(row) = rows.next().await? {
+                out.push(f(&row)?);
+            }
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+            CHECK_VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+        }
+        Ok(out)
+    }
+
     async fn holds(
         &self,
         active_schema: &Rc<Schema>,
@@ -7140,8 +7257,7 @@ impl Store {
             .policy_check_in(active_schema, table, row, key, cut, policy)
             .await?;
         let value: i64 = self
-            .conn
-            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&sql, &params, |r| r.get(0))
             .await
             .map_err(storage)?;
         Ok((value != 0, read))
@@ -7260,8 +7376,7 @@ impl Store {
             params.len()
         );
         let value: Option<i64> = self
-            .conn
-            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&sql, &params, |r| r.get(0))
             .await
             .optional()
             .map_err(storage)?;
@@ -7401,8 +7516,7 @@ impl Store {
         params.push(Sql::Blob(row.0.as_bytes().to_vec()));
         params.push(Sql::Blob(key.to_vec()));
         let value: i64 = self
-            .conn
-            .cached_row(&plan.sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&plan.sql, &params, |r| r.get(0))
             .await
             .map_err(storage)?;
         Ok(value != 0)
@@ -7826,6 +7940,26 @@ impl Store {
         .await
     }
 
+    /// The table of `schema` that the admitted versions name `logical`:
+    /// one of Jazz's system tables, which a view of uploaded rows names by
+    /// its stored name.
+    fn system_table<'s>(
+        names: &crate::names::Names,
+        schema: &'s Schema,
+        logical: &str,
+    ) -> Result<&'s Table, Error> {
+        schema
+            .table(logical)
+            .ok()
+            .or_else(|| {
+                schema
+                    .tables
+                    .values()
+                    .find(|table| Self::logical_table_name(names, table) == logical)
+            })
+            .ok_or_else(|| crate::values::query_error(format!("unknown table {logical}")))
+    }
+
     /// The name the admitted versions give `table`. A write uploaded from a
     /// client is staged under the stored view, whose tables are named by
     /// their stored names: a table a later migration introduced is
@@ -8068,6 +8202,25 @@ impl Store {
         seq: u64,
         policy: impl FnOnce(&mut Ctx<'_>) -> Result<String, Error>,
     ) -> Result<Option<bool>, Error> {
+        let Some((key, cut)) = self.acted_row_cut(table, row, key, seq).await? else {
+            return Ok(None);
+        };
+        self.holds_as_of(active_schema, table, row, &key, cut, policy)
+            .await
+            .map(Some)
+    }
+
+    /// The branch key and cut [`Store::holds_on_acted_row`] checks a write
+    /// of the unit at `seq` on: the row as it was before the unit, which is
+    /// the state the check reads. `None` outside a unit, or when the row
+    /// was not live before it.
+    async fn acted_row_cut(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<Option<(Vec<u8>, Cut)>, Error> {
         if self.deferred.borrow().is_none() {
             return Ok(None);
         }
@@ -8084,7 +8237,6 @@ impl Store {
                 _ => return Ok(None),
             }
         };
-        let key = &acted[..];
         let cut = Cut {
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
@@ -8093,9 +8245,171 @@ impl Store {
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
         };
-        self.holds_as_of(active_schema, table, row, key, cut, policy)
+        Ok(Some((acted, cut)))
+    }
+
+    /// Whether the space key delivery `row` of `deliveries`, on branch
+    /// `key`, is superseded for its recipient (E2EE protocol R1), on the
+    /// rows `cut` shows (current state without one): the recipient holds a
+    /// later version that a run of ordinary rotations reaches from the
+    /// delivery's version, or has no row in `members`.
+    ///
+    /// A rotation is a row of `successors` of the same space. It is
+    /// ordinary when its `predecessor` and `historyEpochId` are both the
+    /// version before, so a rotation whose `history` wraps an older version
+    /// (a recovery rotation) ends the run. The recipient holds the version
+    /// a rotation creates by a live delivery of it, or as its author.
+    ///
+    /// The run is walked one version at a time, nearest first: each step
+    /// seeks the successors' index on `(scopeId, identifier, predecessor)`,
+    /// and each version reached the deliveries' index on `(scopeId,
+    /// identifier, recipientAccountId, keyEpochId)`, so the work grows with
+    /// the versions walked, not with the rows stored. Each version is
+    /// visited once, so the walk ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn delivery_superseded(
+        &self,
+        schema: &Schema,
+        deliveries: &Table,
+        successors: &Table,
+        members: &Table,
+        row: RowUuid,
+        key: &[u8],
+        cut: Option<Cut>,
+    ) -> Result<bool, Error> {
+        // A view of uploaded rows names a column a later migration
+        // introduced by its stored name (`name~hash`).
+        let column = |table: &Table, name: &str| -> Result<String, Error> {
+            if matches!(name, "id" | "_branch") {
+                return Ok(format!("x.{name}"));
+            }
+            table
+                .column(name)
+                .or_else(|| {
+                    table
+                        .stored()
+                        .find(|c| c.stored.split('~').next() == Some(name))
+                })
+                .map(|c| format!("x.{}", quote(&c.stored)))
+                .ok_or_else(|| {
+                    crate::values::query_error(format!("unknown column `{}.{name}`", table.name))
+                })
+        };
+        let namespace = self.identity_namespace(schema.policy_schema()).await?;
+        // `SELECT what` over the rows of `table` the cut shows that match
+        // `conditions`, each a column equal to a value: the statement and
+        // its parameters.
+        let select = |table: &Table,
+                      what: &[&str],
+                      conditions: &[(&str, Sql)]|
+         -> Result<(String, Vec<Sql>), Error> {
+            let binding = BTreeMap::new();
+            let claims = Session::default();
+            let mut ctx = Ctx::new(schema, None, &claims, &binding)
+                .with_cut(cut.clone(), false)
+                .with_namespace(namespace);
+            let source = ctx.source(table)?;
+            let mut params = std::mem::take(&mut ctx.params);
+            let mut wheres = Vec::new();
+            for (name, value) in conditions {
+                params.push(value.clone());
+                wheres.push(format!("{} = ?{}", column(table, name)?, params.len()));
+            }
+            let what = what
+                .iter()
+                .map(|name| column(table, name))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                format!(
+                    "SELECT {} FROM {source} AS x WHERE {}",
+                    what.join(", "),
+                    wheres.join(" AND ")
+                ),
+                params,
+            ))
+        };
+        let live = |sql: String| format!("{sql} AND (x._state & {STATE_DELETED}) = 0");
+        let exists = async |(sql, params): (String, Vec<Sql>)| -> Result<bool, Error> {
+            self.check_row(&format!("SELECT EXISTS ({})", live(sql)), &params, |r| {
+                r.get::<_, i64>(0)
+            })
             .await
-            .map(Some)
+            .map(|found| found != 0)
+            .map_err(storage)
+        };
+        let blob = |value: &[u8]| Sql::Blob(value.to_vec());
+
+        // The delivery as the check reads it.
+        let (sql, params) = select(
+            deliveries,
+            &["scopeId", "identifier", "keyEpochId", "recipientAccountId"],
+            &[("id", blob(row.0.as_bytes())), ("_branch", blob(key))],
+        )?;
+        let cells: Option<[Option<Vec<u8>>; 4]> = self
+            .check_row(&sql, &params, |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])
+            })
+            .await
+            .optional()
+            .map_err(storage)?;
+        let Some(
+            [
+                Some(scope),
+                Some(identifier),
+                Some(version),
+                Some(recipient),
+            ],
+        ) = cells
+        else {
+            return Ok(false);
+        };
+        let space = |rest: &[(&'static str, &[u8])]| -> Vec<(&'static str, Sql)> {
+            [("scopeId", &scope[..]), ("identifier", &identifier[..])]
+                .iter()
+                .chain(rest)
+                .map(|(name, value)| (*name, blob(value)))
+                .collect()
+        };
+
+        if !exists(select(
+            members,
+            &["id"],
+            &space(&[("accountId", &recipient)]),
+        )?)
+        .await?
+        {
+            return Ok(true);
+        }
+        let mut seen = BTreeSet::from([version.clone()]);
+        let mut walk = std::collections::VecDeque::from([version]);
+        while let Some(epoch) = walk.pop_front() {
+            let (sql, params) = select(
+                successors,
+                &["epochId", "authorAccountId"],
+                &space(&[("predecessor", &epoch), ("historyEpochId", &epoch)]),
+            )?;
+            let rotations: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = self
+                .check_rows(&live(sql), &params, |r| Ok((r.get(0)?, r.get(1)?)))
+                .await
+                .map_err(storage)?;
+            for (next, author) in rotations {
+                let Some(next) = next else { continue };
+                if author.as_deref() == Some(&recipient[..])
+                    || exists(select(
+                        deliveries,
+                        &["id"],
+                        &space(&[("recipientAccountId", &recipient), ("keyEpochId", &next)]),
+                    )?)
+                    .await?
+                {
+                    return Ok(true);
+                }
+                if seen.insert(next.clone()) {
+                    walk.push_back(next);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `row`'s current version on branch `key` is a tombstone.
@@ -10003,6 +10317,7 @@ impl Store {
         who: Who,
         seq: u64,
     ) -> Result<WriteHandle, Error> {
+        use jazz_model::schema::{MEMBERS_TABLE, SPACE_DELIVERIES_TABLE, SPACE_SUCCESSORS_TABLE};
         let table = &write.table;
         let table_name = &write.source.name;
         // A system table's rows are never deleted by any writer, except
@@ -10013,16 +10328,26 @@ impl Store {
         // authority, which decides by the session's bundle. The table may
         // be named by its stored name (a client's upload), so compare the
         // owner's name.
+        let names = self.names();
+        let logical = Self::logical_table_name(&names, table);
         if jazz_model::schema::is_system_table(table_name) {
-            let names = self.names();
-            let logical = Self::logical_table_name(&names, table);
-            let deletable = logical == jazz_model::schema::MEMBERS_TABLE
-                || (logical == jazz_model::schema::SPACE_DELIVERIES_TABLE
+            let deletable = logical == MEMBERS_TABLE
+                || (logical == SPACE_DELIVERIES_TABLE
                     && (self.client().is_some() || derives_delete(&write.policies, &write.source)));
             if !deletable {
                 return Err(system_row_immutable(table_name, "deleted"));
             }
         }
+        // Beside a delivery's policy, core checks its recipient: the
+        // delivery is superseded (E2EE protocol R1).
+        let superseded = if logical == SPACE_DELIVERIES_TABLE {
+            Some((
+                Self::system_table(&names, &write.policies, SPACE_SUCCESSORS_TABLE)?,
+                Self::system_table(&names, &write.policies, MEMBERS_TABLE)?,
+            ))
+        } else {
+            None
+        };
         // A delete by row id reads no user data (SPEC 7): its DELETE policy
         // alone decides, so a write-only principal may delete.
         let check = async |inner: &Self, key: &[u8]| -> Result<(), Error> {
@@ -10037,7 +10362,7 @@ impl Store {
                         )
                     })
                     .await?;
-                if !match allowed {
+                let mut allowed = match allowed {
                     Some(allowed) => allowed,
                     None => {
                         inner
@@ -10051,7 +10376,26 @@ impl Store {
                             )
                             .await?
                     }
-                } {
+                };
+                if allowed && let Some((successors, members)) = superseded {
+                    let (key, cut) = match inner.acted_row_cut(&write.source, row, key, seq).await?
+                    {
+                        Some((key, cut)) => (key, Some(cut)),
+                        None => (key.to_vec(), None),
+                    };
+                    allowed = inner
+                        .delivery_superseded(
+                            &write.policies,
+                            &write.source,
+                            successors,
+                            members,
+                            row,
+                            &key,
+                            cut,
+                        )
+                        .await?;
+                }
+                if !allowed {
                     return Err(delete_denied());
                 }
             }
@@ -11293,6 +11637,10 @@ struct Store {
     fanout_stats: Rc<RefCell<fanout::FanoutStats>>,
     coalesced: Rc<Cell<u64>>,
     prior_served: Cell<u64>,
+    /// What this store purged, by stored table ([`purge`]).
+    purged: RefCell<BTreeMap<String, purge::Purged>>,
+    /// How long a deleted row of a purged table is kept (ms).
+    purge_horizon_ms: u64,
     prior_hold: Cell<Option<u64>>,
     next_advice: Cell<u64>,
     upstream: RefCell<Option<Rc<sync::UpstreamPort>>>,
@@ -13252,6 +13600,7 @@ impl Db {
         let read = ReadSpec {
             include_deleted,
             cut: Some(inner.serializable_cut(snapshot, &own).await?),
+            in_transaction: true,
             view: through.view.clone(),
             ..ReadSpec::default()
         };
@@ -13776,6 +14125,7 @@ impl TxRef<'_> {
                         let read = ReadSpec {
                             include_deleted,
                             cut,
+                            in_transaction: snapshot.is_some(),
                             view: through.view.clone(),
                             ..ReadSpec::default()
                         };

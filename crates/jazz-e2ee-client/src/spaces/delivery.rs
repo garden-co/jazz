@@ -319,7 +319,12 @@ impl E2eeClient {
             })
             .await;
             match outcome {
-                Ok(0) => return Ok(total),
+                Ok(0) => {
+                    // Nothing left to deliver: the rotation's author removes
+                    // what the version it replaced no longer needs.
+                    self.compact_after_pass(db, space, previous.as_ref()).await;
+                    return Ok(total);
+                }
                 Ok(written) => total += written,
                 Err(error) => return Err(self.forget_account_on(error)),
             }
@@ -368,6 +373,10 @@ impl E2eeClient {
                     .finish_rotation(db, &space)
                     .await
                     .map(|rest| written + rest);
+                // The pass ran before the rest was sent.
+                if outcome.is_ok() {
+                    self.queue_author_step(&space);
+                }
             }
             if outcome.is_ok()
                 && self.holds_refused_key(&space)
@@ -475,19 +484,20 @@ impl E2eeClient {
         };
         if kind == Rotation::Ordinary {
             // The rest is delivered in the background; a newer rotation by
-            // this device replaces an older one's rest.
-            let mut watch = self.shared.member_watch.borrow_mut();
-            if rest.is_empty() {
-                watch.pending_deliveries.remove(space);
-            } else {
-                watch.pending_deliveries.insert(
+            // this device replaces an older one's rest. A rotation that
+            // delivered to every member at once is queued with no rest: the
+            // next sync runs only the author's step.
+            self.shared
+                .member_watch
+                .borrow_mut()
+                .pending_deliveries
+                .insert(
                     space.clone(),
                     PendingRotation {
                         accounts: rest.clone(),
                         ..Default::default()
                     },
                 );
-            }
         }
         // Learn and keep the new version before returning. The mark is
         // cleared once the new version is held: until then a write
@@ -613,6 +623,31 @@ impl E2eeClient {
         } else {
             pending.retry_at = Some(now + retry_delay(pending.failures));
         }
+    }
+
+    /// Leaves the author's step of this device's rotation of `space` for
+    /// the next sync, once every delivery of it is sent; a newer rotation's
+    /// rest is kept.
+    pub(crate) fn queue_author_step(&self, space: &SpaceAddress) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .pending_deliveries
+            .entry(space.clone())
+            .or_default();
+    }
+
+    /// Whether the next sync has an author's step to run, which the
+    /// runtime runs without waiting for another trigger.
+    pub(crate) fn author_step_due(&self) -> bool {
+        self.shared.keys.borrow().online
+            && self
+                .shared
+                .member_watch
+                .borrow()
+                .pending_deliveries
+                .values()
+                .any(|pending| pending.accounts.is_empty() && pending.retry_at.is_none())
     }
 
     /// Tells the app `delivery-failed` for `space`, at most once per round:

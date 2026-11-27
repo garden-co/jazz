@@ -493,27 +493,33 @@ impl E2eeClient {
         watch.interest.clone_from(&interest);
         watch.unserved.retain(|space| interest.contains(space));
         served.extend(members_changed.intersection(&interest).cloned());
-        // Rotations this device made with members left to deliver to,
-        // each due now or after its retry wait (protocol §3.5).
-        let pending_deliveries: BTreeSet<SpaceAddress> = if self.shared.keys.borrow().online {
-            let now = self.shared.now();
-            self.shared
-                .member_watch
-                .borrow()
-                .pending_deliveries
-                .iter()
-                .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
-                .map(|(space, _)| space.clone())
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        // Rotations this device made, each due now or after its retry wait
+        // (protocol §3.5): with members left to deliver to, or with all of
+        // them served and only the author's step left.
+        let (pending_deliveries, author_steps): (BTreeSet<SpaceAddress>, BTreeSet<SpaceAddress>) =
+            if self.shared.keys.borrow().online {
+                let now = self.shared.now();
+                let watch = self.shared.member_watch.borrow();
+                let due = watch
+                    .pending_deliveries
+                    .iter()
+                    .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at));
+                let (rest, done): (Vec<_>, Vec<_>) =
+                    due.partition(|(_, pending)| !pending.accounts.is_empty());
+                (
+                    rest.into_iter().map(|(space, _)| space.clone()).collect(),
+                    done.into_iter().map(|(space, _)| space.clone()).collect(),
+                )
+            } else {
+                Default::default()
+            };
         // A space served only because its rotation's retry came due runs
         // that batch alone, which reads only its accounts' histories: the
         // pass would read every member's (protocol §3.5).
         let retry_only: BTreeSet<SpaceAddress> =
             pending_deliveries.difference(&served).cloned().collect();
         served.extend(pending_deliveries.iter().cloned());
+        let served_now = served.clone();
         let mut results = Vec::new();
         for space in served {
             // Interest may include malformed coordinates registered by a
@@ -561,8 +567,12 @@ impl E2eeClient {
             // would wait for the next sync trigger and never give up.
             if pending_deliveries.contains(&space) {
                 if state.is_ok() {
-                    if let Err(error) = self.finish_rotation(db, &space).await {
-                        state = Err(error);
+                    match self.finish_rotation(db, &space).await {
+                        Err(error) => state = Err(error),
+                        // No pass follows a batch that ran alone, so the
+                        // author's step waits for the next sync.
+                        Ok(_) if retry_only.contains(&space) => self.queue_author_step(&space),
+                        Ok(_) => {}
                     }
                 } else {
                     self.rotation_attempt_failed(&space);
@@ -597,6 +607,27 @@ impl E2eeClient {
                 }
             }
             results.push((db_address(&space), state));
+        }
+        // Rotations with every delivery sent: the author's step, unless a
+        // pass over the space just ran it. It is not a delivery, so it is
+        // not in the results, and it runs once: a failure is reported and
+        // left to the next pass.
+        for space in author_steps {
+            {
+                // A rotation since then has a rest of its own to keep.
+                let mut watch = self.shared.member_watch.borrow_mut();
+                if !watch
+                    .pending_deliveries
+                    .get(&space)
+                    .is_some_and(|pending| pending.accounts.is_empty())
+                {
+                    continue;
+                }
+                watch.pending_deliveries.remove(&space);
+            }
+            if !served_now.contains(&space) {
+                self.compact_after_rotation(db, &space).await;
+            }
         }
         // What was acquired may have moved a space's current version.
         self.refresh_shared(db, watch, &interest).await?;

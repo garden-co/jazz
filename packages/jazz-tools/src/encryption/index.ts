@@ -125,6 +125,12 @@ export type EncryptionReport =
   /** A background pass could not deliver keys to members of the space. */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
+   * Removing the key deliveries a space no longer needs failed or was
+   * refused after this device rotated it, for `reason`. Keys are unaffected;
+   * the next delivery pass tries again unless the server refused.
+   */
+  | { type: "compaction-failed"; space: ReportSpace; reason: string }
+  /**
    * Reports Jazz kept for the app while nothing took them, past its limit:
    * `count` reports were dropped. Ordinary reports go first. If all queued
    * reports are challenges, only a new challenge can replace the oldest.
@@ -917,6 +923,19 @@ export class Keys {
   async recoverRotation(space: SpaceRef): Promise<number> {
     const done = await this.call<{ delivered: number }>("keysRecoverRotation", { ...space });
     return done.delivered;
+  }
+
+  /**
+   * Deletes the key deliveries of a space's older versions that nobody
+   * needs any more, oldest version first (any member can). The device that
+   * rotates a space already does this after delivering the new key; call it
+   * for spaces that existed before, or whose rotation's author never
+   * finished. Deliveries of the current version, and of a member that holds
+   * nothing newer, are kept. `complete` is false when the call stopped at
+   * its bound and another call can delete more.
+   */
+  compact(space: SpaceRef): Promise<{ deleted: number; complete: boolean }> {
+    return this.call("keysCompact", { ...space });
   }
 }
 

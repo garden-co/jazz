@@ -1,0 +1,1125 @@
+//! Delivery compaction against a real authority with the system tables:
+//! the rotation's author removes the deliveries of the version it replaced
+//! once its delivery pass has nothing left to deliver, any member clears
+//! older versions with `compact`, and a member never loses a key it could
+//! obtain before. Every test runs on its own thread with a time limit.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use common::*;
+use jazz::db::{Db, Outcome, SyncMessage, WireError, block_on};
+use jazz::e2ee::{EncryptionSettings, SpaceAddress};
+use jazz::ids::AuthorSubject;
+use jazz::query::{Query, col, eq, lit};
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::PolicyExpr;
+use jazz::tools::deployment::artifact::system_tables::{
+    MEMBERS, SPACE_DELIVERIES, SPACE_SUCCESSORS, SPACES, derive_e2ee_policies, with_e2ee_fragment,
+};
+use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
+use jazz_e2ee_client::{
+    AccountStatus, ClientError, Compaction, E2eeClient, MemoryStore, PendingApproval, PrivateStore,
+    Report,
+};
+
+/// Runs `test` on its own thread; a hang fails after five minutes, saying so.
+fn within(test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(300)) {
+        Ok(()) => thread.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => thread.join().unwrap(),
+        Err(_) => panic!("the test did not finish in five minutes: something waited forever"),
+    }
+}
+
+/// One device of an account: its runtime and its client database.
+struct Device {
+    who: AuthorSubject,
+    client: E2eeClient,
+    db: Db,
+    _link: jazz::db::Upstream,
+}
+
+fn device_on(server: &Db, who: AuthorSubject, store: Rc<dyn PrivateStore>, node: u8) -> Device {
+    let settings = EncryptionSettings::default();
+    let client = open_account(store, who, settings.clone(), None);
+    let (db, link) = session(&client, server, who, &settings, node, None);
+    Device {
+        who,
+        client,
+        db,
+        _link: link,
+    }
+}
+
+/// An active device of `who`, founding the account the first time.
+fn active(server: &Db, who: AuthorSubject, node: u8) -> Device {
+    let device = device_on(server, who, Rc::new(MemoryStore::new()), node);
+    assert_eq!(device.status(server, &[]), AccountStatus::Active);
+    device
+}
+
+impl Device {
+    fn id(&self) -> String {
+        account_id(self.who)
+    }
+
+    fn status(&self, server: &Db, others: &[&Device]) -> AccountStatus {
+        let mut dbs: Vec<&Db> = vec![&self.db];
+        dbs.extend(others.iter().map(|device| &device.db));
+        drive(server, &dbs, self.client.ensure_account(&self.db)).unwrap()
+    }
+
+    fn address(&self, space: uuid::Uuid) -> SpaceAddress {
+        let scope = block_on(self.db.table_identity("projects"))
+            .unwrap()
+            .unwrap()
+            .0;
+        SpaceAddress {
+            scope_id: scope.to_string(),
+            identifier: space.to_string(),
+        }
+    }
+
+    fn rotate(&self, server: &Db, space: uuid::Uuid) -> usize {
+        drive(
+            server,
+            &[&self.db],
+            self.client.rotate(&self.db, &self.address(space)),
+        )
+        .unwrap()
+    }
+
+    /// This device's delivery pass over `space`, as at start or when the
+    /// app asks: how many deliveries it wrote.
+    fn pass(&self, server: &Db, space: uuid::Uuid) -> Result<usize, ClientError> {
+        drive(
+            server,
+            &[&self.db],
+            deliver_for(&self.client, &self.db, &self.address(space)),
+        )
+    }
+
+    fn compact(&self, server: &Db, space: uuid::Uuid) -> Result<Compaction, ClientError> {
+        drive(
+            server,
+            &[&self.db],
+            self.client.compact(&self.db, &self.address(space)),
+        )
+    }
+
+    fn write(&self, server: &Db, space: uuid::Uuid, body: &str) {
+        drive(
+            server,
+            &[&self.db],
+            host_write(&self.client, &self.db, async || {
+                self.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(server, &self.db);
+    }
+
+    /// The bodies of `space`'s notes this device reads.
+    fn bodies(&self, server: &Db, space: uuid::Uuid) -> BTreeSet<String> {
+        let query = Query::from("notes").filter(eq(col("projectId"), lit(Value::Uuid(space))));
+        let prepared = self.db.prepare_query(&query).unwrap();
+        let stream = block_on(self.db.subscribe(&prepared, Default::default())).unwrap();
+        pump(server, &self.db);
+        let rows = drive(
+            server,
+            &[&self.db],
+            host_read(&self.client, &self.db, async || {
+                self.db.all(&prepared, local()).await
+            }),
+        )
+        .unwrap();
+        drop(stream);
+        rows.iter()
+            .map(|row| match row.cell("body") {
+                Some(Value::String(body)) => body,
+                other => panic!("a note this device cannot read: {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// A project `creator` made, with its creator's member row.
+fn new_project(server: &Db, creator: &Device) -> uuid::Uuid {
+    let space = project(&creator.db, "plans");
+    pump(server, &creator.db);
+    add_member(server, creator, space, &creator.id());
+    space
+}
+
+/// A member row of `space` for `account`, written by the authority.
+fn add_member(server: &Db, by: &Device, space: uuid::Uuid, account: &str) {
+    let scope = block_on(by.db.table_identity("projects"))
+        .unwrap()
+        .unwrap()
+        .0;
+    let cells = BTreeMap::from([
+        ("scopeId".to_owned(), Value::Uuid(scope)),
+        ("identifier".to_owned(), Value::Uuid(space)),
+        (
+            "accountId".to_owned(),
+            Value::Uuid(uuid::Uuid::parse_str(account).unwrap()),
+        ),
+    ]);
+    block_on(server.insert(MEMBERS, cells, Default::default())).unwrap();
+}
+
+fn remove_member(server: &Db, space: uuid::Uuid, account: &str) {
+    let account = Value::Uuid(uuid::Uuid::parse_str(account).unwrap());
+    let row = all(
+        server,
+        Query::from(MEMBERS).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+    )
+    .unwrap()
+    .into_iter()
+    .find(|row| row.cell("accountId") == Some(account.clone()))
+    .unwrap()
+    .row_uuid();
+    block_on(server.delete(MEMBERS, row, Default::default())).unwrap();
+}
+
+/// The space's versions in chain order: the root's epoch, then each
+/// successor's.
+fn versions(server: &Db, space: uuid::Uuid) -> Vec<Value> {
+    let of = |table| {
+        all(
+            server,
+            Query::from(table).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+        )
+        .unwrap()
+    };
+    let roots = of(SPACES);
+    assert_eq!(roots.len(), 1);
+    let mut chain = vec![roots[0].cell("epochId").unwrap()];
+    let successors = of(SPACE_SUCCESSORS);
+    while let Some(next) = successors
+        .iter()
+        .find(|row| row.cell("predecessor").as_ref() == chain.last())
+    {
+        chain.push(next.cell("epochId").unwrap());
+    }
+    assert_eq!(chain.len(), successors.len() + 1);
+    chain
+}
+
+/// The live deliveries of `space` on the authority, by version in chain
+/// order: each version's recipients.
+fn live(server: &Db, space: uuid::Uuid) -> Vec<BTreeSet<String>> {
+    let rows = all(
+        server,
+        Query::from(SPACE_DELIVERIES).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+    )
+    .unwrap();
+    let versions = versions(server, space);
+    let mut out = vec![BTreeSet::new(); versions.len()];
+    for row in rows {
+        let at = versions
+            .iter()
+            .position(|epoch| Some(epoch) == row.cell("keyEpochId").as_ref())
+            .expect("a delivery of a version of the chain");
+        let Some(Value::Uuid(recipient)) = row.cell("recipientAccountId") else {
+            panic!("a delivery without a recipient");
+        };
+        assert!(
+            out[at].insert(recipient.to_string()),
+            "one delivery per recipient and version"
+        );
+    }
+    out
+}
+
+/// For each version in chain order, the positions at which its deleted
+/// deliveries were deleted on the authority.
+fn deleted_at(server: &Db, space: uuid::Uuid) -> Vec<BTreeSet<jazz::db::Pos>> {
+    let mut opts = local();
+    opts.read_view.include_deleted = true;
+    let query =
+        Query::from(SPACE_DELIVERIES).filter(eq(col("identifier"), lit(Value::Uuid(space))));
+    let rows = block_on(server.all(&server.prepare_query(&query).unwrap(), opts)).unwrap();
+    let versions = versions(server, space);
+    let mut out = vec![BTreeSet::new(); versions.len()];
+    for row in rows.iter().filter(|row| row.is_deleted()) {
+        let at = versions
+            .iter()
+            .position(|epoch| Some(epoch) == row.cell("keyEpochId").as_ref())
+            .unwrap();
+        out[at].insert(row.seq());
+    }
+    out
+}
+
+fn ids(devices: &[&Device]) -> BTreeSet<String> {
+    devices.iter().map(|device| device.id()).collect()
+}
+
+/// Approves `second` from `first`: challenge, answer, both codes shown and
+/// compared, approval.
+fn approve(server: &Db, first: &Device, second: &Device) -> PendingApproval {
+    let both = [&first.db, &second.db];
+    let second_id = second.client.device().unwrap().id.clone();
+    let pending = drive(
+        server,
+        &both,
+        first.client.challenge_device(&first.db, &second_id),
+    )
+    .unwrap();
+    let shown = drive(server, &both, second.client.answer_challenge(&second.db)).unwrap();
+    let computed = drive(
+        server,
+        &both,
+        first.client.approval_code_of(&first.db, &pending),
+    )
+    .unwrap()
+    .expect("the proof is there");
+    assert_eq!(shown, computed, "the two devices show one code");
+    drive(
+        server,
+        &both,
+        first.client.approve_device(&first.db, &pending, &shown),
+    )
+    .unwrap();
+    pending
+}
+
+/// A new, approved device of `first`'s account with no local state.
+fn new_device(server: &Db, first: &Device, node: u8) -> Device {
+    let second = device_on(server, first.who, Rc::new(MemoryStore::new()), node);
+    assert_eq!(
+        second.status(server, &[first]),
+        AccountStatus::AwaitingApproval
+    );
+    approve(server, first, &second);
+    assert_eq!(second.status(server, &[first]), AccountStatus::Active);
+    second
+}
+
+/// Contract (the issue's example): carol creates the space and delivers
+/// version 1 to alice and bob; bob writes a row; alice rotates to version 2
+/// and delivers it to bob and carol. Bob's and carol's passes delete
+/// nothing; once alice's pass has nothing left to deliver, both version-1
+/// deliveries are gone, version 2's two remain, and
+/// a new device of bob, with no local state, opens version 2 from his
+/// delivery, version 1 through the successor's history, and reads every
+/// row. Two further passes by every holder deliver nothing.
+///
+/// ```text
+/// carol ──root v1, deliveries→alice,bob──► server ◄──row under v1── bob
+/// alice ──successor v2, deliveries→bob,carol──► server
+/// alice pass ──delete v1→alice, v1→bob──► server
+/// bob's new device ──v2 delivery──► v2 ──history──► v1 ──► every row
+/// ```
+#[test]
+fn the_issue_example_leaves_one_versions_deliveries_and_a_new_device_reads_everything() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let carol = active(&server, account(0xc0), 3);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &carol);
+        add_member(&server, &carol, space, &alice.id());
+        add_member(&server, &carol, space, &bob.id());
+        carol.write(&server, space, "carol under v1");
+        assert_eq!(carol.pass(&server, space).unwrap(), 2);
+        bob.write(&server, space, "bob under v1");
+        assert_eq!(live(&server, space), [ids(&[&alice, &bob])]);
+
+        assert_eq!(alice.rotate(&server, space), 2);
+        alice.write(&server, space, "alice under v2");
+        assert_eq!(
+            live(&server, space),
+            [ids(&[&alice, &bob]), ids(&[&bob, &carol])]
+        );
+        // Only the rotation's author compacts after a pass: the other
+        // holders' passes leave version 1 alone.
+        for holder in [&bob, &carol] {
+            assert_eq!(holder.pass(&server, space).unwrap(), 0);
+        }
+        assert_eq!(
+            live(&server, space),
+            [ids(&[&alice, &bob]), ids(&[&bob, &carol])]
+        );
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), ids(&[&bob, &carol])]
+        );
+
+        // Compaction causes no delivery.
+        for _ in 0..2 {
+            for holder in [&alice, &bob, &carol] {
+                assert_eq!(holder.pass(&server, space).unwrap(), 0);
+            }
+        }
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), ids(&[&bob, &carol])]
+        );
+
+        let bobs_new = new_device(&server, &bob, 4);
+        assert_eq!(
+            bobs_new.bodies(&server, space),
+            BTreeSet::from([
+                "carol under v1".to_owned(),
+                "bob under v1".to_owned(),
+                "alice under v2".to_owned(),
+            ])
+        );
+    });
+}
+
+/// Contract: an author that goes offline after its rotation's first batch
+/// finishes on its next start. Alice rotates a space of 101 other members:
+/// the rotation delivers to 100 and leaves one for the background pass, but
+/// she goes offline first, so nothing of the old version is deleted. A new
+/// runtime of hers on the same store delivers the last key at start and
+/// then deletes every delivery of the replaced version, in two
+/// transactions.
+///
+/// ```text
+/// alice ──successor + 100 deliveries──► server     (offline: no pass)
+/// alice restarts ──pass: 1 delivery──► server
+///                ──delete 100, then 1 of the old version──► server
+/// ```
+#[test]
+fn an_author_offline_after_the_first_batch_compacts_on_its_next_start() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store: Rc<dyn PrivateStore> = Rc::new(MemoryStore::new());
+        let alice = device_on(&server, account(0xa1), store.clone(), 0xa1);
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 1..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), DELIVERY_BATCH + 1);
+
+        assert_eq!(alice.rotate(&server, space), DELIVERY_BATCH);
+        alice.client.set_online(false);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.sync_spaces(&alice.db, &mut watch),
+        )
+        .unwrap();
+        let before = live(&server, space);
+        assert_eq!(before[0], members);
+        assert_eq!(before[1].len(), DELIVERY_BATCH);
+        drop(watch);
+        drop(alice);
+
+        let alice = device_on(&server, account(0xa1), store, 0xa2);
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(live(&server, space), [BTreeSet::new(), members]);
+    });
+}
+
+/// Contract: two devices of alice compacting the same space at once delete
+/// each delivery once: the first to commit wins, the other finds its read
+/// changed, reads again and finds nothing left.
+///
+/// ```text
+/// alice#1 ──read, delete v1→bob,carol──► server ✓
+/// alice#2 ──read, delete v1→bob,carol──► server ✗ conflict ──read again──► nothing
+/// ```
+#[test]
+fn two_devices_compacting_at_once_delete_each_delivery_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let first = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &first);
+        add_member(&server, &first, space, &bob.id());
+        add_member(&server, &first, space, &carol.id());
+        pump(&server, &first.db);
+        first.write(&server, space, SECRET);
+        assert_eq!(first.pass(&server, space).unwrap(), 2);
+        assert_eq!(first.rotate(&server, space), 2);
+        let second = new_device(&server, &first, 4);
+        assert_eq!(
+            live(&server, space),
+            [ids(&[&bob, &carol]), ids(&[&bob, &carol])]
+        );
+
+        let (one, two) = drive(
+            &server,
+            &[&first.db, &second.db],
+            futures::future::join(
+                first.client.compact(&first.db, &first.address(space)),
+                second.client.compact(&second.db, &second.address(space)),
+            ),
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert!(one.complete && two.complete);
+        assert_eq!(
+            BTreeSet::from([one.deleted, two.deleted]),
+            BTreeSet::from([0, 2])
+        );
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), ids(&[&bob, &carol])]
+        );
+    });
+}
+
+/// Contract: versions an author never compacted are cleared by `compact`.
+/// Alice rotates the space five times with no pass, so versions 0 to 5 keep
+/// every delivery. She rotates to version 6 and her pass removes version
+/// 5's, the version that rotation replaced; bob's `compact` then clears
+/// versions 0 to 4, oldest first, and a new device of carol still reads
+/// rows written under versions 0 and 3.
+///
+/// ```text
+/// alice ──rotate ×5 (no pass)──► v0..v5 all kept
+/// alice ──rotate──► v6; pass ──delete v5──► server
+/// bob ──compact──► delete v0..v4 ──► only v6's deliveries live
+/// ```
+#[test]
+fn compact_clears_versions_an_author_left_behind() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, "under v0");
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        for version in 1..=5 {
+            assert_eq!(alice.rotate(&server, space), 2);
+            if version == 3 {
+                alice.write(&server, space, "under v3");
+            }
+        }
+        let both = ids(&[&bob, &carol]);
+        assert_eq!(live(&server, space), vec![both.clone(); 6]);
+
+        assert_eq!(alice.rotate(&server, space), 2);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        let mut stranded = vec![both.clone(); 5];
+        stranded.extend([BTreeSet::new(), both.clone()]);
+        assert_eq!(live(&server, space), stranded);
+
+        assert_eq!(
+            bob.compact(&server, space).unwrap(),
+            Compaction {
+                deleted: 10,
+                complete: true
+            }
+        );
+        let mut compacted = vec![BTreeSet::new(); 6];
+        compacted.push(both);
+        assert_eq!(live(&server, space), compacted);
+        // Oldest first: each version's deliveries go in a transaction of
+        // their own, after the version below it.
+        let deleted = deleted_at(&server, space);
+        for pair in deleted[..5].windows(2) {
+            assert_eq!(pair[0].len(), 1, "{deleted:?}");
+            assert!(pair[0].last() < pair[1].first(), "{deleted:?}");
+        }
+        assert_eq!(
+            bob.compact(&server, space).unwrap(),
+            Compaction {
+                deleted: 0,
+                complete: true
+            }
+        );
+
+        let carols_new = new_device(&server, &carol, 4);
+        assert_eq!(
+            carols_new.bodies(&server, space),
+            BTreeSet::from(["under v0".to_owned(), "under v3".to_owned()])
+        );
+    });
+}
+
+/// Contract: compacting a backlog reads, per transaction, the deliveries
+/// of the version it compacts and of the next one, however many versions
+/// lie above. Alice rotates eight times without a pass; her `compact` then
+/// deletes v0..v7 in eight transactions, each reading two versions of two
+/// deliveries: 32 delivery rows in all, where reading the whole run above
+/// each version would read 86. Bob, removed for v1 and back from v2, is
+/// read further alone (his own deliveries), and his v0 delivery still goes.
+///
+/// ```text
+/// v0 → bob, carol; bob removed; v1 → carol; bob back; v2..v8 → bob, carol
+/// alice compact ──8 transactions, each: read v(k), v(k+1)──► only v8 live
+/// ```
+#[test]
+fn compacting_a_backlog_reads_two_versions_per_transaction() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, "under v0");
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        for version in 1..=8 {
+            if version == 1 {
+                remove_member(&server, space, &bob.id());
+                pump(&server, &alice.db);
+            }
+            assert_eq!(
+                alice.rotate(&server, space),
+                if version == 1 { 1 } else { 2 }
+            );
+            if version == 1 {
+                add_member(&server, &alice, space, &bob.id());
+                pump(&server, &alice.db);
+            }
+        }
+        let both = ids(&[&bob, &carol]);
+        let mut backlog = vec![both.clone(); 9];
+        backlog[1] = ids(&[&carol]);
+        assert_eq!(live(&server, space), backlog);
+
+        alice.client.take_delivery_reads();
+        assert_eq!(
+            alice.compact(&server, space).unwrap(),
+            Compaction {
+                deleted: 15,
+                complete: true
+            }
+        );
+        let mut compacted = vec![BTreeSet::new(); 8];
+        compacted.push(both);
+        assert_eq!(live(&server, space), compacted);
+        // v0: 2 + 1 rows, and bob's own 8 deliveries; v1: 1 + 2; v2..v7:
+        // 2 + 2 each. Alice wrote every successor, so her own read is
+        // empty, as is every read of a compacted version.
+        let (rows, _, _) = alice.client.take_delivery_reads();
+        assert_eq!(rows, 3 + 8 + 3 + 6 * 4);
+    });
+}
+
+/// Contract: live deliveries stay proportional to members. After each of
+/// eight rotations of a four-member space and the author's pass, exactly
+/// the current version's three deliveries are live.
+#[test]
+fn rotations_leave_only_the_current_versions_deliveries_live() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let others: Vec<_> = (2..=4)
+            .map(|seed| active(&server, account(seed), seed))
+            .collect();
+        let space = new_project(&server, &alice);
+        for other in &others {
+            add_member(&server, &alice, space, &other.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 3);
+        let everyone: BTreeSet<_> = others.iter().map(Device::id).collect();
+        for rotation in 1..=8 {
+            assert_eq!(alice.rotate(&server, space), 3);
+            assert_eq!(alice.pass(&server, space).unwrap(), 0);
+            let mut expected = vec![BTreeSet::new(); rotation];
+            expected.push(everyone.clone());
+            assert_eq!(live(&server, space), expected);
+        }
+        assert_eq!(count(&server, SPACE_DELIVERIES), 3);
+    });
+}
+
+/// Contract: a member's newest delivery is never deleted, nor any delivery
+/// of the current version. Bob, removed and added back while alice rotated,
+/// holds only version 0: carol's `compact` keeps his version-0 delivery and
+/// deletes the others. Dave, removed while holding the current version,
+/// keeps that delivery, so the space still needs rotation. Alice's pass
+/// delivers version 1 to bob and only then deletes his version-0 delivery;
+/// once she rotates past dave, his old delivery goes too.
+///
+/// ```text
+/// v0 → bob, carol, dave; bob removed; alice rotates (v1 → carol, dave); bob back
+/// carol compact ──delete v0→carol, v0→dave──► server  (v0→bob kept)
+/// dave removed; carol compact ──nothing──► (v1 → dave kept: current)
+/// alice pass ──v1→bob──► then ──delete v0→bob──► server; needs rotation
+/// alice rotates (v2 → bob, carol); pass ──delete every v1──► server
+/// ```
+#[test]
+fn a_members_newest_delivery_and_the_current_versions_are_kept() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let dave = active(&server, account(0xd0), 4);
+        let space = new_project(&server, &alice);
+        for member in [&bob, &carol, &dave] {
+            add_member(&server, &alice, space, &member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 3);
+        remove_member(&server, space, &bob.id());
+        pump(&server, &alice.db);
+        assert_eq!(alice.rotate(&server, space), 2);
+        add_member(&server, &alice, space, &bob.id());
+
+        assert_eq!(carol.compact(&server, space).unwrap().deleted, 2);
+        assert_eq!(live(&server, space), [ids(&[&bob]), ids(&[&carol, &dave])]);
+
+        remove_member(&server, space, &dave.id());
+        assert_eq!(carol.compact(&server, space).unwrap().deleted, 0);
+        assert_eq!(live(&server, space), [ids(&[&bob]), ids(&[&carol, &dave])]);
+        pump(&server, &alice.db);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), ids(&[&bob, &carol, &dave])]
+        );
+        assert!(alice.client.needs_rotation(&alice.address(space)).unwrap());
+
+        assert_eq!(alice.rotate(&server, space), 2);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), BTreeSet::new(), ids(&[&bob, &carol])]
+        );
+        assert_eq!(
+            bob.bodies(&server, space),
+            BTreeSet::from([SECRET.to_owned()])
+        );
+    });
+}
+
+/// The secure schema with delivery deletes refused, as an authority
+/// without compaction refuses them.
+fn authority_refusing_delivery_deletes() -> Db {
+    let settings = EncryptionSettings::default();
+    let mut schema = with_e2ee_fragment(&app_schema());
+    for (table, policies) in
+        derive_e2ee_policies(&schema, &declarations().tables, &settings).unwrap()
+    {
+        schema.get_mut(&table).unwrap().policies = policies;
+    }
+    let deliveries = schema
+        .get_mut(&jazz::tools::public_schema::TableName::from(
+            SPACE_DELIVERIES,
+        ))
+        .unwrap();
+    deliveries.policies = deliveries.policies.clone().with_delete(PolicyExpr::False);
+    let server = block_on(Db::open(jazz::db::DbConfig::new(
+        JazzSchema::new(&schema).unwrap(),
+        identity(0),
+    )))
+    .unwrap();
+    block_on(server.set_authority()).unwrap();
+    server
+}
+
+/// Contract: a refused delete stops nothing else. On an authority that
+/// refuses delivery deletes, alice's pass after her rotation still
+/// succeeds, reports the refusal once and makes no further attempt in this
+/// run; rotation and delivery keep working, and an explicit `compact`
+/// always attempts and returns the refusal.
+#[test]
+fn a_refused_compaction_stops_nothing_else() {
+    within(|| {
+        let server = authority_refusing_delivery_deletes();
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let reports = observe_reports(&alice.client);
+        let failures = || {
+            reports
+                .borrow()
+                .iter()
+                .filter(|report| matches!(report, Report::CompactionFailed { .. }))
+                .count()
+        };
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        alice.write(&server, space, "after the refusal");
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1, "no further attempt in this run");
+        assert_eq!(live(&server, space), vec![ids(&[&bob]); 3]);
+        assert_eq!(
+            bob.bodies(&server, space),
+            BTreeSet::from([SECRET.to_owned(), "after the refusal".to_owned()])
+        );
+
+        let refused = alice.compact(&server, space).unwrap_err();
+        assert!(
+            matches!(&refused, ClientError::Database(error)
+                if error.reason == Some(jazz::db::Reason::AuthorizationDenied)),
+            "{refused:?}"
+        );
+        assert_eq!(live(&server, space), vec![ids(&[&bob]); 3]);
+    });
+}
+
+/// A denied delete as an authority without compaction sends it: its core
+/// guard refuses before any policy, with a message and no reason.
+fn without_reason(mut message: SyncMessage) -> SyncMessage {
+    if let SyncMessage::Fate {
+        outcome:
+            Outcome::Refused {
+                error: WireError::Rejected { reason, message },
+                ..
+            },
+        ..
+    } = &mut message
+        && message.contains("DELETE policy denied")
+    {
+        *reason = None;
+        *message = format!(
+            "rows of `{SPACE_DELIVERIES}` are never deleted: it is one of Jazz's system tables"
+        );
+    }
+    message
+}
+
+/// Contract: a refusal without a reason, as an older authority's core guard
+/// sends, is remembered like a policy's: alice's pass reports it once and
+/// later passes make no further attempt in this run.
+#[test]
+fn a_refusal_without_a_reason_is_remembered() {
+    within(|| {
+        let server = authority_refusing_delivery_deletes();
+        let settings = EncryptionSettings::default();
+        let who = account(0xa1);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let (db, link, _) = session_with(
+            &client,
+            &server,
+            who,
+            &settings,
+            1,
+            None,
+            Some(without_reason),
+        );
+        let alice = Device {
+            who,
+            client,
+            db,
+            _link: link,
+        };
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let reports = observe_reports(&alice.client);
+        let failures = || {
+            reports
+                .borrow()
+                .iter()
+                .filter(|report| matches!(report, Report::CompactionFailed { .. }))
+                .count()
+        };
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(failures(), 1, "no further attempt in this run");
+
+        let refused = alice.compact(&server, space).unwrap_err();
+        assert!(
+            matches!(&refused, ClientError::Database(error)
+                if error.reason.is_none() && error.message.contains("never deleted")),
+            "{refused:?}"
+        );
+    });
+}
+
+/// Contract: a version a recovery rotation skipped keeps every delivery.
+/// Bob, removed while alice rotated to version 1 and then added back, holds
+/// only version 0 and makes a recovery rotation to version 2 that wraps
+/// version 0; alice's pass delivers the skipped version 1 to him. Carol's
+/// and bob's `compact` delete version 0's deliveries, which version 1 opens,
+/// and keep version 1's, and a new device of carol reads the rows written
+/// under versions 0 and 1.
+///
+/// ```text
+/// v0 → bob, carol; bob removed; alice rotates (v1 → carol); bob back
+/// bob ──recovery successor v2 (history wraps v0) → alice, carol──► server
+/// alice pass ──v1 → bob──► server
+/// carol, bob compact ──delete v0's──► server   (v1's kept: skipped)
+/// carol's new device ──v2 → v0; v1 from her delivery──► every row
+/// ```
+#[test]
+fn a_version_a_recovery_rotation_skipped_keeps_its_deliveries() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, "under v0");
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        remove_member(&server, space, &bob.id());
+        pump(&server, &alice.db);
+        assert_eq!(alice.rotate(&server, space), 1);
+        alice.write(&server, space, "under v1");
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &bob.db);
+
+        let recovered = drive(
+            &server,
+            &[&bob.db],
+            bob.client.recover_rotation(&bob.db, &bob.address(space)),
+        )
+        .unwrap();
+        assert_eq!(recovered, 2);
+        pump(&server, &alice.db);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(
+            live(&server, space),
+            [
+                ids(&[&bob, &carol]),
+                ids(&[&bob, &carol]),
+                ids(&[&alice, &carol])
+            ]
+        );
+
+        assert_eq!(carol.compact(&server, space).unwrap().deleted, 2);
+        assert_eq!(bob.compact(&server, space).unwrap().deleted, 0);
+        assert_eq!(
+            live(&server, space),
+            [
+                BTreeSet::new(),
+                ids(&[&bob, &carol]),
+                ids(&[&alice, &carol])
+            ]
+        );
+        let carols_new = new_device(&server, &carol, 4);
+        assert_eq!(
+            carols_new.bodies(&server, space),
+            BTreeSet::from(["under v0".to_owned(), "under v1".to_owned()])
+        );
+    });
+}
+
+/// The accounts `db` holds a member row of `space` for: on a client, its
+/// own copy, which can be behind the authority.
+fn member_rows(db: &Db, space: uuid::Uuid) -> BTreeSet<String> {
+    all(
+        db,
+        Query::from(MEMBERS).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+    )
+    .unwrap()
+    .iter()
+    .map(|row| match row.cell("accountId") {
+        Some(Value::Uuid(account)) => account.to_string(),
+        other => panic!("a member row without an account: {other:?}"),
+    })
+    .collect()
+}
+
+/// Contract: a member removed while a holder does not watch the space gets
+/// no key from that holder's next rotation or delivery pass, and the
+/// rotation or pass still serves the remaining members. The holder's own
+/// copy still has the removed member's row when each of them starts.
+///
+/// What keeps the removed member out on purpose is the authority: it
+/// refuses a delivery to an account without a member row (R17), whatever a
+/// client's copy says.
+///
+/// For the rotation or pass to succeed, the client must also pick the right
+/// recipients, and there we rely on something nothing promises: fetching the
+/// space's roots, which comes first, also drops the removed member's row
+/// from the client's copy. That did not depend on the fetch being unpinned;
+/// it also happened with another read ahead of it. The pinned read of the
+/// member rows cannot be counted on to drop anything
+/// (https://github.com/garden-co/jazz/issues/6399). If the row stayed, the
+/// client would address the removed member, the authority would refuse the
+/// whole commit, and this test would fail.
+///
+/// ```text
+/// authority: delete bob's member row      alice (not watching): still has it
+/// alice rotate ──► v2 to carol only
+///
+/// authority: delete bob's member row      bob, dave: no account yet
+/// bob, dave found accounts
+/// alice pass ──► v1 to dave only
+/// ```
+#[test]
+fn a_member_removed_unseen_gets_no_key_from_a_rotation_or_a_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xca), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+
+        remove_member(&server, space, &bob.id());
+        pump(&server, &alice.db);
+        assert!(member_rows(&alice.db, space).contains(&bob.id()));
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(live(&server, space), [ids(&[&bob, &carol]), ids(&[&carol])]);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert!(!live(&server, space)[1].contains(&bob.id()));
+    });
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let (bobs, daves) = (account(0xb0), account(0xda));
+        add_member(&server, &alice, space, &account_id(bobs));
+        add_member(&server, &alice, space, &account_id(daves));
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        // Neither has an account to seal to yet.
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+
+        remove_member(&server, space, &account_id(bobs));
+        pump(&server, &alice.db);
+        let _bob = active(&server, bobs, 2);
+        let dave = active(&server, daves, 4);
+        assert!(member_rows(&alice.db, space).contains(&account_id(bobs)));
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(live(&server, space), [ids(&[&dave])]);
+    });
+}
+
+/// Contract: a rotation that delivers to every member in its own
+/// transaction still leads to the author's step. Alice rotates a space of
+/// ten members; the rotation delivers to all nine others at once, so no
+/// batch is left for the background. With no space in use and no explicit
+/// pass, the runtime's next sync deletes the replaced version's deliveries;
+/// a further sync changes nothing.
+///
+/// ```text
+/// alice ──successor + 9 deliveries──► server        (nothing left to deliver)
+/// alice sync, no space in use ──pass: 0 deliveries──► server
+///                              ──delete v0→9 members──► server
+/// ```
+#[test]
+fn a_rotation_that_delivers_to_everyone_at_once_compacts_on_the_next_sync() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 2..=10 {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 9);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.sync_spaces(&alice.db, &mut watch),
+        )
+        .unwrap();
+
+        assert_eq!(alice.rotate(&server, space), 9);
+        assert_eq!(live(&server, space), [members.clone(), members.clone()]);
+        for _ in 0..2 {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap();
+            assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+        }
+    });
+}
+
+/// Contract: a rotation too large for one transaction still leads to the
+/// author's step without another trigger. Alice rotates a space of 101
+/// other members: the rotation delivers to 100 and leaves one. With no
+/// space in use and no explicit pass, the next sync sends the last
+/// delivery in a batch of its own and deletes nothing; the sync after it
+/// deletes every delivery of the replaced version, and is not reported as
+/// a delivery. A further sync changes nothing.
+///
+/// ```text
+/// alice ──successor + 100 deliveries──► server
+/// alice sync ──batch: 1 delivery──► server              (no pass)
+/// alice sync ──delete 100, then 1 of the old version──► server
+/// ```
+#[test]
+fn a_rotation_that_leaves_a_rest_compacts_once_the_rest_is_sent() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = active(&server, account(0xa1), 0xa1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 1..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), DELIVERY_BATCH + 1);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        assert_eq!(alice.rotate(&server, space), DELIVERY_BATCH);
+        let first = sync();
+        assert!(
+            matches!(first.as_slice(), [(at, Ok(_))] if *at == alice.address(space)),
+            "{first:?}"
+        );
+        assert_eq!(live(&server, space), [members.clone(), members.clone()]);
+        assert!(sync().is_empty());
+        assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+        assert!(sync().is_empty());
+        assert_eq!(live(&server, space), [BTreeSet::new(), members]);
+    });
+}

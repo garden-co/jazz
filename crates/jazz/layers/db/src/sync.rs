@@ -4163,7 +4163,7 @@ enum NestedKind {
 
 /// A snapshot whose history this store has not observed (yet): it may be
 /// readable once the store syncs further.
-fn snapshot_unavailable(why: &str) -> Error {
+pub(crate) fn snapshot_unavailable(why: &str) -> Error {
     Error::new(
         crate::options::ErrorCode::NotObserved,
         format!("Snapshot history is unavailable in this store: {why}"),
@@ -8884,8 +8884,10 @@ impl Store {
     /// its rows. A flat-join, aggregate, relation or history read opens
     /// fresh, as does a one-shot read with its own claims (they are not part
     /// of the session's read context the client resumes from), a `since`
-    /// past what this store serves (a reset store), or one at or before the
-    /// current schema's activation (its policies may read differently).
+    /// past what this store serves (a reset store), one at or before the
+    /// current schema's activation (its policies may read differently), or
+    /// one below a delete this store purged of a table the read depends on
+    /// (the purged row left no version to find).
     ///
     /// A store with encryption hooks never resumes: the rows it shipped
     /// were the ones its hooks could open (and its residual kept), which
@@ -8944,6 +8946,14 @@ impl Store {
                 inputs.extend(self.read_policy_tables(policies, &table, author)?);
             }
             inputs.insert(table);
+        }
+        // A row this store purged after `since` left no version to find:
+        // the replica may hold it live, so the read opens fresh.
+        if inputs.iter().any(|table| {
+            self.purged_through(table)
+                .is_some_and(|at| at.t() > since as i64)
+        }) {
+            return Ok(None);
         }
         let mut moved = false;
         for table in &inputs {
@@ -16013,6 +16023,7 @@ impl Db {
                 let read = ReadSpec {
                     position: Position::Current,
                     cut: viewed.cut.or(pinned.map(Cut::at)),
+                    in_transaction: false,
                     include_deleted,
                     settled_only: strict,
                     view: viewed.view,

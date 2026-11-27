@@ -1356,6 +1356,11 @@ impl Encryption {
                 })?;
                 json!({ "delivered": delivered })
             }
+            "keysCompact" => {
+                let space = self.space_address(&text("table")?, &text("id")?).await?;
+                let done = client.compact(db, &space).await.map_err(describe)?;
+                json!({ "deleted": done.deleted, "complete": done.complete })
+            }
             other => return Err(format!("unknown encryption operation `{other}`")),
         })
     }
@@ -1415,6 +1420,10 @@ async fn main_loop(this: Rc<Encryption>) {
     let mut recheck_at: Option<web_time::Instant> = None;
     let mut recheck_backoff = APPROVAL_RECHECK_FIRST;
     loop {
+        // Whether this turn's sync succeeded: an author's step it leaves
+        // due then wakes the next turn, and a sync that keeps failing does
+        // not spin.
+        let mut synced_ok = false;
         this.stage.set("waiting for its turn");
         let turn = this.gate.enter().await;
         this.stage.set("watching the account");
@@ -1690,6 +1699,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 }
                 let synced = Box::pin(client.sync_spaces(&db, watch)).await;
                 let covered = synced.is_ok();
+                synced_ok = covered;
                 if let Err(error) = synced {
                     *this.last_error.borrow_mut() = Some(describe(error));
                 }
@@ -1756,6 +1766,7 @@ async fn main_loop(this: Rc<Encryption>) {
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
                 && !this.uses.borrow().is_empty())
+            || (synced_ok && client.author_step_due())
         {
             (this.wake)();
         }
@@ -2005,6 +2016,9 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         }
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
+        }
+        Report::CompactionFailed { space: at, reason } => {
+            json!({ "type": "compaction-failed", "space": space(at), "reason": reason })
         }
         Report::Withdrawn {
             table,

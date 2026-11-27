@@ -1,0 +1,445 @@
+//! Delivery compaction on this device: deleting the deliveries of
+//! superseded space versions that the compaction rule
+//! ([`jazz_e2ee::protocol::space::compact`]) allows, so a space's live
+//! deliveries grow with its members, not with members × rotations.
+//!
+//! Two moments compact, both online only:
+//!
+//! - **The author's step.** When every delivery of a rotation is sent (in
+//!   the sync after the rotation, or after the batches of its rest), and
+//!   when a delivery pass over a space ends with nothing left to deliver
+//!   (every pass, including the one at start), the device of the account
+//!   that wrote the current version's successor deletes what the rule
+//!   allows of the version that successor replaced. Nothing is tracked:
+//!   authorship comes from the chain, so an author that went offline
+//!   finishes on its next pass. One account acts, so members do not race.
+//! - **[`E2eeClient::compact`]**, for any member: every superseded version,
+//!   oldest first, up to a bound per call. It clears existing spaces and
+//!   what an author that never returned left behind.
+//!
+//! Each transaction is serializable and reads, at one cut, the chain, every
+//! member row, the deliveries of the versions the rule looks at and the
+//! public histories of the members. For a version, the rule looks at its
+//! deliveries and the next version's, and further up the run only at the
+//! deliveries of members the next version leaves waiting, so what a
+//! transaction reads does not grow with the versions above it. A
+//! rotation, a membership change or an account reset after that cut
+//! refuses the commit, and the step reads again. Two compactors race
+//! safely the same way: the second finds its read changed and then nothing
+//! to delete. Deletes are never in the
+//! transaction of the delivery or successor that justifies them, since the
+//! authority checks a delete against the state before the transaction's own
+//! writes. A refusal by the authority (an older server, or a policy that
+//! does not allow it) stops the author's step for that space while the
+//! client runs; an explicit call always attempts.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use jazz::db::{Db, DeleteOptions, ErrorCode};
+use jazz::e2ee::SpaceAddress as DbSpaceAddress;
+use jazz::ids::RowUuid;
+use jazz::query::{OrderDirection, col, eq, lit};
+use jazz::tools::OpenTransactionId;
+use jazz_e2ee::protocol::ProtocolError;
+use jazz_e2ee::protocol::error::RefusalCode;
+use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery};
+use jazz_e2ee::protocol::space::chain::SpaceChain;
+use jazz_e2ee::protocol::space::compact::{
+    NarrowCompaction, compactable_narrow, narrow_compaction_epochs,
+};
+use jazz_e2ee::protocol::space::members::{DELIVERY_BATCH, DeliveryChain, ReplayedSpaceChain};
+use jazz_e2ee::protocol::space::{AccountDirectory, SpaceLedger};
+use jazz_e2ee::protocol::{Accepted, Position};
+
+use super::{ATTEMPTS, Replayed, epoch_deliveries_query, offline, protocol_address, space_query};
+use crate::account::rows::{self, account_id_cell};
+use crate::client::E2eeClient;
+use crate::error::ClientError;
+use crate::state::{Report, db_address};
+
+/// Deliveries one compaction transaction deletes at most: a rotation's
+/// delivery batch, so a rotation of 1,000 members adds ten transactions.
+const COMPACTION_BATCH: usize = DELIVERY_BATCH;
+
+/// Transactions one compaction runs at most, a bound that stops a
+/// misbehaving server from keeping it busy forever.
+const MAX_COMPACTION_BATCHES: usize = 100;
+
+/// What [`E2eeClient::compact`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compaction {
+    /// Deliveries deleted.
+    pub deleted: usize,
+    /// `true` when nothing the rule allows was left to delete; `false` when
+    /// the call stopped at its bound and another call can delete more.
+    pub complete: bool,
+}
+
+/// Which versions a compaction looks at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The version the current successor replaced, when this account wrote
+    /// that successor: the author's step.
+    Replaced,
+    /// Every superseded version, oldest first.
+    All,
+}
+
+/// Whether this account wrote the current version's successor, an ordinary
+/// rotation, so the author's step has a replaced version to compact.
+fn replaced_by(chain: &SpaceChain, account_id: &str) -> bool {
+    let Ok(current) = chain.current_depth() else {
+        return false;
+    };
+    let Some(successor) = chain.versions[current].successor.as_ref() else {
+        return false;
+    };
+    successor.row.author_account_id == account_id
+        && successor.row.history_epoch_id == chain.versions[current - 1].epoch_id
+}
+
+impl E2eeClient {
+    /// Deletes the deliveries of `space`'s superseded versions that the
+    /// compaction rule allows, oldest version first, in serializable
+    /// transactions of at most 100 deletes, up to a bound per call. Any
+    /// member may call it: it clears spaces that existed before compaction
+    /// and versions whose rotation's author never finished. Deliveries of
+    /// the current version, of a version a recovery rotation follows or
+    /// skipped, and of a member that holds nothing newer are kept.
+    ///
+    /// A space whose chain needs a capability this client lacks is left as
+    /// it is. A refusal by the authority is returned; it also stops the
+    /// automatic compaction of the space after rotations while the client
+    /// runs. Needs the authority.
+    pub async fn compact(
+        &self,
+        db: &Db,
+        space: &DbSpaceAddress,
+    ) -> Result<Compaction, ClientError> {
+        self.ensure_open()?;
+        self.compact_with(db, &protocol_address(space)?, Target::All)
+            .await
+    }
+
+    /// The author's step after a delivery pass over `space` that ended with
+    /// nothing left to deliver; `chain` is the pass's last verified chain.
+    /// Only the account that wrote the current version's successor acts. A
+    /// failure is reported and leaves the pass's outcome alone: the next
+    /// pass tries again, unless the authority refused.
+    pub(super) async fn compact_after_pass(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        chain: Option<&DeliveryChain<'_>>,
+    ) {
+        let Some(chain) = chain else {
+            return;
+        };
+        if !replaced_by(&chain.verified(), &self.shared.account_id)
+            || self.shared.keys.borrow().compaction_refused.contains(space)
+        {
+            return;
+        }
+        if let Err(error) = self.compact_with(db, space, Target::Replaced).await {
+            self.shared.flush(vec![Report::CompactionFailed {
+                space: db_address(space),
+                reason: error.to_string(),
+            }]);
+        }
+    }
+
+    /// The author's step for `space` after a rotation by this device whose
+    /// deliveries are all sent, when no pass ran it: the step itself reads
+    /// whether this account wrote the current successor. Failures are
+    /// handled as after a pass.
+    pub(super) async fn compact_after_rotation(&self, db: &Db, space: &SpaceAddress) {
+        if self.shared.keys.borrow().compaction_refused.contains(space) {
+            return;
+        }
+        if let Err(error) = self.compact_with(db, space, Target::Replaced).await {
+            self.shared.flush(vec![Report::CompactionFailed {
+                space: db_address(space),
+                reason: error.to_string(),
+            }]);
+        }
+    }
+
+    async fn compact_with(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        target: Target,
+    ) -> Result<Compaction, ClientError> {
+        if !self.shared.keys.borrow().online {
+            return Err(offline());
+        }
+        let mut deleted = 0;
+        for _ in 0..MAX_COMPACTION_BATCHES {
+            let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.compact_step(db, tx, space, target).await
+            })
+            .await;
+            match outcome {
+                Ok(0) => {
+                    return Ok(Compaction {
+                        deleted,
+                        complete: true,
+                    });
+                }
+                Ok(count) => deleted += count,
+                // Any rejection but a conflict is a refusal: an older
+                // authority refuses these deletes without a reason.
+                Err(ClientError::Database(error))
+                    if error.code == ErrorCode::WriteRejected && !error.is_conflict() =>
+                {
+                    self.shared
+                        .keys
+                        .borrow_mut()
+                        .compaction_refused
+                        .insert(space.clone());
+                    return Err(ClientError::Database(error));
+                }
+                Err(error) => return Err(self.forget_account_on(error)),
+            }
+        }
+        Ok(Compaction {
+            deleted,
+            complete: false,
+        })
+    }
+
+    /// One compaction transaction: reads the space at one cut, finds the
+    /// first version of `target` with deliveries the rule allows deleting,
+    /// and deletes at most [`COMPACTION_BATCH`] of them. How many it
+    /// deleted; zero when nothing is left.
+    async fn compact_step(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        address: &SpaceAddress,
+        target: Target,
+    ) -> Result<usize, ClientError> {
+        let skipped = Cell::new(0);
+        // Member rows this client cannot decode (a newer client's): an
+        // account that seems to have no member row may still have one.
+        let skipped_members = Cell::new(0);
+        let own = self.shared.account_id.clone();
+        let (roots, through) = self
+            .read_rows(db, tx, &skipped, space_query(rows::SPACE_ROOTS, address)?)
+            .await?;
+        let ((successors, _), (members, _)) = futures::try_join!(
+            self.read_rows(
+                db,
+                tx,
+                &skipped,
+                space_query(rows::SPACE_SUCCESSORS, address)?
+            ),
+            self.read_rows(
+                db,
+                tx,
+                &skipped_members,
+                space_query(rows::SPACE_MEMBERS, address)?
+            ),
+        )?;
+        let mut whole = SpaceLedger::whole_space(address.clone(), Position(through));
+        whole.roots = roots;
+        whole.successors = successors;
+        whole.members = members;
+        // First the histories the chain needs: its own, the root's creator
+        // and the successors' authors.
+        let mut named = BTreeSet::from([own.clone()]);
+        named.extend(
+            whole
+                .roots
+                .iter()
+                .map(|row| row.row.creator_account_id.clone()),
+        );
+        named.extend(
+            whole
+                .successors
+                .iter()
+                .map(|row| row.row.author_account_id.clone()),
+        );
+        let account_skipped = Cell::new(0);
+        let mut accounts = self
+            .read_public_many(
+                db,
+                tx,
+                &account_skipped,
+                &named.iter().cloned().collect::<Vec<_>>(),
+            )
+            .await?;
+        let chain = {
+            let directory = AccountDirectory::new(
+                &accounts,
+                &self.shared.domain,
+                &self.shared.registry,
+                whole.through,
+            )?;
+            self.space_floors(&accounts, &directory).await?;
+            ReplayedSpaceChain::replay(&whole, &directory)?
+        };
+        // Past a successor this client cannot evaluate the current version
+        // is unknown: the space is left as it is.
+        let Some(chain) = chain.filter(|chain| chain.unresolved.is_none()) else {
+            return Ok(0);
+        };
+        // Each epoch's deliveries, read once per transaction.
+        let mut read: BTreeMap<String, Vec<Accepted<SpaceDelivery>>> = BTreeMap::new();
+        if target == Target::Replaced {
+            // The author's step reads nothing more unless this account wrote
+            // the current successor and the replaced version has deliveries
+            // left: one indexed read once it is done.
+            if !replaced_by(&chain, &own) {
+                return Ok(0);
+            }
+            let replaced = &chain.versions[chain.current_depth()? - 1].epoch_id;
+            let query = epoch_deliveries_query(address, replaced, None)?;
+            let (found, _) = self.read_rows(db, tx, &skipped, query).await?;
+            if found.is_empty() {
+                return Ok(0);
+            }
+            read.insert(replaced.clone(), found);
+        }
+        // Then every member's history, which the rule reads to decide
+        // whether a recipient holds a newer version.
+        let others: Vec<_> = whole
+            .member_accounts()
+            .into_iter()
+            .filter(|account| !named.contains(account))
+            .collect();
+        if !others.is_empty() {
+            accounts.extend(
+                self.read_public_many(db, tx, &account_skipped, &others)
+                    .await?,
+            );
+        }
+        // This device's keys, from its own envelopes: the successors it
+        // wrote and its deliveries of every version, in one indexed read.
+        let mut mine = SpaceLedger::one_account(address.clone(), whole.through, &own);
+        mine.roots.clone_from(&whole.roots);
+        mine.successors.clone_from(&whole.successors);
+        mine.members = whole
+            .members
+            .iter()
+            .filter(|member| member.row.account_id == own)
+            .cloned()
+            .collect();
+        let query = space_query(rows::SPACE_DELIVERIES, address)?
+            .filter(eq(col("recipientAccountId"), lit(account_id_cell(&own)?)))
+            .order_by("keyEpochId", OrderDirection::Asc);
+        (mine.deliveries, _) = self
+            .read_rows::<SpaceDelivery>(db, tx, &skipped, query)
+            .await?;
+        let (
+            Replayed {
+                chain,
+                member,
+                acquisition,
+                ..
+            },
+            directory,
+        ) = self
+            .replay_space(&mut Some(chain), &mut None, &mine, &accounts)
+            .await?;
+        if !member {
+            return match target {
+                Target::All => Err(ProtocolError::Refused(RefusalCode::NotAMember).into()),
+                Target::Replaced => Ok(0),
+            };
+        }
+        let (Some(chain), Some(acquisition)) = (chain, acquisition) else {
+            return Ok(0);
+        };
+        let keys = &acquisition.keys;
+        let current = chain.current_depth()?;
+        let depths = match target {
+            Target::Replaced => current - 1..current,
+            Target::All => 0..current,
+        };
+        for depth in depths {
+            let epochs = narrow_compaction_epochs(&chain, keys, depth)?;
+            if epochs.len() < 2 {
+                // Kept whole: the current, a skipped or a recovery-followed
+                // version, or one whose link this device has not verified.
+                continue;
+            }
+            let epoch = &chain.versions[depth].epoch_id;
+            // The version first: one with no deliveries left needs no more
+            // reads. Then the next version.
+            for epoch_id in std::iter::once(epoch).chain(epochs.iter()) {
+                if !read.contains_key(epoch_id) {
+                    let query = epoch_deliveries_query(address, epoch_id, None)?;
+                    let (found, _) = self.read_rows(db, tx, &skipped, query).await?;
+                    read.insert(epoch_id.clone(), found);
+                }
+                if epoch_id == epoch && read[epoch_id].is_empty() {
+                    break;
+                }
+            }
+            if read[epoch].is_empty() {
+                continue;
+            }
+            let mut first = whole.clone();
+            first.deliveries = epochs
+                .iter()
+                .flat_map(|epoch_id| read[epoch_id].iter().cloned())
+                .collect();
+            let first = first.for_epochs(epochs);
+            let found = match compactable_narrow(&chain, &first, &[], &directory, keys, depth)? {
+                NarrowCompaction::Decided(found) => found,
+                NarrowCompaction::Further(further) => {
+                    // Members the next version leaves waiting: each one's
+                    // own deliveries of the space, in one indexed read per
+                    // member.
+                    let mut reads = Vec::with_capacity(further.accounts.len());
+                    for account in &further.accounts {
+                        let query = space_query(rows::SPACE_DELIVERIES, address)?.filter(eq(
+                            col("recipientAccountId"),
+                            lit(account_id_cell(account)?),
+                        ));
+                        let mut ledger =
+                            SpaceLedger::one_account(address.clone(), whole.through, account);
+                        (ledger.deliveries, _) = self
+                            .read_rows::<SpaceDelivery>(db, tx, &skipped, query)
+                            .await?;
+                        reads.push(ledger.for_epochs(further.epochs.clone()));
+                    }
+                    match compactable_narrow(&chain, &first, &reads, &directory, keys, depth)? {
+                        NarrowCompaction::Decided(found) => found,
+                        NarrowCompaction::Further(_) => {
+                            return Err(ProtocolError::InconsistentEvidence.into());
+                        }
+                    }
+                }
+            };
+            let mut deletable = found.deletable;
+            if skipped_members.get() > 0 {
+                // Only a recipient's newer envelope counts then, never the
+                // absence of its member row.
+                let members = whole.member_accounts();
+                deletable.retain(|delivery| members.contains(&delivery.recipient_account_id));
+            }
+            if deletable.is_empty() {
+                continue;
+            }
+            let batch = &deletable[..deletable.len().min(COMPACTION_BATCH)];
+            for delivery in batch {
+                let row = uuid::Uuid::parse_str(&delivery.delivery_id).map_err(|_| {
+                    ProtocolError::InvalidRecord("a delivery ID that is not a UUID")
+                })?;
+                db.tx_ref(tx)
+                    .delete(
+                        rows::SPACE_DELIVERIES,
+                        RowUuid(row),
+                        DeleteOptions::default(),
+                    )
+                    .await?;
+            }
+            self.publish(db, tx).await?;
+            return Ok(batch.len());
+        }
+        Ok(0)
+    }
+}

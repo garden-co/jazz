@@ -190,6 +190,8 @@ db.encryption.onReport((report) => {
     console.warn("key not rotated", report.space, report.reason);
   if (report.type === "delivery-failed")
     console.warn("key delivery failed", report.space, report.reason);
+  if (report.type === "compaction-failed")
+    console.warn("old key deliveries not removed", report.space, report.reason);
 });
 ```
 
@@ -202,3 +204,28 @@ displaces the oldest, Jazz can report the evicted conflict again. See the
 [conflicting account key test](https://github.com/garden-co/jazz/blob/5a4121130c/crates/jazz-e2ee-client/tests/accounts.rs#L110).
 
 The backend holds no encryption keys. Use a device client to rotate keys or manage devices and recovery.
+
+## Old key deliveries
+
+Each rotation sends the new key to every member. The new key also opens the older versions, so
+Jazz deletes the older deliveries. This is called compaction.
+
+After a rotation, once the new key is delivered, the account that rotated deletes the deliveries
+of the key it replaced. If it goes offline first, it finishes on a later delivery pass. If this
+fails, `onReport` receives `compaction-failed`.
+
+For spaces rotated before your app had compaction, or when the account that rotated never comes
+back, any member can call `compact` from TypeScript. One call does a limited amount of work, so
+repeat it until `complete` is `true`:
+
+```ts
+let complete = false;
+while (!complete) {
+  ({ complete } = await db.encryption.keys.compact(space));
+}
+```
+
+The server never lets anyone delete a current member's newest delivery. Deliveries of a version a
+recovery rotation skipped are kept. The server can't check that a newer delivery opens, so a
+malicious member can leave someone waiting for a key until the next rotation. Deleted deliveries are
+removed from the server after 30 days (`JAZZ_PURGE_HORIZON_MS`).
