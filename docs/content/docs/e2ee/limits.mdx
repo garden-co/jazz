@@ -64,6 +64,11 @@ languageTabs: backend
 - **Keys follow members.** A member's device gets a key from another member's device; if no member
   device that holds it is online, a new member waits, and a write waits ten seconds before it fails
   `key-pending`.
+- **An older client may need a connection to read older rows.** A device stores the newest key of a
+  space and works out the earlier keys from it when it opens its store. A client on an earlier
+  jazz-tools release that opens the same store, such as a tab still running the previous build of
+  your app, may hold only the newest key. Offline, it can't read rows written before the space's
+  last rotation. It gets the earlier keys back once it is online.
 - **Removing a member** stops later reads through permissions and a rotation; it cannot take back what
   the member could already read.
 - **Writes can still use the old key after a removal.** A device that's connected and watching
