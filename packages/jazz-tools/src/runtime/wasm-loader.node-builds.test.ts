@@ -4,7 +4,6 @@
 import { describe, expect, it } from "vitest";
 import { EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS } from "./native-artifact-fingerprints.js";
 import { loadWasmModule } from "./wasm-loader.js";
-import { plainWasmGlue } from "./wasm-glue-plain.js";
 
 describe("Node loads either WASM build", () => {
   it("loads the full build with the encryption runtime", async () => {
@@ -15,7 +14,7 @@ describe("Node loads either WASM build", () => {
   });
 
   it("loads the plain build without it", async () => {
-    const plain = await loadWasmModule(undefined, plainWasmGlue);
+    const plain = await loadWasmModule(undefined, "plain");
     expect(plain.nativeArtifactFingerprint()).toBe(EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS.wasmPlain);
     expect(EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS.wasmPlain).not.toBe(
       EXPECTED_NATIVE_ARTIFACT_FINGERPRINTS.wasm,

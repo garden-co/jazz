@@ -7,7 +7,7 @@ import { assertNativeArtifactCompatibility } from "./native-artifact-compatibili
 import { installJsonSchemaValidator } from "./json-schema-validator.js";
 import { browserRuntimeModuleUrl, bundledWasmUrl } from "./browser-worker-assets.js";
 import { isMetroBundle, METRO_SETUP_ERROR } from "./metro-setup-error.js";
-import { namesOwnWasm, type WasmVariant } from "./wasm-variant.js";
+import type { WasmVariant } from "./wasm-variant.js";
 
 /** WASM-only loader, deliberately outside the shared client implementation. */
 export type WasmModule = typeof import("jazz-wasm");
@@ -30,15 +30,12 @@ const nodePackagedWasm = {
 } as const;
 
 /**
- * One build's wasm-bindgen glue. Each glue is a literal import, so bundlers
- * ship its binary beside it; the browser fetches only the one it imports.
+ * Each build's wasm-bindgen glue. Two literal imports, so bundlers see both
+ * and ship each binary beside its glue; a page fetches only the one it loads.
  */
-export interface WasmGlue {
-  variant: WasmVariant;
-  import(): Promise<unknown>;
+function importWasmGlue(variant: WasmVariant): Promise<unknown> {
+  return variant === "plain" ? import("jazz-wasm/plain") : import("jazz-wasm");
 }
-
-const fullWasmGlue: WasmGlue = { variant: "full", import: () => import("jazz-wasm") };
 
 async function tryLoadNodePackagedWasmBinary(variant: WasmVariant): Promise<Uint8Array | null> {
   const moduleBuiltin = process.getBuiltinModule?.("module");
@@ -72,14 +69,14 @@ const initializedWasmUrls = new Map<WasmVariant, string>();
 
 /**
  * Load and initialize the browser/Node WASM runtime: the full build, or the
- * one `glue` names (`plainWasmGlue`, without end-to-end encryption, when
- * `wasmVariantFor` picks it).
+ * plain one without end-to-end encryption (`wasmVariantFor` picks; a broker
+ * worker loads the one its sources name).
  */
 export function loadWasmModule(
   runtime?: RuntimeSourcesConfig,
-  glue: WasmGlue = fullWasmGlue,
+  variant: WasmVariant = runtime?.wasmVariant === "plain" ? "plain" : "full",
 ): Promise<WasmModule> {
-  const initialization = wasmInitializationTail.then(() => initializeWasmModule(runtime, glue));
+  const initialization = wasmInitializationTail.then(() => initializeWasmModule(runtime, variant));
   wasmInitializationTail = initialization.then(
     () => undefined,
     () => undefined,
@@ -89,16 +86,16 @@ export function loadWasmModule(
 
 async function initializeWasmModule(
   runtime: RuntimeSourcesConfig | undefined,
-  glue: WasmGlue,
+  variant: WasmVariant,
 ): Promise<WasmModule> {
-  const { variant } = glue;
-  // The sources an app names are the full build's binary: plain glue would
-  // instantiate it against the wrong imports.
-  if (variant === "plain" && namesOwnWasm(runtime))
+  // The binary an app names is the full build's: plain glue would instantiate
+  // it against the wrong imports. (A `wasmUrl` reaching a plain load is the
+  // bundler's URL for the plain binary, which a page hands its worker.)
+  if (variant === "plain" && (runtime?.wasmModule || runtime?.wasmSource || runtime?.baseUrl))
     throw new Error(
-      "The plain WASM build cannot load a binary the app names (wasmUrl, baseUrl, wasmSource or wasmModule); those load the full build",
+      "The plain WASM build cannot load a binary the app names (baseUrl, wasmSource or wasmModule); those load the full build",
     );
-  const wasmModule: any = await glue.import();
+  const wasmModule: any = await importWasmGlue(variant);
   const syncInitInput = resolveRuntimeConfigSyncInitInput(runtime);
   if (syncInitInput) {
     wasmModule.initSync(syncInitInput);
@@ -121,22 +118,33 @@ async function initializeWasmModule(
     // A bundler that does not follow wasm-bindgen's own reference to the
     // binary (Metro) names its URL for it instead.
     const wasmUrl =
-      typeof location !== "undefined"
-        ? (resolveRuntimeConfigWasmUrl(browserRuntimeModuleUrl, location.href, runtime) ??
-          bundledWasmUrl())
-        : null;
-    // Those URLs name the full build's file; the plain build is only chosen
-    // where the bundler resolves the glue's own URL.
-    if (wasmUrl && variant === "plain")
-      throw new Error(
-        `The plain WASM build cannot load ${wasmUrl}: this host ships only the full build's binary`,
-      );
+      typeof location !== "undefined" ? browserWasmUrl(runtime, variant, location.href) : null;
     if (wasmUrl) await initializeWasmFromUrl(wasmModule, wasmUrl, variant);
     else if (typeof location !== "undefined" && isMetroBundle()) throw new Error(METRO_SETUP_ERROR);
     else await wasmModule.default();
   }
 
   return readyWasmModule(wasmModule, variant);
+}
+
+/**
+ * The URL a browser loads `variant`'s binary from when the glue's own URL is
+ * not followed: the one the app or page names, one derived for a page served
+ * from `file:` (the full build's file: such hosts get the full build), or the
+ * bundler's (Metro). Null lets wasm-bindgen use the bundler-resolved URL.
+ */
+function browserWasmUrl(
+  runtime: RuntimeSourcesConfig | undefined,
+  variant: WasmVariant,
+  locationHref: string,
+): string | null {
+  const resolved = resolveRuntimeConfigWasmUrl(browserRuntimeModuleUrl, locationHref, runtime);
+  if (variant === "full" || runtime?.wasmUrl) return resolved ?? bundledWasmUrl(variant);
+  if (resolved)
+    throw new Error(
+      `The plain WASM build cannot load ${resolved}: this host ships only the full build's binary`,
+    );
+  return bundledWasmUrl("plain");
 }
 
 function readyWasmModule(wasmModule: any, variant: WasmVariant): WasmModule {

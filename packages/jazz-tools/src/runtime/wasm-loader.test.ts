@@ -18,7 +18,6 @@ vi.mock("./native-artifact-compatibility.js", () => ({
 const wasmBinary = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
 const runtime = { baseUrl: "/assets/jazz/", wasmVersion: "test-build" };
 let loadWasmModule: typeof import("./wasm-loader.js").loadWasmModule;
-let plainWasmGlue: typeof import("./wasm-glue-plain.js").plainWasmGlue;
 let fetchWasm: ReturnType<typeof vi.fn<typeof fetch>>;
 
 beforeEach(async () => {
@@ -28,7 +27,6 @@ beforeEach(async () => {
   assertCompatible.mockReset();
   setJsonSchemaValidator.mockReset();
   ({ loadWasmModule } = await import("./wasm-loader.js"));
-  ({ plainWasmGlue } = await import("./wasm-glue-plain.js"));
   vi.stubGlobal("process", { ...process, versions: {} });
   vi.stubGlobal("location", { href: "https://example.com/app/" });
   fetchWasm = vi.fn<typeof fetch>().mockImplementation(async () => new Response(wasmBinary));
@@ -152,7 +150,7 @@ describe("browser WASM streaming compilation", () => {
 
 describe("the plain build", () => {
   it("loads only the plain glue, through the bundler's own URL, and checks its own fingerprint", async () => {
-    const plain = await loadWasmModule(undefined, plainWasmGlue);
+    const plain = await loadWasmModule(undefined, "plain");
     expect(initializePlain).toHaveBeenCalledTimes(1);
     expect(initializePlain).toHaveBeenCalledWith();
     expect(initialize).not.toHaveBeenCalled();
@@ -165,14 +163,24 @@ describe("the plain build", () => {
     expect(assertCompatible).toHaveBeenLastCalledWith(full, "WASM", expect.any(Array));
   });
 
+  it("loads the build a broker worker's sources name", async () => {
+    await loadWasmModule({ wasmVariant: "plain" });
+    expect(initializePlain).toHaveBeenCalledTimes(1);
+    expect(initialize).not.toHaveBeenCalled();
+    expect(assertCompatible).toHaveBeenLastCalledWith(
+      expect.anything(),
+      "plain WASM",
+      expect.any(Array),
+    );
+  });
+
   it("refuses a binary the app names, which is the full build's", async () => {
     for (const named of [
       runtime,
-      { wasmUrl: "/assets/jazz_wasm_bg.wasm" },
       { wasmSource: wasmBinary },
       { wasmModule: {} as WebAssembly.Module },
     ])
-      await expect(loadWasmModule(named, plainWasmGlue)).rejects.toThrow(
+      await expect(loadWasmModule(named, "plain")).rejects.toThrow(
         /plain WASM build cannot load a binary the app names/,
       );
     expect(initializePlain).not.toHaveBeenCalled();
@@ -181,9 +189,39 @@ describe("the plain build", () => {
 
   it("refuses a host that ships only the full build's binary", async () => {
     vi.stubGlobal("location", { href: "file:///srv/app/index.html" });
-    await expect(loadWasmModule(undefined, plainWasmGlue)).rejects.toThrow(
+    await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
       /plain WASM build cannot load file:\/\/\/jazz_wasm_bg.wasm/,
     );
     expect(initializePlain).not.toHaveBeenCalled();
+  });
+});
+
+describe("the plain build under a bundler that names its binary (Metro)", () => {
+  it("loads the plain binary's URL in a page, and the one the page hands its worker", async () => {
+    vi.resetModules();
+    vi.doMock("./browser-worker-assets.js", () => ({
+      browserRuntimeModuleUrl: () => "https://example.com/app/",
+      bundledWasmUrl: (variant: string) =>
+        `https://example.com/assets/${variant === "plain" ? "jazz_wasm_plain_bg" : "jazz_wasm_bg"}.abc.wasm`,
+    }));
+    try {
+      const { loadWasmModule } = await import("./wasm-loader.js");
+      await loadWasmModule(undefined, "plain");
+      expect(fetchWasm).toHaveBeenLastCalledWith(
+        "https://example.com/assets/jazz_wasm_plain_bg.abc.wasm",
+      );
+      expect(initializePlain).toHaveBeenCalledTimes(1);
+      // A worker chunk gets the URL from its page as `wasmUrl`.
+      await loadWasmModule(
+        { wasmUrl: "https://example.com/assets/jazz_wasm_plain_bg.def.wasm", wasmVariant: "plain" },
+        "plain",
+      );
+      expect(fetchWasm).toHaveBeenLastCalledWith(
+        "https://example.com/assets/jazz_wasm_plain_bg.def.wasm",
+      );
+      expect(initialize).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("./browser-worker-assets.js");
+    }
   });
 });

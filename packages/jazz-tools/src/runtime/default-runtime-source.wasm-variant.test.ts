@@ -16,7 +16,7 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
-async function loadedGlue(config: Partial<DbConfig>) {
+async function loadedVariant(config: Partial<DbConfig>) {
   const { DefaultRuntimeSource } = await import("./default-runtime-source.js");
   await new DefaultRuntimeSource()
     .load({ appId: "variant-app", accountId: "alice", ...config } as DbConfig)
@@ -29,24 +29,23 @@ async function loadedGlue(config: Partial<DbConfig>) {
 
 describe("DefaultRuntimeSource picks the WASM build", () => {
   it("loads the plain build for an app that declares no encryption", async () => {
-    const { plainWasmGlue } = await import("./wasm-glue-plain.js");
-    expect(await loadedGlue({ encryption: { app: plainApp } as DbConfig["encryption"] })).toBe(
-      plainWasmGlue,
+    expect(await loadedVariant({ encryption: { app: plainApp } as DbConfig["encryption"] })).toBe(
+      "plain",
     );
   });
 
   it("loads the full build for an app that declares encryption", async () => {
     expect(
-      await loadedGlue({ encryption: { app: encryptedApp } as DbConfig["encryption"] }),
-    ).toBeUndefined();
+      await loadedVariant({ encryption: { app: encryptedApp } as DbConfig["encryption"] }),
+    ).toBe("full");
   });
 
   it("loads the full build for an app that names its own binary", async () => {
     expect(
-      await loadedGlue({
+      await loadedVariant({
         encryption: { app: plainApp } as DbConfig["encryption"],
         runtimeSources: { baseUrl: "/assets/" },
       }),
-    ).toBeUndefined();
+    ).toBe("full");
   });
 });

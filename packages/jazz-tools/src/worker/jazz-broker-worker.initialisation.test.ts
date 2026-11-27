@@ -2109,6 +2109,27 @@ describe("broker worker context initialization", () => {
     expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses, by name, a request for the other WASM build than the one its realm loaded", async () => {
+    const plainOptions = {
+      ...options("plain-build"),
+      runtimeSources: { wasmVariant: "plain" as const },
+    };
+    const fullOptions = { ...options("full-build"), runtimeSources: {} };
+
+    expect((await connect(plainOptions, "plain-tab")).outcome).toEqual({ type: "runtime-ready" });
+    // The worker loads the build its sources name.
+    expect(mocks.loadWasmModule).toHaveBeenCalledWith(plainOptions.runtimeSources);
+    expect((await connect(fullOptions, "full-tab")).outcome).toMatchObject({
+      type: "runtime-error",
+      error: {
+        name: "Error",
+        message:
+          "this SharedWorker runs the plain WASM build, not the full one; start a worker scoped to the full build",
+      },
+    });
+    expect(mocks.loadWasmModule).toHaveBeenCalledTimes(1);
+  });
+
   it("never aliases distinct supplied WASM byte arrays to the first worker realm", async () => {
     const firstOptions = {
       ...options("first-source"),

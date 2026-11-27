@@ -2,7 +2,7 @@ import type { RuntimeSourcesConfig } from "./context.js";
 import type { SchemaSourceInput } from "../schema-source.js";
 import { declaresEncryption } from "../encryption/plain-schema.js";
 import { resolveRuntimeConfigWasmUrl } from "./runtime-config.js";
-import { browserRuntimeModuleUrl, bundledWasmUrl } from "./browser-worker-assets.js";
+import { browserRuntimeModuleUrl } from "./browser-worker-assets.js";
 
 /**
  * Which jazz-wasm build a runtime loads. `full` holds the end-to-end
@@ -16,9 +16,9 @@ export interface WasmVariantHost {
   /** Node, where download size does not matter and suites cover the full build. */
   node: boolean;
   /**
-   * The runtime finds its binary itself, at a URL that names the full build's
-   * file (a page served from `file:`, or Metro, which ships only the binary
-   * beside the worker). Elsewhere the bundler resolves the glue's own URL.
+   * The runtime derives its binary's URL itself, naming the full build's file:
+   * a page served from `file:`, with the binary copied beside it. Elsewhere a
+   * bundler resolves each build's URL (Metro names both).
    */
   locatesOwnWasm: boolean;
 }
@@ -31,16 +31,17 @@ export interface WasmVariantConfig {
 
 /**
  * The build to load: the full one when the app declares encryption, names its
- * own binary (`wasmUrl`, `baseUrl`, `wasmSource`, `wasmModule`: those are the
- * full build's file), runs in Node, or finds its binary itself; otherwise the
- * plain one.
+ * own binary or worker (`wasmUrl`, `baseUrl`, `wasmSource`, `wasmModule`,
+ * `brokerWorkerUrl`: those are the full build's files), runs in Node, or
+ * derives its binary's URL itself; otherwise the plain one. A page's broker worker loads the same build
+ * ({@link workerRuntimeSourcesFor}).
  */
 export function wasmVariantFor(
   config: WasmVariantConfig,
   host: WasmVariantHost = currentWasmVariantHost(),
 ): WasmVariant {
   if (config.encryption && declaresEncryption(config.encryption.app)) return "full";
-  if (namesOwnWasm(config.runtimeSources)) return "full";
+  if (namesOwnWasm(config.runtimeSources) || config.runtimeSources?.brokerWorkerUrl) return "full";
   if (host.node || host.locatesOwnWasm) return "full";
   return "plain";
 }
@@ -55,7 +56,21 @@ export function currentWasmVariantHost(): WasmVariantHost {
   const node = typeof process !== "undefined" && Boolean(process.versions?.node);
   const locatesOwnWasm =
     typeof location !== "undefined" &&
-    (resolveRuntimeConfigWasmUrl(browserRuntimeModuleUrl, location.href) ?? bundledWasmUrl()) !==
-      null;
+    resolveRuntimeConfigWasmUrl(browserRuntimeModuleUrl, location.href) !== null;
   return { node, locatesOwnWasm };
+}
+
+/**
+ * The runtime sources a page hands its broker worker (both the foreground
+ * lease and the runtime connection, and a store delete): the app's, naming
+ * the plain build when the page loads it. The build is part of the worker
+ * realm's name, so the page and its worker load the same build.
+ */
+export function workerRuntimeSourcesFor(
+  config: WasmVariantConfig,
+  host?: WasmVariantHost,
+): RuntimeSourcesConfig | undefined {
+  return wasmVariantFor(config, host) === "plain"
+    ? { ...config.runtimeSources, wasmVariant: "plain" }
+    : config.runtimeSources;
 }

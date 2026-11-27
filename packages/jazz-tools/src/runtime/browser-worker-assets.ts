@@ -23,11 +23,12 @@ export function bundledBrowserWorkerUrl(): string {
 }
 
 /**
- * URL of the WASM binary, for a bundler that cannot follow wasm-bindgen's own
+ * URL of a WASM build's binary (the full one, or the plain one without
+ * end-to-end encryption), for a bundler that cannot follow wasm-bindgen's own
  * `new URL("jazz_wasm_bg.wasm", import.meta.url)`. These bundlers can, so
  * wasm-bindgen keeps resolving the binary itself.
  */
-export function bundledWasmUrl(): string | null {
+export function bundledWasmUrl(_variant: "full" | "plain" = "full"): string | null {
   return null;
 }
 

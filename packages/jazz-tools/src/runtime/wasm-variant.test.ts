@@ -28,14 +28,16 @@ describe("wasmVariantFor", () => {
       { baseUrl: "/assets/" },
       { wasmSource: new Uint8Array([0, 97, 115, 109]) },
       { wasmModule: {} as WebAssembly.Module },
+      // The worker an app serves is the full build's.
+      { brokerWorkerUrl: "/assets/jazz-broker-worker.js", wasmVersion: "v1" },
     ])
       expect(wasmVariantFor({ encryption: { app: plainApp }, runtimeSources }, bundledPage)).toBe(
         "full",
       );
-    // Asset options that do not name the binary leave the choice to the schema.
+    // Asset options that name neither leave the choice to the schema.
     expect(
       wasmVariantFor(
-        { encryption: { app: plainApp }, runtimeSources: { brokerWorkerUrl: "/worker.js" } },
+        { encryption: { app: plainApp }, runtimeSources: { wasmVersion: "v1" } },
         bundledPage,
       ),
     ).toBe("plain");

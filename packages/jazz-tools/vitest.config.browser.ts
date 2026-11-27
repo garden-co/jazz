@@ -138,6 +138,7 @@ const jazzWasmPlainTestEntry = sealedPlainDir
   : resolve(__dirname, "../../crates/jazz-wasm/plain/pkg/jazz_wasm_plain.js");
 const workerFaultBundle = createWorkerFaultBundleFixture(
   sealedWasmPackage ?? correctnessSnapshot?.wasmPackage,
+  sealedPlainDir,
 );
 
 export default defineConfig({
