@@ -337,6 +337,33 @@ fn a_write_builds_no_creator_index_and_each_tick_builds_one() {
     }
 }
 
+/// SQLite's plan for alice's creator-policy read seeks the creator index on
+/// an in-memory store too: the storage `Db::open` gives, which is managed
+/// SQL (as a Durable Object's) under `managed-storage-emulation`, and runs
+/// with Durable Object SQLite's limits under `durable-object-limits`.
+#[test]
+fn a_creator_policy_read_plan_seeks_the_creator_index_in_memory() {
+    let alice = person(0);
+    let db = block_on(Db::open(DbConfig::new(
+        compile_schema(&notes(true)),
+        DbIdentity {
+            node: NodeUuid::from_bytes([7; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    fill(&db, "notes", 20, &alice);
+    let prepared = db.prepare_query(&Query::from("notes")).unwrap();
+    let (_, plan) = block_on(db.explain_query_plan(&prepared, Some(alice))).unwrap();
+    assert!(!plan.contains(&creator_index("notes")), "{plan}");
+    tick_until_indexed(&db, 1);
+    let (sql, plan) = block_on(db.explain_query_plan(&prepared, Some(alice))).unwrap();
+    assert!(plan.contains(&creator_index("notes")), "{plan}\nSQL {sql}");
+    assert!(!plan.contains("SCAN notes"), "{plan}\nSQL {sql}");
+    let read = block_on(db.all_for_identity(&prepared, ReadOpts::default(), alice)).unwrap();
+    assert_eq!(read.len(), 2);
+}
+
 /// A deploy that only adds a creator policy (a new permissions bundle for
 /// the same schema), or the admission of a version that adds one, builds
 /// no index as it is applied: a client applies both as it syncs, so a
