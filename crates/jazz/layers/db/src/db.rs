@@ -2064,6 +2064,7 @@ impl Db {
                 seq_scans: RefCell::new(recovered.scanned),
                 seq_uncovered: Cell::new(seq_uncovered),
                 creator_missing: RefCell::default(),
+                creator_armed: Cell::new(false),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2196,8 +2197,8 @@ impl Db {
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
             // An open only reads an existing store's file, so its missing
-            // creator indexes wait for its first write; a fresh store is
-            // being created, and gets them now.
+            // creator indexes wait for ticks after its first write; a fresh
+            // store is being created, and gets them now.
             inner.refresh_creator_indexes().await?;
             if fresh {
                 inner.build_creator_indexes().await?;
@@ -2573,6 +2574,10 @@ impl Db {
             };
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
+                .await?;
+            self.inner
+                .without_overlay()
+                .build_next_creator_index()
                 .await?;
         }
         self.pump_chunk_store().await
@@ -4651,9 +4656,10 @@ impl Store {
     /// opened, read and ticked but never written keeps its file. Missing a
     /// write path only costs a scan at the next open, never a wrong seq:
     /// an uncovered table is always scanned. The same scopes build the
-    /// creator indexes the store lacks ([`Store::build_creator_indexes`]).
+    /// They also let later ticks build the creator indexes the store lacks
+    /// ([`Store::build_next_creator_index`]); the write itself builds none.
     pub(crate) async fn cover_commit_seq(&self) -> Result<(), Error> {
-        self.build_creator_indexes().await?;
+        self.creator_armed.set(true);
         if !self.seq_uncovered.get() {
             return Ok(());
         }
@@ -4753,12 +4759,12 @@ impl Store {
     }
 
     /// Build the creator-code indexes the store lacks, in a scope of its
-    /// own. The scopes of the store's own writes and of the authority's
-    /// accepted uploads call this first, through
-    /// [`Store::cover_commit_seq`]; an open never does, so a store this build opens but never writes keeps
-    /// its file. Until a table has its index, its creator checks read the
-    /// same rows and scan. A scope that rolls back takes the index with it;
-    /// the next open finds it missing again.
+    /// own: a store's creation and an admission or deploy, whose scopes
+    /// write the file anyway, call this. An existing store's missing
+    /// indexes are built by its ticks instead ([`Store::build_next_creator_index`]).
+    /// Until a table has its index, its creator checks read the same rows
+    /// and scan. A scope that rolls back takes the index with it; the next
+    /// open finds it missing again.
     pub(crate) async fn build_creator_indexes(&self) -> Result<(), Error> {
         if self.creator_missing.borrow().is_empty() {
             return Ok(());
@@ -4768,6 +4774,33 @@ impl Store {
             self.build_creator_indexes_now().await
         })
         .await
+    }
+
+    /// Build one missing creator-code index, in a scope of its own, once
+    /// the store has been written since it opened: each tick builds at
+    /// most one table's, so the build stalls no write and an index on a
+    /// large table holds up the writer for one table at a time. An open
+    /// and a store that is opened, read and ticked but never written keep
+    /// the file. A failed build leaves the index missing, for the next tick.
+    async fn build_next_creator_index(&self) -> Result<(), Error> {
+        if !self.creator_armed.get() {
+            return Ok(());
+        }
+        let Some((table, ddl)) = self
+            .creator_missing
+            .borrow()
+            .first_key_value()
+            .map(|(table, ddl)| (table.clone(), ddl.clone()))
+        else {
+            return Ok(());
+        };
+        let conn = self.conn.clone();
+        conn.db_scope("jazz_creator_index", async || {
+            execute_script(&self.conn, &ddl).await
+        })
+        .await?;
+        self.creator_missing.borrow_mut().remove(&table);
+        Ok(())
     }
 
     /// [`Store::build_creator_indexes`] inside the caller's scope.
@@ -10648,6 +10681,9 @@ struct Store {
     /// The creator-code indexes the store's policies call for and its file
     /// lacks, by stored table: each one's DDL ([`Store::build_creator_indexes`]).
     creator_missing: RefCell<BTreeMap<String, String>>,
+    /// Whether the store has been written since it opened, so a tick may
+    /// build a missing creator index ([`Store::build_next_creator_index`]).
+    creator_armed: Cell<bool>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests
