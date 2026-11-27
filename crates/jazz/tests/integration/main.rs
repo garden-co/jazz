@@ -41,6 +41,8 @@ mod column_operators;
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../created_by_index.rs"]
+mod created_by_index;
 #[path = "../created_by_seek.rs"]
 mod created_by_seek;
 #[path = "../deferred_durability_acks.rs"]

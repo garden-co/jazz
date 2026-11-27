@@ -2063,6 +2063,7 @@ impl Db {
                 #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 seq_uncovered: Cell::new(seq_uncovered),
+                creator_missing: RefCell::default(),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2194,6 +2195,13 @@ impl Db {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
+            // An open only reads an existing store's file, so its missing
+            // creator indexes wait for its first write; a fresh store is
+            // being created, and gets them now.
+            inner.refresh_creator_indexes().await?;
+            if fresh {
+                inner.build_creator_indexes().await?;
+            }
         }
         Ok(db)
     }
@@ -4076,6 +4084,7 @@ impl Db {
                 inner.admitted(),
                 inner.owner(),
                 inner.owner_version.get(),
+                inner.creator_missing.borrow().clone(),
             )
         };
         let conn = self.inner.without_overlay().conn.clone();
@@ -4085,12 +4094,17 @@ impl Db {
                 for (schema, lenses) in change.admit {
                     self.admit(schema, &lenses).await?;
                 }
-                Ok(())
+                // A permissions revision or bundle may bring a creator
+                // policy without a new version.
+                let inner = self.inner.without_overlay();
+                inner.refresh_creator_indexes().await?;
+                inner.build_creator_indexes().await
             })
             .await;
         if result.is_err() {
             let inner = self.inner.without_overlay();
-            let (physical, names, admitted, owner, owner_version) = saved;
+            let (physical, names, admitted, owner, owner_version, creator_missing) = saved;
+            inner.creator_missing.replace(creator_missing);
             inner.physical.replace(physical);
             inner.names.replace(names);
             inner.admitted.replace(admitted);
@@ -4214,6 +4228,10 @@ impl Db {
             {
                 Rc::make_mut(&mut *inner.admitted.borrow_mut()).push((version, schema));
             }
+            // Admitting writes the file: an index the version's policies
+            // call for is built with it.
+            inner.refresh_creator_indexes().await?;
+            inner.build_creator_indexes().await?;
         }
         let inner = self.inner.without_overlay();
         inner.reset_everything().await;
@@ -4632,8 +4650,10 @@ impl Store {
     /// Neither an open nor a replica's sync tick calls it: a store that is
     /// opened, read and ticked but never written keeps its file. Missing a
     /// write path only costs a scan at the next open, never a wrong seq:
-    /// an uncovered table is always scanned.
+    /// an uncovered table is always scanned. The same scopes build the
+    /// creator indexes the store lacks ([`Store::build_creator_indexes`]).
     pub(crate) async fn cover_commit_seq(&self) -> Result<(), Error> {
+        self.build_creator_indexes().await?;
         if !self.seq_uncovered.get() {
             return Ok(());
         }
@@ -4661,6 +4681,100 @@ impl Store {
         // A scope that rolls back takes the triggers with it; the next
         // open finds those tables uncovered and scans them again.
         self.seq_uncovered.set(false);
+        Ok(())
+    }
+
+    /// Recompute which creator-code indexes the store lacks: a table gets
+    /// one when a policy checked on its rows compares the creator's account
+    /// (see [`crate::values::creator_checked`]), whether the policy comes
+    /// from the current schema, an admitted version, a permissions revision
+    /// or a published bundle. Only reads the file.
+    pub(crate) async fn refresh_creator_indexes(&self) -> Result<(), Error> {
+        let catalogue = crate::catalogue::read(&self.conn).await?;
+        let mut schemas = vec![(*self.owner()).clone()];
+        schemas.extend(
+            self.admitted()
+                .iter()
+                .map(|(_, admitted)| self.named(admitted)),
+        );
+        let mut wanted = BTreeSet::new();
+        for schema in &schemas {
+            wanted.extend(crate::values::creator_checked(
+                schema
+                    .tables
+                    .values()
+                    .map(|table| (table.name.as_str(), &table.policies)),
+            ));
+        }
+        let granted = catalogue
+            .permissions
+            .iter()
+            .map(|revision| &revision.permissions)
+            .chain(catalogue.bundles.iter().map(|bundle| &bundle.permissions));
+        for permissions in granted {
+            wanted.extend(crate::values::creator_checked(
+                permissions
+                    .iter()
+                    .map(|(name, policies)| (name.as_str(), policies)),
+            ));
+        }
+        let existing: BTreeSet<String> = {
+            let mut statement = self
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .map_err(storage)?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .await
+                .map_err(storage)?
+                .collect::<BTreeSet<String>>()
+                .await
+                .map_err(storage)?
+        };
+        let physical = self.physical();
+        let index = crate::values::CREATOR_INDEX.map(str::to_owned);
+        let mut missing = BTreeMap::new();
+        for name in &wanted {
+            for schema in &schemas {
+                let Ok(table) = schema.table(name) else {
+                    continue;
+                };
+                if physical.tables.contains_key(&table.stored)
+                    && !existing.contains(&table.index_name(&index))
+                {
+                    missing
+                        .entry(table.stored.clone())
+                        .or_insert_with(|| table.index_ddl(&index));
+                }
+            }
+        }
+        self.creator_missing.replace(missing);
+        Ok(())
+    }
+
+    /// Build the creator-code indexes the store lacks, in a scope of its
+    /// own. The scopes of the store's own writes and of the authority's
+    /// accepted uploads call this first, through
+    /// [`Store::cover_commit_seq`]; an open never does, so a store this build opens but never writes keeps
+    /// its file. Until a table has its index, its creator checks read the
+    /// same rows and scan. A scope that rolls back takes the index with it;
+    /// the next open finds it missing again.
+    pub(crate) async fn build_creator_indexes(&self) -> Result<(), Error> {
+        if self.creator_missing.borrow().is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        conn.db_scope("jazz_creator_index", async || {
+            self.build_creator_indexes_now().await
+        })
+        .await
+    }
+
+    /// [`Store::build_creator_indexes`] inside the caller's scope.
+    async fn build_creator_indexes_now(&self) -> Result<(), Error> {
+        let ddl: String = self.creator_missing.borrow().values().cloned().collect();
+        execute_script(&self.conn, &ddl).await?;
+        self.creator_missing.borrow_mut().clear();
         Ok(())
     }
 
@@ -10531,6 +10645,9 @@ struct Store {
     /// scanned it, and the next write scope covers it
     /// ([`Store::cover_commit_seq`]).
     seq_uncovered: Cell<bool>,
+    /// The creator-code indexes the store's policies call for and its file
+    /// lacks, by stored table: each one's DDL ([`Store::build_creator_indexes`]).
+    creator_missing: RefCell<BTreeMap<String, String>>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests

@@ -1,0 +1,373 @@
+//! A table whose policies check rows by creator account
+//! (`$createdBy.account = session.user`, or `$createdBy = session.user`)
+//! gets an index on its stored creator code, so a read under such a policy
+//! costs the rows it returns, not the rows the table holds. The index is
+//! derived from the policies the store knows (the schema's, each admitted
+//! version's, and each deployed permissions bundle's); it is built when a
+//! store is created, when a version or bundle is admitted, and otherwise at
+//! a store's first write, never by an open.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use jazz::account_registry::AccountId;
+use jazz::db::{
+    Db, DbConfig, DbIdentity, ExactWriteTarget, FileOptions, InsertOptions, ReadOpts,
+    WriteIdentity, block_on,
+};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::protocol::BranchSelector;
+use jazz::query::{Query, col, eq, lit};
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::public_schema::Schema as PublicSchema;
+use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TableSchemaBuilder};
+
+use crate::common::{
+    allow_all_policies, compile_schema, exists, outer_eq, read_and_allow_all_writes, session_eq,
+};
+
+/// The name SQLite knows a table's creator index by.
+fn creator_index(table: &str) -> String {
+    format!("{table}__ix($createdBy)")
+}
+
+fn person(n: usize) -> AuthorSubject {
+    AuthorSubject::authenticated("urn:jazz:test", &format!("person-{n}"))
+        .unwrap()
+        .with_account(AccountId(uuid::Uuid::from_u128(0x1000 + n as u128)))
+}
+
+fn row(n: usize) -> RowUuid {
+    RowUuid::from_bytes((0x5000_0000_0000u128 + n as u128).to_be_bytes())
+}
+
+fn own() -> PolicyExpr {
+    session_eq("$createdBy.account", &["user"])
+}
+
+/// `notes(body)`, readable by the account that created each row when
+/// `creator_policy`, else by everyone.
+fn notes(creator_policy: bool) -> PublicSchema {
+    let policies = if creator_policy {
+        read_and_allow_all_writes(own())
+    } else {
+        allow_all_policies()
+    };
+    SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("body", ColumnType::Text)
+                .policies(policies),
+        )
+        .build()
+}
+
+fn open_at(schema: JazzSchema, path: &Path) -> Db {
+    block_on(Db::open_at(
+        DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([7; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        ),
+        path,
+        FileOptions::default(),
+    ))
+    .unwrap()
+}
+
+fn insert(db: &Db, table: &str, n: usize, who: &AuthorSubject, target: ExactWriteTarget) {
+    block_on(db.insert(
+        table,
+        BTreeMap::from([("body".to_owned(), Value::String(format!("n{n}")))]),
+        InsertOptions {
+            row_id: Some(row(n)),
+            identity: WriteIdentity::Attribution(who.clone()),
+            target,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+/// `others` rows, each by a different account, then two by `reader`.
+fn fill(db: &Db, table: &str, others: usize, reader: &AuthorSubject) {
+    for n in 0..others {
+        insert(db, table, n, &person(1 + n), ExactWriteTarget::Root);
+    }
+    for n in others..others + 2 {
+        insert(db, table, n, reader, ExactWriteTarget::Root);
+    }
+}
+
+/// What one read of `query` as `reader` cost: the rows it returned, the
+/// SQLite steps it ran, the rows it stepped through in full scans, and its
+/// plan.
+struct Cost {
+    rows: usize,
+    steps: u64,
+    scanned: u64,
+    plan: String,
+}
+
+fn read_cost(db: &Db, query: Query, reader: &AuthorSubject, opts: ReadOpts) -> Cost {
+    let prepared = db.prepare_query(&query).unwrap();
+    // Warm the statement cache once, then measure.
+    block_on(db.all_for_identity(&prepared, opts.clone(), reader.clone())).unwrap();
+    db.set_slow_query_threshold(Some(Duration::ZERO));
+    let _ = db.take_slow_queries();
+    jazz::db::take_vm_steps_for_test();
+    let rows = block_on(db.all_for_identity(&prepared, opts, reader.clone()))
+        .unwrap()
+        .len();
+    let steps = jazz::db::take_vm_steps_for_test();
+    // The slow-query log keeps each statement the read ran, with its plan.
+    let (shapes, _) = db.take_slow_queries();
+    db.set_slow_query_threshold(None);
+    Cost {
+        rows,
+        steps,
+        scanned: shapes.iter().map(|shape| shape.scanned).sum(),
+        plan: shapes
+            .iter()
+            .map(|shape| format!("{}\nSQL {}", shape.plan, shape.sql))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// The creator indexes SQLite holds in the file at `path`.
+fn creator_indexes(path: &Path) -> BTreeSet<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%__ix($createdBy)'",
+        )
+        .unwrap();
+    statement
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The schema objects the file at `path` holds, by type and name.
+fn schema_objects(path: &Path) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT type, name FROM sqlite_master ORDER BY type, name")
+        .unwrap();
+    statement
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// alice reads her two notes from a table of 12 and of 1,002 rows, every
+/// other row by a different account: the read does the same work at both
+/// sizes, scans nothing, and SQLite's plan seeks the creator index.
+///
+/// ```
+/// 10 | 1,000 accounts ──insert──► notes ◄──read (creator = alice)── alice
+///                                   └── seek notes__ix($createdBy)
+/// ```
+#[test]
+fn a_creator_policy_read_costs_its_matches_not_the_table() {
+    let alice = person(0);
+    let costs: Vec<Cost> = [10, 1_000]
+        .into_iter()
+        .map(|others| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = open_at(
+                compile_schema(&notes(true)),
+                &dir.path().join("store.sqlite"),
+            );
+            fill(&db, "notes", others, &alice);
+            read_cost(&db, Query::from("notes"), &alice, ReadOpts::default())
+        })
+        .collect();
+    for cost in &costs {
+        assert_eq!(cost.rows, 2);
+        assert_eq!(cost.scanned, 0, "{}", cost.plan);
+        assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
+    }
+    assert_eq!(costs[0].steps, costs[1].steps);
+}
+
+/// A store written before its table had a creator policy (as every store
+/// of an earlier release is) is opened under one. The open adds nothing to
+/// the file, and alice's read is right but scans; the store's first write
+/// builds the index, and from then on her read seeks. Reopening adds
+/// nothing again.
+///
+/// ```
+/// store (no creator policy) ──open with creator policy──► file unchanged, read scans
+///                           ──first write──────────────► index built, read seeks
+/// ```
+#[test]
+fn a_store_that_predates_the_creator_index_gets_it_at_its_first_write_not_its_open() {
+    let alice = person(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    {
+        let db = open_at(compile_schema(&notes(false)), &path);
+        fill(&db, "notes", 20, &alice);
+    }
+    assert!(creator_indexes(&path).is_empty());
+    let before = schema_objects(&path);
+
+    let db = open_at(compile_schema(&notes(true)), &path);
+    assert_eq!(schema_objects(&path), before, "opening added to the file");
+    let cost = read_cost(&db, Query::from("notes"), &alice, ReadOpts::default());
+    assert_eq!(cost.rows, 2);
+    assert!(cost.scanned > 0, "{}", cost.plan);
+
+    insert(&db, "notes", 100, &person(50), ExactWriteTarget::Root);
+    assert_eq!(
+        creator_indexes(&path),
+        BTreeSet::from([creator_index("notes")])
+    );
+    let cost = read_cost(&db, Query::from("notes"), &alice, ReadOpts::default());
+    assert_eq!(cost.rows, 2);
+    assert_eq!(cost.scanned, 0, "{}", cost.plan);
+    drop(db);
+
+    let after = schema_objects(&path);
+    drop(open_at(compile_schema(&notes(true)), &path));
+    assert_eq!(schema_objects(&path), after);
+}
+
+/// A deploy that only adds a creator policy (a new permissions bundle for
+/// the same schema) builds the index as it is published, before anything
+/// writes: a creator check on the table then seeks.
+///
+/// ```
+/// server (notes, no creator policy) ──publish bundle (creator policy)──► index built
+/// ```
+#[test]
+fn a_deploy_that_adds_a_creator_policy_builds_its_index() {
+    let alice = person(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let db = open_at(compile_schema(&notes(false)), &path);
+    fill(&db, "notes", 20, &alice);
+    assert!(creator_indexes(&path).is_empty());
+
+    block_on(db.publish_bundle(&notes(true))).unwrap();
+    assert_eq!(
+        creator_indexes(&path),
+        BTreeSet::from([creator_index("notes")])
+    );
+    let account = Value::Uuid(alice.account_id().unwrap().0);
+    let by_alice = Query::from("notes").filter(eq(col("$createdBy.account"), lit(account)));
+    let cost = read_cost(&db, by_alice, &AuthorSubject::SYSTEM, ReadOpts::default());
+    assert_eq!(cost.rows, 2);
+    assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
+}
+
+/// Only tables whose rows a policy checks by creator get the index: the
+/// table's own read, update or delete policy, the whole `$createdBy`
+/// record against `session.user`, or another table's `EXISTS` into it. A
+/// table with none pays no extra index entry per write.
+#[test]
+fn only_tables_checked_by_creator_get_the_creator_index() {
+    let body = |name: &str| TableSchemaBuilder::new(name).column("body", ColumnType::Text);
+    let schema = SchemaBuilder::new()
+        .table(body("by_account").policies(read_and_allow_all_writes(own())))
+        .table(
+            body("by_record").policies(read_and_allow_all_writes(session_eq(
+                "$createdBy",
+                &["user"],
+            ))),
+        )
+        .table(body("deleted_by_owner").policies(allow_all_policies().with_delete(own())))
+        .table(body("plain").policies(allow_all_policies()))
+        .table(
+            body("by_identity").policies(read_and_allow_all_writes(session_eq(
+                "$createdBy.identity.subject",
+                &["identity", "subject"],
+            ))),
+        )
+        .table(body("parents").policies(allow_all_policies()))
+        .table(
+            TableSchemaBuilder::new("children")
+                .fk_column("parent", "parents")
+                .policies(read_and_allow_all_writes(exists(
+                    "parents",
+                    vec![outer_eq("id", "parent"), own()],
+                ))),
+        )
+        .build();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let _db = open_at(compile_schema(&schema), &path);
+    assert_eq!(
+        creator_indexes(&path),
+        ["by_account", "by_record", "deleted_by_owner", "parents"]
+            .map(creator_index)
+            .into(),
+    );
+}
+
+/// A branched table's index leads with the branch: alice's read through a
+/// branch view seeks it too, and scans nothing.
+#[test]
+fn a_branched_table_seeks_by_creator_within_a_branch() {
+    let alice = person(0);
+    let schema = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("branch_id", ColumnType::Uuid)
+                .column("body", ColumnType::Text)
+                .branch_by("branch_id")
+                .policies(read_and_allow_all_writes(own())),
+        )
+        .build();
+    let branch = BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([9; 16])))]);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_at(compile_schema(&schema), &dir.path().join("store.sqlite"));
+    for n in 0..52 {
+        let who = if n < 2 { alice.clone() } else { person(n) };
+        insert(
+            &db,
+            "notes",
+            n,
+            &who,
+            ExactWriteTarget::Branch(branch.clone()),
+        );
+    }
+    let opts = ReadOpts::default().branch_view(branch, None);
+    let cost = read_cost(&db, Query::from("notes"), &alice, opts);
+    assert_eq!(cost.rows, 2);
+    assert_eq!(cost.scanned, 0, "{}", cost.plan);
+    assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
+}
+
+/// Not a check: prints what a creator-policy read costs at 12, 1,002 and
+/// 10,002 rows, for the record. Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn measure_creator_policy_read_cost() {
+    let alice = person(0);
+    for others in [10, 1_000, 10_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_at(
+            compile_schema(&notes(true)),
+            &dir.path().join("store.sqlite"),
+        );
+        fill(&db, "notes", others, &alice);
+        let cost = read_cost(&db, Query::from("notes"), &alice, ReadOpts::default());
+        println!(
+            "MEASURE rows={} returned={} vm_steps={} scanned={}\n  PLAN {}",
+            others + 2,
+            cost.rows,
+            cost.steps,
+            cost.scanned,
+            cost.plan.replace('\n', " | ")
+        );
+    }
+}
