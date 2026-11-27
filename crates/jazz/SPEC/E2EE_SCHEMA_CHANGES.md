@@ -99,9 +99,12 @@ app encrypts data it already stores. References: the
   means version 1, the first release's, and an app at version 1 keeps that
   release's permissions bundle and deploy body byte for byte. A released
   version never changes: a change to what the derived policies allow is the
-  next version, and the app moves to it at its next `migrations create`
-  (which prints one line saying so; `generate` never moves it). A new version
-  changes the bundle, not the schema hash, so it needs no migration. The
+  next version, and the app moves to it at its next `migrations create`,
+  with or without a schema change (which prints one line saying so;
+  `generate` never moves it). A new version changes the bundle, not the
+  schema hash, so it needs no migration. Newer system tables do: with no
+  schema change, `migrations create` writes one with no steps of the app's
+  own. The
   loader refuses a version it does not know ("upgrade the loader") and so
   does the deploy ("upgrade the server"); a first-release decoder refuses
   the key outright. Core refuses deleting key deliveries unless the derived

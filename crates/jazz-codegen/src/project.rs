@@ -282,7 +282,9 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
     };
     let created = crate::migrations::create(lang, &app_json, Some(&text), name)
         .map_err(|error| error.to_string())?;
-    if !created.changed {
+    // Unchanged `tables` may still move an encrypted app to the newest
+    // system policies, which changes the file but adds no version.
+    if !created.changed && created.app.as_bytes() == app_json.as_slice() {
         outcome.notes.push(
             created
                 .note
@@ -294,9 +296,16 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
         .map_err(|error| format!("{}: {error}", shown(&app_path)))?;
     outcome.changed = true;
     outcome.todos = created.todos.clone();
-    outcome
-        .notes
-        .push(format!("wrote migration `{name}` in {}", shown(&app_path)));
+    if created.changed {
+        outcome
+            .notes
+            .push(format!("wrote migration `{name}` in {}", shown(&app_path)));
+    } else {
+        outcome.notes.push(format!(
+            "no schema change to migrate; updated {}",
+            shown(&app_path)
+        ));
+    }
     outcome.notes.extend(created.note.clone());
     if created.todos.is_empty() {
         let generated = generate(dir, langs, false)?;
@@ -428,6 +437,101 @@ mod tests {
         }
         assert_eq!(std::fs::read(&bindings).unwrap(), original);
         assert_eq!(std::fs::read_to_string(app_path).unwrap(), edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    const ENCRYPTED: &str = r#"{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": {
+    "notes": {
+      "columns": { "detail": "bytes" },
+      "encryption": { "space": "id", "scope": "notes", "columns": { "detail": "string" } }
+    }
+  }
+}
+"#;
+
+    /// Alice's encrypted app is on the first system tables and system
+    /// policies, and her schema hasn't changed. `migrations create` moves it
+    /// to the newest of both, saying so in one line: the newer tables are a
+    /// new version, reached by a migration with no steps of her own. Run
+    /// again, it has nothing to do.
+    #[test]
+    fn migrations_create_moves_an_unchanged_app_to_newer_system_tables() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        std::fs::write(&app_path, ENCRYPTED).unwrap();
+        generate(&dir, &langs, false).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "move").unwrap();
+        assert!(outcome.changed && outcome.todos.is_empty(), "{outcome:?}");
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert!(outcome.notes.contains(&moved), "{:?}", outcome.notes);
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["systemTablesVersion"], fixture);
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        assert_eq!(file["migrations"].as_array().unwrap().len(), 1);
+        let app = App::load(text.as_bytes()).unwrap();
+        assert_eq!(app.compiled.schemas.len(), 2);
+
+        let again = migrations_create(&dir, &langs, "again").unwrap();
+        assert!(!again.changed, "{again:?}");
+        assert_eq!(again.notes, ["no schema change to migrate"]);
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Alice's encrypted app is on the newest system tables but the first
+    /// system policies, and her schema hasn't changed. `migrations create`
+    /// moves it to the newest policies, saying so, without a new version:
+    /// only `encryption.systemPolicies` changes, and the bindings are
+    /// regenerated. Run again, it has nothing to do.
+    #[test]
+    fn migrations_create_moves_an_unchanged_app_to_newer_system_policies() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        assert!(policies > 1);
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        let first = ENCRYPTED.replacen(
+            r#""tables""#,
+            &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+            1,
+        );
+        std::fs::write(&app_path, &first).unwrap();
+        generate(&dir, &langs, false).unwrap();
+        let before = App::load(first.as_bytes()).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "move").unwrap();
+        assert!(outcome.changed && outcome.todos.is_empty(), "{outcome:?}");
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert!(outcome.notes.contains(&moved), "{:?}", outcome.notes);
+        assert_eq!(outcome.written, [Lang::TypeScript.file()]);
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        assert!(file.get("migrations").is_none() && file.get("history").is_none());
+        let app = App::load(text.as_bytes()).unwrap();
+        assert_eq!(app.compiled.current, before.compiled.current);
+        let settings = |app: &App| app.compiled.encryption.as_ref().unwrap().settings.clone();
+        assert_eq!(settings(&before).system_policies, 1);
+        assert_eq!(settings(&app).system_policies, policies);
+
+        let again = migrations_create(&dir, &langs, "again").unwrap();
+        assert!(!again.changed, "{again:?}");
+        assert_eq!(again.notes, ["no schema change to migrate"]);
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), text);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

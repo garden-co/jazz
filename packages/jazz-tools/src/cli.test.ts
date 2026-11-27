@@ -464,3 +464,46 @@ describe("cli schema compile", () => {
     expect(tables.todos!.columns.map((column) => column.name)).toEqual(["title", "ownerId"]);
   });
 });
+
+describe("migrations create on an unchanged encrypted app", () => {
+  it("moves it to the newest system policies and prints one line saying so", async () => {
+    const napi = (await import(/* @vite-ignore */ "jazz-napi")) as {
+      latestSystemPolicies(): number;
+      latestSystemTablesVersion(): number;
+    };
+    const policies = napi.latestSystemPolicies();
+    expect(policies).toBeGreaterThan(1);
+    const { root } = await createWorkspace();
+    await writeFile(join(root, "package.json"), '{"type":"module"}');
+    await writeFile(
+      join(root, "schema.ts"),
+      `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted() }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+    );
+    await createAppMigration({ cwd: root, name: "initial" });
+    // The sidecar as the first release's `migrations create` wrote it.
+    const snapshots = join(root, "migrations", "snapshots");
+    const [sidecar] = (await readdir(snapshots)).filter((file) =>
+      file.endsWith(".encryption.json"),
+    );
+    const path = join(snapshots, sidecar!);
+    const recorded = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...recorded, systemPolicies: 1 }));
+    await generateApp({ cwd: root, force: true });
+
+    const { result, logs } = await captureConsoleLogs(() =>
+      createMigration({ schemaDir: root, name: "move" }),
+    );
+    expect(result).toBeNull();
+    expect(logs).toContain(
+      `No schema changes since the latest snapshot in migrations/snapshots. It moved the app to Jazz's system tables version ${napi.latestSystemTablesVersion()} and system policies version ${policies}.`,
+    );
+    expect(logs).toContain("Run `jazz-tools generate` and commit the results.");
+  });
+});

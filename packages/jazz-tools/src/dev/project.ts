@@ -200,7 +200,10 @@ export interface CreateMigrationOptions {
 
 export interface CreateMigrationResult {
   dir: string;
-  /** Whether a migration was written (false: the schema is the latest snapshot's). */
+  /**
+   * Whether anything was written (false: the schema is the latest snapshot's
+   * and the app is on the newest system tables and system policies).
+   */
   changed: boolean;
   /** The migration stub written, if any. */
   file?: string;

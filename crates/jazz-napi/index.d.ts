@@ -577,13 +577,17 @@ export declare function compileApp(appJson: string): string
 export interface CreatedMigration {
   /** The new `jazz.app.json` text. */
   app: string
-  /** Whether a version and migration were added. */
+  /**
+   * Whether a version and migration were added. Without one, `app` may
+   * still differ: an encrypted app moved to newer system policies.
+   */
   changed: boolean
   /** JSON paths of the `"TODO: …"` strings left for the author. */
   todos: Array<string>
   /**
    * Why nothing was written, when it isn't simply that nothing changed
-   * (an index-only edit).
+   * (an index-only edit); or that the app moved to newer system tables
+   * or system policies.
    */
   note?: string
 }

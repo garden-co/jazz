@@ -22,7 +22,8 @@ use crate::{CodegenError, Lang};
 pub struct Created {
     /// The new `jazz.app.json` text (the input, unchanged, if nothing changed).
     pub app: String,
-    /// Whether a version and migration were added.
+    /// Whether a version and migration were added. Without one, `app` may
+    /// still differ: an encrypted app moved to newer system policies.
     pub changed: bool,
     /// JSON paths of the TODOs the author must resolve, in file order.
     pub todos: Vec<String>,
@@ -61,10 +62,40 @@ pub fn create(
     // retargets it until the version it was written for is named below.
     // Read the edited `tables` alone, then. Either way, no version the
     // bindings were generated from may change its encryption declarations.
+    // An encrypted app whose bindings are current moves to the newest
+    // system tables and system policies even with `tables` unchanged: newer
+    // tables need a version and a migration with no steps of the app's own,
+    // newer policies only the file's `encryption.systemPolicies`.
+    let mut moving_tables = false;
     let loaded = match App::load(app_json) {
         Ok(app) => {
             if bindings::check_recorded_version(&app.compiled, &recorded)? {
-                return Ok(unchanged());
+                if app.compiled.current != recorded.current {
+                    return Ok(unchanged());
+                }
+                let (_, fragment) =
+                    artifact::migration_target_schema(app_json, &recorded.current_schema)
+                        .map_err(CodegenError::from_artifact)?;
+                let Some(tables) = fragment else {
+                    return Ok(unchanged());
+                };
+                let mut root = artifact::json::parse(app_json).map_err(CodegenError::new)?;
+                let Json::Object(top) = &mut root else {
+                    unreachable!("loaded above")
+                };
+                if tables as u64 > number(top, "systemTablesVersion").unwrap_or(1) {
+                    moving_tables = true;
+                } else {
+                    let Some(note) = move_to_newest(top, Some(tables))? else {
+                        return Ok(unchanged());
+                    };
+                    return Ok(Created {
+                        app: artifact::json::print(&root),
+                        changed: false,
+                        todos: Vec::new(),
+                        note: Some(note),
+                    });
+                }
             }
             Ok(app)
         }
@@ -92,7 +123,7 @@ pub fn create(
     let to = &to;
     // Single-column indexes change the hash, not the version or the rows
     // (#5494): there is nothing to migrate, as `bindings::staleness` says.
-    if bindings::differs_only_in_indexes(from, to) {
+    if !moving_tables && bindings::differs_only_in_indexes(from, to) {
         // No migration will repair an invalid file. Once it loads, check the
         // declarations against the version whose rows it will keep.
         let app = loaded.map_err(CodegenError::from_artifact)?;
@@ -110,58 +141,7 @@ pub fn create(
     let Json::Object(top) = &mut root else {
         unreachable!("read above")
     };
-    let number = |value: Option<&Json>| match value {
-        Some(Json::Number(number)) => number.parse::<u64>().ok(),
-        _ => None,
-    };
-    let tables_before = number(
-        top.iter()
-            .find(|(k, _)| k == "systemTablesVersion")
-            .map(|(_, v)| v),
-    )
-    .unwrap_or(1);
-    if let Some(version) = fragment.filter(|version| *version > 1) {
-        *entry(top, "systemTablesVersion", || Json::Null, "tables") =
-            Json::Number(version.to_string());
-    } else {
-        top.retain(|(key, _)| key != "systemTablesVersion");
-    }
-    // An encrypted app moves to the newest system tables and system
-    // policies here, and only here: `generate` never moves it.
-    let mut moved = None;
-    if let Some(tables) = fragment {
-        let policies = artifact::system_tables::latest_system_policies();
-        let settings = entry(top, "encryption", || Json::Object(Vec::new()), "transforms");
-        let Json::Object(fields) = settings else {
-            return Err(CodegenError::new(format!(
-                "{}: `encryption` must be an object",
-                artifact::APP_FILE
-            )));
-        };
-        let policies_before = number(
-            fields
-                .iter()
-                .find(|(k, _)| k == "systemPolicies")
-                .map(|(_, v)| v),
-        )
-        .unwrap_or(1);
-        fields.retain(|(key, _)| key != "systemPolicies");
-        if policies > 1 {
-            fields.push((
-                "systemPolicies".to_string(),
-                Json::Number(policies.to_string()),
-            ));
-        }
-        if fields.is_empty() {
-            top.retain(|(key, _)| key != "encryption");
-        }
-        if tables as u64 > tables_before || u64::from(policies) > policies_before {
-            moved = Some(format!(
-                "moved the app to Jazz's system tables version {tables} and system policies \
-                 version {policies}"
-            ));
-        }
-    }
+    let moved = move_to_newest(top, fragment)?;
     let history = entry(top, "history", || Json::Object(Vec::new()), "tables");
     let Json::Object(versions) = history else {
         unreachable!("read above")
@@ -236,6 +216,61 @@ pub fn create(
         todos,
         note: moved,
     })
+}
+
+/// `top[key]` as a whole number, when it is one.
+fn number(top: &[(String, Json)], key: &str) -> Option<u64> {
+    match top.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+        Some(Json::Number(number)) => number.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Sets the app file's `systemTablesVersion` to `fragment` (left out at the
+/// first, or for an app without Jazz's system tables), and moves an
+/// encrypted app to the newest system policies. An encrypted app moves
+/// here, and only here: `generate` never moves it. Says so when it moved.
+fn move_to_newest(
+    top: &mut Vec<(String, Json)>,
+    fragment: Option<usize>,
+) -> Result<Option<String>, CodegenError> {
+    let tables_before = number(top, "systemTablesVersion").unwrap_or(1);
+    if let Some(version) = fragment.filter(|version| *version > 1) {
+        *entry(top, "systemTablesVersion", || Json::Null, "tables") =
+            Json::Number(version.to_string());
+    } else {
+        top.retain(|(key, _)| key != "systemTablesVersion");
+    }
+    let Some(tables) = fragment else {
+        return Ok(None);
+    };
+    let policies = artifact::system_tables::latest_system_policies();
+    let settings = entry(top, "encryption", || Json::Object(Vec::new()), "transforms");
+    let Json::Object(fields) = settings else {
+        return Err(CodegenError::new(format!(
+            "{}: `encryption` must be an object",
+            artifact::APP_FILE
+        )));
+    };
+    let policies_before = number(fields, "systemPolicies").unwrap_or(1);
+    fields.retain(|(key, _)| key != "systemPolicies");
+    if policies > 1 {
+        fields.push((
+            "systemPolicies".to_string(),
+            Json::Number(policies.to_string()),
+        ));
+    }
+    if fields.is_empty() {
+        top.retain(|(key, _)| key != "encryption");
+    }
+    Ok(
+        (tables as u64 > tables_before || u64::from(policies) > policies_before).then(|| {
+            format!(
+                "moved the app to Jazz's system tables version {tables} and system policies \
+                 version {policies}"
+            )
+        }),
+    )
 }
 
 /// `schema` without Jazz's system tables.

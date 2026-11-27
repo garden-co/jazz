@@ -372,6 +372,14 @@ export async function createMigration(options: CreateMigrationOptions): Promise<
     cwd: options.schemaDir,
     name: options.name ?? "",
   });
+  if (!result.file && result.note && !result.snapshot) {
+    console.log(
+      `No schema changes since the latest snapshot in migrations/snapshots. It ${result.note}.`,
+    );
+    console.log("Run `jazz-tools generate` and commit the results.");
+    console.log(DEPLOY_NOTE);
+    return null;
+  }
   if (!result.file) {
     console.log(
       result.snapshot

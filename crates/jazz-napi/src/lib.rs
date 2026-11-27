@@ -330,12 +330,14 @@ pub fn version_tables(engine_schema_json: String) -> js::Result<String> {
 pub struct CreatedMigration {
     /// The new `jazz.app.json` text.
     pub app: String,
-    /// Whether a version and migration were added.
+    /// Whether a version and migration were added. Without one, `app` may
+    /// still differ: an encrypted app moved to newer system policies.
     pub changed: bool,
     /// JSON paths of the `"TODO: …"` strings left for the author.
     pub todos: Vec<String>,
     /// Why nothing was written, when it isn't simply that nothing changed
-    /// (an index-only edit).
+    /// (an index-only edit); or that the app moved to newer system tables
+    /// or system policies.
     pub note: Option<String>,
 }
 

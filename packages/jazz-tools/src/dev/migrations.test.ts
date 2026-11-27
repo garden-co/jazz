@@ -352,6 +352,41 @@ export const permissions = definePermissions({
     }
   });
 
+  it("moves an unchanged app on the first version to the newest at migrations create, saying so", async () => {
+    const { cwd, appFile } = await encryptedApp();
+    const policies = await latest();
+    expect(policies).toBeGreaterThan(1);
+    const tables = (
+      (await import(/* @vite-ignore */ "jazz-napi")) as { latestSystemTablesVersion(): number }
+    ).latestSystemTablesVersion();
+    // The sidecar as the first release's `migrations create` wrote it.
+    const [file] = await sidecars(cwd);
+    const path = join(cwd, "migrations", "snapshots", file!);
+    const sidecar = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...sidecar, systemPolicies: 1 }));
+    await generateApp({ cwd, force: true });
+    expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toBeUndefined();
+
+    // No schema change: no migration or snapshot, only the recorded version.
+    const created = await createAppMigration({ cwd, name: "move" });
+    expect(created).toMatchObject({ changed: true, todos: [] });
+    expect(created.file).toBeUndefined();
+    expect(created.snapshot).toBeUndefined();
+    expect(created.note).toBe(
+      `moved the app to Jazz's system tables version ${tables} and system policies version ${policies}`,
+    );
+    expect(await sidecars(cwd)).toEqual([file]);
+    await generateApp({ cwd, force: true });
+    expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toEqual({
+      systemPolicies: policies,
+    });
+
+    // Already at the newest, there is nothing to do.
+    const again = await createAppMigration({ cwd, name: "again" });
+    expect(again.changed).toBe(false);
+    expect(again.note).toBeUndefined();
+  });
+
   it("carries the recorded version into jazz.app.json, and refuses one it doesn't know", async () => {
     const { cwd, appFile } = await encryptedApp();
     // The first release's version is left out of the file.

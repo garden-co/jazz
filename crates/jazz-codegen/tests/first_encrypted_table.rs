@@ -58,6 +58,8 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
         shipped
     );
 
+    // With `tables` unchanged, the app still moves to the newest system
+    // tables: a new version, reached by a migration with no steps of its own.
     let stable = create(
         Lang::TypeScript,
         file.as_bytes(),
@@ -65,8 +67,11 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
         "unchanged",
     )
     .unwrap();
-    assert!(!stable.changed);
-    assert_eq!(stable.app, file);
+    assert!(stable.changed && stable.todos.is_empty(), "{stable:?}");
+    assert!(stable.note.is_some());
+    let moved = App::load(stable.app.as_bytes()).unwrap();
+    assert_eq!(moved.compiled.schemas[0].0.to_string(), old_hash);
+    assert_ne!(moved.compiled.current, old.compiled.current);
     let edit = file.replacen(
         r#""done": "boolean""#,
         r#""done": "boolean", "archived": "boolean?""#,

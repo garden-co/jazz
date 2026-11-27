@@ -1372,8 +1372,31 @@ export async function createMigration(options: {
     withEntries(options.currentTables, checkedEntries, shortSchemaHash(current.hash)),
     checkedEntries,
   );
-  if (baseline.hash === current.hash) return { changed: false };
-  if (!(await requiresMigration(authoredTables(baseline.schema), authoredTables(current.schema)))) {
+  // An unchanged encrypted app still moves to the newest system tables and
+  // system policies: newer tables need a migration with no steps of the
+  // app's own (below), newer policies only the baseline's recorded version.
+  let movingTables = false;
+  if (baseline.hash === current.hash) {
+    if (!hasSystemTables(current.schema)) return { changed: false };
+    movingTables = latestTables > (await systemTablesVersionOf(current.schema));
+    if (!movingTables) {
+      const policies = napi.latestSystemPolicies();
+      if (policies <= (await recordedSystemPolicies(migrationsDir))) return { changed: false };
+      const sidecar = join(migrationsDir, "snapshots", entriesFile(baseline.file));
+      const recorded = JSON.parse(await readFile(sidecar, "utf8")) as {
+        tables: Record<string, unknown>;
+      };
+      await writeFile(sidecar, encryptionEntriesText(recorded.tables, policies));
+      return {
+        changed: true,
+        note: `moved the app to Jazz's system tables version ${latestTables} and system policies version ${policies}`,
+      };
+    }
+  }
+  if (
+    !movingTables &&
+    !(await requiresMigration(authoredTables(baseline.schema), authoredTables(current.schema)))
+  ) {
     return {
       changed: true,
       migrationRequired: false,

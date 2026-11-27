@@ -68,7 +68,7 @@ async function tempDir(): Promise<string> {
 
 const loadModule = (file: string) => import(/* @vite-ignore */ file);
 
-it("moves a schema.ts app to newer system tables only when migrations create writes a migration", async () => {
+it("moves a schema.ts app to newer system tables when migrations create writes a migration", async () => {
   const newest = (
     (await import("jazz-napi")) as { latestSystemTablesVersion(): number }
   ).latestSystemTablesVersion();
@@ -100,10 +100,6 @@ export const permissions = definePermissions({
   const [first] = await snapshots();
   expect((await read(first!))[LATER]).toBeUndefined();
 
-  // A change that needs no migration moves nothing.
-  await writeSchema("");
-  expect((await createAppMigration({ cwd, name: "again" })).changed).toBe(false);
-
   // A migration moves the new version to the newest system tables, says
   // so, and leaves Jazz's tables out of the author's migration.
   await writeSchema(", rank: s.int().optional()");
@@ -134,4 +130,46 @@ export const permissions = definePermissions({
   // along the migration, with the system tables it was published with.
   await rm(join(cwd, "migrations", "snapshots", first!));
   expect(await versions()).toEqual([undefined, newest]);
+});
+
+it("moves an unchanged schema.ts app to newer system tables at migrations create, saying so", async () => {
+  const newest = (
+    (await import("jazz-napi")) as { latestSystemTablesVersion(): number }
+  ).latestSystemTablesVersion();
+  const cwd = await tempDir();
+  await writeFile(join(cwd, "package.json"), '{"type":"module"}');
+  await writeFile(
+    join(cwd, "schema.ts"),
+    `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted() }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+  );
+  const snapshots = async () =>
+    (await readdir(join(cwd, "migrations", "snapshots")))
+      .filter((file) => !file.endsWith(".encryption.json"))
+      .sort();
+  await createAppMigration({ cwd, name: "initial" });
+  await generateApp({ cwd });
+  const [first] = await snapshots();
+
+  // The schema is unchanged: the newer tables are a new version, reached by
+  // a migration with no steps of the app's own.
+  const created = await createAppMigration({ cwd, name: "move" });
+  expect(created).toMatchObject({ changed: true, todos: [] });
+  expect(created.note).toMatch(`moved the app to Jazz's system tables version ${newest} `);
+  expect(await readFile(created.file!, "utf8")).not.toContain("__e2ee_");
+  const second = (await snapshots()).find((file) => file !== first)!;
+  const schema = JSON.parse(await readFile(join(cwd, "migrations", "snapshots", second), "utf8"));
+  expect(schema[LATER]).toBeDefined();
+  expect((await loadTsApp(cwd, { loadModule })).app.systemTablesVersion).toBe(newest);
+
+  // Already at the newest, there is nothing to do.
+  const again = await createAppMigration({ cwd, name: "again" });
+  expect(again.changed).toBe(false);
+  expect(again.note).toBeUndefined();
 });
