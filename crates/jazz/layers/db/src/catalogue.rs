@@ -503,7 +503,8 @@ async fn exists(conn: &Storage) -> Result<bool, Error> {
 
 /// The policies of every permissions revision and published bundle the
 /// store holds, each decoded on its own: one this build cannot decode (a
-/// newer build's, say) is left out, and the rest are still returned. For
+/// newer build's, say: not text, not UTF-8, or not permissions it knows) is
+/// left out, and the rest are still returned. For
 /// derived structures that are only an optimisation, such as the creator
 /// indexes.
 pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permissions>, Error> {
@@ -517,12 +518,17 @@ pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permission
     }
     for sql in sources {
         let mut statement = conn.prepare(sql).map_err(storage)?;
+        // As a raw cell: a definition that is not text is skipped like
+        // one that does not parse, not taken for a failed read.
         let mut found = statement
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |r| r.get::<_, crate::values::Sql>(0))
             .await
             .map_err(storage)?;
         while let Some(def) = found.next().await {
-            if let Ok(permissions) = serde_json::from_str(&def.map_err(storage)?) {
+            let crate::values::Sql::Text(def) = def.map_err(storage)? else {
+                continue;
+            };
+            if let Ok(permissions) = serde_json::from_slice(&def) {
                 granted.push(permissions);
             }
         }

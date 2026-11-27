@@ -1062,6 +1062,18 @@ pub(crate) fn plan_oracle() -> bool {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_REFRESHES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Tests only: make the next `n` recomputations of the missing creator
+/// indexes on this thread fail, as a failed read of the catalogue would.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_refreshes_for_test(n: u32) {
+    FAIL_CREATOR_REFRESHES.with(|cell| cell.set(n));
+}
+
 /// Tests only: compare every kept statement (a relation's or a re-check's)
 /// with one compiled afresh, on this thread, and panic where they differ.
 #[cfg(any(test, feature = "testing"))]
@@ -2576,12 +2588,18 @@ impl Db {
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
+        }
+        let pumped = self.pump_chunk_store().await;
+        // Last, and its failure returned only once the rest ran: a creator
+        // index is an optimisation, and must never hold up a tick's work.
+        let built = {
+            let _operation = self.write_operation().await;
             self.inner
                 .without_overlay()
                 .build_next_creator_index()
-                .await?;
-        }
-        self.pump_chunk_store().await
+                .await
+        };
+        pumped.and(built)
     }
 
     /// Fetch the offloaded nodes reads wait on, move settled leaves to the
@@ -4697,6 +4715,17 @@ impl Store {
     /// or a published bundle. Only reads the file. A permissions revision or
     /// bundle this build cannot decode is skipped: its tables keep scanning.
     async fn refresh_creator_indexes(&self) -> Result<(), Error> {
+        #[cfg(any(test, feature = "testing"))]
+        if FAIL_CREATOR_REFRESHES.with(|cell| {
+            let left = cell.get();
+            cell.set(left.saturating_sub(1));
+            left > 0
+        }) {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                "creator index refresh failed (test)",
+            ));
+        }
         let mut schemas = vec![(*self.owner()).clone()];
         schemas.extend(
             self.admitted()

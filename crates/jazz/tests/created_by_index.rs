@@ -445,6 +445,11 @@ fn an_undecodable_catalogue_entry_fails_no_open_and_no_other_entrys_index() {
          SELECT 1000, hash, 1, NULL, 'junk{' FROM _jazz_schemas LIMIT 1",
         "INSERT INTO _jazz_bundles (id, hash, published_at, def) \
          SELECT randomblob(32), hash, published_at, 'junk{' FROM _jazz_bundles LIMIT 1",
+        // Definitions that are not text at all.
+        "INSERT INTO _jazz_permissions (revision, hash, published_at, activated_seq, def) \
+         SELECT 1000, hash, 1, NULL, X'00FF' FROM _jazz_schemas LIMIT 1",
+        "INSERT INTO _jazz_bundles (id, hash, published_at, def) \
+         SELECT randomblob(32), hash, published_at, 7 FROM _jazz_bundles LIMIT 1",
     ];
     for plant in plants {
         let dir = tempfile::tempdir().unwrap();
@@ -492,6 +497,71 @@ fn an_undecodable_catalogue_entry_fails_no_open_and_no_other_entrys_index() {
         assert_eq!(cost.rows, 2, "{plant}");
         assert!(cost.plan.contains(&creator_index("notes")), "{}", cost.plan);
     }
+}
+
+/// A failed recomputation of the missing creator indexes fails the tick
+/// only once the rest of it ran: settled leaves of a large value still move
+/// to the chunk store, and the next tick builds the index.
+///
+/// ```
+/// tick (creator refresh fails) ──► leaves moved, tick errs
+/// tick ─────────────────────────► index built
+/// ```
+#[test]
+fn a_failed_creator_refresh_holds_up_no_other_tick_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let chunks = dir.path().join("chunks");
+    let store: std::sync::Arc<dyn jazz::chunk_store::ChunkStore> =
+        std::sync::Arc::new(jazz::chunk_store::FileChunkStore::new(&chunks).unwrap());
+    let db = block_on(Db::open_at(
+        DbConfig::new(
+            compile_schema(&notes(true)),
+            DbIdentity {
+                node: NodeUuid::from_bytes([7; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )
+        .with_chunk_store(store),
+        &path,
+        FileOptions::default(),
+    ))
+    .unwrap();
+    // 300 KiB without repeats: many content-defined leaves.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let large: String = (0..300 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (b'a' + (state % 26) as u8) as char
+        })
+        .collect();
+    block_on(db.insert(
+        "notes",
+        BTreeMap::from([("body".to_owned(), Value::String(large))]),
+        InsertOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(std::fs::read_dir(&chunks).unwrap().count(), 0);
+
+    jazz::db::fail_creator_refreshes_for_test(1);
+    let error = block_on(db.tick()).unwrap_err();
+    assert!(
+        error.to_string().contains("creator index refresh"),
+        "{error}"
+    );
+    assert!(
+        std::fs::read_dir(&chunks).unwrap().count() > 0,
+        "no leaf moved"
+    );
+    assert!(creator_indexes(&path).is_empty());
+
+    block_on(db.tick()).unwrap();
+    assert_eq!(
+        creator_indexes(&path),
+        BTreeSet::from([creator_index("notes")])
+    );
 }
 
 /// Only tables whose rows a policy checks by creator get the index: the
