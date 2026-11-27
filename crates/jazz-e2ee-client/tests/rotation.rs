@@ -5,19 +5,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use common::*;
-use jazz::db::{Db, DbConfig, DbIdentity, block_on, duplex};
+use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, block_on, duplex};
 use jazz::e2ee::{EncryptionSettings, SpaceAddress};
 use jazz::ids::{AuthorSubject, NodeUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
+use jazz_e2ee::agility::MechanismAllowList;
 use jazz_e2ee::protocol::ProtocolError;
+use jazz_e2ee::protocol::content::HeldSpace;
+use jazz_e2ee::protocol::content::store::{StoreOwner, decode_document};
+use jazz_e2ee::protocol::domain::AppDomain;
 use jazz_e2ee::protocol::space::members::{DELIVERY_BATCH, holders};
+use jazz_e2ee::registry::Registry;
 use jazz_e2ee::{OsRandom, RandomSource};
 use jazz_e2ee_client::host::bridge::JsStore;
 use jazz_e2ee_client::host::runtime::{Built, Encryption};
 use jazz_e2ee_client::testing::StoreWithSaveHook;
 use jazz_e2ee_client::{
-    AccountStatus, ClientConfig, E2eeClient, MemoryStore, PrivateStore, Report,
+    AccountStatus, ClientConfig, E2eeClient, MemoryStore, PrivateStore, Report, SpaceKeyState,
 };
 
 /// Alice's rotation reads all deliveries for the current epoch only.
@@ -676,4 +681,290 @@ fn a_rotation_stores_only_the_new_key_record() {
     let after = records();
     assert_eq!(after.len(), 1);
     assert!(after[0].contains(r#""depth":"2""#));
+}
+
+/// `who`'s member row in `space`, accepted.
+fn add_member(server: &Db, db: &Db, space: uuid::Uuid, who: AuthorSubject) {
+    let scope = block_on(db.table_identity("projects")).unwrap().unwrap().0;
+    block_on(server.insert(
+        "__e2ee_members",
+        BTreeMap::from([
+            ("scopeId".to_owned(), Value::Uuid(scope)),
+            ("identifier".to_owned(), Value::Uuid(space)),
+            (
+                "accountId".to_owned(),
+                Value::Uuid(who.account_id().unwrap().0),
+            ),
+        ]),
+        Default::default(),
+    ))
+    .unwrap();
+    pump(server, db);
+}
+
+/// The runtime's address of `space`.
+fn space_address(db: &Db, space: uuid::Uuid) -> SpaceAddress {
+    let scope = block_on(db.table_identity("projects")).unwrap().unwrap().0;
+    SpaceAddress {
+        scope_id: scope.to_string(),
+        identifier: space.to_string(),
+    }
+}
+
+/// The depths of the key records in each held-key document of `store`.
+fn stored_depths(store: &MemoryStore) -> Vec<u64> {
+    let mut depths = Vec::new();
+    for scope in store.scopes() {
+        for name in block_on(store.list(&scope)).unwrap() {
+            if name.starts_with("held-") {
+                let stored = block_on(store.load(&scope, &name)).unwrap().unwrap();
+                let document = decode_document(&stored.bytes).unwrap();
+                depths.extend(document.keys.iter().map(|key| key.as_ref().unwrap().depth));
+            }
+        }
+    }
+    depths
+}
+
+/// The held-key records `client` skipped on open.
+fn skipped(client: &E2eeClient) -> Vec<String> {
+    let reports = observe_reports(client);
+    client.flush_reports();
+    std::mem::take(&mut *reports.borrow_mut())
+        .into_iter()
+        .filter_map(|report| match report {
+            Report::SkippedRecord { document, .. } => Some(document),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Bob joins Alice's space after 100 rotations: the one delivery he
+/// receives opens every earlier key through the history links, and his
+/// device stores a single record for them. After a restart offline he
+/// still reads Alice's note written under the root version, from the keys
+/// his device derives again from the history links it keeps.
+#[test]
+fn a_member_who_joined_late_reads_the_root_version_offline_after_a_restart() {
+    let settings = EncryptionSettings::default();
+    let server = secure_authority_with(&settings, None);
+    let (alice, bob) = (account(0xa1), account(0xb0));
+    let alice_client = open_account(Rc::new(MemoryStore::new()), alice, settings.clone(), None);
+    let (alice_db, _alice_link) = session(&alice_client, &server, alice, &settings, 1, None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bob.sqlite");
+    let bob_store = MemoryStore::new();
+    let bob_client = open_account(Rc::new(bob_store.clone()), bob, settings.clone(), None);
+    let (bob_db, bob_link) = session(&bob_client, &server, bob, &settings, 2, Some(&path));
+    for (client, db) in [(&alice_client, &alice_db), (&bob_client, &bob_db)] {
+        assert_eq!(
+            drive(&server, &[db], client.ensure_account(db)).unwrap(),
+            AccountStatus::Active
+        );
+    }
+    let space = project(&alice_db, "plans");
+    pump(&server, &alice_db);
+    add_member(&server, &alice_db, space, alice);
+    drive(
+        &server,
+        &[&alice_db],
+        host_write(&alice_client, &alice_db, async || {
+            alice_db
+                .insert("notes", note(space, SECRET), Default::default())
+                .await
+        }),
+    )
+    .unwrap();
+    let address = space_address(&alice_db, space);
+    for _ in 0..100 {
+        drive(
+            &server,
+            &[&alice_db],
+            alice_client.rotate(&alice_db, &address),
+        )
+        .unwrap();
+    }
+
+    add_member(&server, &alice_db, space, bob);
+    assert_eq!(
+        drive(
+            &server,
+            &[&alice_db, &bob_db],
+            deliver_for(&alice_client, &alice_db, &address)
+        )
+        .unwrap(),
+        1
+    );
+    let notes = Query::from("notes").filter(eq(col("projectId"), lit(Value::Uuid(space))));
+    let prepared = bob_db.prepare_query(&notes).unwrap();
+    let _following = block_on(bob_db.subscribe(&prepared, Default::default())).unwrap();
+    pump(&server, &bob_db);
+    assert_eq!(
+        drive(&server, &[&bob_db], bob_client.acquire(&bob_db, &address)).unwrap(),
+        SpaceKeyState::Held
+    );
+    assert_eq!(stored_depths(&bob_store), [100]);
+    let rows = drive(
+        &server,
+        &[&bob_db],
+        host_read(&bob_client, &bob_db, async || {
+            bob_db.all(&prepared, local()).await
+        }),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    drop((_following, prepared, bob_link, bob_db, bob_client));
+
+    let bob_client = open_account(Rc::new(bob_store), bob, settings.clone(), None);
+    assert!(skipped(&bob_client).is_empty());
+    bob_client.set_online(false);
+    let config = DbConfig::new(
+        secure_schema_with(&settings),
+        DbIdentity {
+            node: NodeUuid::from_bytes([2; 16]),
+            author: bob,
+        },
+    )
+    .with_e2ee(bob_client.hooks());
+    let bob_db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+    assert!(block_on(bob_client.prepare(&bob_db)).unwrap());
+    let rows = all(&bob_db, notes).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cell("body"), Some(text(SECRET)));
+}
+
+/// The held-key document a runtime that predates derivation writes for
+/// `space`: one record per held key, in the same format. A store owner
+/// whose registry routes no key wrapper opens no history link, so it keeps
+/// every record, as that runtime does.
+fn first_release_document(client: &E2eeClient, space: &HeldSpace, removals: u64) -> Vec<u8> {
+    let mut allowed = MechanismAllowList::default();
+    allowed.key_wrap.clear();
+    let registry = Registry::builtin().allowing(&allowed).unwrap();
+    let domain = AppDomain::new(
+        &app_id().as_object_id().uuid().to_string(),
+        Some(ENVIRONMENT),
+    )
+    .unwrap();
+    let device = client.device().unwrap();
+    StoreOwner {
+        registry: &registry,
+        domain: &domain,
+        account_id: client.account_id(),
+        device: &device,
+    }
+    .seal_stored_document(space, &[], removals, &mut OsRandom)
+    .unwrap()
+}
+
+/// Alice's newer runtime and an older one that writes one record per key
+/// share her private store (two tabs across a deploy). Each save that
+/// meets the other's reads it, merges and saves both, and either document
+/// opens with every key and no skipped record:
+///
+/// ```text
+/// older ──save one record per key──► store ◄──save (conflict)── newer
+///                                      newer: read, merge, save one record
+/// newer ──save one record──► store ◄──save (conflict)── older
+///                              older: read (key 4 only), merge, save all
+/// ```
+#[test]
+fn an_older_and_a_newer_runtime_race_a_save_on_one_store() {
+    let settings = EncryptionSettings::default();
+    let server = secure_authority_with(&settings, None);
+    let alice = account(0xa1);
+    let store = MemoryStore::new();
+    let racing: Rc<RefCell<Option<Vec<u8>>>> = Rc::default();
+    let wrapped = StoreWithSaveHook::new(store.clone(), {
+        let (store, racing) = (store.clone(), racing.clone());
+        move |scope, doc, _, expected| {
+            let store = store.clone();
+            let older = doc
+                .starts_with("held-")
+                .then(|| racing.borrow_mut().take())
+                .flatten();
+            Box::pin(async move {
+                if let Some(older) = older {
+                    let incarnation = store.open_scope(scope).await.unwrap();
+                    store
+                        .save(scope, incarnation, doc, &older, expected)
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            })
+        }
+    });
+    let client = open_account(Rc::new(wrapped), alice, settings.clone(), None);
+    let (db, _link) = session(&client, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&db], client.ensure_account(&db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&db, "plans");
+    pump(&server, &db);
+    add_member(&server, &db, space, alice);
+    drive(
+        &server,
+        &[&db],
+        host_write(&client, &db, async || {
+            db.insert("notes", note(space, SECRET), Default::default())
+                .await
+        }),
+    )
+    .unwrap();
+    let address = space_address(&db, space);
+    for _ in 0..3 {
+        drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    }
+    assert_eq!(stored_depths(&store), [3]);
+    let held = || {
+        client.with_held(|held| {
+            let [space] = held.spaces() else {
+                panic!("one space root is held");
+            };
+            space.clone()
+        })
+    };
+    let removals = || {
+        let name = format!("held-{}", held().root_id());
+        let scope = store.scopes().pop().unwrap();
+        let stored = block_on(store.load(&scope, &name)).unwrap().unwrap();
+        decode_document(&stored.bytes).unwrap().revision
+    };
+    let reopened = |expected: &[u64]| {
+        let reopened = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+        assert!(skipped(&reopened).is_empty());
+        let depths = reopened.with_held(|held| {
+            held.spaces()[0]
+                .held()
+                .map(|(depth, _)| depth as u64)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(depths, expected);
+    };
+
+    // The older runtime saves first: the newer one's save of the fourth
+    // key meets it, reads all four records, and saves one.
+    *racing.borrow_mut() = Some(first_release_document(&client, &held(), removals()));
+    drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    assert!(racing.borrow().is_none(), "the older runtime saved first");
+    assert_eq!(stored_depths(&store), [4]);
+    reopened(&[0, 1, 2, 3, 4]);
+
+    // The older runtime saves after it: its save meets the newer document,
+    // whose one record it loads, and it writes one record per key it holds.
+    let scope = store.scopes().pop().unwrap();
+    let name = format!("held-{}", held().root_id());
+    let current = block_on(store.load(&scope, &name)).unwrap().unwrap();
+    let older = first_release_document(&client, &held(), removals());
+    let incarnation = block_on(store.open_scope(&scope)).unwrap();
+    block_on(store.save(&scope, incarnation, &name, &older, Some(current.revision))).unwrap();
+    assert_eq!(stored_depths(&store), [0, 1, 2, 3, 4]);
+    reopened(&[0, 1, 2, 3, 4]);
+
+    // The newer runtime's next save leaves the derived records out again.
+    drive(&server, &[&db], client.rotate(&db, &address)).unwrap();
+    assert_eq!(stored_depths(&store), [5]);
+    reopened(&[0, 1, 2, 3, 4, 5]);
 }
