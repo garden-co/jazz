@@ -10008,14 +10008,17 @@ impl Store {
         // A system table's rows are never deleted by any writer, except
         // member rows, which policies govern, and key deliveries under a
         // system policies version that derives a DELETE rule for them (the
-        // first release's is `false`). The table may be named by its
-        // stored name (a client's upload), so compare the owner's name.
+        // first release's is `false`). A replica evaluates no policy and
+        // its schema carries none, so it leaves a delivery's delete to the
+        // authority, which decides by the session's bundle. The table may
+        // be named by its stored name (a client's upload), so compare the
+        // owner's name.
         if jazz_model::schema::is_system_table(table_name) {
             let names = self.names();
             let logical = Self::logical_table_name(&names, table);
             let deletable = logical == jazz_model::schema::MEMBERS_TABLE
                 || (logical == jazz_model::schema::SPACE_DELIVERIES_TABLE
-                    && derives_delete(&write.policies, &write.source));
+                    && (self.client().is_some() || derives_delete(&write.policies, &write.source)));
             if !deletable {
                 return Err(system_row_immutable(table_name, "deleted"));
             }
