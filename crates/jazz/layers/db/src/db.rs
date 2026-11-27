@@ -1458,6 +1458,18 @@ pub trait AccountRegistryView {
 
 /// A write that would change or remove a row of a system table, which no
 /// writer may do (`verb` is "updated" or "deleted").
+/// Whether the policies governing `table` under `policies` name a DELETE
+/// rule other than `false`.
+fn derives_delete(policies: &Schema, table: &Table) -> bool {
+    let governing = match policies.policies_from.as_deref() {
+        Some(current) => current.by_stored(&table.stored),
+        None => Some(table),
+    };
+    governing
+        .and_then(|table| table.policy(Operation::Delete))
+        .is_some_and(|policy| *policy != PolicyExpr::False)
+}
+
 fn system_row_immutable(table: &str, verb: &str) -> Error {
     rejected(format!(
         "rows of `{table}` are never {verb}: it is one of Jazz's system tables"
@@ -9994,12 +10006,19 @@ impl Store {
         let table = &write.table;
         let table_name = &write.source.name;
         // A system table's rows are never deleted by any writer, except
-        // member rows, which policies govern. The table may be named by its
+        // member rows, which policies govern, and key deliveries under a
+        // system policies version that derives a DELETE rule for them (the
+        // first release's is `false`). The table may be named by its
         // stored name (a client's upload), so compare the owner's name.
-        if jazz_model::schema::is_system_table(table_name)
-            && Self::logical_table_name(&self.names(), table) != jazz_model::schema::MEMBERS_TABLE
-        {
-            return Err(system_row_immutable(table_name, "deleted"));
+        if jazz_model::schema::is_system_table(table_name) {
+            let names = self.names();
+            let logical = Self::logical_table_name(&names, table);
+            let deletable = logical == jazz_model::schema::MEMBERS_TABLE
+                || (logical == jazz_model::schema::SPACE_DELIVERIES_TABLE
+                    && derives_delete(&write.policies, &write.source));
+            if !deletable {
+                return Err(system_row_immutable(table_name, "deleted"));
+            }
         }
         // A delete by row id reads no user data (SPEC 7): its DELETE policy
         // alone decides, so a write-only principal may delete.

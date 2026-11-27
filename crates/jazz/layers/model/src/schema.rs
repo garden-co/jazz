@@ -87,6 +87,11 @@ pub fn is_system_table(name: &str) -> bool {
 /// deleted (rows of every system table are never updated).
 pub const MEMBERS_TABLE: &str = "__e2ee_members";
 
+/// The system table of space key deliveries. Core refuses deleting its
+/// rows unless the policies Jazz derived for it name a DELETE rule other
+/// than `false`, which only a later system policies version does.
+pub const SPACE_DELIVERIES_TABLE: &str = "__e2ee_space_deliveries";
+
 /// The system tables version that added a column or table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemTablesAddition {

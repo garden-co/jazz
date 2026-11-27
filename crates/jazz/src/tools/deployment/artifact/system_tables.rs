@@ -31,7 +31,7 @@ pub const SPACES: &str = "__e2ee_spaces";
 /// A space rotation: the next key version.
 pub const SPACE_SUCCESSORS: &str = "__e2ee_space_successors";
 /// A key version sealed to a member's account.
-pub const SPACE_DELIVERIES: &str = "__e2ee_space_deliveries";
+pub const SPACE_DELIVERIES: &str = crate::schema::SPACE_DELIVERIES_TABLE;
 
 pub const DEVICE_REQUESTS: &str = "__e2ee_device_requests";
 pub const DEVICE_KEYS: &str = "__e2ee_device_keys";
@@ -782,6 +782,43 @@ pub fn space_tables(
     Ok(tables.into_iter().map(str::to_owned).collect())
 }
 
+// ---------------------------------------------------------------------------
+// System policies versions
+// ---------------------------------------------------------------------------
+
+/// The newest system policies version Jazz released (the app file's
+/// `encryption.systemPolicies`). A released version's derived policies never
+/// change: a change to what they allow is the next version, which an app
+/// opts into, and it may differ only from that version on.
+pub const LATEST_RELEASED_SYSTEM_POLICIES: u32 = 1;
+
+/// The test-only system policies version, one past the newest release. It
+/// derives the newest release's policies, except that a member may delete
+/// a key delivery it sent: a stand-in for a later version's delete rule.
+#[cfg(feature = "testing")]
+pub const TEST_FIXTURE_SYSTEM_POLICIES: u32 = LATEST_RELEASED_SYSTEM_POLICIES + 1;
+
+/// The newest system policies version this build derives: the test
+/// fixture's with the `testing` feature.
+pub fn latest_system_policies() -> u32 {
+    #[cfg(feature = "testing")]
+    return TEST_FIXTURE_SYSTEM_POLICIES;
+    #[cfg(not(feature = "testing"))]
+    LATEST_RELEASED_SYSTEM_POLICIES
+}
+
+/// Refuses a system policies version this build does not derive, saying
+/// to upgrade `component` (the loader, the server).
+pub fn check_system_policies(version: u32, component: &str) -> Result<(), String> {
+    if (1..=latest_system_policies()).contains(&version) {
+        Ok(())
+    } else {
+        Err(format!(
+            "unknown system policies version {version}; upgrade the {component}"
+        ))
+    }
+}
+
 /// The policies of every system table, derived from the app's encryption
 /// declarations for `schema` (one schema version): protocol R1–R17, with
 /// `InheritsFrom` reaching the space tables `entries` name as `scope`.
@@ -792,12 +829,14 @@ pub fn space_tables(
 /// generation above 0 (`allowAccountReset`, protocol §2.11). What R5 and
 /// R6 read of Jazz's account registry (an account's founder, a root's
 /// kind) and an identity's predecessor generation is checked by core
-/// beside these policies.
+/// beside these policies. `systemPolicies` picks the version of these
+/// rules; an unknown one is refused, never derived as another.
 pub fn derive_e2ee_policies(
     schema: &Schema,
     entries: &BTreeMap<String, EncryptionEntry>,
     settings: &EncryptionSettings,
 ) -> Result<Permissions, String> {
+    check_system_policies(settings.system_policies, "server")?;
     if !check_e2ee_fragment(schema)? {
         return Err("encryption is declared but the schema lacks Jazz's system tables".to_owned());
     }
@@ -844,18 +883,26 @@ pub fn derive_e2ee_policies(
         SPACE_SUCCESSORS,
         immutable(me_member.clone(), create_or_rotate("authorAccountId")),
     );
-    put(
-        SPACE_DELIVERIES,
-        immutable(
+    #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
+    let mut deliveries = immutable(
+        me_member.clone(),
+        PolicyExpr::And(vec![
             me_member.clone(),
-            PolicyExpr::And(vec![
-                me_member.clone(),
-                member(this("recipientAccountId")),
-                eq("senderAccountId", me()),
-                created_by_me(),
-            ]),
-        ),
+            member(this("recipientAccountId")),
+            eq("senderAccountId", me()),
+            created_by_me(),
+        ]),
     );
+    // The test fixture's stand-in for a later version's delete rule: a
+    // member may delete a delivery it sent.
+    #[cfg(feature = "testing")]
+    if settings.system_policies == TEST_FIXTURE_SYSTEM_POLICIES {
+        deliveries.delete = OperationPolicy::using(PolicyExpr::And(vec![
+            me_member.clone(),
+            eq("senderAccountId", me()),
+        ]));
+    }
+    put(SPACE_DELIVERIES, deliveries);
 
     // Account and device tables (R2–R11). They check access only; clients
     // authenticate every record on replay.
