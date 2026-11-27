@@ -526,7 +526,10 @@ test("source-only fingerprint declarations typecheck without supplying runtime v
     for (const kind of ["napi", "wasm"])
       writeFileSync(
         join(root, `native-artifact-fingerprint-${kind}.ts`),
-        `export const EXPECTED_${kind.toUpperCase()}_ARTIFACT_FINGERPRINT = "${fingerprint}" as const;\n`,
+        `export const EXPECTED_${kind.toUpperCase()}_ARTIFACT_FINGERPRINT = "${fingerprint}" as const;\n` +
+          (kind === "wasm"
+            ? `export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT = "${fingerprint}" as const;\n`
+            : ""),
       );
     execFileSync(
       "pnpm",
@@ -956,4 +959,43 @@ test("fingerprint staging refuses a missing, mislabelled or tampered plain build
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("release builds the plain WASM in a parallel job and assembles and packs it with the full one", () => {
+  const workflow = readFileSync(
+    join(repositoryRoot, ".github/workflows/build-jazz-packages.yml"),
+    "utf8",
+  );
+  const job = (name) => {
+    const start = workflow.indexOf(`\n  ${name}:\n`);
+    assert.ok(start >= 0, `missing job ${name}`);
+    const next = workflow.slice(start + 1).search(/\n  [a-z0-9-]+:\n/);
+    return workflow.slice(start, next === -1 ? undefined : start + 1 + next);
+  };
+  // The full build's job no longer builds the plain one serially.
+  assert.match(job("build-wasm"), /run: pnpm --filter jazz-wasm build:full\n/);
+  assert.doesNotMatch(job("build-wasm"), /build:plain|jazz-wasm build\n/);
+  const plainUpload = job("build-wasm-plain").match(
+    /name: jazz-wasm-plain-pkg[\s\S]*?if-no-files-found: error/,
+  )?.[0];
+  assert.ok(plainUpload, "missing plain jazz-wasm package artifact upload");
+  assert.match(plainUpload, /path: crates\/jazz-wasm\/plain\/pkg/);
+  // The sealed manifest is dot-prefixed.
+  assert.match(plainUpload, /include-hidden-files: true/);
+
+  const assemble = job("assemble-packages");
+  assert.match(assemble, /needs:[\s\S]*- build-wasm-plain\n/);
+  const download = assemble.indexOf(
+    "name: jazz-wasm-plain-pkg\n          path: crates/jazz-wasm/plain/pkg",
+  );
+  const pack = assemble.indexOf("run: pnpm --filter jazz-wasm check:plain-pack");
+  const stage = assemble.indexOf("run: node dev/artifacts/stage-native-fingerprints.mjs");
+  assert.ok(download >= 0, "assembly downloads the plain package");
+  assert.ok(pack > download, "and checks the jazz-wasm tarball carries it");
+  assert.ok(stage > download, "before staging the expectations that need its manifest");
+  const scripts = JSON.parse(
+    readFileSync(join(repositoryRoot, "crates/jazz-wasm/package.json"), "utf8"),
+  ).scripts;
+  assert.equal(scripts["build:full"], "node ../../dev/artifacts/build.mjs wasm release");
+  assert.equal(scripts["build:plain"], "node ../../dev/artifacts/build.mjs wasm-plain release");
 });

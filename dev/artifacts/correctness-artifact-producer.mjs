@@ -28,6 +28,12 @@ const generatedNativeExpectations = [
     exportName: "EXPECTED_WASM_ARTIFACT_FINGERPRINT",
   },
   {
+    kind: "plain WASM",
+    manifestField: "wasmPlainFingerprint",
+    path: "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts",
+    exportName: "EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT",
+  },
+  {
     kind: "NAPI",
     manifestField: "napiFingerprint",
     path: "packages/jazz-tools/src/runtime/native-artifact-fingerprint-napi.ts",
@@ -43,6 +49,10 @@ const generatedNativeExpectations = [
 const generatedArtifactPathspecs = [
   "target/**",
   "crates/jazz-wasm/pkg/**",
+  "crates/jazz-wasm/plain/pkg/**",
+  "crates/jazz-wasm/plain/.pkg-stage-*",
+  "crates/jazz-wasm/plain/.pkg-backup-*",
+  "crates/jazz-wasm/plain/.pkg-transaction.json*",
   "crates/jazz-wasm/.pkg-stage-*",
   "crates/jazz-wasm/.pkg-backup-*",
   "crates/jazz-wasm/.pkg-transaction.json*",
@@ -99,7 +109,7 @@ function parseManifest(path) {
 
 function validateShape(manifest) {
   if (
-    manifest?.schema !== 3 ||
+    manifest?.schema !== 4 ||
     !shaPattern.test(manifest.source?.commit ?? "") ||
     !sourceTreePattern.test(manifest.source?.headTree ?? "") ||
     !sourceTreePattern.test(manifest.source?.indexTree ?? "") ||
@@ -110,8 +120,10 @@ function validateShape(manifest) {
     typeof manifest.source?.dirty !== "boolean" ||
     !snapshotFingerprintPattern.test(manifest.snapshotFingerprint ?? "") ||
     !hashPattern.test(manifest.wasmFingerprint ?? "") ||
+    !hashPattern.test(manifest.wasmPlainFingerprint ?? "") ||
     !hashPattern.test(manifest.napiFingerprint ?? "") ||
     typeof manifest.wasmPackage !== "string" ||
+    typeof manifest.wasmPlainPackage !== "string" ||
     typeof manifest.napiGeneration !== "string"
   )
     throw new Error("correctness artifacts: producer manifest has an invalid identity");
@@ -144,15 +156,17 @@ export function writeCorrectnessArtifactProducerManifest(rootInput, snapshot, ex
   if (expectedSource && JSON.stringify(expectedSource) !== JSON.stringify(source))
     throw new Error("correctness artifacts: source inputs changed while producing artifacts");
   const manifest = {
-    schema: 3,
+    schema: 4,
     source,
     snapshotFingerprint: snapshot.fingerprint,
     wasmFingerprint: snapshot.wasmFingerprint,
+    wasmPlainFingerprint: snapshot.wasmPlainFingerprint,
     napiFingerprint: snapshot.napiFingerprint,
     // These exact content-addressed paths are the consumer contract.  The
     // mutable package pointers are compatibility inputs for ordinary builds,
     // never correctness-consumer authority.
     wasmPackage: snapshot.wasmPackage,
+    wasmPlainPackage: snapshot.wasmPlainPackage,
     napiGeneration: snapshot.napiGeneration,
   };
   const path = correctnessArtifactProducerManifest(root);
@@ -182,8 +196,10 @@ export function verifyCorrectnessArtifactSnapshot(rootInput) {
   if (
     manifest.snapshotFingerprint !== snapshot.fingerprint ||
     manifest.wasmFingerprint !== snapshot.wasmFingerprint ||
+    manifest.wasmPlainFingerprint !== snapshot.wasmPlainFingerprint ||
     manifest.napiFingerprint !== snapshot.napiFingerprint ||
     manifest.wasmPackage !== snapshot.wasmPackage ||
+    manifest.wasmPlainPackage !== snapshot.wasmPlainPackage ||
     manifest.napiGeneration !== snapshot.napiGeneration
   )
     throw new Error("correctness artifacts: producer manifest does not match sealed snapshot");
@@ -206,6 +222,7 @@ export function correctnessArtifactConsumerEnvironment(rootInput) {
   return {
     JAZZ_CORRECTNESS_ARTIFACT_RUN: "1",
     JAZZ_CORRECTNESS_WASM_PACKAGE: manifest.snapshot.wasmPackage,
+    JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: manifest.snapshot.wasmPlainPackage,
     JAZZ_CORRECTNESS_NAPI_BINDING: join(manifest.snapshot.napiGeneration, "index.js"),
     JAZZ_CORRECTNESS_NAPI_FINGERPRINT: manifest.snapshot.napiFingerprint,
   };
@@ -221,6 +238,7 @@ export function verifyCorrectnessArtifactConsumerEnvironment(rootInput, env = pr
   const expected = {
     JAZZ_CORRECTNESS_ARTIFACT_RUN: "1",
     JAZZ_CORRECTNESS_WASM_PACKAGE: manifest.snapshot.wasmPackage,
+    JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: manifest.snapshot.wasmPlainPackage,
     JAZZ_CORRECTNESS_NAPI_BINDING: join(manifest.snapshot.napiGeneration, "index.js"),
     JAZZ_CORRECTNESS_NAPI_FINGERPRINT: manifest.snapshot.napiFingerprint,
   };

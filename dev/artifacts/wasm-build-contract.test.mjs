@@ -458,3 +458,25 @@ test("the plain build is wasm-pack's crate build without default features, under
     assert.equal(full[profile][2].includes("--no-default-features"), false);
   }
 });
+
+test("sealing the plain build drops wasm-pack's .gitignore, which would keep it out of the tarball", () => {
+  const { root } = fixture();
+  const previous = process.env.JAZZ_WASM_BUILD_FAULT;
+  try {
+    const stage = createWasmPackageStage(root, "fast", "wasm-plain");
+    writeFileSync(join(stage.path, "jazz_wasm_plain_bg.wasm"), moduleExporting(["wasmdb_open"]));
+    writeFileSync(join(stage.path, ".gitignore"), "*");
+    // Stop at the manifest write, after the module's checks: this test seals
+    // nothing, so it never reads this checkout's sources.
+    process.env.JAZZ_WASM_BUILD_FAULT = "manifest-write";
+    assert.throws(
+      () => sealWasmStage(stage.path, "wasm-plain", "fast"),
+      /planted staged manifest write failure/,
+    );
+    assert.equal(existsSync(join(stage.path, ".gitignore")), false);
+  } finally {
+    if (previous === undefined) delete process.env.JAZZ_WASM_BUILD_FAULT;
+    else process.env.JAZZ_WASM_BUILD_FAULT = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -337,7 +337,12 @@ export function sealWasmStage(stagePath, kind, profile) {
   }
   const module = readFileSync(wasm);
   assertNoBackendExports(module);
-  if (kind === "wasm-plain") assertNoEncryptionExports(module);
+  if (kind === "wasm-plain") {
+    assertNoEncryptionExports(module);
+    // wasm-pack's `.gitignore` of `*` would keep the plain build out of the
+    // jazz-wasm tarball (npm honours it there; `check:plain-pack`).
+    rmSync(join(stagePath, ".gitignore"), { force: true });
+  }
   writeWasmStageManifest(stagePath, profile, kind);
 }
 function atomicWrite(path, contents) {
