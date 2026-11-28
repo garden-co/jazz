@@ -1295,17 +1295,20 @@ impl Owner {
                 }
             }
             if let Some(published) = supersedes {
-                ended += self.end_pinned_sessions(
+                // Sync sessions ended above already: what is left pinned
+                // to another bundle is thin.
+                let pinned = self.end_pinned_sessions(
                     &|bundle| *bundle != published,
                     &superseded_error(&published),
                 );
-                if ended > 0 {
+                if pinned > 0 {
                     tracing::info!(
                         bundle = %published,
-                        ended,
+                        ended = pinned,
                         "new permissions bundle: sessions pinned to others reconnect"
                     );
                 }
+                ended += pinned;
             }
             #[cfg(all(test, feature = "native"))]
             if std::mem::take(&mut self.fail_next_reload) {

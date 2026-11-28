@@ -271,6 +271,23 @@ pub struct Since {
     pub context: Option<[u8; 32]>,
 }
 
+/// The digest of the bundle and claims a session's reads are evaluated
+/// under (see [`Store::read_context`]); `None` for neither.
+fn read_context_of(
+    bundle: Option<crate::catalogue::BundleId>,
+    claims: &Option<BTreeMap<String, Value>>,
+) -> Option<[u8; 32]> {
+    if bundle.is_none() && claims.is_none() {
+        return None;
+    }
+    let bytes = postcard::to_allocvec(&(bundle.map(|bundle| bundle.0), claims))
+        .expect("a session's bundle and claims encode");
+    Some(jazz_types::sha256::derive_key(
+        "jazz session read context v1",
+        &bytes,
+    ))
+}
+
 /// `_clock` of the first version of kind `n`: `_clock < band_start(PENDING)` is
 /// every accepted version (the settled-only cut).
 pub(crate) const fn band_start(n: i64) -> i64 {
@@ -3797,6 +3814,20 @@ struct Resume {
     /// without changing. `prior` is the result as of `since`; a row not in
     /// it ships, and supporting rows whose access changed ship or evict.
     prior: Option<HashSet<RowUuid>>,
+    /// The policies the client's result as of `since` was read under, when
+    /// they are another bundle's than the session's now (see [`Then`]):
+    /// `prior` was read under them, and so is whether the client could read
+    /// a supporting row then.
+    then: Option<Rc<Schema>>,
+}
+
+/// The read a result settled under another bundle ran as: the query
+/// prepared under that bundle's policies, and the policies. A session
+/// re-pinned to a new bundle (a deploy publishes one with every schema
+/// version) resumes from what it was shown under the old one.
+pub(crate) struct Then {
+    prepared: PreparedQuery,
+    policies: Rc<Schema>,
 }
 
 /// What a resumed opening may leave out while following supporting rows:
@@ -3815,6 +3846,9 @@ struct Follow<'w> {
     identity: Option<AuthorSubject>,
     /// The policies `identity` reads by (its session's).
     policies: Rc<Schema>,
+    /// The policies `identity` read by as of a resume's floor, when they
+    /// are another bundle's than its session's now ([`Resume::then`]).
+    then: Option<Rc<Schema>>,
     out: &'w mut Vec<Image>,
     watch: &'w mut Watches,
     held: &'w mut Kept,
@@ -5491,8 +5525,9 @@ impl Store {
 
     /// Whether a found supporting row ships: not watched yet (the replica
     /// does not hold it current), unless the client holds this version
-    /// since the floor and could read it then. A row it could not read
-    /// then entered through a membership input that changed.
+    /// since the floor and could read it then, by `policies` (those it read
+    /// by as of the floor). A row it could not read then entered through a
+    /// membership input or a policy that changed.
     async fn ships(
         &self,
         table: &str,
@@ -5753,7 +5788,7 @@ impl Store {
                     unwatched || fresh,
                     floor,
                     follow.identity,
-                    &follow.policies,
+                    follow.then.as_deref().unwrap_or(&follow.policies),
                 )
                 .await?;
             // A row that ships may point at rows the client never had:
@@ -5838,7 +5873,7 @@ impl Store {
                         unwatched,
                         floor,
                         follow.identity,
-                        &follow.policies,
+                        follow.then.as_deref().unwrap_or(&follow.policies),
                     )
                     .await?
                 {
@@ -9032,6 +9067,7 @@ impl Store {
         support: &[Support],
         since: u64,
         request_claims: bool,
+        then: Option<&Then>,
     ) -> Result<Option<Resume>, Error> {
         if self.e2ee_hooks().is_some() {
             return Ok(None);
@@ -9077,7 +9113,18 @@ impl Store {
             }
             inputs.insert(table);
         }
-        let mut moved = false;
+        // Read under another bundle's policies, the client may have been
+        // shown other rows: the result as of `since` is read again under
+        // them, whatever was written since, and their own inputs count.
+        let mut moved = then.is_some();
+        if let (Some(then), Some(author)) = (then, identity) {
+            let policies = then.policies.policy_schema();
+            for table in inputs.clone() {
+                if policies.by_stored(&table).is_some() {
+                    inputs.extend(self.read_policy_tables(policies, &table, author)?);
+                }
+            }
+        }
         for table in &inputs {
             if self.owner().by_stored(table).is_none() {
                 moved = true;
@@ -9112,6 +9159,7 @@ impl Store {
                 cut: Some(Cut::at(Pos::at(since))),
                 ..read.clone()
             };
+            let prepared = then.map_or(prepared, |then| &then.prepared);
             Some(
                 self.run(prepared, identity, &read)
                     .await?
@@ -9122,7 +9170,11 @@ impl Store {
         } else {
             None
         };
-        Ok(Some(Resume { since, prior }))
+        Ok(Some(Resume {
+            since,
+            prior,
+            then: then.map(|then| then.policies.clone()),
+        }))
     }
 
     /// A session's serializable commit as this relay uploads it, under
@@ -13139,16 +13191,45 @@ impl Store {
     /// result settled under the same one ([`Since::context`]).
     pub(crate) fn read_context(&self, index: usize) -> Option<[u8; 32]> {
         let session = &self.sessions.borrow()[index];
-        if session.bundle.is_none() && session.claims.is_none() {
-            return None;
-        }
-        let bytes =
-            postcard::to_allocvec(&(session.bundle.map(|bundle| bundle.0), &session.claims))
-                .expect("a session's bundle and claims encode");
-        Some(jazz_types::sha256::derive_key(
-            "jazz session read context v1",
-            &bytes,
-        ))
+        read_context_of(session.bundle, &session.claims)
+    }
+
+    /// The schema and policies a result session `index` settled under
+    /// `context` was read by, when `context` is not the session's now but
+    /// names another published bundle with the session's claims (see
+    /// [`Then`]): the session's version, governed by that bundle's
+    /// policies. `None` when no bundle matches (the claims changed, or the
+    /// result was read unpinned).
+    pub(crate) async fn settled_view(
+        &self,
+        index: usize,
+        context: [u8; 32],
+    ) -> Result<Option<(Rc<Schema>, Rc<Schema>)>, Error> {
+        let (bundle, claims, version) = {
+            let session = &self.sessions.borrow()[index];
+            (session.bundle, session.claims.clone(), session.version)
+        };
+        // Only a pinned session moves between bundles.
+        let Some(bundle) = bundle else {
+            return Ok(None);
+        };
+        let Some(old) = crate::catalogue::bundle_ids(&self.conn)
+            .await?
+            .into_iter()
+            .find(|old| *old != bundle && read_context_of(Some(*old), &claims) == Some(context))
+        else {
+            return Ok(None);
+        };
+        let (Some((written, _)), Some((_, governing))) =
+            (self.bundle(&bundle).await?, self.bundle(&old).await?)
+        else {
+            return Ok(None);
+        };
+        // Named as the session reads now (its declared version, else its
+        // bundle's write version), governed by the old bundle's policies.
+        Ok(self
+            .governed_by(version.unwrap_or(written), governing.clone())
+            .map(|view| (view, governing)))
     }
 
     /// The schema whose policies govern session `index`: its bundle's,
@@ -14974,6 +15055,7 @@ impl Db {
                         owner: id,
                         identity: policy,
                         policies: inner.session_policies(index),
+                        then: resume.as_ref().and_then(|resume| resume.then.clone()),
                         out: &mut extra,
                         watch: &mut watch,
                         held: &mut held_rows,
@@ -15785,6 +15867,42 @@ impl Db {
         schema.policies_from.clone().unwrap_or(schema)
     }
 
+    /// The read a session's result settled under another bundle ran as
+    /// (see [`Store::settled_view`]): `query` prepared as `prepare` prepares
+    /// it, on a handle that reads by that bundle's policies.
+    async fn settled_under(
+        &self,
+        index: usize,
+        since: Option<&Since>,
+        context: Option<[u8; 32]>,
+        prepare: impl FnOnce(&Db) -> Result<PreparedQuery, Error>,
+    ) -> Result<Option<Then>, Error> {
+        let Some(settled) = since
+            .and_then(|since| since.context)
+            .filter(|settled| Some(*settled) != context)
+        else {
+            return Ok(None);
+        };
+        let Some((view, policies)) = self
+            .inner
+            .without_overlay()
+            .settled_view(index, settled)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let db = Db {
+            inner: self.inner.clone(),
+            view: Some(view),
+            defer_fetches: self.defer_fetches,
+            origin: None,
+        };
+        Ok(Some(Then {
+            prepared: prepare(&db)?,
+            policies,
+        }))
+    }
+
     async fn session_db(&self, index: usize) -> Db {
         let view = self.inner.without_overlay().session_schema(index).await;
         Db {
@@ -16008,8 +16126,20 @@ impl Db {
                 // A session reads by its bundle's policies and its claims: it
                 // resumes only from a result settled under the same ones
                 // (others may have shown other rows), else opens fresh.
+                // One settled under another bundle with the same claims (a
+                // deploy re-pins the session to a new one) resumes from what
+                // that bundle's policies showed.
                 let context = inner.read_context(index);
-                if let Some(since) = since.filter(|since| since.context == context) {
+                let then = db
+                    .settled_under(index, since.as_ref(), context, |db| {
+                        Ok(with_claims(
+                            db.prepare_query_bound(&query, prepared.binding.clone())?,
+                        ))
+                    })
+                    .await?;
+                if let Some(since) =
+                    since.filter(|since| since.context == context || then.is_some())
+                {
                     let resume = inner
                         .resume_from(
                             &prepared,
@@ -16018,6 +16148,7 @@ impl Db {
                             &support,
                             since.through,
                             false,
+                            then.as_ref(),
                         )
                         .await?;
                     if let Some(resume) = resume {
@@ -16354,7 +16485,14 @@ impl Db {
                     // Only from a result settled under this session's bundle
                     // and claims.
                     let context = inner.read_context(index);
-                    match since.filter(|since| since.context == context) {
+                    let then = db
+                        .settled_under(index, since.as_ref(), context, |db| {
+                            Ok(with_claims(
+                                db.prepare_query_bound(&query, prepared.binding.clone())?,
+                            ))
+                        })
+                        .await?;
+                    match since.filter(|since| since.context == context || then.is_some()) {
                         Some(since) => {
                             inner
                                 .resume_from(
@@ -16364,6 +16502,7 @@ impl Db {
                                     &support,
                                     since.through,
                                     prepared.request_claims.is_some(),
+                                    then.as_ref(),
                                 )
                                 .await?
                         }
@@ -16453,6 +16592,7 @@ impl Db {
                     owner: id,
                     identity: policy,
                     policies: inner.session_policies(index),
+                    then: resume.as_ref().and_then(|resume| resume.then.clone()),
                     out: &mut extra,
                     watch: &mut watch,
                     held: &mut held,
