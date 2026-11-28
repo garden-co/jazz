@@ -1622,6 +1622,10 @@ impl ServerRuntimeHandle {
     /// a publish that commits always ends them, so a deployment retried
     /// after a later failure (which then changes nothing) leaves no session
     /// on the permissions it replaced.
+    ///
+    /// A change that admits a schema version also ends every sync session,
+    /// told to reconnect later: its client resumes and is sent only what
+    /// changed, instead of every subscription's result again.
     pub async fn apply_catalogue(
         &self,
         change: CatalogueChange,

@@ -1151,6 +1151,91 @@ mod tests {
         );
     }
 
+    /// Deploying a new schema version ends every sync session, pinned or
+    /// not, told to reconnect later: its client resumes, and is sent only
+    /// what changed, where restating its subscriptions in place would send
+    /// every result again. A thin session, which holds no replica to resume
+    /// from, stays. Deploying new permissions alone admits no version.
+    ///
+    /// ```text
+    /// deploy v1 ──► alice (pinned), backend (unpinned), thin
+    /// deploy v2 (adds a table) ──► alice, backend: NotReady/Later "schema changed"; thin stays
+    /// ```
+    #[test]
+    fn deploying_a_new_schema_version_ends_every_sync_session() {
+        let mut core = core();
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let alice = core
+            .open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        let backend = core
+            .open_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        let thin = core
+            .open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        core.tick();
+        for session in [alice, backend, thin] {
+            core.take_output(session);
+        }
+
+        let v1 = deploy_request(&source());
+        let mut next = source();
+        let extra = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("extra")
+                    .column("body", ColumnType::Bytea)
+                    .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+            )
+            .build();
+        next.extend(extra);
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        assert!(deploy(&mut core, request).changed);
+
+        for session in [alice, backend] {
+            let ended = core.take_output(session);
+            let [.., Err(error)] = ended.as_slice() else {
+                panic!("expected the session's error, got {ended:?}");
+            };
+            assert_eq!(error.code, jazz::wire::WireErrorCode::NotReady);
+            assert_eq!(error.retry, jazz::wire::WireRetry::Later);
+            assert!(error.message.contains("schema changed"), "{error:?}");
+        }
+        assert!(
+            core.take_output(thin).iter().all(Result::is_ok),
+            "the thin session stays"
+        );
+    }
+
     /// Deploying the same request twice changes nothing the second time:
     /// it reports `changed: false`, publishes no artifacts, and ends no
     /// session pinned to the bundle.

@@ -1265,7 +1265,8 @@ impl Owner {
     /// `kept` host-table values in it (see [`Db::apply_catalogue_checked`]),
     /// and with `supersedes` (a bundle the change publishes new to this
     /// store) end every session pinned to another bundle (see
-    /// `ServerRuntimeHandle::apply_catalogue`). How many sessions ended,
+    /// `ServerRuntimeHandle::apply_catalogue`). A change that admits a
+    /// schema version ends every sync session too. How many sessions ended,
     /// which they did even when a later step failed, and the outcome.
     fn apply_catalogue_keeping(
         &mut self,
@@ -1274,13 +1275,27 @@ impl Owner {
         kept: &[crate::portable::deployment::KeptValue],
     ) -> (usize, Result<(), CatalogueApplyError>) {
         let mut ended = 0;
+        let admits = !change.admit.is_empty();
         let result = (|| {
             block_on(self.db.apply_catalogue_checked(change, kept, async |db| {
                 crate::portable::deployment::check_stored_columns(db, kept).await
             }))
             .map_err(CatalogueApplyError::from)?;
+            // A new version restates every subscription in place, and a
+            // sync session would ship its whole results again in one tick.
+            // Ended now, before any tick serves that, its client reconnects
+            // and resumes: it is sent only what changed since what it holds.
+            if admits {
+                ended = self.end_sync_sessions(&schema_changed_error());
+                if ended > 0 {
+                    tracing::info!(
+                        ended,
+                        "new schema version: sync sessions reconnect and resume"
+                    );
+                }
+            }
             if let Some(published) = supersedes {
-                ended = self.end_pinned_sessions(
+                ended += self.end_pinned_sessions(
                     &|bundle| *bundle != published,
                     &superseded_error(&published),
                 );
@@ -1481,6 +1496,17 @@ impl Owner {
         ended
     }
 
+    /// End every sync session (not thin ones, which hold no replica to
+    /// resume from), telling each `error` first. How many ended.
+    fn end_sync_sessions(&mut self, error: &jazz::wire::WireError) -> usize {
+        let ending: Vec<ServerSession> = self.sessions.keys().copied().collect();
+        for &id in &ending {
+            let _ = self.sessions[&id].output.send((Err(error.clone()), 0));
+            self.close_session(id);
+        }
+        ending.len()
+    }
+
     fn close_session(&mut self, session: ServerSession) {
         if let Some(session) = self.sessions.remove(&session) {
             self.db.disconnect_subscriber(session.subscriber);
@@ -1654,6 +1680,17 @@ impl Owner {
         }
         self.close_session(session);
     }
+}
+
+/// What a sync session is told when a new schema version is admitted:
+/// reconnect later, as for new permissions. The client resumes, so it is
+/// sent only what changed rather than every result again.
+fn schema_changed_error() -> jazz::wire::WireError {
+    jazz::wire::WireError::new(
+        WireErrorCode::NotReady,
+        WireRetry::Later,
+        "schema changed: a new schema version was published; reconnect and resume",
+    )
 }
 
 /// What a session pinned to a bundle other than `published` is told when it
