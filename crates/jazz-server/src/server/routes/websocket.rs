@@ -7844,6 +7844,210 @@ mod tests {
         assert_eq!(bodies, vec![CoreValue::String("Hey world!".to_owned())]);
     }
 
+    /// A thin client edits, through a branch view, a document its draft
+    /// inherits from main: `updateLargeValuesWithOptions` (SPEC 8.14) applies
+    /// the edit to main's value and copies the row into the draft, standalone
+    /// and inside a transaction, and main keeps its value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thin_partial_value_updates_apply_through_a_branch_view() {
+        use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec, ReadViewSpec};
+        use jazz::thin::{ThinBody, ThinOp};
+        use jazz::tools::{ColumnDescriptor, ColumnMergeStrategy, RowDescriptor, TableName};
+        let source = Schema::from([(
+            TableName::new("notes"),
+            PublicTableSchema {
+                columns: RowDescriptor::new(vec![
+                    ColumnDescriptor::new("branch_id", ColumnType::Uuid),
+                    ColumnDescriptor::new("body", ColumnType::Text)
+                        .merge_strategy(ColumnMergeStrategy::Markdown),
+                ]),
+                indexed_columns: None,
+                composite_indexes: Vec::new(),
+                policies: public_table_policies(),
+                branch_by: vec!["branch_id".into()],
+                history: Default::default(),
+            },
+        )]);
+        let state = ServerBuilder::new(AppId::random())
+            .with_auth_config(AuthConfig {
+                admin_secret: Some("admin-secret".to_owned()),
+                backend_secret: Some("backend-secret".to_owned()),
+                ..Default::default()
+            })
+            .with_storage(StorageBackend::InMemory)
+            .build()
+            .await
+            .expect("build thin test state")
+            .state;
+        publish_source_bundle(&state, &source).await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+        let mut ws = open_thin_ws(addr, &state, alice).await;
+        bind_thin_schema(&mut ws, &source).await;
+        let branch = |byte: u8| {
+            BranchSelector::new([(
+                "branch_id",
+                CoreValue::Uuid(uuid::Uuid::from_bytes([byte; 16])),
+            )])
+        };
+        let (main, draft) = (branch(0x10), branch(0x20));
+        let json = |value: serde_json::Value| serde_json::to_vec(&value).unwrap();
+        let body = |text: &str| {
+            let descriptor =
+                jazz::records::RecordDescriptor::new([("body", jazz::records::ValueType::String)]);
+            let record = jazz::records::OwnedRecord::new(
+                descriptor
+                    .create(&[CoreValue::String(text.to_owned())])
+                    .expect("note record"),
+                descriptor,
+            );
+            jazz::binding_codec::encode_named_cells(&record).expect("encode note cells")
+        };
+        send_thin(
+            &mut ws,
+            1,
+            ThinOp::Insert {
+                table: "notes".to_owned(),
+                cells: body("Hello"),
+                options: json(serde_json::json!({ "branch": main })),
+                transaction: None,
+            },
+        )
+        .await;
+        let ThinBody::Written { row, .. } = thin_answer(&mut ws, 1).await else {
+            panic!("the insert must commit");
+        };
+        const TX: &str = "0190f3e4000070008000000000000011";
+        let view =
+            serde_json::json!({ "head": draft, "base": BranchViewBase::Current(main.clone()) });
+        let edit = |transaction: Option<&str>, mutations: serde_json::Value| {
+            ThinOp::UpdateLargeValuesWithOptions {
+                table: "notes".to_owned(),
+                row,
+                patch: body_patch(),
+                mutations: json(mutations),
+                options: json(view.clone()),
+                transaction: transaction.map(str::to_owned),
+            }
+        };
+        fn body_patch() -> Vec<u8> {
+            let descriptor = jazz::records::RecordDescriptor::new(Vec::<(
+                &str,
+                jazz::records::ValueType,
+            )>::new());
+            let record = jazz::records::OwnedRecord::new(
+                descriptor.create(&[]).expect("empty patch"),
+                descriptor,
+            );
+            jazz::binding_codec::encode_named_cells(&record).expect("encode empty patch")
+        }
+        send_thin(
+            &mut ws,
+            2,
+            edit(
+                None,
+                serde_json::json!([{
+                    "kind": "text_edit",
+                    "column": "body",
+                    "text": "Hello world",
+                    "edited_from": "Hello",
+                }]),
+            ),
+        )
+        .await;
+        match thin_answer(&mut ws, 2).await {
+            ThinBody::Written { .. } => {}
+            other => panic!("the view's text edit must commit, got {other:?}"),
+        }
+        send_thin(
+            &mut ws,
+            3,
+            ThinOp::Begin {
+                transaction: TX.to_owned(),
+                kind: "mergeable".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(thin_answer(&mut ws, 3).await, ThinBody::Ok);
+        send_thin(
+            &mut ws,
+            4,
+            edit(
+                Some(TX),
+                serde_json::json!([{
+                    "kind": "splice",
+                    "column": "body",
+                    "within": { "kind": "text_utf16", "from": 11, "to": 11 },
+                    "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+                }]),
+            ),
+        )
+        .await;
+        match thin_answer(&mut ws, 4).await {
+            ThinBody::Staged { .. } => {}
+            other => panic!("the transaction's splice must stage, got {other:?}"),
+        }
+        send_thin(
+            &mut ws,
+            5,
+            ThinOp::Commit {
+                transaction: TX.to_owned(),
+            },
+        )
+        .await;
+        match thin_answer(&mut ws, 5).await {
+            ThinBody::Written { .. } => {}
+            other => panic!("the transaction must commit, got {other:?}"),
+        }
+        let read = |head: &BranchSelector, base: Option<BranchViewBase>| {
+            json(serde_json::json!({
+                "tier": "remote",
+                "read_view": ReadViewSpec {
+                    source: ReadViewSourceSpec::BranchView {
+                        head: head.clone(),
+                        base,
+                    },
+                    include_deleted: false,
+                },
+            }))
+        };
+        let mut bodies = Vec::new();
+        for (id, options) in [
+            (6, read(&draft, Some(BranchViewBase::Current(main.clone())))),
+            (7, read(&main, None)),
+        ] {
+            send_thin(
+                &mut ws,
+                id,
+                ThinOp::Query {
+                    query: postcard::to_allocvec(&jazz::query::Query::from("notes")).unwrap(),
+                    options,
+                    transaction: None,
+                },
+            )
+            .await;
+            let ThinBody::Rows { rows, .. } = thin_answer(&mut ws, id).await else {
+                panic!("the query must answer rows");
+            };
+            bodies.push(
+                jazz::binding_codec::decode_rows(&rows)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|batch| batch.rows)
+                    .filter_map(|row| row.cells.get("body").cloned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            bodies,
+            vec![
+                vec![CoreValue::String("Hello world!".to_owned())],
+                vec![CoreValue::String("Hello".to_owned())],
+            ],
+            "the draft has both edits; main keeps its value"
+        );
+    }
+
     /// Large writes sent together, and small requests sent while they are
     /// queued, all get answered on the one connection: past the session's
     /// room a request waits, it does not end the session.

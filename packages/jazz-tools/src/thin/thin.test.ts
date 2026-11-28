@@ -423,6 +423,69 @@ describe("thin client", () => {
     expect(await db.one(app.documents, { branch: "main" })).toMatchObject({ title: "Changed" });
   }, 60_000);
 
+  it("applies partial-value updates through a branch view, copying the inherited row", async () => {
+    const server = await startServer();
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const view = { branch: "draft", base: "main" } as const;
+    await db
+      .update(
+        app.documents,
+        original.value.id,
+        {},
+        {
+          ...view,
+          applyDiffs: {
+            title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+          },
+        },
+      )
+      .wait({ tier: "global" });
+    expect(await db.one(app.documents, view)).toMatchObject({
+      branch: "draft",
+      title: "Hello, world",
+    });
+    expect(await db.one(app.documents, { branch: "main" })).toMatchObject({
+      title: "Hello world",
+    });
+  }, 60_000);
+
+  // An older core (Jazz Cloud runs beta.0) negotiates no
+  // FEATURE_THIN_VIEW_PARTIAL_UPDATES: the edit is refused here, unsent, and
+  // the link keeps serving everything else.
+  it("refuses a branch-view partial-value update when the server did not negotiate it", async () => {
+    const server = await startServer();
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const diff = {
+      applyDiffs: {
+        title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+      },
+    };
+    expect(() =>
+      db.update(app.documents, original.value.id, {}, { branch: "draft", base: "main", ...diff }),
+    ).toThrow("in branch views are not supported by this Jazz server yet");
+    // Nothing was written, and the link still serves ordinary writes.
+    await db
+      .update(app.documents, original.value.id, { title: "Hi world" }, { branch: "main" })
+      .wait({ tier: "global" });
+    expect(await db.one(app.documents, { branch: "draft", base: "main" })).toMatchObject({
+      branch: "draft",
+      title: "Hi world",
+    });
+  }, 60_000);
+
   it("keeps each user's live queries to that user's rows", async () => {
     const server = await startServer();
     const alice = await thinDb(server);

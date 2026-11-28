@@ -84,6 +84,7 @@ import {
 } from "../runtime/native-runtime/websocket.js";
 import {
   FEATURE_THIN_RESULTS,
+  FEATURE_THIN_VIEW_PARTIAL_UPDATES,
   decodeThinResponse,
   encodeAdmittedThinRequest,
   MAX_THIN_MESSAGE_BYTES,
@@ -490,7 +491,7 @@ export class ThinRuntime implements Runtime {
         this.authJson,
         this.author === undefined ? runtimeRandomBytes(16) : new TextEncoder().encode(this.author),
       ),
-      features: FEATURE_THIN_RESULTS,
+      features: FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES,
       authJson: this.authJson,
       WebSocket: this.WebSocketImpl,
       onFrame: (frame) => this.receive(carrier, frame),
@@ -826,7 +827,20 @@ export class ThinRuntime implements Runtime {
     return { answer, oneShot };
   }
 
+  /** Whether this connection's server serves branch-view partial-value
+   * updates (`FEATURE_THIN_VIEW_PARTIAL_UPDATES`). */
+  private servesViewPartialUpdates(): boolean {
+    return ((this.carrier?.features ?? 0) & FEATURE_THIN_VIEW_PARTIAL_UPDATES) !== 0;
+  }
+
   private transmit(id: number, oneShot: OneShot): void {
+    // A server without the op cannot decode it and would drop the link, so a
+    // branch-view partial-value edit is refused here instead, unsent.
+    if (oneShot.op.type === "updateLargeValuesWithOptions" && !this.servesViewPartialUpdates()) {
+      this.oneShots.delete(id);
+      oneShot.reject(viewPartialUpdatesUnsupported());
+      return;
+    }
     // Past its window, a resend could find its dedupe entry gone and be
     // written again: it ends with its fate unknown instead.
     if (oneShot.resending && resendWindowPassed(oneShot)) {
@@ -1188,14 +1202,13 @@ export class ThinRuntime implements Runtime {
     writeContext?: string | null,
   ): MutationResult {
     const context = this.writeTarget(writeContext, "Update");
-    // The thin protocol's `updateLargeValues` op carries no write target
-    // yet: refuse rather than edit the root.
-    if (context.branchView) {
-      throw new Error(
-        "Partial-value updates (applyDiffs, editedFrom) are not yet supported in branch views.",
-      );
-    }
     this.definition(table);
+    if (context.branchView && this.bound && !this.servesViewPartialUpdates()) {
+      throw viewPartialUpdatesUnsupported();
+    }
+    // Through a branch view the edit travels with its view, as
+    // `updateLargeValuesWithOptions`, which only a server that negotiated
+    // it is sent (see `transmit`).
     return this.mutate(context, {
       type: "updateLargeValues",
       table,
@@ -1203,6 +1216,7 @@ export class ThinRuntime implements Runtime {
       values,
       descriptors,
       updatedAtMs: context.updatedAtMs,
+      ...(context.branchView ? { options: viewOptions(context) } : {}),
     });
   }
 
@@ -1881,6 +1895,12 @@ function writtenRow(context: WriteTarget, op: ThinOp): WrittenRow | undefined {
 }
 
 /** Write options for a write through a branch view. */
+function viewPartialUpdatesUnsupported(): Error {
+  return new Error(
+    "Partial-value updates (applyDiffs, editedFrom) in branch views are not supported by this Jazz server yet.",
+  );
+}
+
 function viewOptions(context: WriteTarget): object {
   return {
     head: context.branchView?.head,

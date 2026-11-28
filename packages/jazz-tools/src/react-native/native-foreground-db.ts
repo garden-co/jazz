@@ -969,6 +969,42 @@ export class NativeForegroundDb {
     return nativeWrite(this, response.txId, rowId);
   }
 
+  /**
+   * Partial-value updates through a branch view (`{ head?, base?,
+   * updatedAtMs? }`). A native build from before the command refuses it, and
+   * so does this call, explicitly, rather than writing the root.
+   */
+  updateLargeValuesWithOptions(
+    table: string,
+    rowId: Uint8Array,
+    patch: Uint8Array,
+    descriptors: readonly unknown[],
+    options?: { head?: unknown; base?: unknown; updatedAtMs?: number },
+  ): NativeForegroundWrite {
+    let response: ForegroundResponse;
+    try {
+      response = this.execute({
+        type: "updateLargeValuesWithOptions",
+        table,
+        rowId,
+        patch,
+        descriptorsJson: JSON.stringify(descriptors),
+        optionsJson: JSON.stringify(options ?? {}),
+      });
+    } catch (error) {
+      if (rejectsCommand(error) || isUnencodedCommand(error)) {
+        throw new Error(
+          "Partial-value updates (applyDiffs, editedFrom) in branch views are not supported by this native build yet; rebuild the native app with this Jazz version.",
+        );
+      }
+      throw error;
+    }
+    if (response.type === "operationError") throw foregroundOperationError(response);
+    if (response.type !== "transactionCommitted")
+      return unexpected("updateLargeValuesWithOptions", response.type);
+    return nativeWrite(this, response.txId, rowId);
+  }
+
   beginStreamingMutation(
     table: string,
     rowId: Uint8Array,
@@ -1320,6 +1356,11 @@ function formatTransactionId(bytes: Uint8Array<ArrayBufferLike>): string {
  * older than the code threw the same text for every failure, so without a
  * code only that text says so.
  */
+/** A `jazz-rn` command codec from before a command cannot encode it. */
+function isUnencodedCommand(error: unknown): boolean {
+  return error instanceof Error && error.message === "Unsupported native foreground command";
+}
+
 function rejectsCommand(error: unknown): boolean {
   const code =
     typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;

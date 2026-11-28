@@ -78,6 +78,14 @@ pub const FEATURE_TYPED_ERROR_REASON: WireFeatures = 1 << 14;
 /// The replica accepts the ReplaceHolds sync message (v1, tag 21) on an existing link.
 pub const FEATURE_REPLACE_HOLDS: WireFeatures = 1 << 15;
 
+/// The thin server decodes and serves
+/// [`crate::thin::ThinOp::UpdateLargeValuesWithOptions`] (partial-value
+/// updates through a branch view, thin op tag 18). A server without it
+/// cannot decode that op and drops the link, so a thin client sends it only
+/// over a link that negotiated this, and otherwise refuses the branch-view
+/// edit locally as not supported by the server.
+pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
