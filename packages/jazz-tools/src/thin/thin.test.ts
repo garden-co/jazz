@@ -486,6 +486,64 @@ describe("thin client", () => {
     });
   }, 60_000);
 
+  // The send-time gate: an edit queued while offline is judged against the
+  // link it would go out on. An older core cannot decode thin op tag 18 and
+  // would close the whole link (`thin_malformed`), so the edit is refused,
+  // unsent, and the link reconnects and serves on.
+  it("refuses unsent a branch-view edit queued offline when the next link is to an older core", async () => {
+    const opTags = (frames: Uint8Array[]): number[] =>
+      frames.flatMap((frame) => {
+        const reader = new PostcardReader(frame);
+        if (Number(reader.u64()) !== 4) return [];
+        reader.u64();
+        return [Number(reader.u64())];
+      });
+    const first = await startServer();
+    const port = Number(new URL(first.url).port);
+    const db = await thinDb(first);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const sent: Uint8Array[] = [];
+    const prototype = ThinRuntime.prototype as unknown as {
+      sendFrame: (...args: unknown[]) => boolean;
+    };
+    const sendFrame = prototype.sendFrame;
+    vi.spyOn(prototype, "sendFrame").mockImplementation(function (this: unknown, ...args) {
+      sent.push(args[1] as Uint8Array);
+      return sendFrame.apply(this, args);
+    });
+    await first.stop();
+    await expect
+      .poll(() => db.getSyncStatus().link.state, { timeout: 5_000 })
+      .not.toBe("connected");
+    // The next link negotiates an older core's features: no bit 16.
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const edit = db.update(
+      app.documents,
+      original.value.id,
+      {},
+      {
+        branch: "draft",
+        base: "main",
+        applyDiffs: {
+          title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+        },
+      },
+    );
+    server = await startTestJazz({ app, permissions, coreOptions: { inMemory: true }, port });
+    const error = await edit.wait({ tier: "global" }).then(
+      () => undefined,
+      (failure: unknown) => failure,
+    );
+    expect(String(error)).toMatch(/not supported by this Jazz server yet/);
+    expect(opTags(sent)).not.toContain(18);
+    await expect.poll(() => db.getSyncStatus().link.state, { timeout: 10_000 }).toBe("connected");
+  }, 60_000);
+
   it("keeps each user's live queries to that user's rows", async () => {
     const server = await startServer();
     const alice = await thinDb(server);

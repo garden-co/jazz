@@ -1349,6 +1349,11 @@ function formatTransactionId(bytes: Uint8Array<ArrayBufferLike>): string {
   return hex;
 }
 
+/** A `jazz-rn` command codec from before a command cannot encode it. */
+function isUnencodedCommand(error: unknown): boolean {
+  return error instanceof Error && error.message === "Unsupported native foreground command";
+}
+
 /**
  * Whether the native host refused a command it does not know. A native build
  * sets the relay status as `error.code` (`invalid_command` for an unknown
@@ -1356,11 +1361,6 @@ function formatTransactionId(bytes: Uint8Array<ArrayBufferLike>): string {
  * older than the code threw the same text for every failure, so without a
  * code only that text says so.
  */
-/** A `jazz-rn` command codec from before a command cannot encode it. */
-function isUnencodedCommand(error: unknown): boolean {
-  return error instanceof Error && error.message === "Unsupported native foreground command";
-}
-
 function rejectsCommand(error: unknown): boolean {
   const code =
     typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;

@@ -1894,13 +1894,15 @@ function writtenRow(context: WriteTarget, op: ThinOp): WrittenRow | undefined {
   return "row" in op && op.row ? { table: op.table, id: formatUuid(op.row) } : undefined;
 }
 
-/** Write options for a write through a branch view. */
+/** The refusal of a branch-view partial-value update by a server that did
+ * not negotiate `FEATURE_THIN_VIEW_PARTIAL_UPDATES`. */
 function viewPartialUpdatesUnsupported(): Error {
   return new Error(
     "Partial-value updates (applyDiffs, editedFrom) in branch views are not supported by this Jazz server yet.",
   );
 }
 
+/** Write options for a write through a branch view. */
 function viewOptions(context: WriteTarget): object {
   return {
     head: context.branchView?.head,
