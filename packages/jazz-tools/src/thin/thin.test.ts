@@ -486,6 +486,48 @@ describe("thin client", () => {
     });
   }, 60_000);
 
+  // As for an encrypted refusal: once a transaction's branch-view edit is
+  // refused, the transaction can only roll back, even if the caller caught
+  // the throw, so nothing of it is applied.
+  it("refuses the whole transaction when its branch-view partial-value edit is refused", async () => {
+    const server = await startServer();
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const tx = db.beginTransaction();
+    tx.insert(app.notes, { text: "staged beside the edit", done: false });
+    expect(() =>
+      tx.update(
+        app.documents,
+        original.value.id,
+        {},
+        {
+          branch: "draft",
+          base: "main",
+          applyDiffs: {
+            title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+          },
+        },
+      ),
+    ).toThrow("in branch views are not supported by this Jazz server yet");
+    const committed = await Promise.resolve()
+      .then(() => tx.commit().wait({ tier: "global" }))
+      .then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+    expect(String(committed)).toMatch(/not supported by this Jazz server yet/);
+    expect(await db.all(app.notes)).toEqual([]);
+    expect(await db.one(app.documents, { branch: "draft", base: "main" })).toMatchObject({
+      title: "Hello world",
+    });
+  }, 60_000);
+
   // The send-time gate: an edit queued while offline is judged against the
   // link it would go out on. An older core cannot decode thin op tag 18 and
   // would close the whole link (`thin_malformed`), so the edit is refused,

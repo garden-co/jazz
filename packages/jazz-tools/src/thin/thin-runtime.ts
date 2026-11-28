@@ -262,9 +262,10 @@ type OpenTransaction = {
   lost: boolean;
   /** The rows its staged writes touched. */
   rows: WrittenRow[];
-  /** An operation in it touched an encrypted column and was refused: it
+  /** An operation in it was refused here (it touched an encrypted column,
+   * or is a branch-view partial-value edit the server does not serve): it
    * can only roll back, and its commit fails with this. */
-  refused?: EncryptionNeedsLocalFirstError;
+  refused?: Error;
 };
 
 type Write = {
@@ -827,6 +828,15 @@ export class ThinRuntime implements Runtime {
     return { answer, oneShot };
   }
 
+  /** `refusal`, noted on open transaction `id` (if it names one) as an
+   * encrypted refusal is: the transaction can then only roll back, even if
+   * the caller catches the refusal. */
+  private refuseInTransaction(id: string | undefined, refusal: Error): Error {
+    const transaction = id ? this.transactions.get(id as OpenTransactionId) : undefined;
+    if (transaction) transaction.refused ??= refusal;
+    return refusal;
+  }
+
   /** Whether this connection's server serves branch-view partial-value
    * updates (`FEATURE_THIN_VIEW_PARTIAL_UPDATES`). */
   private servesViewPartialUpdates(): boolean {
@@ -838,7 +848,9 @@ export class ThinRuntime implements Runtime {
     // branch-view partial-value edit is refused here instead, unsent.
     if (oneShot.op.type === "updateLargeValuesWithOptions" && !this.servesViewPartialUpdates()) {
       this.oneShots.delete(id);
-      oneShot.reject(viewPartialUpdatesUnsupported());
+      oneShot.reject(
+        this.refuseInTransaction(transactionOf(oneShot.op), viewPartialUpdatesUnsupported()),
+      );
       return;
     }
     // Past its window, a resend could find its dedupe entry gone and be
@@ -1204,7 +1216,7 @@ export class ThinRuntime implements Runtime {
     const context = this.writeTarget(writeContext, "Update");
     this.definition(table);
     if (context.branchView && this.bound && !this.servesViewPartialUpdates()) {
-      throw viewPartialUpdatesUnsupported();
+      throw this.refuseInTransaction(context.transaction, viewPartialUpdatesUnsupported());
     }
     // Through a branch view the edit travels with its view, as
     // `updateLargeValuesWithOptions`, which only a server that negotiated
@@ -1426,7 +1438,7 @@ export class ThinRuntime implements Runtime {
     return transaction ? transaction.staged || transaction.refused !== undefined : undefined;
   }
 
-  transactionRefusal(id: OpenTransactionId): EncryptionNeedsLocalFirstError | undefined {
+  transactionRefusal(id: OpenTransactionId): Error | undefined {
     return this.transactions.get(id)?.refused;
   }
 
