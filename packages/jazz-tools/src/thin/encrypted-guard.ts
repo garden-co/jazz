@@ -81,6 +81,9 @@ export type ThinRequestDescription =
       values: Record<string, Value>;
       descriptors: readonly unknown[];
       updatedAtMs?: number;
+      /** Write options of a branch-view edit (`{ head, base?, updatedAtMs? }`):
+       * it travels as `updateLargeValuesWithOptions`. */
+      options?: object;
       transaction?: string;
     }
   | { type: "begin"; transaction: string; kind: string }
@@ -491,15 +494,25 @@ export class EncryptedGuard {
         };
         break;
       case "updateLargeValues":
-        op = {
-          type: "updateLargeValues",
-          table: request.table,
-          row: request.row,
-          patch: encodeCellsForPatch(this.definition(request.table), request.values),
-          mutations: request.descriptors,
-          updatedAtMs: request.updatedAtMs,
-          transaction: request.transaction,
-        };
+        op = request.options
+          ? {
+              type: "updateLargeValuesWithOptions",
+              table: request.table,
+              row: request.row,
+              patch: encodeCellsForPatch(this.definition(request.table), request.values),
+              mutations: request.descriptors,
+              options: request.options,
+              transaction: request.transaction,
+            }
+          : {
+              type: "updateLargeValues",
+              table: request.table,
+              row: request.row,
+              patch: encodeCellsForPatch(this.definition(request.table), request.values),
+              mutations: request.descriptors,
+              updatedAtMs: request.updatedAtMs,
+              transaction: request.transaction,
+            };
         break;
       case "beginStream": {
         const definition = this.definition(request.table);

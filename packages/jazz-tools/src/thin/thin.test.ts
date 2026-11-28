@@ -423,6 +423,169 @@ describe("thin client", () => {
     expect(await db.one(app.documents, { branch: "main" })).toMatchObject({ title: "Changed" });
   }, 60_000);
 
+  it("applies partial-value updates through a branch view, copying the inherited row", async () => {
+    const server = await startServer();
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const view = { branch: "draft", base: "main" } as const;
+    await db
+      .update(
+        app.documents,
+        original.value.id,
+        {},
+        {
+          ...view,
+          applyDiffs: {
+            title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+          },
+        },
+      )
+      .wait({ tier: "global" });
+    expect(await db.one(app.documents, view)).toMatchObject({
+      branch: "draft",
+      title: "Hello, world",
+    });
+    expect(await db.one(app.documents, { branch: "main" })).toMatchObject({
+      title: "Hello world",
+    });
+  }, 60_000);
+
+  // An older core (Jazz Cloud runs beta.0) negotiates no
+  // FEATURE_THIN_VIEW_PARTIAL_UPDATES: the edit is refused here, unsent, and
+  // the link keeps serving everything else.
+  it("refuses a branch-view partial-value update when the server did not negotiate it", async () => {
+    const server = await startServer();
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const diff = {
+      applyDiffs: {
+        title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+      },
+    };
+    expect(() =>
+      db.update(app.documents, original.value.id, {}, { branch: "draft", base: "main", ...diff }),
+    ).toThrow("in branch views are not supported by this Jazz server yet");
+    // Nothing was written, and the link still serves ordinary writes.
+    await db
+      .update(app.documents, original.value.id, { title: "Hi world" }, { branch: "main" })
+      .wait({ tier: "global" });
+    expect(await db.one(app.documents, { branch: "draft", base: "main" })).toMatchObject({
+      branch: "draft",
+      title: "Hi world",
+    });
+  }, 60_000);
+
+  // As for an encrypted refusal: once a transaction's branch-view edit is
+  // refused, the transaction can only roll back, even if the caller caught
+  // the throw, so nothing of it is applied.
+  it("refuses the whole transaction when its branch-view partial-value edit is refused", async () => {
+    const server = await startServer();
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const tx = db.beginTransaction();
+    tx.insert(app.notes, { text: "staged beside the edit", done: false });
+    expect(() =>
+      tx.update(
+        app.documents,
+        original.value.id,
+        {},
+        {
+          branch: "draft",
+          base: "main",
+          applyDiffs: {
+            title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+          },
+        },
+      ),
+    ).toThrow("in branch views are not supported by this Jazz server yet");
+    const committed = await Promise.resolve()
+      .then(() => tx.commit().wait({ tier: "global" }))
+      .then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+    expect(String(committed)).toMatch(/not supported by this Jazz server yet/);
+    expect(await db.all(app.notes)).toEqual([]);
+    expect(await db.one(app.documents, { branch: "draft", base: "main" })).toMatchObject({
+      title: "Hello world",
+    });
+  }, 60_000);
+
+  // The send-time gate: an edit queued while offline is judged against the
+  // link it would go out on. An older core cannot decode thin op tag 18 and
+  // would close the whole link (`thin_malformed`), so the edit is refused,
+  // unsent, and the link reconnects and serves on.
+  it("refuses unsent a branch-view edit queued offline when the next link is to an older core", async () => {
+    const opTags = (frames: Uint8Array[]): number[] =>
+      frames.flatMap((frame) => {
+        const reader = new PostcardReader(frame);
+        if (Number(reader.u64()) !== 4) return [];
+        reader.u64();
+        return [Number(reader.u64())];
+      });
+    const first = await startServer();
+    const port = Number(new URL(first.url).port);
+    const db = await thinDb(first);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const sent: Uint8Array[] = [];
+    const prototype = ThinRuntime.prototype as unknown as {
+      sendFrame: (...args: unknown[]) => boolean;
+    };
+    const sendFrame = prototype.sendFrame;
+    vi.spyOn(prototype, "sendFrame").mockImplementation(function (this: unknown, ...args) {
+      sent.push(args[1] as Uint8Array);
+      return sendFrame.apply(this, args);
+    });
+    await first.stop();
+    await expect
+      .poll(() => db.getSyncStatus().link.state, { timeout: 5_000 })
+      .not.toBe("connected");
+    // The next link negotiates an older core's features: no bit 16.
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const edit = db.update(
+      app.documents,
+      original.value.id,
+      {},
+      {
+        branch: "draft",
+        base: "main",
+        applyDiffs: {
+          title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+        },
+      },
+    );
+    server = await startTestJazz({ app, permissions, coreOptions: { inMemory: true }, port });
+    const error = await edit.wait({ tier: "global" }).then(
+      () => undefined,
+      (failure: unknown) => failure,
+    );
+    expect(String(error)).toMatch(/not supported by this Jazz server yet/);
+    expect(opTags(sent)).not.toContain(18);
+    await expect.poll(() => db.getSyncStatus().link.state, { timeout: 10_000 }).toBe("connected");
+  }, 60_000);
+
   it("keeps each user's live queries to that user's rows", async () => {
     const server = await startServer();
     const alice = await thinDb(server);

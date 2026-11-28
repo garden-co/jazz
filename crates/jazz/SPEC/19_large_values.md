@@ -714,10 +714,13 @@ a replica that never held the base reads it. From then on the head masks the
 base: later base edits do not flow into the head. A head deletion hides the
 row, so the edit fails rather than reading the base beneath it. A branched
 table needs a branch view for these edits; outside one a row id names no one
-branch-local row. React Native and the thin runtime refuse them in branch
-views explicitly, as not supported yet: neither carries a write target with
-the descriptor. Range reads, JSON pointer reads and deltas of branched tables
-remain unsupported.
+branch-local row. The thin client carries the view in
+`UpdateLargeValuesWithOptions` (ch. 8 §8.14), only to a server that
+negotiated it, and React Native in an append-only foreground command; a
+server or native build without them refuses the edit explicitly rather than
+writing the root. React Native transactions still refuse partial-value
+updates, as above. Range reads, JSON pointer reads and deltas of branched
+tables remain unsupported.
 
 `update` also takes `editedFrom`, the value each text-merge column was
 edited from, lowered to a `text_edit` descriptor (`kind: "text_edit"`,
