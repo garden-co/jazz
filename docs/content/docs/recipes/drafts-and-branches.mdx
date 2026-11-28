@@ -224,8 +224,9 @@ any concurrent edits do, so neither person's text is lost. An edit through the v
 draft has deleted throws, as for any row the view does not show; it never edits main's value
 underneath.
 
-On React Native and the thin client, `applyDiffs` and `editedFrom` in a branch view throw as not
-supported yet.
+The thin client needs a server that supports these edits in branch views; an older one makes them
+throw, and leaves everything else working. A React Native app needs a native build of the same
+Jazz version; an older build makes them throw too.
 
 ## Branch-column rules
 
