@@ -18,6 +18,14 @@ type NativeForegroundCommand =
   | { type: "deleteStore" }
   | { type: "pendingUploadRows"; table: string }
   | {
+      type: "updateLargeValuesWithOptions";
+      table: string;
+      rowId: Uint8Array;
+      patch: Uint8Array;
+      descriptorsJson: string;
+      optionsJson: string;
+    }
+  | {
       type: "all";
       query: Uint8Array;
       optionsJson: string;
@@ -299,6 +307,38 @@ it("keeps malformed capability input out of the JSI foreground factory", () => {
   const admitted = new Uint8Array(32);
   factory.openAttached(admitted);
   expect(openAttached).toHaveBeenCalledWith(admitted);
+});
+
+it("encodes the append-only branch-view partial-value update as the Rust codec pins it", () => {
+  const relay = loadRelay({
+    getAbiVersion: () => NATIVE_RELAY_ABI_V1,
+    execute: jest.fn(),
+  });
+  const ascii = (text: string) => [...text].map((char) => char.charCodeAt(0));
+  // Pinned by jazz-native-relay's `large_value_options_codec` test.
+  expect(
+    relay.encodeNativeForegroundCommand({
+      type: "updateLargeValuesWithOptions",
+      table: "docs",
+      rowId: new Uint8Array(16).fill(0x11),
+      patch: Uint8Array.of(9),
+      descriptorsJson: "[]",
+      optionsJson: "{}",
+    }),
+  ).toEqual(
+    Uint8Array.from([
+      47,
+      4,
+      ...ascii("docs"),
+      ...new Array<number>(16).fill(0x11),
+      1,
+      9,
+      2,
+      ...ascii("[]"),
+      2,
+      ...ascii("{}"),
+    ]),
+  );
 });
 
 it("uses the compact canonical byte vocabulary for the foreground NativeDb slice", () => {

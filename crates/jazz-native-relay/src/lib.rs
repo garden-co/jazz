@@ -563,6 +563,18 @@ pub enum ForegroundDbCommandRequest {
         args_json: String,
     },
     TakeEncryptionReports,
+    /// Partial large-value updates with `{ head?, base?, updatedAtMs? }` as
+    /// `options_json`: through a branch view, the edits apply to the value
+    /// the view shows (SPEC 11 §11.4). Append-only: an older native build
+    /// answers it with an error, and the host refuses the branch-view edit as
+    /// not supported by that build rather than writing the root.
+    UpdateLargeValuesWithOptions {
+        table: String,
+        row_id: [u8; 16],
+        patch: Vec<u8>,
+        descriptors_json: String,
+        options_json: String,
+    },
 }
 
 /// One refusal of a scope's credential by its upstream. Every refusal gets a
@@ -3479,6 +3491,7 @@ mod tests {
             );
         }
     }
+    mod large_value_options_codec;
     mod snapshot_capture_codec;
     mod socket_worker;
 

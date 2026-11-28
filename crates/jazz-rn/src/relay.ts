@@ -207,6 +207,15 @@ export type NativeForegroundCommand =
       patch: Uint8Array;
       descriptorsJson: string;
       updatedAtMs?: number;
+    }
+  | {
+      /** Append-only (tag 47): an older native build answers it with an error. */
+      type: "updateLargeValuesWithOptions";
+      table: string;
+      rowId: Uint8Array;
+      patch: Uint8Array;
+      descriptorsJson: string;
+      optionsJson: string;
     };
 /** The existing core transaction semantics selected by the foreground codec. */
 export type NativeForegroundTransactionKind = "mergeable" | "serializable";
@@ -665,6 +674,16 @@ export function encodeNativeForegroundCommand(command: NativeForegroundCommand):
       command.updatedAtMs === undefined
         ? Uint8Array.of(0)
         : concatForegroundBytes(Uint8Array.of(1), encodeForegroundU64(command.updatedAtMs)),
+    );
+  }
+  if (command.type === "updateLargeValuesWithOptions") {
+    return concatForegroundBytes(
+      Uint8Array.of(47),
+      encodeForegroundString(command.table),
+      encodeForegroundId(command.rowId, "row id"),
+      encodeForegroundBytes(command.patch),
+      encodeForegroundString(command.descriptorsJson),
+      encodeForegroundString(command.optionsJson),
     );
   }
   throw new Error("Unsupported native foreground command");
