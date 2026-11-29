@@ -662,6 +662,12 @@ struct WebSocketClientPrelude {
 
     #[serde(skip_serializing_if = "is_ordinary_link")]
     requested_link: NativeTransportLink,
+    /// A relayed device's proof audience and founding, on the backend's
+    /// word ([`AuthConfig::local_first_audience`]): what a core reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_first_audience: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_first_founding: Option<String>,
 }
 
 /// Who a session is for, as its prelude states it.
@@ -687,17 +693,30 @@ fn is_ordinary_link(value: &NativeTransportLink) -> bool {
 
 fn encode_prelude(
     peer_identity: AuthorSubject,
-    auth: AuthConfig,
+    mut auth: AuthConfig,
     bundle: Option<String>,
 
     requested_link: NativeTransportLink,
 ) -> Result<Vec<u8>, WebSocketClientError> {
+    // The app's backend relaying a device (its proof, with the backend
+    // secret) states the device's audience and founding as its own word, at
+    // the top level, where a core reads them. A client never states an
+    // audience; its founding stays beside its proof, for its backend.
+    let relayed = auth.backend_secret.is_some() && auth.jwt_token.is_some();
+    let local_first_audience = auth.local_first_audience.take().filter(|_| relayed);
+    let local_first_founding = if relayed {
+        auth.local_first_founding.take()
+    } else {
+        None
+    };
     serde_json::to_vec(&WebSocketClientPrelude {
         peer_identity: peer_identity.canonical().to_owned(),
         auth,
         bundle,
 
         requested_link,
+        local_first_audience,
+        local_first_founding,
     })
     .map_err(WebSocketClientError::EncodePrelude)
 }
@@ -2233,6 +2252,43 @@ mod tests {
     // This is an internal test because a JSON prelude is emitted before a Db
     // exists. The shared fixture pins the native writer's exact first-message
     // contract for the server and TypeScript carrier tests.
+    /// A backend relaying a device (its proof, with the backend secret) states
+    /// the device's audience and founding at the top level, where a core
+    /// reads them; a client keeps its founding beside its proof for its
+    /// backend, and never states an audience.
+    #[test]
+    fn a_relayed_devices_audience_and_founding_are_the_backends_word() {
+        let identity = AuthorSubject::SYSTEM;
+        let auth = |backend_secret: Option<&str>| AuthConfig {
+            jwt_token: Some("proof".into()),
+            backend_secret: backend_secret.map(str::to_owned),
+            local_first_audience: Some("https://app.example.com/jazz".into()),
+            local_first_founding: Some("app-id".into()),
+            ..AuthConfig::default()
+        };
+        let encoded = |auth| -> serde_json::Value {
+            serde_json::from_slice(
+                &encode_prelude(identity, auth, None, NativeTransportLink::OrdinarySession)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let relayed = encoded(auth(Some("secret")));
+        assert_eq!(
+            relayed["local_first_audience"],
+            "https://app.example.com/jazz"
+        );
+        assert_eq!(relayed["local_first_founding"], "app-id");
+        assert_eq!(relayed["auth"].get("local_first_audience"), None);
+        assert_eq!(relayed["auth"].get("local_first_founding"), None);
+
+        let client = encoded(auth(None));
+        assert_eq!(client.get("local_first_audience"), None);
+        assert_eq!(client.get("local_first_founding"), None);
+        assert_eq!(client["auth"].get("local_first_audience"), None);
+        assert_eq!(client["auth"]["local_first_founding"], "app-id");
+    }
+
     #[test]
     fn native_writer_matches_websocket_prelude_v1_fixture() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(

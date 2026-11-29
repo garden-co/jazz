@@ -14,6 +14,13 @@ pub struct AuthConfig {
     /// is byte for byte what it was (`AuthConfig` is only ever JSON).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_first_founding: Option<String>,
+    /// The endpoint URL a device account's proof (`jwt_token`) is signed
+    /// for, as the app's backend vouches for it when it relays that device
+    /// (with `backend_secret`): stated to the core as the prelude's
+    /// `local_first_audience`, beside `local_first_founding`. Not a
+    /// credential, and never stated by a client itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_first_audience: Option<String>,
 }
 
 mod auth_backend_session_serde {
@@ -66,6 +73,7 @@ impl std::fmt::Debug for AuthConfig {
                 &self.backend_session.as_ref().map(|_| "<redacted>"),
             )
             .field("local_first_founding", &self.local_first_founding)
+            .field("local_first_audience", &self.local_first_audience)
             .finish()
     }
 }
