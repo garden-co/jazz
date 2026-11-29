@@ -320,3 +320,73 @@ it("a backend sign-in on a device that hasn't learned the app id learns it first
   expect(order.lastIndexOf("founding")).toBeLessThan(order.indexOf("backend-sign-in"));
   expect(encryptionAppIdOf(user)).toBe(APP_ID);
 });
+
+it("a remembered backend user reopened before the app id is learned encrypts under it once learned", async () => {
+  const items = browser();
+  // A device that remembers its backend user from before it learned the app id.
+  const signIn = await createAccountManagerWithMinter(
+    {
+      serverUrl,
+      fetch: (async (input: RequestInfo | URL) =>
+        String(input).endsWith("/backend-sign-in")
+          ? Response.json({
+              identity: { issuer: "jazz:backend", subject: "alice" },
+              account: "0a000000-0000-4000-8000-0000000000a1",
+              claims: {},
+            })
+          : new Response("Not found", { status: 404 })) as unknown as typeof globalThis.fetch,
+      bearer: async () => "t",
+    },
+    mintToken,
+  );
+  await signIn.loginWithBackend();
+  await vi.waitFor(() =>
+    expect(
+      [...items.entries()].some(
+        ([key, value]) =>
+          key.startsWith("jazz-account-selection-v1:") && value.includes('"backendUser"'),
+      ),
+    ).toBe(true),
+  );
+  for (const [key, value] of items)
+    if (key.startsWith("jazz-account-founding-v1:")) items.delete(key);
+    else if (key.startsWith("jazz-account-selection-v1:")) {
+      const record = JSON.parse(value);
+      delete record.foundingApp;
+      items.set(key, JSON.stringify(record));
+    }
+  // It reopens the user as it starts, then learns the app id.
+  const reopened = await createAccountManagerWithMinter(
+    {
+      serverUrl,
+      fetch: (async () => Response.json({ appId: APP_ID })) as unknown as typeof globalThis.fetch,
+      bearer: async () => "t",
+    },
+    mintToken,
+  );
+  const user = reopened.getLoggedIn()!;
+  expect(user.identity.subject).toBe("alice");
+  expect(encryptionAppIdOf(user)).toBe(APP_ID);
+});
+
+it("doesn't wait past its timeout on an app fetch that ignores the abort signal", async () => {
+  browser();
+  vi.useFakeTimers();
+  try {
+    const never = vi.fn(() => new Promise<Response>(() => {}));
+    let ready = false;
+    const preparing = createAccountManagerWithMinter(
+      { serverUrl, fetch: never as unknown as typeof globalThis.fetch },
+      mintToken,
+    ).then((accounts) => {
+      ready = true;
+      return accounts;
+    });
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(ready).toBe(true);
+    const guest = (await ensureAutomaticLocalFirst(await preparing))!;
+    expect(localFirstFoundingOf(guest)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});

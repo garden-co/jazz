@@ -76,6 +76,10 @@ export async function createAccountManager(
     // An app scoped by its endpoint founds new device accounts under the app
     // id its backend names: the one the app's Node, browser and other native
     // clients encrypt under.
-    ...foundingOption(config, registry, { encrypts: options.encrypts }),
+    ...foundingOption(config, registry, {
+      encrypts: options.encrypts,
+      // A native app signs in through its backend with its bearer only.
+      beforeSignIn: !!config.bearer,
+    }),
   });
 }
