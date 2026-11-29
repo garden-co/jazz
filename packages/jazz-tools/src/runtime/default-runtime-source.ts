@@ -372,12 +372,11 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     const reportAuthFailure = onAuthFailure;
     const reportAuthRestored = onAuthRestored;
     onAuthFailure = (reason, message) => {
-      if (!isRenewableAuthFailure(reason))
-        runtime.encryptionHandle()?.authRefused(message || reason);
+      if (!isRenewableAuthFailure(reason)) runtime.noteAuthRefused(message || reason);
       reportAuthFailure(reason, message);
     };
     onAuthRestored = () => {
-      runtime.encryptionHandle()?.authRestored();
+      runtime.noteAuthRestored();
       reportAuthRestored();
     };
     const session = sessionFromConfig(config);

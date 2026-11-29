@@ -684,7 +684,7 @@ export async function prepareAccountManager(options: {
     const learning = learnFounding(options.founding);
     // A device founding its first account waits for the answer; any other
     // learns it for its next new root.
-    if (stored.roots.length === 0) await learning;
+    if (stored.roots.length === 0 && !stored.signedOut) await learning;
     else void learning;
   }
   forgottenReaders.set(manager, async (account) =>
@@ -797,7 +797,15 @@ export async function prepareAccountManager(options: {
         }
         return;
       }
-      if (!founding.required || foundingApp !== undefined || knownRoots.size > 0) return;
+      // Only a device about to found its first account waits: one signed out
+      // on purpose (a shared device) founds none until someone asks.
+      if (
+        !founding.required ||
+        foundingApp !== undefined ||
+        knownRoots.size > 0 ||
+        stored.signedOut
+      )
+        return;
       await onlineOrAfter(delay);
     }
   }

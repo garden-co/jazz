@@ -1362,8 +1362,32 @@ export class NativeRuntimeAdapter implements Runtime {
     if (!state.handle) {
       state.handle = state.createHandle(state.native, state.serving.onStateChange);
       if (this.ownerRuntime.closed) state.handle.stop();
+      // A refusal that came before the handle did still ends its ready().
+      const refusal = this.ownerRuntime.authRefusal;
+      if (refusal !== undefined) state.handle.authRefused(refusal);
     }
     return state.handle;
+  }
+
+  /** Why the server refuses this runtime's credential for good, until it accepts one. */
+  private authRefusal: string | undefined;
+
+  /**
+   * @internal The server refused this runtime's credential for good: its
+   * encryption handle's `ready()` fails at once with `message`, now or once
+   * the handle exists, until {@link noteAuthRestored}.
+   */
+  noteAuthRefused(message: string): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.noteAuthRefused(message);
+    this.authRefusal = message;
+    this.encryptionState?.handle?.authRefused(message);
+  }
+
+  /** @internal The server accepts this runtime's credential again. */
+  noteAuthRestored(): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.noteAuthRestored();
+    this.authRefusal = undefined;
+    this.encryptionState?.handle?.authRestored();
   }
 
   /** The migrations this runtime's app ships (see {@link ClientMigrations}). */
@@ -3450,10 +3474,10 @@ export class NativeRuntimeAdapter implements Runtime {
         for (const event of step.events) {
           if (event.type === "authFailed") {
             if (!isRenewableAuthFailure(mapAuthReason(event.reason)))
-              this.encryptionHandle()?.authRefused(event.message || event.reason);
+              this.noteAuthRefused(event.message || event.reason);
             this.authFailureCallback?.(event.reason, event.message);
           } else if (event.type === "authRestored") {
-            this.encryptionHandle()?.authRestored();
+            this.noteAuthRestored();
           }
         }
         this.linkChanged();
@@ -3912,7 +3936,7 @@ export class NativeRuntimeAdapter implements Runtime {
       // restarts it, so treat it as the web socket path does (#3923).
       this.nativeAuthRefusalRenewable = isRenewableAuthFailure(mapAuthReason(reason));
       this.nativeAuthRefused = true;
-      if (!this.nativeAuthRefusalRenewable) this.encryptionHandle()?.authRefused(reason);
+      if (!this.nativeAuthRefusalRenewable) this.noteAuthRefused(reason);
       this.authFailureCallback?.(reason);
     });
   }
@@ -3933,7 +3957,7 @@ export class NativeRuntimeAdapter implements Runtime {
     }
     if (!admitted) return;
     this.nativeAuthRefused = false;
-    this.encryptionHandle()?.authRestored();
+    this.noteAuthRestored();
     this.authRestoredCallback?.();
   }
 

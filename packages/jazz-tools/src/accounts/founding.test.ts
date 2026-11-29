@@ -205,3 +205,26 @@ it("keeps a key's founding when another tab's older client rewrites the record w
   );
   expect(handle.id).toBe(localFirstAccountId(APP_ID, subjectOf(record.roots[0])));
 });
+
+it("doesn't hold an encrypting app's startup offline on a device signed out on purpose", async () => {
+  // A shared device after a sign-out: its key forgotten, signed out until
+  // someone signs in. It founds no account, so it has nothing to wait for.
+  const store = memoryStore(
+    JSON.stringify({
+      format: "jazz-account-selection-v1",
+      roots: [],
+      selected: null,
+      signedOut: true,
+    }),
+  );
+  const learn = vi.fn(async (): Promise<FoundingAnswer> => ({ answered: false }));
+  const accounts = await prepareAccountManager({
+    appId: ENDPOINT,
+    registry,
+    store,
+    mintToken,
+    founding: { learn, required: true },
+  });
+  expect(accounts.getLoggedIn()).toBeUndefined();
+  expect(learn).toHaveBeenCalledOnce();
+});
