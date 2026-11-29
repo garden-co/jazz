@@ -970,6 +970,15 @@ impl Endpoint {
     /// under its endpoint as before. 503 while that isn't known, so the
     /// browser asks again rather than found its first account under the
     /// endpoint for good. The app id isn't secret: it names the app.
+    ///
+    /// With a device key's proof (`Authorization: Bearer`, signed by that
+    /// key for this app or one of this endpoint's URLs), also where that
+    /// key's account was founded, so a browser restoring the key (a backup,
+    /// another browser) opens that account: `founded` is `"app"`,
+    /// `"endpoint"` (one of this endpoint's own URLs), or `null` for a key
+    /// the core doesn't know. Only to the key's holder: without a valid
+    /// proof, or for an account founded anywhere else, the answer is just
+    /// `{ "appId" }`.
     async fn founding_route(&self, request: &Request) -> Response {
         if request.method != "GET" && request.method != "HEAD" {
             return Response::text(405, "method not allowed");
@@ -983,8 +992,68 @@ impl Endpoint {
                 ]);
                 unavailable
             }
-            Some(true) => Response::json(&json!({ "appId": self.inner.core.app_id.to_string() })),
+            Some(true) => {
+                let mut answer = json!({ "appId": self.inner.core.app_id.to_string() });
+                if let Some(founded) = self.restored_founding(request).await {
+                    answer["founded"] = founded;
+                }
+                Response::json(&answer)
+            }
             Some(false) => Response::json(&json!({})),
+        }
+    }
+
+    /// Where the account of the key whose proof `request` carries was
+    /// founded (TS `localFirstFounding`'s restore lookup): `"app"`,
+    /// `"endpoint"`, `null` for no account, or `None` (nothing said) for no
+    /// valid proof, an account founded elsewhere, or a core that can't say.
+    async fn restored_founding(&self, request: &Request) -> Option<Value> {
+        let token = request.bearer()?;
+        let claims = token_claims(token)?;
+        if claims.get("iss") != Some(&json!(DEVICE_ACCOUNT_ISSUER)) {
+            return None;
+        }
+        // Its signature, issuer and expiry, for this app or this endpoint.
+        let app = self.inner.core.app_id;
+        let endpoints = self.endpoint_audiences(request);
+        let subject = std::iter::once(app.to_string())
+            .chain(endpoints.iter().cloned())
+            .find_map(|audience| {
+                jazz::tools::identity::verify_jazz_self_signed_proof(token, &audience)
+                    .ok()
+                    .filter(|verified| verified.issuer == DEVICE_ACCOUNT_ISSUER)
+            })?
+            .user_id;
+        let body = match self
+            .admin(
+                "resolve",
+                json!({ "identity": { "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject } }),
+            )
+            .await
+        {
+            Ok(body) => body,
+            Err(Refused::Coded(404, code)) if code == "identity_not_assigned" => {
+                return Some(Value::Null);
+            }
+            Err(_) => return None,
+        };
+        let account: AccountId = serde_json::from_str::<Value>(&body)
+            .ok()?
+            .get("account")
+            .and_then(|account| serde_json::from_value(account.clone()).ok())?;
+        let under = |namespace: jazz::tools::AppId| {
+            jazz::account_registry::device_account_id(*namespace.uuid(), &subject) == account
+        };
+        if under(app) {
+            Some(json!("app"))
+        } else if endpoints
+            .iter()
+            .any(|endpoint| under(jazz::tools::AppId::from_text(endpoint)))
+        {
+            Some(json!("endpoint"))
+        } else {
+            // Any other account (another endpoint's): said as nothing.
+            None
         }
     }
 

@@ -177,8 +177,23 @@ fn as_browser(
     let auth = prelude["auth"].as_object_mut().expect("a device's auth");
     assert!(auth.get("jwt_token").is_some_and(|token| token.is_string()));
     auth.insert("jwt_token".into(), json!(token));
-    if browser == Browser::FoundedUnderAppId {
-        auth.insert("local_first_founding".into(), json!(app.to_string()));
+    match browser {
+        Browser::FoundedUnderAppId => {
+            auth.insert("local_first_founding".into(), json!(app.to_string()));
+        }
+        // An older browser's account is the one founded under its endpoint:
+        // its peer identity names that account.
+        Browser::FoundedUnderEndpoint => {
+            let (_, issuer, subject): (String, String, String) =
+                serde_json::from_str(prelude["peer_identity"].as_str().unwrap()).unwrap();
+            let account = jazz_app_support::jazz::account_registry::device_account_id(
+                *AppId::from_text(url).uuid(),
+                &subject,
+            );
+            prelude["peer_identity"] =
+                json!(serde_json::to_string(&(account.0.to_string(), issuer, subject)).unwrap());
+        }
+        Browser::No => {}
     }
     if prelude
         .get("jwt_token")
@@ -196,6 +211,24 @@ type Devices = Mutex<HashMap<String, ([u8; 32], Browser)>>;
 fn devices() -> &'static Devices {
     static DEVICES: std::sync::OnceLock<Devices> = std::sync::OnceLock::new();
     DEVICES.get_or_init(Devices::default)
+}
+
+/// What the endpoint sent each device's sockets, by its subject.
+fn relayed() -> &'static Mutex<HashMap<String, Vec<Vec<u8>>>> {
+    static RELAYED: std::sync::OnceLock<Mutex<HashMap<String, Vec<Vec<u8>>>>> =
+        std::sync::OnceLock::new();
+    RELAYED.get_or_init(Default::default)
+}
+
+/// Whether the endpoint sent `key`'s sockets a message containing `text`.
+fn was_sent(key: &DeviceKey, text: &str) -> bool {
+    relayed()
+        .lock()
+        .unwrap()
+        .get(&key.user_id())
+        .into_iter()
+        .flatten()
+        .any(|message| message.windows(text.len()).any(|w| w == text.as_bytes()))
 }
 
 fn connects_as(key: &DeviceKey, browser: Browser) {
@@ -263,6 +296,9 @@ async fn serve(
     let request = seen.lock().unwrap().take().unwrap();
     let (mut sink, stream) = socket.split();
     let mut first = true;
+    // Whose socket this is, once its prelude names them.
+    let whose = Arc::new(Mutex::new(String::new()));
+    let named = whose.clone();
     let incoming = Box::pin(
         stream
             .take_while(|message| std::future::ready(matches!(message, Ok(m) if !m.is_close())))
@@ -284,6 +320,7 @@ async fn serve(
                     .and_then(|peer| serde_json::from_str::<(String, String, String)>(peer).ok())
                     .map(|(_, _, subject)| subject)
                     .unwrap_or_default();
+                *named.lock().unwrap() = subject.clone();
                 let device = devices().lock().unwrap().get(&subject).copied();
                 match device {
                     Some((seed, browser)) => as_browser(data, browser, &seed, &url, app),
@@ -299,6 +336,13 @@ async fn serve(
     let relay = endpoint.serve_socket(request, incoming, outgoing);
     let forward = async {
         while let Some(data) = from_relay.recv().await {
+            let subject = whose.lock().unwrap().clone();
+            relayed()
+                .lock()
+                .unwrap()
+                .entry(subject)
+                .or_default()
+                .push(data.clone());
             if sink.send(Message::Binary(data.into())).await.is_err() {
                 break;
             }
@@ -506,10 +550,8 @@ async fn a_browsers_device_account_on_an_encrypting_app_shares_keys_with_a_node_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_encrypting_app_refuses_a_browser_account_founded_under_the_endpoint() {
     let app = App::start().await;
-    let config = app.device_config(
-        &DeviceKey::generate().unwrap(),
-        Browser::FoundedUnderEndpoint,
-    );
+    let key = DeviceKey::generate().unwrap();
+    let config = app.device_config(&key, Browser::FoundedUnderEndpoint);
     let browser = tokio::spawn({
         async move {
             let jazz = Jazz::open(client_files(), config).await?;
@@ -525,6 +567,14 @@ async fn an_encrypting_app_refuses_a_browser_account_founded_under_the_endpoint(
     assert!(
         ready.is_err(),
         "an endpoint-founded account isn't admitted on an encrypting app: {ready:?}"
+    );
+    // Refused by the core, for its founding (`refuse_foreign_founding`).
+    assert!(
+        was_sent(
+            &key,
+            "an app that encrypts columns serves device accounts founded for its own app id only"
+        ),
+        "the core refuses the account for its founding: {ready:?}"
     );
     app.stop().await;
 }

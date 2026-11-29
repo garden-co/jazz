@@ -2503,3 +2503,125 @@ async fn a_browsers_device_account_links_under_the_namespace_it_was_founded_in()
     assert_eq!(status, 401);
     app.stop().await;
 }
+
+/// Founds the device account of `seed` at the core, under `audience` (an
+/// endpoint URL) or the app id: as a browser's first socket does.
+async fn found_device_account(app: &App, seed: &[u8; 32], audience: Option<&str>) -> String {
+    let token = device_token_for(seed, "x");
+    let subject =
+        jazz_app_support::jazz::tools::identity::verify_jazz_self_signed_proof(&token, "x")
+            .unwrap()
+            .user_id;
+    let mut body = json!({ "identity": { "issuer": "urn:jazz:local-first", "subject": subject } });
+    if let Some(audience) = audience {
+        body["audience"] = json!(audience);
+    }
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/apps/{}/admin/accounts/found-local-first",
+            app.server.base_url(),
+            app.app_id
+        ))
+        .header("X-Jazz-Admin-Secret", app.server.admin_secret())
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    subject
+}
+
+/// A browser restoring a key (a backup, another browser) asks where that
+/// key's account was founded, proving it holds the key with a proof signed
+/// for this app or this endpoint: `"app"`, `"endpoint"` (this endpoint's
+/// own URL), or `null` for a key with no account. Without a valid proof
+/// (none, forged, expired, for another endpoint), or for an account founded
+/// under another endpoint, the answer is exactly `{ appId }`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
+    let app = App::start().await;
+    let app_id = app.app_id.to_string();
+    let host = app
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/jazz")
+        .to_owned();
+    let ask = async |proof: Option<String>| {
+        let mut request = Request::new("GET", app.path("accounts/founding")).header("host", &host);
+        if let Some(proof) = proof {
+            request = request.header("authorization", format!("Bearer {proof}"));
+        }
+        let answer = app.endpoint.handle(request).await;
+        assert_eq!(answer.status, 200);
+        serde_json::from_slice::<Value>(&answer.body).unwrap()
+    };
+    let only_app_id = json!({ "appId": app_id });
+    let seed_n = |n: u8| {
+        let mut seed = rand_seed();
+        seed[0] = n;
+        seed[31] ^= n;
+        seed
+    };
+
+    let (in_app, in_endpoint, elsewhere, unknown) = (seed_n(1), seed_n(2), seed_n(3), seed_n(4));
+    found_device_account(&app, &in_app, None).await;
+    found_device_account(&app, &in_endpoint, Some(&app.url)).await;
+    found_device_account(&app, &elsewhere, Some("https://other.example.com/jazz")).await;
+
+    // Proven, for the app id or for this endpoint alike.
+    for audience in [app_id.as_str(), app.url.as_str()] {
+        assert_eq!(
+            ask(Some(device_token_for(&in_app, audience))).await,
+            json!({ "appId": app_id, "founded": "app" }),
+            "{audience}"
+        );
+        assert_eq!(
+            ask(Some(device_token_for(&in_endpoint, audience))).await,
+            json!({ "appId": app_id, "founded": "endpoint" }),
+            "{audience}"
+        );
+        assert_eq!(
+            ask(Some(device_token_for(&unknown, audience))).await,
+            json!({ "appId": app_id, "founded": null }),
+            "{audience}"
+        );
+    }
+    // Founded under another endpoint: nothing said.
+    assert_eq!(
+        ask(Some(device_token_for(&elsewhere, &app_id))).await,
+        only_app_id
+    );
+
+    // No valid proof: exactly the app id.
+    assert_eq!(ask(None).await, only_app_id);
+    let proof = device_token_for(&in_app, &app_id);
+    let (signed, signature) = proof.rsplit_once('.').unwrap();
+    let mut forged = signature.as_bytes().to_vec();
+    forged[0] = if forged[0] == b'A' { b'B' } else { b'A' };
+    let forged = format!("{signed}.{}", String::from_utf8(forged).unwrap());
+    assert_eq!(ask(Some(forged)).await, only_app_id, "a forged proof");
+    let expired = jazz_app_support::jazz::tools::identity::mint_jazz_self_signed_token_at(
+        &in_app,
+        "urn:jazz:local-first",
+        &app_id,
+        60,
+        now() - 3600,
+    )
+    .unwrap();
+    assert_eq!(ask(Some(expired)).await, only_app_id, "an expired proof");
+    assert_eq!(
+        ask(Some(device_token_for(
+            &in_app,
+            "https://other.example.com/jazz"
+        )))
+        .await,
+        only_app_id,
+        "a proof for another endpoint"
+    );
+    assert_eq!(
+        ask(Some(jwt("ann", JWT_ISSUER, now() + 3600, JWT_KEY))).await,
+        only_app_id,
+        "a user's token"
+    );
+    app.stop().await;
+}
