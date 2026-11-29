@@ -2169,18 +2169,27 @@ async fn forwarded_for(endpoint: &Endpoint, request: &Request, prelude: Value) -
 /// A browser asks its backend which app id to found its device account
 /// under (TS `GET <base>/apps/<scope>/accounts/founding`), whatever scope it
 /// names: this app's id, once the core says it founds under it on the
-/// backend's word. Never cached by the browser, GET and HEAD only.
+/// backend's word. Never cached by the browser. GET, HEAD and a plain-text
+/// POST (the restore lookup) only, and readable by a page on any origin
+/// (`Access-Control-Allow-Origin: *`), its refusals too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_founding_route_names_the_app_id_the_core_founds_under() {
     let app = App::start().await;
-    for scope in [app.app_id.to_string(), "an-endpoint-scope".to_owned()] {
+    let any_origin = ("access-control-allow-origin".to_owned(), "*".to_owned());
+    for (method, scope) in [
+        ("GET", app.app_id.to_string()),
+        ("GET", "an-endpoint-scope".to_owned()),
+        // A POST without a proof is a plain lookup.
+        ("POST", app.app_id.to_string()),
+    ] {
         let answer = app
             .endpoint
-            .handle(Request::new(
-                "GET",
-                format!("/jazz/apps/{scope}/accounts/founding"),
-            ))
+            .handle(
+                Request::new(method, format!("/jazz/apps/{scope}/accounts/founding"))
+                    .header("origin", "https://elsewhere.example.com"),
+            )
             .await;
+        assert!(answer.headers.contains(&any_origin), "{method}");
         assert_eq!(answer.status, 200);
         assert_eq!(
             serde_json::from_slice::<Value>(&answer.body).unwrap(),
@@ -2192,11 +2201,12 @@ async fn the_founding_route_names_the_app_id_the_core_founds_under() {
                 .contains(&("cache-control".into(), "no-store".into()))
         );
     }
-    let post = app
+    let put = app
         .endpoint
-        .handle(Request::new("POST", app.path("accounts/founding")))
+        .handle(Request::new("PUT", app.path("accounts/founding")))
         .await;
-    assert_eq!(post.status, 405);
+    assert_eq!(put.status, 405);
+    assert!(put.headers.contains(&any_origin));
     app.stop().await;
 }
 
@@ -2235,6 +2245,11 @@ async fn founding_is_unknown_while_the_core_cant_be_asked() {
         founding
             .headers
             .contains(&("cache-control".into(), "no-store".into()))
+    );
+    assert!(
+        founding
+            .headers
+            .contains(&("access-control-allow-origin".into(), "*".into()))
     );
     let socket = Request::new("GET", format!("/jazz/apps/{app_id}/ws")).header("host", &host);
     let prelude = json!({
@@ -2542,9 +2557,12 @@ async fn found_device_account(app: &App, seed: &[u8; 32], audience: Option<&str>
 /// A browser restoring a key (a backup, another browser) asks where that
 /// key's account was founded, proving it holds the key with a proof signed
 /// for this app or this endpoint: `"app"`, `"endpoint"` (this endpoint's
-/// own URL), or `null` for a key with no account. Without a valid proof
-/// (none, forged, expired, for another endpoint), or for an account founded
-/// under another endpoint, the answer is exactly `{ appId }`.
+/// own URL), or `null` for a key with no account. The proof is POSTed as
+/// the plain-text body (a request a page on another origin makes with no
+/// preflight). Without a valid proof (none, forged, expired, for another
+/// endpoint, too long, or sent any other way, such as `Authorization` on a
+/// GET), or for an account founded under another endpoint, the answer is
+/// exactly `{ appId }`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
     let app = App::start().await;
@@ -2554,14 +2572,25 @@ async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
         .trim_start_matches("http://")
         .trim_end_matches("/jazz")
         .to_owned();
-    let ask = async |proof: Option<String>| {
-        let mut request = Request::new("GET", app.path("accounts/founding")).header("host", &host);
-        if let Some(proof) = proof {
-            request = request.header("authorization", format!("Bearer {proof}"));
-        }
+    let answer_to = async |request: Request| {
         let answer = app.endpoint.handle(request).await;
         assert_eq!(answer.status, 200);
+        assert!(
+            answer
+                .headers
+                .contains(&("access-control-allow-origin".into(), "*".into()))
+        );
         serde_json::from_slice::<Value>(&answer.body).unwrap()
+    };
+    let ask = async |proof: Option<String>| {
+        let mut request = Request::new("POST", app.path("accounts/founding"))
+            .header("host", &host)
+            .header("content-type", "text/plain;charset=UTF-8")
+            .header("origin", "https://elsewhere.example.com");
+        if let Some(proof) = proof {
+            request.body = proof.into_bytes();
+        }
+        answer_to(request).await
     };
     let only_app_id = json!({ "appId": app_id });
     let seed_n = |n: u8| {
@@ -2630,6 +2659,29 @@ async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
         ask(Some(jwt("ann", JWT_ISSUER, now() + 3600, JWT_KEY))).await,
         only_app_id,
         "a user's token"
+    );
+    // A body past what any route reads is still the lookup's (as TS): no
+    // proof, so just the app id, not a 413.
+    assert_eq!(ask(Some("A".repeat(70_000))).await, only_app_id, "too long");
+    // The proof in `Authorization` on a GET (the lookup's former shape),
+    // or on a POST: not read.
+    let proof = device_token_for(&in_app, &app_id);
+    for method in ["GET", "POST"] {
+        assert_eq!(
+            answer_to(
+                Request::new(method, app.path("accounts/founding"))
+                    .header("host", &host)
+                    .header("authorization", format!("Bearer {proof}"))
+            )
+            .await,
+            only_app_id,
+            "{method} with Authorization"
+        );
+    }
+    // The proof with whitespace around it, as a body may carry it.
+    assert_eq!(
+        ask(Some(format!("\n {proof} \n"))).await,
+        json!({ "appId": app_id, "founded": "app" })
     );
     app.stop().await;
 }

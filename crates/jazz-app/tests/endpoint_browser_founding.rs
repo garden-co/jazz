@@ -514,14 +514,49 @@ async fn a_browsers_device_account_on_an_encrypting_app_shares_keys_with_a_node_
         "the browser learns the app id to found under"
     );
 
-    let browser = app
-        .device(&DeviceKey::generate().unwrap(), Browser::FoundedUnderAppId)
-        .await;
+    let key = DeviceKey::generate().unwrap();
+    let browser = app.device(&key, Browser::FoundedUnderAppId).await;
     let node = app
         .device(&DeviceKey::generate().unwrap(), Browser::No)
         .await;
     assert_eq!(ready(&browser).await, "active", "the browser is admitted");
     assert_eq!(ready(&node).await, "active");
+
+    // Another browser restoring the key asks where its account was founded:
+    // a plain-text POST of a proof the key signs for the endpoint, from any
+    // origin. The core founded it under the app id.
+    let host = app
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/jazz")
+        .to_owned();
+    let mut lookup = Request::new(
+        "POST",
+        format!("/jazz/apps/{}/accounts/founding", app.app_id),
+    )
+    .header("host", &host)
+    .header("origin", "https://another-app.example.com")
+    .header("content-type", "text/plain;charset=UTF-8");
+    lookup.body = jazz_app_support::jazz::tools::identity::mint_jazz_self_signed_token(
+        &seed_of(&key),
+        "urn:jazz:local-first",
+        &app.url,
+        60,
+    )
+    .unwrap()
+    .into_bytes();
+    let located = app.endpoint.handle(lookup).await;
+    assert_eq!(located.status, 200);
+    assert!(
+        located
+            .headers
+            .contains(&("access-control-allow-origin".into(), "*".into()))
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&located.body).unwrap(),
+        json!({ "appId": app.app_id.to_string(), "founded": "app" }),
+        "a restore of the browser's key finds its account under the app id"
+    );
 
     let project = make_project(&browser, "plans").await;
     add_member(&browser, &project, &node).await;

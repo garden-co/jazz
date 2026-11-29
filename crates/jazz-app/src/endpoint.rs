@@ -103,6 +103,8 @@ const DEFAULT_MAX_TRANSACTION_CLIENTS: usize = 256;
 /// How long a core's "no" to founding under the app id is believed: it may
 /// be upgraded. A "yes" holds for good.
 const FOUNDING_NO_TTL: Duration = Duration::from_secs(5 * 60);
+/// The longest proof the founding route reads from its body (as TS).
+const MAX_FOUNDING_PROOF_BYTES: usize = 4096;
 
 /// An HTTP request as the host's server received it: what
 /// [`Authenticate`] reads (cookies, `Authorization`), and what
@@ -614,6 +616,11 @@ impl Endpoint {
         let Some(route) = self.route(&request) else {
             return Response::text(404, "Not found");
         };
+        // Answered to any origin, before anything else (TS serves it ahead of
+        // its origin check); a body too long to be a proof proves nothing.
+        if matches!(route, Route::Founding) {
+            return self.founding_route(&request).await;
+        }
         if request.body.len() > MAX_BODY_BYTES {
             return Response::text(413, "request body too large");
         }
@@ -971,16 +978,31 @@ impl Endpoint {
     /// browser asks again rather than found its first account under the
     /// endpoint for good. The app id isn't secret: it names the app.
     ///
-    /// With a device key's proof (`Authorization: Bearer`, signed by that
+    /// POSTed a device key's proof as its plain-text body (signed by that
     /// key for this app or one of this endpoint's URLs), also where that
     /// key's account was founded, so a browser restoring the key (a backup,
     /// another browser) opens that account: `founded` is `"app"`,
     /// `"endpoint"` (one of this endpoint's own URLs), or `null` for a key
-    /// the core doesn't know. Only to the key's holder: without a valid
-    /// proof, or for an account founded anywhere else, the answer is just
+    /// the core doesn't know. Only to the key's holder: a GET, a POST
+    /// without a valid proof, or an account founded anywhere else gets just
     /// `{ "appId" }`.
+    ///
+    /// GET and a plain-text POST are requests a page on another origin
+    /// makes with no preflight, and every answer here is readable by any
+    /// origin (`Access-Control-Allow-Origin: *`): it carries no cookie, and
+    /// says nothing that isn't public but to the holder of the key a proof
+    /// names. As TS `withFoundingCors(localFirstFounding(..))`, which it
+    /// serves before any origin check.
     async fn founding_route(&self, request: &Request) -> Response {
-        if request.method != "GET" && request.method != "HEAD" {
+        let mut response = self.founding_answer(request).await;
+        response
+            .headers
+            .push(("access-control-allow-origin".into(), "*".into()));
+        response
+    }
+
+    async fn founding_answer(&self, request: &Request) -> Response {
+        if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST") {
             return Response::text(405, "method not allowed");
         }
         match self.core_founds_under_app_id().await {
@@ -1003,12 +1025,18 @@ impl Endpoint {
         }
     }
 
-    /// Where the account of the key whose proof `request` carries was
-    /// founded (TS `localFirstFounding`'s restore lookup): `"app"`,
+    /// Where the account of the key whose proof `request` POSTs as its body
+    /// was founded (TS `localFirstFounding`'s restore lookup): `"app"`,
     /// `"endpoint"`, `null` for no account, or `None` (nothing said) for no
     /// valid proof, an account founded elsewhere, or a core that can't say.
     async fn restored_founding(&self, request: &Request) -> Option<Value> {
-        let token = request.bearer()?;
+        if request.method != "POST" {
+            return None;
+        }
+        let token = std::str::from_utf8(&request.body).ok()?.trim();
+        if token.is_empty() || token.len() > MAX_FOUNDING_PROOF_BYTES {
+            return None;
+        }
         let claims = token_claims(token)?;
         if claims.get("iss") != Some(&json!(DEVICE_ACCOUNT_ISSUER)) {
             return None;
