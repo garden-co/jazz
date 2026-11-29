@@ -18,7 +18,7 @@ import type { AccountHandle } from "../accounts/state.js";
 import { authSecretSeedForMinting } from "../runtime/auth-secret-codec.js";
 import { resolveSchemaSource } from "../schema-source.js";
 import { declaredEntries, declaresEncryption } from "../encryption/plain-schema.js";
-import { Encryption } from "../encryption/index.js";
+import { Encryption, EncryptionStoreRequiredError } from "../encryption/index.js";
 import { buildNodeEncryption, type NodeEncryptionConfig } from "../encryption/node-host.js";
 import {
   deviceAccountSecretOf,
@@ -279,6 +279,9 @@ class NodeUserRuntimeSource extends RuntimeSource {
   }
 }
 
+/** How long a Node client of an encrypting app waits on its first run for its backend to name the app id. */
+const NODE_FOUNDING_WAIT_MS = 30_000;
+
 /** What a trusted backend client states as its secret: its token, not this, states its access. */
 const BACKEND_CLIENT_STAND_IN_SECRET = "stated-by-backend-credential";
 
@@ -533,6 +536,14 @@ export async function openJazzSession(
   // browsers and its other clients. One that names `appId` (or `scope`)
   // keeps that.
   const learnsAppId = !config.appId?.trim() && !config.scope?.trim();
+  // What a device account of an encrypting app needs locally, before any
+  // wait for the backend: the same error it would hit once it opens.
+  if (
+    config.initial === "local-first" &&
+    declaresEncryption(config.app) &&
+    !config.encryption?.store
+  )
+    throw new EncryptionStoreRequiredError();
   const foundingFetch = transport?.fetch ?? globalThis.fetch;
   const accounts = await prepareAccountManager({
     appId: clientScope(config),
@@ -546,6 +557,9 @@ export async function openJazzSession(
             locate: (proof: string) => locateFounding(registry, proof, foundingFetch),
             required: declaresEncryption(config.app),
             beforeSignIn: !!transport,
+            // A server or CLI can't wait for an `online` event: it fails
+            // after a while, naming its backend, rather than hang.
+            deadline: { ms: NODE_FOUNDING_WAIT_MS, backend: config.serverUrl },
           },
         }
       : {}),

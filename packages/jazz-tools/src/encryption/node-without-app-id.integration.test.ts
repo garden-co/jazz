@@ -2,7 +2,8 @@
 // the app's backend, as a browser does: its device account is founded under
 // it, and it encrypts under it, so it shares an encrypted space with a
 // client that names the app id (and with the app's browsers).
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { EncryptionStoreRequiredError } from "./index.js";
 import { app } from "../../tests/fixtures/encrypted/jazz.generated.js";
 import permissions from "../../tests/fixtures/encrypted/jazz.permissions.json";
 import { localFirstAccountId } from "../accounts/local-first.js";
@@ -74,3 +75,42 @@ it("a Node client with no appId founds under the app id and shares an encrypted 
   );
   expect(await titles(named.db)).toEqual(["from named", "from unnamed"]);
 }, 90_000);
+
+it("a Node client with no appId reports a missing private store at once, before waiting for its backend", async () => {
+  const { createJazzClient } = await import("../backend/index.js");
+  const started = Date.now();
+  await expect(
+    createJazzClient({
+      serverUrl: "http://127.0.0.1:9/jazz",
+      app,
+      permissions,
+      initial: "device",
+      driver: { type: "memory" },
+    }),
+  ).rejects.toThrow(EncryptionStoreRequiredError);
+  expect(Date.now() - started).toBeLessThan(5_000);
+});
+
+it("a Node client with no appId fails, naming its backend, when the backend never answers on its first run", async () => {
+  const { createJazzClient } = await import("../backend/index.js");
+  const { memoryPrivateStore } = await import("./private-store.js");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await expect(
+      createJazzClient({
+        serverUrl: "http://127.0.0.1:9/jazz",
+        app,
+        permissions,
+        initial: "device",
+        driver: { type: "memory" },
+        encryption: { store: memoryPrivateStore() },
+      }),
+    ).rejects.toMatchObject({
+      code: "device_account_founding_needs_backend",
+      message: expect.stringContaining("http://127.0.0.1:9/jazz"),
+    });
+    expect(warn).toHaveBeenCalled();
+  } finally {
+    warn.mockRestore();
+  }
+}, 60_000);
