@@ -602,8 +602,12 @@ pub enum OpenAs<'a> {
     SelfSigned {
         /// The signed capability.
         token: &'a str,
-        /// The app it is for.
+        /// The app it is for: the audience it was signed for.
         app_id: &'a str,
+        /// The namespace the device account was founded in, when it is not
+        /// the audience (a browser founds under its app's id and signs for
+        /// its endpoint); `None` founds in the audience's.
+        founding: Option<&'a str>,
         /// The author it claims.
         claimed_author: &'a str,
     },
@@ -620,7 +624,18 @@ pub fn verify_self_signed(
     app_id: &str,
     claimed_author: &str,
 ) -> HostResult<AuthorSubject> {
-    verify_self_signed_until(token, app_id, claimed_author).map(|(author, _)| author)
+    verify_self_signed_founded(token, app_id, None, claimed_author)
+}
+
+/// [`verify_self_signed`] for a device account founded in `founding` (see
+/// [`OpenAs::SelfSigned`]).
+pub fn verify_self_signed_founded(
+    token: &str,
+    app_id: &str,
+    founding: Option<&str>,
+    claimed_author: &str,
+) -> HostResult<AuthorSubject> {
+    verify_self_signed_until(token, app_id, founding, claimed_author).map(|(author, _)| author)
 }
 
 fn now_seconds() -> HostResult<u64> {
@@ -634,14 +649,18 @@ fn now_seconds() -> HostResult<u64> {
 fn verify_self_signed_until(
     token: &str,
     app_id: &str,
+    founding: Option<&str>,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    Ok(jazz_types::identity::verify_client_runtime_author_until_at(
-        token,
-        app_id,
-        claimed_author,
-        now_seconds()?,
-    )?)
+    Ok(
+        jazz_types::identity::verify_client_runtime_author_founded_until_at(
+            token,
+            app_id,
+            founding,
+            claimed_author,
+            now_seconds()?,
+        )?,
+    )
 }
 
 /// The account-bound device-account author `proof` proves `claimed_author` is,
@@ -650,8 +669,12 @@ fn verify_device_account(
     proof: &SelfSignedProof,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    let (author, expires_at) =
-        verify_self_signed_until(&proof.token, &proof.app_id, claimed_author)?;
+    let (author, expires_at) = verify_self_signed_until(
+        &proof.token,
+        &proof.app_id,
+        proof.founding.as_deref(),
+        claimed_author,
+    )?;
     if author.principal_parts().0 != AuthorSubject::DEVICE_ACCOUNT_ISSUER
         || author.account_id().is_none()
     {
@@ -683,9 +706,11 @@ pub fn open_identity(config: &mut OpenConfig, how: OpenAs<'_>) -> HostResult<(Db
         OpenAs::SelfSigned {
             token,
             app_id,
+            founding,
             claimed_author,
         } => {
-            config.identity.author = verify_self_signed(token, app_id, claimed_author)?;
+            config.identity.author =
+                verify_self_signed_founded(token, app_id, founding, claimed_author)?;
             Ok((config.identity.into(), false))
         }
     }
@@ -1015,6 +1040,8 @@ pub struct Binding {
 struct SelfSignedProof {
     token: String,
     app_id: String,
+    /// The namespace the account was founded in, when not `app_id`.
+    founding: Option<String>,
     /// The proof's `exp` (Unix seconds), once verified: admission lapses then.
     expires_at: u64,
 }
@@ -1078,10 +1105,24 @@ impl Binding {
         app_id: &str,
         claimed_author: &str,
     ) -> HostResult<()> {
+        self.admit_founded_device_account_session(token, app_id, None, claimed_author)
+    }
+
+    /// [`Self::admit_device_account_session`] for a device account founded
+    /// in `founding`, when that is not the proof's audience `app_id` (see
+    /// [`OpenAs::SelfSigned`]).
+    pub fn admit_founded_device_account_session(
+        &self,
+        token: &str,
+        app_id: &str,
+        founding: Option<&str>,
+        claimed_author: &str,
+    ) -> HostResult<()> {
         self.require_trusted_backend()?;
         let mut proof = SelfSignedProof {
             token: token.to_owned(),
             app_id: app_id.to_owned(),
+            founding: founding.map(str::to_owned),
             expires_at: 0,
         };
         (_, proof.expires_at) = verify_device_account(&proof, claimed_author)?;
