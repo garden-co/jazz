@@ -1000,6 +1000,11 @@ struct WorkerLink {
     /// failed session: local ticks keep running while the host renews the
     /// credential, as on the web and Node transports (#4296).
     auth_rejected: Option<NativeAuthRejection>,
+    /// The wake schedulers of the scope's open foregrounds (see
+    /// [`NativeRelayHost::refresh_link_wakes`]): a refusal, or one clearing,
+    /// wakes them, so the next tick reports it to their app even while it
+    /// runs no work of its own (an idle `db.encryption.ready()`).
+    wakes: Vec<(u64, Arc<ForegroundWakeState>)>,
     /// The upstream refused a connection for another reason, an outage was
     /// published, or the worker stopped. Connection state, never a failed
     /// tick (#4337).
@@ -1016,7 +1021,9 @@ impl WorkerLink {
             .map_or(RemoteLinkHint::Attempting, LinkPhase::remote_link_hint)
     }
 
-    fn on_event(&mut self, event: LinkEvent) {
+    /// Record `event`; returns whether the scope's foregrounds must tick to
+    /// report it (a refusal of the credential, or one clearing).
+    fn on_event(&mut self, event: LinkEvent) -> bool {
         match event {
             // The link already classified the refusal; forward that, so
             // the host never re-reads the server's wording, which is not
@@ -1026,13 +1033,15 @@ impl WorkerLink {
                     sequence: next_upstream_event(),
                     reason: reason.as_str().to_owned(),
                 });
+                true
             }
-            LinkEvent::AuthRestored => {}
+            LinkEvent::AuthRestored => false,
             LinkEvent::Status(status) => {
                 let reason = status.reason.clone().unwrap_or_default();
+                let mut cleared = false;
                 let failure = match status.phase {
                     LinkPhase::Live => {
-                        self.auth_rejected = None;
+                        cleared = self.auth_rejected.take().is_some();
                         None
                     }
                     LinkPhase::Stopped => Some(false),
@@ -1051,6 +1060,7 @@ impl WorkerLink {
                     },
                 });
                 self.status = Some(status);
+                cleared
             }
         }
     }
@@ -1287,7 +1297,23 @@ impl NativeRelayHost {
         )?;
         worker._worker.activate();
         self.private_scope_workers.insert(scope.clone(), worker);
+        self.refresh_link_wakes(&scope);
         Ok(())
+    }
+
+    /// Hand `scope`'s worker link the wake schedulers of the scope's open
+    /// foregrounds (see [`WorkerLink::wakes`]). Called whenever either changes.
+    fn refresh_link_wakes(&self, scope: &RelayScope) {
+        let Some(worker) = self.private_scope_workers.get(scope) else {
+            return;
+        };
+        let wakes = self
+            .foregrounds
+            .iter()
+            .filter(|(_, opened)| &opened.scope == scope)
+            .filter_map(|(handle, opened)| opened.wake.clone().map(|wake| (*handle, wake)))
+            .collect();
+        worker.link().wakes = wakes;
     }
 
     fn socket_connector(&self) -> Arc<dyn NativeTransportConnector> {
@@ -1348,10 +1374,21 @@ impl NativeRelayHost {
                     .is_some()
                     .then(|| format!("Bearer {}", session.bearer)),
                 on_event: Arc::new(move |event| {
-                    link_for_event
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .on_event(event);
+                    let wakes = {
+                        let mut link = link_for_event
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if link.on_event(event) {
+                            link.wakes.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    // Outside the link's lock: a platform scheduler may run
+                    // the owner's tick, which reads the link.
+                    for (foreground, wake) in wakes {
+                        wake.wake(foreground, FOREGROUND_WAKE_IMMEDIATE, 0);
+                    }
                 }),
                 network_path,
                 link_policy,
@@ -1948,6 +1985,8 @@ impl NativeRelayHost {
         let Some(foreground) = self.foregrounds.remove(&foreground_handle) else {
             return Ok(false);
         };
+        // Its scheduler is about to be inerted: the link stops waking it.
+        self.refresh_link_wakes(&foreground.scope);
 
         // Do not use `set_foreground_wake_callback` here: the foreground was
         // intentionally removed above to make all new public work fail
@@ -2120,6 +2159,9 @@ impl NativeRelayHost {
         // only defensive against future changes which retain scheduler clones.
         if let Some(previous) = previous {
             let _ = previous.inert();
+        }
+        if let Some(scope) = self.foregrounds.get(&foreground).map(|f| f.scope.clone()) {
+            self.refresh_link_wakes(&scope);
         }
         Ok(())
     }

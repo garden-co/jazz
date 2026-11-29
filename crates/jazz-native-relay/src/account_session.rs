@@ -544,7 +544,9 @@ impl NativeRelayHost {
         self.private_scope_workers.remove(&scope);
         if let Some(replacement) = replacement {
             replacement._worker.activate();
-            self.private_scope_workers.insert(scope, replacement);
+            self.private_scope_workers
+                .insert(scope.clone(), replacement);
+            self.refresh_link_wakes(&scope);
         }
         Ok(())
     }

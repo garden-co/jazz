@@ -511,6 +511,47 @@ fn a_founded_device_account_states_its_founding_on_its_socket() {
     assert_eq!(*plain.foundings.lock().unwrap(), [None]);
 }
 
+static REFUSAL_WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn count_refusal_wake(
+    _context: *mut std::ffi::c_void,
+    _foreground: u64,
+    kind: u8,
+    _delay: u64,
+) {
+    if kind == crate::FOREGROUND_WAKE_IMMEDIATE {
+        REFUSAL_WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A refused credential wakes the scope's foregrounds, so their next tick
+/// reports it even while the app runs no work of its own: an encrypting app
+/// waiting in `db.encryption.ready()` ends that wait at once rather than
+/// after its timeout. Without a wake nothing ticks an idle foreground.
+#[test]
+fn a_refused_credential_wakes_an_idle_foreground() {
+    let root = tempfile::tempdir().unwrap();
+    let (drop_link, link_dropped) = tokio::sync::oneshot::channel();
+    let connector =
+        ScriptedConnector::new([Step::ConnectThenTerminal(link_dropped), Step::RejectAuth]);
+    let (mut host, _, alice) = scripted_foreground(root.path(), "refusal-wake", connector.clone());
+    let scope = host.foregrounds[&alice].scope.clone();
+    wait_for(&host, "first connection", |host| connected(host, &scope));
+    host.set_foreground_wake_callback(alice, Some(count_refusal_wake), 0)
+        .unwrap();
+    REFUSAL_WAKES.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    drop_link.send(()).unwrap();
+    wait_for(&host, "the refusal", |host| {
+        host.private_scope_auth_rejection(&scope).is_some()
+    });
+    wait_for(&host, "the foreground is woken", |_| {
+        REFUSAL_WAKES.load(std::sync::atomic::Ordering::SeqCst) > 0
+    });
+    let (rejection, _) = tick_events(&mut host, alice);
+    assert!(rejection.is_some(), "the woken tick reports the refusal");
+}
+
 /// alice's drained tick events as the host reports them after a tick:
 /// (credential refusal, other upstream failure).
 fn tick_events(

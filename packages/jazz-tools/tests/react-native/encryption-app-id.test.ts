@@ -7,6 +7,7 @@ import type { AccountStore } from "../../src/accounts/persistence.js";
 import { localFirstAccountId } from "../../src/accounts/local-first.js";
 import { memoryPrivateStore } from "../../src/encryption/index.js";
 import { createJazzClient } from "../../src/react-native/create-jazz-session.js";
+import { endpointScope } from "../../src/runtime/client-scope.js";
 import { startTestJazz } from "../../src/testing/index.js";
 import { openEncryptedTestDevice } from "../../src/testing/encrypted-app.js";
 import { app } from "../fixtures/encrypted/jazz.generated.js";
@@ -146,4 +147,29 @@ it("the RN client's own space opens for a Node member it adds", async () => {
   await expect
     .poll(() => titles(node.db, project), { timeout: 40_000, interval: 250 })
     .toEqual(["react native secret"]);
+}, 120_000);
+
+it("ready() fails at once with the server's reason when an encrypting core refuses the device account", async () => {
+  const backend = await startTestJazz({ app, permissions, coreOptions: { appId: randomUUID() } });
+  cleanups.push(() => backend.stop());
+  const accountStore = await installPlatform();
+  // An RN app scoped by its endpoint, as one was before it learned its app's
+  // id: an encrypting core refuses a device account founded there.
+  const session = await createJazzClient({
+    scope: endpointScope(backend.url),
+    serverUrl: backend.url,
+    initial: "device",
+    store: accountStore,
+    encryption: { app, store: memoryPrivateStore() },
+  });
+  cleanups.push(() => session.close());
+  const started = Date.now();
+  const error = await session.db.encryption.ready({ timeoutMs: 60_000 }).then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+  expect(error).toMatchObject({ code: "auth-failed" });
+  expect(String((error as Error).message)).toMatch(/refused this account's credential/);
+  // Well before the verification timeout.
+  expect(Date.now() - started).toBeLessThan(20_000);
 }, 120_000);
