@@ -49,6 +49,13 @@ export function beginNativeAccountSession(
       issuer: session.issuer,
       subject: session.user_id,
       ...credential,
+      // The app id a device account was founded under, when it isn't its
+      // endpoint scope (`app_id`, its tokens' audience): native admission
+      // checks the account against it, its socket states it beside its token
+      // (`local_first_founding`), and it is the account's encryption domain.
+      ...(config.localFirstFounding && !config.cookieSession
+        ? { founding: config.localFirstFounding }
+        : {}),
       device_account_secret: deviceAccountSecret,
       claims: session.claims,
       server_url: config.serverUrl ?? null,

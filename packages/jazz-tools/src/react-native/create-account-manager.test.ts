@@ -4,7 +4,10 @@ import { createAccountManager } from "./create-account-manager.js";
 import { createDb } from "./create-db.js";
 import { testApp } from "../testing/test-app.js";
 import { shippedMigrations } from "../runtime/client-migrations.js";
-import { accountToken } from "../accounts/enrollment.js";
+import { accountToken, localFirstFoundingOf } from "../accounts/enrollment.js";
+import { localFirstAccountId } from "../accounts/local-first.js";
+import { clientRegistryUrl } from "../accounts/account-manager-core.js";
+import { clientScope } from "../runtime/client-scope.js";
 import { accountRegistryUrl } from "../accounts/context.js";
 
 const mocks = vi.hoisted(() => ({ install: vi.fn() }));
@@ -258,5 +261,163 @@ describe("React Native account preparation", () => {
     const reopened = (await createAccountManager(config)).getLoggedIn();
     expect(reopened?.id).toBe(account);
     expect(reopened?.identity).toEqual(identity);
+  });
+});
+
+// An app names no app id: it syncs with its endpoint, as a browser does. It
+// learns the app's real id from its backend and founds new device accounts
+// under it, so it shares keys with the app's Node and browser clients.
+describe("React Native founding under the app id its backend names", () => {
+  const APP_ID = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+  const SERVER = "https://app.example.com/jazz";
+  const subject = "00000000-0000-4000-8000-000000000001";
+  const jwt = `e30.${btoa(JSON.stringify({ iss: "urn:jazz:local-first", sub: subject }))}.signature`;
+
+  function nativeFactory() {
+    const native = {
+      abiVersion: NATIVE_RELAY_ABI_V1,
+      accountSecret: vi.fn(() => new Uint8Array(32).fill(7)),
+      mintLocalFirstToken: vi.fn((_secret: Uint8Array, _audience: string) => jwt),
+      beginAccountSession: vi.fn((_request: string) => new Uint8Array(32).fill(9)),
+      attachAccountSchema: vi.fn(),
+      releaseAccountSession: vi.fn(),
+      refreshAccountSession: vi.fn(),
+      openAttached: vi.fn(),
+    };
+    mocks.install.mockReturnValue(native);
+    return native;
+  }
+
+  /** A backend whose founding route answers `answers` in turn (the last one after that). */
+  function backend(...answers: Array<() => Response>) {
+    const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (!url.endsWith("/accounts/founding")) return new Response(null, { status: 500 });
+      const next = answers.length > 1 ? answers.shift()! : answers[0]!;
+      return next();
+    });
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  }
+
+  it("founds a new device account under the app id and states it to native admission", async () => {
+    const native = nativeFactory();
+    const fetch = backend(() => Response.json({ appId: APP_ID }));
+    const config = { serverUrl: SERVER, store: store() };
+    const manager = await createAccountManager(config);
+    const account = manager.createLocalFirst();
+
+    expect(fetch).toHaveBeenCalledWith(
+      `${clientRegistryUrl(config)}/founding`,
+      expect.objectContaining({ method: "GET", credentials: "omit" }),
+    );
+    expect(account.id).toBe(localFirstAccountId(APP_ID, subject));
+    expect(localFirstFoundingOf(account)).toBe(APP_ID);
+    // Its tokens stay signed for the endpoint it syncs with.
+    await expect(accountToken(account, clientRegistryUrl(config))).resolves.toBe(jwt);
+    expect(native.mintLocalFirstToken).toHaveBeenCalledWith(
+      expect.any(Uint8Array),
+      clientScope(config),
+      3600,
+      expect.any(Number),
+    );
+
+    const db = await createDb({ serverUrl: SERVER, account });
+    const request = JSON.parse(native.beginAccountSession.mock.calls[0]![0]);
+    expect(request).toMatchObject({
+      app_id: clientScope(config),
+      account_id: localFirstAccountId(APP_ID, subject),
+      founding: APP_ID,
+      jwt,
+    });
+    // The backend's proof is for the app id it was founded under.
+    expect(native.mintLocalFirstToken).toHaveBeenCalledWith(
+      expect.any(Uint8Array),
+      APP_ID,
+      3600,
+      expect.any(Number),
+    );
+    await db.shutdown();
+
+    // The root keeps its founding when the app opens again, without asking.
+    fetch.mockClear();
+    const reopened = await createAccountManager(config);
+    expect(reopened.getLoggedIn()?.id).toBe(account.id);
+    expect(localFirstFoundingOf(reopened.getLoggedIn()!)).toBe(APP_ID);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("reaches the founding route in bearer mode without sending the bearer", async () => {
+    nativeFactory();
+    const fetch = backend(() => Response.json({ appId: APP_ID }));
+    const bearer = vi.fn(async () => "app-token");
+    const manager = await createAccountManager({ serverUrl: SERVER, store: store(), bearer });
+    expect(manager.createLocalFirst().id).toBe(localFirstAccountId(APP_ID, subject));
+    const [, init] = fetch.mock.calls.find(([url]) => String(url).endsWith("/founding"))!;
+    expect(new Headers(init?.headers).get("authorization")).toBeNull();
+    expect(bearer).not.toHaveBeenCalled();
+  });
+
+  it("founds under the endpoint where the backend names no app id, and states no founding", async () => {
+    const native = nativeFactory();
+    backend(() => new Response(null, { status: 404 }));
+    const config = { serverUrl: SERVER, store: store() };
+    const account = (await createAccountManager(config)).createLocalFirst();
+    expect(account.id).toBe(localFirstAccountId(clientScope(config), subject));
+    expect(localFirstFoundingOf(account)).toBeUndefined();
+    const db = await createDb({ serverUrl: SERVER, account });
+    expect(JSON.parse(native.beginAccountSession.mock.calls[0]![0])).not.toHaveProperty("founding");
+    await db.shutdown();
+  });
+
+  it("keeps a named scope and never asks", async () => {
+    nativeFactory();
+    const fetch = backend(() => Response.json({ appId: APP_ID }));
+    const scope = "07070707-0707-0707-0707-070707070707";
+    const account = (
+      await createAccountManager({ serverUrl: SERVER, scope, store: store() })
+    ).createLocalFirst();
+    expect(account.id).toBe(localFirstAccountId(scope, subject));
+    expect(localFirstFoundingOf(account)).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps a device account founded under the endpoint there once the backend names an app id", async () => {
+    nativeFactory();
+    const accounts = store();
+    const config = { serverUrl: SERVER, store: accounts };
+    backend(() => new Response(null, { status: 404 }));
+    const earlier = (await createAccountManager(config)).createLocalFirst();
+    await vi.waitFor(async () => expect(await accounts.read()).not.toBeNull());
+    backend(() => Response.json({ appId: APP_ID }));
+    const reopened = await createAccountManager(config);
+    await vi.waitFor(async () =>
+      expect(JSON.parse((await accounts.read())!).foundingApp).toBe(APP_ID),
+    );
+    expect(reopened.getLoggedIn()?.id).toBe(earlier.id);
+    expect(localFirstFoundingOf(reopened.getLoggedIn()!)).toBeUndefined();
+  });
+
+  it("an encrypting app waits for an answer before it founds its first device account", async () => {
+    nativeFactory();
+    const fetch = backend(
+      () => new Response("core unavailable", { status: 503 }),
+      () => Response.json({ appId: APP_ID }),
+    );
+    const manager = await createAccountManager(
+      { serverUrl: SERVER, store: store() },
+      { encrypts: true },
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(manager.createLocalFirst().id).toBe(localFirstAccountId(APP_ID, subject));
+  });
+
+  it("an app that doesn't encrypt founds under the endpoint when the backend can't answer", async () => {
+    nativeFactory();
+    const fetch = backend(() => new Response("core unavailable", { status: 503 }));
+    const config = { serverUrl: SERVER, store: store() };
+    const manager = await createAccountManager(config);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(manager.createLocalFirst().id).toBe(localFirstAccountId(clientScope(config), subject));
   });
 });

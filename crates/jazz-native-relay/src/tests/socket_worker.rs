@@ -70,6 +70,8 @@ enum Step {
 struct ScriptedConnector {
     steps: Mutex<VecDeque<Step>>,
     bearers: Mutex<Vec<String>>,
+    /// Each attempt's stated `local_first_founding`.
+    foundings: Mutex<Vec<Option<String>>>,
 }
 
 impl ScriptedConnector {
@@ -77,6 +79,7 @@ impl ScriptedConnector {
         Arc::new(Self {
             steps: Mutex::new(steps.into_iter().collect()),
             bearers: Mutex::new(Vec::new()),
+            foundings: Mutex::new(Vec::new()),
         })
     }
 
@@ -95,6 +98,10 @@ impl NativeTransportConnector for ScriptedConnector {
             .lock()
             .unwrap()
             .push(request.auth.jwt_token.clone().unwrap_or_default());
+        self.foundings
+            .lock()
+            .unwrap()
+            .push(request.auth.local_first_founding.clone());
         Box::pin(async move {
             let connected = |terminal| ConnectedNativeTransport {
                 transport: Box::new(IdleWire),
@@ -423,6 +430,7 @@ fn an_expired_bearer_stops_the_worker_and_a_renewed_one_recovers() {
         account_session::AccountSessionOwner {
             runtime_token: DIRECT_FOREGROUND_RUNTIME_TOKEN,
             app_id: "expired-bearer".to_owned(),
+            founding: None,
             environment: "test".to_owned(),
             device_account_secret: None,
         },
@@ -435,6 +443,72 @@ fn an_expired_bearer_stops_the_worker_and_a_renewed_one_recovers() {
     assert_eq!(connector.bearers().last(), Some(&bearer(2)));
     assert_eq!(status(&mut host, alice), (true, None));
     assert_eq!(host.tick_foreground(alice), Ok(()));
+}
+
+/// A device account founded under the app id its backend named states it
+/// beside its token on every attempt, a renewed one too, for the backend to
+/// vouch for (`local_first_founding`). One founded under its endpoint states
+/// none.
+#[test]
+fn a_founded_device_account_states_its_founding_on_its_socket() {
+    const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+    let root = tempfile::tempdir().unwrap();
+    let (drop_link, link_dropped) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    release.send(()).unwrap();
+    let connector = ScriptedConnector::new([
+        Step::ConnectThenTerminal(link_dropped),
+        Step::ConnectWhenReleased(released),
+    ]);
+    let mut host = NativeRelayHost {
+        socket_connector: Some(connector.clone()),
+        ..NativeRelayHost::default()
+    };
+    let pending = host
+        .begin_private_session(PrivateSessionSetupJson {
+            server_url: "https://upstream.example".to_owned(),
+            app_id: "founded-socket".to_owned(),
+            jwt: bearer(1),
+            storage_root: root.path().display().to_string(),
+        })
+        .unwrap();
+    host.pending_private_sessions
+        .get_mut(&pending)
+        .unwrap()
+        .socket
+        .as_mut()
+        .unwrap()
+        .founding = Some(APP.to_owned());
+    let admitted = host
+        .attach_canonical_schema(
+            pending,
+            &serde_json::to_string(schema().public_schema()).unwrap(),
+        )
+        .unwrap();
+    let alice = host
+        .open_foreground(admitted, DIRECT_FOREGROUND_RUNTIME_TOKEN)
+        .unwrap();
+    let scope = host.foregrounds[&alice].scope.clone();
+    wait_for(&host, "first connection", |host| connected(host, &scope));
+    drop_link.send(()).unwrap();
+    wait_for(&host, "the reconnect", |host| {
+        connector.foundings.lock().unwrap().len() >= 2
+    });
+    assert_eq!(
+        *connector.foundings.lock().unwrap(),
+        [Some(APP.to_owned()), Some(APP.to_owned())]
+    );
+
+    // An endpoint-founded account states none.
+    let other_root = tempfile::tempdir().unwrap();
+    let plain = ScriptedConnector::new([]);
+    let (_host, _, _) = scripted_foreground(other_root.path(), "endpoint-socket", plain.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while plain.foundings.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no attempt");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*plain.foundings.lock().unwrap(), [None]);
 }
 
 /// alice's drained tick events as the host reports them after a tick:
@@ -509,6 +583,7 @@ fn a_renewed_bearer_refused_for_the_same_reason_is_a_new_refusal() {
         account_session::AccountSessionOwner {
             runtime_token: DIRECT_FOREGROUND_RUNTIME_TOKEN,
             app_id: "refused-twice".to_owned(),
+            founding: None,
             environment: "test".to_owned(),
             device_account_secret: None,
         },

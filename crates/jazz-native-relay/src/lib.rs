@@ -180,6 +180,10 @@ struct PrivateRelaySocketSession {
     /// bearer then rides the upgrade's `Authorization` header to the app's
     /// backend, never the prelude a core reads.
     backend_session: Option<serde_json::Value>,
+    /// The app id a device account was founded under, when it isn't
+    /// `app_id`: stated beside its token (`local_first_founding`) for the
+    /// app's backend to vouch for.
+    founding: Option<String>,
 }
 
 /// JSON-shaped form accepted only by the platform-owned admission C entry
@@ -1335,6 +1339,7 @@ impl NativeRelayHost {
                     },
                     None => AuthConfig {
                         jwt_token: Some(session.bearer.clone()),
+                        local_first_founding: session.founding.clone(),
                         ..AuthConfig::default()
                     },
                 },
@@ -2268,6 +2273,7 @@ impl NativeRelayHost {
                     app_id: request.app_id,
                     bearer: request.jwt,
                     backend_session: None,
+                    founding: None,
                 }),
             },
         );

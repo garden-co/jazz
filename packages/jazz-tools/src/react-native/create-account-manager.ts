@@ -1,5 +1,9 @@
 import { installNativeRuntimeEntropy } from "../runtime/runtime-entropy.js";
-import { clientRegistryUrl, deviceOnlyFetch } from "../accounts/account-manager-core.js";
+import {
+  clientRegistryUrl,
+  deviceOnlyFetch,
+  foundingOption,
+} from "../accounts/account-manager-core.js";
 import { clientScope } from "../runtime/client-scope.js";
 import { prepareAccountManager, type AccountStore } from "../accounts/persistence.js";
 import type { AppBearer } from "../accounts/enrollment.js";
@@ -30,8 +34,21 @@ export interface AccountManagerConfig {
   bearer?: AppBearer;
 }
 
+/** @internal What the session knows of the app beyond the account config. */
+export interface AccountManagerOptions {
+  /**
+   * The app encrypts end to end: on a device with no device account yet,
+   * wait until the backend names the app id to found one under (its
+   * encryption domain), rather than found it under the endpoint offline.
+   */
+  encrypts?: boolean;
+}
+
 /** Prepare native crypto and retained selection without opening a Jazz context. */
-export async function createAccountManager(config: AccountManagerConfig) {
+export async function createAccountManager(
+  config: AccountManagerConfig,
+  options: AccountManagerOptions = {},
+) {
   const registry = clientRegistryUrl(config);
   const native = await importNativeRelay();
   const crypto = native.installNativeForegroundRuntime();
@@ -56,5 +73,9 @@ export async function createAccountManager(config: AccountManagerConfig) {
     generateSecret: () => formatAuthSecret(generateSecret()),
     mintToken: (secret, audience) =>
       mintToken(parseAuthSecret(secret), audience, 3600, Math.floor(Date.now() / 1000)),
+    // An app scoped by its endpoint founds new device accounts under the app
+    // id its backend names: the one the app's Node, browser and other native
+    // clients encrypt under.
+    ...foundingOption(config, registry, { encrypts: options.encrypts }),
   });
 }
