@@ -132,21 +132,13 @@ export async function createAccountManagerWithMinter(
           : cookielessFetch,
     bearer: config.bearer,
     rememberBackendUser: options.rememberBackendUser,
-    // A client scoped by its endpoint learns its app's id from its backend
-    // and founds new device accounts under it; one that names its scope
-    // (an app id its users' accounts were founded under) keeps that.
-    ...(config.serverUrl !== null && !config.appId?.trim() && !config.scope?.trim()
-      ? {
-          founding: {
-            learn: () => learnFounding(registry, config.fetch),
-            locate: (proof: string) => locateFounding(registry, proof, config.fetch),
-            required: options.encrypts,
-            // A sign-in only this host can't make (no cookies, no bearer)
-            // is refused before any request: it asks nothing first.
-            beforeSignIn: sendsCookies() || !!config.bearer,
-          },
-        }
-      : {}),
+    ...foundingOption(config, registry, {
+      encrypts: options.encrypts,
+      fetch: config.fetch,
+      // A sign-in only this host can't make (no cookies, no bearer) is
+      // refused before any request: it asks nothing first.
+      beforeSignIn: sendsCookies() || !!config.bearer,
+    }),
   });
   if (!config.store) {
     if (browserStorage)
@@ -174,16 +166,56 @@ export function watchStoredSelection(accounts: object, onChange: () => void): ()
   return () => window.removeEventListener("storage", listener);
 }
 
-/** How long a browser waits for its backend to name the app id to found device accounts under. */
+/**
+ * @internal `prepareAccountManager`'s `founding` option for a client of the
+ * backend at `registry`: a client scoped by its endpoint (a browser, a
+ * React Native or Expo app) learns its app's id from its backend and founds
+ * new device accounts under it; one that names its scope (an app id its
+ * users' accounts were founded under) or its app id keeps that, and a
+ * device-only client has no backend to ask.
+ */
+export function foundingOption(
+  config: { appId?: string; scope?: string; serverUrl?: string | null },
+  registry: string,
+  options: {
+    encrypts?: boolean;
+    fetch?: typeof fetch;
+    /** This host can sign in through the backend: learn the app id before it does. */
+    beforeSignIn?: boolean;
+  } = {},
+): {
+  founding?: {
+    learn(): Promise<FoundingAnswer>;
+    locate(proof: string): ReturnType<typeof locateFounding>;
+    required?: boolean;
+    beforeSignIn?: boolean;
+  };
+} {
+  if (config.serverUrl === null || config.appId?.trim() || config.scope?.trim()) return {};
+  return {
+    founding: {
+      learn: () => learnFounding(registry, options.fetch),
+      // A restored key opens the account it was founded as: the backend
+      // says where (see `locateFounding`).
+      locate: (proof: string) => locateFounding(registry, proof, options.fetch),
+      required: options.encrypts,
+      beforeSignIn: options.beforeSignIn,
+    },
+  };
+}
+
+/** How long a client waits for its backend to name the app id to found device accounts under. */
 const FOUNDING_TIMEOUT_MS = 5_000;
 
 /**
- * Ask the app's backend which app id to found device accounts under
- * (`createJazz` answers `<registry>/founding`). A backend that names none, or
+ * @internal Ask the app's backend which app id to found device accounts under
+ * (`createJazz` answers `<registry>/founding`). The route takes no
+ * credential (the app id names the app, it isn't secret), so it answers a
+ * client in any mode: cookie, bearer or a device account. A backend that names none, or
  * predates the route (404), answers too: its device accounts found under the
  * endpoint. Anything else (no response, any other status) is unanswered.
  */
-async function learnFounding(
+export async function learnFounding(
   registry: string,
   fetcher: typeof fetch = globalThis.fetch,
 ): Promise<FoundingAnswer> {
