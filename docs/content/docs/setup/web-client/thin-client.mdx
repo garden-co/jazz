@@ -142,8 +142,6 @@ Each is an explicit "not supported" error:
 - no offline use: while the backend is unreachable, reads and subscriptions wait and are answered after the reconnect; writes are not optimistic: they show after one round trip, and `wait({ tier })` resolves when the server committed them, whatever the tier
 - no attributed writes
 - no streaming inside a transaction
-- text edits with `editedFrom` on merge text columns are rejected (`NotObserved`) for now; use the
-  local-first client for [collaborative text editing](/docs/recipes/data-patterns/collaborative-text-editing)
 - pending writes live in memory only: a write the server hasn't answered yet is lost if the page
   reloads or closes (see [Pending writes](#pending-writes) below)
 - a single write, and a single answer to a query, can be at most 32 MiB. The client refuses a
@@ -153,6 +151,20 @@ Each is an explicit "not supported" error:
   includes it. Read such a value a page at a time with a
   [range select](/docs/reading/includes-and-relations#partial-large-values), such as
   `select({ content: { from, to } })`, until streaming reads arrive
+
+## Concurrent writes
+
+A thin write runs on the server as a plain write of the values it names: the client holds no copy
+of the row, so the server can't tell what the write was based on. When two people change the same
+row at once:
+
+- **Text-merge columns:** pass `editedFrom` with the text the editor started from, and the server
+  merges both people's edits (also inside transactions and branch views). A whole-value write
+  without `editedFrom` replaces the text: the later write wins. See
+  [collaborative text editing](/docs/recipes/data-patterns/collaborative-text-editing).
+- **Counter columns:** a write of a new total replaces the one there, so two concurrent `+1`s from
+  thin clients count once. Use the local-first client for counters several people change at once.
+  Set columns merge as they do everywhere.
 
 ## Pending writes
 

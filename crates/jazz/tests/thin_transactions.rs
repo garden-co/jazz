@@ -100,12 +100,19 @@ impl Session {
     /// The session's client with an identity of its own, `own`, linked to
     /// the core as the session all the same.
     fn open_with(own: AuthorSubject) -> Self {
+        Self::open_on(own, schema())
+    }
+
+    /// The session's client on `client_schema`: a TypeScript backend opens
+    /// it from the schema the thin client bound, which carries its tables
+    /// but none of the app's policies.
+    fn open_on(own: AuthorSubject, client_schema: JazzSchema) -> Self {
         let core = authority();
         let identity = DbIdentity {
             node: NodeUuid::from_bytes([0xa1; 16]),
             author: own,
         };
-        let db = block_on(Db::open(DbConfig::new(schema(), identity))).unwrap();
+        let db = block_on(Db::open(DbConfig::new(client_schema, identity))).unwrap();
         let client = jazz::db::block_on(Binding::new(db, identity, false));
         let upstream = client.connect_upstream();
         let subscriber = core
@@ -1226,4 +1233,60 @@ fn a_trusted_sessions_writes_are_the_backends_own() {
     let body = session.serve(3, commit(&tx));
     assert!(matches!(body, ThinBody::Written { .. }), "{body:?}");
     assert_eq!(titles(&session.core), ["the backend's"]);
+}
+
+/// A thin client's partial-value updates inside a mergeable transaction
+/// (SPEC 19.12: `applyDiffs` and `editedFrom` in `tx.update`), served by a
+/// session client that holds the app's tables but none of its policies, as
+/// a TypeScript backend's does: a splice of a row only the core held reads
+/// that row as the client holds it (not through policies it lacks), stages
+/// and commits, and the core checks the write as the session. Before this,
+/// every partial-value update in a thin transaction failed with "large-value
+/// cell is not observed".
+#[test]
+fn partial_value_updates_in_a_transaction_commit() {
+    let unpolicied = compile_schema(
+        &SchemaBuilder::new()
+            .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+            .table(
+                TableSchemaBuilder::new("owned")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text),
+            )
+            .table(TableSchemaBuilder::new("locked").column("title", ColumnType::Text))
+            .build(),
+    );
+    let mut session = Session::open_on(session_user(), unpolicied);
+    let existing = core_row(&session, "Hello");
+    let tx = session.begin("mergeable");
+    let edit = |mutations: serde_json::Value| ThinOp::UpdateLargeValues {
+        table: "notes".to_owned(),
+        row: *existing.as_bytes(),
+        patch: jazz::binding_codec::encode_named_cells(&OwnedRecord::new(
+            RecordDescriptor::new(Vec::<(&str, ValueType)>::new())
+                .create(&[])
+                .unwrap(),
+            RecordDescriptor::new(Vec::<(&str, ValueType)>::new()),
+        ))
+        .unwrap(),
+        mutations: serde_json::to_vec(&mutations).unwrap(),
+        updated_at_ms: None,
+        transaction: Some(tx.clone()),
+    };
+    let staged = session.serve(
+        2,
+        edit(serde_json::json!([{
+            "kind": "splice",
+            "column": "title",
+            "within": { "kind": "text_utf16", "from": 5, "to": 5 },
+            "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+        }])),
+    );
+    assert!(matches!(staged, ThinBody::Staged { .. }), "{staged:?}");
+    let committed = session.serve(3, commit(&tx));
+    assert!(
+        matches!(committed, ThinBody::Written { .. }),
+        "{committed:?}"
+    );
+    assert_eq!(titles(&session.core), ["Hello!"]);
 }
