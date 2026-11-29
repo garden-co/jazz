@@ -1042,6 +1042,8 @@ describe("browser session against the app's backend", () => {
     const signIns = () =>
       requests.filter((url) => !url.includes("backend-user") && url !== founding);
     expect(signIns()).toEqual([]);
+    // Only the startup lookup: the refused sign-in asked nothing first.
+    expect(requests.filter((url) => url === founding)).toHaveLength(1);
     expect(session.getSnapshot().status).not.toBe("ready");
 
     // A guest can't sign up through the backend here either.
