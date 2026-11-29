@@ -15,8 +15,9 @@ has the full list and the reasons.
   also filter the space column by one exact value, such as `where({ projectId, title })`.
   Ordering, ranges, text search and grouping on an encrypted column fail with an error that names
   the pattern.
-- Every aggregate (`count`, `sum`, `avg`, `min` and `max`, with or without `group_by`) works on
-  the plain columns of an encrypted table. An aggregate fails if it's over or grouped by an
+- In the Rust client, every aggregate (`count`, `sum`, `avg`, `min` and `max`, with or without
+  `group_by`) works on the plain columns of an encrypted table. The TypeScript, Swift, Kotlin and
+  Go clients don't have aggregates yet. An aggregate fails if it's over or grouped by an
   encrypted column, or if the query also filters an encrypted column. Aggregates include rows this
   device can't decrypt yet, so a count can be higher than `all().length` for the same filter.
 - Reading an encrypted table through a relation isn't supported yet, even when the relation uses
@@ -101,5 +102,8 @@ has the full list and the reasons.
 - Only `insert`, `update`, `delete`, `upsert` and `restore` wait for a key. Transactions, partial
   edits and branch writes fail with `key-pending` at once. Call `ready` or `keysDeliver`, then
   write again.
+- A read leaves out the rows this device can't decrypt, as in TypeScript, but the result doesn't
+  list them: there's no `unreadableRows` yet. They show up as `unreadable` reports in
+  `encryption.reports()` (`take_reports()` in Rust).
 - The session APIs don't take a private store, so open an encrypted app with a client. In Rust,
   use `Jazz::open`. `JazzSession::open` returns `Error::EncryptedSessionUnsupported`.
