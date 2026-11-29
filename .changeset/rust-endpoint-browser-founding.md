@@ -10,4 +10,9 @@ The Rust backend's Jazz endpoint (`jazz-app-support`, feature `unstable-endpoint
 - `backend-link` takes an endpoint URL as the `audience`, for browser accounts founded under their endpoint.
 - New: `Endpoint::public_url`, the URL browsers reach the endpoint at (TS `publicUrl`). Without it, the request's `Host` (and a same-host `Origin`) names the endpoint. A caller reaching the backend directly can forge that `Host`, so production backends should set it.
 
-No breaking changes.
+- A browser's or device's thin-client transactions (`jazz-tools/thin`) commit through the Rust endpoint. The backend's client for the session now names the device's account, and states the vouched audience and founding to the core, as `createJazz` does.
+
+**Breaking changes**
+
+- **`jazz` (`jazz-core`) `tools::websocket_prelude_auth::AuthConfig`:** gains a public field, `local_first_audience: Option<String>`. Struct literals that name every field without `..Default::default()` need it. With `backend_secret` and `jwt_token`, the native transport states it, and `local_first_founding`, as the prelude's top-level `local_first_audience` and `local_first_founding`.
+- **`AuthConfig` serialization:** `local_first_founding` and `local_first_audience` are no longer serialised when `None`, so the native prelude matches `websocket_prelude_v1.json` again.

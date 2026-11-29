@@ -1739,11 +1739,35 @@ impl Endpoint {
                 }
                 Some(_) => return Ok(Admission::Unverified),
             };
-            if let Some(endpoint) = endpoint {
-                forwarded.insert("local_first_audience".into(), Value::String(endpoint));
-                if let Some(founding) = founding {
-                    forwarded.insert("local_first_founding".into(), Value::String(founding));
-                }
+            // The account the key opens where it was founded: under the app
+            // id, or (an older browser's) under its endpoint.
+            let namespace = match (&endpoint, &founding) {
+                (Some(endpoint), None) => jazz::tools::AppId::from_text(endpoint),
+                _ => self.inner.core.app_id,
+            };
+            let account = jazz::account_registry::device_account_id(
+                *namespace.uuid(),
+                claims
+                    .get("sub")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
+            // A proof for the app id needs neither: the core founds it there.
+            let (audience, founding) = match endpoint {
+                Some(endpoint) => (Some(endpoint), founding),
+                None => (None, None),
+            };
+            if let Some(audience) = &audience {
+                forwarded.insert(
+                    "local_first_audience".into(),
+                    Value::String(audience.clone()),
+                );
+            }
+            if let Some(founding) = &founding {
+                forwarded.insert(
+                    "local_first_founding".into(),
+                    Value::String(founding.clone()),
+                );
             }
             forwarded.insert(
                 "auth".into(),
@@ -1752,7 +1776,12 @@ impl Endpoint {
             return Ok(Admission::Admitted {
                 prelude: self.pinned(forwarded),
                 who: Admitted::DeviceAccount,
-                auth: thin::SessionAuth::DeviceAccount(token.to_owned()),
+                auth: thin::SessionAuth::DeviceAccount(thin::RelayedDevice {
+                    token: token.to_owned(),
+                    account,
+                    audience,
+                    founding,
+                }),
                 until: now + self.inner.session_ttl,
             });
         }

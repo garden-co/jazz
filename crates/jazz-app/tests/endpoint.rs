@@ -1389,7 +1389,6 @@ impl ThinSocket {
     /// Sign `user` in (`token-<user>[:admin]`) and open their thin socket,
     /// bound to the app's schema.
     async fn open(app: &App, token: &str, user: &str) -> Self {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
         let sign_in = app
             .endpoint
             .handle(
@@ -1414,11 +1413,20 @@ impl ThinSocket {
             "peer_identity": peer,
             "auth": { "jwt_token": null, "backend_session": session },
         });
+        Self::open_with(app, prelude, Some(token)).await
+    }
+
+    /// Open a thin socket stating `prelude` (with `bearer` on the upgrade,
+    /// if any), bound to the app's schema.
+    async fn open_with(app: &App, prelude: Value, bearer: Option<&str>) -> Self {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
         let ws = app.url.replacen("http", "ws", 1) + &format!("/apps/{}/ws", app.app_id);
         let mut request = ws.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(token) = bearer {
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
         let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         socket
             .send(Message::Text(prelude.to_string().into()))
@@ -2623,5 +2631,91 @@ async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
         only_app_id,
         "a user's token"
     );
+    app.stop().await;
+}
+
+/// A browser's device account on a thin client (`jazz-tools/thin`) commits
+/// a transaction through the Rust endpoint: the backend's client for the
+/// session states the proof (signed for the endpoint URL) on the backend's
+/// word, with the audience and the founding the endpoint vouched for, as
+/// TS `openThinSessionClient` does. The account is the one founded under
+/// the app id; an older browser's, under the endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browsers_thin_transaction_commits_under_its_founding() {
+    use jazz_app_support::jazz::account_registry::device_account_id;
+    use jazz_app_support::jazz::thin::{ThinBody, ThinOp};
+    let app = App::start().await;
+    // A native client's proof for the app id, a browser's founded under
+    // the app id, and an older browser's founded under its endpoint.
+    let app_id = app.app_id.to_string();
+    for (n, audience, founded_under_app_id) in [
+        (1u8, app_id.as_str(), true),
+        (2, app.url.as_str(), true),
+        (3, app.url.as_str(), false),
+    ] {
+        let mut seed = rand_seed();
+        seed[0] = n;
+        let token = device_token_for(&seed, audience);
+        let subject = jazz_app_support::jazz::tools::identity::verify_jazz_self_signed_proof(
+            &token, audience,
+        )
+        .unwrap()
+        .user_id;
+        let namespace = if founded_under_app_id {
+            app.app_id
+        } else {
+            AppId::from_text(&app.url)
+        };
+        let account = device_account_id(*namespace.uuid(), &subject);
+        let peer = serde_json::to_string(&(
+            account.0.to_string(),
+            "urn:jazz:local-first",
+            subject.as_str(),
+        ))
+        .unwrap();
+        let mut auth = json!({ "jwt_token": token });
+        if founded_under_app_id && audience != app_id {
+            auth["local_first_founding"] = json!(app_id);
+        }
+        let mut thin =
+            ThinSocket::open_with(&app, json!({ "peer_identity": peer, "auth": auth }), None).await;
+        let title = format!("from browser {n}");
+        let tx = jazz_app_support::jazz::tools::OpenTransactionId::new().to_string();
+        assert_eq!(
+            thin.call(ThinOp::Begin {
+                transaction: tx.clone(),
+                kind: "mergeable".into(),
+            })
+            .await,
+            ThinBody::Ok
+        );
+        let staged = thin
+            .call(ThinOp::Insert {
+                table: "todos".into(),
+                cells: cells(&[
+                    ("title", text(&title)),
+                    ("done", jazz_app_support::jazz::records::Value::Bool(false)),
+                ]),
+                options: Vec::new(),
+                transaction: Some(tx.clone()),
+            })
+            .await;
+        assert!(matches!(staged, ThinBody::Staged { .. }), "{staged:?}");
+        let committed = thin.call(ThinOp::Commit { transaction: tx }).await;
+        assert!(
+            matches!(committed, ThinBody::Written { .. }),
+            "browser {n} (founded under the app id: {founded_under_app_id}): {committed:?}"
+        );
+        let seen = eventually(async || {
+            let rows = app
+                .backend
+                .all_with(todos::query(), ReadTier::Remote)
+                .await
+                .unwrap();
+            rows.iter().any(|todo| todo.title == title).then_some(())
+        })
+        .await;
+        let () = seen;
+    }
     app.stop().await;
 }

@@ -36,7 +36,41 @@ pub(crate) enum SessionAuth {
     /// A signed-in user's session, vouched for by the backend.
     User(Session),
     /// A device account, on its own proof, relayed by the backend.
-    DeviceAccount(String),
+    DeviceAccount(RelayedDevice),
+}
+
+/// A device account's proof, and what the backend vouched for with it.
+#[derive(Clone)]
+pub(crate) struct RelayedDevice {
+    pub token: String,
+    /// The account its key opens in the namespace it was founded in: the
+    /// client's author, as its socket's peer identity names it.
+    pub account: jazz::account_registry::AccountId,
+    /// The endpoint URL its proof is signed for (a browser's), stated to
+    /// the core as `local_first_audience`; `None` for a proof for the app id.
+    pub audience: Option<String>,
+    /// The app id it was founded under, when its proof is for the endpoint
+    /// (`local_first_founding`).
+    pub founding: Option<String>,
+}
+
+/// The core connector a session's client links with: the native socket,
+/// stating the relayed device's audience and founding on the backend's
+/// word, as the socket's own prelude did (TS `openThinSessionClient`).
+struct RelayingConnector {
+    audience: Option<String>,
+    founding: Option<String>,
+}
+
+impl jazz::tools::native_transport_connector::NativeTransportConnector for RelayingConnector {
+    fn connect(
+        &self,
+        mut request: jazz::tools::native_transport_connector::NativeTransportRequest,
+    ) -> jazz::tools::native_transport_connector::NativeTransportFuture {
+        request.auth.local_first_audience = self.audience.clone();
+        request.auth.local_first_founding = self.founding.clone();
+        jazz_native_transport::NativeWebSocketConnector.connect(request)
+    }
 }
 
 /// Where the session's client connects, and as whom.
@@ -55,6 +89,22 @@ pub(crate) struct SessionTarget {
 }
 
 impl SessionTarget {
+    fn connector(
+        &self,
+    ) -> Arc<dyn jazz::tools::native_transport_connector::NativeTransportConnector> {
+        match &self.auth {
+            SessionAuth::DeviceAccount(RelayedDevice {
+                audience: audience @ Some(_),
+                founding,
+                ..
+            }) => Arc::new(RelayingConnector {
+                audience: audience.clone(),
+                founding: founding.clone(),
+            }),
+            _ => Arc::new(jazz_native_transport::NativeWebSocketConnector),
+        }
+    }
+
     fn context(&self, schema: Schema) -> AppContext {
         let mut context = AppContext {
             app_id: self.app_id,
@@ -76,7 +126,10 @@ impl SessionTarget {
                 context.account_id = session.account_id;
                 context.backend_session = Some(session.clone());
             }
-            SessionAuth::DeviceAccount(token) => context.jwt_token = Some(token.clone()),
+            SessionAuth::DeviceAccount(device) => {
+                context.account_id = Some(device.account);
+                context.jwt_token = Some(device.token.clone());
+            }
         }
         context
     }
@@ -168,7 +221,7 @@ fn run(
             Ok(schema) => {
                 JazzClient::connect_with(
                     target.context(schema),
-                    Some(Arc::new(jazz_native_transport::NativeWebSocketConnector)),
+                    Some(target.connector()),
                     None,
                     crate::encryption::keyless(target.declarations.as_deref().cloned()),
                 )
