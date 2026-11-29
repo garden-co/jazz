@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HttpStreamSocket,
+  IN_BETWEEN_STREAM_RETRY_MS,
   encodeStreamClose,
   SOCKET_OPEN_DEADLINE_MS,
   STREAM_RECORD_SESSION,
   UPGRADE_FAILURES_BEFORE_STREAM,
+  UPGRADE_HANGS_BEFORE_STREAM,
   encodeStreamRecord,
   httpStreamFallbackWebSocket,
   streamUrlForSocketUrl,
@@ -539,5 +541,220 @@ describe("why a socket failed (describeFailedUpgrade)", () => {
     expect(signal?.aborted).toBe(false);
     socket.close();
     expect(signal?.aborted).toBe(true);
+  });
+});
+
+/**
+ * Native sockets whose upgrades fail, hang or open, as `upgrades.mode` says
+ * when each is made: a host whose sockets stop getting through for a while.
+ */
+function switchableNative(upgrades: { mode: "fail" | "hang" | "open"; made: number }) {
+  return class Switchable {
+    binaryType = "blob";
+    readyState = 0;
+    private listeners = new Map<string, Listener[]>();
+    constructor(_url: string) {
+      upgrades.made += 1;
+      const mode = upgrades.mode;
+      if (mode === "hang") return;
+      queueMicrotask(() => {
+        if (this.readyState === 3) return;
+        if (mode === "open") {
+          this.readyState = 1;
+          this.fire("open", {});
+        } else {
+          this.readyState = 3;
+          this.fire("error", {});
+          this.fire("close", { code: 1006, reason: "" });
+        }
+      });
+    }
+    private fire(type: string, event: unknown) {
+      for (const listener of this.listeners.get(type) ?? []) listener(event);
+    }
+    addEventListener(type: string, listener: Listener) {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+    }
+    send() {}
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.fire("close", { code: 1006, reason: "" });
+    }
+  } as unknown as WebSocketConstructor;
+}
+
+/** Whether `socket` closes, and how, within the time advanced next. */
+function closeOf(socket: { addEventListener(type: string, listener: Listener): void }) {
+  const seen: { close?: { code: number; reason: string } } = {};
+  socket.addEventListener("close", (event) => {
+    seen.close = event as { code: number; reason: string };
+  });
+  return seen;
+}
+
+describe("a stream chosen because upgrades didn't get through", () => {
+  // Improv's case: after its core restarted, upgrades to a Vercel route hung
+  // for a few minutes while the route still answered the probe ("upgrades").
+  // The client switched to the stream for good, and the stream, on Vercel,
+  // got cut off at each deadline and lost its session on other instances.
+  it("goes back to sockets once upgrades get through again", async () => {
+    vi.useFakeTimers();
+    const url = "ws://restarting-core.test/jazz/apps/a1/ws";
+    const fetchMock = backendThatUpgrades("restarting-core.test", url, "r1");
+    vi.stubGlobal("fetch", fetchMock);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const upgrades = { mode: "hang" as "fail" | "hang" | "open", made: 0 };
+    const Socket = httpStreamFallbackWebSocket(switchableNative(upgrades));
+    for (let attempt = 1; attempt < UPGRADE_HANGS_BEFORE_STREAM; attempt++) {
+      const hung = outcome(new Socket(url));
+      await vi.advanceTimersByTimeAsync(SOCKET_OPEN_DEADLINE_MS);
+      expect(await hung).toBe("closed");
+    }
+    const stream = new Socket(url);
+    const opened = outcome(stream);
+    await vi.advanceTimersByTimeAsync(SOCKET_OPEN_DEADLINE_MS);
+    expect(await opened).toBe("open");
+    expect(warn.mock.calls.flat().join(" ")).toMatch(/trying WebSockets again in 5 min/);
+    const streamClose = closeOf(stream);
+
+    // The core is back; the stream syncs on until its wait is over.
+    upgrades.mode = "open";
+    const madeBefore = upgrades.made;
+    await vi.advanceTimersByTimeAsync(IN_BETWEEN_STREAM_RETRY_MS - 1);
+    expect(upgrades.made).toBe(madeBefore);
+    expect(stream.readyState).toBe(1);
+    // Then a socket is tried beside it, opens, and the stream ends so the
+    // client reconnects.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(upgrades.made).toBe(madeBefore + 1);
+    expect(streamClose.close).toEqual({
+      code: 1012,
+      reason: "reconnect: WebSocket upgrades get through again",
+    });
+    // The backend's session ended too.
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
+
+    // The reconnect is a socket, not the stream.
+    const streamsOpened = () =>
+      fetchMock.mock.calls.filter(
+        ([input, init]) => init?.method === "POST" && String(input) === streamUrlForSocketUrl(url),
+      ).length;
+    const streamsBefore = streamsOpened();
+    const next = new Socket(url);
+    expect(await outcome(next)).toBe("open");
+    expect(streamsOpened()).toBe(streamsBefore);
+    next.close();
+  });
+
+  it("keeps the stream while upgrades still fail, trying again less and less often", async () => {
+    vi.useFakeTimers();
+    const url = "ws://never-upgrades.test/jazz/apps/a1/ws";
+    vi.stubGlobal("fetch", backendThatUpgrades("never-upgrades.test", url, "r2"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const upgrades = { mode: "fail" as "fail" | "hang" | "open", made: 0 };
+    const Socket = httpStreamFallbackWebSocket(switchableNative(upgrades));
+    for (let attempt = 1; attempt < UPGRADE_FAILURES_BEFORE_STREAM; attempt++) {
+      expect(await outcome(new Socket(url))).toBe("closed");
+    }
+    const stream = new Socket(url);
+    expect(await outcome(stream)).toBe("open");
+    const streamClose = closeOf(stream);
+    const made = upgrades.made;
+
+    await vi.advanceTimersByTimeAsync(IN_BETWEEN_STREAM_RETRY_MS);
+    expect(upgrades.made).toBe(made + 1);
+    // The trial failed: the stream stays, and the next wait is twice as long.
+    expect(stream.readyState).toBe(1);
+    expect(streamClose.close).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(2 * IN_BETWEEN_STREAM_RETRY_MS - 1);
+    expect(upgrades.made).toBe(made + 1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(upgrades.made).toBe(made + 2);
+    expect(stream.readyState).toBe(1);
+
+    // A session that starts meanwhile stays on the stream, without a socket first.
+    const other = new Socket(url);
+    expect(await outcome(other)).toBe("open");
+    expect(upgrades.made).toBe(made + 2);
+    other.close();
+    stream.close();
+  });
+
+  it("ends every stream to the endpoint once one tried socket gets through", async () => {
+    vi.useFakeTimers();
+    const url = "ws://two-clients.test/jazz/apps/a1/ws";
+    vi.stubGlobal("fetch", backendThatUpgrades("two-clients.test", url, "r4"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const upgrades = { mode: "fail" as "fail" | "hang" | "open", made: 0 };
+    const Socket = httpStreamFallbackWebSocket(switchableNative(upgrades));
+    for (let attempt = 1; attempt < UPGRADE_FAILURES_BEFORE_STREAM; attempt++) {
+      expect(await outcome(new Socket(url))).toBe("closed");
+    }
+    const first = new Socket(url);
+    expect(await outcome(first)).toBe("open");
+    const second = new Socket(url);
+    expect(await outcome(second)).toBe("open");
+    const closes = [closeOf(first), closeOf(second)];
+    upgrades.mode = "open";
+    const made = upgrades.made;
+    await vi.advanceTimersByTimeAsync(IN_BETWEEN_STREAM_RETRY_MS + SOCKET_OPEN_DEADLINE_MS);
+    // One socket tried, for both.
+    expect(upgrades.made).toBe(made + 1);
+    expect(closes.map((seen) => seen.close?.code)).toEqual([1012, 1012]);
+  });
+
+  it("keeps the stream for good where the backend says it can't upgrade", async () => {
+    vi.useFakeTimers();
+    const url = "ws://no-upgrades.test/jazz/apps/a1/ws";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const target = String(input);
+        if (init?.method === "POST" && target === "http://no-upgrades.test/jazz/apps/a1/ws") {
+          return new Response("use the stream", { status: 426, headers: { "x-jazz-stream": "1" } });
+        }
+        if (init?.method === "POST" && target === streamUrlForSocketUrl(url)) {
+          return openStreamResponse("r3");
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    const upgrades = { mode: "fail" as "fail" | "hang" | "open", made: 0 };
+    const Socket = httpStreamFallbackWebSocket(switchableNative(upgrades));
+    const stream = new Socket(url);
+    expect(await outcome(stream)).toBe("open");
+    expect(upgrades.made).toBe(1);
+    upgrades.mode = "open";
+    await vi.advanceTimersByTimeAsync(4 * IN_BETWEEN_STREAM_RETRY_MS);
+    // No socket tried: the backend's own word holds.
+    expect(upgrades.made).toBe(1);
+    expect(stream.readyState).toBe(1);
+    const next = new Socket(url);
+    expect(await outcome(next)).toBe("open");
+    expect(upgrades.made).toBe(1);
+    next.close();
+    stream.close();
+  });
+});
+
+describe("a send to a stream session this instance doesn't know", () => {
+  it("ends the stream, so the client reopens it", async () => {
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+      if (init.method === "DELETE") return Promise.resolve(new Response(null, { status: 404 }));
+      if (url.endsWith("/stream")) return Promise.resolve(openStreamResponse("elsewhere"));
+      return Promise.resolve(new Response("unknown stream session", { status: 404 }));
+    });
+    const socket = new HttpStreamSocket("ws://many-instances.test/apps/a/ws");
+    const errors: unknown[] = [];
+    socket.addEventListener("error", (event) => errors.push(event));
+    expect(await outcome(socket)).toBe("open");
+    const closed = new Promise<unknown>((resolve) => socket.addEventListener("close", resolve));
+    socket.send("lands on another instance");
+    await closed;
+    expect(socket.readyState).toBe(3);
+    expect(String(errors[0])).toMatch(/send refused \(404\)/);
   });
 });
