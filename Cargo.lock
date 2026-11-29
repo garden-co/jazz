@@ -2275,6 +2275,7 @@ version = "2.0.0-beta.5"
 dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
+ "ed25519-dalek 2.2.0",
  "futures",
  "futures-core",
  "futures-util",

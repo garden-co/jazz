@@ -1168,6 +1168,7 @@ impl JazzClient {
                     // A native client signs its proof for the app id it
                     // founds under.
                     local_first_founding: None,
+                    local_first_audience: None,
                 },
                 authorization: authorization.clone(),
             })

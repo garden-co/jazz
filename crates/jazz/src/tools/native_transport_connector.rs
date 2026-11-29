@@ -233,6 +233,7 @@ mod tests {
                 admin_secret: Some(marker.to_owned()),
                 backend_session: Some(serde_json::json!({ "credential": marker })),
                 local_first_founding: None,
+                local_first_audience: None,
             },
             authorization: Some(format!("Bearer {marker}")),
             bundle: None,
