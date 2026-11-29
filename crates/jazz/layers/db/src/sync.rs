@@ -3825,6 +3825,14 @@ struct Resume {
 /// prepared under that bundle's policies, and the policies. A session
 /// re-pinned to a new bundle (a deploy publishes one with every schema
 /// version) resumes from what it was shown under the old one.
+/// Where a client's result settled: its position, and the read it ran as
+/// when that was another bundle's (see [`Then`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Settled<'a> {
+    since: u64,
+    then: Option<&'a Then>,
+}
+
 pub(crate) struct Then {
     prepared: PreparedQuery,
     policies: Rc<Schema>,
@@ -9065,10 +9073,10 @@ impl Store {
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
         support: &[Support],
-        since: u64,
+        settled: Settled<'_>,
         request_claims: bool,
-        then: Option<&Then>,
     ) -> Result<Option<Resume>, Error> {
+        let Settled { since, then } = settled;
         if self.e2ee_hooks().is_some() {
             return Ok(None);
         }
@@ -13213,13 +13221,25 @@ impl Store {
         let Some(bundle) = bundle else {
             return Ok(None);
         };
-        let Some(old) = crate::catalogue::bundle_ids(&self.conn)
-            .await?
-            .into_iter()
-            .find(|old| *old != bundle && read_context_of(Some(*old), &claims) == Some(context))
-        else {
+        // A cached bundle still has to name `context` with this session's
+        // own claims, as a scan would find it.
+        let known = self
+            .settled_bundles
+            .borrow()
+            .get(&context)
+            .copied()
+            .filter(|old| read_context_of(Some(*old), &claims) == Some(context));
+        let found = match known {
+            Some(old) => Some(old),
+            None => crate::catalogue::bundle_ids(&self.conn)
+                .await?
+                .into_iter()
+                .find(|old| read_context_of(Some(*old), &claims) == Some(context)),
+        };
+        let Some(old) = found.filter(|old| *old != bundle) else {
             return Ok(None);
         };
+        self.settled_bundles.borrow_mut().insert(context, old);
         let (Some((written, _)), Some((_, governing))) =
             (self.bundle(&bundle).await?, self.bundle(&old).await?)
         else {
@@ -15031,12 +15051,31 @@ impl Db {
                             prior.iter().filter(|row| !now.contains(row)).copied(),
                         )
                         .await?;
+                    // A prior read under another bundle's policies is the
+                    // one the client names (its read context): a client
+                    // may name any bundle. A deletion it learns of, so,
+                    // must be of a row the session's own policies read as
+                    // of `since`; the listing drops the others anyway.
+                    let then = resume.as_ref().is_some_and(|resume| resume.then.is_some());
+                    let policies = inner.session_policies(index);
                     for (row, images) in gone {
                         let watched = watched(&row);
                         for image in images {
                             // A deletion is a change the client learns of
                             // as such; it leaves the result by itself.
-                            if watched || image.deleted {
+                            let deleted = image.deleted
+                                && (!then
+                                    || readable_version(
+                                        inner,
+                                        &policies,
+                                        &table,
+                                        row,
+                                        &image.key,
+                                        Pos::at(resume.as_ref().map_or(0, |resume| resume.since)),
+                                        policy,
+                                    )
+                                    .await?);
+                            if watched || deleted {
                                 touched.insert((table.clone(), row, image.key));
                             }
                         }
@@ -15897,10 +15936,12 @@ impl Db {
             defer_fetches: self.defer_fetches,
             origin: None,
         };
-        Ok(Some(Then {
-            prepared: prepare(&db)?,
-            policies,
-        }))
+        // A query the old bundle's schema cannot prepare (a renamed table
+        // or column) opens fresh.
+        let Ok(prepared) = prepare(&db) else {
+            return Ok(None);
+        };
+        Ok(Some(Then { prepared, policies }))
     }
 
     async fn session_db(&self, index: usize) -> Db {
@@ -16146,9 +16187,11 @@ impl Db {
                             policy,
                             &resume_read,
                             &support,
-                            since.through,
+                            Settled {
+                                since: since.through,
+                                then: then.as_ref(),
+                            },
                             false,
-                            then.as_ref(),
                         )
                         .await?;
                     if let Some(resume) = resume {
@@ -16500,9 +16543,11 @@ impl Db {
                                     policy,
                                     &read,
                                     &support,
-                                    since.through,
+                                    Settled {
+                                        since: since.through,
+                                        then: then.as_ref(),
+                                    },
                                     prepared.request_claims.is_some(),
-                                    then.as_ref(),
                                 )
                                 .await?
                         }

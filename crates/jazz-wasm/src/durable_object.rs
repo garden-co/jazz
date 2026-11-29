@@ -1484,10 +1484,11 @@ mod core_host {
             }
             let core = self.core.as_mut().ok_or_else(|| js("no admitted schema"))?;
             let thin = matches!(frames, SavedReads::Thin { .. });
+            // A restored socket is no new connection: never paced.
             let open = if thin {
                 ServerCore::open_thin_session
             } else {
-                ServerCore::open_session
+                ServerCore::reopen_session
             };
             let session = open(
                 core,
@@ -1692,7 +1693,10 @@ mod core_host {
             ) {
                 Ok(session) => session,
                 Err(error) => {
-                    return fail(jazz::wire::WireErrorCode::NotReady, error.to_string());
+                    return refused(error_frame(
+                        &error.durable_object_refusal(),
+                        client_features,
+                    ));
                 }
             };
             let socket = self.install_socket(

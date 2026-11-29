@@ -1700,11 +1700,8 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
-        // Reconnects after a schema change are paced: a client answers
-        // "not ready" by retrying shortly, without reporting an outage.
-        SessionOpenError::Busy(message) => {
-            WireError::new(WireErrorCode::NotReady, WireRetry::Later, message.clone())
-        }
+        // Reconnects after a schema change are paced, alike on every host.
+        SessionOpenError::Busy(_) => error.retry_later().expect("a busy refusal retries later"),
     }
 }
 

@@ -1228,13 +1228,16 @@ impl ServerRuntimeHandle {
         // Trusted links are served with full access; a session reads and
         // writes under its identity's policies.
         let served_as = trust.served_as(identity);
+        let paced = trust != CommitUnitTrust::TrustedBackend;
         let session = ServerSession(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
         let (output, receiver) = tokio_mpsc::unbounded_channel();
         let egress = Arc::new(Egress::default());
         self.insert_edge(session, receiver, Arc::clone(&egress))?;
         let opened = self
             .run(move |owner| {
-                Ok(owner.open_session(session, served_as, claims, bundle, output, egress))
+                Ok(owner.paced(paced).and_then(|()| {
+                    owner.open_session(session, served_as, claims, bundle, output, egress)
+                }))
             })
             .await;
         self.settle_open(session, opened)

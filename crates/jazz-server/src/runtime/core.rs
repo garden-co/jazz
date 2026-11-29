@@ -236,6 +236,20 @@ impl ServerCore {
         bundle: Option<jazz::catalogue::BundleId>,
         trust: CommitUnitTrust,
     ) -> Result<ServerSession, SessionOpenError> {
+        self.owner.paced(trust != CommitUnitTrust::TrustedBackend)?;
+        self.reopen_session(identity, claims, bundle, trust)
+    }
+
+    /// [`Self::open_session`] for a socket the host restores (a hibernated
+    /// one it reopens on waking), which is not a new connection: never
+    /// paced.
+    pub fn reopen_session(
+        &mut self,
+        identity: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+        bundle: Option<jazz::catalogue::BundleId>,
+        trust: CommitUnitTrust,
+    ) -> Result<ServerSession, SessionOpenError> {
         let served_as = trust.served_as(identity);
         let (session, output, egress) = self.new_edge();
         let opened = self
