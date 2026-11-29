@@ -195,3 +195,44 @@ describe("restoring a device key this browser doesn't keep", () => {
 function endpointNamespace(): string {
   return "https://app.example.com/jazz";
 }
+
+describe("restoring a key while the backend can't say where it was founded", () => {
+  it("refuses, binds nothing, and restores it to its own account once online", async () => {
+    browser();
+    let online = false;
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Headers(init?.headers).has("authorization")) {
+        if (!online) throw new TypeError("Failed to fetch");
+        return Response.json({ appId: APP_ID, founded: "endpoint" });
+      }
+      return Response.json({ appId: APP_ID });
+    });
+    const accounts = await createAccountManagerWithMinter(
+      { serverUrl, fetch: fetch as unknown as typeof globalThis.fetch },
+      mintToken,
+    );
+    await ensureAutomaticLocalFirst(accounts);
+    const backup = generateAuthSecret();
+    await expect(primeRestoredFounding(accounts, backup)).rejects.toMatchObject({
+      code: "device_account_restore_needs_backend",
+    });
+    online = true;
+    await primeRestoredFounding(accounts, backup);
+    const restored = accounts.restoreLocalFirst(backup);
+    expect(localFirstFoundingOf(restored)).toBeUndefined();
+    expect(restored.id).toBe(localFirstAccountId(endpointNamespace(), restored.identity.subject));
+  });
+
+  it("restores under the endpoint behind a backend that founds nothing under the app id", async () => {
+    browser();
+    const accounts = await createAccountManagerWithMinter(
+      { serverUrl, fetch: (async () => Response.json({})) as unknown as typeof globalThis.fetch },
+      mintToken,
+    );
+    const backup = generateAuthSecret();
+    await primeRestoredFounding(accounts, backup);
+    expect(accounts.restoreLocalFirst(backup).id).toBe(
+      localFirstAccountId(endpointNamespace(), backup.slice("jazz-auth-v1:".length)),
+    );
+  });
+});

@@ -104,6 +104,10 @@ await session.restoreDeviceAccount(RecoveryPhrase.toSecret(userInput));
 If the phrase is invalid, `RecoveryPhrase.toSecret` throws a `RecoveryPhraseError` whose `code` is
 `invalid-word`, `invalid-checksum` or `invalid-length`, so handle it in your sign-in form.
 
+In a browser, restoring a key the device doesn't already keep asks the app's backend which account
+the key opens, so it needs to be online. Offline, `restoreDeviceAccount` rejects with an error whose
+`code` is `device_account_restore_needs_backend`; ask the user to try again once online.
+
 You don't need to sign out first: restoring switches accounts whoever is signed in, a new device
 account included, the same way any account change does (see
 [Switching accounts](/docs/setup/auth/backend#switching-accounts) for what happens to pending

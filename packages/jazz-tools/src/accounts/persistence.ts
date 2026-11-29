@@ -11,6 +11,7 @@ import { accountAppId, localFirstAccountId, localFirstFactory } from "./local-fi
 import { parseJwtPayload } from "../runtime/client-session.js";
 import { generateAuthSecret } from "../runtime/auth-secret-store.js";
 import { parseAuthSecret } from "../runtime/auth-secret-codec.js";
+import { AccountAuthError } from "./registry-client.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
@@ -316,16 +317,14 @@ const restoredFoundingPrimers = new WeakMap<
 /**
  * @internal Before restoring a device key this device doesn't keep (a backup,
  * another browser's key), learn where its account was founded, so restoring
- * it opens that account rather than one under this device's default. Offline
- * or unknown, it does nothing.
+ * it opens that account rather than one under this device's default. Throws
+ * `device_account_restore_needs_backend` while the backend can't say.
  */
 export async function primeRestoredFounding(
   accounts: AccountManager<JWTAuth>,
   root: string,
 ): Promise<void> {
-  await restoredFoundingPrimers
-    .get(accounts)?.(root)
-    .catch(() => {});
+  await restoredFoundingPrimers.get(accounts)?.(root);
 }
 const foundingAppReaders = new WeakMap<AccountManager<JWTAuth>, () => string | undefined>();
 /**
@@ -405,7 +404,7 @@ export async function prepareAccountManager(options: {
      */
     locate?(
       proof: string,
-    ): Promise<{ appId: string; founded: "app" | "endpoint" | null } | undefined>;
+    ): Promise<{ appId?: string; founded: "app" | "endpoint" | null } | undefined>;
   };
 }) {
   const remembers = options.rememberBackendUser ?? true;
@@ -716,9 +715,17 @@ export async function prepareAccountManager(options: {
     if (!locate || knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
     // A fresh proof by the key itself: the backend answers only its holder.
     const located = await locate(options.mintToken(root, options.appId)).catch(() => undefined);
-    if (!located || knownRoots.has(root)) return;
-    foundingApp ??= located.appId;
-    if (located.founded === "app") {
+    if (knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
+    // Not located (offline, or no answer): restoring it now would bind it to
+    // a namespace it may not have, for good. Refused until the backend says.
+    if (!located)
+      throw new AccountAuthError(
+        "device_account_restore_needs_backend",
+        undefined,
+        "restoreDeviceAccount(key): this device doesn't keep that key, and the app's backend couldn't say which account it opens. Try again online.",
+      );
+    if (located.appId !== undefined) foundingApp ??= located.appId;
+    if (located.founded === "app" && located.appId !== undefined) {
       knownFoundings.set(foundingKey(root), located.appId);
       knownRoots.add(root);
     } else if (located.founded === "endpoint") {
