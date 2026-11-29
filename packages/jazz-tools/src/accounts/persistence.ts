@@ -396,6 +396,8 @@ export async function prepareAccountManager(options: {
   founding?: {
     learn(): Promise<FoundingAnswer>;
     required?: boolean;
+    /** Learn it before a backend sign-in (false where this host can't sign in). */
+    beforeSignIn?: boolean;
     /**
      * Where the account of the key that signed `proof` (a token for this
      * client's audience) was founded, as the backend's core knows it: under
@@ -609,11 +611,15 @@ export async function prepareAccountManager(options: {
     // A user the backend signs in encrypts under the app id: learn it first
     // on a device that hasn't (one attempt; the sign-in needs the backend).
     foundingReady: async () => {
-      if (!options.founding || foundingApp !== undefined) return;
+      if (!options.founding?.beforeSignIn || foundingApp !== undefined) return;
       learningOnce ??= learnOnce(options.founding).finally(() => {
         learningOnce = undefined;
       });
-      await learningOnce;
+      // No answer (a backend that names none is an answer: no warning).
+      if (!(await learningOnce))
+        console.warn(
+          "jazz: couldn't learn the app's id from its backend before signing in, so this session encrypts under the endpoint's domain; the next session that learns it uses the app's id, and shows as a new device",
+        );
     },
     selectionDurability: {
       signOutRequested(account) {

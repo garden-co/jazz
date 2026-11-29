@@ -141,6 +141,9 @@ export async function createAccountManagerWithMinter(
             learn: () => learnFounding(registry, config.fetch),
             locate: (proof: string) => locateFounding(registry, proof, config.fetch),
             required: options.encrypts,
+            // A sign-in only this host can't make (no cookies, no bearer)
+            // is refused before any request: it asks nothing first.
+            beforeSignIn: sendsCookies() || !!config.bearer,
           },
         }
       : {}),
@@ -187,12 +190,14 @@ async function learnFounding(
   const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
   const timer = setTimeout(() => controller?.abort(), FOUNDING_TIMEOUT_MS);
   try {
-    const response = await fetcher(`${registry.replace(/\/$/, "")}/founding`, {
-      method: "GET",
-      credentials: "omit",
-      cache: "no-store",
-      ...(controller ? { signal: controller.signal } : {}),
-    });
+    const response = await withinFoundingTimeout(
+      fetcher(`${registry.replace(/\/$/, "")}/founding`, {
+        method: "GET",
+        credentials: "omit",
+        cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {}),
+      }),
+    );
     // A backend without the route names none; any other refusal (a 5xx, a
     // proxy's 401, 408 or 429) is no answer: a root's namespace is for good.
     if (response.status === 404) return { answered: true };
@@ -218,13 +223,15 @@ async function locateFounding(
   const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
   const timer = setTimeout(() => controller?.abort(), FOUNDING_TIMEOUT_MS);
   try {
-    const response = await fetcher(`${registry.replace(/\/$/, "")}/founding`, {
-      method: "GET",
-      credentials: "omit",
-      cache: "no-store",
-      headers: { authorization: `Bearer ${proof}` },
-      ...(controller ? { signal: controller.signal } : {}),
-    });
+    const response = await withinFoundingTimeout(
+      fetcher(`${registry.replace(/\/$/, "")}/founding`, {
+        method: "GET",
+        credentials: "omit",
+        cache: "no-store",
+        headers: { authorization: `Bearer ${proof}` },
+        ...(controller ? { signal: controller.signal } : {}),
+      }),
+    );
     // A backend from before the route founds every device account under
     // its endpoint.
     if (response.status === 404) return { founded: "endpoint", inferred: true };
@@ -245,6 +252,21 @@ async function locateFounding(
   } finally {
     clearTimeout(timer);
   }
+}
+/**
+ * `request`, or a rejection once the founding timeout passes: an app's own
+ * `fetch` may not honour the abort signal, and nothing may wait on it for
+ * longer than that.
+ */
+function withinFoundingTimeout(request: Promise<Response>): Promise<Response> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("the founding lookup timed out")),
+      FOUNDING_TIMEOUT_MS,
+    );
+  });
+  return Promise.race([request, timeout]).finally(() => clearTimeout(timer));
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
