@@ -440,6 +440,39 @@ describe("React Native founding under the app id its backend names", () => {
     },
   );
 
+  it("asks where a restored key was founded with a plain-text POST of its proof, no credentials", async () => {
+    nativeFactory();
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: String(input), init });
+        return init?.method === "POST"
+          ? Response.json({ appId: APP_ID, founded: "endpoint" })
+          : Response.json({ appId: APP_ID });
+      }),
+    );
+    const manager = await createAccountManager(
+      { serverUrl: SERVER, store: store(), bearer: async () => "app-token" },
+      { encrypts: true },
+    );
+    const backup = formatAuthSecret(new Uint8Array(32).fill(5));
+    await primeRestoredFounding(manager, backup);
+    const lookup = calls.find((call) => call.init?.method === "POST")!;
+    expect(lookup.url).toBe(`${clientRegistryUrl({ serverUrl: SERVER })}/founding`);
+    const headers = new Headers(lookup.init!.headers);
+    expect([...headers.keys()]).toEqual(["content-type"]);
+    expect(headers.get("content-type")).toBe("text/plain");
+    expect(lookup.init!.credentials).toBe("omit");
+    // The body is the key's own proof, as text: a token for the endpoint.
+    expect(typeof lookup.init!.body).toBe("string");
+    expect(lookup.init!.body).toBe(jwt);
+    // Founded under the endpoint: the restore opens that account.
+    expect(manager.restoreLocalFirst(backup).id).toBe(
+      localFirstAccountId(clientScope({ serverUrl: SERVER }), subject),
+    );
+  });
+
   it("a backend sign-in on a device that hasn't learned the app id learns it first, and encrypts under it", async () => {
     const native = nativeFactory();
     const order: string[] = [];
