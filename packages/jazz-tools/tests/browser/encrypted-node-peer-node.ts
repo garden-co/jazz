@@ -75,8 +75,10 @@ export async function encryptedNodePeerInsertTask(
 /** The titles of `project`'s tasks the peer can read now, from the server. */
 export async function encryptedNodePeerTaskTitles(id: string, project: string): Promise<string[]> {
   const { db } = peerOf(id);
-  const rows = await db.all(app.tasks.where({ projectId: project }), { tier: "remote" });
-  return rows.map((row: { title: string }) => row.title).sort();
+  const rows = (await db.all(app.tasks.where({ projectId: project }), {
+    tier: "remote",
+  })) as Array<{ title: string }>;
+  return rows.map((row) => row.title).sort();
 }
 
 export async function encryptedNodePeerClose(id: string): Promise<void> {

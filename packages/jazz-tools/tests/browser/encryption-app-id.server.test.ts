@@ -146,13 +146,12 @@ it("the browser's own space opens for a Node member it adds", async () => {
   const project = crypto.randomUUID();
   const self = await db.encryption.members.row({ table: "projects", id: project }, account);
   const member = await db.encryption.members.row({ table: "projects", id: project }, nodeAccount);
-  await db
-    .transaction((tx: any) => {
-      tx.insert(app.projects, { name: "browser's", ownerId: account }, { id: project });
-      tx.insert(app.__e2ee_members, self);
-      tx.insert(app.__e2ee_members, member);
-    })
-    .wait({ tier: "global" });
+  const written = await db.transaction((tx: any) => {
+    tx.insert(app.projects, { name: "browser's", ownerId: account }, { id: project });
+    tx.insert(app.__e2ee_members, self);
+    tx.insert(app.__e2ee_members, member);
+  });
+  await written.wait({ tier: "global" });
   await db.insert(app.tasks, { projectId: project, title: "browser secret" }).wait({
     tier: "global",
   });
