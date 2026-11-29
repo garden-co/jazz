@@ -972,7 +972,8 @@ function openPersistentNativeDb(
       selfSignedClientProof.token,
       selfSignedClientProof.appId,
       selfSignedClientProof.claimedAuthor,
-      selfSignedClientProof.founding,
+      // Only when stated: an older artifact takes no trailing founding.
+      ...foundingArgument(selfSignedClientProof),
     );
   }
   if (!Runtime.openPersistent) {
@@ -1011,8 +1012,13 @@ function openMemoryDb(
     selfSignedClientProof.token,
     selfSignedClientProof.appId,
     selfSignedClientProof.claimedAuthor,
-    selfSignedClientProof.founding,
+    ...foundingArgument(selfSignedClientProof),
   );
+}
+
+/** The trailing `founding` a self-signed open takes, when the proof states one. */
+function foundingArgument(proof: NativeSelfSignedClientProof): [] | [string] {
+  return proof.founding === undefined ? [] : [proof.founding];
 }
 
 /**
@@ -1904,7 +1910,7 @@ export class NativeRuntimeAdapter implements Runtime {
             proof.appId,
             proof.claimedAuthor,
             localEpoch,
-            proof.founding,
+            ...foundingArgument(proof),
           );
         } else {
           if (!this.db.acceptSubscriber) {
