@@ -43,6 +43,7 @@ export {
   REACT_NATIVE_NATIVE_RELAY_REQUIRED_ERROR,
   REACT_NATIVE_UNSUPPORTED_ERROR,
   REACT_NATIVE_WEB_UNSUPPORTED_ERROR,
+  NativeRelayVersionMismatchError,
 } from "./errors.js";
 export {
   UnsupportedStorageCodecsError,

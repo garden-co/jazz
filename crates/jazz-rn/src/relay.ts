@@ -338,13 +338,30 @@ function foregroundRuntimeInstallationError(): Error {
   );
 }
 
+/**
+ * The app's native build links a Jazz relay of another ABI than this
+ * JavaScript bundle speaks: a JS bundle and a native build from different
+ * Jazz versions (an OTA update over an older binary, a stale dev build).
+ * `code` is stable; the message names both versions.
+ */
+export class NativeRelayAbiMismatchError extends Error {
+  readonly code = "native-relay-abi-mismatch" as const;
+  constructor(
+    readonly nativeAbi: number,
+    readonly javascriptAbi: { readonly minimum: number; readonly maximum: number },
+  ) {
+    super(
+      `Jazz native relay ABI ${nativeAbi} is incompatible with JavaScript ABI ${javascriptAbi.minimum}..=${javascriptAbi.maximum}; install a matching native development or release build.`,
+    );
+    this.name = "NativeRelayAbiMismatchError";
+  }
+}
+
 function requireCompatibleRelay() {
   const relay = requireNativeRelay();
   const nativeAbi = relay.getAbiVersion();
   if (nativeAbi < NATIVE_RELAY_ABI.minimum || nativeAbi > NATIVE_RELAY_ABI.maximum) {
-    throw new Error(
-      `Jazz native relay ABI ${nativeAbi} is incompatible with JavaScript ABI ${NATIVE_RELAY_ABI.minimum}..=${NATIVE_RELAY_ABI.maximum}; install a matching native development or release build.`,
-    );
+    throw new NativeRelayAbiMismatchError(nativeAbi, NATIVE_RELAY_ABI);
   }
   return relay;
 }

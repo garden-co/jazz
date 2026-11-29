@@ -52,10 +52,12 @@ use node_lease::{ForegroundNodeLease, ForegroundNodeLeasePool};
 /// 4 ends each subscription delta with its updated rows' splices; 5 attaches
 /// the app's migrations beside its schema's tables; 6 ends a tick's upstream
 /// failure with the refusal's error code; 7 adds encrypted foreground setup
-/// and operations to the private account-owned foreground channel.
+/// and operations to the private account-owned foreground channel; 8 adds an
+/// account session's optional `founding` (the app id a device account was
+/// founded under), which an older relay refuses as an unknown field.
 /// Append-only commands use optional native capabilities while existing
 /// command layouts remain stable.
-pub const NATIVE_RELAY_ABI_V1: u16 = 7;
+pub const NATIVE_RELAY_ABI_V1: u16 = 8;
 
 const FOREGROUND_WAKE_IMMEDIATE: u8 = 0;
 const FOREGROUND_WAKE_CANCELLED: u8 = 3;
@@ -1297,7 +1299,7 @@ impl NativeRelayHost {
         )?;
         worker._worker.activate();
         self.private_scope_workers.insert(scope.clone(), worker);
-        self.refresh_link_wakes(&scope);
+        self.refresh_link_wakes(scope);
         Ok(())
     }
 

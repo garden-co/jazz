@@ -2,6 +2,7 @@ import { NATIVE_RELAY_ABI_V1 } from "jazz-rn/native-relay-abi";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAccountManager } from "./create-account-manager.js";
 import { createDb } from "./create-db.js";
+import { NativeRelayVersionMismatchError } from "./errors.js";
 import { testApp } from "../testing/test-app.js";
 import { shippedMigrations } from "../runtime/client-migrations.js";
 import { accountToken, localFirstFoundingOf } from "../accounts/enrollment.js";
@@ -420,4 +421,29 @@ describe("React Native founding under the app id its backend names", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(manager.createLocalFirst().id).toBe(localFirstAccountId(clientScope(config), subject));
   });
+});
+
+it("a native build from another Jazz version fails with a typed error naming both versions", async () => {
+  const mismatch = Object.assign(new Error("Jazz native relay ABI 7 is incompatible"), {
+    name: "NativeRelayAbiMismatchError",
+    code: "native-relay-abi-mismatch",
+    nativeAbi: 7,
+    javascriptAbi: { minimum: 8, maximum: 8 },
+  });
+  mocks.install.mockImplementation(() => {
+    throw mismatch;
+  });
+  const opening = createAccountManager({
+    serverUrl: "https://app.example.com/jazz",
+    store: store(),
+  });
+  await expect(opening).rejects.toBeInstanceOf(NativeRelayVersionMismatchError);
+  await expect(opening).rejects.toMatchObject({
+    code: "native-relay-version-mismatch",
+    nativeAbi: 7,
+    javascriptAbi: { minimum: 8, maximum: 8 },
+    cause: mismatch,
+    message: expect.stringMatching(/speaks ABI 7, and this jazz-tools needs ABI 8\.\.=8/),
+  });
+  mocks.install.mockReset();
 });
