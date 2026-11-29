@@ -236,7 +236,7 @@ async function locateFounding(
   registry: string,
   proof: string,
   fetcher: typeof fetch = globalThis.fetch,
-): Promise<{ appId?: string; founded: "app" | "endpoint" | null } | undefined> {
+): Promise<{ appId?: string; founded: "app" | "endpoint" | null; inferred?: true } | undefined> {
   const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
   const timer = setTimeout(() => controller?.abort(), FOUNDING_TIMEOUT_MS);
   try {
@@ -249,7 +249,7 @@ async function locateFounding(
     });
     // A backend from before the route founds every device account under
     // its endpoint.
-    if (response.status === 404) return { founded: "endpoint" };
+    if (response.status === 404) return { founded: "endpoint", inferred: true };
     if (!response.ok) return undefined;
     const body = (await response.json().catch(() => null)) as {
       appId?: unknown;
@@ -257,7 +257,7 @@ async function locateFounding(
     } | null;
     if (!body || typeof body !== "object") return undefined;
     // One that names no app id founds them all under the endpoint.
-    if (body.appId === undefined) return { founded: "endpoint" };
+    if (body.appId === undefined) return { founded: "endpoint", inferred: true };
     if (typeof body.appId !== "string" || !UUID.test(body.appId)) return undefined;
     const founded = body.founded;
     if (founded !== "app" && founded !== "endpoint" && founded !== null) return undefined;

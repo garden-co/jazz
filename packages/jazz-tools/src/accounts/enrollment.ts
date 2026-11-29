@@ -75,6 +75,8 @@ interface HandleCredentials {
    * client's endpoint (see `localFirstFoundingOf`).
    */
   founding?: string;
+  /** For a user the backend signed in: the app id it named, read when asked. */
+  foundingLater?: () => string | undefined;
   invalidated: Set<() => void>;
 }
 const credentials = new WeakMap<AccountHandle, HandleCredentials>();
@@ -191,7 +193,8 @@ export function localFirstFoundingOf(handle: AccountHandle): string | undefined 
  * app's backend signed in, the app id that backend named.
  */
 export function encryptionAppIdOf(handle: AccountHandle): string | undefined {
-  return credentials.get(handle)?.founding;
+  const material = credentials.get(handle);
+  return material?.founding ?? material?.foundingLater?.();
 }
 
 /** Export a local signing root for passphrase/passkey backup. Never store it in UI snapshots. */
@@ -348,6 +351,8 @@ export function createAccountManagerWithRuntime(options: {
    * encrypts under it, as its Node and native clients do.
    */
   foundingApp?: () => string | undefined;
+  /** Learn that app id now, on a device that hasn't yet (before a backend sign-in). */
+  foundingReady?: () => Promise<void>;
 }): AccountManager<JWTAuth> {
   const registry = options.registry.replace(/\/$/, "");
   const bearer = options.bearer;
@@ -446,7 +451,11 @@ export function createAccountManagerWithRuntime(options: {
         });
         return retain(handle);
       },
-      loginWithBackend: () => backendAccount(() => requestBackendSignIn(registry, backendFetch)),
+      loginWithBackend: () =>
+        backendAccount(async () => {
+          await options.foundingReady?.().catch(() => {});
+          return requestBackendSignIn(registry, backendFetch);
+        }),
       async linkWithBackend(account) {
         // The guest proves itself by signing a challenge the backend issued
         // for the signed-in user, never with its sync token: a proof links
@@ -539,10 +548,11 @@ export function createAccountManagerWithRuntime(options: {
         ? Object.freeze({ ...(claims as Record<string, unknown>) })
         : Object.freeze({});
     const handle = new EnrolledAccount(id, identity, delegatedClaims) as AccountHandle;
-    const founding = options.foundingApp?.();
     credentials.set(handle, {
       registry,
-      ...(founding !== undefined ? { founding } : {}),
+      // Read when its Db opens: a remembered user reopens before the app id
+      // is learned, on a device that learns it as it starts.
+      ...(options.foundingApp ? { foundingLater: options.foundingApp } : {}),
       delegated: Object.freeze({
         claims: delegatedClaims,
         ...(bearer ? { bearer } : {}),
