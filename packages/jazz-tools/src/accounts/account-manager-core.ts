@@ -177,7 +177,7 @@ const FOUNDING_TIMEOUT_MS = 5_000;
  * Ask the app's backend which app id to found device accounts under
  * (`createJazz` answers `<registry>/founding`). A backend that names none, or
  * predates the route (404), answers too: its device accounts found under the
- * endpoint. Only a request that doesn't complete is unanswered.
+ * endpoint. Anything else (no response, any other status) is unanswered.
  */
 async function learnFounding(
   registry: string,
@@ -192,10 +192,13 @@ async function learnFounding(
       cache: "no-store",
       ...(controller ? { signal: controller.signal } : {}),
     });
-    if (response.status >= 500) return { answered: false };
-    if (!response.ok) return { answered: true };
+    // A backend without the route names none; any other refusal (a 5xx, a
+    // proxy's 401, 408 or 429) is no answer: a root's namespace is for good.
+    if (response.status === 404) return { answered: true };
+    if (!response.ok) return { answered: false };
     const body = (await response.json().catch(() => null)) as { appId?: unknown } | null;
-    const appId = body?.appId;
+    if (!body || typeof body !== "object") return { answered: false };
+    const appId = body.appId;
     return typeof appId === "string" && UUID.test(appId)
       ? { answered: true, appId: appId.toLowerCase() }
       : { answered: true };

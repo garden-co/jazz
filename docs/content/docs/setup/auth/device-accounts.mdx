@@ -10,7 +10,9 @@ up, and keep everything they made when they do. They are also a **local-first fr
 sign in at all: an app with no sign-in of its own can run on device accounts alone.
 
 Jazz derives a device account's founding identity from a random key. Creating one works offline.
-When it connects, the server verifies the key's signing proof and admits the account.
+When it connects, the server verifies the key's signing proof and admits the account. In an app
+that uses end-to-end encryption, a browser first reaches the app's backend once, to learn the app's
+id, which its device account and its keys belong to; after that it works offline too.
 
 ## Client setup
 

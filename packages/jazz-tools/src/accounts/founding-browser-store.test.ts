@@ -97,3 +97,30 @@ it("restores a key's founding after an older client rewrote the selection withou
   expect(reloaded.getLoggedIn()?.id).toBe(guest.id);
   expect(localFirstFoundingOf(reloaded.getLoggedIn()!)).toBe(APP_ID);
 });
+
+it.each([503, 429, 401, 408])(
+  "takes a %i from the founding route for no answer, so an encrypting app waits",
+  async (status) => {
+    browser();
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls++;
+      return calls === 1 ? new Response("busy", { status }) : Response.json({ appId: APP_ID });
+    });
+    vi.useFakeTimers();
+    try {
+      const preparing = createAccountManagerWithMinter(
+        { serverUrl, fetch: fetch as unknown as typeof globalThis.fetch },
+        mintToken,
+        { encrypts: true },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      const accounts = await preparing;
+      const guest = (await ensureAutomaticLocalFirst(accounts))!;
+      expect(calls).toBe(2);
+      expect(localFirstFoundingOf(guest)).toBe(APP_ID);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

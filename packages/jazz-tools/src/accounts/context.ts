@@ -182,7 +182,12 @@ export async function createAccountDbWithRuntimeSource(
     lease = undefined;
     db = await createDbWithRuntimeSource(resolved, runtimeSource, opening);
     // Its proof for the backend's routes, for the app id it was founded under.
-    await db.renewFoundingProof(account).catch(() => {});
+    if (resolved.localFirstFounding)
+      await db
+        .renewFoundingProof(account)
+        .catch((error) =>
+          console.warn("jazz: couldn't mint the device account's proof for its backend", error),
+        );
     // An encrypted app starts verifying its account at open, not at its first query.
     if (resolved.encryption) db.openClientFor(resolveSchemaSource(resolved.encryption.app));
     if (invalidated) {

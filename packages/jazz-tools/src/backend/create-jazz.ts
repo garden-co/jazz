@@ -2102,19 +2102,21 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
 
   /**
    * Whether the core founds a device account under this app's id when this
-   * backend vouches for that namespace (`local_first_founding`): asked once
-   * (`GET /apps/<id>/backend/features`), and again a few minutes after a
-   * core that said no or couldn't be asked, which may have been upgraded
-   * since. A core from before the route answers 404: it founds a browser's
-   * device accounts under the endpoint only.
+   * backend vouches for that namespace (`local_first_founding`), from
+   * `GET /apps/<id>/backend/features`: true, false (a core that says no, or
+   * one from before the route, which answers 404 and founds a browser's
+   * device accounts under the endpoint only), or undefined while the core
+   * can't be asked (unreachable, a 5xx, still starting). Only answers are
+   * kept: a yes for good, a no for a few minutes (the core may be upgraded);
+   * an unknown is asked again next time, never taken for a no.
    */
   let localFirstFoundingKnown: { supported: boolean; at: number } | undefined;
-  let localFirstFoundingAsked: Promise<boolean> | undefined;
-  async function coreFoundsUnderAppId(): Promise<boolean> {
+  let localFirstFoundingAsked: Promise<boolean | undefined> | undefined;
+  async function coreFoundsUnderAppId(): Promise<boolean | undefined> {
     const known = localFirstFoundingKnown;
     if (known && (known.supported || Date.now() - known.at < 5 * 60_000)) return known.supported;
     localFirstFoundingAsked ??= (async () => {
-      let supported = false;
+      let supported: boolean | undefined;
       try {
         const response = await core.handle(
           "GET",
@@ -2123,16 +2125,17 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
           new Uint8Array(0),
           "backend",
         );
-        if (response.status === 200) {
+        if (response.status === 404) supported = false;
+        else if (response.status === 200) {
           const features = JSON.parse(new TextDecoder().decode(response.body)) as {
             localFirstFounding?: unknown;
           };
           supported = features?.localFirstFounding === true;
         }
       } catch {
-        // Unreachable or unreadable: endpoint founding until asked again.
+        // Unreachable or unreadable: unknown, asked again next time.
       }
-      localFirstFoundingKnown = { supported, at: Date.now() };
+      if (supported !== undefined) localFirstFoundingKnown = { supported, at: Date.now() };
       return supported;
     })().finally(() => {
       localFirstFoundingAsked = undefined;
@@ -2150,8 +2153,15 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   async function localFirstFounding(request: Request): Promise<Response> {
     if (request.method !== "GET" && request.method !== "HEAD")
       return new Response(null, { status: 405 });
-    const founding = (await coreFoundsUnderAppId()) ? accountAppId(appId) : undefined;
-    return Response.json(founding === undefined ? {} : { appId: founding }, {
+    const supported = await coreFoundsUnderAppId();
+    // Not known yet: the browser asks again (an app that encrypts waits),
+    // rather than found its first account under the endpoint for good.
+    if (supported === undefined)
+      return new Response("core unavailable", {
+        status: 503,
+        headers: { "Cache-Control": "no-store", "Retry-After": "5" },
+      });
+    return Response.json(supported ? { appId: accountAppId(appId) } : {}, {
       headers: { "Cache-Control": "no-store" },
     });
   }
@@ -3162,11 +3172,16 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       // A founding other than this app's id, or one a core that founds only
       // under the endpoint would ignore (and then refuse the account for):
       // refused here, by a reason the client can read.
-      if (
-        statedFounding != null &&
-        (statedFounding !== accountAppId(appId) || !(await coreFoundsUnderAppId()))
-      )
-        return UNVERIFIED_CREDENTIAL;
+      if (statedFounding != null) {
+        if (statedFounding !== accountAppId(appId)) return UNVERIFIED_CREDENTIAL;
+        const supported = await coreFoundsUnderAppId();
+        // Not known yet: a dropped link the client retries, not a refusal.
+        if (supported === undefined)
+          throw new Error(
+            "createJazz: the core can't be asked yet whether it founds device accounts under the app id",
+          );
+        if (!supported) return UNVERIFIED_CREDENTIAL;
+      }
       if (audience.endpoint === undefined) {
         // Its own token decides who it is; the backend's secret only vouches
         // for the bundle this socket is pinned to (see `pinnedSocket`).

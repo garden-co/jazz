@@ -3519,7 +3519,9 @@ export class Db {
       if (!this.authStateStore.validateJwtToken(token, reserved ?? undefined)) return token;
       this.connection.refreshAccountAuth(token, reserved ?? undefined);
       this.publishAuthUpdate(token, reserved ?? undefined);
-      await this.renewFoundingProof(account).catch(() => {});
+      await this.renewFoundingProof(account).catch((error) =>
+        console.warn("jazz: couldn't renew the device account's proof for its backend", error),
+      );
       return token;
     } catch (error) {
       this.markUnauthenticated("invalid");
