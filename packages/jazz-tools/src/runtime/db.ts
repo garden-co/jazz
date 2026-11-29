@@ -192,7 +192,8 @@ export type DbConfig = {
    * id a device account was founded under, when it wasn't its endpoint
    * (`localFirstFoundingOf`). Its client states it beside its proof
    * (`local_first_founding`), and it is the account's end-to-end encryption
-   * domain and private-store scope.
+   * domain and private-store scope. For a user the app's backend signed in,
+   * only the encryption domain (the app id its backend named).
    */
   localFirstFounding?: string;
   /**
@@ -3589,7 +3590,12 @@ export class Db {
    */
   async renewFoundingProof(account: AccountHandle): Promise<void> {
     const founding = this.config.localFirstFounding;
-    if (!founding || account.id !== this.config.accountId) return;
+    if (
+      !founding ||
+      account.id !== this.config.accountId ||
+      account.identity.issuer !== LOCAL_FIRST_JWT_ISSUER
+    )
+      return;
     this.foundingProof = await accountToken(account, accountRegistry(account), {
       fresh: true,
       audience: founding,

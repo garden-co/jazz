@@ -335,8 +335,8 @@ export class Encryption {
   private refusal: EncryptionError | undefined;
 
   /**
-   * @internal The server refused this account's credential for good (no
-   * renewal fixes it): each {@link ready} waiting ends at once with the
+   * @internal The server refused this account's credential as it is (any
+   * refusal but an expired or missing one, see `endsVerificationWait`): each {@link ready} waiting ends at once with the
    * server's reason, and so does every later one until {@link authRestored},
    * rather than after its timeout.
    */

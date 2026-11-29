@@ -18,6 +18,18 @@ export function isRenewableAuthFailure(reason: AuthFailureReason): boolean {
   return reason !== "disabled" && reason !== "revoked";
 }
 
+/**
+ * Whether a refusal ends a wait for the account's verification
+ * (`db.encryption.ready()`): every refusal but an expired or missing
+ * credential, which the session renews in a moment. An `invalid` one is the
+ * server refusing this account as it is (an encrypting core refusing a
+ * device account founded under another namespace), which a renewal of the
+ * same key doesn't change.
+ */
+export function endsVerificationWait(reason: AuthFailureReason): boolean {
+  return reason !== "expired" && reason !== "missing";
+}
+
 const AUTH_FAILURE_REASONS: ReadonlySet<string> = new Set<AuthFailureReason>([
   "expired",
   "missing",
