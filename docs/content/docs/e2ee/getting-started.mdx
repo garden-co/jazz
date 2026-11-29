@@ -59,10 +59,12 @@ native platforms, see [Other platforms](#other-platforms).
 </include>
 
 Encryption needs a signed-in account. `initial: "device"` signs this browser in as a <span style={{ whiteSpace: "nowrap" }}>[device account](/docs/setup/auth/device-accounts);</span>
-any other sign-in works too. Pass `app` so the client knows which columns are encrypted. Jazz keeps
-the keys in IndexedDB, protected by a WebCrypto key that scripts can use but can't export. Clearing
-the site's data removes the keys, and the browser is then a new device. All tabs of your app are one
-device. To keep the keys somewhere else, pass your own `store` next to `app`.
+any other sign-in works too. A device account only syncs if your backend's `authenticate` returns
+[`acceptDeviceAccounts(request)`](/docs/setup/auth/backend#your-backend-decides) for it; otherwise
+the server refuses it and `ready()` fails. Pass `app` so the client knows which columns are
+encrypted. Jazz keeps the keys in IndexedDB, protected by a WebCrypto key that scripts can use but
+can't export. Clearing the site's data removes the keys, and the browser is then a new device. All
+tabs of your app are one device. To keep the keys somewhere else, pass your own `store` next to `app`.
 
 `client` loads the local-first client. Encryption needs it: the thin client doesn't include the
 encryption code or the key management, so it can't encrypt, decrypt or hold keys. The app starts
