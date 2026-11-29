@@ -172,11 +172,20 @@ export function foundingOption(
   config: { appId?: string; scope?: string; serverUrl?: string | null },
   registry: string,
   options: { encrypts?: boolean; fetch?: typeof fetch } = {},
-): { founding?: { learn(): Promise<FoundingAnswer>; required?: boolean } } {
+): {
+  founding?: {
+    learn(): Promise<FoundingAnswer>;
+    locate(proof: string): ReturnType<typeof locateFounding>;
+    required?: boolean;
+  };
+} {
   if (config.serverUrl === null || config.appId?.trim() || config.scope?.trim()) return {};
   return {
     founding: {
       learn: () => learnFounding(registry, options.fetch),
+      // A restored key opens the account it was founded as: the backend
+      // says where (see `locateFounding`).
+      locate: (proof: string) => locateFounding(registry, proof, options.fetch),
       required: options.encrypts,
     },
   };
@@ -218,6 +227,37 @@ export async function learnFounding(
       : { answered: true };
   } catch {
     return { answered: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** Where the account of the key `proof` is signed by was founded, per `createJazz`'s founding route. */
+async function locateFounding(
+  registry: string,
+  proof: string,
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<{ appId: string; founded: "app" | "endpoint" | null } | undefined> {
+  const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
+  const timer = setTimeout(() => controller?.abort(), FOUNDING_TIMEOUT_MS);
+  try {
+    const response = await fetcher(`${registry.replace(/\/$/, "")}/founding`, {
+      method: "GET",
+      credentials: "omit",
+      cache: "no-store",
+      headers: { authorization: `Bearer ${proof}` },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!response.ok) return undefined;
+    const body = (await response.json().catch(() => null)) as {
+      appId?: unknown;
+      founded?: unknown;
+    } | null;
+    if (!body || typeof body.appId !== "string" || !UUID.test(body.appId)) return undefined;
+    const founded = body.founded;
+    if (founded !== "app" && founded !== "endpoint" && founded !== null) return undefined;
+    return { appId: body.appId.toLowerCase(), founded };
+  } catch {
+    return undefined;
   } finally {
     clearTimeout(timer);
   }

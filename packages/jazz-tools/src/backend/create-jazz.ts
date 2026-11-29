@@ -2149,6 +2149,9 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
    * under, when the core founds device accounts under it on this backend's
    * word (see `coreFoundsUnderAppId`), else nothing, and the browser founds
    * under its endpoint as before. The app id isn't secret: it names the app.
+   * With a device key's proof (`Authorization: Bearer`), also where that
+   * key's account was founded (`founded`: "app", one of this endpoint's
+   * URLs, or null for a key the core doesn't know).
    */
   async function localFirstFounding(request: Request): Promise<Response> {
     if (request.method !== "GET" && request.method !== "HEAD")
@@ -2161,9 +2164,38 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
         status: 503,
         headers: { "Cache-Control": "no-store", "Retry-After": "5" },
       });
-    return Response.json(supported ? { appId: accountAppId(appId) } : {}, {
-      headers: { "Cache-Control": "no-store" },
-    });
+    if (!supported) return Response.json({}, { headers: { "Cache-Control": "no-store" } });
+    // A key the browser restores (a backup, another browser) proves itself
+    // (`Authorization: Bearer`, a proof signed by that key): say which
+    // namespace its account was founded in, so the browser opens that
+    // account, not one under its own default. Only to the key's holder.
+    const token = deviceProofOf(request);
+    const proven = token === null ? null : guestAudience(request, token);
+    let founded: "app" | "endpoint" | null | undefined;
+    if (proven) {
+      const { subject } = proven;
+      try {
+        const { account } = await adminAccounts("resolve", {
+          identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
+        });
+        if (account === localFirstAccountId(appId, subject)) founded = "app";
+        else if (
+          endpointAudiences(request).some(
+            (endpoint) => account === localFirstAccountId(endpoint, subject),
+          )
+        )
+          founded = "endpoint";
+        // Any other account (another endpoint's): unknown, said as nothing.
+      } catch (error) {
+        const { status, code } = error as { status?: number; code?: string };
+        if (status === 404 && code === "identity_not_assigned") founded = null;
+        // Otherwise unknown: the browser keeps its default.
+      }
+    }
+    return Response.json(
+      { appId: accountAppId(appId), ...(founded !== undefined ? { founded } : {}) },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   /**
