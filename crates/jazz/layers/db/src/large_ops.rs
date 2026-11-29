@@ -350,6 +350,21 @@ impl Store {
         }))
     }
 
+    /// Whom a write's partial edit reads its base as. The authority reads as
+    /// the writer, so an edit never builds on content the writer may not
+    /// read. A replica (a client store, such as the one a thin session's
+    /// transactions run in) holds only what it was given as its session,
+    /// and may hold no policies of its own to read with: it reads its own
+    /// rows unfiltered, and the authority checks the write, and the
+    /// versions its values build on, when the upload lands (SPEC 19.4).
+    fn write_base_reader(&self, identity: Option<AuthorSubject>) -> Option<AuthorSubject> {
+        if self.client().is_some() {
+            None
+        } else {
+            identity
+        }
+    }
+
     /// The stored cell of `column` in the row visible to `identity`, with
     /// its column. Errors when the row is not visible.
     async fn physical_cell(
@@ -761,7 +776,7 @@ impl Store {
         identity: WriteIdentity,
     ) -> Option<Value> {
         let (col, cell) = self
-            .physical_cell(prepared, identity_of(identity))
+            .physical_cell(prepared, self.write_base_reader(identity_of(identity)))
             .await
             .ok()?;
         self.as_edit_of(&prepared.query.query.table, &col, cell, logical)
@@ -1091,7 +1106,7 @@ impl Db {
                             column,
                             &opts.target,
                         )?,
-                        identity_of(opts.identity),
+                        inner.write_base_reader(identity_of(opts.identity)),
                     )
                     .await?;
                 Ok(nullable(&col, inner.edited(table, &col, cell, edit).await?))
@@ -2184,7 +2199,9 @@ impl Store {
         for (prepared, mutation) in mutations {
             let table = &prepared.query.query.table;
             let column = prepared.column.name.clone();
-            let (col, mut cell) = self.physical_cell(&prepared, identity).await?;
+            let (col, mut cell) = self
+                .physical_cell(&prepared, self.write_base_reader(identity))
+                .await?;
             let value = match mutation {
                 LargeValueUpdate::Splice {
                     within, splices, ..

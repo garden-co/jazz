@@ -382,6 +382,30 @@ describe("thin client", () => {
     ]);
   }, 60_000);
 
+  // The backend's session client holds the app's tables but none of its
+  // policies: a partial-value update reads its base as that client holds
+  // it, and the core checks the write as the session. Before, every one
+  // failed at commit with "large-value cell is not observed".
+  it("commits applyDiffs inside a transaction", async () => {
+    const server = await startServer();
+    const db = await thinDb(server);
+    const note = db.insert(app.notes, { text: "Hello", done: false });
+    await note.wait({ tier: "global" });
+    const tx = db.beginTransaction();
+    tx.update(
+      app.notes,
+      note.value.id,
+      {},
+      {
+        applyDiffs: {
+          text: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "!" }] },
+        },
+      },
+    );
+    await tx.commit().wait({ tier: "global" });
+    expect((await db.one(app.notes.where({ id: note.value.id })))?.text).toBe("Hello!");
+  }, 60_000);
+
   it("reads its own staged writes inside a transaction", async () => {
     const server = await startServer();
     const db = await thinDb(server);
