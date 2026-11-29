@@ -4697,6 +4697,123 @@ mod tests {
         core.shutdown().await;
     }
 
+    /// REPRO (beta.6 browser device accounts): the same backend-vouched,
+    /// endpoint-scoped founder as above, against an app that encrypts.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn repro_encrypting_app_refuses_endpoint_scoped_founder() {
+        use crate::server::testing::JazzServer;
+        use jazz::tools::deployment::artifact;
+        const APP: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+    "tables": {
+        "projects": { "columns": { "name": "string", "ownerId": "uuid" } },
+        "tasks": {
+            "columns": { "projectId": "uuid", "title": "bytes", "__e2ee_eq_title": "bytes" },
+            "relations": { "project": { "rel": "projects", "column": "projectId" } },
+            "encryption": { "space": "projectId", "scope": "projects",
+                "columns": { "title": "string" }, "equality": ["title"] }
+        }
+    } }"#;
+        const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+    "tables": {
+        "projects": {
+            "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)",
+            "insert": "$createdBy.account = session.user",
+            "update": "ownerId = session.user"
+        },
+        "tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }
+    } }"#;
+        let app = artifact::load(APP.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
+        let mut schema = app.current_schema().clone();
+        for (table, policies) in app.permissions() {
+            schema.get_mut(table).unwrap().policies = policies.clone();
+        }
+        let core = JazzServer::builder()
+            .with_schema(schema)
+            .with_encryption(app.encryption().clone())
+            .start()
+            .await
+            .expect("start encrypting server");
+
+        async fn first_frames(core: &JazzServer, prelude: serde_json::Value) -> Vec<WireFrame> {
+            let (mut ws, _) = connect_async(format!(
+                "ws://127.0.0.1:{}/apps/{}/ws",
+                core.port(),
+                core.app_id()
+            ))
+            .await
+            .expect("connect");
+            ws.send(WsMessage::Binary(prelude.to_string().into_bytes().into()))
+                .await
+                .expect("send prelude");
+            ws.send(WsMessage::Binary(
+                ws_client_hello_batch_with_features(current_wire_features()).into(),
+            ))
+            .await
+            .expect("send hello");
+            let mut out = Vec::new();
+            loop {
+                match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                    Ok(Some(Ok(message))) => {
+                        eprintln!("REPRO raw message: {message:?}");
+                        let frames = decode_ws_message(&message);
+                        let done = !frames.is_empty();
+                        out.extend(frames);
+                        if done { break; }
+                    }
+                    other => { eprintln!("REPRO end: {other:?}"); break; }
+                }
+            }
+            out
+        }
+        let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
+
+        let mut seed_byte = 0x60u8;
+        let mut connect = |audience: String, vouch: Option<String>| {
+            seed_byte += 1;
+            let seed = [seed_byte; 32];
+            let token = jazz::tools::identity::mint_jazz_self_signed_token(
+                &seed,
+                jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
+                &audience,
+                3600,
+            )
+            .unwrap();
+            let verified =
+                jazz::tools::identity::verify_jazz_self_signed_proof(&token, &audience).unwrap();
+            let account = jazz::account_registry::device_account_id(
+                *crate::middleware::auth::device_account_founding_app(&audience).uuid(),
+                &verified.user_id,
+            );
+            let identity = AuthorSubject::reserved(verified.issuer, &verified.user_id)
+                .unwrap()
+                .with_account(account);
+            let mut prelude = serde_json::json!({
+                "peer_identity": identity.canonical(),
+                "bundle": core.latest_bundle(),
+                "auth": { "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET },
+            });
+            if let Some(v) = vouch {
+                prelude["local_first_audience"] = serde_json::Value::String(v);
+            }
+            prelude
+        };
+        let endpoint = "https://app.example.com/jazz".to_string();
+        let browser = connect(endpoint.clone(), Some(endpoint.clone()));
+        let own = connect(core.app_id().to_string(), None);
+
+        let browser_frames = first_frames(&core, browser).await;
+        eprintln!("REPRO browser-like (endpoint audience, backend-vouched): {browser_frames:?}");
+        let own_frames = first_frames(&core, own).await;
+        eprintln!("REPRO node-like (app-id audience): {own_frames:?}");
+        assert!(admitted(&own_frames), "app-id founder admitted: {own_frames:?}");
+        assert!(
+            !admitted(&browser_frames),
+            "endpoint founder refused on an encrypting app: {browser_frames:?}"
+        );
+        core.shutdown().await;
+    }
+
     /// A revoke whose write lands but whose durable flush fails returns an
     /// error; the committed revocation is what every later lookup reads. The per-message gate must fail closed, exactly like a
     /// fresh registry lookup, rather than keep trusting Alice's last
