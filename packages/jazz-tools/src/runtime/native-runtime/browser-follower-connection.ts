@@ -579,7 +579,10 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
       // A connection's first fate also clears what a previous connection's
       // worker refused, if this one's no longer does.
       if (fate.authFailure !== null) {
-        this.callbacks.onAuthFailure(fate.authFailure as AuthFailureReason);
+        this.callbacks.onAuthFailure(
+          fate.authFailure as AuthFailureReason,
+          fate.authFailureMessage ?? undefined,
+        );
       } else {
         this.callbacks.onAuthRestored();
       }

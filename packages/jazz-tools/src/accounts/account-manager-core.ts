@@ -1,7 +1,13 @@
 import { accountRegistryUrl } from "./context.js";
 import { accountAppId } from "./local-first.js";
 import { clientScope, DEFAULT_SERVER_URL } from "../runtime/client-scope.js";
-import { prepareAccountManager, readableSelection, type AccountStore } from "./persistence.js";
+import {
+  foundingKey,
+  prepareAccountManager,
+  readableSelection,
+  type AccountStore,
+  type FoundingAnswer,
+} from "./persistence.js";
 import { markProcessOnly, processAccountStore } from "./process-store.js";
 import type { RuntimeSourcesConfig } from "../runtime/context.js";
 import type { AppBearer } from "./enrollment.js";
@@ -68,7 +74,15 @@ export type LocalFirstTokenMinter = (secret: string, audience: string) => string
 export async function createAccountManagerWithMinter(
   config: AccountManagerConfig,
   mintToken: LocalFirstTokenMinter,
-  options: { rememberBackendUser?: boolean } = {},
+  options: {
+    rememberBackendUser?: boolean;
+    /**
+     * The app encrypts end to end: on a device with no device account yet,
+     * wait until the backend names the app id to found one under (its
+     * encryption domain), rather than found it under the endpoint offline.
+     */
+    encrypts?: boolean;
+  } = {},
 ) {
   if (config.bearer !== undefined) {
     if (typeof config.bearer !== "function")
@@ -118,6 +132,17 @@ export async function createAccountManagerWithMinter(
           : cookielessFetch,
     bearer: config.bearer,
     rememberBackendUser: options.rememberBackendUser,
+    // A client scoped by its endpoint learns its app's id from its backend
+    // and founds new device accounts under it; one that names its scope
+    // (an app id its users' accounts were founded under) keeps that.
+    ...(config.serverUrl !== null && !config.appId?.trim() && !config.scope?.trim()
+      ? {
+          founding: {
+            learn: () => learnFounding(registry, config.fetch),
+            required: options.encrypts,
+          },
+        }
+      : {}),
   });
   if (!config.store) {
     if (browserStorage)
@@ -144,6 +169,43 @@ export function watchStoredSelection(accounts: object, onChange: () => void): ()
   window.addEventListener("storage", listener);
   return () => window.removeEventListener("storage", listener);
 }
+
+/** How long a browser waits for its backend to name the app id to found device accounts under. */
+const FOUNDING_TIMEOUT_MS = 5_000;
+
+/**
+ * Ask the app's backend which app id to found device accounts under
+ * (`createJazz` answers `<registry>/founding`). A backend that names none, or
+ * predates the route (404), answers too: its device accounts found under the
+ * endpoint. Only a request that doesn't complete is unanswered.
+ */
+async function learnFounding(
+  registry: string,
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<FoundingAnswer> {
+  const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
+  const timer = setTimeout(() => controller?.abort(), FOUNDING_TIMEOUT_MS);
+  try {
+    const response = await fetcher(`${registry.replace(/\/$/, "")}/founding`, {
+      method: "GET",
+      credentials: "omit",
+      cache: "no-store",
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (response.status >= 500) return { answered: false };
+    if (!response.ok) return { answered: true };
+    const body = (await response.json().catch(() => null)) as { appId?: unknown } | null;
+    const appId = body?.appId;
+    return typeof appId === "string" && UUID.test(appId)
+      ? { answered: true, appId: appId.toLowerCase() }
+      : { answered: true };
+  } catch {
+    return { answered: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Where a device-only client (`serverUrl: null`) says its accounts are
@@ -228,6 +290,68 @@ export const cookielessFetch: typeof fetch = () =>
   );
 
 const SELECTION_PREFIX = "jazz-account-selection-v1:";
+
+/**
+ * The copy of a selection's founding record (`foundingApp`, `foundings`, see
+ * `persistence.ts`) kept beside it. An older client in another tab (a page
+ * loaded before a deploy, a rollback) rewrites the selection without those
+ * fields, which would make a root founded under the app's id look founded
+ * under the endpoint: another account. The copy restores them. It names no
+ * key (entries are keyed by a digest of the root) and follows the record:
+ * an entry for a root the record no longer keeps is dropped with it.
+ */
+const FOUNDING_PREFIX = "jazz-account-founding-v1:";
+
+/** `value` with the founding record the copy keeps for its roots, where it lost them. */
+function withKeptFoundings(value: string | null, copyKey: string): string | null {
+  if (value === null) return value;
+  let copy: { foundingApp?: unknown; foundings?: Record<string, unknown> } | null;
+  try {
+    copy = JSON.parse(localStorage.getItem(copyKey) ?? "null");
+  } catch {
+    return value;
+  }
+  if (!copy || typeof copy !== "object") return value;
+  let parsed: { roots?: unknown; foundingApp?: unknown; foundings?: Record<string, unknown> };
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return value;
+  }
+  if (!parsed || !Array.isArray(parsed.roots)) return value;
+  let changed = false;
+  if (parsed.foundingApp === undefined && typeof copy.foundingApp === "string") {
+    parsed.foundingApp = copy.foundingApp;
+    changed = true;
+  }
+  const kept = copy.foundings && typeof copy.foundings === "object" ? copy.foundings : {};
+  for (const root of parsed.roots) {
+    if (typeof root !== "string") continue;
+    const entry = foundingKey(root);
+    const founding = kept[entry];
+    if (typeof founding !== "string" || parsed.foundings?.[entry] !== undefined) continue;
+    (parsed.foundings ??= {})[entry] = founding;
+    changed = true;
+  }
+  return changed ? JSON.stringify(parsed) : value;
+}
+
+/** Keep the copy of `value`'s founding record (see `FOUNDING_PREFIX`). */
+function keepFoundings(value: string, copyKey: string): void {
+  try {
+    const parsed = JSON.parse(value) as { foundingApp?: unknown; foundings?: unknown };
+    if (parsed.foundingApp === undefined && parsed.foundings === undefined) {
+      localStorage.removeItem(copyKey);
+      return;
+    }
+    localStorage.setItem(
+      copyKey,
+      JSON.stringify({ foundingApp: parsed.foundingApp, foundings: parsed.foundings }),
+    );
+  } catch {
+    // The record itself landed; the copy catches up on the next write.
+  }
+}
 
 /**
  * The key of the selection an earlier client of the app `scope` names kept on
@@ -317,7 +441,9 @@ function browserAccountStore(registry: string, env: string, scope?: string): Acc
   }
   const key = selectionKey(registry, env);
   const earlierKey = () => (scope === undefined ? null : earlierSelectionKey(scope, env));
-  const current = () => localStorage.getItem(key) ?? earlierSelection(earlierKey());
+  const foundings = `${FOUNDING_PREFIX}${encodeURIComponent(registry)}:${encodeURIComponent(env)}`;
+  const current = () =>
+    withKeptFoundings(localStorage.getItem(key) ?? earlierSelection(earlierKey()), foundings);
   return {
     async read() {
       return current();
@@ -327,6 +453,7 @@ function browserAccountStore(registry: string, env: string, scope?: string): Acc
         const previous = current();
         const next = transform(previous);
         localStorage.setItem(key, next);
+        keepFoundings(next, foundings);
         const earlier = earlierKey();
         if (earlier !== null && earlier !== key) scrubEarlierSelection(earlier, previous, next);
       });

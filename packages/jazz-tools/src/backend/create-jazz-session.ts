@@ -71,6 +71,7 @@ export type JazzClientConfig = Omit<
   | "serverUrl"
   | "webSocket"
   | "appId"
+  | "localFirstFounding"
 > & {
   /** Leave out to act as a browser client, scoped by `serverUrl`. */
   appId?: string;

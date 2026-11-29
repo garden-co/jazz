@@ -44,6 +44,12 @@ export type JWTAuth = string | { getToken(request?: TokenRequest): Promise<strin
 /** @internal */
 export interface TokenRequest {
   fresh?: boolean;
+  /**
+   * @internal What the token is for, where it isn't its sync audience: the
+   * app id a device account was founded under, for the proof it sends its
+   * backend's routes (`db.getDeviceAccountProof()`).
+   */
+  audience?: string;
 }
 
 export interface BackendAuth {
@@ -64,6 +70,11 @@ interface HandleCredentials {
    */
   delegated?: Readonly<{ claims: Record<string, unknown>; bearer?: AppBearer }>;
   localFirstSecret?: string;
+  /**
+   * The app id a local-first account was founded under, when it wasn't its
+   * client's endpoint (see `localFirstFoundingOf`).
+   */
+  founding?: string;
   invalidated: Set<() => void>;
 }
 const credentials = new WeakMap<AccountHandle, HandleCredentials>();
@@ -79,12 +90,19 @@ const NIL_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
 
 /** @internal Native key derivation stays in Rust; hosts prepare it before use. */
 export interface LocalFirstAccountFactory {
-  create(): { accountId: string; identity: AccountIdentity; auth: JWTAuth; secret?: string };
+  create(): {
+    accountId: string;
+    identity: AccountIdentity;
+    auth: JWTAuth;
+    secret?: string;
+    founding?: string;
+  };
   restore?(secret: string): {
     accountId: string;
     identity: AccountIdentity;
     auth: JWTAuth;
     secret?: string;
+    founding?: string;
   };
 }
 
@@ -142,10 +160,29 @@ function mintHandle(
   identity: AccountIdentity,
   auth: JWTAuth,
   localFirstSecret?: string,
+  founding?: string,
 ): AccountHandle {
   const handle = new EnrolledAccount(id, identity) as AccountHandle;
-  credentials.set(handle, { registry, auth, localFirstSecret, invalidated: new Set() });
+  credentials.set(handle, {
+    registry,
+    auth,
+    localFirstSecret,
+    ...(founding !== undefined ? { founding } : {}),
+    invalidated: new Set(),
+  });
   return handle;
+}
+
+/**
+ * @internal The app id a local-first account was founded under, which its
+ * client states beside its proof (`local_first_founding`) and uses as its
+ * end-to-end encryption domain; `undefined` for an account founded under
+ * its client's endpoint (every one before the browser learned its app's id),
+ * and for any other account.
+ */
+export function localFirstFoundingOf(handle: AccountHandle): string | undefined {
+  if (handle.identity.issuer !== "urn:jazz:local-first") return undefined;
+  return credentials.get(handle)?.founding;
 }
 
 /** Export a local signing root for passphrase/passkey backup. Never store it in UI snapshots. */
@@ -350,14 +387,23 @@ export function createAccountManagerWithRuntime(options: {
       createLocalFirst() {
         const local = options.localFirst.create();
         return retain(
-          mintHandle(registry, local.accountId, local.identity, local.auth, local.secret),
+          mintHandle(
+            registry,
+            local.accountId,
+            local.identity,
+            local.auth,
+            local.secret,
+            local.founding,
+          ),
         );
       },
       restoreLocalFirst(secret) {
         parseAuthSecret(secret);
         const local = options.localFirst.restore?.(secret);
         if (!local) throw new AccountAuthError("device_account_restore_unavailable");
-        return retain(mintHandle(registry, local.accountId, local.identity, local.auth, secret));
+        return retain(
+          mintHandle(registry, local.accountId, local.identity, local.auth, secret, local.founding),
+        );
       },
       async admitBackend(auth) {
         const started = epoch;
@@ -405,12 +451,13 @@ export function createAccountManagerWithRuntime(options: {
             LINK_GUEST_KEY_MISSING_MESSAGE,
           );
         const secret = material.localFirstSecret;
-        // The namespace the guest's account was founded in (its token's
-        // audience: the app id, or the endpoint for an app-less client), so
-        // the backend founds the same account.
-        const audience = material.auth
-          ? parseJwtPayload(await tokenFor(material.auth))?.aud
-          : undefined;
+        // The namespace the guest's account was founded in (the app id it
+        // learned from its backend, else its token's audience: the app id,
+        // or the endpoint for an app-less client), so the backend founds the
+        // same account.
+        const audience =
+          material.founding ??
+          (material.auth ? parseJwtPayload(await tokenFor(material.auth))?.aud : undefined);
         const linked = await backendAccount(async () => {
           const challenge = await requestBackendLinkChallenge(registry, backendFetch);
           if (credentials.get(account) !== material)
@@ -441,6 +488,7 @@ export function createAccountManagerWithRuntime(options: {
             restored.identity,
             restored.auth,
             options.restoredLocalFirstSecret,
+            restored.founding,
           ),
         )
       : options.restoredBackendUser

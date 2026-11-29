@@ -1,4 +1,5 @@
 import { clientScope } from "./client-scope.js";
+import { isRenewableAuthFailure } from "./auth-state.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
 import { loadWasmModule, type WasmModule } from "./wasm-loader.js";
@@ -135,7 +136,18 @@ export function selfSignedClientProofFromConfig(
     token: config.jwtToken,
     appId: clientScope(config),
     claimedAuthor: canonicalAuthorSubject(session.issuer, session.user_id, session.account_id),
+    ...(config.localFirstFounding ? { founding: config.localFirstFounding } : {}),
   };
+}
+
+/**
+ * The app id a client's end-to-end encryption domain and private-store scope
+ * use: the one its device account was founded under (the app's real id,
+ * learned from its backend, so a browser shares keys with the app's Node
+ * and native clients), else its client scope.
+ */
+export function encryptionDomain(config: DbConfig): string {
+  return config.localFirstFounding ?? clientScope(config);
 }
 
 function initialSyncFlushEvery(config: DbConfig): number {
@@ -198,7 +210,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
       const built = await buildEncryption({
         host,
         app: config.encryption.app,
-        appId: clientScope(config),
+        appId: encryptionDomain(config),
         environment: config.env ?? "dev",
         accountId: config.accountId,
         deviceAccountSecret: secret,
@@ -283,6 +295,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     const context: AppContext = {
       appId: clientScope(config),
       accountId: config.accountId,
+      ...(config.localFirstFounding ? { localFirstFounding: config.localFirstFounding } : {}),
       schema,
       driver: config.driver,
       serverUrl: config.serverUrl,
@@ -354,6 +367,19 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
       throw new Error("Browser worker connections require the native runtime adapter");
     }
     ({ onRemoteLinkChange, onFailure } = relayWorkerLink(runtime, onRemoteLinkChange, onFailure));
+    // The worker holds the link: what it says of the server's refusal reaches
+    // this tab's encryption handle too, so its ready() ends at once.
+    const reportAuthFailure = onAuthFailure;
+    const reportAuthRestored = onAuthRestored;
+    onAuthFailure = (reason, message) => {
+      if (!isRenewableAuthFailure(reason))
+        runtime.encryptionHandle()?.authRefused(message || reason);
+      reportAuthFailure(reason, message);
+    };
+    onAuthRestored = () => {
+      runtime.encryptionHandle()?.authRestored();
+      reportAuthRestored();
+    };
     const session = sessionFromConfig(config);
     const selfSignedClientProof = selfSignedClientProofFromConfig(config, session);
     const backendMode = isBackendRuntime(config);
@@ -412,6 +438,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
               keyless: {
                 bindings: compiledBindings(this.encryption.app),
                 environment: config.env ?? "dev",
+                ...(config.localFirstFounding ? { domain: config.localFirstFounding } : {}),
               },
             }
           : {}),
@@ -569,6 +596,11 @@ function isPersistentBrowserConfig(config: DbConfig): boolean {
 export function browserWorkerTransportAuth(config: DbConfig): Record<string, unknown> {
   return {
     jwt_token: config.jwtToken ?? null,
+    // The namespace a device account was founded under, stated beside its
+    // token for the app's backend to vouch for (`local_first_founding`).
+    ...(config.jwtToken && config.localFirstFounding
+      ? { local_first_founding: config.localFirstFounding }
+      : {}),
     // Dev/deployment credentials may coexist with a user session in DbConfig.
     // Sending them here would override JWT admission at the server and remove
     // this connection's scope-isolated client-relay capability.

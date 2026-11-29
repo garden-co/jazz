@@ -205,6 +205,7 @@ type NativeDbConstructor = {
     token: string,
     appId: string,
     claimedAuthor: string,
+    founding?: string,
   ): NativeDb;
   openPersistentWithSelfSignedProof?(
     dataPath: string,
@@ -213,6 +214,7 @@ type NativeDbConstructor = {
     token: string,
     appId: string,
     claimedAuthor: string,
+    founding?: string,
   ): NativeDb;
   openMemoryAsBackendKeyless?(
     schema: Uint8Array,
@@ -241,15 +243,27 @@ type NativeDbConstructor = {
     schema: Uint8Array,
     config: Uint8Array,
     runtime: unknown,
-    proof?: { token: string; claimedAuthor: string } | null,
+    proof?: EncryptedOpenProof | null,
   ): NativeDb;
   openPersistentEncrypted?(
     dataPath: string,
     schema: Uint8Array,
     config: Uint8Array,
     runtime: unknown,
-    proof?: { token: string; claimedAuthor: string } | null,
+    proof?: EncryptedOpenProof | null,
   ): NativeDb;
+};
+
+/**
+ * The device proof an encrypted open checks: `appId`, the audience the token
+ * is verified for (else the runtime's app id, its encryption domain), and
+ * `founding`, the app id the claimed author's account was founded under.
+ */
+type EncryptedOpenProof = {
+  token: string;
+  claimedAuthor: string;
+  appId?: string;
+  founding?: string;
 };
 
 /**
@@ -592,6 +606,7 @@ type NativeDb = {
     appId: string,
     claimedAuthor: string,
     localEpoch?: bigint,
+    founding?: string,
   ): Transport | Promise<Transport>;
   tick(): void | Promise<void>;
   /** The slow-query report due now: one line per slow query shape. */
@@ -957,6 +972,7 @@ function openPersistentNativeDb(
       selfSignedClientProof.token,
       selfSignedClientProof.appId,
       selfSignedClientProof.claimedAuthor,
+      selfSignedClientProof.founding,
     );
   }
   if (!Runtime.openPersistent) {
@@ -995,6 +1011,7 @@ function openMemoryDb(
     selfSignedClientProof.token,
     selfSignedClientProof.appId,
     selfSignedClientProof.claimedAuthor,
+    selfSignedClientProof.founding,
   );
 }
 
@@ -1104,7 +1121,7 @@ export class NativeRuntimeAdapter implements Runtime {
   private readonly pooledSubscriptions = new Map<number, number>();
   private drainingSubscriptionPool = false;
   private subscriptionPoolDirty = false;
-  private authFailureCallback: ((reason: string) => void) | null = null;
+  private authFailureCallback: ((reason: string, message?: string) => void) | null = null;
   private authRestoredCallback: (() => void) | null = null;
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
   private serverTransportErrorCallback:
@@ -1506,6 +1523,12 @@ export class NativeRuntimeAdapter implements Runtime {
         ? {
             token: opts.selfSignedClientProof.token,
             claimedAuthor: opts.selfSignedClientProof.claimedAuthor,
+            // The token's audience and the account's founding, where they
+            // aren't the runtime's app id (its encryption domain).
+            appId: opts.selfSignedClientProof.appId,
+            ...(opts.selfSignedClientProof.founding !== undefined
+              ? { founding: opts.selfSignedClientProof.founding }
+              : {}),
           }
         : null;
       if (opts.persistentPath) {
@@ -1857,6 +1880,7 @@ export class NativeRuntimeAdapter implements Runtime {
             proof.appId,
             proof.claimedAuthor,
             localEpoch,
+            proof.founding,
           );
         } else {
           if (!this.db.acceptSubscriber) {
@@ -3424,7 +3448,13 @@ export class NativeRuntimeAdapter implements Runtime {
         // The refusal is published before the app hears of it, so a client
         // with no renewer can end the waits it holds (#3923).
         for (const event of step.events) {
-          if (event.type === "authFailed") this.authFailureCallback?.(event.reason);
+          if (event.type === "authFailed") {
+            if (!isRenewableAuthFailure(mapAuthReason(event.reason)))
+              this.encryptionHandle()?.authRefused(event.message || event.reason);
+            this.authFailureCallback?.(event.reason, event.message);
+          } else if (event.type === "authRestored") {
+            this.encryptionHandle()?.authRestored();
+          }
         }
         this.linkChanged();
       }
@@ -3871,7 +3901,7 @@ export class NativeRuntimeAdapter implements Runtime {
     this.upstreamPrincipal = peerIdentityForWebSocketAuth(normalizedAuthJson, this.peerIdentity);
   }
 
-  onAuthFailure(callback: (reason: string) => void): void {
+  onAuthFailure(callback: (reason: string, message?: string) => void): void {
     if (this !== this.ownerRuntime) return this.ownerRuntime.onAuthFailure(callback);
     this.authFailureCallback = callback;
     // A native host's socket reports a refused credential as auth state, as
@@ -3882,6 +3912,7 @@ export class NativeRuntimeAdapter implements Runtime {
       // restarts it, so treat it as the web socket path does (#3923).
       this.nativeAuthRefusalRenewable = isRenewableAuthFailure(mapAuthReason(reason));
       this.nativeAuthRefused = true;
+      if (!this.nativeAuthRefusalRenewable) this.encryptionHandle()?.authRefused(reason);
       this.authFailureCallback?.(reason);
     });
   }
@@ -3902,6 +3933,7 @@ export class NativeRuntimeAdapter implements Runtime {
     }
     if (!admitted) return;
     this.nativeAuthRefused = false;
+    this.encryptionHandle()?.authRestored();
     this.authRestoredCallback?.();
   }
 

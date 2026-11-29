@@ -132,6 +132,8 @@ export function keylessEncryption(
     onReport: refuse,
     onUnreadable: refuse,
     onChallenge: refuse,
+    authRefused: () => {},
+    authRestored: () => {},
   } satisfies Omit<Pick<Encryption, keyof Encryption>, "recovery"> & {
     recovery: typeof recovery;
   };
