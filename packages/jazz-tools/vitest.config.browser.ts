@@ -287,8 +287,8 @@ export default defineConfig({
         sessionTabClose: async (_context, id) => closeSessionTab(id),
         encryptedSessionTab: async ({ context, page }, input) =>
           encryptedSessionTab(context, page, input),
-        encryptedNodePeerOpen: async (_context, id, frontUrl) =>
-          encryptedNodePeerOpen(id, frontUrl),
+        encryptedNodePeerOpen: async (_context, id, frontUrl, options) =>
+          encryptedNodePeerOpen(id, frontUrl, options),
         encryptedNodePeerCreateProject: async (_context, id, name) =>
           encryptedNodePeerCreateProject(id, name),
         encryptedNodePeerAddMember: async (_context, id, project, account) =>

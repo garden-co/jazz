@@ -228,3 +228,36 @@ it("doesn't hold an encrypting app's startup offline on a device signed out on p
   expect(accounts.getLoggedIn()).toBeUndefined();
   expect(learn).toHaveBeenCalledOnce();
 });
+
+it("bounds a required first run's wait when given a deadline, warning on each attempt, then names the backend", async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const learn = vi.fn(async (): Promise<FoundingAnswer> => ({ answered: false }));
+    const preparing = prepareAccountManager({
+      appId: ENDPOINT,
+      registry,
+      store: memoryStore(),
+      mintToken,
+      founding: {
+        learn,
+        required: true,
+        deadline: { ms: 30_000, backend: "http://127.0.0.1:9/jazz" },
+      },
+    });
+    const outcome = preparing.then(
+      () => "resolved",
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await outcome).toMatchObject({
+      code: "device_account_founding_needs_backend",
+      message: expect.stringContaining("http://127.0.0.1:9/jazz"),
+    });
+    expect(learn.mock.calls.length).toBeGreaterThan(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("http://127.0.0.1:9/jazz"));
+  } finally {
+    warn.mockRestore();
+    vi.useRealTimers();
+  }
+});

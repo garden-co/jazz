@@ -25,7 +25,11 @@ import permissions from "../fixtures/encrypted/jazz.permissions.json";
 // no `scope` (the old workaround) and share one space with a Node client.
 
 type PeerCommands = {
-  encryptedNodePeerOpen(id: string, frontUrl: string): Promise<string>;
+  encryptedNodePeerOpen(
+    id: string,
+    frontUrl: string,
+    options?: { withoutAppId?: boolean },
+  ): Promise<string>;
   encryptedNodePeerCreateProject(id: string, name: string): Promise<string>;
   encryptedNodePeerAddMember(id: string, project: string, account: string): Promise<void>;
   encryptedNodePeerInsertTask(id: string, project: string, title: string): Promise<void>;
@@ -197,3 +201,34 @@ it("ready() fails at once with the server's reason when an encrypting core refus
   // Well before the verification timeout.
   expect(Date.now() - started).toBeLessThan(20_000);
 }, 120_000);
+
+it("shares an encrypted space both ways with a Node client that names no appId (the docs' Node example)", async () => {
+  const server = await serverAt("encryption-app-id-node-unnamed");
+  const session = await load(server, uniqueDbName("encryption-app-id-node-unnamed-db"));
+  const db = session.getSnapshot().client!.db;
+  expect(await db.encryption.ready({ timeoutMs: 40_000 })).toBe("active");
+  const account = session.getSnapshot().user!.accountId;
+  cleanups.push(() => peer.encryptedNodePeerClose("node-unnamed"));
+  await peer.encryptedNodePeerOpen("node-unnamed", server.front, { withoutAppId: true });
+
+  const project = await peer.encryptedNodePeerCreateProject("node-unnamed", "shared");
+  await peer.encryptedNodePeerAddMember("node-unnamed", project, account);
+  await peer.encryptedNodePeerInsertTask("node-unnamed", project, "from node");
+  await waitForCondition(
+    async () => (await titles(db, project)).includes("from node"),
+    40_000,
+    "The browser should read the Node client's encrypted task",
+  );
+  await db.insert(app.tasks, { projectId: project, title: "from the browser" }).wait({
+    tier: "global",
+  });
+  await db.encryption.keys.deliver();
+  await waitForCondition(
+    async () =>
+      (await peer.encryptedNodePeerTaskTitles("node-unnamed", project)).includes(
+        "from the browser",
+      ),
+    40_000,
+    "The Node client should read the browser's encrypted task",
+  );
+}, 180_000);
