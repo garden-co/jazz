@@ -2150,12 +2150,15 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
    * under, when the core founds device accounts under it on this backend's
    * word (see `coreFoundsUnderAppId`), else nothing, and the browser founds
    * under its endpoint as before. The app id isn't secret: it names the app.
-   * With a device key's proof (`Authorization: Bearer`), also where that
+   * POSTed a device key's proof (its plain-text body), also where that
    * key's account was founded (`founded`: "app", one of this endpoint's
    * URLs, or null for a key the core doesn't know).
    */
   async function localFirstFounding(request: Request): Promise<Response> {
-    if (request.method !== "GET" && request.method !== "HEAD")
+    // GET: the app id. POST, with a device key's proof as its plain-text
+    // body: also where that key's account was founded. Both are requests a
+    // page on another origin makes with no preflight.
+    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST")
       return new Response(null, { status: 405 });
     const supported = await coreFoundsUnderAppId();
     // Not known yet: the browser asks again (an app that encrypts waits),
@@ -2167,10 +2170,16 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       });
     if (!supported) return Response.json({}, { headers: { "Cache-Control": "no-store" } });
     // A key the browser restores (a backup, another browser) proves itself
-    // (`Authorization: Bearer`, a proof signed by that key): say which
+    // (a proof signed by that key, POSTed as the body): say which
     // namespace its account was founded in, so the browser opens that
     // account, not one under its own default. Only to the key's holder.
-    const token = deviceProofOf(request);
+    const body = request.method === "POST" ? (await request.text()).trim() : "";
+    const token =
+      body.length > 0 &&
+      body.length <= 4096 &&
+      parseJwtPayload(body)?.iss === LOCAL_FIRST_JWT_ISSUER
+        ? body
+        : null;
     const proven = token === null ? null : guestAudience(request, token);
     let founded: "app" | "endpoint" | null | undefined;
     if (proven) {
@@ -3938,6 +3947,12 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   async function route(request: Request, upgrades: boolean): Promise<Response> {
     const path = innerPath(request);
     if (path === null) return new Response("Not found", { status: 404 });
+    // Read by a page on any origin (a backend on another origin than its
+    // app): it carries no cookie, and says nothing that isn't public but to
+    // the holder of the key a proof names.
+    if (/^\/apps\/[^/]+\/accounts\/founding$/.test(path)) {
+      return withFoundingCors(await localFirstFounding(request));
+    }
     if (request.method !== "GET" && request.method !== "HEAD" && !originAllowed(request)) {
       return new Response("origin not allowed", { status: 403 });
     }
@@ -3955,9 +3970,6 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     }
     if (/^\/apps\/[^/]+\/backend\/user-session$/.test(path)) {
       return backendClientUserSession(request);
-    }
-    if (/^\/apps\/[^/]+\/accounts\/founding$/.test(path)) {
-      return localFirstFounding(request);
     }
     if (/^\/apps\/[^/]+\/accounts\/backend-link$/.test(path)) {
       return backendLink(request);
@@ -5218,6 +5230,13 @@ const HELLO_WAIT_MS = 1_000;
  * verify on this backend: the client reports it as `invalid`, not `missing`.
  */
 const UNVERIFIED_CREDENTIAL = "unverified-credential";
+
+/** The founding route's answer, readable by a page on any origin (it sends no cookie). */
+function withFoundingCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", "*");
+  return new Response(response.body, { status: response.status, headers });
+}
 
 /**
  * Prelude slots that carry a credential. When the client sends a distinct

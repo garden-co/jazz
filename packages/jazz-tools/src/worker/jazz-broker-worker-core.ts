@@ -2301,7 +2301,10 @@ function publishLinkFate(
             retrying: failure.retrying,
           },
     authFailure: context.authFailure,
-    authFailureMessage: context.authFailure === null ? null : context.authFailureMessage,
+    // Only with a refusal the server gave its words for.
+    ...(context.authFailure !== null && context.authFailureMessage !== null
+      ? { authFailureMessage: context.authFailureMessage }
+      : {}),
   };
   if (previous && sameLinkFate(previous.fate, fate)) return { fate: previous.fate, sent: false };
   context.linkFate = { fate, error };

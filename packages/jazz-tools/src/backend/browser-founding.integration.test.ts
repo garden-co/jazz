@@ -42,16 +42,41 @@ it("names the app's id for browsers to found device accounts under", async () =>
   expect(await response.json()).toEqual({ appId: accountAppId(jazz.appId) });
 });
 
-it("answers only reads", async () => {
+it("answers only reads and lookups", async () => {
   const jazz = await open();
-  expect((await founding(jazz, "POST")).status).toBe(405);
+  expect((await founding(jazz, "DELETE")).status).toBe(405);
+});
+
+it("answers a page on another origin, with no preflight", async () => {
+  const jazz = await open();
+  const learn = await jazz.handle(
+    new Request("http://127.0.0.1:3000/jazz/apps/any-scope/accounts/founding", {
+      headers: { origin: "http://app.example.test" },
+    }),
+  );
+  expect(learn.status).toBe(200);
+  expect(learn.headers.get("access-control-allow-origin")).toBe("*");
+  // The restore lookup is a plain-text POST: no preflight, and not refused
+  // for its origin as the backend's other POST routes are.
+  const lookup = await jazz.handle(
+    new Request("http://127.0.0.1:3000/jazz/apps/any-scope/accounts/founding", {
+      method: "POST",
+      headers: { origin: "http://app.example.test", "content-type": "text/plain" },
+      body: signToken(generateSecret(), { audience: jazz.appId }),
+    }),
+  );
+  expect(lookup.status).toBe(200);
+  expect(lookup.headers.get("access-control-allow-origin")).toBe("*");
+  expect(await lookup.json()).toEqual({ appId: accountAppId(jazz.appId), founded: null });
 });
 
 const located = async (jazz: Jazz, proof?: string) =>
   (
     await jazz.handle(
       new Request("http://127.0.0.1:3000/jazz/apps/any-scope/accounts/founding", {
-        headers: proof ? { authorization: `Bearer ${proof}` } : {},
+        method: "POST",
+        headers: { "content-type": "text/plain", origin: "http://127.0.0.1:3000" },
+        body: proof ?? "",
       }),
     )
   ).json();
