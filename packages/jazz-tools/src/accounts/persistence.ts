@@ -309,6 +309,24 @@ export function keepDeviceKeyOnSignOut(accounts: AccountManager<JWTAuth>): void 
   keepNextSignedOutKey.add(accounts);
 }
 
+const restoredFoundingPrimers = new WeakMap<
+  AccountManager<JWTAuth>,
+  (root: string) => Promise<void>
+>();
+/**
+ * @internal Before restoring a device key this device doesn't keep (a backup,
+ * another browser's key), learn where its account was founded, so restoring
+ * it opens that account rather than one under this device's default. Offline
+ * or unknown, it does nothing.
+ */
+export async function primeRestoredFounding(
+  accounts: AccountManager<JWTAuth>,
+  root: string,
+): Promise<void> {
+  await restoredFoundingPrimers
+    .get(accounts)?.(root)
+    .catch(() => {});
+}
 const foundingAppReaders = new WeakMap<AccountManager<JWTAuth>, () => string | undefined>();
 /**
  * @internal The app id the backend named for founding device accounts under,
@@ -376,7 +394,18 @@ export async function prepareAccountManager(options: {
    * device keeps asking until the backend answers, since an account founded
    * under the endpoint can't hold its keys.
    */
-  founding?: { learn(): Promise<FoundingAnswer>; required?: boolean };
+  founding?: {
+    learn(): Promise<FoundingAnswer>;
+    required?: boolean;
+    /**
+     * Where the account of the key with `subject` was founded, as the
+     * backend's core knows it: under the app id (`appId`), under the
+     * endpoint, null for a key it doesn't know; undefined when it can't say.
+     */
+    locate?(
+      subject: string,
+    ): Promise<{ appId: string; founded: "app" | "endpoint" | null } | undefined>;
+  };
 }) {
   const remembers = options.rememberBackendUser ?? true;
   const stored = decode(await options.store.read());
@@ -569,6 +598,7 @@ export async function prepareAccountManager(options: {
     backend: options.backend,
     restoredLocalFirstSecret: startupSecret,
     restoredBackendUser: stored.backendUser,
+    foundingApp: () => foundingApp,
     selectionDurability: {
       signOutRequested(account) {
         const root = stored.selected === null ? undefined : stored.roots[stored.selected];
@@ -680,6 +710,23 @@ export async function prepareAccountManager(options: {
   });
   restoringStartup = false;
   foundingAppReaders.set(manager, () => foundingApp);
+  restoredFoundingPrimers.set(manager, async (root) => {
+    const locate = options.founding?.locate;
+    if (!locate || knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
+    const subject = parseJwtPayload(mintToken(root, options.appId))?.sub;
+    if (typeof subject !== "string") return;
+    const located = await locate(subject).catch(() => undefined);
+    if (!located || knownRoots.has(root)) return;
+    foundingApp ??= located.appId;
+    if (located.founded === "app") {
+      knownFoundings.set(foundingKey(root), located.appId);
+      knownRoots.add(root);
+    } else if (located.founded === "endpoint") {
+      // Founded under the endpoint (before its browser learned the app's id).
+      knownRoots.add(root);
+    }
+    // null: a key the core doesn't know yet founds as a new one does.
+  });
   if (options.founding && foundingApp === undefined) {
     const learning = learnFounding(options.founding);
     // A device founding its first account waits for the answer; any other

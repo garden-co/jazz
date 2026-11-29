@@ -185,6 +185,15 @@ export function localFirstFoundingOf(handle: AccountHandle): string | undefined 
   return credentials.get(handle)?.founding;
 }
 
+/**
+ * @internal The app id an account's end-to-end encryption domain is, where it
+ * isn't its client's scope: a device account's founding, or, for a user the
+ * app's backend signed in, the app id that backend named.
+ */
+export function encryptionAppIdOf(handle: AccountHandle): string | undefined {
+  return credentials.get(handle)?.founding;
+}
+
 /** Export a local signing root for passphrase/passkey backup. Never store it in UI snapshots. */
 export function exportLocalFirstSecret(handle: AccountHandle): string {
   const material = credentials.get(handle);
@@ -334,6 +343,11 @@ export function createAccountManagerWithRuntime(options: {
   fetch?: typeof fetch;
   /** Sent as `Authorization: Bearer` on sign-in requests to the app's backend. */
   bearer?: AppBearer;
+  /**
+   * The app id the backend named (see `learnFounding`): a user it signs in
+   * encrypts under it, as its Node and native clients do.
+   */
+  foundingApp?: () => string | undefined;
 }): AccountManager<JWTAuth> {
   const registry = options.registry.replace(/\/$/, "");
   const bearer = options.bearer;
@@ -525,8 +539,10 @@ export function createAccountManagerWithRuntime(options: {
         ? Object.freeze({ ...(claims as Record<string, unknown>) })
         : Object.freeze({});
     const handle = new EnrolledAccount(id, identity, delegatedClaims) as AccountHandle;
+    const founding = options.foundingApp?.();
     credentials.set(handle, {
       registry,
+      ...(founding !== undefined ? { founding } : {}),
       delegated: Object.freeze({
         claims: delegatedClaims,
         ...(bearer ? { bearer } : {}),

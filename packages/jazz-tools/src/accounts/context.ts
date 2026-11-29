@@ -10,6 +10,7 @@ import {
   delegatedAccountClaims,
   deviceAccountSecretReader,
   localFirstFoundingOf,
+  encryptionAppIdOf,
   AccountAuthError,
   onAccountInvalidated,
 } from "./enrollment.js";
@@ -116,6 +117,11 @@ export async function resolveAccountRuntimeConfig(config: AccountDbConfig): Prom
       },
       accountId: account.id,
       accountRegistryAuthority: registry,
+      // Its encryption domain: the app id the backend named. It states no
+      // founding (it sends no token of its own).
+      ...(encryptionAppIdOf(account) !== undefined
+        ? { localFirstFounding: encryptionAppIdOf(account) }
+        : {}),
     };
     admitAccountConfig(delegated, account);
     return delegated;
@@ -182,7 +188,7 @@ export async function createAccountDbWithRuntimeSource(
     lease = undefined;
     db = await createDbWithRuntimeSource(resolved, runtimeSource, opening);
     // Its proof for the backend's routes, for the app id it was founded under.
-    if (resolved.localFirstFounding)
+    if (resolved.localFirstFounding && account.identity.issuer === "urn:jazz:local-first")
       await db
         .renewFoundingProof(account)
         .catch((error) =>

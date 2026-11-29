@@ -2149,6 +2149,8 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
    * under, when the core founds device accounts under it on this backend's
    * word (see `coreFoundsUnderAppId`), else nothing, and the browser founds
    * under its endpoint as before. The app id isn't secret: it names the app.
+   * With `?subject=`, also where that key's account was founded (`founded`:
+   * "app", "endpoint", or null for a key the core doesn't know).
    */
   async function localFirstFounding(request: Request): Promise<Response> {
     if (request.method !== "GET" && request.method !== "HEAD")
@@ -2161,9 +2163,28 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
         status: 503,
         headers: { "Cache-Control": "no-store", "Retry-After": "5" },
       });
-    return Response.json(supported ? { appId: accountAppId(appId) } : {}, {
-      headers: { "Cache-Control": "no-store" },
-    });
+    if (!supported) return Response.json({}, { headers: { "Cache-Control": "no-store" } });
+    // A key the browser restores (a backup, another browser) names its
+    // subject: say which namespace its account was founded in, so the
+    // browser opens that account, not one under its own default.
+    const subject = new URL(request.url).searchParams.get("subject");
+    let founded: "app" | "endpoint" | null | undefined;
+    if (subject && subject.length <= 256) {
+      try {
+        const { account } = await adminAccounts("resolve", {
+          identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
+        });
+        founded = account === localFirstAccountId(appId, subject) ? "app" : "endpoint";
+      } catch (error) {
+        const { status, code } = error as { status?: number; code?: string };
+        if (status === 404 && code === "identity_not_assigned") founded = null;
+        // Otherwise unknown: the browser keeps its default.
+      }
+    }
+    return Response.json(
+      { appId: accountAppId(appId), ...(founded !== undefined ? { founded } : {}) },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   /**

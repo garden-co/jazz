@@ -1,10 +1,11 @@
 // The default browser store keeps a copy of the founding record beside the
 // selection, so a write by an older client (a tab loaded before a deploy, a
 // rollback) that drops it doesn't move a key's account to its endpoint id.
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAccountManagerWithMinter } from "./account-manager-core.js";
-import { ensureAutomaticLocalFirst } from "./persistence.js";
-import { localFirstFoundingOf } from "./enrollment.js";
+import { ensureAutomaticLocalFirst, primeRestoredFounding } from "./persistence.js";
+import { exportLocalFirstSecret, localFirstFoundingOf } from "./enrollment.js";
+import { generateAuthSecret } from "../runtime/auth-secret-store.js";
 import { localFirstAccountId } from "./local-first.js";
 
 const APP_ID = "0e3b8a6e-5c0d-4c51-9a4f-0d8a7f1f9b21";
@@ -124,3 +125,71 @@ it.each([503, 429, 401, 408])(
     }
   },
 );
+
+describe("restoring a device key this browser doesn't keep", () => {
+  const routes = (founded: "app" | "endpoint" | null | "offline", named = APP_ID) =>
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.searchParams.has("subject")) {
+        if (founded === "offline") throw new TypeError("Failed to fetch");
+        return Response.json({ appId: named, founded });
+      }
+      return Response.json({ appId: named });
+    });
+
+  it.each([
+    ["app", APP_ID],
+    ["endpoint", undefined],
+  ] as const)(
+    "opens the account its backend says it was founded as (%s)",
+    async (founded, expected) => {
+      browser();
+      const fetch = routes(founded);
+      const accounts = await createAccountManagerWithMinter(
+        { serverUrl, fetch: fetch as unknown as typeof globalThis.fetch },
+        mintToken,
+      );
+      await ensureAutomaticLocalFirst(accounts);
+      const backup = generateAuthSecret();
+      await primeRestoredFounding(accounts, backup);
+      const restored = accounts.restoreLocalFirst(backup);
+      expect(localFirstFoundingOf(restored)).toBe(expected);
+      const namespace = expected ?? endpointNamespace();
+      expect(restored.id).toBe(localFirstAccountId(namespace, restored.identity.subject));
+      expect(String(fetch.mock.calls.at(-1)![0])).toContain(
+        `subject=${encodeURIComponent(backup.slice("jazz-auth-v1:".length))}`,
+      );
+    },
+  );
+
+  it("founds a key the core doesn't know as a new one, under the app id", async () => {
+    browser();
+    const accounts = await createAccountManagerWithMinter(
+      { serverUrl, fetch: routes(null) as unknown as typeof globalThis.fetch },
+      mintToken,
+    );
+    const backup = generateAuthSecret();
+    await primeRestoredFounding(accounts, backup);
+    expect(localFirstFoundingOf(accounts.restoreLocalFirst(backup))).toBe(APP_ID);
+  });
+
+  it("keeps a kept key's own namespace without asking", async () => {
+    browser();
+    const fetch = routes("endpoint");
+    const accounts = await createAccountManagerWithMinter(
+      { serverUrl, fetch: fetch as unknown as typeof globalThis.fetch },
+      mintToken,
+    );
+    const guest = (await ensureAutomaticLocalFirst(accounts))!;
+    const root = exportLocalFirstSecret(guest);
+    const calls = fetch.mock.calls.length;
+    await primeRestoredFounding(accounts, root);
+    expect(fetch.mock.calls.length).toBe(calls);
+    expect(accounts.restoreLocalFirst(root).id).toBe(guest.id);
+  });
+});
+
+/** The endpoint scope a client of `serverUrl` founds under. */
+function endpointNamespace(): string {
+  return "https://app.example.com/jazz";
+}
