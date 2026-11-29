@@ -117,3 +117,7 @@ required-features = ["axum"]
 [[test]]
 name = "endpoint"
 required-features = ["unstable-endpoint"]
+
+[[test]]
+name = "endpoint_browser_founding"
+required-features = ["unstable-endpoint", "e2ee-client"]

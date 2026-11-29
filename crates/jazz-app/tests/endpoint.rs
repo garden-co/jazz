@@ -2138,3 +2138,368 @@ async fn a_refused_sign_in_names_its_reason_to_a_client_that_reads_one() {
     );
     app.stop().await;
 }
+
+/// A device-account proof signed with `seed` for `audience`.
+fn device_token_for(seed: &[u8; 32], audience: &str) -> String {
+    jazz_app_support::jazz::tools::identity::mint_jazz_self_signed_token(
+        seed,
+        "urn:jazz:local-first",
+        audience,
+        3600,
+    )
+    .unwrap()
+}
+
+/// The prelude the core would get for `prelude` on `request`'s socket.
+async fn forwarded_for(endpoint: &Endpoint, request: &Request, prelude: Value) -> Option<Value> {
+    endpoint
+        .forwarded_prelude(request, &serde_json::to_vec(&prelude).unwrap())
+        .await
+        .unwrap()
+}
+
+/// A browser asks its backend which app id to found its device account
+/// under (TS `GET <base>/apps/<scope>/accounts/founding`), whatever scope it
+/// names: this app's id, once the core says it founds under it on the
+/// backend's word. Never cached by the browser, GET and HEAD only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_founding_route_names_the_app_id_the_core_founds_under() {
+    let app = App::start().await;
+    for scope in [app.app_id.to_string(), "an-endpoint-scope".to_owned()] {
+        let answer = app
+            .endpoint
+            .handle(Request::new(
+                "GET",
+                format!("/jazz/apps/{scope}/accounts/founding"),
+            ))
+            .await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&answer.body).unwrap(),
+            json!({ "appId": app.app_id.to_string() })
+        );
+        assert!(
+            answer
+                .headers
+                .contains(&("cache-control".into(), "no-store".into()))
+        );
+    }
+    let post = app
+        .endpoint
+        .handle(Request::new("POST", app.path("accounts/founding")))
+        .await;
+    assert_eq!(post.status, 405);
+    app.stop().await;
+}
+
+/// While the core can't be asked whether it founds under the app id, the
+/// founding route answers 503 (the browser asks again, rather than found
+/// under its endpoint for good), and a browser's socket stating the
+/// founding is dropped for it to retry (1013), not refused (1008). A yes,
+/// once known, holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn founding_is_unknown_while_the_core_cant_be_asked() {
+    let app = App::start().await;
+    let known = app.endpoint.clone();
+    let unasked = Endpoint::new(&app.backend, authenticate).unwrap();
+    assert_eq!(
+        known
+            .handle(Request::new("GET", app.path("accounts/founding")))
+            .await
+            .status,
+        200
+    );
+    let (app_id, url) = (app.app_id, app.url.clone());
+    let host = url
+        .trim_start_matches("http://")
+        .trim_end_matches("/jazz")
+        .to_owned();
+    app.server.shutdown().await;
+
+    let founding = unasked
+        .handle(Request::new(
+            "GET",
+            format!("/jazz/apps/{app_id}/accounts/founding"),
+        ))
+        .await;
+    assert_eq!(founding.status, 503);
+    assert!(
+        founding
+            .headers
+            .contains(&("cache-control".into(), "no-store".into()))
+    );
+    let socket = Request::new("GET", format!("/jazz/apps/{app_id}/ws")).header("host", &host);
+    let prelude = json!({
+        "auth": {
+            "jwt_token": device_token_for(&rand_seed(), &url),
+            "local_first_founding": app_id.to_string(),
+        },
+    });
+    let incoming = futures::stream::iter([serde_json::to_vec(&prelude).unwrap()]);
+    let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let outgoing = Box::pin(futures::sink::unfold(
+        sent.clone(),
+        |sent, data: Vec<u8>| async move {
+            sent.lock().unwrap().push(data);
+            Ok::<_, std::convert::Infallible>(sent)
+        },
+    ));
+    let closed = unasked.serve_socket(socket, incoming, outgoing).await;
+    assert_eq!(closed.code, 1013, "{closed:?}");
+    assert!(sent.lock().unwrap().is_empty(), "no refusal is sent");
+
+    // The endpoint that already knew still names the app id.
+    let still = known
+        .handle(Request::new(
+            "GET",
+            format!("/jazz/apps/{app_id}/accounts/founding"),
+        ))
+        .await;
+    assert_eq!(still.status, 200);
+    app.host.abort();
+}
+
+/// A browser signs its device-account proof for the endpoint's URL. The
+/// endpoint vouches for that audience to the core (`local_first_audience`)
+/// and, for a browser that founded under this app's id
+/// (`auth.local_first_founding`), for that founding too
+/// (`local_first_founding`); never for the client's own copies of either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browsers_proof_for_the_endpoint_is_vouched_for_with_its_founding() {
+    let app = App::start().await;
+    let app_id = app.app_id.to_string();
+    let seed = rand_seed();
+    let host = app
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/jazz")
+        .to_owned();
+    let socket = Request::new("GET", app.path("ws")).header("host", &host);
+    let browser_token = device_token_for(&seed, &app.url);
+
+    // Founded under the app id: both vouched for.
+    let founded = forwarded_for(
+        &app.endpoint,
+        &socket,
+        json!({
+            "peer_identity": "p",
+            "jwt_token": browser_token,
+            "auth": { "jwt_token": browser_token, "local_first_founding": app_id },
+        }),
+    )
+    .await
+    .expect("a browser founded under the app id is admitted");
+    assert_eq!(founded["local_first_audience"], json!(app.url));
+    assert_eq!(founded["local_first_founding"], json!(app_id));
+    let mut auth: Vec<_> = founded["auth"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    auth.sort();
+    assert_eq!(auth, ["backend_secret", "jwt_token"]);
+
+    // An older browser: founded under its endpoint, as before.
+    let endpoint_founded = forwarded_for(
+        &app.endpoint,
+        &socket,
+        json!({ "auth": { "jwt_token": browser_token } }),
+    )
+    .await
+    .expect("an endpoint-founded browser is admitted");
+    assert_eq!(endpoint_founded["local_first_audience"], json!(app.url));
+    assert_eq!(endpoint_founded.get("local_first_founding"), None);
+
+    // A client's top-level founding is the backend's word: dropped.
+    let top_level = forwarded_for(
+        &app.endpoint,
+        &socket,
+        json!({ "local_first_founding": app_id, "auth": { "jwt_token": browser_token } }),
+    )
+    .await
+    .expect("admitted, founded under the endpoint");
+    assert_eq!(top_level.get("local_first_founding"), None);
+
+    // A proof for the app id states its founding to no one: the core founds
+    // it under the app id anyway.
+    let native = forwarded_for(
+        &app.endpoint,
+        &socket,
+        json!({ "auth": {
+            "jwt_token": device_token_for(&seed, &app_id),
+            "local_first_founding": app_id,
+        } }),
+    )
+    .await
+    .expect("a proof for the app id is admitted");
+    assert_eq!(native.get("local_first_audience"), None);
+    assert_eq!(native.get("local_first_founding"), None);
+
+    // Refused: another app's id as the founding, a founding that isn't
+    // text, a proof for another endpoint, or one with no Host to name this.
+    let other_app = AppId::random().to_string();
+    for (request, prelude) in [
+        (
+            &socket,
+            json!({ "auth": { "jwt_token": browser_token, "local_first_founding": other_app } }),
+        ),
+        (
+            &socket,
+            json!({ "auth": { "jwt_token": browser_token, "local_first_founding": 1 } }),
+        ),
+        (
+            &socket,
+            json!({ "auth": { "jwt_token": device_token_for(&seed, "https://other.example.com/jazz") } }),
+        ),
+        (
+            &Request::new("GET", app.path("ws")),
+            json!({ "auth": { "jwt_token": browser_token } }),
+        ),
+    ] {
+        assert_eq!(
+            forwarded_for(&app.endpoint, request, prelude.clone()).await,
+            None,
+            "{prelude}"
+        );
+    }
+    app.stop().await;
+}
+
+/// The URLs a browser may name the endpoint by: those set with
+/// `public_url` alone, when set; else the `Host` (with `X-Forwarded-Proto`)
+/// and a same-host `Origin`, with the base path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browsers_endpoint_is_its_public_url_or_else_its_host() {
+    let app = App::start().await;
+    let seed = rand_seed();
+    let admitted = async |endpoint: &Endpoint, request: &Request, audience: &str| {
+        forwarded_for(
+            endpoint,
+            request,
+            json!({ "auth": { "jwt_token": device_token_for(&seed, audience) } }),
+        )
+        .await
+        .map(|prelude| prelude["local_first_audience"].clone())
+    };
+    let socket = Request::new("GET", app.path("ws")).header("host", "app.example.com");
+    let behind_tls = socket.clone().header("x-forwarded-proto", "https");
+    let from_page = socket.clone().header("origin", "https://app.example.com");
+    let other_page = socket.clone().header("origin", "https://evil.example.com");
+
+    let by_host = &app.endpoint;
+    assert_eq!(
+        admitted(by_host, &socket, "http://app.example.com/jazz").await,
+        Some(json!("http://app.example.com/jazz"))
+    );
+    assert_eq!(
+        admitted(by_host, &socket, "https://app.example.com/jazz").await,
+        None
+    );
+    assert_eq!(
+        admitted(by_host, &behind_tls, "https://app.example.com/jazz").await,
+        Some(json!("https://app.example.com/jazz"))
+    );
+    assert_eq!(
+        admitted(by_host, &from_page, "https://app.example.com/jazz").await,
+        Some(json!("https://app.example.com/jazz"))
+    );
+    assert_eq!(
+        admitted(by_host, &other_page, "https://evil.example.com/jazz").await,
+        None
+    );
+    // Forwarded hosts are never read.
+    let forwarded = socket
+        .clone()
+        .header("x-forwarded-host", "evil.example.com");
+    assert_eq!(
+        admitted(by_host, &forwarded, "http://evil.example.com/jazz").await,
+        None
+    );
+
+    let public = app
+        .endpoint
+        .clone()
+        .public_url("https://App.Example.com/jazz/")
+        .unwrap()
+        .public_url("wss://edge.example.com/jazz")
+        .unwrap();
+    assert_eq!(
+        admitted(&public, &socket, "https://app.example.com/jazz").await,
+        Some(json!("https://app.example.com/jazz"))
+    );
+    assert_eq!(
+        admitted(&public, &socket, "https://edge.example.com/jazz").await,
+        Some(json!("https://edge.example.com/jazz"))
+    );
+    assert_eq!(
+        admitted(&public, &socket, "http://app.example.com/jazz").await,
+        None
+    );
+    for bad in [
+        "/jazz",
+        "app.example.com/jazz",
+        "ftp://app.example.com/jazz",
+    ] {
+        assert!(
+            matches!(app.endpoint.clone().public_url(bad), Err(Error::Config(_))),
+            "{bad}"
+        );
+    }
+    app.stop().await;
+}
+
+/// A browser's device account founded under its endpoint (before it
+/// learned the app id) links to the user who signs up: it names its
+/// endpoint as its `audience`, and the account it links is the one founded
+/// there. One founded under the app id names that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browsers_device_account_links_under_the_namespace_it_was_founded_in() {
+    use jazz_app_support::jazz::account_registry::device_account_id;
+    let app = App::start().await;
+    let host = app
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/jazz")
+        .to_owned();
+    let link_with = async |user: &str, seed: &[u8; 32], audience: Value| {
+        let challenge = challenge_for(&app, &app.endpoint, user).await;
+        let mut request = Request::new("POST", app.path("accounts/backend-link"))
+            .header("authorization", format!("Bearer token-{user}"))
+            .header("host", &host);
+        request.body = serde_json::to_vec(&json!({
+            "challenge": challenge,
+            "proof": sign(seed, &challenge),
+            "audience": audience,
+        }))
+        .unwrap();
+        let response = app.endpoint.handle(request).await;
+        let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        (response.status, body)
+    };
+    let subject_of = |seed: &[u8; 32]| {
+        let token = device_token_for(seed, "x");
+        jazz_app_support::jazz::tools::identity::verify_jazz_self_signed_proof(&token, "x")
+            .unwrap()
+            .user_id
+    };
+
+    let old = rand_seed();
+    let (status, body) = link_with("olga", &old, json!(app.url)).await;
+    assert_eq!(status, 200, "{body}");
+    let under_endpoint = device_account_id(*AppId::from_text(&app.url).uuid(), &subject_of(&old));
+    assert_eq!(body["account"], json!(under_endpoint.0.to_string()));
+
+    let mut new = rand_seed();
+    new[0] ^= 0xff;
+    let (status, body) = link_with("nina", &new, json!(app.app_id.to_string())).await;
+    assert_eq!(status, 200, "{body}");
+    let under_app = device_account_id(*app.app_id.uuid(), &subject_of(&new));
+    assert_eq!(body["account"], json!(under_app.0.to_string()));
+
+    let mut other = rand_seed();
+    other[1] ^= 0xff;
+    let (status, _) = link_with("otto", &other, json!("https://other.example.com/jazz")).await;
+    assert_eq!(status, 401);
+    app.stop().await;
+}
