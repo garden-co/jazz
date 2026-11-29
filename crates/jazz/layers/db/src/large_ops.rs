@@ -350,8 +350,6 @@ impl Store {
         }))
     }
 
-    /// The stored cell of `column` in the row visible to `identity`, with
-    /// its column. Errors when the row is not visible.
     /// Whom a write's partial edit reads its base as. The authority reads as
     /// the writer, so an edit never builds on content the writer may not
     /// read. A replica (a client store, such as the one a thin session's
@@ -367,6 +365,8 @@ impl Store {
         }
     }
 
+    /// The stored cell of `column` in the row visible to `identity`, with
+    /// its column. Errors when the row is not visible.
     async fn physical_cell(
         &self,
         cell: &PreparedCell,

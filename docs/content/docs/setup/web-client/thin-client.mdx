@@ -154,9 +154,9 @@ Each is an explicit "not supported" error:
 
 ## Concurrent writes
 
-A thin write runs on the server as a plain write of the values it names: the client holds no copy
-of the row, so the server can't tell what the write was based on. When two people change the same
-row at once:
+A thin write outside a transaction runs on the server as a plain write of the values it names: the
+client holds no copy of the row, so the server can't tell what the write was based on. When two
+people change the same row at once:
 
 - **Text-merge columns:** pass `editedFrom` with the text the editor started from, and the server
   merges both people's edits (also inside transactions and branch views). A whole-value write

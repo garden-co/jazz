@@ -56,6 +56,18 @@ fn schema() -> JazzSchema {
                             .with_insert(PolicyExpr::False),
                     ),
             )
+            // Readable only by its owner, updatable by anyone.
+            .table(
+                TableSchemaBuilder::new("secret")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(own_rows())
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True),
+                    ),
+            )
             .build(),
     )
 }
@@ -1235,6 +1247,27 @@ fn a_trusted_sessions_writes_are_the_backends_own() {
     assert_eq!(titles(&session.core), ["the backend's"]);
 }
 
+/// The app's tables without any of its policies, as a TypeScript backend
+/// opens a thin session's client from the schema the thin client bound.
+fn unpolicied_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+            .table(
+                TableSchemaBuilder::new("owned")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text),
+            )
+            .table(TableSchemaBuilder::new("locked").column("title", ColumnType::Text))
+            .table(
+                TableSchemaBuilder::new("secret")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text),
+            )
+            .build(),
+    )
+}
+
 /// A thin client's partial-value updates inside a mergeable transaction
 /// (SPEC 19.12: `applyDiffs` and `editedFrom` in `tx.update`), served by a
 /// session client that holds the app's tables but none of its policies, as
@@ -1245,17 +1278,7 @@ fn a_trusted_sessions_writes_are_the_backends_own() {
 /// cell is not observed".
 #[test]
 fn partial_value_updates_in_a_transaction_commit() {
-    let unpolicied = compile_schema(
-        &SchemaBuilder::new()
-            .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
-            .table(
-                TableSchemaBuilder::new("owned")
-                    .column("owner", ColumnType::Text)
-                    .column("title", ColumnType::Text),
-            )
-            .table(TableSchemaBuilder::new("locked").column("title", ColumnType::Text))
-            .build(),
-    );
+    let unpolicied = unpolicied_schema();
     let mut session = Session::open_on(session_user(), unpolicied);
     let existing = core_row(&session, "Hello");
     let tx = session.begin("mergeable");
@@ -1289,4 +1312,73 @@ fn partial_value_updates_in_a_transaction_commit() {
         "{committed:?}"
     );
     assert_eq!(titles(&session.core), ["Hello!"]);
+}
+
+/// Mallory may update Bob's secret row but not read it. Her splice of it in
+/// a thin transaction is refused with `not_observed`, on a session client
+/// with the app's policies and on one without any: the client never held
+/// the row, since the core served it nothing it may not read, so the
+/// unfiltered base read finds nothing either. Nothing reaches the core.
+#[test]
+fn a_partial_value_update_of_a_row_the_session_may_not_read_is_refused() {
+    for client_schema in [schema(), unpolicied_schema()] {
+        let mut session = Session::open_on(session_user(), client_schema);
+        let bob = AuthorSubject::for_test_bytes([0xb0; 16]);
+        let secret = {
+            let descriptor =
+                RecordDescriptor::new([("owner", ValueType::String), ("title", ValueType::String)]);
+            let record = OwnedRecord::new(
+                descriptor
+                    .create(&[
+                        Value::String(bob.principal_parts().1),
+                        Value::String("Bob's".to_owned()),
+                    ])
+                    .unwrap(),
+                descriptor,
+            );
+            session
+                .core
+                .insert(
+                    "secret",
+                    &jazz::binding_codec::encode_named_cells(&record).unwrap(),
+                    &serde_json::Value::Null,
+                )
+                .unwrap()
+                .row_id
+        };
+        let tx = session.begin("mergeable");
+        let staged = session.serve(
+            2,
+            ThinOp::UpdateLargeValues {
+                table: "secret".to_owned(),
+                row: *secret.as_bytes(),
+                patch: jazz::binding_codec::encode_named_cells(&OwnedRecord::new(
+                    RecordDescriptor::new(Vec::<(&str, ValueType)>::new())
+                        .create(&[])
+                        .unwrap(),
+                    RecordDescriptor::new(Vec::<(&str, ValueType)>::new()),
+                ))
+                .unwrap(),
+                mutations: serde_json::to_vec(&serde_json::json!([{
+                    "kind": "splice",
+                    "column": "title",
+                    "within": { "kind": "text_utf16", "from": 0, "to": 0 },
+                    "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+                }]))
+                .unwrap(),
+                updated_at_ms: None,
+                transaction: Some(tx.clone()),
+            },
+        );
+        assert!(
+            matches!(&staged, ThinBody::Error { code, .. } if code == "not_observed"),
+            "{staged:?}"
+        );
+        let committed = session.serve(3, commit(&tx));
+        assert!(
+            !matches!(committed, ThinBody::Written { .. }),
+            "nothing of it commits: {committed:?}"
+        );
+        assert_eq!(titles_in(&session.core, "secret"), ["Bob's"]);
+    }
 }
