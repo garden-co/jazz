@@ -1036,7 +1036,9 @@ describe("browser session against the app's backend", () => {
     await expect(session.loginWithBackend()).rejects.toThrow(refusal);
     // The sign-in made no request. (The session's own "who is signed in"
     // check goes through the app's fetch too, so it isn't counted here.)
-    const signIns = () => requests.filter((url) => !url.includes("backend-user"));
+    // Nor is asking the app's id to found device accounts under.
+    const signIns = () =>
+      requests.filter((url) => !url.includes("backend-user") && !url.includes("/founding"));
     expect(signIns()).toEqual([]);
     expect(session.getSnapshot().status).not.toBe("ready");
 
