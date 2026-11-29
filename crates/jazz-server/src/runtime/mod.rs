@@ -279,13 +279,17 @@ pub enum SessionOpenError {
     /// The runtime could not open it (its thread is gone, its state is
     /// poisoned).
     Runtime(String),
+    /// Not now: the runtime is reopening the sessions a schema change
+    /// ended a batch at a time (see [`ReconnectPacer`]). Retrying later
+    /// opens it.
+    Busy(String),
 }
 
 impl std::fmt::Display for SessionOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(error) => write!(f, "{error}"),
-            Self::Runtime(message) => f.write_str(message),
+            Self::Runtime(message) | Self::Busy(message) => f.write_str(message),
         }
     }
 }
@@ -359,9 +363,71 @@ struct Owner {
     /// Runs a network chunk store's I/O beside this thread.
     #[cfg(feature = "native")]
     chunk_io: Option<ChunkIoRunner>,
+    /// Paces the reconnects of the sessions a schema change ended.
+    reconnects: ReconnectPacer,
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
+}
+
+/// How many sync sessions open per [`RECONNECT_WINDOW`] while the sessions
+/// a schema change ended reconnect.
+const RECONNECT_BATCH: usize = 16;
+/// See [`RECONNECT_BATCH`].
+const RECONNECT_WINDOW: Duration = Duration::from_millis(100);
+
+/// A schema change ends every sync session at once, and their clients come
+/// back within one backoff window (about 50-100 ms). Each reopened session
+/// re-runs its queries, cheaply once it resumes, but all of them at once
+/// would hold the store for as long as every session's queries take.
+/// So for as long as the ended sessions take to come back at that pace
+/// (twice over, for stragglers), at most [`RECONNECT_BATCH`] sync sessions
+/// open per [`RECONNECT_WINDOW`]. Others are told "not ready, later", which
+/// a client answers by retrying after a short backoff (25 ms doubling to
+/// 1 s) without reporting an outage. Thin sessions, which a schema change
+/// does not end, are not paced.
+#[derive(Default)]
+struct ReconnectPacer {
+    /// While pacing: until when, the current window's start, and how many
+    /// sessions it opened.
+    pacing: Option<(Instant, Instant, usize)>,
+}
+
+impl ReconnectPacer {
+    /// `ended` sessions were just ended at `now`.
+    fn start(&mut self, ended: usize, now: Instant) {
+        if ended == 0 {
+            return;
+        }
+        let windows = u32::try_from(ended.div_ceil(RECONNECT_BATCH)).unwrap_or(u32::MAX);
+        let until = now + RECONNECT_WINDOW.saturating_mul(windows.saturating_mul(2));
+        let until = match self.pacing {
+            Some((earlier, ..)) => until.max(earlier),
+            None => until,
+        };
+        self.pacing = Some((until, now, 0));
+    }
+
+    /// Whether a sync session may open at `now` (and count it if so).
+    fn admit(&mut self, now: Instant) -> bool {
+        let Some((until, window, opened)) = &mut self.pacing else {
+            return true;
+        };
+        if now >= *until {
+            self.pacing = None;
+            return true;
+        }
+        if now.duration_since(*window) >= RECONNECT_WINDOW {
+            *window = now;
+            *opened = 0;
+        }
+        if *opened < RECONNECT_BATCH {
+            *opened += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct OwnerSession {
@@ -1215,6 +1281,7 @@ impl Owner {
             registry_installed: false,
             #[cfg(feature = "native")]
             chunk_io: None,
+            reconnects: ReconnectPacer::default(),
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
         })
@@ -1287,6 +1354,7 @@ impl Owner {
             // and resumes: it is sent only what changed since what it holds.
             if admits {
                 ended = self.end_sync_sessions(&schema_changed_error());
+                self.reconnects.start(ended, Instant::now());
                 if ended > 0 {
                     tracing::info!(
                         ended,
@@ -1400,7 +1468,12 @@ impl Owner {
         bundle: Option<jazz::catalogue::BundleId>,
         output: tokio_mpsc::UnboundedSender<Outbound>,
         egress: Arc<Egress>,
-    ) -> Result<(), jazz::db::Error> {
+    ) -> Result<(), SessionOpenError> {
+        if !self.reconnects.admit(Instant::now()) {
+            return Err(SessionOpenError::Busy(
+                "reopening sessions after a schema change; retry shortly".to_owned(),
+            ));
+        }
         let claims = (identity != AuthorSubject::SYSTEM).then(|| {
             block_on(self.db.set_identity_claims(identity, claims.clone()));
             claims
@@ -1415,7 +1488,8 @@ impl Owner {
             identity,
             claims,
             bundle,
-        ))?;
+        ))
+        .map_err(SessionOpenError::Refused)?;
         self.sessions.insert(
             session,
             OwnerSession {
@@ -1715,6 +1789,29 @@ fn superseded_error(published: &jazz::catalogue::BundleId) -> jazz::wire::WireEr
 mod tests {
     use super::*;
     use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchema};
+
+    /// After `ended` sessions end, a batch opens per window until the
+    /// pace has had time for all of them twice over; then nothing is paced.
+    #[test]
+    fn the_reconnect_pacer_opens_a_batch_per_window_for_a_while() {
+        let start = Instant::now();
+        let mut pacer = ReconnectPacer::default();
+        assert!(
+            pacer.admit(start),
+            "nothing is paced before a schema change"
+        );
+        pacer.start(40, start);
+        let opened = (0..40).filter(|_| pacer.admit(start)).count();
+        assert_eq!(opened, RECONNECT_BATCH, "one batch per window");
+        let next = start + RECONNECT_WINDOW;
+        let opened = (0..40).filter(|_| pacer.admit(next)).count();
+        assert_eq!(opened, RECONNECT_BATCH, "the next window opens another");
+        // 40 sessions are 3 windows: paced for 6.
+        let done = start + RECONNECT_WINDOW * 6;
+        assert!((0..40).all(|_| pacer.admit(done)), "then nothing is paced");
+        pacer.start(0, done);
+        assert!(pacer.admit(done), "ending no session paces nothing");
+    }
 
     #[test]
     fn only_server_side_failures_ask_the_client_to_reconnect() {
