@@ -552,6 +552,40 @@ fn a_refused_credential_wakes_an_idle_foreground() {
     assert!(rejection.is_some(), "the woken tick reports the refusal");
 }
 
+/// A refusal recorded before the app registered its wake scheduler (the
+/// upstream refused while the app was still opening) wakes the foreground as
+/// it registers: nothing else would tick an idle one.
+#[test]
+fn a_refusal_before_the_scheduler_registers_wakes_it_as_it_registers() {
+    let root = tempfile::tempdir().unwrap();
+    let connector = ScriptedConnector::new([Step::RejectAuth]);
+    let (mut host, _, alice) =
+        scripted_foreground(root.path(), "early-refusal-wake", connector.clone());
+    let scope = host.foregrounds[&alice].scope.clone();
+    wait_for(&host, "the refusal", |host| {
+        host.private_scope_auth_rejection(&scope).is_some()
+    });
+    EARLY_WAKES.store(0, std::sync::atomic::Ordering::SeqCst);
+    host.set_foreground_wake_callback(alice, Some(count_early_wake), 0)
+        .unwrap();
+    assert!(EARLY_WAKES.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let (rejection, _) = tick_events(&mut host, alice);
+    assert!(rejection.is_some(), "the woken tick reports the refusal");
+}
+
+static EARLY_WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn count_early_wake(
+    _context: *mut std::ffi::c_void,
+    _foreground: u64,
+    kind: u8,
+    _delay: u64,
+) {
+    if kind == crate::FOREGROUND_WAKE_IMMEDIATE {
+        EARLY_WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// alice's drained tick events as the host reports them after a tick:
 /// (credential refusal, other upstream failure).
 fn tick_events(

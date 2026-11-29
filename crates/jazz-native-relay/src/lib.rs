@@ -2164,6 +2164,21 @@ impl NativeRelayHost {
         }
         if let Some(scope) = self.foregrounds.get(&foreground).map(|f| f.scope.clone()) {
             self.refresh_link_wakes(&scope);
+            // A refusal the link recorded before this scheduler registered
+            // (the upstream refused while the app was still opening) woke
+            // no one: wake this foreground now, so its next tick reports it.
+            let refused = self
+                .private_scope_workers
+                .get(&scope)
+                .is_some_and(|worker| worker.link().auth_rejected.is_some());
+            if refused
+                && let Some(wake) = self
+                    .foregrounds
+                    .get(&foreground)
+                    .and_then(|f| f.wake.clone())
+            {
+                wake.wake(foreground, FOREGROUND_WAKE_IMMEDIATE, 0);
+            }
         }
         Ok(())
     }
