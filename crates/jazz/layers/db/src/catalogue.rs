@@ -463,6 +463,35 @@ pub(crate) async fn serves_bundles(conn: &Storage) -> Result<bool, Error> {
     .map_err(storage)
 }
 
+/// Every published bundle's id.
+pub(crate) async fn bundle_ids(conn: &Storage) -> Result<Vec<BundleId>, Error> {
+    if !has_bundles(conn).await? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare_cached("SELECT id FROM _jazz_bundles")
+        .map_err(storage)?;
+    let ids: Vec<Vec<u8>> = statement
+        .query_map([], |row| row.get(0))
+        .await
+        .map_err(storage)?
+        .collect()
+        .await
+        .map_err(storage)?;
+    ids.into_iter()
+        .map(|id| {
+            <[u8; 32]>::try_from(id.as_slice())
+                .map(BundleId)
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Storage,
+                        "a bundle id in _jazz_bundles is not 32 bytes",
+                    )
+                })
+        })
+        .collect()
+}
+
 /// The published bundle `id`: its write schema and permissions.
 pub(crate) async fn bundle(
     conn: &Storage,

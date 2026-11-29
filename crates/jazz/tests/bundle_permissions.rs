@@ -460,11 +460,11 @@ fn a_pinned_session_resumes_under_the_same_bundle() {
     assert_eq!(local(&db).len(), 20);
 }
 
-/// A result settled under one bundle is no resume point under another:
-/// the session opens fresh, so rows the new bundle reads arrive and rows
-/// it does not are dropped, though none of them changed.
+/// Under another bundle, a session resumes from what its old bundle
+/// showed: rows the new bundle reads arrive and rows it does not are
+/// dropped, though none of them changed.
 #[test]
-fn a_pinned_session_under_another_bundle_opens_fresh() {
+fn a_pinned_session_under_another_bundle_gains_and_drops_rows() {
     let (server, open, closed) = server_with_users(5);
     let alice = AuthorSubject::for_test_bytes([0x55; 16]);
     let db = client(1, alice);
@@ -907,4 +907,235 @@ mod executing_policy_context {
             1
         );
     }
+}
+
+/// `users` (read by `read`) and a new `notes` table: the next schema
+/// version, as a deploy that adds a table publishes it.
+fn users_and_notes(read: PolicyExpr) -> PublicSchema {
+    SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("users")
+                .column("name", ColumnType::Text)
+                .policies(read_and_allow_all_writes(read)),
+        )
+        .table(
+            TableSchemaBuilder::new("notes")
+                .column("body", ColumnType::Text)
+                .policies(read_and_allow_all_writes(PolicyExpr::True)),
+        )
+        .build()
+}
+
+/// Users named `name`.
+fn named(name: &str) -> PolicyExpr {
+    PolicyExpr::Cmp {
+        column: "name".into(),
+        op: jazz::tools::CmpOp::Eq,
+        value: jazz::tools::PolicyValue::Literal(jazz::tools::Value::Text(name.into())),
+    }
+}
+
+/// A subscription of `author`'s, pinned to `bundle`, settled: the client,
+/// its upstream, and the rows the opening shipped.
+fn settled_pinned(
+    server: &Db,
+    author: AuthorSubject,
+    bundle: BundleId,
+) -> (Db, jazz::db::Upstream, impl Sized, usize) {
+    let db = client(1, author);
+    let (client_side, server_side, shipped) = counting_pipe();
+    let upstream = block_on(db.connect_upstream(client_side));
+    server
+        .accept_pinned_subscriber(server_side, author, None, Some(bundle))
+        .unwrap();
+    let prepared = db.prepare_query(&Query::from("users")).unwrap();
+    let stream = block_on(db.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(server, &[&db]);
+    let opened = shipped.get();
+    (db, upstream, stream, opened)
+}
+
+/// A deploy of a new schema version publishes a new bundle (a bundle names
+/// its schema), so a pinned session reconnects pinned to another bundle
+/// than its result settled under. With the same permissions it resumes as
+/// it would under its old bundle: nothing it holds ships again.
+///
+/// ```text
+/// alice pinned to B1 (users), 20 rows ──► admit v2 (+notes), publish B2 (same permissions)
+/// alice reconnects pinned to B2 ──► 0 rows ship, 20 held
+/// ```
+#[test]
+fn a_pinned_session_resumes_under_the_bundle_a_new_schema_version_publishes() {
+    let (server, open, _) = server_with_users(20);
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, _stream, opened) = settled_pinned(&server, alice, open);
+    assert_eq!(opened, 20, "the first opening ships every row");
+
+    block_on(
+        server.admit_schema_with_lenses(compile_schema(&users_and_notes(PolicyExpr::True)), &[]),
+    )
+    .unwrap();
+    let next = block_on(server.publish_bundle(&users_and_notes(PolicyExpr::True))).unwrap();
+    assert_ne!(next, open, "a new schema is a new bundle");
+
+    let (shipped, _upstream) = reconnect_pinned(&server, &db, alice, next, &upstream);
+    assert_eq!(
+        shipped, 0,
+        "the same permissions resume: nothing ships again"
+    );
+    assert_eq!(local(&db).len(), 20);
+}
+
+/// Across bundles whose permissions differ, a resume diffs what the old
+/// bundle showed against what the new one shows, though no row changed:
+/// rows only the new one reads ship, rows it no longer reads leave the
+/// replica, and rows both read stay without shipping again.
+///
+/// ```text
+/// users ada, bob, cy, dee
+/// pinned to "ada or bob" ──► holds ada, bob
+/// re-pinned to "bob or cy" (new schema) ──► cy ships; ada leaves; bob stays unshipped
+/// ```
+#[test]
+fn a_pinned_session_resumes_across_bundles_with_other_permissions() {
+    let server = block_on(Db::open(config(0, AuthorSubject::SYSTEM, PolicyExpr::True))).unwrap();
+    jazz::db::block_on(server.set_authority()).unwrap();
+    let names = ["ada", "bob", "cy", "dee"];
+    let row = |name: &str| {
+        RowUuid::from_bytes([names.iter().position(|n| *n == name).unwrap() as u8 + 1; 16])
+    };
+    for name in names {
+        jazz::db::block_on(server.insert(
+            "users",
+            BTreeMap::from([("name".to_owned(), Value::String(name.to_owned()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(row(name)),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    let either = |a: &str, b: &str| PolicyExpr::Or(vec![named(a), named(b)]);
+    let before = block_on(server.publish_bundle(&users(either("ada", "bob")))).unwrap();
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, _stream, opened) = settled_pinned(&server, alice, before);
+    assert_eq!(opened, 2);
+    let sorted = |mut rows: Vec<RowUuid>| {
+        rows.sort();
+        rows
+    };
+    assert_eq!(sorted(local(&db)), [row("ada"), row("bob")]);
+
+    block_on(
+        server.admit_schema_with_lenses(compile_schema(&users_and_notes(PolicyExpr::True)), &[]),
+    )
+    .unwrap();
+    let after = block_on(server.publish_bundle(&users_and_notes(either("bob", "cy")))).unwrap();
+    let (shipped, _upstream) = reconnect_pinned(&server, &db, alice, after, &upstream);
+    assert_eq!(shipped, 1, "only the row the new permissions add ships");
+    assert_eq!(sorted(local(&db)), [row("bob"), row("cy")]);
+}
+
+/// Every message the server side sent, as debug text.
+struct RecordingPipe {
+    out: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
+    inbound: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
+    sent: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
+}
+
+impl jazz::db::Transport for RecordingPipe {
+    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
+        if let Some(sent) = &self.sent {
+            sent.borrow_mut().push(format!("{message:?}"));
+        }
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+}
+
+/// A resume under another bundle diffs against the result the client
+/// names (its read context), and a client may name any published bundle.
+/// So a row deleted since then is announced as deleted only when the
+/// session's own policies read it then: rows the old bundle showed and
+/// the new one hides leave by the opening's listing, and nothing names
+/// them.
+///
+/// ```text
+/// alice pinned to "every user" holds 5 ──► user 3 deleted
+/// re-pinned to "no user" ──► holds none; no message names user 3
+/// ```
+#[test]
+fn a_resume_under_another_bundle_names_no_deleted_row_its_policies_hid() {
+    let (server, open, closed) = server_with_users(5);
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, _stream, opened) = settled_pinned(&server, alice, open);
+    assert_eq!(opened, 5);
+    // Not [1; 16], the client's node id, which messages also carry.
+    let deleted = RowUuid::from_bytes([3; 16]);
+    block_on(server.delete("users", deleted, Default::default())).unwrap();
+    block_on(server.tick()).unwrap();
+
+    assert!(db.detach_connection(&upstream));
+    let up = std::rc::Rc::default();
+    let down = std::rc::Rc::default();
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _upstream = block_on(db.connect_upstream(Box::new(RecordingPipe {
+        out: std::rc::Rc::clone(&up),
+        inbound: std::rc::Rc::clone(&down),
+        sent: None,
+    })));
+    server
+        .accept_pinned_subscriber(
+            Box::new(RecordingPipe {
+                out: down,
+                inbound: up,
+                sent: Some(std::rc::Rc::clone(&sent)),
+            }),
+            alice,
+            None,
+            Some(closed),
+        )
+        .unwrap();
+    pump(&server, &[&db]);
+    assert_eq!(local(&db), [], "the rows the new bundle hides leave");
+    let named = [format!("{deleted:?}"), format!("{:?}", [3u8; 16])];
+    assert!(
+        sent.borrow()
+            .iter()
+            .all(|message| named.iter().all(|name| !message.contains(name))),
+        "no message names the deleted row: {:?}",
+        sent.borrow()
+    );
+}
+
+/// A row deleted while away that the session's policies read reaches it
+/// as a deletion after a resume under another bundle (one a new schema
+/// version published, with the same permissions).
+///
+/// ```text
+/// alice pinned to B1 holds 5 ──► user 3 deleted; admit v2, publish B2
+/// re-pinned to B2 ──► holds 4; user 3 is gone
+/// ```
+#[test]
+fn a_row_deleted_while_away_leaves_after_a_resume_under_a_new_bundle() {
+    let (server, open, _) = server_with_users(5);
+    let alice = AuthorSubject::for_test_bytes([0x55; 16]);
+    let (db, upstream, _stream, opened) = settled_pinned(&server, alice, open);
+    assert_eq!(opened, 5);
+    let deleted = RowUuid::from_bytes([3; 16]);
+    block_on(server.delete("users", deleted, Default::default())).unwrap();
+    block_on(
+        server.admit_schema_with_lenses(compile_schema(&users_and_notes(PolicyExpr::True)), &[]),
+    )
+    .unwrap();
+    let next = block_on(server.publish_bundle(&users_and_notes(PolicyExpr::True))).unwrap();
+    let (_, _upstream) = reconnect_pinned(&server, &db, alice, next, &upstream);
+    let held = local(&db);
+    assert_eq!(held.len(), 4);
+    assert!(!held.contains(&deleted), "the deleted row leaves");
 }
