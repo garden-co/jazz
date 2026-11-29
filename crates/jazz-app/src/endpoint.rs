@@ -1033,6 +1033,14 @@ impl Endpoint {
         if request.method != "POST" {
             return None;
         }
+        // A proof is a few hundred bytes: a body that says it's longer isn't
+        // read (as TS).
+        let declared = request
+            .header_value("content-length")
+            .and_then(|length| length.trim().parse::<u64>().ok());
+        if declared.is_some_and(|length| length > MAX_FOUNDING_PROOF_BYTES as u64) {
+            return None;
+        }
         let token = std::str::from_utf8(&request.body).ok()?.trim();
         if token.is_empty() || token.len() > MAX_FOUNDING_PROOF_BYTES {
             return None;

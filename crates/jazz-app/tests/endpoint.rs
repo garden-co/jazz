@@ -2714,6 +2714,18 @@ async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
         "a {}-byte proof",
         past_cap.len()
     );
+    // A body declared longer than the cap isn't read, even when the proof
+    // in it, trimmed, would be within it.
+    let mut declared_long = Request::new("POST", app.path("accounts/founding"))
+        .header("host", &host)
+        .header("content-type", "text/plain;charset=UTF-8")
+        .header("content-length", "5000");
+    declared_long.body = format!("{at_cap}{}", " ".repeat(5000 - at_cap.len())).into_bytes();
+    assert_eq!(
+        answer_to(declared_long).await,
+        only_app_id,
+        "declared too long"
+    );
     // A body past what any route reads is still the lookup's (as TS): no
     // proof, so just the app id, not a 413.
     assert_eq!(ask(Some("A".repeat(70_000))).await, only_app_id, "too long");
