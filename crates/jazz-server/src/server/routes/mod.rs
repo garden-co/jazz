@@ -119,6 +119,7 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
         .layer(DefaultBodyLimit::max(MAX_CATALOGUE_REQUEST_BODY_BYTES));
     let traced_routes = Router::new()
         .route("/backend/admit", post(accounts::admit_backend))
+        .route("/backend/features", get(accounts::backend_features))
         .route("/ws", axum::routing::any(ws_handler))
         .route("/schema/{hash}", get(schema_handler))
         .route("/schemas", get(schema_hashes_handler))

@@ -1461,6 +1461,7 @@ impl WasmDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> Result<WasmDb, JsValue> {
         Self::open_memory_as(
             &schema,
@@ -1468,6 +1469,7 @@ impl WasmDb {
             OpenAs::SelfSigned {
                 token: &token,
                 app_id: &app_id,
+                founding: founding.as_deref(),
                 claimed_author: &claimed_author,
             },
         )
@@ -1533,10 +1535,12 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         database: String,
+        founding: Option<String>,
     ) -> Result<WasmDb, JsValue> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
         };
         Self::open_browser_as(storage, schema, config, database, how, |db| db).await
@@ -2159,9 +2163,15 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         _local_epoch: Option<u64>,
+        founding: Option<String>,
     ) -> Result<js_sys::Promise, JsValue> {
-        let identity = binding_host::verify_self_signed(&token, &app_id, &claimed_author)
-            .map_err(host_error)?;
+        let identity = binding_host::verify_self_signed_founded(
+            &token,
+            &app_id,
+            founding.as_deref(),
+            &claimed_author,
+        )
+        .map_err(host_error)?;
         self.accept_admitted(identity, claims)
     }
 

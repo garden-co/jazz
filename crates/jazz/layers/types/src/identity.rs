@@ -258,6 +258,32 @@ pub fn verify_client_runtime_author_until_at(
     claimed_author: &str,
     now_seconds: u64,
 ) -> Result<(AuthorSubject, u64), String> {
+    verify_client_runtime_author_founded_until_at(
+        token,
+        expected_audience,
+        None,
+        claimed_author,
+        now_seconds,
+    )
+}
+
+/// [`verify_client_runtime_author_until_at`] for a device account founded in
+/// `founding`, when that is not the proof's audience: a browser signs its
+/// proofs for the endpoint it syncs with, and founds its account under the
+/// app id its backend told it (`local_first_founding`). `None` founds in the
+/// audience's namespace, as before.
+pub fn verify_client_runtime_author_founded_until_at(
+    token: &str,
+    expected_audience: &str,
+    founding: Option<&str>,
+    claimed_author: &str,
+    now_seconds: u64,
+) -> Result<(AuthorSubject, u64), String> {
+    let founding = match founding.map(str::trim) {
+        Some("") => return Err("empty device-account founding namespace".into()),
+        Some(founding) => founding,
+        None => expected_audience,
+    };
     let verified = verify_jazz_self_signed_proof_at(token, expected_audience, now_seconds)?;
     let expires_at = verified.expires_at;
     let author = AuthorSubject::reserved(verified.issuer, &verified.user_id)
@@ -268,8 +294,8 @@ pub fn verify_client_runtime_author_until_at(
         if verified.issuer != DEVICE_ACCOUNT_ISSUER {
             return Err("only device-account proofs can found accounts".into());
         }
-        let app = crate::app_id::AppId::from_string(expected_audience)
-            .unwrap_or_else(|_| crate::app_id::AppId::from_name(expected_audience));
+        let app = crate::app_id::AppId::from_string(founding)
+            .unwrap_or_else(|_| crate::app_id::AppId::from_name(founding));
         author.with_account(crate::account_registry::device_account_id(
             *app.uuid(),
             &verified.user_id,
@@ -836,5 +862,92 @@ mod tests {
         let error = verify_client_runtime_author_at(&mismatched_sub, APP_ID, &claimed, NOW)
             .expect_err("a signed token with a mismatched sub must fail");
         assert!(error.contains("sub mismatch"), "unexpected error: {error}");
+    }
+
+    /// A browser signs for its endpoint and founds its account under the app
+    /// id its backend told it: the account the author names derives from the
+    /// founding namespace, never from the audience, and the proof is still
+    /// checked against the audience.
+    #[test]
+    fn a_founded_author_derives_its_account_from_the_founding_namespace() {
+        const ENDPOINT: &str = "https://app.example.com/jazz";
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        const NOW: u64 = 1_000_100;
+        let token = mint_jazz_self_signed_token_at(
+            &alice_seed(),
+            DEVICE_ACCOUNT_ISSUER,
+            ENDPOINT,
+            60,
+            1_000_050,
+        )
+        .unwrap();
+        let subject = verify_jazz_self_signed_proof_at(&token, ENDPOINT, NOW)
+            .unwrap()
+            .user_id;
+        let author = |namespace: &str| {
+            let app = crate::app_id::AppId::from_string(namespace)
+                .unwrap_or_else(|_| crate::app_id::AppId::from_name(namespace));
+            AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+                .unwrap()
+                .with_account(crate::account_registry::device_account_id(
+                    *app.uuid(),
+                    &subject,
+                ))
+                .canonical()
+                .to_owned()
+        };
+        let founded = author(APP);
+        let endpoint_founded = author(ENDPOINT);
+
+        let (verified, _) = verify_client_runtime_author_founded_until_at(
+            &token,
+            ENDPOINT,
+            Some(APP),
+            &founded,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(verified.canonical(), founded);
+        assert!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                Some(APP),
+                &endpoint_founded,
+                NOW,
+            )
+            .is_err(),
+            "an account founded under the endpoint is not the one founded under the app id"
+        );
+        assert!(
+            verify_client_runtime_author_founded_until_at(&token, APP, Some(APP), &founded, NOW)
+                .is_err(),
+            "the proof is still checked against its own audience"
+        );
+        assert!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                Some(" "),
+                &founded,
+                NOW
+            )
+            .is_err(),
+            "an empty founding namespace is refused"
+        );
+        // Without one, the account derives from the audience, as before.
+        assert_eq!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                None,
+                &endpoint_founded,
+                NOW,
+            )
+            .unwrap()
+            .0
+            .canonical(),
+            endpoint_founded
+        );
     }
 }

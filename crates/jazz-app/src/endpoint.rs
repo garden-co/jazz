@@ -20,6 +20,11 @@
 //! - `POST <base>/apps/<id>/accounts/backend-link[/challenge]`: a device
 //!   account links to the user who signs up, proving its key on a
 //!   challenge issued for them.
+//! - `GET <base>/apps/<id>/accounts/founding`: the app id a browser founds
+//!   its device account under (`{ "appId" }`), when the core founds device
+//!   accounts under it on the backend's word; `{}` when it doesn't (the
+//!   browser founds under its endpoint URL), and 503 while the core can't
+//!   be asked.
 //!
 //! The endpoint is framework-neutral: the host's HTTP server passes requests
 //! to [`Endpoint::handle`], and the sockets it upgrades to
@@ -28,9 +33,13 @@
 //!
 //! Not supported yet, as explicit answers: trusted backend clients (`backendClients`,
 //! 501), the HTTP-stream fallback for hosts without WebSockets (501),
-//! renewing a cookie session in place (sessions reconnect at their expiry
-//! instead), and device-account proofs signed for an endpoint URL rather than
-//! the app id.
+//! and renewing a cookie session in place (sessions reconnect at their
+//! expiry instead).
+//!
+//! A browser's device-account proof is signed for the endpoint's URL, not
+//! the app id: the endpoint takes the URLs set with
+//! [`Endpoint::public_url`], or else the one the request's `Host` (and a
+//! same-host `Origin`) names, as `createJazz`'s `publicUrl` does.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -91,6 +100,11 @@ const DEFAULT_MAX_SOCKETS: usize = 10_000;
 /// Thin sessions with transactions served at once, each by a client (and a
 /// thread) of its own.
 const DEFAULT_MAX_TRANSACTION_CLIENTS: usize = 256;
+/// How long a core's "no" to founding under the app id is believed: it may
+/// be upgraded. A "yes" holds for good.
+const FOUNDING_NO_TTL: Duration = Duration::from_secs(5 * 60);
+/// The longest proof the founding route reads from its body (as TS).
+const MAX_FOUNDING_PROOF_BYTES: usize = 4096;
 
 /// An HTTP request as the host's server received it: what
 /// [`Authenticate`] reads (cookies, `Authorization`), and what
@@ -382,6 +396,13 @@ struct Inner {
     /// Users' accounts, which never change once assigned, kept for a
     /// while so the core isn't asked on every request.
     accounts: Mutex<HashMap<String, (AccountId, Instant)>>,
+    /// The endpoint URLs browsers name this backend by ([`Endpoint::public_url`]).
+    /// Empty: the request's own `Host` (and a same-host `Origin`) names it.
+    public_urls: Vec<String>,
+    /// The core's last answer on founding device accounts under the app id,
+    /// and when it came. Held while the core is asked, so one ask runs at
+    /// a time.
+    founding: Arc<tokio::sync::Mutex<Option<(bool, Instant)>>>,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -417,6 +438,9 @@ enum Admission {
     /// The client sent no credential that names anyone.
     Missing,
     Expired,
+    /// The backend can't decide yet (the core can't be asked whether it
+    /// founds device accounts under the app id): the client connects again.
+    Unavailable,
 }
 
 impl Endpoint {
@@ -464,6 +488,8 @@ impl Endpoint {
                 http,
                 challenge_key,
                 accounts: Mutex::new(HashMap::new()),
+                public_urls: Vec::new(),
+                founding: Arc::default(),
             }),
         })
     }
@@ -474,15 +500,36 @@ impl Endpoint {
         self.reconfigure(|inner| inner.base_path = base_path)
     }
 
-    /// The longest a sync session runs before its client is asked to
-    /// reconnect (TS `sessionTtlSeconds`, default an hour), and how long a
-    /// user's account is cached.
+    /// A URL browsers reach this endpoint at (TS `publicUrl`), such as
+    /// `https://app.example.com/jazz`: a browser's device account signs its
+    /// proof for it. Call it once per URL. Without one, the endpoint takes
+    /// the URL the request's `Host` names (and its page's `Origin`, when that
+    /// is the same host), which a caller reaching the backend directly can
+    /// forge: set it in production. A value that isn't an absolute
+    /// `http(s)://` or `ws(s)://` URL is a [`Error::Config`].
+    pub fn public_url(self, url: impl AsRef<str>) -> Result<Self> {
+        let url = url.as_ref();
+        let scope = endpoint_scope(url).ok_or_else(|| {
+            Error::Config(format!(
+                "public_url {url:?} is not an absolute URL like \"https://app.example.com/jazz\""
+            ))
+        })?;
+        Ok(self.reconfigure(|inner| {
+            if !inner.public_urls.contains(&scope) {
+                inner.public_urls.push(scope);
+            }
+        }))
+    }
+
     /// What becomes of a device key once it linked to a user
     /// (`backend-link`; TS `guestKeyAfterLink`). See [`GuestKeyAfterLink`].
     pub fn guest_key_after_link(self, after: GuestKeyAfterLink) -> Self {
         self.reconfigure(|inner| inner.guest_key_after_link = after)
     }
 
+    /// The longest a sync session runs before its client is asked to
+    /// reconnect (TS `sessionTtlSeconds`, default an hour), and how long a
+    /// user's account is cached.
     pub fn session_ttl(self, ttl: Duration) -> Self {
         self.reconfigure(|inner| inner.session_ttl = ttl)
     }
@@ -539,6 +586,8 @@ impl Endpoint {
                 http: shared.http.clone(),
                 challenge_key: shared.challenge_key.clone(),
                 accounts: Mutex::new(HashMap::new()),
+                public_urls: shared.public_urls.clone(),
+                founding: shared.founding.clone(),
             },
         };
         change(&mut inner);
@@ -567,6 +616,11 @@ impl Endpoint {
         let Some(route) = self.route(&request) else {
             return Response::text(404, "Not found");
         };
+        // Answered to any origin, before anything else (TS serves it ahead of
+        // its origin check); a body too long to be a proof proves nothing.
+        if matches!(route, Route::Founding) {
+            return self.founding_route(&request).await;
+        }
         if request.body.len() > MAX_BODY_BYTES {
             return Response::text(413, "request body too large");
         }
@@ -575,6 +629,7 @@ impl Endpoint {
             Route::User => self.post(&request, Self::backend_user).await,
             Route::LinkChallenge => self.post(&request, Self::backend_link_challenge).await,
             Route::Link => self.post(&request, Self::backend_link).await,
+            Route::Founding => return self.founding_route(&request).await,
             Route::Socket => return Response::text(426, "upgrade to a WebSocket"),
             Route::Public(path) => return self.public(&request, &path).await,
             Route::NotYet(what) => {
@@ -619,6 +674,7 @@ impl Endpoint {
             }
             "accounts/backend-link" => Route::Link,
             "accounts/backend-link/challenge" => Route::LinkChallenge,
+            "accounts/founding" => Route::Founding,
             "backend/admit" | "backend/user-session" => {
                 Route::NotYet("trusted backend clients (backendClients)")
             }
@@ -783,24 +839,42 @@ impl Endpoint {
         else {
             return Ok(Response::text(401, "invalid_local_first_proof"));
         };
-        // The device's account follows from its key and the app it was
-        // founded in. Accounts founded for an endpoint URL are not
-        // supported yet.
+        // The device's account follows from its key and the namespace it
+        // was founded in: this app's id, or one of this endpoint's URLs (a
+        // browser's account from before it learned the app id). Any other
+        // namespace is another app's guest.
         let app = self.inner.core.app_id;
-        match &body["audience"] {
-            Value::Null => {}
-            Value::String(audience) if *audience == app.to_string() => {}
+        let endpoint = match &body["audience"] {
+            Value::Null => None,
+            Value::String(audience) if *audience == app.to_string() => None,
+            Value::String(audience) => {
+                match self
+                    .endpoint_audiences(request)
+                    .into_iter()
+                    .find(|endpoint| {
+                        endpoint == audience
+                            || jazz::tools::AppId::from_text(endpoint).to_string() == *audience
+                    }) {
+                    Some(endpoint) => Some(endpoint),
+                    None => return Ok(Response::text(401, "invalid_local_first_proof")),
+                }
+            }
             _ => return Ok(Response::text(401, "invalid_local_first_proof")),
-        }
+        };
         let subject = subject.to_string();
-        let account = jazz::account_registry::device_account_id(*app.uuid(), &subject);
+        let namespace = match &endpoint {
+            Some(endpoint) => jazz::tools::AppId::from_text(endpoint),
+            None => app,
+        };
+        let account = jazz::account_registry::device_account_id(*namespace.uuid(), &subject);
         let guest = json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject });
+        let mut founding = json!({ "identity": guest });
+        if let Some(endpoint) = &endpoint {
+            founding["audience"] = Value::String(endpoint.clone());
+        }
         let user_is = async |expected: AccountId| matches!(self.accounts("resolve", &user.user_id).await, Ok(found) if found == expected);
         let linked = async {
-            match self
-                .admin("found-local-first", json!({ "identity": guest }))
-                .await
-            {
+            match self.admin("found-local-first", founding).await {
                 Ok(_) => {}
                 // A device key an earlier link retired: only that link's own
                 // user gets an answer (the retry of a link whose response
@@ -860,6 +934,240 @@ impl Endpoint {
             "claims": user.claims,
             "expiresAt": unix_now() + self.inner.session_ttl.as_secs(),
         })))
+    }
+
+    /// Whether the core founds a device account under this app's id when
+    /// this backend vouches for that namespace (`local_first_founding`), from
+    /// `GET /apps/<id>/backend/features`: `Some(true)`, `Some(false)` (a core
+    /// that says no, or one from before the route, which answers 404 and
+    /// founds a browser's device accounts under its endpoint only), or `None`
+    /// while the core can't be asked (unreachable, a 5xx, still starting).
+    /// Only answers are kept, as `createJazz` keeps them: a yes for good, a
+    /// no for a few minutes (the core may be upgraded); an unknown is asked
+    /// again next time, never taken for a no.
+    async fn core_founds_under_app_id(&self) -> Option<bool> {
+        let mut known = self.inner.founding.lock().await;
+        if let Some(supported) = still_known(*known, Instant::now()) {
+            return Some(supported);
+        }
+        let core = &self.inner.core;
+        let response = self
+            .inner
+            .http
+            .get(format!(
+                "{}/apps/{}/backend/features",
+                core.server.trim_end_matches('/'),
+                core.app_id
+            ))
+            .header("x-jazz-backend-secret", &core.backend_secret)
+            .send()
+            .await
+            .ok()?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.ok()?;
+        let supported = founds_under_app_id(status, &body)?;
+        *known = Some((supported, Instant::now()));
+        Some(supported)
+    }
+
+    /// What a browser asks before it founds a device account
+    /// (`GET <base>/apps/<id>/accounts/founding`, TS `localFirstFounding`):
+    /// the app id to found it under, when the core founds device accounts
+    /// under it on this backend's word, else `{}`, and the browser founds
+    /// under its endpoint as before. 503 while that isn't known, so the
+    /// browser asks again rather than found its first account under the
+    /// endpoint for good. The app id isn't secret: it names the app.
+    ///
+    /// POSTed a device key's proof as its plain-text body (signed by that
+    /// key for this app or one of this endpoint's URLs), also where that
+    /// key's account was founded, so a browser restoring the key (a backup,
+    /// another browser) opens that account: `founded` is `"app"`,
+    /// `"endpoint"` (one of this endpoint's own URLs), or `null` for a key
+    /// the core doesn't know. Only to the key's holder: a GET, a POST
+    /// without a valid proof, or an account founded anywhere else gets just
+    /// `{ "appId" }`.
+    ///
+    /// GET and a plain-text POST are requests a page on another origin
+    /// makes with no preflight, and every answer here is readable by any
+    /// origin (`Access-Control-Allow-Origin: *`): it carries no cookie, and
+    /// says nothing that isn't public but to the holder of the key a proof
+    /// names. As TS `withFoundingCors(localFirstFounding(..))`, which it
+    /// serves before any origin check.
+    async fn founding_route(&self, request: &Request) -> Response {
+        let mut response = self.founding_answer(request).await;
+        response
+            .headers
+            .push(("access-control-allow-origin".into(), "*".into()));
+        response
+    }
+
+    async fn founding_answer(&self, request: &Request) -> Response {
+        if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST") {
+            return Response::text(405, "method not allowed");
+        }
+        match self.core_founds_under_app_id().await {
+            None => {
+                let mut unavailable = Response::text(503, "core unavailable");
+                unavailable.headers.extend([
+                    ("cache-control".into(), "no-store".into()),
+                    ("retry-after".into(), "5".into()),
+                ]);
+                unavailable
+            }
+            Some(true) => {
+                let mut answer = json!({ "appId": self.inner.core.app_id.to_string() });
+                if let Some(founded) = self.restored_founding(request).await {
+                    answer["founded"] = founded;
+                }
+                Response::json(&answer)
+            }
+            Some(false) => Response::json(&json!({})),
+        }
+    }
+
+    /// Where the account of the key whose proof `request` POSTs as its body
+    /// was founded (TS `localFirstFounding`'s restore lookup): `"app"`,
+    /// `"endpoint"`, `null` for no account, or `None` (nothing said) for no
+    /// valid proof, an account founded elsewhere, or a core that can't say.
+    async fn restored_founding(&self, request: &Request) -> Option<Value> {
+        if request.method != "POST" {
+            return None;
+        }
+        // A proof is a few hundred bytes: a body that says it's longer isn't
+        // read (as TS).
+        let declared = request
+            .header_value("content-length")
+            .and_then(|length| length.trim().parse::<u64>().ok());
+        if declared.is_some_and(|length| length > MAX_FOUNDING_PROOF_BYTES as u64) {
+            return None;
+        }
+        let token = std::str::from_utf8(&request.body).ok()?.trim();
+        if token.is_empty() || token.len() > MAX_FOUNDING_PROOF_BYTES {
+            return None;
+        }
+        let claims = token_claims(token)?;
+        if claims.get("iss") != Some(&json!(DEVICE_ACCOUNT_ISSUER)) {
+            return None;
+        }
+        // Its signature, issuer and expiry, for this app or this endpoint.
+        let app = self.inner.core.app_id;
+        let endpoints = self.endpoint_audiences(request);
+        let subject = std::iter::once(app.to_string())
+            .chain(endpoints.iter().cloned())
+            .find_map(|audience| {
+                jazz::tools::identity::verify_jazz_self_signed_proof(token, &audience)
+                    .ok()
+                    .filter(|verified| verified.issuer == DEVICE_ACCOUNT_ISSUER)
+            })?
+            .user_id;
+        let body = match self
+            .admin(
+                "resolve",
+                json!({ "identity": { "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject } }),
+            )
+            .await
+        {
+            Ok(body) => body,
+            Err(Refused::Coded(404, code)) if code == "identity_not_assigned" => {
+                return Some(Value::Null);
+            }
+            Err(_) => return None,
+        };
+        let account: AccountId = serde_json::from_str::<Value>(&body)
+            .ok()?
+            .get("account")
+            .and_then(|account| serde_json::from_value(account.clone()).ok())?;
+        let under = |namespace: jazz::tools::AppId| {
+            jazz::account_registry::device_account_id(*namespace.uuid(), &subject) == account
+        };
+        if under(app) {
+            Some(json!("app"))
+        } else if endpoints
+            .iter()
+            .any(|endpoint| under(jazz::tools::AppId::from_text(endpoint)))
+        {
+            Some(json!("endpoint"))
+        } else {
+            // Any other account (another endpoint's): said as nothing.
+            None
+        }
+    }
+
+    /// The endpoint URLs a browser may have named this backend by, as its
+    /// client scope (TS `endpointAudiences`): the [`Endpoint::public_url`]s,
+    /// or else the request's `Host` with the base path, and its `Origin` when
+    /// that is the same host (a page served from this backend). A browser
+    /// can't forge `Host`, but a caller reaching the backend directly can:
+    /// production backends set `public_url`. `X-Forwarded-Host` is never
+    /// read.
+    fn endpoint_audiences(&self, request: &Request) -> Vec<String> {
+        if !self.inner.public_urls.is_empty() {
+            return self.inner.public_urls.clone();
+        }
+        let base = &self.inner.base_path;
+        let mut audiences = Vec::new();
+        let Some(host) = request
+            .header_value("host")
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+        else {
+            return audiences;
+        };
+        let scheme = match request
+            .header_value("x-forwarded-proto")
+            .and_then(|proto| proto.split(',').next())
+            .map(|proto| proto.trim().to_ascii_lowercase())
+        {
+            Some(proto) if proto == "https" => "https",
+            _ => "http",
+        };
+        let from_host = reqwest::Url::parse(&format!("{scheme}://{host}"))
+            .ok()
+            .filter(|url| url.path() == "/" && url.query().is_none());
+        if let (Some(origin), Some(from_host)) = (request.header_value("origin"), &from_host)
+            && let Ok(origin) = reqwest::Url::parse(origin.trim())
+            && matches!(origin.scheme(), "http" | "https")
+            && origin.host_str() == from_host.host_str()
+            && origin.port() == from_host.port()
+        {
+            audiences.push(format!("{}{base}", origin.origin().ascii_serialization()));
+        }
+        if let Some(from_host) = from_host {
+            let audience = format!("{}{base}", from_host.origin().ascii_serialization());
+            if !audiences.contains(&audience) {
+                audiences.push(audience);
+            }
+        }
+        audiences
+    }
+
+    /// What a device account's proof is for, from its `aud`: this app
+    /// (`Some(None)`), one of this endpoint's URLs (`Some(Some(url))`), or
+    /// neither (`None`). The core verifies the token itself, against the
+    /// audience the backend vouches for.
+    fn guest_audience(
+        &self,
+        request: &Request,
+        claims: &Map<String, Value>,
+    ) -> Option<Option<String>> {
+        // A proof names its audience as given or as its app id (a UUID
+        // derived from a URL), as `mint_jazz_self_signed_token` signs it.
+        let names = |expected: &str| {
+            let derived = jazz::tools::AppId::from_text(expected).to_string();
+            let is = |aud: &str| aud == expected || aud == derived;
+            match claims.get("aud") {
+                Some(Value::String(aud)) => is(aud),
+                Some(Value::Array(auds)) => auds.iter().filter_map(Value::as_str).any(is),
+                _ => false,
+            }
+        };
+        if names(&self.inner.core.app_id.to_string()) {
+            return Some(None);
+        }
+        self.endpoint_audiences(request)
+            .into_iter()
+            .find(|endpoint| names(endpoint))
+            .map(Some)
     }
 
     /// The core's public schema routes, which clients read unauthenticated.
@@ -1187,6 +1495,14 @@ impl Endpoint {
                     .await;
                 return Closed::policy("session missing");
             }
+            // A dropped link the client retries, not a refusal (TS throws
+            // here, which drops the socket).
+            Admission::Unavailable => {
+                return Closed {
+                    code: 1013,
+                    reason: "the core is unavailable; try again later".into(),
+                };
+            }
             Admission::Expired => {
                 let features = refused_client_features(incoming).await;
                 let _ = outgoing
@@ -1370,6 +1686,16 @@ impl Endpoint {
     /// clients repeat theirs there), a secret, or a request only a backend
     /// makes (`bootstrap_catalogue`, `local_first_audience`) refuses the
     /// socket. Every other field is dropped.
+    ///
+    /// A browser's device account signs its proof for the endpoint's URL
+    /// ([`Endpoint::endpoint_audiences`]): the backend vouches for that
+    /// audience to the core (`local_first_audience`). One founded under the
+    /// app id states it beside its token (`auth.local_first_founding`): it
+    /// must be this app's id, and the core must found under it on the
+    /// backend's word ([`Endpoint::core_founds_under_app_id`]); then the
+    /// backend states it as the prelude's `local_first_founding`. A
+    /// top-level copy is the backend's word, which a client never states:
+    /// dropped.
     async fn admit(&self, request: &Request, prelude: &[u8]) -> Result<Admission> {
         if prelude.len() > MAX_PRELUDE_BYTES {
             return Ok(Admission::Unverified);
@@ -1400,6 +1726,8 @@ impl Endpoint {
                     return Ok(Admission::Unverified);
                 }
                 "local_first_audience" if !value.is_null() => return Ok(Admission::Unverified),
+                // `local_first_founding` beside `auth` is dropped: only
+                // `auth`'s is read, and the backend states its own.
                 // Anything else (the client's `bundle`, `sub`, the renewal
                 // field) never reaches the core.
                 _ => {}
@@ -1418,24 +1746,64 @@ impl Endpoint {
             let Some(token) = auth.get("jwt_token").and_then(Value::as_str) else {
                 return Ok(Admission::Unverified);
             };
-            let claims = token_claims(token);
-            let local_first = claims
-                .as_ref()
-                .is_some_and(|claims| claims.get("iss") == Some(&json!(DEVICE_ACCOUNT_ISSUER)));
-            // The core verifies the token itself; the backend only checks
-            // it is for this app. Proofs for an endpoint URL are not
-            // supported yet.
-            let app = self.inner.core.app_id.to_string();
-            let for_this_app = claims
-                .as_ref()
-                .and_then(|claims| claims.get("aud"))
-                .is_some_and(|aud| match aud {
-                    Value::String(aud) => *aud == app,
-                    Value::Array(auds) => auds.iter().any(|aud| aud.as_str() == Some(&app)),
-                    _ => false,
-                });
-            if !local_first || !for_this_app || !self.accepts_device_account(request).await? {
+            let Some(claims) = token_claims(token)
+                .filter(|claims| claims.get("iss") == Some(&json!(DEVICE_ACCOUNT_ISSUER)))
+            else {
                 return Ok(Admission::Unverified);
+            };
+            // The core verifies the token itself; the backend checks it is
+            // for this app or this endpoint, and vouches for the endpoint.
+            let Some(endpoint) = self.guest_audience(request, &claims) else {
+                return Ok(Admission::Unverified);
+            };
+            if !self.accepts_device_account(request).await? {
+                return Ok(Admission::Unverified);
+            }
+            // A founding other than this app's id, or one a core that founds
+            // only under the endpoint would ignore (and then refuse the
+            // account for): refused here, by a reason the client can read.
+            let founding = match auth.get("local_first_founding") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(founding))
+                    if *founding == self.inner.core.app_id.to_string() =>
+                {
+                    match self.core_founds_under_app_id().await {
+                        Some(true) => Some(founding.clone()),
+                        Some(false) => return Ok(Admission::Unverified),
+                        None => return Ok(Admission::Unavailable),
+                    }
+                }
+                Some(_) => return Ok(Admission::Unverified),
+            };
+            // The account the key opens where it was founded: under the app
+            // id, or (an older browser's) under its endpoint.
+            let namespace = match (&endpoint, &founding) {
+                (Some(endpoint), None) => jazz::tools::AppId::from_text(endpoint),
+                _ => self.inner.core.app_id,
+            };
+            let account = jazz::account_registry::device_account_id(
+                *namespace.uuid(),
+                claims
+                    .get("sub")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            );
+            // A proof for the app id needs neither: the core founds it there.
+            let (audience, founding) = match endpoint {
+                Some(endpoint) => (Some(endpoint), founding),
+                None => (None, None),
+            };
+            if let Some(audience) = &audience {
+                forwarded.insert(
+                    "local_first_audience".into(),
+                    Value::String(audience.clone()),
+                );
+            }
+            if let Some(founding) = &founding {
+                forwarded.insert(
+                    "local_first_founding".into(),
+                    Value::String(founding.clone()),
+                );
             }
             forwarded.insert(
                 "auth".into(),
@@ -1444,7 +1812,12 @@ impl Endpoint {
             return Ok(Admission::Admitted {
                 prelude: self.pinned(forwarded),
                 who: Admitted::DeviceAccount,
-                auth: thin::SessionAuth::DeviceAccount(token.to_owned()),
+                auth: thin::SessionAuth::DeviceAccount(thin::RelayedDevice {
+                    token: token.to_owned(),
+                    account,
+                    audience,
+                    founding,
+                }),
                 until: now + self.inner.session_ttl,
             });
         }
@@ -1546,6 +1919,7 @@ enum Route {
     User,
     LinkChallenge,
     Link,
+    Founding,
     Socket,
     Public(String),
     NotYet(&'static str),
@@ -1592,6 +1966,49 @@ fn refusal_code(body: &str) -> String {
             .to_owned(),
         _ => body.trim().to_owned(),
     }
+}
+
+/// A core's earlier answer on founding under the app id, if it still holds
+/// at `now`: a yes for good, a no for [`FOUNDING_NO_TTL`].
+fn still_known(known: Option<(bool, Instant)>, now: Instant) -> Option<bool> {
+    let (supported, at) = known?;
+    (supported || now.saturating_duration_since(at) < FOUNDING_NO_TTL).then_some(supported)
+}
+
+/// A core's answer to `GET /apps/<id>/backend/features`, on founding device
+/// accounts under the app id: a 200 names it (`localFirstFounding: true`)
+/// or not, a 404 is a core from before the route (no); anything else, or
+/// a body that isn't JSON, is no answer.
+fn founds_under_app_id(status: u16, body: &[u8]) -> Option<bool> {
+    match status {
+        404 => Some(false),
+        200 => {
+            let features: Value = serde_json::from_slice(body).ok()?;
+            Some(features.get("localFirstFounding") == Some(&Value::Bool(true)))
+        }
+        _ => None,
+    }
+}
+
+/// The form a browser scopes itself by for an endpoint URL (TS
+/// `endpointScope`): its origin and path, without a trailing `/`, with
+/// `ws(s)` read as `http(s)`. `None` for anything but an absolute
+/// `http(s)`/`ws(s)` URL.
+fn endpoint_scope(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "http",
+        "https" | "wss" => "https",
+        _ => return None,
+    };
+    let parsed = reqwest::Url::parse(&format!("{scheme}://{rest}")).ok()?;
+    parsed.host_str()?;
+    Some(format!(
+        "{}{}",
+        parsed.origin().ascii_serialization(),
+        parsed.path().trim_end_matches('/')
+    ))
 }
 
 fn identity(user_id: &str) -> Value {
@@ -1833,5 +2250,63 @@ mod tests {
         let bare = request.without_credentials();
         assert_eq!(bare.bearer(), None);
         assert_eq!(bare.cookie("session"), None);
+    }
+
+    /// The core's answer on founding under the app id is kept as
+    /// `createJazz` keeps it: a yes for good, a no for five minutes, and
+    /// no answer (a 5xx, an unreadable body) never.
+    #[test]
+    fn keeps_only_real_answers_on_founding_under_the_app_id() {
+        assert_eq!(
+            founds_under_app_id(200, br#"{"localFirstFounding":true}"#),
+            Some(true)
+        );
+        assert_eq!(
+            founds_under_app_id(200, br#"{"localFirstFounding":false}"#),
+            Some(false)
+        );
+        assert_eq!(founds_under_app_id(200, b"{}"), Some(false));
+        assert_eq!(founds_under_app_id(404, b"Not found"), Some(false));
+        for unknown in [500, 502, 503, 401] {
+            assert_eq!(founds_under_app_id(unknown, b"{}"), None, "{unknown}");
+        }
+        assert_eq!(founds_under_app_id(200, b"<html>"), None);
+
+        let at = Instant::now();
+        assert_eq!(still_known(None, at), None);
+        let years = Duration::from_secs(10 * 365 * 24 * 3600);
+        assert_eq!(still_known(Some((true, at)), at + years), Some(true));
+        assert_eq!(
+            still_known(
+                Some((false, at)),
+                at + FOUNDING_NO_TTL - Duration::from_secs(1)
+            ),
+            Some(false)
+        );
+        assert_eq!(still_known(Some((false, at)), at + FOUNDING_NO_TTL), None);
+    }
+
+    /// A browser scopes itself by its endpoint's origin and path, without a
+    /// trailing slash, `ws(s)` read as `http(s)` (TS `endpointScope`).
+    #[test]
+    fn scopes_endpoint_urls_as_a_browser_does() {
+        for (url, scope) in [
+            (
+                "https://App.Example.com/jazz/",
+                "https://app.example.com/jazz",
+            ),
+            (
+                "https://app.example.com:443/jazz",
+                "https://app.example.com/jazz",
+            ),
+            ("http://localhost:3000/jazz", "http://localhost:3000/jazz"),
+            ("wss://app.example.com/jazz", "https://app.example.com/jazz"),
+            ("ws://127.0.0.1:4000", "http://127.0.0.1:4000"),
+        ] {
+            assert_eq!(endpoint_scope(url).as_deref(), Some(scope), "{url}");
+        }
+        for bad in ["/jazz", "app.example.com/jazz", "ftp://app.example.com", ""] {
+            assert_eq!(endpoint_scope(bad), None, "{bad}");
+        }
     }
 }

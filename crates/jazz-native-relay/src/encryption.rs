@@ -35,8 +35,12 @@ impl ForegroundEncryption {
         owner: &AccountSessionOwner,
         add_creator_as_member: bool,
     ) -> Result<Self, Status> {
+        // The account's encryption domain: the app id it was founded under
+        // (its app's real id, which Node and other clients use), else its
+        // client's scope.
+        let domain = owner.founding.as_deref().unwrap_or(&owner.app_id);
         let (current, declarations) =
-            host::bound_declarations(bindings.as_bytes(), &owner.app_id, &owner.environment, true)
+            host::bound_declarations(bindings.as_bytes(), domain, &owner.environment, true)
                 .map_err(|_| Status::LifecycleFailure)?;
         let bytes = serde_json::to_vec(schema).map_err(|_| Status::LifecycleFailure)?;
         let delivered = jazz::tools::deployment::artifact::schema_hash(&bytes)

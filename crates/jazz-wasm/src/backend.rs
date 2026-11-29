@@ -135,9 +135,15 @@ impl WasmDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> Result<(), JsValue> {
         self.binding()?
-            .admit_device_account_session(&token, &app_id, &claimed_author)
+            .admit_founded_device_account_session(
+                &token,
+                &app_id,
+                founding.as_deref(),
+                &claimed_author,
+            )
             .map_err(host_error)
     }
 

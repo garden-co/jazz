@@ -981,8 +981,13 @@ enum Hooks<'a> {
 pub struct EncryptionProof {
     pub token: String,
     pub claimed_author: String,
-    /// The session proof names its app. A device open always uses its runtime's app.
+    /// The audience the token is signed for. A session proof names its app;
+    /// a device open without one uses its runtime's app.
     pub app_id: Option<String>,
+    /// The namespace the device account was founded in, when it is not the
+    /// audience (a browser founds under its app's id and signs for its
+    /// endpoint).
+    pub founding: Option<String>,
 }
 
 /// The end-to-end encryption runtime of an app, built over the private store
@@ -2137,7 +2142,8 @@ impl NapiDb {
     ) -> napi::Result<Self> {
         let how = proof.map_or(OpenAs::Untrusted, |proof| OpenAs::SelfSigned {
             token: &proof.token,
-            app_id: &runtime.builder.app_id,
+            app_id: proof.app_id.as_deref().unwrap_or(&runtime.builder.app_id),
+            founding: proof.founding.as_deref(),
             claimed_author: &proof.claimed_author,
         });
         Self::open_with(schema, config, path, how, Some(Hooks::Client(runtime)))
@@ -2382,10 +2388,16 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> js::Result<()> {
         Ok(self
             .binding()?
-            .admit_device_account_session(&token, &app_id, &claimed_author)
+            .admit_founded_device_account_session(
+                &token,
+                &app_id,
+                founding.as_deref(),
+                &claimed_author,
+            )
             .map_err(host_error)?)
     }
 
@@ -2757,6 +2769,7 @@ impl NapiDb {
                     .app_id
                     .as_deref()
                     .ok_or_else(|| napi::Error::from_reason("missing proof appId"))?,
+                founding: proof.founding.as_deref(),
                 claimed_author: &proof.claimed_author,
             },
             None => OpenAs::Untrusted,
@@ -2817,10 +2830,12 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
         };
         Ok(Self::open_as(&schema, &config, None, how)?)
@@ -2865,10 +2880,12 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
         };
         Ok(Self::open_as(&schema, &config, Some(&data_path), how)?)
