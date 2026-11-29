@@ -29,16 +29,29 @@ export function localFirstAccountId(appId: string, subject: string): string {
   return uuidV5(accountAppId(appId), `jazz-account-founder-v1\0${subject}`);
 }
 
-/** Hosts provide the existing Rust-backed synchronous token minting function. */
+/**
+ * Hosts provide the existing Rust-backed synchronous token minting function.
+ *
+ * `appId` is what the account's tokens are for (their audience: a browser's
+ * endpoint scope, or an app id). `founding`, where given, names the app id
+ * a root's account is founded under instead of `appId` (see
+ * `localFirstFoundingOf`): `of` the one a root was founded under (undefined:
+ * `appId`), and `create` the one a new root founds under, which it records.
+ */
 export function localFirstFactory(options: {
   appId: string;
   /** `fresh`: sign a new token, even where a cached one would do. */
   mintToken(secret: string, audience: string, request?: { fresh?: boolean }): string;
+  // (`getToken({ audience })` signs for another audience, uncached.)
   retainSecret(secret: string): void | Promise<void>;
   generateSecret?(): string;
   isSecretRetained?(secret: string): Promise<boolean>;
+  founding?: {
+    of(secret: string): string | undefined;
+    create(secret: string): string | undefined;
+  };
 }): LocalFirstAccountFactory {
-  const restore = (secret: string) => {
+  const restore = (secret: string, founding = options.founding?.of(secret)) => {
     parseAuthSecret(secret);
     const token = options.mintToken(secret, options.appId);
     const payload = parseJwtPayload(token);
@@ -50,20 +63,27 @@ export function localFirstFactory(options: {
     // finishes, but no context can use its key before durable retention.
     // Observe rejection immediately even if the app never opens a context.
     void retained.catch(() => {});
-    const getToken = async (request?: { fresh?: boolean }) => {
+    const getToken = async (request?: { fresh?: boolean; audience?: string }) => {
       await retained.catch(async (failure) => {
         // An explicit host persistence retry may have retained this exact root.
         // Checking durability never changes selection or invents another handle.
         if (!(await options.isSecretRetained?.(secret))) throw failure;
       });
-      return options.mintToken(secret, options.appId, request);
+      return options.mintToken(secret, request?.audience ?? options.appId, request);
     };
     return {
       secret,
-      accountId: localFirstAccountId(options.appId, payload.sub),
+      accountId: localFirstAccountId(founding ?? options.appId, payload.sub),
       identity: { issuer: payload.iss, subject: payload.sub },
       auth: { getToken },
+      ...(founding !== undefined ? { founding } : {}),
     };
   };
-  return { create: () => restore((options.generateSecret ?? generateAuthSecret)()), restore };
+  return {
+    create: () => {
+      const secret = (options.generateSecret ?? generateAuthSecret)();
+      return restore(secret, options.founding?.create(secret));
+    },
+    restore: (secret) => restore(secret),
+  };
 }

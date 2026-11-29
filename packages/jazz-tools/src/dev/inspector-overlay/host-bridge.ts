@@ -65,6 +65,7 @@ function buildOverlayDbConfig(
     appId: clientScope(config),
     accountId: config.accountId,
     accountRegistryAuthority: config.accountRegistryAuthority,
+    ...(config.localFirstFounding ? { localFirstFounding: config.localFirstFounding } : {}),
     serverUrl: config.serverUrl,
     env: config.env,
     jwtToken: config.jwtToken,

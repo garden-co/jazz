@@ -176,6 +176,13 @@ export interface InspectWhoami {
    * client given an explicit `scope` names the app by that scope instead.
    */
   clientAppId: string;
+  /**
+   * The app id this app's browsers found new device accounts under and use
+   * as their end-to-end encryption domain, which they learn from the
+   * backend; null where the core can't found them under it (browsers then
+   * use their endpoint URL). A device account founded before keeps its own.
+   */
+  browserFoundingAppId?: string | null;
   by: string;
   via: InspectVia;
   write: boolean;

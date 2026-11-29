@@ -62,7 +62,12 @@ import {
 } from "./replica-ledger.js";
 import { refuseInvalidSessionConfig } from "./config-options.js";
 import { warnWindowJazzConflict } from "../runtime/page-handle.js";
-import { accountForgotten, storedKeepsDeviceAccount } from "../accounts/persistence.js";
+import {
+  accountForgotten,
+  deviceFoundingApp,
+  storedKeepsDeviceAccount,
+} from "../accounts/persistence.js";
+import { declaresEncryption } from "../encryption/plain-schema.js";
 import { rememberBackendUser } from "../accounts/enrollment.js";
 import { deviceAccountStoreMissing } from "../accounts/process-store.js";
 import { setNewerBuildHandler, type NewerBuildHandler } from "../runtime/newer-build-reload.js";
@@ -309,8 +314,13 @@ export async function openBrowserSessionCore(
   const accounts = await createAccountManagerWithMinter(
     { ...config, serverUrl },
     mintLocalFirstTokenInJs,
-    // A shared device: never reopen the last user before the backend answers.
-    { rememberBackendUser: !clearOnSignOut },
+    {
+      // A shared device: never reopen the last user before the backend answers.
+      rememberBackendUser: !clearOnSignOut,
+      // An app that encrypts founds its first device account under the app id
+      // its backend names (its encryption domain), so it waits to be online once.
+      encrypts: !!rest.encryption && declaresEncryption(rest.encryption.app),
+    },
   );
   const registry = clientRegistryUrl({ ...config, serverUrl });
   const upgrades = localFirstMemory(registry);
@@ -339,12 +349,18 @@ export async function openBrowserSessionCore(
     // Only once the store is gone: a tab that still holds it keeps its keys.
     if (clientConfig.encryption) {
       const { wipeEncryptionKeys } = await import("../encryption/wipe-keys.js");
-      await wipeEncryptionKeys({
-        store: clientConfig.encryption.store,
-        appId: clientScope(clientConfig),
-        environment: clientConfig.env ?? "dev",
-        accountId: account,
-      });
+      // Under the domain the account's keys are kept in: the app id its
+      // device account was founded under (or a backend user's, learned the
+      // same way), else the client scope. Both, as an account id is unique.
+      const founding = deviceFoundingApp(accounts);
+      for (const appId of new Set([clientScope(clientConfig), ...(founding ? [founding] : [])])) {
+        await wipeEncryptionKeys({
+          store: clientConfig.encryption.store,
+          appId,
+          environment: clientConfig.env ?? "dev",
+          accountId: account,
+        });
+      }
     }
     return "deleted" as const;
   };
