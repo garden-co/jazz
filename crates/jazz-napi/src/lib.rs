@@ -1081,8 +1081,7 @@ impl EncryptionRuntime {
     /// The store requests queued since the last call, each a JSON text.
     #[napi(js_name = "takeStoreRequests")]
     pub fn take_store_requests(&self, env: &Env) -> napi::Result<Vec<String>> {
-        let requests = self.builder.take_requests();
-        self.builder.drive(settle_promises);
+        let requests = self.take_requests_driven();
         self.hold_loop_for_store(env)?;
         Ok(requests)
     }
@@ -1097,14 +1096,27 @@ impl EncryptionRuntime {
         ok: bool,
         payload: String,
     ) -> napi::Result<bool> {
-        let accepted = self.builder.reply(&id, ok, &payload);
-        self.builder.drive(settle_promises);
+        let accepted = self.reply_driven(&id, ok, &payload);
         self.hold_loop_for_store(env)?;
         Ok(accepted)
     }
 }
 
 impl EncryptionRuntime {
+    /// `takeStoreRequests` without the event loop: what Rust tests call.
+    fn take_requests_driven(&self) -> Vec<String> {
+        let requests = self.builder.take_requests();
+        self.builder.drive(settle_promises);
+        requests
+    }
+
+    /// `replyStore` without the event loop: what Rust tests call.
+    fn reply_driven(&self, id: &str, ok: bool, payload: &str) -> bool {
+        let accepted = self.builder.reply(id, ok, payload);
+        self.builder.drive(settle_promises);
+        accepted
+    }
+
     /// Refs the store wake while the runtime waits for the store's answer,
     /// and unrefs it otherwise. The runtime asks for its next request through
     /// the wake, often from inside `replyStore`, and Node delivers that call
@@ -4042,7 +4054,7 @@ mod encryption_tests {
         let mut context = Context::from_waker(Waker::noop());
         let mut silent = runtime.builder.start_build().ok().unwrap();
         assert!(silent.as_mut().poll(&mut context).is_pending());
-        assert!(!runtime.take_store_requests().is_empty());
+        assert!(!runtime.take_requests_driven().is_empty());
         assert_eq!(
             runtime.builder.start_build().err(),
             Some(encryption::STILL_BUILDING)
@@ -4091,9 +4103,9 @@ mod encryption_tests {
                 .unwrap()
                 .to_owned()
         };
-        let requests = runtime.take_store_requests();
+        let requests = runtime.take_requests_driven();
         assert_eq!(requests.len(), 1);
-        assert!(runtime.reply_store(id(&requests[0]), false, "store unavailable".into()));
+        assert!(runtime.reply_driven(&id(&requests[0]), false, "store unavailable"));
         let Poll::Ready(Err(failure)) = failed.as_mut().poll(&mut context) else {
             panic!("readiness should report the failed store request");
         };
@@ -4109,13 +4121,13 @@ mod encryption_tests {
                 result.expect("the recovered store builds the runtime");
                 break;
             }
-            let requests = runtime.take_store_requests();
+            let requests = runtime.take_requests_driven();
             assert!(!requests.is_empty());
             for request in requests {
                 let request_id = id(&request);
                 let (ok, payload) = block_on(store(request));
                 assert!(ok, "{payload}");
-                assert!(runtime.reply_store(request_id, ok, payload));
+                assert!(runtime.reply_driven(&request_id, ok, &payload));
             }
         }
         assert!(runtime.builder.build_future().is_none(), "build completed");
