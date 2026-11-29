@@ -134,11 +134,16 @@ fn error(message: impl AsRef<str>) -> JsValue {
     js_sys::Error::new(message.as_ref()).into()
 }
 
+/// A self-signed proof as JavaScript passes it: `{ token, claimedAuthor,
+/// appId?, founding? }`. `appId` is the audience the token is signed for,
+/// when it is not the app the open is for (a browser signs for its endpoint
+/// and encrypts under its app's id); `founding` the namespace its device
+/// account was founded in, when that is not the audience.
 pub(crate) struct SessionProof {
     token: Option<String>,
     author: Option<String>,
-    #[cfg(all(target_arch = "wasm32", feature = "backend"))]
     app_id: Option<String>,
+    founding: Option<String>,
 }
 
 impl SessionProof {
@@ -151,16 +156,19 @@ impl SessionProof {
         Self {
             token: field("token"),
             author: field("claimedAuthor"),
-            #[cfg(all(target_arch = "wasm32", feature = "backend"))]
             app_id: field("appId"),
+            founding: field("founding"),
         }
     }
 
+    /// The open this proof asks for, for an open of `app_id`: verified
+    /// against the proof's own `appId` where it names one.
     pub(crate) fn for_app<'a>(&'a self, app_id: &'a str) -> OpenAs<'a> {
         match (&self.token, &self.author) {
             (Some(token), Some(claimed_author)) => OpenAs::SelfSigned {
                 token,
-                app_id,
+                app_id: self.app_id.as_deref().unwrap_or(app_id),
+                founding: self.founding.as_deref(),
                 claimed_author,
             },
             _ => OpenAs::Untrusted,

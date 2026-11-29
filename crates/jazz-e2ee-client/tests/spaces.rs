@@ -5898,21 +5898,18 @@ fn concurrent_reads_do_not_disturb_a_repair() {
 }
 
 // ---------------------------------------------------------------------------
-// REPRO (beta.6 investigation): a browser client builds its E2EE runtime with
-// `appId = clientScope(config)` = the endpoint URL, which becomes
-// `AppId::from_name(endpoint)`; Node passes the real app id. Do the two
-// interoperate in one space?
+// One app's clients share one E2EE domain. A browser builds its encryption
+// runtime with the app id its backend tells it, as Node and native clients
+// do; it once used its endpoint URL (`AppId::from_text(endpoint)`), a domain
+// no other client of the app shares, and nothing it encrypted reached them,
+// nor theirs it, with no error on either side.
 // ---------------------------------------------------------------------------
 
-const REPRO_ENDPOINT: &str = "https://app.example.com/jazz";
-
-fn repro_browser_app() -> jazz::app_id::AppId {
-    jazz::app_id::AppId::from_text(REPRO_ENDPOINT)
-}
+const BROWSER_ENDPOINT: &str = "https://app.example.com/jazz";
 
 /// A device on `app`'s E2EE domain. A device account (`secret`) is founded in
-/// `app`'s namespace, as the browser (endpoint) or Node (app id) founds it.
-fn repro_device(
+/// `app`'s namespace, as its client founds it.
+fn domain_device(
     server: &Db,
     app: jazz::app_id::AppId,
     who: Option<AuthorSubject>,
@@ -5925,7 +5922,9 @@ fn repro_device(
     let secret = secret_seed.map(|seed| RecoverySecret::from_bytes([seed; 32]));
     let who = match (&secret, who) {
         (Some(secret), _) => {
-            let subject = DeviceAccountIdentity::from_secret(secret).unwrap().subject();
+            let subject = DeviceAccountIdentity::from_secret(secret)
+                .unwrap()
+                .subject();
             AuthorSubject::reserved(jazz::identity::DEVICE_ACCOUNT_ISSUER, &subject)
                 .unwrap()
                 .with_account(jazz::account_registry::device_account_id(
@@ -5957,13 +5956,22 @@ fn repro_device(
     }
 }
 
-fn repro_cross_read(label: &str, writer: &Device, reader: &Device, server: &Db) -> String {
-    let writer_seen = reports_of(writer);
+/// What a reader got of a note a writer encrypted in a space it made and
+/// added both to: the keys the writer's delivery pass delivered to the
+/// space, the reader's key state, and whether it read the plaintext.
+#[derive(Debug)]
+struct CrossRead {
+    delivered: Result<usize, ClientError>,
+    acquired: Result<SpaceKeyState, ClientError>,
+    readable: bool,
+}
+
+fn cross_read(label: &str, writer: &Device, reader: &Device, server: &Db) -> CrossRead {
     let space = project(&writer.db, &format!("{label}-space"));
     pump(server, &writer.db);
     add_member(server, writer, space, &writer.id());
     add_member(server, writer, space, &reader.id());
-    let wrote = write_note(server, writer, space, SECRET);
+    write_note(server, writer, space, SECRET).expect("the writer encrypts its note");
     pump(server, &writer.db);
     let _ = drive(server, &[&writer.db], writer.client.reconcile(&writer.db));
     pump(server, &reader.db);
@@ -5973,55 +5981,105 @@ fn repro_cross_read(label: &str, writer: &Device, reader: &Device, server: &Db) 
         deliver_for(&writer.client, &writer.db, &space_address(writer, space)),
     );
     pump(server, &reader.db);
-    let seen = reports_of(reader);
     reader.follow_notes(server);
     pump(server, &reader.db);
     let acquired = reader.acquire(server, &space_address(reader, space));
-    let rows = read_notes(server, reader, space);
-    let readable = rows
-        .as_ref()
-        .map(|rows| rows.iter().any(|row| row.cell("body") == Some(text(SECRET))))
+    let readable = read_notes(server, reader, space)
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.cell("body") == Some(text(SECRET)))
+        })
         .unwrap_or(false);
-    let own = read_notes(server, writer, space)
-        .map(|rows| rows.iter().any(|row| row.cell("body") == Some(text(SECRET))))
+    let writes_own = read_notes(server, writer, space)
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.cell("body") == Some(text(SECRET)))
+        })
         .unwrap_or(false);
-    let writer_reports: Vec<String> = writer_seen.borrow().iter().map(|r| format!("{r:?}")).collect();
-    eprintln!("REPRO {label}: writer_reports={writer_reports:?}");
-    let reports: Vec<String> = seen.borrow().iter().map(|r| format!("{r:?}")).collect();
-    let line = format!(
-        "REPRO {label}: write={:?} delivered={delivered:?} writer_reads_own={own} acquire={acquired:?} reader_reads_plaintext={readable} rows={:?} reports={reports:?}",
-        wrote.as_ref().map(|_| ()),
-        rows.as_ref().map(|r| r.len()),
+    assert!(writes_own, "{label}: the writer reads its own note");
+    CrossRead {
+        delivered,
+        acquired,
+        readable,
+    }
+}
+
+fn assert_shared(label: &str, read: &CrossRead) {
+    assert!(
+        matches!(read.delivered, Ok(n) if n >= 1)
+            && matches!(read.acquired, Ok(SpaceKeyState::Held))
+            && read.readable,
+        "{label}: the reader gets the key and reads the note: {read:?}"
     );
-    eprintln!("{line}");
-    line
 }
 
-fn repro_pair(label: &str, browser_secret: Option<u8>, node_secret: Option<u8>) {
+/// A "browser" and a "Node" client of one app, each on `browser_app` and the
+/// app's id, with device accounts when given secrets, read each other's
+/// notes both ways (`shared`), or neither way.
+fn browser_and_node(
+    browser_app: jazz::app_id::AppId,
+    browser_secret: Option<u8>,
+    node_secret: Option<u8>,
+    shared: bool,
+) {
     let server = secure_authority_with(&EncryptionSettings::default(), None);
-    let real = app_id();
-    let browser = repro_device(&server, repro_browser_app(), Some(account(0xbb)), browser_secret, 11);
-    let node = repro_device(&server, real, Some(account(0xdd)), node_secret, 12);
-    let b = drive(&server, &[&browser.db], browser.client.ensure_account(&browser.db));
-    let n = drive(&server, &[&node.db], node.client.ensure_account(&node.db));
-    eprintln!("REPRO {label}: ensure_account browser={b:?} node={n:?}");
-    // Each side replays the other's account ledger when it needs its keys:
-    // a delivery to the other (writer adds reader) and a read of it.
-    repro_cross_read(&format!("{label} node->browser"), &node, &browser, &server);
-    repro_cross_read(&format!("{label} browser->node"), &browser, &node, &server);
-    // Control: same domain both sides.
-    let peer = repro_device(&server, real, Some(account(0xee)), None, 13);
-    let p = drive(&server, &[&peer.db], peer.client.ensure_account(&peer.db));
-    eprintln!("REPRO {label}: control ensure_account={p:?}");
-    repro_cross_read(&format!("{label} control node->node"), &node, &peer, &server);
+    let browser = domain_device(
+        &server,
+        browser_app,
+        Some(account(0xbb)),
+        browser_secret,
+        11,
+    );
+    let node = domain_device(&server, app_id(), Some(account(0xdd)), node_secret, 12);
+    drive(
+        &server,
+        &[&browser.db],
+        browser.client.ensure_account(&browser.db),
+    )
+    .expect("the browser's account");
+    drive(&server, &[&node.db], node.client.ensure_account(&node.db)).expect("the node account");
+    for (label, writer, reader) in [
+        ("node->browser", &node, &browser),
+        ("browser->node", &browser, &node),
+    ] {
+        let read = cross_read(label, writer, reader, &server);
+        if shared {
+            assert_shared(label, &read);
+        } else {
+            assert!(
+                matches!(read.delivered, Ok(0)) && !read.readable,
+                "{label}: another domain's member gets nothing: {read:?}"
+            );
+        }
+    }
 }
 
 #[test]
-fn repro_cross_domain_app_accounts() {
-    within(|| repro_pair("app-accounts", None, None));
+fn a_browser_on_the_app_id_shares_spaces_with_a_node_client() {
+    within(|| browser_and_node(app_id(), None, None, true));
 }
 
 #[test]
-fn repro_cross_domain_device_accounts() {
-    within(|| repro_pair("device-accounts", Some(0x51), Some(0x52)));
+fn a_browser_device_account_on_the_app_id_shares_spaces_with_a_node_device_account() {
+    within(|| browser_and_node(app_id(), Some(0x51), Some(0x52), true));
+}
+
+/// Why the browser's domain is the app id: an endpoint domain shares nothing
+/// with the app's other clients, and says so nowhere.
+#[test]
+fn a_client_on_its_endpoint_domain_shares_nothing_with_the_app_id_domain() {
+    within(|| {
+        browser_and_node(
+            jazz::app_id::AppId::from_text(BROWSER_ENDPOINT),
+            None,
+            None,
+            false,
+        );
+        browser_and_node(
+            jazz::app_id::AppId::from_text(BROWSER_ENDPOINT),
+            Some(0x53),
+            Some(0x54),
+            false,
+        );
+    });
 }

@@ -6,6 +6,13 @@ pub struct AuthConfig {
     pub admin_secret: Option<String>,
     #[serde(default, with = "auth_backend_session_serde")]
     pub backend_session: Option<serde_json::Value>,
+    /// The app id a browser's device account was founded under, when its
+    /// proof (`jwt_token`) is signed for the endpoint instead. Not a
+    /// credential: the app's backend checks it is its own app id and states
+    /// it to the core as the prelude's `local_first_founding`; a core reads
+    /// only that.
+    #[serde(default)]
+    pub local_first_founding: Option<String>,
 }
 
 mod auth_backend_session_serde {
@@ -57,6 +64,7 @@ impl std::fmt::Debug for AuthConfig {
                 "backend_session",
                 &self.backend_session.as_ref().map(|_| "<redacted>"),
             )
+            .field("local_first_founding", &self.local_first_founding)
             .finish()
     }
 }

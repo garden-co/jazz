@@ -1165,6 +1165,9 @@ impl JazzClient {
                     backend_secret: context.backend_secret.clone(),
                     admin_secret: context.admin_secret.clone(),
                     backend_session: stated_session(&context, authorization.is_some())?,
+                    // A native client signs its proof for the app id it
+                    // founds under.
+                    local_first_founding: None,
                 },
                 authorization: authorization.clone(),
             })
