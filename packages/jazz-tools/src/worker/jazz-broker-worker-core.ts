@@ -1304,7 +1304,7 @@ async function initialize(context: RuntimeContext): Promise<void> {
             proof.appId,
             proof.claimedAuthor,
             options.dbName,
-            proof.founding,
+            ...(proof.founding === undefined ? [] : [proof.founding]),
           )
         : await wasmModule.WasmDb.openBrowser(context.pageStore, schema, config, options.dbName);
     const runtime = NativeRuntimeAdapter.fromDb(

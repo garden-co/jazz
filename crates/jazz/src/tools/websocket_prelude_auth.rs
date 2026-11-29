@@ -10,7 +10,8 @@ pub struct AuthConfig {
     /// proof (`jwt_token`) is signed for the endpoint instead. Not a
     /// credential: the app's backend checks it is its own app id and states
     /// it to the core as the prelude's `local_first_founding`; a core reads
-    /// only that.
+    /// only that. Left out of the JSON when unset, so every other prelude
+    /// is byte for byte what it was (`AuthConfig` is only ever JSON).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_first_founding: Option<String>,
     /// The endpoint URL a device account's proof (`jwt_token`) is signed
