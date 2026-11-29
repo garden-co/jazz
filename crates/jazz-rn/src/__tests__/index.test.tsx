@@ -134,6 +134,11 @@ it("rejects an installed native build with an incompatible ABI before executing 
   await expect(relay.executeNativeRelayCommand("AA==")).rejects.toThrow(
     `Jazz native relay ABI ${NATIVE_RELAY_ABI_V1 + 1} is incompatible with JavaScript ABI ${NATIVE_RELAY_ABI_V1}..=${NATIVE_RELAY_ABI_V1}; install a matching native development or release build.`,
   );
+  await expect(relay.executeNativeRelayCommand("AA==")).rejects.toMatchObject({
+    name: "NativeRelayAbiMismatchError",
+    code: "native-relay-abi-mismatch",
+    nativeAbi: NATIVE_RELAY_ABI_V1 + 1,
+  });
   expect(nativeRelay.execute).not.toHaveBeenCalled();
 });
 

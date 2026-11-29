@@ -40,6 +40,8 @@ const MEMBERS: { [name: string]: readonly string[] | true } = {
   readable: true,
   start: true,
   stop: true,
+  authRefused: true,
+  authRestored: true,
   onReport: true,
   onUnreadable: true,
   onChallenge: true,
@@ -60,8 +62,12 @@ const isMember = (path: readonly string[]): boolean => {
 
 /** Calls that return a value at once, not a promise. */
 const SYNCHRONOUS = new Set(["recovery.create", "members.add"]);
-/** The runtime's own lifecycle: nothing to wait for on a thin client. */
-const LIFECYCLE = new Set(["start", "stop"]);
+/**
+ * The runtime's own lifecycle, and what its link reports of the server's
+ * refusals: nothing to wait for on a thin client, whose real handle (once
+ * there) hears of them from its own runtime.
+ */
+const LIFECYCLE = new Set(["start", "stop", "authRefused", "authRestored"]);
 
 export function pendingEncryption(host: PendingEncryptionHost): Encryption {
   const at = (path: readonly string[]): unknown =>

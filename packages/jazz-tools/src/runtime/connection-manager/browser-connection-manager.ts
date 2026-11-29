@@ -1027,6 +1027,9 @@ export class BrowserConnectionManager extends ConnectionManager {
 function runtimeAuth(config: DbForConnection["config"]): Record<string, unknown> {
   return {
     jwt_token: config.jwtToken ?? null,
+    ...(config.jwtToken && config.localFirstFounding
+      ? { local_first_founding: config.localFirstFounding }
+      : {}),
     ...(config.adminSecret ? { admin_secret: config.adminSecret } : {}),
     ...(config.cookieSession ? { backend_session: config.cookieSession } : {}),
   };
