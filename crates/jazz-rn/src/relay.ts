@@ -342,9 +342,11 @@ function foregroundRuntimeInstallationError(): Error {
  * The app's native build links a Jazz relay of another ABI than this
  * JavaScript bundle speaks: a JS bundle and a native build from different
  * Jazz versions (an OTA update over an older binary, a stale dev build).
- * `code` is stable; the message names both versions.
+ * `code` is stable and is what hosts match (jazz-tools turns it into its
+ * public `NativeRelayVersionMismatchError`); the message names both
+ * versions. Not exported: the relay module's surface stays exact.
  */
-export class NativeRelayAbiMismatchError extends Error {
+class NativeRelayAbiMismatchError extends Error {
   readonly code = "native-relay-abi-mismatch" as const;
   constructor(
     readonly nativeAbi: number,
