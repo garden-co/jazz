@@ -992,7 +992,13 @@ pub struct EncryptionProof {
 #[napi]
 pub struct EncryptionRuntime {
     builder: encryption::RuntimeBuilder,
+    /// The store wake JavaScript set, if any. It is weak, so an idle runtime
+    /// lets Node exit, and holds the event loop only while the runtime waits
+    /// for the store to answer (see [`EncryptionRuntime::hold_loop_for_store`]).
+    store_wake: RefCell<Option<Rc<RefCell<StoreWakeCallback>>>>,
 }
+
+type StoreWakeCallback = ThreadsafeFunction<String, (), String, napi::Status, false, true>;
 
 #[napi]
 impl EncryptionRuntime {
@@ -1016,6 +1022,7 @@ impl EncryptionRuntime {
                 device_account_secret,
             )
             .map_err(napi::Error::from_reason)?,
+            store_wake: RefCell::default(),
         })
     }
 
@@ -1032,12 +1039,18 @@ impl EncryptionRuntime {
             .builder
             .start_build()
             .map_err(napi::Error::from_reason)?;
-        Ok(json_promise(env, future)?)
+        let promise = json_promise(env, future)?;
+        self.hold_loop_for_store(env)?;
+        Ok(promise)
     }
 
     /// Subscribe to new store requests and deadlines while serving the store.
     #[napi(js_name = "setStoreWake")]
-    pub fn set_store_wake(&self, callback: Option<Function<'_, String, ()>>) -> napi::Result<()> {
+    pub fn set_store_wake(
+        &self,
+        env: &Env,
+        callback: Option<Function<'_, String, ()>>,
+    ) -> napi::Result<()> {
         let callback = callback
             .map(|callback| {
                 callback
@@ -1045,31 +1058,72 @@ impl EncryptionRuntime {
                     .callee_handled::<false>()
                     .weak::<true>()
                     .build()
+                    .map(|callback| Rc::new(RefCell::new(callback)))
             })
             .transpose()?;
+        // The previous wake, if any, is released here and holds nothing.
+        self.store_wake.replace(callback.clone());
         self.builder.set_store_wake(callback.map(|callback| {
             Box::new(move |wake: jazz_e2ee_client::host::bridge::StoreWake| {
-                let _ = callback.call(wake.urgency(), ThreadsafeFunctionCallMode::NonBlocking);
+                let _ = callback
+                    .borrow()
+                    .call(wake.urgency(), ThreadsafeFunctionCallMode::NonBlocking);
             }) as Box<dyn Fn(_)>
         }));
-        Ok(())
+        self.hold_loop_for_store(env)
     }
 
     /// The store requests queued since the last call, each a JSON text.
     #[napi(js_name = "takeStoreRequests")]
-    pub fn take_store_requests(&self) -> Vec<String> {
+    pub fn take_store_requests(&self, env: &Env) -> napi::Result<Vec<String>> {
         let requests = self.builder.take_requests();
         self.builder.drive(settle_promises);
-        requests
+        self.hold_loop_for_store(env)?;
+        Ok(requests)
     }
 
     /// The app's answer to a store request; `false` when no such request is
     /// outstanding (the answer is dropped).
     #[napi(js_name = "replyStore")]
-    pub fn reply_store(&self, id: String, ok: bool, payload: String) -> bool {
+    pub fn reply_store(
+        &self,
+        env: &Env,
+        id: String,
+        ok: bool,
+        payload: String,
+    ) -> napi::Result<bool> {
         let accepted = self.builder.reply(&id, ok, &payload);
         self.builder.drive(settle_promises);
-        accepted
+        self.hold_loop_for_store(env)?;
+        Ok(accepted)
+    }
+}
+
+impl EncryptionRuntime {
+    /// Refs the store wake while the runtime waits for the store's answer,
+    /// and unrefs it otherwise. The runtime asks for its next request through
+    /// the wake, often from inside `replyStore`, and Node delivers that call
+    /// on a later turn: if nothing else held the event loop (a script that
+    /// awaits `createJazzClient` before its database opens), Node would exit
+    /// with the call still queued and the caller's await unsettled. Before a
+    /// database opens, every request is issued or settled while JavaScript
+    /// calls into this runtime (`ready`, `takeStoreRequests`, `replyStore`),
+    /// so each call re-checks; once one opens, its tick scheduler holds the
+    /// loop until it closes. An idle runtime holds nothing, so a script that
+    /// never closes it can still exit.
+    // napi-rs deprecates manual ref counting in favour of clones, but a clone
+    // of a weak function holds no event loop: this needs the N-API ref.
+    #[allow(deprecated)]
+    fn hold_loop_for_store(&self, env: &Env) -> napi::Result<()> {
+        let Some(wake) = self.store_wake.borrow().clone() else {
+            return Ok(());
+        };
+        let mut wake = wake.borrow_mut();
+        if self.builder.awaiting_store() {
+            wake.refer(env)
+        } else {
+            wake.unref(env)
+        }
     }
 }
 

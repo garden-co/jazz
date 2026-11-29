@@ -216,6 +216,12 @@ impl JsStore {
         }
     }
 
+    /// Whether a request is issued and its answer not yet taken: the
+    /// runtime waits for JavaScript, so a host must stay awake to answer.
+    pub fn awaiting_answers(&self) -> bool {
+        !self.outstanding.borrow().is_empty()
+    }
+
     /// The requests queued since the last call, as JSON texts
     /// `{ "id", "op", ... }`.
     pub fn take_requests(&self) -> Vec<String> {
