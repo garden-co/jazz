@@ -402,9 +402,15 @@ export async function prepareAccountManager(options: {
      * the app id (`appId`), under the endpoint, null for a key it doesn't
      * know; undefined when it can't say.
      */
-    locate?(
-      proof: string,
-    ): Promise<{ appId?: string; founded: "app" | "endpoint" | null } | undefined>;
+    locate?(proof: string): Promise<
+      | {
+          appId?: string;
+          founded: "app" | "endpoint" | null;
+          /** Not the core's word: a backend that names no app id (or 404s). */
+          inferred?: true;
+        }
+      | undefined
+    >;
   };
 }) {
   const remembers = options.rememberBackendUser ?? true;
@@ -591,6 +597,7 @@ export async function prepareAccountManager(options: {
     void writes.catch(() => {});
     return writes;
   };
+  let learningOnce: Promise<boolean> | undefined;
   const manager = createAccountManagerWithRuntime({
     registry: options.registry,
     fetch: options.fetch,
@@ -599,6 +606,15 @@ export async function prepareAccountManager(options: {
     restoredLocalFirstSecret: startupSecret,
     restoredBackendUser: stored.backendUser,
     foundingApp: () => foundingApp,
+    // A user the backend signs in encrypts under the app id: learn it first
+    // on a device that hasn't (one attempt; the sign-in needs the backend).
+    foundingReady: async () => {
+      if (!options.founding || foundingApp !== undefined) return;
+      learningOnce ??= learnOnce(options.founding).finally(() => {
+        learningOnce = undefined;
+      });
+      await learningOnce;
+    },
     selectionDurability: {
       signOutRequested(account) {
         const root = stored.selected === null ? undefined : stored.roots[stored.selected];
@@ -718,7 +734,9 @@ export async function prepareAccountManager(options: {
     if (knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
     // Not located (offline, or no answer): restoring it now would bind it to
     // a namespace it may not have, for good. Refused until the backend says.
-    if (!located)
+    // An app that encrypts can't take a backend's silence for the endpoint:
+    // a misrouted proxy (404) would bind an account its core refuses.
+    if (!located || (located.inferred && options.founding?.required))
       throw new AccountAuthError(
         "device_account_restore_needs_backend",
         undefined,
@@ -830,27 +848,31 @@ export async function prepareAccountManager(options: {
    * the answer. An app that requires one asks again (with backoff, and when
    * the browser says it is online) while this device founded nothing yet.
    */
+  /** Ask the backend once and keep its answer; whether it answered. */
+  async function learnOnce(founding: NonNullable<typeof options.founding>): Promise<boolean> {
+    const answer: FoundingAnswer = await founding
+      .learn()
+      .catch((): FoundingAnswer => ({ answered: false }));
+    if (!answer.answered) return false;
+    if (answer.appId !== undefined && answer.appId !== foundingApp) {
+      foundingApp = answer.appId;
+      writes = writes
+        .catch(() => {})
+        .then(() =>
+          options.store.update((current) => {
+            const latest = decode(current);
+            writeFoundings(latest);
+            return JSON.stringify(latest);
+          }),
+        );
+      await writes.catch(() => {});
+    }
+    return true;
+  }
+
   async function learnFounding(founding: NonNullable<typeof options.founding>): Promise<void> {
     for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {
-      const answer: FoundingAnswer = await founding
-        .learn()
-        .catch((): FoundingAnswer => ({ answered: false }));
-      if (answer.answered) {
-        if (answer.appId !== undefined && answer.appId !== foundingApp) {
-          foundingApp = answer.appId;
-          writes = writes
-            .catch(() => {})
-            .then(() =>
-              options.store.update((current) => {
-                const latest = decode(current);
-                writeFoundings(latest);
-                return JSON.stringify(latest);
-              }),
-            );
-          await writes.catch(() => {});
-        }
-        return;
-      }
+      if (await learnOnce(founding)) return;
       // Only a device about to found its first account waits: one signed out
       // on purpose (a shared device) founds none until someone asks.
       if (

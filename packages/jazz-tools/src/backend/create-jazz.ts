@@ -111,6 +111,7 @@ import {
   type InspectorOptions,
 } from "./inspect.js";
 import { createInspectorUi } from "./inspect-ui.js";
+import { takeStatedFounding } from "./stated-founding.js";
 import type { InspectSessionInfo } from "../inspect/protocol.js";
 export type { InspectEvent, InspectGrant, InspectHook, InspectorOptions } from "./inspect.js";
 export {
@@ -3157,9 +3158,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     // passed on as the client stated it.
     // Read from `auth` alone: a top-level copy is the backend's word, which
     // a client never states (`PRELUDE_CREDENTIAL_FIELDS` drops it).
-    const statedFounding = auth.local_first_founding;
-    delete auth.local_first_founding;
-    delete parsed.local_first_founding;
+    const statedFounding = takeStatedFounding(parsed, auth);
     const client = await backendClients.resolve(request);
     if (client === "refused") return UNVERIFIED_CREDENTIAL;
     if (client?.kind === "backend") {
