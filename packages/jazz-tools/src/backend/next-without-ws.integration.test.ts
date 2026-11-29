@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { testApp } from "../testing/test-app.js";
 import { createJazz, memory } from "./index.js";
 import {
+  STREAM_RECORD_CLOSE,
   STREAM_RECORD_MESSAGE,
   STREAM_RECORD_SESSION,
   StreamRecordReader,
@@ -18,6 +19,15 @@ vi.mock("ws", () => {
   });
 });
 
+// The invocation's deadline, as Vercel's getDeadline() tells it (unset: none).
+const vercel = vi.hoisted(() => ({ deadline: undefined as number | undefined }));
+vi.mock("@vercel/functions", () => ({
+  getDeadline: () => (vercel.deadline === undefined ? undefined : new Date(vercel.deadline)),
+  upgradeWebSocket: () => {
+    throw new Error("not in these tests");
+  },
+}));
+
 const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
 const permissions = { format: 1, tables: { todos: { read: "true" } } };
 
@@ -27,6 +37,7 @@ beforeEach(() => {
   process.env.VERCEL = "1";
 });
 afterEach(() => {
+  vercel.deadline = undefined;
   if (previous === undefined) delete process.env.VERCEL;
   else process.env.VERCEL = previous;
   vi.restoreAllMocks();
@@ -116,6 +127,67 @@ it("tells a send to a stream session that ended why, not that it reached another
     );
     expect(unknown.status).toBe(404);
     await reader.cancel();
+  } finally {
+    await jazz.close();
+  }
+});
+
+it("ends a stream session with a close record shortly before the function's deadline", async () => {
+  const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+  try {
+    const { POST } = jazz.next();
+    const streamUrl = `http://app.test/jazz/apps/${jazz.appId}/stream`;
+    // A 3 s maxDuration: the quiet close comes 30% before (0.9 s), the
+    // latest 10% before (0.3 s), as for a socket (closingBeforeDeadline).
+    const openedAt = Date.now();
+    vercel.deadline = openedAt + 3_000;
+    const opened = await POST(new Request(streamUrl, { method: "POST" }));
+    expect(opened.status).toBe(200);
+    const reader = opened.body!.getReader();
+    const records = new StreamRecordReader();
+    const kinds: number[] = [];
+    let close: { code: number; reason: string } | undefined;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (const record of records.push(value!)) {
+        kinds.push(record.kind);
+        if (record.kind === STREAM_RECORD_CLOSE)
+          close = JSON.parse(new TextDecoder().decode(record.payload));
+      }
+    }
+    const closedAt = Date.now();
+    // The response ended on its own, before Vercel would cut it off.
+    expect(kinds).toEqual([STREAM_RECORD_SESSION, STREAM_RECORD_CLOSE]);
+    expect(close).toEqual({ code: 1012, reason: "reconnect: the function reaches its deadline" });
+    expect(closedAt).toBeLessThan(vercel.deadline);
+    expect(closedAt - openedAt).toBeGreaterThanOrEqual(2_000);
+  } finally {
+    await jazz.close();
+  }
+});
+
+it("keeps a stream session open where the host tells no deadline", async () => {
+  const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+  try {
+    const { POST } = jazz.next();
+    const opened = await POST(
+      new Request(`http://app.test/jazz/apps/${jazz.appId}/stream`, { method: "POST" }),
+    );
+    const reader = opened.body!.getReader();
+    const records = new StreamRecordReader();
+    const kinds: number[] = [];
+    const reading = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        for (const record of records.push(value!)) kinds.push(record.kind);
+      }
+    })();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(kinds).toEqual([STREAM_RECORD_SESSION]);
+    await reader.cancel();
+    await reading.catch(() => undefined);
   } finally {
     await jazz.close();
   }

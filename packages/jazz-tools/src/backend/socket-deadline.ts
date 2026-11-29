@@ -27,44 +27,26 @@ export function closingBeforeDeadline(
   deadline: number,
   now: () => number = Date.now,
 ): WsLikeSocket {
-  const opened = now();
-  const lifetime = Math.max(0, deadline - opened);
-  const hardAt = deadline - Math.min(DEADLINE_CLOSE_MARGIN_MS, lifetime * 0.1);
-  const quietFrom = deadline - Math.min(DEADLINE_CLOSE_WINDOW_MS, lifetime * 0.3);
-  let lastFrame = opened;
-  let check: ReturnType<typeof setInterval> | undefined;
-  const close = () => {
-    stop();
-    ws.close(1012, "reconnect: the function reaches its deadline");
-  };
-  const stop = () => {
-    clearTimeout(start);
-    clearInterval(check);
-  };
-  const start = setTimeout(
-    () => {
-      check = setInterval(() => {
-        const at = now();
-        if (at >= hardAt || at - lastFrame >= DEADLINE_QUIET_MS) close();
-      }, CHECK_EVERY_MS);
-    },
-    Math.max(0, quietFrom - opened),
+  const closer = closeBeforeDeadline(
+    deadline,
+    () => ws.close(1012, "reconnect: the function reaches its deadline"),
+    now,
   );
-  ws.on("close", stop);
+  ws.on("close", closer.stop);
   const socket = {
     send(data: Uint8Array) {
-      lastFrame = now();
+      closer.frame();
       ws.send(data);
     },
     close: (code?: number, reason?: string) => {
-      stop();
+      closer.stop();
       ws.close(code, reason);
     },
     on(event: "message" | "close" | "error", listener: (...args: never[]) => void) {
       if (event === "message") {
         const onMessage = listener as (data: unknown, isBinary?: boolean) => void;
         ws.on("message", (data, isBinary) => {
-          lastFrame = now();
+          closer.frame();
           onMessage(data, isBinary);
         });
       } else {
@@ -74,4 +56,47 @@ export function closingBeforeDeadline(
     },
   } as WsLikeSocket;
   return socket;
+}
+
+/**
+ * Calls `close` a little before `deadline`, with the timing
+ * {@link closingBeforeDeadline} describes: at the first quiet moment from
+ * `DEADLINE_CLOSE_WINDOW_MS` before, at `DEADLINE_CLOSE_MARGIN_MS` before
+ * at the latest. `frame()` marks traffic either way; `stop()` cancels.
+ * Any transport that ends with the function uses it: sockets, and the HTTP
+ * stream's response (see `openStream` in create-jazz).
+ */
+export function closeBeforeDeadline(
+  deadline: number,
+  close: () => void,
+  now: () => number = Date.now,
+): { frame(): void; stop(): void } {
+  const opened = now();
+  const lifetime = Math.max(0, deadline - opened);
+  const hardAt = deadline - Math.min(DEADLINE_CLOSE_MARGIN_MS, lifetime * 0.1);
+  const quietFrom = deadline - Math.min(DEADLINE_CLOSE_WINDOW_MS, lifetime * 0.3);
+  let lastFrame = opened;
+  let check: ReturnType<typeof setInterval> | undefined;
+  const stop = () => {
+    clearTimeout(start);
+    clearInterval(check);
+  };
+  const start = setTimeout(
+    () => {
+      check = setInterval(() => {
+        const at = now();
+        if (at >= hardAt || at - lastFrame >= DEADLINE_QUIET_MS) {
+          stop();
+          close();
+        }
+      }, CHECK_EVERY_MS);
+    },
+    Math.max(0, quietFrom - opened),
+  );
+  return {
+    frame() {
+      lastFrame = now();
+    },
+    stop,
+  };
 }
