@@ -1,5 +1,5 @@
 import { clientScope } from "./client-scope.js";
-import { isRenewableAuthFailure } from "./auth-state.js";
+import { endsVerificationWait } from "./auth-state.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
 import { loadWasmModule, type WasmModule } from "./wasm-loader.js";
@@ -372,7 +372,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     const reportAuthFailure = onAuthFailure;
     const reportAuthRestored = onAuthRestored;
     onAuthFailure = (reason, message) => {
-      if (!isRenewableAuthFailure(reason)) runtime.noteAuthRefused(message || reason);
+      if (endsVerificationWait(reason)) runtime.noteAuthRefused(message || reason);
       reportAuthFailure(reason, message);
     };
     onAuthRestored = () => {

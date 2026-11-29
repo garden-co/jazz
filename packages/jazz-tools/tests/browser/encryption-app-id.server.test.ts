@@ -163,3 +163,37 @@ it("the browser's own space opens for a Node member it adds", async () => {
     "The Node member should read the browser's space",
   );
 }, 180_000);
+
+it("ready() fails at once with the server's reason when an encrypting core refuses the device account", async () => {
+  const server = await serverAt("encryption-app-id-refused");
+  // A browser scoped by its endpoint, as one was before it learned its app's
+  // id: an encrypting core refuses a device account founded there.
+  const session = await createJazzClient({
+    scope: new URL(server.url).origin + new URL(server.url).pathname.replace(/\/$/, ""),
+    serverUrl: server.url,
+    driver: { type: "persistent", dbName: uniqueDbName("encryption-app-id-refused-db") },
+    fetch: jazzAppFetch,
+    initial: "device",
+    client: async () => ({ createClient: createLocalFirstDb }),
+    encryption: { app },
+  } as never);
+  cleanups.push(() => session.close());
+  await waitForCondition(
+    async () => {
+      const client = session.getSnapshot().client;
+      return !!client && !isThinDb(client.db);
+    },
+    30_000,
+    "The session should upgrade to local-first",
+  );
+  const db = session.getSnapshot().client!.db;
+  const started = Date.now();
+  const error = await db.encryption.ready({ timeoutMs: 60_000 }).then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+  expect(error).toMatchObject({ code: "auth-failed" });
+  expect(String((error as Error).message)).toMatch(/refused this account's credential/);
+  // Well before the verification timeout.
+  expect(Date.now() - started).toBeLessThan(20_000);
+}, 120_000);

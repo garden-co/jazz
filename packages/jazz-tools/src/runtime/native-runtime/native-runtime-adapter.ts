@@ -134,7 +134,7 @@ import {
   type WebSocketNegotiation,
   type WireError,
 } from "./websocket.js";
-import { isRenewableAuthFailure, mapAuthReason } from "../auth-state.js";
+import { endsVerificationWait, isRenewableAuthFailure, mapAuthReason } from "../auth-state.js";
 import {
   createRecord,
   createRecordValueDecoder,
@@ -3473,7 +3473,7 @@ export class NativeRuntimeAdapter implements Runtime {
         // with no renewer can end the waits it holds (#3923).
         for (const event of step.events) {
           if (event.type === "authFailed") {
-            if (!isRenewableAuthFailure(mapAuthReason(event.reason)))
+            if (endsVerificationWait(mapAuthReason(event.reason)))
               this.noteAuthRefused(event.message || event.reason);
             this.authFailureCallback?.(event.reason, event.message);
           } else if (event.type === "authRestored") {
@@ -3936,7 +3936,7 @@ export class NativeRuntimeAdapter implements Runtime {
       // restarts it, so treat it as the web socket path does (#3923).
       this.nativeAuthRefusalRenewable = isRenewableAuthFailure(mapAuthReason(reason));
       this.nativeAuthRefused = true;
-      if (!this.nativeAuthRefusalRenewable) this.noteAuthRefused(reason);
+      if (endsVerificationWait(mapAuthReason(reason))) this.noteAuthRefused(reason);
       this.authFailureCallback?.(reason);
     });
   }
