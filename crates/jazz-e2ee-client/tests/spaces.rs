@@ -5896,3 +5896,132 @@ fn concurrent_reads_do_not_disturb_a_repair() {
         assert_eq!(read_notes(&server, &bob, space).unwrap().len(), 2);
     });
 }
+
+// ---------------------------------------------------------------------------
+// REPRO (beta.6 investigation): a browser client builds its E2EE runtime with
+// `appId = clientScope(config)` = the endpoint URL, which becomes
+// `AppId::from_name(endpoint)`; Node passes the real app id. Do the two
+// interoperate in one space?
+// ---------------------------------------------------------------------------
+
+const REPRO_ENDPOINT: &str = "https://app.example.com/jazz";
+
+fn repro_browser_app() -> jazz::app_id::AppId {
+    jazz::app_id::AppId::from_text(REPRO_ENDPOINT)
+}
+
+/// A device on `app`'s E2EE domain. A device account (`secret`) is founded in
+/// `app`'s namespace, as the browser (endpoint) or Node (app id) founds it.
+fn repro_device(
+    server: &Db,
+    app: jazz::app_id::AppId,
+    who: Option<AuthorSubject>,
+    secret_seed: Option<u8>,
+    node: u8,
+) -> Device {
+    use jazz_e2ee::protocol::derive::RecoverySecret;
+    use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
+    let settings = EncryptionSettings::default();
+    let secret = secret_seed.map(|seed| RecoverySecret::from_bytes([seed; 32]));
+    let who = match (&secret, who) {
+        (Some(secret), _) => {
+            let subject = DeviceAccountIdentity::from_secret(secret).unwrap().subject();
+            AuthorSubject::reserved(jazz::identity::DEVICE_ACCOUNT_ISSUER, &subject)
+                .unwrap()
+                .with_account(jazz::account_registry::device_account_id(
+                    *app.as_object_id().uuid(),
+                    &subject,
+                ))
+        }
+        (None, Some(who)) => who,
+        (None, None) => unreachable!(),
+    };
+    let mut declarations = declarations_with(settings.clone());
+    declarations.app_id = app;
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(MemoryStore::new()),
+        declarations,
+        account_id: account_id(who),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(jazz_e2ee::OsRandom),
+        device_account: secret.as_ref(),
+    }))
+    .unwrap();
+    let (db, link, _) = recorded_session(&client, server, who, &settings, node, None);
+    Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    }
+}
+
+fn repro_cross_read(label: &str, writer: &Device, reader: &Device, server: &Db) -> String {
+    let writer_seen = reports_of(writer);
+    let space = project(&writer.db, &format!("{label}-space"));
+    pump(server, &writer.db);
+    add_member(server, writer, space, &writer.id());
+    add_member(server, writer, space, &reader.id());
+    let wrote = write_note(server, writer, space, SECRET);
+    pump(server, &writer.db);
+    let _ = drive(server, &[&writer.db], writer.client.reconcile(&writer.db));
+    pump(server, &reader.db);
+    let delivered = drive(
+        server,
+        &[&writer.db, &reader.db],
+        deliver_for(&writer.client, &writer.db, &space_address(writer, space)),
+    );
+    pump(server, &reader.db);
+    let seen = reports_of(reader);
+    reader.follow_notes(server);
+    pump(server, &reader.db);
+    let acquired = reader.acquire(server, &space_address(reader, space));
+    let rows = read_notes(server, reader, space);
+    let readable = rows
+        .as_ref()
+        .map(|rows| rows.iter().any(|row| row.cell("body") == Some(text(SECRET))))
+        .unwrap_or(false);
+    let own = read_notes(server, writer, space)
+        .map(|rows| rows.iter().any(|row| row.cell("body") == Some(text(SECRET))))
+        .unwrap_or(false);
+    let writer_reports: Vec<String> = writer_seen.borrow().iter().map(|r| format!("{r:?}")).collect();
+    eprintln!("REPRO {label}: writer_reports={writer_reports:?}");
+    let reports: Vec<String> = seen.borrow().iter().map(|r| format!("{r:?}")).collect();
+    let line = format!(
+        "REPRO {label}: write={:?} delivered={delivered:?} writer_reads_own={own} acquire={acquired:?} reader_reads_plaintext={readable} rows={:?} reports={reports:?}",
+        wrote.as_ref().map(|_| ()),
+        rows.as_ref().map(|r| r.len()),
+    );
+    eprintln!("{line}");
+    line
+}
+
+fn repro_pair(label: &str, browser_secret: Option<u8>, node_secret: Option<u8>) {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let real = app_id();
+    let browser = repro_device(&server, repro_browser_app(), Some(account(0xbb)), browser_secret, 11);
+    let node = repro_device(&server, real, Some(account(0xdd)), node_secret, 12);
+    let b = drive(&server, &[&browser.db], browser.client.ensure_account(&browser.db));
+    let n = drive(&server, &[&node.db], node.client.ensure_account(&node.db));
+    eprintln!("REPRO {label}: ensure_account browser={b:?} node={n:?}");
+    // Each side replays the other's account ledger when it needs its keys:
+    // a delivery to the other (writer adds reader) and a read of it.
+    repro_cross_read(&format!("{label} node->browser"), &node, &browser, &server);
+    repro_cross_read(&format!("{label} browser->node"), &browser, &node, &server);
+    // Control: same domain both sides.
+    let peer = repro_device(&server, real, Some(account(0xee)), None, 13);
+    let p = drive(&server, &[&peer.db], peer.client.ensure_account(&peer.db));
+    eprintln!("REPRO {label}: control ensure_account={p:?}");
+    repro_cross_read(&format!("{label} control node->node"), &node, &peer, &server);
+}
+
+#[test]
+fn repro_cross_domain_app_accounts() {
+    within(|| repro_pair("app-accounts", None, None));
+}
+
+#[test]
+fn repro_cross_domain_device_accounts() {
+    within(|| repro_pair("device-accounts", Some(0x51), Some(0x52)));
+}
