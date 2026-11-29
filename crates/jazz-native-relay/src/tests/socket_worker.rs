@@ -491,7 +491,7 @@ fn a_founded_device_account_states_its_founding_on_its_socket() {
     let scope = host.foregrounds[&alice].scope.clone();
     wait_for(&host, "first connection", |host| connected(host, &scope));
     drop_link.send(()).unwrap();
-    wait_for(&host, "the reconnect", |host| {
+    wait_for(&host, "the reconnect", |_| {
         connector.foundings.lock().unwrap().len() >= 2
     });
     assert_eq!(
