@@ -84,6 +84,8 @@ name = "test_relay_bin"
 required-features = ["test-relay"]
 
 [dev-dependencies]
+# Signs device-account proofs of a chosen length (the founding route's cap).
+ed25519-dalek = "2"
 jazz-e2ee-client = { workspace = true, features = ["testing"] }
 hmac = "0.12"
 sha2 = "0.10"

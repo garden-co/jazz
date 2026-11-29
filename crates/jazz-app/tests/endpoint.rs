@@ -2527,6 +2527,33 @@ async fn a_browsers_device_account_links_under_the_namespace_it_was_founded_in()
     app.stop().await;
 }
 
+/// A valid device-account proof by `seed` for `audience`, `len` bytes long:
+/// the proof `mint_jazz_self_signed_token` makes, its header padded with a
+/// field the verifier ignores, and signed again with the same key. `None`
+/// for a length no base64url header reaches exactly.
+fn proof_of_length(seed: &[u8; 32], audience: &str, len: usize) -> Option<String> {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let minted = device_token_for(seed, audience);
+    let claims = minted.split('.').nth(1).unwrap().to_owned();
+    let key =
+        jazz_app_support::jazz::tools::identity::derive_signing_key(seed, "jazz-auth-sign-v1");
+    (0..len).find_map(|pad| {
+        let header = format!(
+            r#"{{"alg":"EdDSA","typ":"JWT","pad":"{}"}}"#,
+            "x".repeat(pad)
+        );
+        let signing_input = format!("{}.{claims}", b64(header.as_bytes()));
+        // An Ed25519 signature is 86 base64url characters.
+        if signing_input.len() + 1 + 86 != len {
+            return None;
+        }
+        let signature = key.sign(signing_input.as_bytes());
+        Some(format!("{signing_input}.{}", b64(&signature.to_bytes())))
+    })
+}
+
 /// Founds the device account of `seed` at the core, under `audience` (an
 /// endpoint URL) or the app id: as a browser's first socket does.
 async fn found_device_account(app: &App, seed: &[u8; 32], audience: Option<&str>) -> String {
@@ -2659,6 +2686,33 @@ async fn the_founding_route_tells_a_proven_key_where_its_account_was_founded() {
         ask(Some(jwt("ann", JWT_ISSUER, now() + 3600, JWT_KEY))).await,
         only_app_id,
         "a user's token"
+    );
+    // The cap on a proof (4096 bytes, as TS): a valid proof just under it is
+    // located, one just past it (4097 bytes) is not read. (A padded header
+    // reaches only some lengths: the closest under the cap may be 4095.)
+    let at_cap = (4094..=4096)
+        .rev()
+        .find_map(|len| proof_of_length(&in_app, &app_id, len))
+        .unwrap();
+    let past_cap = (4097..=4099)
+        .find_map(|len| proof_of_length(&in_app, &app_id, len))
+        .unwrap();
+    assert!(at_cap.len() <= 4096 && past_cap.len() > 4096 && past_cap.len() <= 4099);
+    for proof in [&at_cap, &past_cap] {
+        jazz_app_support::jazz::tools::identity::verify_jazz_self_signed_proof(proof, &app_id)
+            .expect("a valid proof, whatever its length");
+    }
+    assert_eq!(
+        ask(Some(at_cap.clone())).await,
+        json!({ "appId": app_id, "founded": "app" }),
+        "a {}-byte proof",
+        at_cap.len()
+    );
+    assert_eq!(
+        ask(Some(past_cap.clone())).await,
+        only_app_id,
+        "a {}-byte proof",
+        past_cap.len()
     );
     // A body past what any route reads is still the lookup's (as TS): no
     // proof, so just the app id, not a 413.
