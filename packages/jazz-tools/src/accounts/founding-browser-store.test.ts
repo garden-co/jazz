@@ -3,8 +3,12 @@
 // rollback) that drops it doesn't move a key's account to its endpoint id.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAccountManagerWithMinter } from "./account-manager-core.js";
-import { ensureAutomaticLocalFirst, primeRestoredFounding } from "./persistence.js";
-import { exportLocalFirstSecret, localFirstFoundingOf } from "./enrollment.js";
+import {
+  deviceFoundingApp,
+  ensureAutomaticLocalFirst,
+  primeRestoredFounding,
+} from "./persistence.js";
+import { encryptionAppIdOf, exportLocalFirstSecret, localFirstFoundingOf } from "./enrollment.js";
 import { generateAuthSecret } from "../runtime/auth-secret-store.js";
 import { localFirstAccountId } from "./local-first.js";
 
@@ -235,4 +239,84 @@ describe("restoring a key while the backend can't say where it was founded", () 
       localFirstAccountId(endpointNamespace(), backup.slice("jazz-auth-v1:".length)),
     );
   });
+});
+
+describe("restoring behind a backend that names no app id", () => {
+  const silent = (status: 404 | 200) =>
+    vi.fn(async () =>
+      status === 404 ? new Response("Not found", { status }) : Response.json({}),
+    ) as unknown as typeof globalThis.fetch;
+
+  it.each([404, 200] as const)(
+    "an encrypting app refuses (a misrouted proxy, %i) and keeps its record unchanged",
+    async (status) => {
+      const items = browser();
+      // The device founded under the app id first, online.
+      const first = await createAccountManagerWithMinter(
+        { serverUrl, fetch: (async () => Response.json({ appId: APP_ID })) as never },
+        mintToken,
+        { encrypts: true },
+      );
+      await ensureAutomaticLocalFirst(first);
+      const accounts = await createAccountManagerWithMinter(
+        { serverUrl, fetch: silent(status) },
+        mintToken,
+        { encrypts: true },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const before = new Map(items);
+      const backup = generateAuthSecret();
+      await expect(primeRestoredFounding(accounts, backup)).rejects.toMatchObject({
+        code: "device_account_restore_needs_backend",
+      });
+      expect(new Map(items)).toEqual(before);
+    },
+  );
+
+  it.each([404, 200] as const)(
+    "a plain app restores under the endpoint, as an older backend founds (%i)",
+    async (status) => {
+      browser();
+      const accounts = await createAccountManagerWithMinter(
+        { serverUrl, fetch: silent(status) },
+        mintToken,
+      );
+      const backup = generateAuthSecret();
+      await primeRestoredFounding(accounts, backup);
+      expect(accounts.restoreLocalFirst(backup).id).toBe(
+        localFirstAccountId(endpointNamespace(), backup.slice("jazz-auth-v1:".length)),
+      );
+    },
+  );
+});
+
+it("a backend sign-in on a device that hasn't learned the app id learns it first", async () => {
+  browser();
+  const order: string[] = [];
+  let online = false;
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/founding")) {
+      order.push("founding");
+      return online ? Response.json({ appId: APP_ID }) : new Response("busy", { status: 503 });
+    }
+    order.push(url.slice(url.lastIndexOf("/") + 1));
+    if (url.endsWith("/backend-sign-in"))
+      return Response.json({
+        identity: { issuer: "jazz:backend", subject: "alice" },
+        account: "0a000000-0000-4000-8000-0000000000a1",
+        claims: {},
+      });
+    return new Response("signed_out", { status: 401 });
+  });
+  // Started while its backend couldn't answer: it knows no app id yet.
+  const accounts = await createAccountManagerWithMinter(
+    { serverUrl, fetch: fetch as unknown as typeof globalThis.fetch, bearer: async () => "t" },
+    mintToken,
+  );
+  expect(deviceFoundingApp(accounts)).toBeUndefined();
+  online = true;
+  const user = await accounts.loginWithBackend();
+  expect(order.lastIndexOf("founding")).toBeLessThan(order.indexOf("backend-sign-in"));
+  expect(encryptionAppIdOf(user)).toBe(APP_ID);
 });

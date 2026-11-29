@@ -111,7 +111,8 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
  * guest signed lets a client act as a local-first identity. The core checks
  * the token again on the link.
  */
-function guestProof(
+/** @internal Exported for tests. */
+export function guestProof(
   token: unknown,
   author: string,
   founding: unknown,
