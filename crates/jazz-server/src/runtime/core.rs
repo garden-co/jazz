@@ -217,19 +217,33 @@ impl ServerCore {
     fn settle(
         &mut self,
         session: ServerSession,
-        opened: Result<(), jazz::db::Error>,
+        opened: Result<(), SessionOpenError>,
     ) -> Result<ServerSession, SessionOpenError> {
         match opened {
             Ok(()) => Ok(session),
             Err(error) => {
                 self.edges.remove(&session);
-                Err(SessionOpenError::Refused(error))
+                Err(error)
             }
         }
     }
 
     /// Open a sync session for an admitted connection.
     pub fn open_session(
+        &mut self,
+        identity: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+        bundle: Option<jazz::catalogue::BundleId>,
+        trust: CommitUnitTrust,
+    ) -> Result<ServerSession, SessionOpenError> {
+        self.owner.paced(trust != CommitUnitTrust::TrustedBackend)?;
+        self.reopen_session(identity, claims, bundle, trust)
+    }
+
+    /// [`Self::open_session`] for a socket the host restores (a hibernated
+    /// one it reopens on waking), which is not a new connection: never
+    /// paced.
+    pub fn reopen_session(
         &mut self,
         identity: AuthorSubject,
         claims: BTreeMap<String, Value>,
@@ -314,7 +328,7 @@ impl ServerCore {
         let opened = self
             .owner
             .open_thin_session(session, served_as, claims, bundle, output, egress);
-        self.settle(session, opened)
+        self.settle(session, opened.map_err(SessionOpenError::Refused))
     }
 
     /// Queue a batch of inbound frames (each `postcard(SyncMessage)`) read
@@ -1148,6 +1162,171 @@ mod tests {
         assert!(
             core.take_output(backend).iter().all(Result::is_ok),
             "the unpinned backend stays"
+        );
+    }
+
+    /// Deploying a new schema version ends every sync session, pinned or
+    /// not, told to reconnect later: its client resumes, and is sent only
+    /// what changed, where restating its subscriptions in place would send
+    /// every result again. A thin session, which holds no replica to resume
+    /// from, stays. Deploying new permissions alone admits no version.
+    ///
+    /// ```text
+    /// deploy v1 ──► alice (pinned), backend (unpinned), thin
+    /// deploy v2 (adds a table) ──► alice, backend: NotReady/Later "schema changed"; thin stays
+    /// ```
+    #[test]
+    fn deploying_a_new_schema_version_ends_every_sync_session() {
+        let mut core = core();
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let alice = core
+            .open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        let backend = core
+            .open_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        let thin = core
+            .open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        core.tick();
+        for session in [alice, backend, thin] {
+            core.take_output(session);
+        }
+
+        let v1 = deploy_request(&source());
+        let mut next = source();
+        let extra = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("extra")
+                    .column("body", ColumnType::Bytea)
+                    .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+            )
+            .build();
+        next.extend(extra);
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        assert!(deploy(&mut core, request).changed);
+
+        for session in [alice, backend] {
+            let ended = core.take_output(session);
+            let [.., Err(error)] = ended.as_slice() else {
+                panic!("expected the session's error, got {ended:?}");
+            };
+            assert_eq!(error.code, jazz::wire::WireErrorCode::NotReady);
+            assert_eq!(error.retry, jazz::wire::WireRetry::Later);
+            assert!(error.message.contains("schema changed"), "{error:?}");
+        }
+        assert!(
+            core.take_output(thin).iter().all(Result::is_ok),
+            "the thin session stays"
+        );
+    }
+
+    /// The sessions a schema change ended reopen a batch at a time: past
+    /// the batch, a sync session is told "not ready, later" (which a client
+    /// retries shortly); a thin session is not paced.
+    ///
+    /// ```text
+    /// 20 sessions ──► deploy v2 ──► all end
+    /// 20 reopen at once ──► 16 open, 4 Busy; a thin session opens
+    /// ```
+    #[test]
+    fn sessions_a_schema_change_ended_reopen_a_batch_at_a_time() {
+        let mut core = core();
+        let v1 = deploy_request(&source());
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let open = |core: &mut ServerCore| {
+            core.open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+        };
+        let sessions: Vec<_> = (0..20).map(|_| open(&mut core).unwrap()).collect();
+        core.tick();
+        for session in &sessions {
+            core.take_output(*session);
+        }
+
+        let mut next = source();
+        next.extend(
+            SchemaBuilder::new()
+                .table(
+                    TableSchema::builder("extra")
+                        .column("body", ColumnType::Bytea)
+                        .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+                )
+                .build(),
+        );
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        let second = bundle(&deploy(&mut core, request));
+
+        let reopened: Vec<_> = (0..20)
+            .map(|_| {
+                core.open_session(
+                    alice(),
+                    BTreeMap::new(),
+                    Some(second),
+                    CommitUnitTrust::Session,
+                )
+            })
+            .collect();
+        assert_eq!(reopened.iter().filter(|opened| opened.is_ok()).count(), 16);
+        for refused in reopened.iter().filter_map(|opened| opened.as_ref().err()) {
+            assert!(matches!(refused, SessionOpenError::Busy(_)), "{refused:?}");
+        }
+        assert!(
+            core.open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .is_ok(),
+            "a thin session is not paced"
         );
     }
 

@@ -2248,6 +2248,7 @@ impl Db {
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
                 views: RefCell::new(BTreeMap::new()),
+                settled_bundles: RefCell::new(HashMap::new()),
                 overlay: RefCell::new(None),
                 seq: Cell::new(0),
                 merging: Cell::new(false),
@@ -11304,6 +11305,10 @@ struct Store {
     bundles:
         RefCell<HashMap<crate::catalogue::BundleId, (crate::ids::SchemaVersionId, Rc<Schema>)>>,
     views: RefCell<BTreeMap<SchemaViewId, JazzSchema>>,
+    /// Read contexts found to name a published bundle (with the claims
+    /// they digest), so a resume under another bundle looks each up once
+    /// (see `Store::settled_view`). A published bundle stays published.
+    pub(crate) settled_bundles: RefCell<HashMap<[u8; 32], crate::catalogue::BundleId>>,
     /// A transaction handle's staged writes left applied between its
     /// stages (see [`Db::in_overlay`]); undone by [`Store`] before any
     /// other use of the store.
