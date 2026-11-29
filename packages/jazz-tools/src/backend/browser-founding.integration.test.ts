@@ -1,6 +1,11 @@
 import { afterEach, expect, it } from "vitest";
 import { accountAppId } from "../accounts/local-first.js";
 import { generateSecret, signToken } from "../local-first-auth/index.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { sha512 } from "@noble/hashes/sha2.js";
+import { base64urlDecode, base64urlEncode, fromUtf8, utf8 } from "../local-first-auth/encoding.js";
+import { parseSecret } from "../local-first-auth/secret.js";
+import { verifyLocalFirstToken } from "../runtime/local-first-token.js";
 import { testApp } from "../testing/index.js";
 import { acceptDeviceAccounts, createJazz, memory, type Jazz } from "./index.js";
 
@@ -122,4 +127,37 @@ it("says nothing about a key without its holder's proof", async () => {
   expect(await located(jazz)).toEqual({ appId });
   const forged = signToken(generateSecret(), { audience: "https://elsewhere.example/jazz" });
   expect(await located(jazz, forged)).toEqual({ appId });
+});
+
+/**
+ * `secret`'s proof for `audience`, its claims JSON padded with whitespace to
+ * at least `length` bytes and signed again: still a valid proof.
+ */
+function paddedProof(secret: string, audience: string, length: number): string {
+  const [header, claims] = signToken(secret, { audience }).split(".") as [string, string];
+  const json = fromUtf8(base64urlDecode(claims));
+  const padded = base64urlEncode(utf8(json.replace("{", `{${" ".repeat(length)}`)));
+  const seed = parseSecret(secret);
+  const domain = utf8("jazz-auth-sign-v1");
+  const input = new Uint8Array(domain.length + seed.length);
+  input.set(domain);
+  input.set(seed, domain.length);
+  const key = sha512(input).slice(0, 32);
+  const signature = ed25519.sign(utf8(`${header}.${padded}`), key);
+  return `${header}.${padded}.${base64urlEncode(signature)}`;
+}
+
+it("says nothing about a key whose proof is longer than 4096 bytes, valid or not", async () => {
+  const jazz = await open();
+  const appId = accountAppId(jazz.appId);
+  const secret = generateSecret();
+  const endpoint = "http://127.0.0.1:3000/jazz";
+  const long = paddedProof(secret, endpoint, 4200);
+  expect(long.length).toBeGreaterThan(4096);
+  // A valid proof, only longer than the lookup takes.
+  expect(() => verifyLocalFirstToken(long, endpoint)).not.toThrow();
+  expect(await located(jazz, long)).toEqual({ appId });
+  // The same key's proof within the cap is answered.
+  const short = paddedProof(secret, endpoint, 10);
+  expect(await located(jazz, short)).toEqual({ appId, founded: null });
 });

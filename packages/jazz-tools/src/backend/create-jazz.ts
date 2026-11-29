@@ -2173,10 +2173,15 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     // (a proof signed by that key, POSTed as the body): say which
     // namespace its account was founded in, so the browser opens that
     // account, not one under its own default. Only to the key's holder.
-    const body = request.method === "POST" ? (await request.text()).trim() : "";
+    // A proof is a few hundred bytes: a body that says it's longer isn't read.
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    const body =
+      request.method === "POST" && !(declared > MAX_FOUNDING_PROOF_BYTES)
+        ? (await request.text()).trim()
+        : "";
     const token =
       body.length > 0 &&
-      body.length <= 4096 &&
+      body.length <= MAX_FOUNDING_PROOF_BYTES &&
       parseJwtPayload(body)?.iss === LOCAL_FIRST_JWT_ISSUER
         ? body
         : null;
@@ -5230,6 +5235,9 @@ const HELLO_WAIT_MS = 1_000;
  * verify on this backend: the client reports it as `invalid`, not `missing`.
  */
 const UNVERIFIED_CREDENTIAL = "unverified-credential";
+
+/** The longest device-key proof the founding route's lookup reads. */
+const MAX_FOUNDING_PROOF_BYTES = 4096;
 
 /** The founding route's answer, readable by a page on any origin (it sends no cookie). */
 function withFoundingCors(response: Response): Response {
