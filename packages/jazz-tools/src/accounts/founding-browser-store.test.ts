@@ -128,9 +128,8 @@ it.each([503, 429, 401, 408])(
 
 describe("restoring a device key this browser doesn't keep", () => {
   const routes = (founded: "app" | "endpoint" | null | "offline", named = APP_ID) =>
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = new URL(String(input));
-      if (url.searchParams.has("subject")) {
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Headers(init?.headers).has("authorization")) {
         if (founded === "offline") throw new TypeError("Failed to fetch");
         return Response.json({ appId: named, founded });
       }
@@ -156,9 +155,12 @@ describe("restoring a device key this browser doesn't keep", () => {
       expect(localFirstFoundingOf(restored)).toBe(expected);
       const namespace = expected ?? endpointNamespace();
       expect(restored.id).toBe(localFirstAccountId(namespace, restored.identity.subject));
-      expect(String(fetch.mock.calls.at(-1)![0])).toContain(
-        `subject=${encodeURIComponent(backup.slice("jazz-auth-v1:".length))}`,
-      );
+      // It proves the key it restores, signed by that key.
+      const proof = new Headers(fetch.mock.calls.at(-1)![1]?.headers).get("authorization");
+      expect(proof).toMatch(/^Bearer /);
+      expect(JSON.parse(atob(proof!.slice(7).split(".")[1]!))).toMatchObject({
+        sub: backup.slice("jazz-auth-v1:".length),
+      });
     },
   );
 

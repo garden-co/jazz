@@ -398,12 +398,13 @@ export async function prepareAccountManager(options: {
     learn(): Promise<FoundingAnswer>;
     required?: boolean;
     /**
-     * Where the account of the key with `subject` was founded, as the
-     * backend's core knows it: under the app id (`appId`), under the
-     * endpoint, null for a key it doesn't know; undefined when it can't say.
+     * Where the account of the key that signed `proof` (a token for this
+     * client's audience) was founded, as the backend's core knows it: under
+     * the app id (`appId`), under the endpoint, null for a key it doesn't
+     * know; undefined when it can't say.
      */
     locate?(
-      subject: string,
+      proof: string,
     ): Promise<{ appId: string; founded: "app" | "endpoint" | null } | undefined>;
   };
 }) {
@@ -713,9 +714,8 @@ export async function prepareAccountManager(options: {
   restoredFoundingPrimers.set(manager, async (root) => {
     const locate = options.founding?.locate;
     if (!locate || knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
-    const subject = parseJwtPayload(mintToken(root, options.appId))?.sub;
-    if (typeof subject !== "string") return;
-    const located = await locate(subject).catch(() => undefined);
+    // A fresh proof by the key itself: the backend answers only its holder.
+    const located = await locate(options.mintToken(root, options.appId)).catch(() => undefined);
     if (!located || knownRoots.has(root)) return;
     foundingApp ??= located.appId;
     if (located.founded === "app") {

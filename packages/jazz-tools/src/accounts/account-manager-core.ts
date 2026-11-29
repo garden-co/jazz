@@ -139,7 +139,7 @@ export async function createAccountManagerWithMinter(
       ? {
           founding: {
             learn: () => learnFounding(registry, config.fetch),
-            locate: (subject: string) => locateFounding(registry, subject, config.fetch),
+            locate: (proof: string) => locateFounding(registry, proof, config.fetch),
             required: options.encrypts,
           },
         }
@@ -209,24 +209,22 @@ async function learnFounding(
     clearTimeout(timer);
   }
 }
-/** Where the account of the key with `subject` was founded, per `createJazz`'s founding route. */
+/** Where the account of the key `proof` is signed by was founded, per `createJazz`'s founding route. */
 async function locateFounding(
   registry: string,
-  subject: string,
+  proof: string,
   fetcher: typeof fetch = globalThis.fetch,
 ): Promise<{ appId: string; founded: "app" | "endpoint" | null } | undefined> {
   const controller = typeof AbortController === "undefined" ? undefined : new AbortController();
   const timer = setTimeout(() => controller?.abort(), FOUNDING_TIMEOUT_MS);
   try {
-    const response = await fetcher(
-      `${registry.replace(/\/$/, "")}/founding?subject=${encodeURIComponent(subject)}`,
-      {
-        method: "GET",
-        credentials: "omit",
-        cache: "no-store",
-        ...(controller ? { signal: controller.signal } : {}),
-      },
-    );
+    const response = await fetcher(`${registry.replace(/\/$/, "")}/founding`, {
+      method: "GET",
+      credentials: "omit",
+      cache: "no-store",
+      headers: { authorization: `Bearer ${proof}` },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
     if (!response.ok) return undefined;
     const body = (await response.json().catch(() => null)) as {
       appId?: unknown;

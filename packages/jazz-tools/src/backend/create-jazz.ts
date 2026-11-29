@@ -2149,8 +2149,9 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
    * under, when the core founds device accounts under it on this backend's
    * word (see `coreFoundsUnderAppId`), else nothing, and the browser founds
    * under its endpoint as before. The app id isn't secret: it names the app.
-   * With `?subject=`, also where that key's account was founded (`founded`:
-   * "app", "endpoint", or null for a key the core doesn't know).
+   * With a device key's proof (`Authorization: Bearer`), also where that
+   * key's account was founded (`founded`: "app", one of this endpoint's
+   * URLs, or null for a key the core doesn't know).
    */
   async function localFirstFounding(request: Request): Promise<Response> {
     if (request.method !== "GET" && request.method !== "HEAD")
@@ -2164,17 +2165,27 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
         headers: { "Cache-Control": "no-store", "Retry-After": "5" },
       });
     if (!supported) return Response.json({}, { headers: { "Cache-Control": "no-store" } });
-    // A key the browser restores (a backup, another browser) names its
-    // subject: say which namespace its account was founded in, so the
-    // browser opens that account, not one under its own default.
-    const subject = new URL(request.url).searchParams.get("subject");
+    // A key the browser restores (a backup, another browser) proves itself
+    // (`Authorization: Bearer`, a proof signed by that key): say which
+    // namespace its account was founded in, so the browser opens that
+    // account, not one under its own default. Only to the key's holder.
+    const token = deviceProofOf(request);
+    const proven = token === null ? null : guestAudience(request, token);
     let founded: "app" | "endpoint" | null | undefined;
-    if (subject && subject.length <= 256) {
+    if (proven) {
+      const { subject } = proven;
       try {
         const { account } = await adminAccounts("resolve", {
           identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
         });
-        founded = account === localFirstAccountId(appId, subject) ? "app" : "endpoint";
+        if (account === localFirstAccountId(appId, subject)) founded = "app";
+        else if (
+          endpointAudiences(request).some(
+            (endpoint) => account === localFirstAccountId(endpoint, subject),
+          )
+        )
+          founded = "endpoint";
+        // Any other account (another endpoint's): unknown, said as nothing.
       } catch (error) {
         const { status, code } = error as { status?: number; code?: string };
         if (status === 404 && code === "identity_not_assigned") founded = null;

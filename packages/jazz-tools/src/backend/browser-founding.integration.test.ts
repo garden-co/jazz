@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { accountAppId } from "../accounts/local-first.js";
-import { generateSecret, identityOf, signToken } from "../local-first-auth/index.js";
+import { generateSecret, signToken } from "../local-first-auth/index.js";
 import { testApp } from "../testing/index.js";
 import { acceptDeviceAccounts, createJazz, memory, type Jazz } from "./index.js";
 
@@ -47,35 +47,54 @@ it("answers only reads", async () => {
   expect((await founding(jazz, "POST")).status).toBe(405);
 });
 
-const located = async (jazz: Jazz, subject: string) =>
+const located = async (jazz: Jazz, proof?: string) =>
   (
     await jazz.handle(
-      new Request(
-        `http://127.0.0.1:3000/jazz/apps/any-scope/accounts/founding?subject=${encodeURIComponent(subject)}`,
-      ),
+      new Request("http://127.0.0.1:3000/jazz/apps/any-scope/accounts/founding", {
+        headers: proof ? { authorization: `Bearer ${proof}` } : {},
+      }),
     )
   ).json();
 
-it("says where a restored key's account was founded: the app id, the endpoint, or nowhere yet", async () => {
+it("tells a restored key's holder where its account was founded: the app id, the endpoint, or nowhere yet", async () => {
   const jazz = await open();
   const appId = accountAppId(jazz.appId);
+  const endpoint = "http://127.0.0.1:3000/jazz";
   const request = (token: string) =>
     new Request("http://127.0.0.1:3000/api", { headers: { authorization: `Bearer ${token}` } });
+  // The restoring browser proves the key, for its own endpoint.
+  const proof = (secret: string) => signToken(secret, { audience: endpoint });
 
   const unknown = generateSecret();
-  expect(await located(jazz, identityOf(unknown).subject)).toEqual({ appId, founded: null });
+  expect(await located(jazz, proof(unknown))).toEqual({ appId, founded: null });
 
   // Founded under the app id (a browser that learned it proves itself for it).
   const app = generateSecret();
   await jazz.accountFor(request(signToken(app, { audience: jazz.appId })), {
     deviceAccounts: true,
   });
-  expect(await located(jazz, identityOf(app).subject)).toEqual({ appId, founded: "app" });
+  expect(await located(jazz, proof(app))).toEqual({ appId, founded: "app" });
 
-  // Founded under the endpoint (a browser from before).
-  const endpoint = generateSecret();
-  await jazz.accountFor(request(signToken(endpoint, { audience: "http://127.0.0.1:3000/jazz" })), {
-    deviceAccounts: true,
+  // Founded under this endpoint (a browser from before).
+  const old = generateSecret();
+  await jazz.accountFor(request(proof(old)), { deviceAccounts: true });
+  expect(await located(jazz, proof(old))).toEqual({ appId, founded: "endpoint" });
+
+  // Founded under another endpoint (another origin): not said.
+  const other = generateSecret();
+  const elsewhere = new Request("http://127.0.0.1:4000/api", {
+    headers: {
+      authorization: `Bearer ${signToken(other, { audience: "http://127.0.0.1:4000/jazz" })}`,
+    },
   });
-  expect(await located(jazz, identityOf(endpoint).subject)).toEqual({ appId, founded: "endpoint" });
+  await jazz.accountFor(elsewhere, { deviceAccounts: true });
+  expect(await located(jazz, proof(other))).toEqual({ appId });
+});
+
+it("says nothing about a key without its holder's proof", async () => {
+  const jazz = await open();
+  const appId = accountAppId(jazz.appId);
+  expect(await located(jazz)).toEqual({ appId });
+  const forged = signToken(generateSecret(), { audience: "https://elsewhere.example/jazz" });
+  expect(await located(jazz, forged)).toEqual({ appId });
 });
