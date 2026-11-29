@@ -7,6 +7,8 @@ import { testApp } from "../testing/test-app.js";
 import { shippedMigrations } from "../runtime/client-migrations.js";
 import { accountToken, localFirstFoundingOf } from "../accounts/enrollment.js";
 import { localFirstAccountId } from "../accounts/local-first.js";
+import { primeRestoredFounding } from "../accounts/persistence.js";
+import { formatAuthSecret } from "../runtime/auth-secret-codec.js";
 import { clientRegistryUrl } from "../accounts/account-manager-core.js";
 import { clientScope } from "../runtime/client-scope.js";
 import { accountRegistryUrl } from "../accounts/context.js";
@@ -411,6 +413,75 @@ describe("React Native founding under the app id its backend names", () => {
     );
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(manager.createLocalFirst().id).toBe(localFirstAccountId(APP_ID, subject));
+  });
+
+  it.each([404, 200] as const)(
+    "an encrypting app refuses to restore a key its backend can't locate (%i, no app id), and keeps its store",
+    async (status) => {
+      nativeFactory();
+      const accounts = store();
+      backend(() => Response.json({ appId: APP_ID }));
+      await createAccountManager({ serverUrl: SERVER, store: accounts }, { encrypts: true });
+      // A device founded under the app id; its backend now names none
+      // (a misrouted proxy, or a backend from before the route).
+      const manager = await createAccountManager(
+        { serverUrl: SERVER, store: accounts },
+        { encrypts: true },
+      );
+      manager.createLocalFirst();
+      await vi.waitFor(async () => expect(await accounts.read()).not.toBeNull());
+      backend(() => (status === 404 ? new Response("Not found", { status }) : Response.json({})));
+      const before = await accounts.read();
+      const backup = formatAuthSecret(new Uint8Array(32).fill(3));
+      await expect(primeRestoredFounding(manager, backup)).rejects.toMatchObject({
+        code: "device_account_restore_needs_backend",
+      });
+      expect(await accounts.read()).toBe(before);
+    },
+  );
+
+  it("a backend sign-in on a device that hasn't learned the app id learns it first, and encrypts under it", async () => {
+    const native = nativeFactory();
+    const order: string[] = [];
+    let online = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/founding")) {
+          order.push("founding");
+          return online ? Response.json({ appId: APP_ID }) : new Response("busy", { status: 503 });
+        }
+        order.push(url.slice(url.lastIndexOf("/") + 1));
+        if (url.endsWith("/backend-sign-in"))
+          return Response.json({
+            identity: { issuer: "jazz:backend", subject: "alice" },
+            account: "0a000000-0000-4000-8000-0000000000a1",
+            claims: {},
+          });
+        return new Response("signed_out", { status: 401 });
+      }),
+    );
+    // Started while its backend couldn't answer: it knows no app id yet.
+    const manager = await createAccountManager({
+      serverUrl: SERVER,
+      store: store(),
+      bearer: async () => "app-token",
+    });
+    online = true;
+    const user = await manager.loginWithBackend();
+    expect(order.lastIndexOf("founding")).toBeLessThan(order.indexOf("backend-sign-in"));
+    const db = await createDb({
+      serverUrl: SERVER,
+      account: user,
+      bearer: async () => "app-token",
+    } as never);
+    const request = JSON.parse(native.beginAccountSession.mock.calls[0]![0]);
+    // Its encryption domain: the app id, as on the web and Node. It states
+    // no founding of its own on the socket (the relay keeps it for keys only).
+    expect(request).toMatchObject({ bearer: "app-token", founding: APP_ID });
+    expect(request).not.toHaveProperty("jwt");
+    await db.shutdown();
   });
 
   it("an app that doesn't encrypt founds under the endpoint when the backend can't answer", async () => {

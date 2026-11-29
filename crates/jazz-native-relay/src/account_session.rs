@@ -12,9 +12,10 @@ mod encrypted_foreground;
 pub(super) struct AccountSessionOwner {
     pub runtime_token: u64,
     pub app_id: String,
-    /// The app id a device account was founded under, when it wasn't its
-    /// client's endpoint scope `app_id` (an RN client learns its app's id from
-    /// its backend, as a browser does). Its tokens stay signed for `app_id`.
+    /// The app's real id, when it isn't its client's endpoint scope `app_id`
+    /// (an RN client learns it from its backend, as a browser does): the
+    /// account's encryption domain, and a device account's founding
+    /// namespace. A device account's tokens stay signed for `app_id`.
     pub founding: Option<String>,
     pub environment: String,
     /// The device account's secret until the scope's first encrypted
@@ -46,26 +47,23 @@ struct AccountSessionRequest {
     server_url: Option<String>,
     #[serde(default)]
     claims: BTreeMap<String, serde_json::Value>,
-    /// The app id a device account was founded under, when it isn't `app_id`
-    /// (its client's endpoint scope, the audience its tokens are signed for):
-    /// the app's real id, which its backend named. The account is checked
-    /// against it, its socket states it beside its token
-    /// (`local_first_founding`), and it is the account's end-to-end
-    /// encryption domain. Only for a device account.
+    /// The app's real id, which its backend named, when it isn't `app_id`
+    /// (its client's endpoint scope): the account's end-to-end encryption
+    /// domain. For a device account it is also the namespace the account was
+    /// founded under: the account is checked against it and its socket
+    /// states it beside its token (`local_first_founding`). A user signed in
+    /// through the backend states none: its backend vouches for its account.
     #[serde(default)]
     founding: Option<String>,
 }
 
 impl AccountSessionRequest {
-    /// The founding namespace, canonical: a UUID app id (any other is refused),
-    /// and none for an account founded under `app_id` itself.
+    /// The app id named by `founding`, canonical: a UUID app id (any other is
+    /// refused), and none for an account under `app_id` itself.
     fn checked_founding(&self) -> Result<Option<String>, JazzNativeRelayStatus> {
         let Some(founding) = &self.founding else {
             return Ok(None);
         };
-        if self.issuer != jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
-            return Err(JazzNativeRelayStatus::LifecycleFailure);
-        }
         let founding = jazz::tools::AppId::from_string(founding.trim())
             .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?
             .uuid()
@@ -144,6 +142,10 @@ impl AccountSessionRequest {
         storage_root: &std::path::Path,
     ) -> Result<PendingPrivateSession, JazzNativeRelayStatus> {
         let founding = self.checked_founding()?;
+        let local_first = self.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER;
+        // Founded under it: a device account. A backend user only encrypts
+        // under it; its backend decides its account.
+        let founded = founding.clone().filter(|_| local_first);
         let app = jazz::tools::AppId::from_string(&self.app_id)
             .unwrap_or_else(|_| jazz::tools::AppId::from_name(&self.app_id));
         let canonical_app = app.uuid().to_string();
@@ -193,7 +195,6 @@ impl AccountSessionRequest {
             }
             self.server_url = Some(transport.to_string());
         }
-        let local_first = self.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER;
         // Exactly one credential, of the account's kind: a core admits no
         // other token, and an app's backend reads only its own bearer.
         let (author, bearer, backend_session) = match (local_first, self.jwt, self.bearer) {
@@ -210,7 +211,7 @@ impl AccountSessionRequest {
                 ])
                 .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
                 let author =
-                    verify_founded_author(&jwt, &self.app_id, founding.as_deref(), &claimed)?;
+                    verify_founded_author(&jwt, &self.app_id, founded.as_deref(), &claimed)?;
                 (author, jwt, None)
             }
             (false, None, Some(bearer)) if !bearer.is_empty() => {
@@ -263,7 +264,7 @@ impl AccountSessionRequest {
                 app_id: self.app_id,
                 bearer,
                 backend_session,
-                founding,
+                founding: founded,
             }),
         })
     }
@@ -574,6 +575,14 @@ mod tests {
             server_url: None,
             claims: BTreeMap::new(),
             founding: None,
+        }
+    }
+
+    /// [`external`] with a sync server, so its setup has a socket.
+    fn external_with_server(subject: &str) -> AccountSessionRequest {
+        AccountSessionRequest {
+            server_url: Some("https://edge.example".into()),
+            ..external(subject)
         }
     }
 
@@ -1233,10 +1242,18 @@ mod tests {
             .unwrap();
         assert_eq!(prepared.socket.unwrap().founding, None);
 
-        // Only a device account is founded: a backend user's account is the
-        // backend's.
+        // A backend user's account is the backend's: the app id is only its
+        // encryption domain, and its socket states no founding.
         let mut external = external("alice");
         external.founding = Some(APP.into());
+        let prepared = external.prepare(root.path()).unwrap();
+        assert!(prepared.socket.is_none(), "no server in this request");
+        let mut external = external_with_server("alice");
+        external.founding = Some(APP.into());
+        let prepared = external.prepare(root.path()).unwrap();
+        assert_eq!(prepared.socket.unwrap().founding, None);
+        let mut external = external_with_server("alice");
+        external.founding = Some("not-an-app-id".into());
         assert!(external.prepare(root.path()).is_err());
     }
 
@@ -1292,6 +1309,44 @@ mod tests {
                 let owner = host.account_session_owners.values().next().unwrap();
                 assert_eq!(owner.founding.as_deref(), Some(APP));
                 assert_eq!(owner.app_id, SERVER);
+            }
+            jazz_native_relay_host_lease_free(lease);
+            jazz_native_relay_host_free(host);
+        }
+    }
+
+    /// A user the backend signed in encrypts under the app id its backend
+    /// named, as on the web and Node: its owner keeps it as its encryption
+    /// domain.
+    #[test]
+    fn a_backend_user_keeps_the_app_id_as_its_encryption_domain() {
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        let root = tempfile::tempdir().unwrap();
+        let root_bytes = root.path().to_str().unwrap().as_bytes();
+        let mut request = external("alice");
+        request.founding = Some(APP.into());
+        let request = serde_json::to_vec(&request).unwrap();
+        let host = jazz_native_relay_host_new();
+        // The host and lease are owned here until their frees below.
+        unsafe {
+            let lease = jazz_native_relay_host_retain(host, 1);
+            let mut out = JazzNativeRelayBytes::EMPTY;
+            assert_eq!(
+                jazz_native_relay_host_lease_begin_account_session_json(
+                    lease,
+                    request.as_ptr(),
+                    request.len(),
+                    root_bytes.as_ptr(),
+                    root_bytes.len(),
+                    &mut out,
+                ),
+                JazzNativeRelayStatus::Ok
+            );
+            jazz_native_relay_bytes_free(&mut out);
+            {
+                let host = (*lease).lock().unwrap();
+                let owner = host.account_session_owners.values().next().unwrap();
+                assert_eq!(owner.founding.as_deref(), Some(APP));
             }
             jazz_native_relay_host_lease_free(lease);
             jazz_native_relay_host_free(host);
