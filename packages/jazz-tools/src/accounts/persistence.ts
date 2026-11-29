@@ -399,6 +399,13 @@ export async function prepareAccountManager(options: {
     /** Learn it before a backend sign-in (false where this host can't sign in). */
     beforeSignIn?: boolean;
     /**
+     * How long a `required` first run waits for the backend before it fails
+     * (`device_account_founding_needs_backend`), warning on each failed
+     * attempt, and the backend it names. Unset (a browser): it waits until
+     * online, however long.
+     */
+    deadline?: { ms: number; backend: string };
+    /**
      * Where the account of the key that signed `proof` (a token for this
      * client's audience) was founded, as the backend's core knows it: under
      * the app id (`appId`), under the endpoint, null for a key it doesn't
@@ -877,6 +884,7 @@ export async function prepareAccountManager(options: {
   }
 
   async function learnFounding(founding: NonNullable<typeof options.founding>): Promise<void> {
+    const started = Date.now();
     for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {
       if (await learnOnce(founding)) return;
       // Only a device about to found its first account waits: one signed out
@@ -888,6 +896,21 @@ export async function prepareAccountManager(options: {
         stored.signedOut
       )
         return;
+      const deadline = founding.deadline;
+      if (deadline) {
+        const left = deadline.ms - (Date.now() - started);
+        if (left <= 0)
+          throw new AccountAuthError(
+            "device_account_founding_needs_backend",
+            undefined,
+            `This app encrypts, and its first device account is founded under the app id its backend names, but the backend at ${deadline.backend} didn't answer within ${Math.round(deadline.ms / 1000)} s. Check that it's reachable, or pass appId.`,
+          );
+        console.warn(
+          `jazz: waiting for the app's backend at ${deadline.backend} to name its app id before founding this device account (it didn't answer); retrying for up to ${Math.ceil(left / 1000)} s more`,
+        );
+        await onlineOrAfter(Math.min(delay, left));
+        continue;
+      }
       await onlineOrAfter(delay);
     }
   }

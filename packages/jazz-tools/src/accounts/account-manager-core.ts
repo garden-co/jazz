@@ -246,8 +246,11 @@ export async function learnFounding(
     clearTimeout(timer);
   }
 }
-/** Where the account of the key `proof` is signed by was founded, per `createJazz`'s founding route. */
-async function locateFounding(
+/**
+ * @internal Where the account of the key `proof` is signed by was founded,
+ * per `createJazz`'s founding route.
+ */
+export async function locateFounding(
   registry: string,
   proof: string,
   fetcher: typeof fetch = globalThis.fetch,

@@ -25,12 +25,16 @@ function peerOf(id: string): Peer {
 }
 
 /** Open a Node device account on the app behind `frontUrl`; returns its account id. */
-export async function encryptedNodePeerOpen(id: string, frontUrl: string): Promise<string> {
+export async function encryptedNodePeerOpen(
+  id: string,
+  frontUrl: string,
+  options: { withoutAppId?: boolean } = {},
+): Promise<string> {
   const front = await jazzAppFrontAt(frontUrl);
   const cleanups: Array<() => Promise<unknown>> = [];
   const peer = await openEncryptedTestDevice(
     { serverUrl: front.url, jazz: front.jazz },
-    { app, permissions },
+    { app, permissions, ...(options.withoutAppId ? { withoutAppId: true } : {}) },
     cleanups,
   );
   peers.set(id, { peer, cleanups });
