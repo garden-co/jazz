@@ -1039,6 +1039,8 @@ mod tests {
     #[test]
     fn an_answered_call_leaves_no_waker_with_the_deadline_thread() {
         struct Counted;
+        // Not `Waker::noop()`: the test counts this waker's references.
+        #[allow(clippy::manual_noop_waker)]
         impl std::task::Wake for Counted {
             fn wake(self: std::sync::Arc<Self>) {}
         }
