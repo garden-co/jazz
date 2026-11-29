@@ -72,6 +72,8 @@ struct ScriptedConnector {
     bearers: Mutex<Vec<String>>,
     /// Each attempt's stated `local_first_founding`.
     foundings: Mutex<Vec<Option<String>>>,
+    /// Each attempt's prelude auth as the wire carries it (JSON).
+    auth_json: Mutex<Vec<String>>,
 }
 
 impl ScriptedConnector {
@@ -80,6 +82,7 @@ impl ScriptedConnector {
             steps: Mutex::new(steps.into_iter().collect()),
             bearers: Mutex::new(Vec::new()),
             foundings: Mutex::new(Vec::new()),
+            auth_json: Mutex::new(Vec::new()),
         })
     }
 
@@ -102,6 +105,10 @@ impl NativeTransportConnector for ScriptedConnector {
             .lock()
             .unwrap()
             .push(request.auth.local_first_founding.clone());
+        self.auth_json
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&request.auth).unwrap());
         Box::pin(async move {
             let connected = |terminal| ConnectedNativeTransport {
                 transport: Box::new(IdleWire),
@@ -509,6 +516,24 @@ fn a_founded_device_account_states_its_founding_on_its_socket() {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*plain.foundings.lock().unwrap(), [None]);
+    // On the wire: stated when founded, and left out entirely when not, so
+    // an endpoint-founded prelude is byte for byte what it was.
+    assert!(
+        connector
+            .auth_json
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|json| json.contains(&format!("\"local_first_founding\":\"{APP}\"")))
+    );
+    assert!(
+        plain
+            .auth_json
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|json| !json.contains("local_first_founding"))
+    );
 }
 
 static REFUSAL_WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
