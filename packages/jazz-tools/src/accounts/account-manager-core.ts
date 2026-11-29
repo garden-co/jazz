@@ -257,10 +257,12 @@ async function locateFounding(
   try {
     const response = await withinFoundingTimeout(
       fetcher(`${registry.replace(/\/$/, "")}/founding`, {
-        method: "GET",
+        // A plain-text POST: a page on another origin sends it with no preflight.
+        method: "POST",
         credentials: "omit",
         cache: "no-store",
-        headers: { authorization: `Bearer ${proof}` },
+        headers: { "content-type": "text/plain" },
+        body: proof,
         ...(controller ? { signal: controller.signal } : {}),
       }),
     );

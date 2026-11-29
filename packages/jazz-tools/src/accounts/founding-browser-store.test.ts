@@ -133,7 +133,7 @@ it.each([503, 429, 401, 408])(
 describe("restoring a device key this browser doesn't keep", () => {
   const routes = (founded: "app" | "endpoint" | null | "offline", named = APP_ID) =>
     vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (new Headers(init?.headers).has("authorization")) {
+      if (init?.method === "POST") {
         if (founded === "offline") throw new TypeError("Failed to fetch");
         return Response.json({ appId: named, founded });
       }
@@ -160,9 +160,8 @@ describe("restoring a device key this browser doesn't keep", () => {
       const namespace = expected ?? endpointNamespace();
       expect(restored.id).toBe(localFirstAccountId(namespace, restored.identity.subject));
       // It proves the key it restores, signed by that key.
-      const proof = new Headers(fetch.mock.calls.at(-1)![1]?.headers).get("authorization");
-      expect(proof).toMatch(/^Bearer /);
-      expect(JSON.parse(atob(proof!.slice(7).split(".")[1]!))).toMatchObject({
+      const proof = String(fetch.mock.calls.at(-1)![1]?.body);
+      expect(JSON.parse(atob(proof.split(".")[1]!))).toMatchObject({
         sub: backup.slice("jazz-auth-v1:".length),
       });
     },
@@ -205,7 +204,7 @@ describe("restoring a key while the backend can't say where it was founded", () 
     browser();
     let online = false;
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (new Headers(init?.headers).has("authorization")) {
+      if (init?.method === "POST") {
         if (!online) throw new TypeError("Failed to fetch");
         return Response.json({ appId: APP_ID, founded: "endpoint" });
       }
