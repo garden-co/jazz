@@ -4209,7 +4209,12 @@ pub(crate) struct FollowMemo {
 #[derive(Default)]
 pub(crate) struct StoreFacts {
     rollbacks: u64,
-    namespace: Option<[u8; 16]>,
+    /// The namespace `_jazz_meta` held when last read: `None` until read,
+    /// `Some(None)` while there is none. Every read of a store with no
+    /// namespace yet asks for it, so its absence is kept too; this
+    /// connection's own write ([`Store::persist_namespace`]) replaces it,
+    /// and a rollback forgets it.
+    namespace: Option<Option<[u8; 16]>>,
     nodes: HashMap<[u8; 16], i64>,
     tables: HashSet<String>,
 }
@@ -8301,8 +8306,8 @@ impl Store {
 
     /// The namespace `_jazz_meta` holds, without minting one.
     pub(super) async fn stored_namespace(&self) -> Result<Option<[u8; 16]>, Error> {
-        if let Some(namespace) = StoreFacts::current(&self.facts, &self.conn).namespace {
-            return Ok(Some(namespace));
+        if let Some(known) = StoreFacts::current(&self.facts, &self.conn).namespace {
+            return Ok(known);
         }
         let stored = match self
             .conn
@@ -8321,10 +8326,9 @@ impl Store {
             Err(crate::storage::SqlError::QueryReturnedNoRows) => None,
             Err(error) => return Err(storage(error)),
         };
-        // A namespace once stored is never replaced: keep it.
-        if stored.is_some() {
-            StoreFacts::current(&self.facts, &self.conn).namespace = stored;
-        }
+        // A namespace once stored is never replaced, and only
+        // `persist_namespace` stores one: keep what was read, absence too.
+        StoreFacts::current(&self.facts, &self.conn).namespace = Some(stored);
         Ok(stored)
     }
 
@@ -8335,7 +8339,7 @@ impl Store {
         )
         .await
         .map_err(storage)?;
-        StoreFacts::current(&self.facts, &self.conn).namespace = Some(namespace);
+        StoreFacts::current(&self.facts, &self.conn).namespace = Some(Some(namespace));
         Ok(())
     }
 
@@ -20014,6 +20018,38 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(block_on(store.stored_namespace()).unwrap(), Some([8; 16]));
+    }
+
+    /// A store that read "no namespace" remembers that absence, so its
+    /// reads stop asking SQLite; when the namespace then arrives
+    /// (`persist_namespace`, its only writer), the next read returns it.
+    /// Lower-level: the cached absence lives in the store's facts, which
+    /// no public API shows apart from the reads it saves.
+    #[test]
+    fn a_namespace_persisted_after_reading_none_is_read_next() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use jazz_model::model::public_schema::SchemaBuilder;
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let alice = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = alice.inner.as_ref();
+        assert_eq!(block_on(store.stored_namespace()).unwrap(), None);
+        assert_eq!(
+            block_on(store.stored_namespace()).unwrap(),
+            None,
+            "the absence is read again from what the store knows"
+        );
+        block_on(store.persist_namespace([9; 16])).unwrap();
+        assert_eq!(block_on(store.stored_namespace()).unwrap(), Some([9; 16]));
     }
 
     /// Alice's store keeps each node's code in memory once it is
