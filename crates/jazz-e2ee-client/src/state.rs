@@ -620,9 +620,14 @@ impl<K: Ord + Clone> WatchedRows<K> {
                     updated,
                     removed,
                     reset,
+                    coalesced,
                     ..
                 } => {
-                    if std::mem::take(&mut self.baseline) {
+                    // A coalesced opening also stands for the deltas that
+                    // followed it, which the reader fell too far behind to
+                    // be told one by one: not a baseline, so its rows are
+                    // changes, as every row was before baselines.
+                    if std::mem::take(&mut self.baseline) && !coalesced {
                         self.rows = added
                             .into_iter()
                             .chain(updated)

@@ -1962,3 +1962,72 @@ fn many_evictions_of_one_key_do_not_push_out_another_keys_report() {
         session.close();
     });
 }
+
+/// The versions of `space` this device holds keys of.
+fn held_versions(client: &E2eeClient, space: &SpaceAddress) -> usize {
+    let address =
+        jazz_e2ee::protocol::records::space::SpaceAddress::new(&space.scope_id, &space.identifier)
+            .unwrap();
+    client.with_held(|held| {
+        held.roots_of(&address)
+            .iter()
+            .map(|root| root.held().count())
+            .sum::<usize>()
+    })
+}
+
+/// Contract: a delivery that arrives after the watch opened is a change,
+/// served at once, even when the watch fell so far behind before its first
+/// read that its opening came coalesced with it (more changed rows than
+/// the backlog limit): a coalesced opening is not a baseline.
+///
+/// ```text
+/// bob   ──watch opens, its first read waits (the sync failed)
+/// alice ──rotates S1, S2──► bob's watch: opening + deltas coalesced
+/// bob   ──next sync: acquires S1, S2 as changes (no background pass)
+/// ```
+#[test]
+fn a_delivery_coalesced_into_the_watch_opening_is_a_change() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let session = bob.open_quiet(&server);
+        session
+            .db
+            .set_subscription_backlog_limit(std::num::NonZeroUsize::new(1).unwrap());
+        // The first turn opens the watch; its sync fails before it reads
+        // the watch. The background pass never lists its spaces, so every
+        // acquisition is the sync's.
+        session.client.fail_next_sync_for_test();
+        session.client.fail_background_lists_for_test(u32::MAX);
+        session.runtime.drive();
+        let rotator = alice.open_quiet(&server);
+        let rotated: Vec<_> = spaces[..2]
+            .iter()
+            .map(|space| rotator.address(*space))
+            .collect();
+        for address in &rotated {
+            drive(
+                &server,
+                &[&rotator.db],
+                rotator.client.rotate(&rotator.db, address),
+            )
+            .unwrap();
+            pump(&server, &rotator.db);
+        }
+        rotator.close();
+        pump(&server, &session.db);
+        session.work();
+        let work = session.drive_until(&server, |_| {
+            rotated
+                .iter()
+                .all(|address| held_versions(&session.client, address) == 2)
+        });
+        assert!(
+            work.iter().all(|(kind, _)| *kind != "background"),
+            "{work:?}"
+        );
+        session.close();
+    });
+}
