@@ -561,8 +561,11 @@ replica asks for each cached row the read admits and the answer leaves out
 whole (`ResendWhole`) instead of evicting it, and the server ships it as it
 is, or its eviction. The read reports once those arrived, and only the rows
 `members` lists, besides the replica's own pending versions and versions past
-`through` (a windowed read is reported as the replica's view of it): a stale
-copy of a row that admits another is not the server's result (`INV-SYNC-48`).
+`through`: a stale copy of a row that admits another is not the server's
+result (`INV-SYNC-48`). A windowed read reads without its window, keeps those
+rows and applies its window to them in its order: what `members` lists is the
+server's window, with the rows before its offset, which the replica holds once
+the answer arrived.
 A relay serves such a relayed read the same way.
 A row is evicted only when no live read on the replica holds it: the server
 also sends each live read's held rows (its results and the rows that support

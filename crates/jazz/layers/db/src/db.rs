@@ -14033,9 +14033,13 @@ impl TxRef<'_> {
                             view: through.view.clone(),
                             ..ReadSpec::default()
                         };
-                        let roots = inner
-                            .run_for_reader(&prepared, identity, &read, true)
-                            .await?;
+                        // Judged by its answer's listing, it reads
+                        // without its window (`listed_only`).
+                        let run = match &answer {
+                            Some(_) => sync::listed_read(&prepared),
+                            None => std::borrow::Cow::Borrowed(&*prepared),
+                        };
+                        let roots = inner.run_for_reader(&run, identity, &read, true).await?;
                         inner
                             .nest_relations(&prepared, identity, &read, roots)
                             .await
