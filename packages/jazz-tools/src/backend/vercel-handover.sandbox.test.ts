@@ -150,7 +150,9 @@ const loop = async (by) => {
 await Promise.all([loop("o1"), loop("o2")]);
 const rows = await jazz.db.all(app.notes, { tier: "remote" });
 const ids = new Set(rows.map((row) => row.id));
-console.log(JSON.stringify({ done: true, acked, missing: acked.filter((a) => !ids.has(a.id)).length, failures }));
+const summary = JSON.stringify({ done: true, acked, missing: acked.filter((a) => !ids.has(a.id)).length, failures });
+// Flushed before exiting: the summary is larger than a pipe's buffer.
+await new Promise((resolve) => process.stdout.write(summary + "\n", resolve));
 await jazz.close();
 process.exit(0);
 `;
