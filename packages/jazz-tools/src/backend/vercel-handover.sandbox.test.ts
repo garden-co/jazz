@@ -15,6 +15,7 @@
 //   JAZZ_E2E_CORE_VERSION=…        a published core version, e.g. 2.0.0-beta.6
 //
 // Everything it creates is deleted at the end, whether it passed or not.
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { GENERATION_TAG, LIVE_TAG, MOVED_FILE, generationName } from "./vercel-handover.js";
@@ -53,6 +54,47 @@ while (!fs.existsSync("/data/handover-fence")) {
 }
 fs.writeFileSync("/data/handover-e2e-acked", String(acked));
 db.close();
+`;
+
+/** Another function instance of the same app: writes through its own vercel() store. */
+const FOLLOWER = String.raw`
+import { createJazz, vercel } from "jazz-tools/backend";
+import { testApp } from "jazz-tools/testing";
+const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
+const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
+const sdk = await import("@vercel/sandbox");
+const config = JSON.parse(process.env.FOLLOWER_CONFIG);
+const jazz = await createJazz({
+  app,
+  permissions,
+  store: vercel({
+    namespace: config.namespace,
+    region: "iad1",
+    vcpus: 2,
+    idleMs: 600000,
+    rotateAfterMs: 0,
+    credentials: config.credentials,
+    backendCredential: () => config.oidc,
+    sdk,
+  }),
+}).ready();
+let stop = false;
+process.on("SIGTERM", () => { stop = true; });
+const loop = async (by) => {
+  let n = 0;
+  while (!stop) {
+    try {
+      const row = await jazz.db.insert(app.notes, { text: by + "-" + n++ }).wait({ tier: "global" });
+      console.log(JSON.stringify({ at: Date.now(), id: row.id, by }));
+    } catch (error) {
+      console.log(JSON.stringify({ at: Date.now(), by, failure: String(error) }));
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+};
+await Promise.all([loop("b1"), loop("b2")]);
+await jazz.close();
+process.exit(0);
 `;
 
 describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
@@ -192,7 +234,10 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
       const ns = `handover-jazz-${randomUUID().slice(0, 8)}`;
       const base = `jazz-${credentials.projectId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${ns}`;
       cleanup.push(async () => {
-        for (const name of [generationName(base, 2), generationName(base, 1), base]) {
+        for (const name of [
+          ...Array.from({ length: 12 }, (_, i) => generationName(base, 12 - i)),
+          base,
+        ]) {
           const sbx = await sdk.Sandbox.get({ name, ...credentials }).catch(() => null);
           await sbx?.stop().catch(() => {});
           await sbx?.delete?.().catch(() => {});
@@ -234,10 +279,41 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         };
       console.info = capture(info);
       console.warn = capture(warn);
+      // As in a deployed function: vercel() runs the core in a Sandbox only on
+      // a Vercel deployment.
+      const before = { ...process.env };
+      Object.assign(process.env, {
+        VERCEL: "1",
+        VERCEL_ENV: "preview",
+        VERCEL_PROJECT_ID: credentials.projectId,
+      });
+      cleanup.push(async () => {
+        for (const key of ["VERCEL", "VERCEL_ENV", "VERCEL_PROJECT_ID"]) {
+          if (before[key] === undefined) delete process.env[key];
+          else process.env[key] = before[key];
+        }
+      });
       // The instance that hands over (at its keepalive's first tick), and
       // another function instance that only follows.
+      // (A process opens one vercel() store, so the other instance is a
+      // process of its own, as it is on Vercel.)
       const rotating = await createJazz({ app, permissions, store: store(1) }).ready();
-      const following = await createJazz({ app, permissions, store: store(0) }).ready();
+      const follower = spawn(process.execPath, ["--input-type=module", "-e", FOLLOWER], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          FOLLOWER_CONFIG: JSON.stringify({
+            namespace: ns,
+            credentials,
+            oidc: env.JAZZ_E2E_OIDC_TOKEN,
+          }),
+        },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      let followerOut = "";
+      follower.stdout!.on("data", (d) => (followerOut += d));
+      const followerExited = new Promise((resolve) => follower.on("exit", resolve));
+      cleanup.push(async () => follower.kill("SIGKILL"));
       try {
         const acked: Array<{ at: number; id: string; by: string }> = [];
         const failures: string[] = [];
@@ -256,36 +332,50 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
             }
           }
         };
-        const writers = [
-          writer(rotating, "a1"),
-          writer(rotating, "a2"),
-          writer(following, "b1"),
-          writer(following, "b2"),
-        ];
+        const writers = [writer(rotating, "a1"), writer(rotating, "a2")];
         const deadline = Date.now() + 6 * 60_000;
         let committedAt: number | undefined;
         for (;;) {
           const b = await sdk.Sandbox.get({ name: base, ...credentials });
-          if (b.tags?.[LIVE_TAG] === generationName(base, 1)) {
+          if (Number(b.tags?.[GENERATION_TAG] ?? 0) >= 2) {
             committedAt ??= Date.now();
-            // Keep writing for a while after the commit.
+            // Two handovers (it hands over every 30 s); keep writing a while after.
             if (Date.now() - committedAt > 45_000) break;
           }
           if (Date.now() > deadline) throw new Error(`no handover committed:\n${lines.join("\n")}`);
           await new Promise((r) => setTimeout(r, 1_000));
         }
         stop = true;
-        await Promise.all(writers);
+        follower.kill("SIGTERM");
+        await Promise.all([...writers, followerExited]);
+        for (const line of followerOut.split("\n")) {
+          if (!line.startsWith("{")) continue;
+          const entry = JSON.parse(line) as {
+            at: number;
+            id?: string;
+            by: string;
+            failure?: string;
+          };
+          if (entry.failure)
+            failures.push(`${new Date(entry.at).toISOString()} ${entry.by}: ${entry.failure}`);
+          else acked.push({ at: entry.at, id: entry.id!, by: entry.by });
+        }
         // Every acknowledged write reads back, from either instance.
-        const rows = await following.db.all(app.notes, { tier: "remote" });
+        const rows = await rotating.db.all(app.notes, { tier: "remote" });
         const ids = new Set(rows.map((row: { id: string }) => row.id));
         const missing = acked.filter((a) => !ids.has(a.id));
         // Writes resumed after the commit on both instances.
         const after = (by: string) =>
           acked.filter((a) => a.by.startsWith(by) && a.at > committedAt! + 5_000);
-        const sorted = acked.map((a) => a.at).sort((x, y) => x - y);
+        // The longest wait between one writer's acknowledged writes.
         let gap = 0;
-        for (let i = 1; i < sorted.length; i++) gap = Math.max(gap, sorted[i]! - sorted[i - 1]!);
+        for (const by of new Set(acked.map((a) => a.by))) {
+          const times = acked
+            .filter((a) => a.by === by)
+            .map((a) => a.at)
+            .sort((x, y) => x - y);
+          for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i]! - times[i - 1]!);
+        }
         info(
           `handover jazz e2e: ${acked.length} writes acknowledged, ${missing.length} missing, longest gap ${gap} ms, ${failures.length} failures\n${failures.slice(0, 20).join("\n")}\n${lines.filter((l) => l.includes("jazz:")).join("\n")}`,
         );
@@ -297,7 +387,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         console.info = info;
         console.warn = warn;
         await rotating.close().catch(() => {});
-        await following.close().catch(() => {});
+        follower.kill("SIGKILL");
       }
     },
     15 * 60_000,
