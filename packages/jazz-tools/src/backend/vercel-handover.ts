@@ -286,7 +286,12 @@ export interface HandoverParams {
    * Installs this version's core on a retired first Sandbox's Drive as its
    * newest, which starts there as a forwarder; rejects if it couldn't.
    */
-  installForwarder?(sbx: HandoverSandbox): Promise<void>;
+  installForwarder?(sbx: HandoverSandbox, activate: boolean): Promise<void>;
+  /**
+   * Starts the forwarding core in a retired first Sandbox that runs (no
+   * start script would: this version's refuses a moved Drive).
+   */
+  startForwarder?(sbx: HandoverSandbox): Promise<void>;
   /** Whether the core at `base` answers `/health` within `timeoutMs`. */
   healthy(base: string, timeoutMs: number): Promise<boolean>;
   /** Reports each phase. */
@@ -358,6 +363,8 @@ export async function handOver(params: HandoverParams): Promise<string> {
   let successor: HandoverSandbox | undefined;
   let fencedAt: number | undefined;
   let originalTrust: Buffer | null = null;
+  /** The forwarding core's install during the copy (see `copying`). */
+  let preinstalled: Promise<void> = Promise.resolve();
 
   /**
    * Whether the source's fence is still this handover's, and at least
@@ -531,6 +538,12 @@ export async function handOver(params: HandoverParams): Promise<string> {
       env: { JAZZ_HANDOVER_TOKEN: token },
     });
     enter("copying");
+    // The forwarding core, ready before the cutover (not yet the Drive's
+    // core): retiring the first Sandbox then only switches to it.
+    preinstalled =
+      sourceName === base && params.installForwarder
+        ? params.installForwarder(source, false).catch(() => {})
+        : Promise.resolve();
     const copyDeadline = now() + COPY_DEADLINE_MS;
     let status: AgentStatus | undefined;
     for (;;) {
@@ -693,8 +706,10 @@ export async function handOver(params: HandoverParams): Promise<string> {
     // the live core through it. Its newest core forwards instead of opening
     // the store, and older start scripts run it once they trust it again.
     // Without that core, the trust stays fenced and nothing starts there.
+    let forwarding = false;
     if (sourceName === base && params.installForwarder) {
-      const installed = await params.installForwarder(source).then(
+      await preinstalled;
+      const installed = await params.installForwarder(source, true).then(
         () => true,
         (error: unknown) => {
           params.onPhase?.(
@@ -710,12 +725,30 @@ export async function handOver(params: HandoverParams): Promise<string> {
           .readFileToBuffer({ path: TRUST_BEFORE_FENCE_FILE })
           .catch(() => null);
         if (trusted) await source.writeFiles([{ path: TRUST_FILE, content: trusted }]);
+        forwarding = true;
       }
     }
     // A stopped Sandbox must not be touched again (that resumes it), so the
     // fence goes before the stop.
     await run(source, `rm -f ${FENCE_FILE} ${TRUST_BEFORE_FENCE_FILE} /tmp/jazz-handover-*`);
-    await source.stop();
+    // A first Sandbox that forwards starts its forwarder now, rather than
+    // stopping and waiting for an older deployment to wake it: their
+    // requests reach the live core again right away. It stops on its own
+    // once nothing keeps its session alive.
+    const forwarderStarted =
+      forwarding &&
+      !!params.startForwarder &&
+      (await params.startForwarder(source).then(
+        () => true,
+        (error: unknown) => {
+          params.onPhase?.(
+            "committed",
+            `starting the forwarder on ${sourceName} failed; it starts when an older deployment wakes it: ${String(error)}`,
+          );
+          return false;
+        },
+      ));
+    if (!forwarderStarted) await source.stop();
     // Generation 0 stays: older versions look a core up by its name only, and
     // must find a Sandbox that says it moved, not none (which would create one).
     if (sourceName !== base) {

@@ -715,6 +715,8 @@ export function installForwarderScript(
   tarballUrl: string,
   /** @internal Prefix for /data and /tmp, for tests. */
   root = "",
+  /** Make it the Drive's core (`/data/version`); without, only install it. */
+  activate = true,
 ): string {
   return `set -euo pipefail
 data=${shellQuote(`${root}/data`)}
@@ -722,10 +724,17 @@ run=${shellQuote(`${root}/tmp`)}
 exec 9>"$run/jazz.lock"
 flock 9
 forwarder=${shellQuote(`${FORWARDER_VERSION_PREFIX}${version}`)}
+target="$data/bin/jazz-napi-$forwarder.node"
 candidate="$run/jazz-forwarder-$$.node"
 rm -f "$candidate"
-# Always this version's own core, never a file of some name another build
-# left on the Drive.
+# Installed already (before the cutover, say): checked again, never trusted.
+if [ -s "$target" ] && node -e ${shellQuote(FORWARD_CHECK)} "$target" 2>/dev/null; then
+  ${activate ? `printf '%s\\n' "$forwarder" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"` : ":"}
+  echo "$forwarder"
+  exit 0
+fi
+# This version's own core, never a file of some name another build left on
+# the Drive.
 node -e ${shellQuote(DOWNLOAD_CORE)} ${shellQuote(tarballUrl)} "$run/download.kind" 2>"$run/download.err" \
   | tar xz -O ${CORE_ADDON} > "$candidate" || true
 if [ ! -s "$candidate" ]; then
@@ -741,9 +750,47 @@ if ! node -e ${shellQuote(FORWARD_CHECK)} "$candidate" 2>"$run/forward-check.err
   exit 3
 fi
 mkdir -p "$data/bin"
-mv "$candidate" "$data/bin/jazz-napi-$forwarder.node"
-printf '%s\\n' "$forwarder" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"
+mv "$candidate" "$target"
+${activate ? `printf '%s\\n' "$forwarder" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"` : ":"}
 echo "$forwarder"
+`;
+}
+
+/**
+ * Starts the forwarding core in a retired first Sandbox (a moved Drive
+ * whose `/data/version` names an installed forwarder), as an older
+ * version's start script would, but right away: the handover runs it when
+ * it retires the Sandbox. Refuses anything else.
+ *
+ * @internal
+ */
+export function forwarderStartScript(
+  trust: TrustedWorkload,
+  blobs?: VercelS3 | VercelBlob,
+  /** @internal Prefix for /data and /tmp, for tests. */
+  root = "",
+): string {
+  return `set -euo pipefail
+data=${shellQuote(`${root}/data`)}
+run=${shellQuote(`${root}/tmp`)}
+exec 9>"$run/jazz.lock"
+flock 9
+[ -s "$data/moved" ] || { echo "not a moved Drive"; exit 1; }
+version=$(cat "$data/version" 2>/dev/null || true)
+case "$version" in
+  ${FORWARDER_VERSION_PREFIX}*) ;;
+  *) echo "no forwarding core is installed ($version)"; exit 1 ;;
+esac
+addon="$data/bin/jazz-napi-$version.node"
+[ -s "$addon" ] || { echo "$addon is missing"; exit 1; }
+app_id=$(cat "$data/app-id")
+printf '%s\\n' "$version" > "$run/jazz.version"
+echo $$ > "$run/jazz.pid"
+date +%s > "$run/jazz.launched"
+exec 9>&-${blobsSetup(blobs)}
+exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
+    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs)),
+  )} >>"$data/server.log" 2>&1
 `;
 }
 
@@ -1360,10 +1407,14 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
   };
 
   /** Install this version's core on a retired first Sandbox (see `installForwarderScript`). */
-  const installForwarder = async (sbx: SandboxHandle) => {
+  const installForwarder = async (sbx: SandboxHandle, activate: boolean) => {
     const done = await sbx.runCommand({
       cmd: "bash",
-      args: ["-c", installForwarderScript(version, tarballUrl), "jazz-install-forwarder"],
+      args: [
+        "-c",
+        installForwarderScript(version, tarballUrl, "", activate),
+        "jazz-install-forwarder",
+      ],
     });
     if (!done || done.exitCode !== 0) {
       throw new Error(
@@ -2009,7 +2060,14 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
         driveName,
         maxDriveBytes: options.maxDriveBytes ?? 10 * 1024 ** 3,
         startServer: (sbx) => startServer(sbx as SandboxHandle),
-        installForwarder: (sbx) => installForwarder(sbx as SandboxHandle),
+        installForwarder: (sbx, activate) => installForwarder(sbx as SandboxHandle, activate),
+        startForwarder: async (sbx) => {
+          await (sbx as SandboxHandle).runCommand({
+            cmd: "bash",
+            args: ["-c", forwarderStartScript(trust, blobs), "jazz-start-forwarder"],
+            detached: true,
+          });
+        },
         healthy: (url, timeoutMs) => healthy(url, timeoutMs, {}),
         onPhase: (phase, detail) =>
           console.info(

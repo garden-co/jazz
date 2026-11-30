@@ -18,6 +18,7 @@ import {
   DOWNLOAD_CORE,
   claimRecycleScript,
   coreStateScript,
+  forwarderStartScript,
   installForwarderScript,
   newerVersion,
   releaseRecycleScript,
@@ -443,8 +444,8 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     spawnSync("tar", ["czf", join(root, "serve", name), "-C", dir, "package"]);
     return `http://test/serve/${name}`;
   }
-  const installForwarder = (version: string, url: string) =>
-    spawnSync("bash", ["-c", installForwarderScript(version, url, root)], {
+  const installForwarder = (version: string, url: string, activate = true) =>
+    spawnSync("bash", ["-c", installForwarderScript(version, url, root, activate)], {
       env: { ...process.env, PATH: `${join(root, "fakebin")}:${process.env.PATH}` },
     });
 
@@ -536,6 +537,40 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     rmSync(join(root, "data/trust"));
     expect(await startReleasedBeta6()).toBe(1);
     expect(read("servers.log")).toBeUndefined();
+  });
+
+  it("installs the forwarding core ahead of the cutover without making it the Drive's core", () => {
+    retiredBase();
+    const url = serveCore("forwarding.tgz", "addon forward");
+    expect(installForwarder("2.0.0-beta.7", url, false).status).toBe(0);
+    expect(read("data/bin/jazz-napi-9999.0.0-forwarder-2.0.0-beta.7.node")).toBe("addon forward");
+    expect(read("data/version")).toBe(RETIRED_VERSION);
+    // At retirement it is checked again, then made the Drive's core.
+    rmSync(join(root, "serve/forwarding.tgz"));
+    expect(installForwarder("2.0.0-beta.7", url).status).toBe(0);
+    expect(read("data/version")).toBe("9999.0.0-forwarder-2.0.0-beta.7");
+  });
+
+  it("starts the forwarding core in a retired base right away, and nothing else", async () => {
+    retiredBase();
+    const run = () => {
+      const child = spawn("bash", ["-c", forwarderStartScript(trust, undefined, root)], {
+        stdio: "ignore",
+        env: { ...process.env, PATH: `${join(root, "fakebin")}:${process.env.PATH}` },
+      });
+      children.push(child);
+      return new Promise<number>((resolve) => child.on("exit", (code) => resolve(code ?? -1)));
+    };
+    // No forwarding core yet: it refuses (the retired version names none).
+    expect(await run()).toBe(1);
+    expect(read("servers.log")).toBeUndefined();
+    expect(
+      installForwarder("2.0.0-beta.7", serveCore("forwarding.tgz", "addon forward")).status,
+    ).toBe(0);
+    void run();
+    for (let i = 0; i < 100 && !read("servers.log"); i++)
+      await new Promise((r) => setTimeout(r, 50));
+    expect(servers().map((server) => server.version)).toEqual(["9999.0.0-forwarder-2.0.0-beta.7"]);
   });
 
   it("this version's start script never starts a core on a retired Drive: it follows the base", async () => {

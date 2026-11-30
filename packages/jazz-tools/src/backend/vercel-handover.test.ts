@@ -249,11 +249,15 @@ function fakeVercel(script: {
         started.push(name);
         boxes.get(name)!.core = true;
       },
-      installForwarder: async (sbx) => {
+      installForwarder: async (sbx, activate) => {
         const b = [...boxes.values()].find((x) => sbx.domain(1) === `https://${x.name}-1.example`)!;
-        calls.push(`${b.name}: install forwarder`);
+        calls.push(`${b.name}: ${activate ? "install forwarder" : "prepare forwarder"}`);
         if (script.forwarder === "fails") throw new Error("download failed");
-        b.files.set("/data/version", Buffer.from("2.0.0-beta.7\n"));
+        if (activate) b.files.set("/data/version", Buffer.from("2.0.0-beta.7\n"));
+      },
+      startForwarder: async (sbx) => {
+        const b = [...boxes.values()].find((x) => sbx.domain(1) === `https://${x.name}-1.example`)!;
+        calls.push(`${b.name}: start forwarder`);
       },
       healthy: async (url) =>
         url.includes(`${BASE}-g`) ? script.successorHealthy !== false : true,
@@ -339,7 +343,14 @@ describe("vercel() handover", () => {
       );
       expect(source.files.get("/data/trust")?.toString()).toBe(TRUST);
       expect(source.files.has(FENCE_FILE)).toBe(false);
-      expect(source.status).toBe("stopped");
+      // The forwarding core was installed during the copy, made the Drive's
+      // core at retirement, and started right away: the base keeps running,
+      // as a forwarder, instead of waiting for an older deployment to wake it.
+      expect(vercel.calls.indexOf(`${BASE}: prepare forwarder`)).toBeLessThan(
+        vercel.calls.indexOf(`${BASE}: stop core`),
+      );
+      expect(vercel.calls).toContain(`${BASE}: start forwarder`);
+      expect(source.status).toBe("running");
       expect(source.deleted).toBe(false);
       // The source's core stopped before the successor's started.
       expect(vercel.calls.indexOf(`${BASE}: stop core`)).toBeLessThan(
@@ -361,6 +372,9 @@ describe("vercel() handover", () => {
       // names no workload.
       expect(source.files.get("/data/version")?.toString()).toBe(`${RETIRED_VERSION}\n`);
       expect(source.files.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}\n`);
+      // No forwarder: it stops, as before.
+      expect(vercel.calls).not.toContain(`${BASE}: start forwarder`);
+      expect(source.status).toBe("stopped");
     } finally {
       vercel.restore();
     }
