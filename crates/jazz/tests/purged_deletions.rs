@@ -515,6 +515,37 @@ fn a_deleted_delivery_waits_out_the_horizon() {
     assert_eq!(stored_rows(&path), (0, 0), "both purged");
 }
 
+/// A purge pass that fails, as on a storage failure, fails no tick: the
+/// tick's later work still runs, and the pass is tried again after a wait
+/// that doubles with each failure in a row, then purges as usual.
+///
+/// ```text
+/// tick: purge ✗, waits 1s ── tick: no pass ── +1s: purge ✗, waits 2s
+///   ── +1s: no pass ── +1s: purged
+/// ```
+#[test]
+fn a_failing_purge_backs_off_and_fails_no_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let clock = Clock::now();
+    let server = authority(&path, &clock, 0);
+    deliver(&server, 1, [1, 2]);
+    supersede(&server, 1, [1, 2]);
+    server.fail_next_purges_for_test(2);
+    let tick = |what: &str| {
+        block_on(server.tick()).unwrap_or_else(|error| panic!("{what}: the tick failed: {error}"));
+        stored_rows(&path)
+    };
+    assert_eq!(tick("first pass"), (2, 2), "the first pass failed");
+    assert_eq!(tick("at once"), (2, 2), "no pass before its wait");
+    clock.advance(1_000);
+    assert_eq!(tick("after 1s"), (2, 2), "the second pass failed too");
+    clock.advance(1_000);
+    assert_eq!(tick("after 1s more"), (2, 2), "the second wait is longer");
+    clock.advance(1_000);
+    assert_eq!(tick("after 2s"), (0, 0), "purged once the wait is over");
+}
+
 /// The pass resumes where it stopped: after it walked 300 live
 /// deliveries, purging three new deletes walks those three rows, not the
 /// table.

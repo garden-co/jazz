@@ -2234,6 +2234,10 @@ impl Db {
                 prior_served: Cell::default(),
                 purged: RefCell::default(),
                 purge_horizon_ms: config.purge_horizon_ms,
+                purge_failures: Cell::default(),
+                purge_retry_at: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                failing_purges: Cell::default(),
                 prior_hold: Cell::default(),
                 prior_ack_point: Cell::default(),
                 released_reads: RefCell::default(),
@@ -2798,11 +2802,10 @@ impl Db {
                 .await?;
             // After `sync_tick`: every delete accepted so far was fanned
             // out, so a session watching a row is sent its deleted image
-            // before the row is purged. This order is the guarantee.
-            self.inner
-                .without_overlay()
-                .purge_deleted(purge::PURGE_ROWS_PER_TICK)
-                .await?;
+            // before the row is purged. This order is the guarantee. A
+            // failed pass is logged and backs off, and never fails the tick
+            // or holds up the rest of it.
+            self.inner.without_overlay().purge_step().await;
         }
         self.pump_chunk_store().await
     }
@@ -3286,6 +3289,15 @@ impl Db {
     #[doc(hidden)]
     pub fn set_hlc_for_test(&self, hlc: u64) {
         self.inner.hlc_last.set(hlc);
+    }
+
+    /// Make the next `passes` purge passes fail, as a storage failure
+    /// would: the tick's handling of it is exercised without breaking the
+    /// store.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_next_purges_for_test(&self, passes: usize) {
+        self.inner.failing_purges.set(passes);
     }
 
     /// Make the next ticks fail with `codes`, in order, before doing any
@@ -11903,6 +11915,13 @@ struct Store {
     purged: RefCell<BTreeMap<String, purge::Purged>>,
     /// How long a deleted row of a purged table is kept (ms).
     purge_horizon_ms: u64,
+    /// Purge passes that failed in a row, and when the next may run (the
+    /// store's clock, ms): [`Store::purge_step`] backs off after a failure.
+    purge_failures: Cell<u32>,
+    purge_retry_at: Cell<Option<u64>>,
+    /// Purge passes that fail next, for tests of the backoff.
+    #[cfg(any(test, feature = "testing"))]
+    failing_purges: Cell<usize>,
     prior_hold: Cell<Option<u64>>,
     next_advice: Cell<u64>,
     upstream: RefCell<Option<Rc<sync::UpstreamPort>>>,

@@ -44,6 +44,10 @@ pub const DEFAULT_PURGE_HORIZON_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// position (a commit's rows share one, and are walked together).
 pub(crate) const PURGE_ROWS_PER_TICK: usize = 256;
 
+/// The first and longest waits (ms) before a pass that failed runs again
+/// ([`Store::purge_step`]).
+const PURGE_RETRY_MS: (u64, u64) = (1_000, 60_000);
+
 /// The purge state's encoding, version 1: per stored table, where the pass
 /// walked through and the newest delete position it purged.
 pub(crate) const PURGED_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_purged_v1 \
@@ -141,6 +145,41 @@ impl Store {
         })
     }
 
+    /// The tick's purge pass, unless one failed and its wait is not over.
+    /// A failure is logged and the next pass waits, 1s doubling with each
+    /// failure in a row up to a minute, by the store's clock. It never
+    /// fails the tick: purging only reclaims space, a failed pass recorded
+    /// nothing, and the tick's later work must not wait on it.
+    pub(crate) async fn purge_step(&self) {
+        let now = self.hlc_clock_ms();
+        let (first, longest) = PURGE_RETRY_MS;
+        // A clock set back past the longest wait: due now, not stuck.
+        if self
+            .purge_retry_at
+            .get()
+            .is_some_and(|at| now < at && at - now <= longest)
+        {
+            return;
+        }
+        match self.purge_deleted(PURGE_ROWS_PER_TICK).await {
+            Ok(_) => {
+                self.purge_failures.set(0);
+                self.purge_retry_at.set(None);
+            }
+            Err(error) => {
+                let failures = self.purge_failures.get();
+                let wait = first.saturating_mul(1 << failures.min(16)).min(longest);
+                self.purge_failures.set(failures.saturating_add(1));
+                self.purge_retry_at.set(Some(now.saturating_add(wait)));
+                tracing::warn!(
+                    error = %error,
+                    retry_in_ms = wait,
+                    "purging deleted rows failed; the next pass waits"
+                );
+            }
+        }
+    }
+
     /// Purge deleted rows of [`PURGED_TABLES`] whose delete is past the
     /// horizon, walking at most about `budget` rows. `Db::tick` runs it
     /// after its sync tick fanned the deletes out.
@@ -153,6 +192,14 @@ impl Store {
     pub(crate) async fn purge_deleted(&self, budget: usize) -> Result<usize, Error> {
         if !self.authority.get() || !self.conn.is_autocommit() {
             return Ok(0);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if self.failing_purges.get() > 0 {
+            self.failing_purges.set(self.failing_purges.get() - 1);
+            return Err(Error::new(
+                ErrorCode::Storage,
+                "a purge failure injected by a test",
+            ));
         }
         // The last position of the millisecond the horizon reaches back to.
         // With no horizon, what the store serves as settled bounds the pass:
