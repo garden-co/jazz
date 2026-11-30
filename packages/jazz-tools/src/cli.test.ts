@@ -534,3 +534,42 @@ export const permissions = definePermissions({
     );
   });
 });
+
+describe("generate on an app that lost migrations/system-policies.ts", () => {
+  it("refuses to move the app back, even with --force or --check, and writes nothing", async () => {
+    const { root } = await createWorkspace();
+    await writeFile(join(root, "package.json"), '{"type":"module"}');
+    await writeFile(
+      join(root, "schema.ts"),
+      `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted() }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+    );
+    await createAppMigration({ cwd: root, name: "initial" });
+    await generateApp({ cwd: root });
+    const generated = await readFile(join(root, "jazz.app.json"), "utf8");
+    const version = JSON.parse(generated).encryption.systemPolicies as number;
+    expect(version).toBeGreaterThan(1);
+
+    await rm(join(root, "migrations", "system-policies.ts"));
+    for (const options of [{}, { force: true }, { check: true }]) {
+      await expect(generateApp({ cwd: root, ...options })).rejects.toMatchObject({
+        code: "JAZZ_SYSTEM_POLICIES_MOVED_BACK",
+        message: expect.stringContaining(
+          `jazz.app.json is on Jazz's system policies version ${version}, but migrations/system-policies.ts is missing, so this would move the app back to version 1.`,
+        ),
+      });
+    }
+    expect(await readFile(join(root, "jazz.app.json"), "utf8")).toBe(generated);
+
+    // `migrations create` writes the file again, and generate goes on.
+    await createAppMigration({ cwd: root, name: "restore" });
+    await generateApp({ cwd: root });
+    expect(await readFile(join(root, "jazz.app.json"), "utf8")).toBe(generated);
+  });
+});

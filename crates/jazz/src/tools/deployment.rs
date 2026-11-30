@@ -131,6 +131,15 @@ pub enum DeploymentError {
          upgrade the server"
     )]
     UnsupportedSystemPolicies { version: u32, newest: u32 },
+    /// The app moves to an older system policies version than a bundle
+    /// the store already published: an app never moves back.
+    #[error(
+        "system policies version {version} is older than version {deployed}, which this app has \
+         already deployed: an app never moves back to an older version. Deploy with \
+         `encryption.systemPolicies` {deployed} (in an app with schema.ts, keep \
+         `migrations/system-policies.ts`, which `jazz-tools migrations create` writes)"
+    )]
+    OlderSystemPolicies { version: u32, deployed: u32 },
 }
 
 fn display_tables(tables: &[TableName]) -> String {
@@ -605,6 +614,53 @@ fn prepare(
         },
         warnings,
     ))
+}
+
+/// Refuses `prepared` when it publishes a new bundle on an older system
+/// policies version than one of the bundles the store has `published`
+/// (each with its id): an app never moves back, so a member's deletes
+/// allowed under the later version are never refused again by its
+/// clients' older rules. Republishing a bundle the store has is allowed: a
+/// backend still on the earlier version restarts beside one on the later.
+pub fn check_system_policies_not_lowered<'a>(
+    published: impl IntoIterator<
+        Item = (
+            crate::catalogue::BundleId,
+            &'a crate::catalogue::Permissions,
+        ),
+    >,
+    prepared: &PreparedDeployment,
+) -> Result<(), DeploymentError> {
+    use artifact::system_tables::bundled_system_policies;
+    let source = prepared.active_schema().public_schema();
+    let permissions: crate::catalogue::Permissions = source
+        .iter()
+        .filter(|(_, table)| table.policies != TablePolicies::default())
+        .map(|(name, table)| (*name, table.policies.clone()))
+        .collect();
+    let Some(version) = bundled_system_policies(&permissions) else {
+        return Ok(());
+    };
+    let hash = SchemaHash::compute(source);
+    let id = crate::catalogue::bundle_id(&hash, &permissions).map_err(|error| {
+        DeploymentError::InvalidPermissions {
+            schema: hash,
+            reason: error.to_string(),
+        }
+    })?;
+    let mut deployed = None;
+    for (known, policies) in published {
+        if known == id {
+            return Ok(());
+        }
+        deployed = deployed.max(bundled_system_policies(policies));
+    }
+    match deployed {
+        Some(deployed) if deployed > version => {
+            Err(DeploymentError::OlderSystemPolicies { version, deployed })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The app's `encryption.systemPolicies`, before anything else: a version

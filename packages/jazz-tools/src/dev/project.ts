@@ -90,6 +90,7 @@ async function coverageWarnings(app: string, permissions: string): Promise<strin
  */
 export async function generateApp(options: GenerateOptions): Promise<GenerateResult> {
   const app = await loadTsApp(options.cwd, { loadModule: options.loadModule });
+  await refuseOlderSystemPolicies(app);
   const files = await writtenFiles(app);
   const warnings = [...app.warnings, ...(await coverageWarnings(files.app, files.permissions))];
   const targets: [string, string][] = [
@@ -163,6 +164,45 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
     bindings: [...outcome.current, ...outcome.written],
     warnings: [...outcome.warnings, ...warnings],
   };
+}
+
+/** The system policies version an app file names: 1, the first release's, when it names none. */
+function systemPoliciesOf(app: { encryption?: Record<string, unknown> } | undefined): number {
+  const version = app?.encryption?.systemPolicies;
+  return typeof version === "number" && Number.isInteger(version) && version >= 1 ? version : 1;
+}
+
+/**
+ * Refuses, even with `--force` or `--check`, to replace a `jazz.app.json` on
+ * a later system policies version than the app's TS gives: an app never
+ * moves back, and the server refuses a deploy that would. This happens when
+ * `migrations/system-policies.ts`, the only record of a `schema.ts` app's
+ * version, was deleted or edited.
+ */
+async function refuseOlderSystemPolicies(app: TsApp): Promise<void> {
+  const path = join(app.dir, APP_FILE);
+  if (!existsSync(path)) return;
+  let existing: { encryption?: Record<string, unknown> } | undefined;
+  try {
+    existing = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    return;
+  }
+  const before = systemPoliciesOf(existing);
+  const after = systemPoliciesOf(app.app);
+  if (after >= before) return;
+  const { SYSTEM_POLICIES_FILE } = await migrationsTooling();
+  const marker = `migrations/${SYSTEM_POLICIES_FILE}`;
+  const found = existsSync(join(app.dir, MIGRATIONS_DIR, SYSTEM_POLICIES_FILE))
+    ? `${marker} records version ${after}`
+    : `${marker} is missing`;
+  throw Object.assign(
+    new Error(
+      `${shown(app.dir, APP_FILE)} is on Jazz's system policies version ${before}, but ${found}, so this would move the app back to version ${after}. ` +
+        `An app never moves back, and the server refuses it. Restore ${marker} from version control, or run \`jazz-tools migrations create --name <name>\` to write it again.`,
+    ),
+    { code: "JAZZ_SYSTEM_POLICIES_MOVED_BACK" },
+  );
 }
 
 /** Whether two JSON texts hold the same value, keys in the same order (line endings and layout aside). */

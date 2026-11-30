@@ -803,6 +803,23 @@ pub const LATEST_RELEASED_SYSTEM_POLICIES: u32 = 2;
 /// the first release's, keeps every delivery.
 pub const COMPACTION_SYSTEM_POLICIES: u32 = 2;
 
+/// The system policies version whose rules `permissions` carry for Jazz's
+/// system tables, read from the rules themselves: a bundle stores no
+/// version beside them. `None` when it has no system tables.
+pub fn bundled_system_policies(permissions: &Permissions) -> Option<u32> {
+    // Versions 1 and 2 differ only in a key delivery's DELETE rule, which
+    // version 1 derives as `false`. A later version must be told apart here.
+    const _: () = assert!(LATEST_RELEASED_SYSTEM_POLICIES == 2);
+    let deliveries = permissions.get(&TableName::from(SPACE_DELIVERIES))?;
+    Some(
+        if deliveries.delete == OperationPolicy::using(PolicyExpr::False) {
+            1
+        } else {
+            COMPACTION_SYSTEM_POLICIES
+        },
+    )
+}
+
 /// The newest system policies version this build derives.
 pub fn latest_system_policies() -> u32 {
     LATEST_RELEASED_SYSTEM_POLICIES

@@ -117,6 +117,40 @@ async fn a_newer_system_policies_version_is_refused_with_its_own_code() {
     );
 }
 
+/// An app never moves back to an older system policies version. Alice's
+/// app deploys on version 1, then a canary on version 2. Her backend still
+/// on version 1 restarts and republishes the bundle the server has, which
+/// is allowed; a changed app on version 1 (it lost the record of its move)
+/// is refused, with its own code and both versions in its details.
+///
+/// ```text
+/// v1 bundle A ──► ok;  v2 bundle B ──► ok;  A again ──► ok
+/// v1 bundle C (changed) ──► 422 older_system_policies {1, deployed 2}
+/// ```
+#[tokio::test]
+async fn a_deploy_never_moves_an_app_back_to_older_system_policies() {
+    let router = router().await;
+    let first = loaded("ownerId = session.user").deployment_body(false);
+    let mut later = first.clone();
+    later["encryption"]["settings"]["systemPolicies"] = json!(2);
+    for body in [&first, &later, &first] {
+        let (status, error) = publish(&router, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{error}");
+    }
+    let changed = loaded("true").deployment_body(false);
+    let (status, error) = publish(&router, changed).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["code"], "older_system_policies", "{error}");
+    assert_eq!(error["details"], json!({ "version": 1, "deployed": 2 }));
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("migrations/system-policies.ts"),
+        "{error}"
+    );
+}
+
 /// The server warns of a broad space-table update rule it can see.
 #[tokio::test]
 async fn the_deploy_answers_with_its_warnings() {
