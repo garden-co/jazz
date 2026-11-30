@@ -38,6 +38,9 @@ pub const FORWARD_FORMAT: u32 = 1;
 
 /// The header a backend presents its credential in (jazz-tools' `CREDENTIAL_HEADER`).
 pub const CREDENTIAL_HEADER: &str = "x-jazz-backend-credential";
+/// A forwarder's `/health` carries it: older backends take the 200, newer
+/// ones look the live core up (jazz-tools' `healthy()`).
+pub const FORWARDING_HEADER: &str = "x-jazz-forwarding";
 /// Vercel's router sets it on an answer it gave itself: the request never reached the core.
 const ROUTER_ERROR_HEADER: &str = "x-vercel-error";
 /// The base Sandbox's tag naming the Sandbox that serves the core.
@@ -112,22 +115,26 @@ pub fn read_moved(data_dir: &Path) -> Result<Option<Moved>, String> {
 pub struct ForwardConfig {
     /// The core's first Sandbox (its tags name the live one).
     pub base: String,
-    /// The workload subject this core trusts; requests with another token
-    /// are refused here, before any of it reaches Vercel's API.
-    pub trusted_subject: Option<String>,
+    /// The workload this core trusts: a request's token is verified against
+    /// its issuer (signature, issuer, audience, subject, expiry) before any
+    /// of it reaches Vercel's API. Without one, every request is refused.
+    pub trusted: Option<crate::middleware::workload::TrustedWorkload>,
     /// Vercel's API (overridable for tests).
     pub api: String,
 }
 
 impl ForwardConfig {
-    pub fn new(moved: &Moved, trusted_subject: Option<String>) -> Result<Self, String> {
+    pub fn new(
+        moved: &Moved,
+        trusted: Option<crate::middleware::workload::TrustedWorkload>,
+    ) -> Result<Self, String> {
         let base = moved
             .base
             .clone()
             .ok_or("the moved file names no base Sandbox; not forwarding")?;
         Ok(Self {
             base,
-            trusted_subject,
+            trusted,
             api: std::env::var("JAZZ_FORWARD_VERCEL_API")
                 .unwrap_or_else(|_| "https://api.vercel.com".to_owned()),
         })
@@ -149,18 +156,54 @@ struct Target {
 
 struct Forwarder {
     config: ForwardConfig,
+    verifier: Option<crate::middleware::workload::WorkloadVerifier>,
     http: reqwest::Client,
     target: tokio::sync::Mutex<Option<Target>>,
-    /// One wake at a time: concurrent requests wait for it.
+    /// One lookup or wake at a time: concurrent requests wait for it.
     waking: tokio::sync::Mutex<()>,
+    /// The freshest verified token, for keeping the live session awake
+    /// while a long-lived socket outlives the token it opened with.
+    latest: tokio::sync::Mutex<Option<(String, Claims, u64)>>,
 }
 
-/// The claims of a Vercel OIDC token the forwarder needs (unverified here:
-/// Vercel's API and the live core verify it).
+/// The claims of a verified Vercel OIDC token the forwarder needs.
+#[derive(Clone)]
 struct Claims {
     subject: String,
     team: String,
     project: String,
+}
+
+/// A token's expiry (`exp`, seconds), read after it was verified.
+fn expiry(token: &str) -> u64 {
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload.trim_end_matches('='))
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get("exp").and_then(|exp| exp.as_u64()))
+        .unwrap_or(0)
+}
+
+/// Whether `name` can be a Sandbox name (it goes into an API path).
+fn sandbox_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// What a forwarder answers when the live core can't be reached; the cause
+/// goes to its log, not to the caller.
+fn unreachable_live() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        "this core moved, and the Sandbox that serves it now can't be reached",
+    )
+        .into_response()
 }
 
 fn claims(token: &str) -> Option<Claims> {
@@ -200,36 +243,29 @@ fn hop_by_hop(name: &HeaderName) -> bool {
 }
 
 impl Forwarder {
-    /// The token a request carries, if it is the trusted workload's.
-    fn token(&self, headers: &HeaderMap) -> Result<(String, Claims), Box<Response>> {
+    /// The token a request carries, verified as the trusted workload's
+    /// (signature, issuer, audience, subject, expiry) before anything else
+    /// uses it.
+    async fn authorize(&self, headers: &HeaderMap) -> Result<(String, Claims), Box<Response>> {
+        let refuse = |why: &'static str| Box::new((StatusCode::UNAUTHORIZED, why).into_response());
         let token = headers
             .get(CREDENTIAL_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-            .ok_or_else(|| {
-                Box::new(
-                    (
-                        StatusCode::UNAUTHORIZED,
-                        "this core moved; requests need a backend credential",
-                    )
-                        .into_response(),
-                )
-            })?;
-        let claims = claims(&token).ok_or_else(|| {
-            Box::new(
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "the backend credential is not a Vercel OIDC token",
-                )
-                    .into_response(),
-            )
-        })?;
-        if let Some(trusted) = &self.config.trusted_subject
-            && &claims.subject != trusted
-        {
-            return Err(Box::new(
-                (StatusCode::UNAUTHORIZED, "not this core's workload").into_response(),
-            ));
+            .ok_or_else(|| refuse("this core moved; requests need a backend credential"))?;
+        let Some(verifier) = &self.verifier else {
+            return Err(refuse("this core trusts no workload"));
+        };
+        let now = now_ms() / 1000;
+        if let Err(error) = verifier.verify(&token, now).await {
+            info!("forwarding: refused a request: {error}");
+            return Err(refuse("not this core's workload"));
+        }
+        let claims = claims(&token).ok_or_else(|| refuse("the backend credential names no Vercel project"))?;
+        let exp = expiry(&token);
+        let mut latest = self.latest.lock().await;
+        if latest.as_ref().is_none_or(|(_, _, held)| exp > *held) {
+            *latest = Some((token.clone(), claims.clone(), exp));
         }
         Ok((token, claims))
     }
@@ -296,10 +332,14 @@ impl Forwarder {
         }
         let asked = Instant::now();
         let _one = self.waking.lock().await;
-        // Another request may have woken it while this one waited.
-        if wake
-            && let Some(target) = self.target.lock().await.clone()
-            && target.woken.is_some_and(|woken| woken > asked)
+        // Another request may have looked it up (or woken it, if this one
+        // wakes) while this one waited.
+        if let Some(target) = self.target.lock().await.clone()
+            && (if wake {
+                target.woken.is_some_and(|woken| woken > asked)
+            } else {
+                target.checked > asked
+            })
         {
             return Ok(target);
         }
@@ -327,6 +367,9 @@ impl Forwarder {
             return Err(
                 "the base Sandbox names itself as live; not forwarding to itself".to_owned(),
             );
+        }
+        if !sandbox_name(&live) {
+            return Err(format!("the base Sandbox's {LIVE_TAG} tag is not a Sandbox name"));
         }
         let resume: &[(&str, &str)] = if wake { &[("resume", "true")] } else { &[] };
         let found = self
@@ -403,8 +446,13 @@ impl Forwarder {
         Ok(target)
     }
 
-    /// Keep the live session from ending while traffic flows.
-    async fn keep_awake(&self, token: &str, claims: &Claims) {
+    /// Keep the live session from ending while traffic flows, with the
+    /// freshest verified token any request brought.
+    async fn keep_awake(&self) {
+        let Some((token, claims, _)) = self.latest.lock().await.clone() else {
+            return;
+        };
+        let (token, claims) = (&token, &claims);
         let Some(target) = self.target.lock().await.clone() else {
             return;
         };
@@ -449,10 +497,12 @@ async fn forward_http(forwarder: &Forwarder, request: Request) -> Response {
         .unwrap_or("/")
         .to_owned();
     if path == "/health" {
-        // The forwarder answers; requests wake the live core.
-        return (StatusCode::OK, "forwarding").into_response();
+        // The forwarder answers (requests wake the live core), and says it
+        // forwards: older backends take the 200, newer ones look the live
+        // core up instead of going through here.
+        return (StatusCode::OK, [(FORWARDING_HEADER, "1")], "forwarding").into_response();
     }
-    let (token, claims) = match forwarder.token(&parts.headers) {
+    let (token, claims) = match forwarder.authorize(&parts.headers).await {
         Ok(found) => found,
         Err(response) => return *response,
     };
@@ -471,11 +521,7 @@ async fn forward_http(forwarder: &Forwarder, request: Request) -> Response {
             Ok(target) => target,
             Err(error) => {
                 warn!("forwarding: {error}");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("this core moved, and its new Sandbox can't be reached: {error}"),
-                )
-                    .into_response();
+                return unreachable_live();
             }
         };
         let mut upstream = forwarder
@@ -489,7 +535,7 @@ async fn forward_http(forwarder: &Forwarder, request: Request) -> Response {
         }
         match upstream.send().await {
             Ok(response) if !response.headers().contains_key(ROUTER_ERROR_HEADER) => {
-                forwarder.keep_awake(&token, &claims).await;
+                forwarder.keep_awake().await;
                 let mut out = Response::builder().status(response.status());
                 for (name, value) in response.headers() {
                     if !hop_by_hop(name) {
@@ -504,16 +550,12 @@ async fn forward_http(forwarder: &Forwarder, request: Request) -> Response {
             Ok(response) if attempt == 0 => drop(response),
             Err(_) if attempt == 0 => {}
             Ok(response) => {
-                let status = response.status();
-                return (status, "this core moved, and its new Sandbox didn't answer")
-                    .into_response();
+                warn!("forwarding: the live core answered {} after a wake", response.status());
+                return unreachable_live();
             }
             Err(error) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    format!("this core moved, and its new Sandbox didn't answer: {error}"),
-                )
-                    .into_response();
+                warn!("forwarding: the live core didn't answer after a wake: {error}");
+                return unreachable_live();
             }
         }
     }
@@ -532,7 +574,7 @@ async fn forward_socket(
         .map(|p| p.as_str())
         .unwrap_or("/")
         .to_owned();
-    let (token, claims) = match forwarder.token(&parts.headers) {
+    let (token, claims) = match forwarder.authorize(&parts.headers).await {
         Ok(found) => found,
         Err(response) => return *response,
     };
@@ -571,17 +613,13 @@ async fn forward_socket(
     }
     let Some((upstream, protocol)) = connected else {
         warn!("forwarding a socket: {last_error}");
-        return (
-            StatusCode::BAD_GATEWAY,
-            format!("this core moved, and its new Sandbox can't be reached: {last_error}"),
-        )
-            .into_response();
+        return unreachable_live();
     };
     let upgrade = match protocol.and_then(|p| p.to_str().ok().map(str::to_owned)) {
         Some(protocol) => upgrade.protocols([protocol]),
         None => upgrade,
     };
-    upgrade.on_upgrade(move |client| pump(forwarder, client, upstream, token, claims))
+    upgrade.on_upgrade(move |client| pump(forwarder, client, upstream))
 }
 
 async fn pump(
@@ -590,8 +628,6 @@ async fn pump(
     upstream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
-    token: String,
-    claims: Claims,
 ) {
     let (mut client_tx, mut client_rx) = client.split();
     let (mut up_tx, mut up_rx) = upstream.split();
@@ -602,7 +638,18 @@ async fn pump(
                 ClientMessage::Binary(bytes) => UpstreamMessage::binary(bytes),
                 ClientMessage::Ping(bytes) => UpstreamMessage::Ping(bytes),
                 ClientMessage::Pong(bytes) => UpstreamMessage::Pong(bytes),
-                ClientMessage::Close(_) => break,
+                // Passed on as it came, then this direction ends.
+                ClientMessage::Close(frame) => {
+                    let _ = up_tx
+                        .send(UpstreamMessage::Close(frame.map(|f| {
+                            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: f.code.into(),
+                                reason: f.reason.as_str().into(),
+                            }
+                        })))
+                        .await;
+                    break;
+                }
             };
             if up_tx.send(message).await.is_err() {
                 break;
@@ -617,7 +664,18 @@ async fn pump(
                 UpstreamMessage::Binary(bytes) => ClientMessage::binary(bytes),
                 UpstreamMessage::Ping(bytes) => ClientMessage::Ping(bytes),
                 UpstreamMessage::Pong(bytes) => ClientMessage::Pong(bytes),
-                UpstreamMessage::Close(_) => break,
+                // Passed on as it came (a core restarting says 1012, say).
+                UpstreamMessage::Close(frame) => {
+                    let _ = client_tx
+                        .send(ClientMessage::Close(frame.map(|f| {
+                            axum::extract::ws::CloseFrame {
+                                code: f.code.into(),
+                                reason: f.reason.as_str().into(),
+                            }
+                        })))
+                        .await;
+                    break;
+                }
                 UpstreamMessage::Frame(_) => continue,
             };
             if client_tx.send(message).await.is_err() {
@@ -630,7 +688,7 @@ async fn pump(
     let keep = async {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            forwarder.keep_awake(&token, &claims).await;
+            forwarder.keep_awake().await;
         }
     };
     tokio::select! {
@@ -663,14 +721,20 @@ async fn handle(State(forwarder): State<Arc<Forwarder>>, request: Request) -> Re
 
 /// The forwarder's router (for tests; `run_until` serves it).
 pub fn router(config: ForwardConfig) -> Router {
+    let verifier = config
+        .trusted
+        .clone()
+        .map(crate::middleware::workload::WorkloadVerifier::new);
     let forwarder = Arc::new(Forwarder {
         config,
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("an HTTP client"),
+        verifier,
         target: tokio::sync::Mutex::new(None),
         waking: tokio::sync::Mutex::new(()),
+        latest: tokio::sync::Mutex::new(None),
     });
     Router::new().fallback(handle).with_state(forwarder)
 }

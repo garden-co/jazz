@@ -176,9 +176,7 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     {
         let config = jazz_server::forward::ForwardConfig::new(
             &moved,
-            trusted_workload
-                .as_ref()
-                .map(|workload| workload.subject.clone()),
+            trusted_workload.clone(),
         )
         .map_err(Error::from_reason)?;
         let serving = ServingCore::claim()?;

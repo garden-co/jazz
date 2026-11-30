@@ -1,32 +1,71 @@
 //! The forwarder a handed-over core runs (`jazz_server::forward`), against a
-//! stand-in for Vercel's Sandbox API and a stand-in for the live core.
+//! stand-in for Vercel's Sandbox API, one for the live core, and one for the
+//! workload's OIDC issuer.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::Router;
-use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Json, Router};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use jazz_server::forward::{ForwardConfig, Moved, read_moved, router};
+use jazz_server::middleware::workload::TrustedWorkload;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use serde_json::json;
 
 const SUBJECT: &str = "owner:team:project:app:environment:production";
+const AUDIENCE: &str = "https://vercel.com/team";
+const SIGNING_KEY: &str = "synthetic-forwarder-signing-key-0123456789";
 
-fn token(subject: &str) -> String {
-    let part = |v: serde_json::Value| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
-    };
-    format!(
-        "{}.{}.sig",
-        part(serde_json::json!({ "alg": "RS256" })),
-        part(
-            serde_json::json!({ "sub": subject, "owner_id": "team_1", "project_id": "prj_1", "exp": 9_999_999_999u64 })
+async fn serve(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{address}")
+}
+
+/// The workload's OIDC issuer: discovery and one HS256 key.
+async fn issuer() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (iss, jwks) = (base.clone(), format!("{base}/jwks"));
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let (iss, jwks) = (iss.clone(), jwks.clone());
+                async move { Json(json!({ "issuer": iss, "jwks_uri": jwks })) }
+            }),
         )
-    )
+        .route(
+            "/jwks",
+            get(|| async {
+                let k = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SIGNING_KEY);
+                Json(json!({ "keys": [{ "kty": "oct", "kid": "w1", "alg": "HS256", "k": k }] }))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    base
+}
+
+fn token(issuer: &str, subject: &str, key: &str) -> String {
+    let mut header = Header::new(Algorithm::HS256);
+    header.kid = Some("w1".into());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let claims = json!({
+        "iss": issuer, "aud": AUDIENCE, "sub": subject, "exp": exp,
+        "owner_id": "team_1", "project_id": "prj_1",
+    });
+    encode(&header, &claims, &EncodingKey::from_secret(key.as_bytes())).unwrap()
 }
 
 #[derive(Default)]
@@ -49,7 +88,6 @@ async fn live_core(live: Arc<Live>) -> String {
         } else {
             None
         };
-        let request = Request::from_parts(parts, body);
         if !live.up.load(Ordering::SeqCst) {
             return (
                 StatusCode::BAD_GATEWAY,
@@ -59,15 +97,21 @@ async fn live_core(live: Arc<Live>) -> String {
                 .into_response();
         }
         live.requests.fetch_add(1, Ordering::SeqCst);
-        let credential = request
-            .headers()
-            .get("x-jazz-backend-credential")
-            .map(|v| v.to_str().unwrap().to_owned())
-            .unwrap_or_default();
+        let credential = parts.headers.contains_key("x-jazz-backend-credential");
         if let Some(ws) = ws {
             return ws.on_upgrade(|mut socket| async move {
                 while let Some(Ok(message)) = socket.next().await {
                     if let Message::Binary(bytes) = message {
+                        if bytes.as_ref() == b"bye" {
+                            // A core that restarts closes with 1012.
+                            let _ = socket
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1012,
+                                    reason: "restarting".into(),
+                                })))
+                                .await;
+                            break;
+                        }
                         let mut echoed = b"echo:".to_vec();
                         echoed.extend_from_slice(&bytes);
                         if socket.send(Message::Binary(echoed.into())).await.is_err() {
@@ -77,16 +121,11 @@ async fn live_core(live: Arc<Live>) -> String {
                 }
             });
         }
-        let path = request.uri().path().to_owned();
-        let body = axum::body::to_bytes(request.into_body(), 1 << 20)
-            .await
-            .unwrap();
+        let path = parts.uri.path().to_owned();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
         (
             StatusCode::CREATED,
-            [(
-                "x-seen-credential",
-                if credential.is_empty() { "no" } else { "yes" },
-            )],
+            [("x-seen-credential", if credential { "yes" } else { "no" })],
             format!("{path}:{}", String::from_utf8_lossy(&body)),
         )
             .into_response()
@@ -97,11 +136,16 @@ async fn live_core(live: Arc<Live>) -> String {
 #[derive(Default)]
 struct Api {
     live_url: std::sync::Mutex<String>,
+    /// What the base's `jazz-live` tag says.
+    live_name: std::sync::Mutex<String>,
+    base_lookups: AtomicUsize,
     resumes: AtomicUsize,
     starts: AtomicUsize,
     extends: AtomicUsize,
     /// When the live session ends, relative to now (ms).
     ends_in_ms: std::sync::atomic::AtomicU64,
+    /// The API refuses every call (with a body the caller must never see).
+    refuse: AtomicBool,
     live: Arc<Live>,
     calls: AtomicUsize,
 }
@@ -114,6 +158,9 @@ async fn vercel_api(api: Arc<Api>) -> String {
         headers: HeaderMap,
     ) -> Response {
         api.calls.fetch_add(1, Ordering::SeqCst);
+        if api.refuse.load(Ordering::SeqCst) {
+            return (StatusCode::FORBIDDEN, "secret internal detail").into_response();
+        }
         assert!(
             headers
                 .get("authorization")
@@ -125,7 +172,11 @@ async fn vercel_api(api: Arc<Api>) -> String {
         assert_eq!(query.get("teamId").map(String::as_str), Some("team_1"));
         assert_eq!(query.get("projectId").map(String::as_str), Some("prj_1"));
         if name == "base" {
-            return axum::Json(serde_json::json!({ "sandbox": { "name": "base", "tags": { "jazz-live": "base-g1" } } }))
+            api.base_lookups.fetch_add(1, Ordering::SeqCst);
+            // Slow enough that concurrent requests queue behind it.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let live = api.live_name.lock().unwrap().clone();
+            return Json(json!({ "sandbox": { "name": "base", "tags": { "jazz-live": live } } }))
                 .into_response();
         }
         if query.get("resume").map(String::as_str) == Some("true") {
@@ -135,7 +186,7 @@ async fn vercel_api(api: Arc<Api>) -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        axum::Json(serde_json::json!({
+        Json(json!({
             "sandbox": { "name": name },
             "session": { "id": "s1", "startedAt": now, "timeout": api.ends_in_ms.load(Ordering::SeqCst) },
             "routes": [{ "port": 1625, "subdomain": "x", "url": api.live_url.lock().unwrap().clone() }],
@@ -147,12 +198,12 @@ async fn vercel_api(api: Arc<Api>) -> String {
         assert!(body.contains("/data/start.sh"), "{body}");
         api.starts.fetch_add(1, Ordering::SeqCst);
         api.live.up.store(true, Ordering::SeqCst);
-        axum::Json(serde_json::json!({ "command": { "id": "c1" } })).into_response()
+        Json(json!({ "command": { "id": "c1" } })).into_response()
     }
     async fn extend(State(api): State<Arc<Api>>) -> Response {
         api.calls.fetch_add(1, Ordering::SeqCst);
         api.extends.fetch_add(1, Ordering::SeqCst);
-        axum::Json(serde_json::json!({ "session": {} })).into_response()
+        Json(json!({ "session": {} })).into_response()
     }
     serve(
         Router::new()
@@ -164,17 +215,17 @@ async fn vercel_api(api: Arc<Api>) -> String {
     .await
 }
 
-async fn serve(router: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    format!("http://{address}")
-}
-
 struct Setup {
     forwarder: String,
     api: Arc<Api>,
     live: Arc<Live>,
+    issuer: String,
+}
+
+impl Setup {
+    fn token(&self) -> String {
+        token(&self.issuer, SUBJECT, SIGNING_KEY)
+    }
 }
 
 async fn setup(live_up: bool, ends_in_ms: u64) -> Setup {
@@ -186,11 +237,17 @@ async fn setup(live_up: bool, ends_in_ms: u64) -> Setup {
         ..Default::default()
     });
     *api.live_url.lock().unwrap() = live_url;
+    *api.live_name.lock().unwrap() = "base-g1".into();
     api.ends_in_ms.store(ends_in_ms, Ordering::SeqCst);
     let api_url = vercel_api(api.clone()).await;
+    let issuer = issuer().await;
     let config = ForwardConfig {
         base: "base".into(),
-        trusted_subject: Some(SUBJECT.into()),
+        trusted: Some(TrustedWorkload {
+            issuer: issuer.clone(),
+            audience: AUDIENCE.into(),
+            subject: SUBJECT.into(),
+        }),
         api: api_url,
     };
     let forwarder = serve(router(config)).await;
@@ -198,7 +255,17 @@ async fn setup(live_up: bool, ends_in_ms: u64) -> Setup {
         forwarder,
         api,
         live,
+        issuer,
     }
+}
+
+async fn get_with(s: &Setup, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{}/apps/a", s.forwarder))
+        .header("x-jazz-backend-credential", token)
+        .send()
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -206,7 +273,7 @@ async fn forwards_requests_to_the_core_the_base_names_live() {
     let s = setup(true, 3_600_000).await;
     let response = reqwest::Client::new()
         .post(format!("{}/apps/a/sync?x=1", s.forwarder))
-        .header("x-jazz-backend-credential", token(SUBJECT))
+        .header("x-jazz-backend-credential", s.token())
         .body("hello")
         .send()
         .await
@@ -222,31 +289,33 @@ async fn forwards_requests_to_the_core_the_base_names_live() {
 }
 
 #[tokio::test]
-async fn answers_health_itself() {
+async fn answers_health_itself_and_says_it_forwards() {
     let s = setup(false, 3_600_000).await;
-    let response = reqwest::get(format!("{}/health", s.forwarder))
-        .await
-        .unwrap();
+    let response = reqwest::get(format!("{}/health", s.forwarder)).await.unwrap();
     assert_eq!(response.status(), 200);
+    // Newer backends look the live core up instead of coming through here.
+    assert_eq!(response.headers()["x-jazz-forwarding"], "1");
     assert_eq!(s.api.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn refuses_another_workload_before_calling_vercel() {
+async fn refuses_any_token_but_the_trusted_workloads_before_calling_vercel() {
     let s = setup(true, 3_600_000).await;
-    let response = reqwest::Client::new()
-        .get(format!("{}/apps/a", s.forwarder))
-        .header(
-            "x-jazz-backend-credential",
-            token("owner:team:project:app:environment:preview"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    let anonymous = reqwest::get(format!("{}/apps/a", s.forwarder))
-        .await
-        .unwrap();
+    // Another environment's workload, correctly signed.
+    let other = token(&s.issuer, "owner:team:project:app:environment:preview", SIGNING_KEY);
+    assert_eq!(get_with(&s, &other).await.status(), 401);
+    // The trusted workload's subject, but forged: signed with another key.
+    let forged = token(&s.issuer, SUBJECT, "not-the-issuers-key-0123456789abcdef");
+    assert_eq!(get_with(&s, &forged).await.status(), 401);
+    // Unsigned, or none at all.
+    let part = |v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let unsigned = format!(
+        "{}.{}.",
+        part(json!({ "alg": "none" })),
+        part(json!({ "sub": SUBJECT, "owner_id": "team_1", "project_id": "prj_1", "exp": 9_999_999_999u64 }))
+    );
+    assert_eq!(get_with(&s, &unsigned).await.status(), 401);
+    let anonymous = reqwest::get(format!("{}/apps/a", s.forwarder)).await.unwrap();
     assert_eq!(anonymous.status(), 401);
     assert_eq!(s.api.calls.load(Ordering::SeqCst), 0);
     assert_eq!(s.live.requests.load(Ordering::SeqCst), 0);
@@ -257,7 +326,7 @@ async fn wakes_a_live_core_that_stopped_then_forwards() {
     let s = setup(false, 3_600_000).await;
     let response = reqwest::Client::new()
         .put(format!("{}/apps/a/write", s.forwarder))
-        .header("x-jazz-backend-credential", token(SUBJECT))
+        .header("x-jazz-backend-credential", s.token())
         .body("w1")
         .send()
         .await
@@ -269,42 +338,93 @@ async fn wakes_a_live_core_that_stopped_then_forwards() {
 }
 
 #[tokio::test]
+async fn never_forwards_to_itself() {
+    let s = setup(true, 3_600_000).await;
+    *s.api.live_name.lock().unwrap() = "base".into();
+    let response = get_with(&s, &s.token()).await;
+    assert_eq!(response.status(), 502);
+    assert_eq!(s.live.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn refuses_a_live_tag_that_isnt_a_sandbox_name() {
+    let s = setup(true, 3_600_000).await;
+    *s.api.live_name.lock().unwrap() = "../../v2/teams".into();
+    assert_eq!(get_with(&s, &s.token()).await.status(), 502);
+    assert_eq!(s.live.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn never_passes_vercels_errors_to_the_caller() {
+    let s = setup(true, 3_600_000).await;
+    s.api.refuse.store(true, Ordering::SeqCst);
+    let response = get_with(&s, &s.token()).await;
+    assert_eq!(response.status(), 502);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains("secret internal detail"), "{body}");
+}
+
+#[tokio::test]
+async fn looks_the_live_core_up_once_for_requests_that_arrive_together() {
+    let s = setup(true, 3_600_000).await;
+    let token = s.token();
+    let requests = (0..10).map(|_| get_with(&s, &token));
+    for response in futures_util::future::join_all(requests).await {
+        assert_eq!(response.status(), 201);
+    }
+    assert_eq!(s.api.base_lookups.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn keeps_the_live_session_awake_while_traffic_flows() {
     // Two minutes left: under the forwarder's margin.
     let s = setup(true, 120_000).await;
-    let response = reqwest::Client::new()
-        .get(format!("{}/apps/a", s.forwarder))
-        .header("x-jazz-backend-credential", token(SUBJECT))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 201);
+    assert_eq!(get_with(&s, &s.token()).await.status(), 201);
     assert_eq!(s.api.extends.load(Ordering::SeqCst), 1);
+}
+
+async fn socket(
+    s: &Setup,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        format!("{}/apps/a/ws", s.forwarder.replacen("http", "ws", 1)),
+    )
+    .unwrap();
+    request.headers_mut().insert(
+        "x-jazz-backend-credential",
+        jazz_server::forward::header_value(&s.token()),
+    );
+    tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
 #[tokio::test]
 async fn forwards_websockets_and_wakes_for_them() {
     let s = setup(false, 3_600_000).await;
-    let mut request =
-        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "{}/apps/a/ws",
-            s.forwarder.replacen("http", "ws", 1)
-        ))
-        .unwrap();
-    request.headers_mut().insert(
-        "x-jazz-backend-credential",
-        jazz_server::forward::header_value(&token(SUBJECT)),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let mut socket = socket(&s).await;
     socket
-        .send(tokio_tungstenite::tungstenite::Message::binary(
-            b"ping".to_vec(),
-        ))
+        .send(tokio_tungstenite::tungstenite::Message::binary(b"ping".to_vec()))
         .await
         .unwrap();
     let reply = socket.next().await.unwrap().unwrap();
     assert_eq!(reply.into_data().as_ref(), b"echo:ping");
     assert_eq!(s.api.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn passes_the_live_cores_close_code_on() {
+    let s = setup(true, 3_600_000).await;
+    let mut socket = socket(&s).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::binary(b"bye".to_vec()))
+        .await
+        .unwrap();
+    match socket.next().await.unwrap().unwrap() {
+        tokio_tungstenite::tungstenite::Message::Close(Some(frame)) => {
+            assert_eq!(u16::from(frame.code), 1012);
+            assert_eq!(frame.reason.as_str(), "restarting");
+        }
+        other => panic!("expected a close frame, got {other:?}"),
+    }
 }
 
 #[test]
@@ -321,11 +441,7 @@ fn reads_the_moved_file_of_a_handed_over_store() {
     assert_eq!(moved.successor, "base-g1");
     assert_eq!(moved.base.as_deref(), Some("base"));
     // Another format, or garbage, is refused: the store is never opened.
-    std::fs::write(
-        dir.path().join("moved"),
-        "{\"format\":2,\"successor\":\"x\"}",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("moved"), "{\"format\":2,\"successor\":\"x\"}").unwrap();
     assert!(read_moved(&store).unwrap_err().contains("format 2"));
     std::fs::write(dir.path().join("moved"), "jazz-prj-x-g1").unwrap();
     assert!(read_moved(&store).is_err());

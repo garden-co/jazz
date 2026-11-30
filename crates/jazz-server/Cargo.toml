@@ -121,6 +121,10 @@ name = "trusted_workload"
 required-features = ["test"]
 
 [[test]]
+name = "forward"
+required-features = ["native"]
+
+[[test]]
 name = "admin_secret_credential"
 required-features = ["test"]
 

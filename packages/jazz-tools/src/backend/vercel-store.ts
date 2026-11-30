@@ -271,6 +271,8 @@ const ENSURE_FRESH_MS = 10_000;
  * listening, or is stopping): the request never reached the core.
  */
 const ROUTER_ERROR_HEADER = "x-vercel-error";
+/** A retired first Sandbox's forwarder marks its `/health` with it (jazz-server's forward.rs). */
+const FORWARDING_HEADER = "x-jazz-forwarding";
 /** A wake's log names this step when it found the core still opening its store. */
 const OPENING_STEP = "waited for its core to open its store";
 const KEEPALIVE_MS = 30_000;
@@ -350,9 +352,13 @@ async function healthy(base: string, timeoutMs: number, diag: Record<string, num
       const response = await fetch(`${base}/health`, {
         signal: AbortSignal.timeout(2000),
       });
-      if (response.ok) return true;
+      // A retired first Sandbox's forwarder answers too, for older
+      // deployments; this one looks the live core up instead.
+      if (response.ok && !response.headers.has(FORWARDING_HEADER)) return true;
       const routerError = response.headers.get("x-vercel-error");
-      why = `http ${response.status}${routerError ? ` ${routerError}` : ""}`;
+      why = response.headers.has(FORWARDING_HEADER)
+        ? "forwarding"
+        : `http ${response.status}${routerError ? ` ${routerError}` : ""}`;
     } catch (error) {
       const e = error as { name?: string; cause?: { code?: string } };
       why = e.name === "TimeoutError" ? "timeout" : (e.cause?.code ?? e.name ?? "error");
@@ -1897,9 +1903,18 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       return Promise.reject(failed.error);
     pending ??= (async () => {
       try {
-        if (live && !suspect && (await getRunning())) {
-          live.checkedAt = Date.now();
-          return live;
+        const running = live && !suspect ? await getRunning() : null;
+        if (live && running) {
+          // The first Sandbox's tags come with this check for free: if a
+          // handover moved the core away from it, follow (its forwarder
+          // would serve this instance too, through an extra hop).
+          const now = name === coreBase ? liveName(coreBase, running.tags) : name;
+          if (now === name) {
+            live.checkedAt = Date.now();
+            return live;
+          }
+          console.info(`jazz: vercel(): core ${coreBase} is served by Sandbox ${now}`);
+          name = now;
         }
         if (live && unreachable()) {
           // Its `/health` would pass again: start a fresh session instead,

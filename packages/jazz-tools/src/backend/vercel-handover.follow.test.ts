@@ -25,9 +25,11 @@ afterEach(async () => {
 
 /** A core's port: answers /health while `up`, else as Vercel's router does for a core that doesn't listen. */
 async function corePort() {
-  const port = { up: true, url: "" };
+  const port = { up: true, url: "", forwarding: false };
   const server = createServer((request, response) => {
     if (port.up) {
+      // A retired first Sandbox's forwarder says so on /health.
+      if (port.forwarding) response.setHeader("x-jazz-forwarding", "1");
       response.end("ok");
     } else {
       response.statusCode = 502;
@@ -45,7 +47,7 @@ interface Box {
   status: string;
   tags: Record<string, string>;
   files: Map<string, Buffer>;
-  port: { up: boolean; url: string };
+  port: { up: boolean; url: string; forwarding: boolean };
   startedAt: Date;
   /** What touched it (commands, file reads and writes), with whether it was stopped then. */
   touched: string[];
@@ -269,6 +271,50 @@ describe("vercel() store following a handover", () => {
       await core.close();
     }
   }, 60_000);
+
+  it("follows the first Sandbox's jazz-live tag within one check, even while it forwards", async () => {
+    const base = await box();
+    const g1 = await box();
+    const boxes = new Map([[BASE, base]]);
+    const { core, reached } = await open(boxes);
+    try {
+      await core.handle("GET", "/health", [], new Uint8Array());
+      expect(reached.at(-1)).toBe(base.port.url);
+      // Another instance handed over; the base runs its forwarder, which
+      // answers, so nothing ever fails for this instance.
+      boxes.set(G1, g1);
+      base.tags = { [LIVE_TAG]: G1, [GENERATION_TAG]: "1" };
+      base.files.set(MOVED_FILE, Buffer.from(`${G1}\n`));
+      base.port.forwarding = true;
+      // The next check (after ENSURE_FRESH_MS, 10 s) sees the tag.
+      await sleep(10_500);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      expect(reached.at(-1)).toBe(g1.port.url);
+    } finally {
+      await core.close();
+    }
+  }, 30_000);
+
+  it("never takes a forwarder's health for its own core's", async () => {
+    // The base forwards (and its tags name the live Sandbox): a wake looks
+    // the core up rather than settle for the forwarder.
+    const base = await box();
+    const g1 = await box();
+    base.port.forwarding = true;
+    base.tags = { [LIVE_TAG]: G1, [GENERATION_TAG]: "1" };
+    base.files.set(MOVED_FILE, Buffer.from(`${G1}\n`));
+    const boxes = new Map([
+      [BASE, base],
+      [G1, g1],
+    ]);
+    const { core, reached } = await open(boxes);
+    try {
+      await core.handle("GET", "/health", [], new Uint8Array());
+      expect(reached.at(-1)).toBe(g1.port.url);
+    } finally {
+      await core.close();
+    }
+  }, 30_000);
 
   // A busy core whose session is older than the default (20 h), kept busy
   // through the keepalive's first ticks (every 30 s): what it attempts.
