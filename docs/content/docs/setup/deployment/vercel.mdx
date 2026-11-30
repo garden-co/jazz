@@ -341,8 +341,8 @@ cores open with their data.
 ## Memory
 
 Each core has 2 GB of memory per vCPU. When what its store holds in memory plus the rows your live
-subscriptions hold pass 70% of that, the core logs a warning, and your function's log repeats it
-at most every 10 minutes: "jazz: app … (core jazz-…) is running low on memory: the store holds …
+subscriptions hold pass 70% of that, the core logs a warning in its own log, and your function's
+log repeats it, within 5 minutes while the app is in use and at most every 10 minutes: "jazz: app … (core jazz-…) is running low on memory: the store holds …
 and live subscriptions hold … rows (about …)". It names both numbers and changes nothing. To make
 room, give the core more vCPUs with `vercel sandbox config vcpus <core> <count>`. That applies
 from the core's next session, so then run `vercel sandbox stop <core>`, and the next request
