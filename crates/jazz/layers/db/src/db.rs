@@ -3354,7 +3354,8 @@ impl Db {
         self.inner.governed_builds.get()
     }
 
-    /// Diagnostics: large-value reclaim passes this store ran.
+    /// Diagnostics: large-value reclaim passes this store ran (passes that
+    /// found work and opened their transaction).
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn large_value_reclaim_passes_for_test(&self) -> u64 {
@@ -11670,10 +11671,18 @@ impl Store {
         {
             return Ok(0);
         }
-        #[cfg(any(test, feature = "testing"))]
-        self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         self.reclaimed_at.set(None);
         self.release_dropped_uploads(conn).await?;
+        // Most changed rows hold no large value: then the pass would find
+        // nothing, so it doesn't open its transaction.
+        if !crate::large::reclaim_pending(conn).await? {
+            if conn.is_autocommit() {
+                self.reclaimed_at.set(conn.total_changes().await.ok());
+            }
+            return Ok(0);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         let deleted = conn
             .scope("reclaim", async |conn| {
                 crate::large::reclaim(conn, &self.chunks, budget).await
