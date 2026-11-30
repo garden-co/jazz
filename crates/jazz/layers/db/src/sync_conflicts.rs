@@ -831,6 +831,221 @@ impl Store {
     }
 }
 
+impl Store {
+    /// First-committer-wins for a serializable upload (SPEC 3 §3.7,
+    /// `INV-TX-20`), checked once its writes are applied at `seq` and
+    /// before they are kept: every accepted version of a row it wrote that
+    /// its writer's view showed must be one its writer saw. Otherwise the
+    /// write maybe conflicts (§4.6, `INV-HIST-21`), whatever columns either
+    /// side authored, and the upload is refused as a serialization
+    /// conflict rather than merged or written over the version it missed.
+    ///
+    /// What the writer saw of each branch key it wrote is its base there
+    /// ([`Knowledge::of`]); with no base there it held no image of the row
+    /// and saw none of its versions. A branch-view write whose writer held
+    /// no head version showed the base's row: over a live base it saw what
+    /// its base on the base's key names (none without one), and a frozen
+    /// base shows its version at the cut, which no later write moves.
+    ///
+    /// A latest-only table keeps only each row's newest version (§4.9),
+    /// which a writer saw when it built on it: `latest` holds what its
+    /// writes were built on ([`Self::latest_only_bases`]).
+    ///
+    /// Run after the unit's write checks, so a write its writer may not
+    /// make fails as it always did, never as a conflict that would tell it
+    /// the row exists.
+    pub(super) async fn check_serializable_bases(
+        &self,
+        staged: &[StagedOp],
+        ops: &[PreparedWrite],
+        latest: &HashMap<RowKey, Built>,
+        seq: u64,
+    ) -> Result<(), Error> {
+        for (table, row, key) in self.written_rows(staged, seq).await? {
+            let named = |key: &[u8]| {
+                let row_key = (table.clone(), row, key.to_vec());
+                if self.latest_only(&table) {
+                    latest.get(&row_key).copied()
+                } else {
+                    self.merge_bases.borrow().get(&row_key).copied()
+                }
+            };
+            // No base: the writer saw no version there.
+            let built = |key: &[u8]| named(key).unwrap_or(Built::Seq(0));
+            if self.missed(&table, row, &key, built(&key), seq).await? {
+                return Err(Error::serialization_conflict());
+            }
+            if named(&key).is_some() {
+                // The head masks its base.
+                continue;
+            }
+            if let Some(base_key) = live_view_base(ops, &table, row, &key)?
+                && self
+                    .missed(&table, row, &base_key, built(&base_key), seq)
+                    .await?
+            {
+                return Err(match named(&base_key) {
+                    Some(_) => Error::serialization_conflict(),
+                    None => unnamed_view_base(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// What a serializable upload's writes to latest-only tables were built
+    /// on, by row: an accepted seq, or where the sender's own commit it
+    /// names landed. [`Self::resolve_bases`] keeps none (§4.9: the dedupe
+    /// entry of a commit may be gone); a base it cannot resolve here is
+    /// left out, so the write counts as built on no version.
+    pub(super) async fn latest_only_bases(
+        &self,
+        sender: ([u8; 16], u64),
+        ops: &[PreparedWrite],
+        bases: &[(usize, WireBase)],
+    ) -> Result<HashMap<RowKey, Built>, Error> {
+        let mut built = HashMap::new();
+        for (op, base) in bases {
+            let (table, row) = self.based_row(ops, *op)?;
+            if !self.latest_only(table) {
+                continue;
+            }
+            let own = match base.on {
+                BuiltOn::Seq(seq) => {
+                    built.insert((table.to_owned(), row, base.key.clone()), Built::Seq(seq));
+                    continue;
+                }
+                BuiltOn::Own { back } => sender.1.checked_sub(back),
+                BuiltOn::Commit { node, tx } if node == sender.0 => Some(tx),
+                BuiltOn::Commit { .. } => None,
+            };
+            if let Some(tx) = own
+                && let Some(Some(at)) = self.settled(sender.0, tx).await?
+            {
+                built.insert((table.to_owned(), row, base.key.clone()), Built::On(at.seq));
+            }
+        }
+        Ok(built)
+    }
+
+    /// Whether row `row` of `table` has, on branch key `key`, an accepted
+    /// version before `before` that a writer built on `built` never saw.
+    /// Reads the versions the chain names and those after its floor, never
+    /// the row's whole history.
+    async fn missed(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        built: Built,
+        before: u64,
+    ) -> Result<bool, Error> {
+        let id = row.0.as_bytes().to_vec();
+        // The chain, as [`Knowledge::of`] walks it.
+        let mut also = BTreeSet::new();
+        let mut at = built;
+        let floor = loop {
+            match at {
+                Built::Seq(floor) => break floor,
+                Built::On(on) => {
+                    also.insert(on);
+                    let sql = format!(
+                        "SELECT _base FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3 \
+                         UNION ALL SELECT _base FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3 \
+                         AND (_state & {STATE_AS_SENT}) = 0",
+                        quote(table),
+                        quote(&format!("{table}__h")),
+                    );
+                    let next = self
+                        .conn
+                        .cached_row(&sql, crate::storage::params![id, key, on as i64], |r| {
+                            r.get::<_, Option<i64>>(0)
+                        })
+                        .await
+                        .optional()
+                        .map_err(storage)?
+                        .flatten()
+                        .map(Built::from_stored);
+                    match next {
+                        Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => at = next,
+                        _ => break 0,
+                    }
+                }
+            }
+        };
+        let sql = format!(
+            "SELECT _clock FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock > ?3 AND _clock < ?4 \
+             UNION ALL SELECT _clock FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock > ?3 \
+             AND _clock < ?4 AND (_state & {STATE_AS_SENT}) = 0",
+            quote(table),
+            quote(&format!("{table}__h")),
+        );
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let after: Vec<i64> = statement
+            .query_map(
+                crate::storage::params![id, key, floor as i64, before as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .map_err(storage)?
+            .collect::<Vec<_>>()
+            .await
+            .map_err(storage)?;
+        Ok(after.into_iter().any(|seq| !also.contains(&(seq as u64))))
+    }
+}
+
+/// A serializable branch-view write that copied the base's row named no
+/// version of it, so it counts as built on none. A client before
+/// 2.0.0-beta.6 (or, for deletes, before this check) names none.
+fn unnamed_view_base() -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::SerializationConflict,
+        "SerializationConflict (reason: Serializable transaction conflicted with another write; \
+         a serializable branch-view write named no version of the base row it copied: \
+         clients that do not name it need an upgrade)",
+    )
+}
+
+/// The base key a branch-view write of `table`'s row `row` into head key
+/// `head` showed the row from, when that base is live; `None` for any
+/// other write, and for a frozen base, whose cut no later write moves.
+fn live_view_base(
+    ops: &[PreparedWrite],
+    table: &str,
+    row: RowUuid,
+    head: &[u8],
+) -> Result<Option<Vec<u8>>, Error> {
+    for prepared in ops {
+        if prepared.op.table() != table || prepared.op.row() != Some(row) {
+            continue;
+        }
+        let target = match &prepared.op {
+            StagedOp::Update(.., opts) => &opts.target,
+            StagedOp::Upsert(.., opts) => &opts.target,
+            StagedOp::Delete(.., opts) => &opts.target,
+            _ => continue,
+        };
+        let WriteTarget::BranchView {
+            head: view_head,
+            base: Some(BranchViewBase::Current(base)),
+        } = target
+        else {
+            continue;
+        };
+        let layout = &prepared.layout.table;
+        if layout.selector_key(view_head)? != head {
+            continue;
+        }
+        let base = layout.selector_key(base)?;
+        if base != head {
+            return Ok(Some(base));
+        }
+    }
+    Ok(None)
+}
+
 impl Db {
     /// Whether each accepted write of `table`'s row `row` (on `branch`,
     /// `None` unbranched) maybe conflicts, and its conflict analysis, in seq

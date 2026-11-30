@@ -407,15 +407,25 @@ the head, by a copy or by a merge. Its content still never implies
 restoration: a copy concurrent with a head deletion lands under the head's
 `Deleted` winner (`INV-BVIEW-10`).
 
+This merging is for mergeable writes. A serializable write is
+first-committer-wins against what it was built on (SPEC 3 §3.7,
+`INV-TX-20`), so a stale or concurrent copy conflicts instead of merging:
+when the head has a version by then, or (over a live base) the base row has
+a version the named copy predates, the commit is refused as
+`SerializationConflict`. A serializable copy that would merge here never
+reaches the merge. The two differ by design; neither is the other's bug.
+The writer names the copied version for a delete through the view too, so a
+serializable delete of an inherited row is checked the same way.
+
 This descriptor is neither a version parent nor a transaction read set, CAS
 condition, history edge, or contribution-merge dependency of later versions.
 The ancestor is used within the one admission only and is never stored as a
 version's base: the merged version keeps its as-sent copy (`INV-HIST-24`), so
 later head edits resolve their merges from the head's own history. It does
-not park on source history, create cross-branch causality (`INV-MERGE-4`), or
-make source currentness a serializability condition. Root/head-local
-mutations and serializable transactions continue to use their ordinary
-existing validation paths.
+not park on source history or create cross-branch causality
+(`INV-MERGE-4`). Only a serializable write makes the live source's
+currentness a condition, as above; root/head-local mutations use their
+ordinary validation paths.
 
 For example, when `R` is inherited from `Main` and an update is requested in
 `Draft` over `Main`, the new version is addressed by `(T, DraftKey, R)` with
