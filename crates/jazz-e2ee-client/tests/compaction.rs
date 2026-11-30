@@ -1140,3 +1140,21 @@ fn a_rotation_that_leaves_a_rest_compacts_once_the_rest_is_sent() {
         assert_eq!(live(&server, space), [BTreeSet::new(), members]);
     });
 }
+
+/// Alice may compact her empty space. Bob cannot compact it even when the
+/// membership policy hides its root from him.
+#[test]
+fn compaction_requires_membership_when_the_root_is_hidden() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        assert!(alice.compact(&server, space).unwrap().complete);
+        alice.write(&server, space, SECRET);
+        let error = bob.compact(&server, space).unwrap_err();
+        assert!(
+            matches!(error, ClientError::Protocol(error) if error.code() == Some("not-a-member"))
+        );
+    });
+}

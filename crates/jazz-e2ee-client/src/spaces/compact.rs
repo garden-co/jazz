@@ -268,6 +268,12 @@ impl E2eeClient {
         whole.roots = roots;
         whole.successors = successors;
         whole.members = members;
+        if !whole.is_member(&own) {
+            return match target {
+                Target::All => Err(ProtocolError::Refused(RefusalCode::NotAMember).into()),
+                Target::Replaced => Ok(0),
+            };
+        }
         // First the histories the chain needs: its own, the root's creator
         // and the successors' authors.
         let mut named = BTreeSet::from([own.clone()]);
@@ -356,21 +362,12 @@ impl E2eeClient {
             .await?;
         let (
             Replayed {
-                chain,
-                member,
-                acquisition,
-                ..
+                chain, acquisition, ..
             },
             directory,
         ) = self
             .replay_space(&mut Some(chain), &mut None, &mine, &accounts)
             .await?;
-        if !member {
-            return match target {
-                Target::All => Err(ProtocolError::Refused(RefusalCode::NotAMember).into()),
-                Target::Replaced => Ok(0),
-            };
-        }
         let (Some(chain), Some(acquisition)) = (chain, acquisition) else {
             return Ok(0);
         };
