@@ -1739,6 +1739,50 @@ mod tests {
         assert_eq!(block(again.get(&key)).unwrap().as_deref(), Some(&bytes[..]));
     }
 
+    /// The v1 bucket layout, as bytes: a store under the default Rivet
+    /// prefix (`jazz/<app id>/`) writes the literal owner object and node
+    /// object below, and a store opened over a bucket that already holds
+    /// exactly those objects reads and deletes the node. A change here
+    /// strands every bucket written before it.
+    #[test]
+    fn v1_layout_fixture() {
+        const OWNER: &str = crate::blob_fixtures::OWNER;
+        const PREFIX: &str = crate::blob_fixtures::PREFIX;
+        let (key, bytes) = crate::blob_fixtures::node();
+        let owner_name = format!("bucket/{PREFIX}.jazz-owner");
+        let node_name = format!("bucket/{PREFIX}{}", crate::blob_fixtures::NODE_NAME);
+
+        let bucket = mock::MockS3::start();
+        let store = S3ChunkStore::new(bucket.options(PREFIX), OWNER.to_owned()).unwrap();
+        block(store.put(&key, &bytes)).unwrap();
+        assert_eq!(
+            *bucket.state.objects.lock().unwrap(),
+            std::collections::BTreeMap::from([
+                (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+                (node_name.clone(), bytes.clone()),
+            ])
+        );
+
+        let seeded = mock::MockS3::start();
+        seeded.state.objects.lock().unwrap().extend([
+            (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+            (node_name, bytes.clone()),
+        ]);
+        let store = S3ChunkStore::new(seeded.options(PREFIX), OWNER.to_owned()).unwrap();
+        assert_eq!(block(store.get(&key)).unwrap().as_deref(), Some(&bytes[..]));
+        block(store.delete(&key)).unwrap();
+        assert_eq!(
+            seeded
+                .state
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&owner_name]
+        );
+    }
+
     /// A bucket in another region than the store was given (on Vercel,
     /// `AWS_REGION` is the function's region) answers naming its own: the
     /// store signs for that one from then on.
