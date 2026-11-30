@@ -62,6 +62,8 @@ function fakeVercel(script: {
   duringUpdate?: (boxes: Map<string, FakeBox>) => void;
   /** Writing the source's moved file fails this many times (Infinity: always). */
   movedWriteFails?: number;
+  /** Whether installing the forwarding core on a retired base works (default). */
+  forwarder?: "installs" | "fails";
 }) {
   let baseUnreadable = false;
   const boxes = new Map<string, FakeBox>();
@@ -247,6 +249,12 @@ function fakeVercel(script: {
         started.push(name);
         boxes.get(name)!.core = true;
       },
+      installForwarder: async (sbx) => {
+        const b = [...boxes.values()].find((x) => sbx.domain(1) === `https://${x.name}-1.example`)!;
+        calls.push(`${b.name}: install forwarder`);
+        if (script.forwarder === "fails") throw new Error("download failed");
+        b.files.set("/data/version", Buffer.from("2.0.0-beta.7\n"));
+      },
       healthy: async (url) =>
         url.includes(`${BASE}-g`) ? script.successorHealthy !== false : true,
       onPhase: (phase) => phases.push(phase),
@@ -318,13 +326,18 @@ describe("vercel() handover", () => {
       // The base, never resumed again, keeps its snapshot (and so its tags).
       expect(vercel.calls).toContain(`${BASE}: snapshot never expires`);
       expect(started).toEqual([`${BASE}-g1`]);
-      // The source never runs a core again: it says where the core went, its
-      // trust names no workload, and it is stopped (generation 0 is kept).
+      // The source never opens its store again: it says where the core went
+      // (and the base it looks the live core up by), its newest core is the
+      // forwarding one, and it trusts its workload again, so older
+      // deployments' start scripts start that forwarder. It is stopped
+      // (generation 0 is kept).
       const source = vercel.boxes.get(BASE)!;
+      expect(vercel.calls).toContain(`${BASE}: install forwarder`);
+      expect(source.files.get("/data/version")?.toString()).toBe("2.0.0-beta.7\n");
       expect(source.files.get(MOVED_FILE)?.toString()).toBe(
-        `{"format":1,"successor":"${BASE}-g1"}\n`,
+        `{"format":1,"successor":"${BASE}-g1","base":"${BASE}"}\n`,
       );
-      expect(source.files.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}\n`);
+      expect(source.files.get("/data/trust")?.toString()).toBe(TRUST);
       expect(source.files.has(FENCE_FILE)).toBe(false);
       expect(source.status).toBe("stopped");
       expect(source.deleted).toBe(false);
@@ -332,6 +345,22 @@ describe("vercel() handover", () => {
       expect(vercel.calls.indexOf(`${BASE}: stop core`)).toBeLessThan(
         vercel.calls.indexOf(`${BASE}: tags {"jazz-live":"${BASE}-g1","jazz-generation":"1"}`),
       );
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("keeps a retired base fenced when its forwarding core can't be installed", async () => {
+    const vercel = fakeVercel({ agent: [following], forwarder: "fails" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { to } = await vercel.run();
+      expect(to).toBe(`${BASE}-g1`);
+      const source = vercel.boxes.get(BASE)!;
+      // No core starts there at all: the version names none, and the trust
+      // names no workload.
+      expect(source.files.get("/data/version")?.toString()).toBe(`${RETIRED_VERSION}\n`);
+      expect(source.files.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}\n`);
     } finally {
       vercel.restore();
     }
@@ -354,6 +383,8 @@ describe("vercel() handover", () => {
       expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
       expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(false);
       expect(vercel.boxes.has(BASE)).toBe(true);
+      // Only the base forwards (older deployments know only its name).
+      expect(vercel.calls).not.toContain(`${BASE}-g1: install forwarder`);
     } finally {
       vercel.restore();
     }
@@ -495,7 +526,7 @@ describe("vercel() handover", () => {
       expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
       expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
       expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(
-        `{"format":1,"successor":"${BASE}-g1"}\n`,
+        `{"format":1,"successor":"${BASE}-g1","base":"${BASE}"}\n`,
       );
     } finally {
       vercel.restore();
@@ -625,7 +656,7 @@ describe("vercel() handover", () => {
       const { phases } = await vercel.run();
       expect(phases).toContain("retired");
       expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(
-        `{"format":1,"successor":"${BASE}-g1"}\n`,
+        `{"format":1,"successor":"${BASE}-g1","base":"${BASE}"}\n`,
       );
     } finally {
       vercel.restore();
@@ -802,13 +833,13 @@ describe("vercel() handover fence recovery", () => {
 
   it("leaves a fence alone while its handover may still commit", async () => {
     const { sbx, map } = fenced();
-    expect(await clearStaleFence(sbx, BASE, async () => BASE, stale - 1)).toBe("fresh");
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale - 1)).toBe("fresh");
     expect(map.has(FENCE_FILE)).toBe(true);
   });
 
   it("clears a stale fence whose handover never committed, and gives the core its trust back", async () => {
     const { sbx, map } = fenced();
-    expect(await clearStaleFence(sbx, BASE, async () => BASE, stale)).toBe("unfenced");
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale)).toBe("unfenced");
     expect(map.has(FENCE_FILE)).toBe(false);
     expect(map.get("/data/trust")?.toString()).toBe(TRUST);
   });
@@ -817,10 +848,12 @@ describe("vercel() handover fence recovery", () => {
     // The commit flipped the base, but the function died before retiring
     // the source: unfencing it would start a second writer on old data.
     const { sbx, map } = fenced();
-    expect(await clearStaleFence(sbx, BASE, async () => `${BASE}-g1`, stale)).toBe("moved");
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => `${BASE}-g1`, stale)).toBe("moved");
     // No version's start script runs a core there any more.
     expect(map.get("/data/version")?.toString()).toBe(`${RETIRED_VERSION}\n`);
-    expect(map.get(MOVED_FILE)?.toString()).toBe(`{"format":1,"successor":"${BASE}-g1"}\n`);
+    expect(map.get(MOVED_FILE)?.toString()).toBe(
+      `{"format":1,"successor":"${BASE}-g1","base":"${BASE}"}\n`,
+    );
     expect(map.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}`);
   });
 
@@ -829,7 +862,7 @@ describe("vercel() handover fence recovery", () => {
     const unreadable = async (): Promise<string> => {
       throw new Error("Status code 503 is not ok");
     };
-    expect(await clearStaleFence(sbx, BASE, unreadable, stale)).toBe("unknown");
+    expect(await clearStaleFence(sbx, BASE, BASE, unreadable, stale)).toBe("unknown");
     expect(map.has(FENCE_FILE)).toBe(true);
     expect(map.has(MOVED_FILE)).toBe(false);
   });
@@ -841,7 +874,7 @@ describe("vercel() handover fence recovery", () => {
       '{"format":1,"since":',
     ]) {
       const { sbx, map } = sandbox({ [FENCE_FILE]: raw, "/data/trust": "fenced" });
-      expect(await clearStaleFence(sbx, BASE, async () => BASE, 10 * FENCE_STALE_MS)).toBe(
+      expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, 10 * FENCE_STALE_MS)).toBe(
         "unknown",
       );
       expect(map.get(FENCE_FILE)?.toString()).toBe(raw);
@@ -851,7 +884,7 @@ describe("vercel() handover fence recovery", () => {
 
   it("finds nothing to settle without a fence", async () => {
     const { sbx } = sandbox({});
-    expect(await clearStaleFence(sbx, BASE, async () => BASE)).toBe("none");
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE)).toBe("none");
   });
 
   it("outlives any handover that could still commit", () => {
@@ -879,8 +912,8 @@ describe("vercel() handover durable encodings", () => {
     ).toBe(
       '{"format":1,"attempt":"0b6f6f8e-7d1c-4c8e-9a43-2f0e4f1d9c11","successor":"jazz-prj-abc-production-g1","since":1796040000000}',
     );
-    expect(movedFile("jazz-prj-abc-production-g1")).toBe(
-      '{"format":1,"successor":"jazz-prj-abc-production-g1"}\n',
+    expect(movedFile("jazz-prj-abc-production-g1", "jazz-prj-abc-production")).toBe(
+      '{"format":1,"successor":"jazz-prj-abc-production-g1","base":"jazz-prj-abc-production"}\n',
     );
     expect(fencedTrust("jazz-prj-abc-production-g1")).toBe(
       "handed-over:1 this core moves to Sandbox jazz-prj-abc-production-g1; upgrade jazz-tools to reach it (do not delete this file) moved-to-jazz-prj-abc-production-g1",

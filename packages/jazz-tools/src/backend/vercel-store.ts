@@ -126,14 +126,10 @@ export interface VercelStoreOptions {
    * Hand a busy core over to a fresh, warm Sandbox once its session is this
    * old, instead of letting the session run into Vercel's maximum session
    * length (24 hours on Pro), after which the core would restart cold.
-   * Off by default (`0`); 20 hours (`20 * 60 * 60_000`) is the usual
-   * setting. Only a core that is in use hands over: an idle one stops on its
-   * own and starts fresh on its next request.
-   *
-   * Turn it on only once no deployment of a jazz-tools version before this
-   * one serves the core (including one you might roll back to): after its
-   * first handover, such a deployment can't reach the core, and its writes
-   * hang until they time out.
+   * Defaults to 20 hours; `0` turns handovers off. Only a core that is in
+   * use hands over: an idle one stops on its own and starts fresh on its
+   * next request. Deployments of earlier jazz-tools versions keep reaching
+   * the core through its first Sandbox, which forwards to the live one.
    */
   rotateAfterMs?: number;
   /**
@@ -291,10 +287,9 @@ const START_FAILURE_HOLD_MS = 30_000;
 
 /**
  * A busy core hands over to a fresh Sandbox once its session is this old
- * (`rotateAfterMs`): off by default, since older deployments can't follow a
- * handover.
+ * (`rotateAfterMs`), before Vercel's 24-hour session limit.
  */
-export const DEFAULT_ROTATE_AFTER_MS = 0;
+export const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
 /** A wake's log names this step when it followed a handover to another Sandbox. */
 const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
@@ -685,6 +680,50 @@ exec 9>&-
 exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
     JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs)),
   )}
+`;
+}
+
+/**
+ * Makes a retired first Sandbox forward (see vercel-handover.ts): installs
+ * the core of `version` on its Drive if it isn't there, and names the
+ * newest core on the Drive in `/data/version`, as the start script's
+ * version rule reads it. That core starts as a forwarder on a moved Drive,
+ * whichever version's start script starts it. Under the start lock, like a
+ * start.
+ *
+ * @internal
+ */
+export function installForwarderScript(
+  version: string,
+  tarballUrl: string,
+  /** @internal Prefix for /data and /tmp, for tests. */
+  root = "",
+): string {
+  return `set -euo pipefail
+data=${shellQuote(`${root}/data`)}
+run=${shellQuote(`${root}/tmp`)}
+exec 9>"$run/jazz.lock"
+flock 9
+newer() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\\n%s\\n' "\${1//-/\\~}" "\${2//-/\\~}" | sort -V | tail -1)" = "\${1//-/\\~}" ]
+}
+version=${shellQuote(version)}
+addon="$data/bin/jazz-napi-$version.node"
+mkdir -p "$data/bin"
+if [ ! -s "$addon" ]; then
+  node -e ${shellQuote(DOWNLOAD_CORE)} ${shellQuote(tarballUrl)} "$run/download.kind" 2>"$run/download.err" \\
+    | tar xz -O ${CORE_ADDON} > "$addon.tmp" || true
+  [ -s "$addon.tmp" ] || { echo "the core download for $version was empty: $(head -c 300 "$run/download.err")"; exit 1; }
+  mv "$addon.tmp" "$addon"
+fi
+newest=$version
+for file in "$data"/bin/jazz-napi-*.node; do
+  candidate=\${file##*/jazz-napi-}
+  candidate=\${candidate%.node}
+  [ -s "$file" ] && newer "$candidate" "$newest" && newest=$candidate
+done
+printf '%s\\n' "$newest" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"
+echo "$newest"
 `;
 }
 
@@ -1273,12 +1312,30 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
     starts.push(id);
     if (starts.length > 20) starts.shift();
     const path = `/tmp/${id}.sh`;
-    await sbx.writeFiles([{ path, content: script }]);
+    // Kept on the Drive too: a retired first Sandbox's forwarder starts this
+    // core with it when it wakes this Sandbox (jazz-server's forward.rs).
+    await sbx.writeFiles([
+      { path, content: script },
+      { path: "/data/start.sh", content: script },
+    ]);
     await sbx.runCommand({
       cmd: "bash",
       args: ["-lc", `exec bash ${path} >>/data/server.log 2>&1`],
       detached: true,
     });
+  };
+
+  /** Install this version's core on a retired first Sandbox (see `installForwarderScript`). */
+  const installForwarder = async (sbx: SandboxHandle) => {
+    const done = await sbx.runCommand({
+      cmd: "bash",
+      args: ["-c", installForwarderScript(version, tarballUrl), "jazz-install-forwarder"],
+    });
+    if (!done || done.exitCode !== 0) {
+      throw new Error(
+        `the install script exited with ${done?.exitCode ?? "no status"}: ${(await done?.stdout())?.slice(0, 300) ?? ""}`,
+      );
+    }
   };
 
   /**
@@ -1662,7 +1719,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
             fenceCheckedAt = performance.now();
             // A fence whose handover can no longer commit: settle it by the
             // base's tags (see `clearStaleFence`).
-            const settled = await clearStaleFence(sbx, name, lookupLive).catch(() => "unknown");
+            const settled = await clearStaleFence(sbx, name, coreBase, lookupLive).catch(
+              () => "unknown",
+            );
             if (settled === "moved") {
               steps.add("found a handover that committed but never retired its source");
               name = await lookupLive().catch(() => name);
@@ -1907,6 +1966,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
         driveName,
         maxDriveBytes: options.maxDriveBytes ?? 10 * 1024 ** 3,
         startServer: (sbx) => startServer(sbx as SandboxHandle),
+        installForwarder: (sbx) => installForwarder(sbx as SandboxHandle),
         healthy: (url, timeoutMs) => healthy(url, timeoutMs, {}),
         onPhase: (phase, detail) =>
           console.info(

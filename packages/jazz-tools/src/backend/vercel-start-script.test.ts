@@ -18,12 +18,13 @@ import {
   DOWNLOAD_CORE,
   claimRecycleScript,
   coreStateScript,
+  installForwarderScript,
   newerVersion,
   releaseRecycleScript,
   startScript,
 } from "./vercel-store.js";
 import { VERSION_ORDER } from "./fixtures/version-order.js";
-import { RETIRED_VERSION, stopCoreScript } from "./vercel-handover.js";
+import { RETIRED_VERSION, handoverGuardScript, stopCoreScript } from "./vercel-handover.js";
 import { closedLoopbackPort } from "./fixtures/ports.js";
 
 // The start script's own version order, run in bash: it decides which core
@@ -162,9 +163,12 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     tarballUrl = "http://127.0.0.1:9/none.tgz",
     workload = trust,
     blobs?: Parameters<typeof startScript>[3],
+    /** A start script of a version before handovers: no handover guard. */
+    beforeHandovers = false,
   ) {
     const script = join(root, `start-${Math.random()}.sh`);
-    writeFileSync(script, startScript(version, tarballUrl, workload, blobs, root));
+    const text = startScript(version, tarballUrl, workload, blobs, root);
+    writeFileSync(script, beforeHandovers ? text.replace(handoverGuardScript(), "") : text);
     const child = spawn("bash", [script], {
       stdio: ["ignore", "ignore", "pipe"],
       detached: true,
@@ -426,6 +430,46 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
       /^\S+ permanent: 9999\.0\.0-handed-over owns this Drive but its core is missing/,
     );
     expect(read("servers.log")).toBeUndefined();
+  });
+
+  it("makes a retired Drive's newest core the forwarding one", () => {
+    installFake("1.0.0");
+    installFake("2.1.0");
+    installFake("2.0.0");
+    const run = (version: string) =>
+      spawnSync(
+        "bash",
+        ["-c", installForwarderScript(version, "http://127.0.0.1:9/none.tgz", root)],
+        {
+          env: { ...process.env, PATH: `${join(root, "fakebin")}:${process.env.PATH}` },
+        },
+      );
+    // Its own core is there: the newest on the Drive wins (a newer core
+    // forwards too).
+    expect(run("2.0.0").status).toBe(0);
+    expect(read("data/version")).toBe("2.1.0");
+    // Its own core can't be downloaded: it says so, and names nothing.
+    writeFileSync(join(root, "data/version"), `${RETIRED_VERSION}\n`);
+    const failed = run("3.0.0");
+    expect(failed.status).toBe(1);
+    expect(failed.stdout.toString()).toMatch(/the core download for 3\.0\.0 was empty/);
+    expect(read("data/version")).toBe(RETIRED_VERSION);
+  });
+
+  it("starts the forwarding core when an older version's start script starts a retired Drive", async () => {
+    // A retired base: moved, trusting its workload again, the forwarding
+    // core (2.0.0) its newest. A start script from before handovers (1.0.0)
+    // runs that core, which forwards instead of opening the store.
+    installFake("1.0.0");
+    installFake("2.0.0");
+    writeFileSync(join(root, "data/version"), "2.0.0\n");
+    writeFileSync(join(root, "data/trust"), `${trust.issuer} ${trust.audience} ${trust.subject}\n`);
+    writeFileSync(join(root, "data/moved"), '{"format":1,"successor":"b-g1","base":"b"}\n');
+    expect(await start("1.0.0", undefined, trust, undefined, true)).toBe("running");
+    expect(servers().map((server) => server.version)).toEqual(["2.0.0"]);
+    // This version's start script never starts a core there: it follows the base.
+    expect(await start("2.0.0")).toBe(1);
+    expect(read("tmp/jazz-2.0.0.error")).toMatch(/^\S+ moved: this core moved to b-g1$/);
   });
 
   it("says why it won't run an older core than the Drive's", async () => {

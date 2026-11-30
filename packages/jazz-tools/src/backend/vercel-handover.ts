@@ -119,15 +119,19 @@ const AGENT_FILE = "/tmp/jazz-handover-agent.js";
 // - `/data/handover-fence` (JSON): `{"format":1,"attempt":<uuid>,
 //   "successor":<name>,"since":<ms since epoch>}`. A fence of another
 //   format, or one that doesn't parse, is never cleared by this version.
-// - `/data/moved` (JSON plus newline): `{"format":1,"successor":<name>}`.
-//   Its presence alone stops this version's start script.
+// - `/data/moved` (JSON plus newline): `{"format":1,"successor":<name>,
+//   "base":<name>}`. Its presence alone stops this version's start script,
+//   and makes the core start as a forwarder (jazz-server's forward.rs).
 // - `/data/trust` of a fenced or retired source: a line starting
 //   `handed-over:1 `, never a workload (`<issuer> <audience> <subject>`),
 //   so every version's start script refuses it as another workload's.
-// - `/data/version` of a retired source: `RETIRED_VERSION`, newer than any
-//   release and without an addon on the Drive, so every version's start
-//   script refuses to start any core there, even with `/data/trust`
-//   deleted (which earlier versions' errors suggest for re-pinning).
+// - `/data/version` of a retired source: the newest core on its Drive, at
+//   least this version's, which starts as a forwarder there; every
+//   version's start script runs the newest core, so deployments that know
+//   only this Sandbox reach the live core through it. Until that core is
+//   installed (or when installing it fails) `RETIRED_VERSION`: newer than
+//   any release and without an addon, so no start runs any core there,
+//   even with `/data/trust` deleted (which earlier versions suggest).
 export const HANDOVER_FORMAT = 1;
 
 /** What a fenced source's trust file says instead of a workload. */
@@ -142,12 +146,12 @@ export const fenceFile = (attempt: string, successor: string, since: number) =>
   JSON.stringify({ format: HANDOVER_FORMAT, attempt, successor, since });
 
 /** A retired source's `/data/moved`. */
-export const movedFile = (successor: string) =>
-  `${JSON.stringify({ format: HANDOVER_FORMAT, successor })}\n`;
+export const movedFile = (successor: string, base: string) =>
+  `${JSON.stringify({ format: HANDOVER_FORMAT, successor, base })}\n`;
 
 /** The files that keep any core off a retired source's Drive, whatever its version. */
-const retiredFiles = (successor: string) => [
-  { path: MOVED_FILE, content: Buffer.from(movedFile(successor)) },
+const retiredFiles = (successor: string, base: string) => [
+  { path: MOVED_FILE, content: Buffer.from(movedFile(successor, base)) },
   { path: VERSION_FILE, content: Buffer.from(`${RETIRED_VERSION}\n`) },
 ];
 
@@ -278,6 +282,11 @@ export interface HandoverParams {
   maxDriveBytes: number;
   /** Writes and runs the start script in `sbx` (detached). */
   startServer(sbx: HandoverSandbox): Promise<void>;
+  /**
+   * Installs this version's core on a retired first Sandbox's Drive as its
+   * newest, which starts there as a forwarder; rejects if it couldn't.
+   */
+  installForwarder?(sbx: HandoverSandbox): Promise<void>;
   /** Whether the core at `base` answers `/health` within `timeoutMs`. */
   healthy(base: string, timeoutMs: number): Promise<boolean>;
   /** Reports each phase. */
@@ -678,8 +687,31 @@ export async function handOver(params: HandoverParams): Promise<string> {
     // The source says where its core went before its fence goes; until then
     // `clearStaleFence` reads the base's tags before it unfences.
     await stillOurs();
-    await retry(() => source.writeFiles(retiredFiles(successorName)));
+    await retry(() => source.writeFiles(retiredFiles(successorName, base)));
     await stillOurs();
+    // The first Sandbox forwards: deployments that know only its name reach
+    // the live core through it. Its newest core forwards instead of opening
+    // the store, and older start scripts run it once they trust it again.
+    // Without that core, the trust stays fenced and nothing starts there.
+    if (sourceName === base && params.installForwarder) {
+      const installed = await params.installForwarder(source).then(
+        () => true,
+        (error: unknown) => {
+          params.onPhase?.(
+            "committed",
+            `installing the forwarding core on ${sourceName} failed, so older deployments can't reach the core through it: ${String(error)}`,
+          );
+          return false;
+        },
+      );
+      if (installed) {
+        await stillOurs();
+        const trusted = await source
+          .readFileToBuffer({ path: TRUST_BEFORE_FENCE_FILE })
+          .catch(() => null);
+        if (trusted) await source.writeFiles([{ path: TRUST_FILE, content: trusted }]);
+      }
+    }
     // A stopped Sandbox must not be touched again (that resumes it), so the
     // fence goes before the stop.
     await run(source, `rm -f ${FENCE_FILE} ${TRUST_BEFORE_FENCE_FILE} /tmp/jazz-handover-*`);
@@ -716,6 +748,8 @@ export async function clearStaleFence(
   sbx: Pick<HandoverSandbox, "readFileToBuffer" | "writeFiles" | "runCommand">,
   /** This Sandbox's name. */
   self: string,
+  /** The core's first Sandbox. */
+  base: string,
   /** The Sandbox the base's tags name as live; rejects when they can't be read. */
   live: () => Promise<string>,
   now: number = Date.now(),
@@ -741,7 +775,7 @@ export async function clearStaleFence(
   const current = await live().catch(() => undefined);
   if (current === undefined) return "unknown";
   if (current !== self) {
-    await sbx.writeFiles(retiredFiles(current));
+    await sbx.writeFiles(retiredFiles(current, base));
     await sbx.runCommand({
       cmd: "bash",
       args: ["-c", `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f ${FENCE_FILE}; exit 0`],

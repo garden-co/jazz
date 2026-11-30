@@ -270,25 +270,31 @@ describe("vercel() store following a handover", () => {
     }
   }, 60_000);
 
-  it("hands nothing over unless the app turns handovers on", async () => {
-    // Pre-beta.7 deployments serving the same core can't follow a handover.
-    expect(DEFAULT_ROTATE_AFTER_MS).toBe(0);
+  // A busy core whose session is older than the default (20 h), kept busy
+  // through the keepalive's first ticks (every 30 s): what it attempts.
+  async function busyOldCore(rotate: { rotateAfterMs?: number }) {
     const base = await box();
-    // A busy core whose session is older than the usual setting (20 h).
     base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
     const boxes = new Map([[BASE, base]]);
-    const { core } = await open(boxes, {});
+    const { core } = await open(boxes, rotate);
     try {
-      // Busy through the keepalive's first ticks (every 30 s).
       for (let i = 0; i < 7; i++) {
         await core.handle("GET", "/health", [], new Uint8Array());
         await sleep(5_000);
       }
-      expect(base.touched.filter((t) => t.includes("jazz-claim-handover"))).toEqual([]);
-      expect(base.files.has(FENCE_FILE)).toBe(false);
-      expect([...boxes.keys()]).toEqual([BASE]);
+      return base.touched.filter((t) => t.includes("jazz-claim-handover"));
     } finally {
       await core.close();
     }
+  }
+
+  it("hands a busy core over by default once its session is 20 hours old", async () => {
+    // Older deployments follow it through the base's forwarder.
+    expect(DEFAULT_ROTATE_AFTER_MS).toBe(20 * 60 * 60_000);
+    expect(await busyOldCore({})).toEqual(["run jazz-claim-handover"]);
+  }, 60_000);
+
+  it("hands nothing over with rotateAfterMs: 0", async () => {
+    expect(await busyOldCore({ rotateAfterMs: 0 })).toEqual([]);
   }, 60_000);
 });

@@ -167,6 +167,37 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
             "a trustedWorkload replaces adminSecret and backendSecret; pass neither",
         ));
     }
+    // A Drive whose store a handover moved elsewhere: forward to the core
+    // that serves it now, and never open the store here (see
+    // jazz_server::forward). Deployments that know only this Sandbox run
+    // this core, the newest on the Drive, through their own start script.
+    if let Some(moved) = jazz_server::forward::read_moved(std::path::Path::new(&options.data_dir))
+        .map_err(Error::from_reason)?
+    {
+        let config = jazz_server::forward::ForwardConfig::new(
+            &moved,
+            trusted_workload
+                .as_ref()
+                .map(|workload| workload.subject.clone()),
+        )
+        .map_err(Error::from_reason)?;
+        let serving = ServingCore::claim()?;
+        crate::init_server_logs("info");
+        let (stop, stop_requested) = tokio::sync::watch::channel(false);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let port = options.port;
+        napi::bindgen_prelude::spawn(async move {
+            let result = jazz_server::forward::run_until(port, config, stop_requested)
+                .await
+                .map_err(|error| error.to_string());
+            drop(serving);
+            let _ = closed_tx.send(result);
+        });
+        return Ok(ServedCore {
+            stop,
+            closed: std::sync::Mutex::new(Some(closed_rx)),
+        });
+    }
     let blobs = options
         .blobs
         .into_options()

@@ -85,6 +85,9 @@ tower-http = { optional = true, version = "0.6.8", default-features = false, fea
 ] }
 tokio-tungstenite = { optional = true, version = "0.29", default-features = false, features = [
   "handshake",
+  # The forwarder (forward.rs) connects to the live core over TLS.
+  "connect",
+  "rustls-tls-webpki-roots",
 ] }
 tracing = "0.1"
 tungstenite = { optional = true, version = "0.29", default-features = false, features = [

@@ -331,28 +331,26 @@ cores open with their data.
 ## Long-running cores
 
 Vercel ends a Sandbox session after 24 hours (Pro). A core that is busy all day would then restart
-cold, and a store of several GB reads slowly from its Drive until it is warm again. With
-`rotateAfterMs` set (20 hours, `20 * 60 * 60_000`, is the usual setting), once a busy core's session
-is that old, the backend hands the core over to a
-fresh Sandbox: the new Sandbox copies the store from the running core while it keeps serving, the
-running core stops, the new one takes over with the copy, warm, and clients reconnect to it. Writes
-pause for about a second during the switch; nothing that was acknowledged is lost. If anything goes
-wrong before the switch, the old core starts again and the new Sandbox is deleted.
+cold, and a store of several GB reads slowly from its Drive until it is warm again. So once a busy
+core's session is `rotateAfterMs` old (20 hours by default; `0` turns it off), the backend hands the
+core over to a fresh Sandbox: the new Sandbox copies the store from the running core while it keeps
+serving, the running core stops, the new one takes over with the copy, warm, and clients reconnect
+to it. Writes pause for about a second during the switch; nothing that was acknowledged is lost. If
+anything goes wrong before the switch, the old core starts again and the new Sandbox is deleted.
 
 The new Sandbox is named after the first, `jazz-<project>-<namespace>-g1`, then `-g2`, and so on,
-each with a Drive of its own. The first Sandbox stays, stopped, and points to the one that serves the
-core now; later ones are deleted once they've handed over. Deployments of `jazz-tools` before this
-version only know the first Sandbox: once a core has handed over, they can't reach it. Their writes
-hang until they time out, their requests keep waking the first Sandbox, and their function logs say
-`vercel(): core … trusts moved-to-<first Sandbox>-g<n>, not this deployment`. Their suggestion to
-delete `/data/trust` is harmless (see below). That's why handovers are off by default: turn them
-on only once no deployment before this version serves the core, including one you might roll back
-to.
+each with a Drive of its own. The first Sandbox stays and points to the one that serves the core now
+(its `jazz-live` tag); later ones are deleted once they've handed over.
 
-The first Sandbox's Drive still holds the store as it was before the first handover. No version of
-the Jazz server starts on it again, even if you delete its `/data/trust` to re-pin it: its
-`/data/version` names a core that doesn't exist, and `/data/moved` says where the core went. Don't
-copy data from it: the Sandbox the first Sandbox's `jazz-live` tag names holds the current data.
+Deployments of earlier `jazz-tools` versions, such as one you roll back to, only know the first
+Sandbox. It forwards them: its newest core, installed by the handover, starts there as a forwarder
+instead of opening the store, passes their requests and sockets on to the core that serves it now,
+and wakes that core and keeps it awake while they use it. So they keep working, through one extra
+hop, and the first Sandbox runs only while they use it.
+
+The first Sandbox's Drive still holds the store as it was before the first handover, and no core
+ever opens it again: don't delete its `/data/moved`, and don't copy data from it. The Sandbox the
+first Sandbox's `jazz-live` tag names holds the current data.
 
 ## Limits
 
