@@ -49,6 +49,7 @@ use crate::storage::Scoped;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
 use crate::values::CachedRow;
+use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT};
 use std::cell::Cell as StdCell;
@@ -2940,6 +2941,30 @@ fn admits_by_other_rows(query: &Query) -> bool {
             .any(|array| array.requirement != ArraySubqueryRequirement::Optional)
 }
 
+/// A one-shot read of `query` that admits its rows by other rows reports
+/// only the rows its answer, complete through `through`, lists
+/// (INV-SYNC-48): a row the replica admits by a stale copy of another row
+/// (a project closed upstream that it still holds open) is not the
+/// server's result, though it is not evicted ([`admits_by_other_rows`]).
+/// This store's pending versions, and versions past the answer, are not
+/// the answer's to judge. A windowed read is left as it is: dropping a row
+/// would not bring up the next.
+pub(crate) fn listed_only(
+    query: &Query,
+    rows: &mut Vec<CurrentRow>,
+    through: u64,
+    listed: &[[u8; 16]],
+) {
+    if !admits_by_other_rows(query) || query.limit.is_some() || query.offset > 0 {
+        return;
+    }
+    let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
+    rows.retain(|row| {
+        let at = row.seq();
+        !at.accepted() || at.seq > through || listed.contains(row.id.0.as_bytes())
+    });
+}
+
 /// A relayed read's upstream answer: its query, binding, whether it read
 /// deleted rows, its read view, the rows it listed and the seq it is
 /// complete through.
@@ -3321,6 +3346,10 @@ pub(crate) struct Session {
     /// Fetches whose upstream answer arrived, or that this relay already
     /// asked its upstream to refresh: served from this store.
     fetched_upstream: BTreeSet<u64>,
+    /// Of those, the ones that admit their rows by other rows: the rows
+    /// their upstream's answer listed, and the seq it is complete through.
+    /// The session is served only those ([`listed_only`]).
+    fetched_listed: HashMap<u64, (u64, Vec<[u8; 16]>)>,
     /// A relay's pulls of nodes it is still fetching from its upstream:
     /// answered from its store once they arrive (or are unavailable).
     parked_pulls: Vec<WirePull>,
@@ -3418,6 +3447,7 @@ impl Session {
             version: None,
             bundle: None,
             fetched_upstream: BTreeSet::new(),
+            fetched_listed: HashMap::new(),
             parked_pulls: Vec::new(),
             store_failed_pulls: Rc::default(),
             deferred_pulls: Rc::default(),
@@ -10112,9 +10142,7 @@ impl Db {
             if ask_only {
                 // Nothing left the view, so a second pass would judge the
                 // same rows.
-                for named in &asked {
-                    inner.ask_whole(named.clone(), 0).await?;
-                }
+                inner.ask_whole_all(&asked).await?;
                 return Ok(asked);
             }
             previous = stale;
@@ -10808,7 +10836,8 @@ impl Store {
 impl Db {
     /// Ask the server for one read and wait for its answer, unless the
     /// link cannot answer or `deadline` passes. Returns the server seq the
-    /// answer is complete through, if it answered, or why it refused.
+    /// answer is complete through and the rows it listed, if it answered,
+    /// or why it refused.
     /// `strict` (a Remote read): the read waits for an answer while the
     /// link is down or there is no server, asking again on each new
     /// connection, since an answer the last one owed is lost with it.
@@ -10827,7 +10856,7 @@ impl Db {
         coverage: Option<&dyn Fn() -> bool>,
         strict: bool,
         view: &ReadViewSourceSpec,
-    ) -> Result<Option<Pos>, Error> {
+    ) -> Result<Option<(Pos, Vec<[u8; 16]>)>, Error> {
         let tier = reach.tier;
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
@@ -10989,32 +11018,38 @@ impl Db {
         if answer.is_some()
             && let Some((id, connection)) = request.asked
         {
-            self.poll_operation(|| {
-                let inner = self.inner.without_overlay();
-                if !inner.client().expect("client").owes(id) {
-                    return Poll::Ready(());
-                }
-                let replaced = inner.client().expect("client").connection > connection;
-                if (!strict && (replaced || !answerable(inner)))
-                    || deadline.is_some_and(|d| Instant::now() >= d)
-                {
-                    return Poll::Ready(());
-                }
-                Poll::Pending
-            })
-            .await;
+            let waited = self
+                .poll_operation(|| {
+                    let inner = self.inner.without_overlay();
+                    let client = inner.client().expect("client");
+                    if !client.owes(id) {
+                        return Poll::Ready(Ok(()));
+                    }
+                    // As for its answer: a link this store refused answers
+                    // nothing, and a Remote read fails with why.
+                    if strict && let Some(error) = client.refused_link() {
+                        return Poll::Ready(Err(error.clone()));
+                    }
+                    let replaced = client.connection > connection;
+                    drop(client);
+                    if (!strict && (replaced || !answerable(inner)))
+                        || deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending
+                })
+                .await;
             if let Some(mut client) = self.inner.without_overlay().client_mut() {
                 client.owed.remove(&id);
             }
+            waited?;
         }
         // An answer lists its result's rows (as of `at`, for a pinned
         // read): cached rows the replica's settled view of it holds and the
         // answer lacks lost their listing (INV-SYNC-14), though no
         // subscription saw them leave.
-        let Some((through, _listed)) = answer else {
-            return Ok(None);
-        };
-        Ok(Some(through))
+        Ok(answer)
     }
 
     /// Observe only between SQL operations. A wait for a remote answer releases
@@ -13203,6 +13238,7 @@ impl Store {
             return (Vec::new(), Vec::new());
         };
         let mut answers = Vec::new();
+        let mut listings = Vec::new();
         let can_wait = may_wait(client.hint.get());
         let now = Instant::now();
         let mut ready = Vec::new();
@@ -13256,16 +13292,19 @@ impl Store {
                         span: ReadSpan::Once { .. },
                         ..
                     } = &fetch.ask
-                        && !admits_by_other_rows(query)
                     {
-                        answers.push((
-                            (**query).clone(),
-                            binding.clone(),
-                            *include_deleted,
-                            (**view).clone(),
-                            listed,
-                            through.seq,
-                        ));
+                        if admits_by_other_rows(query) {
+                            listings.push((*id, through.seq, listed));
+                        } else {
+                            answers.push((
+                                (**query).clone(),
+                                binding.clone(),
+                                *include_deleted,
+                                (**view).clone(),
+                                listed,
+                                through.seq,
+                            ));
+                        }
                     }
                     ready.push((*id, fetch.message));
                 }
@@ -13286,6 +13325,9 @@ impl Store {
         client.relayed_fetches = kept;
         let session = &mut self.sessions.borrow_mut()[index];
         session.outbox.extend(refused);
+        for (id, through, listed) in listings {
+            session.fetched_listed.insert(id, (through, listed));
+        }
         let ready = ready
             .into_iter()
             .map(|(id, message)| {
@@ -13819,6 +13861,40 @@ impl Store {
     /// this store holds a stale version, so the watermarks that may count
     /// it as held are forgotten and none is stored (see `Client::whole`). `seq`: a version of the row
     /// an own commit produced, which this store must hold too (0 for none).
+    /// [`Self::ask_whole`] for each of `rows`, in one `ResendWhole`.
+    async fn ask_whole_all(&self, rows: &[WholeRow]) -> Result<(), Error> {
+        let mut tables: BTreeMap<&str, Vec<[u8; 16]>> = BTreeMap::new();
+        for (table, id, _) in rows {
+            tables.entry(table.as_str()).or_default().push(*id);
+        }
+        for (table, ids) in tables {
+            self.forget_watermarks_holding(table, &ids).await?;
+        }
+        let client = &mut *self.client_mut().expect("client");
+        let asked: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                let owed = client.whole.entry((*row).clone()).or_default();
+                // Not already asked for, in a message still to go out.
+                *owed == 0 && !client.port.queues.outbox.borrow().iter().any(|message| {
+                    matches!(message, SyncMessage::ResendWhole { rows } if rows.iter().any(
+                        |held| held.0 == row.0 && held.1 == row.1 && held.2 == row.2 && held.3 == 0
+                    ))
+                })
+            })
+            .map(|(table, id, key)| (table.clone(), *id, key.clone(), 0))
+            .collect();
+        if !asked.is_empty() {
+            client
+                .port
+                .queues
+                .outbox
+                .borrow_mut()
+                .push(SyncMessage::ResendWhole { rows: asked });
+        }
+        Ok(())
+    }
+
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
         self.forget_watermarks_holding(&table, &[id]).await?;
         let client = &mut *self.client_mut().expect("client");
@@ -16729,11 +16805,21 @@ impl Db {
                 // store answers only later: there a missing chunk is what
                 // makes the read wait for the fetch before it answers.
                 let local = inner.client().is_none() && inner.chunks.never_fetches();
-                let rows = if local && !session_read_decodes_cells() {
+                let mut rows = if local && !session_read_decodes_cells() {
                     inner.run_without_cells(&prepared, policy, &read).await?
                 } else {
                     inner.run(&prepared, policy, &read).await?
                 };
+                // A relayed read that admits its rows by other rows is
+                // served the rows its upstream listed. Taken once the rows
+                // are read: a read still waiting for chunks fails before
+                // this, and is served again.
+                let listing = inner.sessions.borrow_mut()[index]
+                    .fetched_listed
+                    .remove(&id);
+                if let Some((through, listed)) = &listing {
+                    listed_only(&query, &mut rows, *through, listed);
+                }
                 let unchanged: HashSet<RowUuid> = rows
                     .iter()
                     .filter(|row| {
@@ -18652,14 +18738,17 @@ impl Db {
                 let mut spec = ReadSpec::of(&opts, inner).await?;
                 {
                     // It reads as far as the answer it fetched settled.
-                    if let Some(at) = fetched
+                    if let Some((at, _)) = &fetched
                         && spec.position == Position::Known
                     {
-                        spec.position = Position::At(at);
+                        spec.position = Position::At(*at);
                     }
-                    let (roots, left_out) = inner
+                    let (mut roots, left_out) = inner
                         .run_for_reader_reporting(&prepared, identity, &spec, false)
                         .await?;
+                    if let Some((at, listed)) = &fetched {
+                        listed_only(&prepared.query, &mut roots, at.seq, listed);
+                    }
                     *unreadable.borrow_mut() = left_out;
                     inner
                         .nest_relations(&prepared, identity, &spec, roots)

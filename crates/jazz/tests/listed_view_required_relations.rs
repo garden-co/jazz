@@ -308,3 +308,344 @@ fn a_tabs_remote_read_through_a_required_relation_leaves_out_a_deleted_root() {
     }
     assert_eq!(read(&tab), 0, "a tab's Remote read reported a deleted task");
 }
+
+/// Bob closes the task's project. Alice's replica still holds the project
+/// open, so it admits the task through its open project, but the answer
+/// lists nothing: her `Remote` read reports nothing (INV-SYNC-48), and her
+/// replica keeps the task, which is unchanged.
+#[test]
+fn a_remote_read_reports_only_listed_rows_over_a_stale_related_row() {
+    let (alice, bob, project, task) = fixture();
+    block_on(bob.update(
+        "projects",
+        project,
+        BTreeMap::from([("status".into(), Value::from("closed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    exchange(&alice, &bob);
+    let bytes = postcard::to_allocvec(&with_project(task, "open")).unwrap();
+    let rows = match drive(
+        &[&alice, &bob],
+        alice.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => rows.len(),
+        jazz::db::SerializedReadResult::Relation(relation) => relation.root_count,
+    };
+    assert_eq!(rows, 0, "a Remote read reported a row its answer left out");
+    assert!(holds(&alice, task), "the unchanged task stays cached");
+}
+
+/// The same inside a serializable transaction, as its pinned second read.
+#[test]
+fn a_pinned_read_reports_only_listed_rows_over_a_stale_related_row() {
+    let (alice, bob, project, task) = fixture();
+    block_on(bob.update(
+        "projects",
+        project,
+        BTreeMap::from([("status".into(), Value::from("closed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    exchange(&alice, &bob);
+    let id = OpenTransactionId::new();
+    block_on(alice.begin_serializable(id)).unwrap();
+    let tx = alice.tx_ref(id);
+    // The first read pins the snapshot without shipping the project.
+    let other = Query::from("tasks").filter(eq(col("title"), lit(Value::from("none"))));
+    let other = alice.prepare_query(&other).unwrap();
+    drive(
+        &[&alice, &bob],
+        tx.all_prepared_at(&other, false, None, ReadTier::Remote),
+    )
+    .unwrap();
+    let open = alice.prepare_query(&with_project(task, "open")).unwrap();
+    let rows = drive(
+        &[&alice, &bob],
+        tx.all_prepared_at(&open, false, None, ReadTier::Remote),
+    )
+    .unwrap();
+    assert!(
+        rows.is_empty(),
+        "a pinned read reported a row its answer left out"
+    );
+}
+
+/// As above, for a tab reading through its worker, which still holds the
+/// project open: the tab is served only the rows the authority listed.
+#[test]
+fn a_tabs_remote_read_reports_only_listed_rows_over_a_stale_related_row() {
+    let (worker, bob, project, task) = fixture();
+    let tab = open(3);
+    block_on(tab.set_non_durable_client());
+    block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+    let (a, b) = duplex();
+    block_on(tab.connect_upstream(a));
+    worker.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+    let all = [&tab, &worker, &bob];
+    block_on(bob.update(
+        "projects",
+        project,
+        BTreeMap::from([("status".into(), Value::from("closed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    for _ in 0..4 {
+        for db in all {
+            block_on(db.tick()).unwrap();
+        }
+    }
+    let bytes = postcard::to_allocvec(&with_project(task, "open")).unwrap();
+    let rows = match drive(
+        &all,
+        tab.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => rows.len(),
+        jazz::db::SerializedReadResult::Relation(relation) => relation.root_count,
+    };
+    assert_eq!(
+        rows, 0,
+        "a tab's Remote read reported a row its answer left out"
+    );
+}
+
+/// Pins Alice's transaction by a read that ships nothing of the task's.
+fn pin(alice: &Db, bob: &Db, tx: &jazz::db::TxRef<'_>) {
+    let none = Query::from("projects").filter(eq(
+        col("id"),
+        lit(Value::Uuid(RowUuid::from_bytes([9; 16]).0)),
+    ));
+    let none = alice.prepare_query(&none).unwrap();
+    drive(
+        &[alice, bob],
+        tx.all_prepared_at(&none, false, None, ReadTier::Remote),
+    )
+    .unwrap();
+}
+
+fn project(db: &Db, status: &str) -> RowUuid {
+    block_on(db.insert(
+        "projects",
+        BTreeMap::from([("status".into(), Value::from(status))]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+}
+
+fn titles(rows: &[jazz::db::CurrentRow]) -> Vec<String> {
+    rows.iter()
+        .map(|row| match row.cell("title") {
+            Some(Value::String(title)) => title,
+            other => panic!("unexpected title: {other:?}"),
+        })
+        .collect()
+}
+
+/// A task Bob deleted, read through its open project inside Alice's
+/// transaction, as its first (current) read and as a pinned one: empty.
+#[test]
+fn a_transactions_read_through_a_required_relation_leaves_out_a_deleted_root() {
+    for pinned in [false, true] {
+        let (alice, bob, _, task) = fixture();
+        block_on(bob.delete("tasks", task, Default::default())).unwrap();
+        exchange(&alice, &bob);
+        let id = OpenTransactionId::new();
+        block_on(alice.begin_serializable(id)).unwrap();
+        let tx = alice.tx_ref(id);
+        if pinned {
+            pin(&alice, &bob, &tx);
+        }
+        let open = alice.prepare_query(&with_project(task, "open")).unwrap();
+        let rows = drive(
+            &[&alice, &bob],
+            tx.all_prepared_at(&open, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        assert!(rows.is_empty(), "pinned: {pinned}: a deleted task returned");
+    }
+}
+
+/// Before Alice pins her snapshot, Bob moves the task to a closed project
+/// (Alice's copy still names the open one); after, he deletes or edits it.
+/// At the snapshot the task exists but is not admitted: her pinned read
+/// through an open project is empty, and her read of it by id sees it as
+/// it was at the snapshot.
+#[test]
+fn a_pinned_read_is_judged_at_its_snapshot_after_later_changes() {
+    for delete_after in [true, false] {
+        let (alice, bob, _, task) = fixture();
+        let closed = project(&bob, "closed");
+        block_on(bob.update(
+            "tasks",
+            task,
+            BTreeMap::from([
+                ("title".into(), Value::from("moved")),
+                ("project".into(), Value::Uuid(closed.0)),
+            ]),
+            Default::default(),
+        ))
+        .unwrap();
+        exchange(&alice, &bob);
+        let id = OpenTransactionId::new();
+        block_on(alice.begin_serializable(id)).unwrap();
+        let tx = alice.tx_ref(id);
+        pin(&alice, &bob, &tx);
+        if delete_after {
+            block_on(bob.delete("tasks", task, Default::default())).unwrap();
+        } else {
+            block_on(bob.update(
+                "tasks",
+                task,
+                BTreeMap::from([("title".into(), Value::from("later"))]),
+                Default::default(),
+            ))
+            .unwrap();
+        }
+        exchange(&alice, &bob);
+        let open = alice.prepare_query(&with_project(task, "open")).unwrap();
+        let rows = drive(
+            &[&alice, &bob],
+            tx.all_prepared_at(&open, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        assert!(
+            rows.is_empty(),
+            "delete after: {delete_after}: the task was not admitted at the snapshot"
+        );
+        let by_id = alice
+            .prepare_query(&Query::from("tasks").filter(eq(col("id"), lit(Value::Uuid(task.0)))))
+            .unwrap();
+        let rows = drive(
+            &[&alice, &bob],
+            tx.all_prepared_at(&by_id, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        assert_eq!(titles(&rows), ["moved"], "delete after: {delete_after}");
+    }
+}
+
+/// A `Remote` read of every task with an open project, while Bob deleted
+/// one and closed the other's project. Alice's link drops after `cut` ticks
+/// of the read, for each cut, so one lands between the answer and the rows
+/// it asks for whole: the read waits while offline unless all it waited for
+/// had arrived, and either way reports no rows.
+#[test]
+fn a_remote_read_waiting_for_rows_asked_whole_survives_a_disconnect() {
+    let mut waited_offline = 0;
+    for cut in 1..8 {
+        let alice = open(1);
+        let bob = open(2);
+        block_on(bob.set_authority()).unwrap();
+        let (a, b) = duplex();
+        let up = block_on(alice.connect_upstream(a));
+        bob.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+        block_on(alice.set_remote_link_hint(RemoteLinkHint::Live));
+        exchange(&alice, &bob);
+        let open_project = project(&alice, "open");
+        let task = |title: &str| {
+            block_on(alice.insert(
+                "tasks",
+                BTreeMap::from([
+                    ("title".into(), Value::from(title)),
+                    ("project".into(), Value::Uuid(open_project.0)),
+                ]),
+                Default::default(),
+            ))
+            .unwrap()
+            .row_uuid()
+        };
+        let deleted = task("deleted");
+        task("kept");
+        exchange(&alice, &bob);
+        block_on(bob.delete("tasks", deleted, Default::default())).unwrap();
+        block_on(bob.update(
+            "projects",
+            open_project,
+            BTreeMap::from([("status".into(), Value::from("closed"))]),
+            Default::default(),
+        ))
+        .unwrap();
+        exchange(&alice, &bob);
+        let query = Query::from("tasks").array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        );
+        let bytes = postcard::to_allocvec(&query).unwrap();
+        let mut read = pin!(alice.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        let count = |result: Result<jazz::db::SerializedReadResult, jazz::db::Error>| match result
+            .unwrap()
+        {
+            jazz::db::SerializedReadResult::Rows(rows) => rows.len(),
+            jazz::db::SerializedReadResult::Relation(relation) => relation.root_count,
+        };
+        let mut finished = None;
+        for _ in 0..cut {
+            if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                finished = Some(count(result));
+                break;
+            }
+            block_on(alice.tick()).unwrap();
+            block_on(bob.tick()).unwrap();
+        }
+        if let Some(rows) = finished {
+            assert_eq!(rows, 0, "cut {cut}: finished before the cut");
+            continue;
+        }
+        assert!(alice.detach_connection(&up));
+        block_on(alice.set_remote_link_hint(RemoteLinkHint::Failed));
+        // It finishes offline only if all it waited for arrived first.
+        let mut offline = None;
+        for _ in 0..20 {
+            if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                offline = Some(count(result));
+                break;
+            }
+            block_on(alice.tick()).unwrap();
+        }
+        if let Some(rows) = offline {
+            assert_eq!(rows, 0, "cut {cut}: finished offline");
+            continue;
+        }
+        waited_offline += 1;
+        let (a, b) = duplex();
+        let _up = block_on(alice.connect_upstream(a));
+        bob.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+        block_on(alice.set_remote_link_hint(RemoteLinkHint::Live));
+        let mut rows = None;
+        for _ in 0..60 {
+            if let Poll::Ready(result) = read.as_mut().poll(&mut cx) {
+                rows = Some(count(result));
+                break;
+            }
+            block_on(alice.tick()).unwrap();
+            block_on(bob.tick()).unwrap();
+        }
+        assert_eq!(rows, Some(0), "cut {cut}: after reconnecting");
+    }
+    assert!(waited_offline > 0, "no cut left the read waiting offline");
+}

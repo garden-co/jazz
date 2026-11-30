@@ -13912,7 +13912,7 @@ impl TxRef<'_> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
-        let answer = if let Some((snapshot, pinned)) = snapshot
+        let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
@@ -13951,7 +13951,7 @@ impl TxRef<'_> {
             if pinned {
                 snapshot
             } else {
-                answer.unwrap_or(snapshot)
+                answer.as_ref().map_or(snapshot, |(at, _)| *at)
             }
         });
         let non_durable = self.db.inner.non_durable.get();
@@ -13976,7 +13976,8 @@ impl TxRef<'_> {
             // rows visible, as a serializable read's overlay shows them.
             // As outside a transaction, the query must have a synced shape.
             self.db.remote_shape(&prepared.query)?;
-            self.db
+            answer = self
+                .db
                 .fetch(
                     prepared,
                     None,
@@ -14001,7 +14002,7 @@ impl TxRef<'_> {
         };
         // Relations nest inside the overlay, so they see staged rows too.
         // Offloaded leaves are fetched as for any read.
-        let (rows, prepared) = self
+        let (mut rows, prepared) = self
             .db
             .fetching_with(&[], (), async |()| {
                 // Both remote hydration and offloaded chunks may yield while
@@ -14035,6 +14036,11 @@ impl TxRef<'_> {
                 Ok((rows, prepared))
             })
             .await?;
+        // Only the rows the answer lists are the server's result
+        // (INV-SYNC-48), for a read that admits them by other rows.
+        if let Some((at, listed)) = &answer {
+            sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
+        }
         if let Some(snapshot) = snapshot {
             if admission.ledger
                 && rows.iter().any(|row| {
