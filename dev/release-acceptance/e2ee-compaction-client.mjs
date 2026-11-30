@@ -2,12 +2,14 @@
 // copies this file into a project that installs the jazz-tools version under
 // test, so the bare imports below load that version.
 import { readFile } from "node:fs/promises";
-import { unreadableRows } from "jazz-tools/backend";
-import { openEncryptedTestDevice, testApp } from "jazz-tools/testing";
+import { memoryPrivateStore, unreadableRows } from "jazz-tools/backend";
+import { memoryTestAccountStore, openEncryptedTestDevice, testApp } from "jazz-tools/testing";
 
 const cleanups = [];
 let app;
 let device;
+/** How `open` opened the device, to open it again on the same stored state. */
+let opened;
 
 const space = (room) => ({ table: "rooms", id: room });
 
@@ -23,13 +25,29 @@ async function until(what, timeoutMs, probe) {
   }
 }
 
+async function closeSession() {
+  while (cleanups.length)
+    await cleanups
+      .pop()()
+      .catch(() => undefined);
+}
+
 const commands = {
-  async open({ serverUrl, appId, appFile, permissionsFile, key }) {
+  /**
+   * With `dataPath`, the device keeps its state as an app's does across a
+   * restart: its database on disk there, and its private and account
+   * stores, which this process keeps, for `suspend` and `resume`.
+   */
+  async open({ serverUrl, appId, appFile, permissionsFile, key, dataPath }) {
     app = testApp(await readFile(appFile, "utf8"));
     const permissions = JSON.parse(await readFile(permissionsFile, "utf8"));
+    const stored = dataPath
+      ? { dataPath, privateStore: memoryPrivateStore(), accounts: memoryTestAccountStore() }
+      : {};
+    opened = { host: { serverUrl, jazz: { appId } }, config: { app, permissions, ...stored } };
     device = await openEncryptedTestDevice(
-      { serverUrl, jazz: { appId } },
-      { app, permissions, ...(key ? { key } : {}) },
+      opened.host,
+      { ...opened.config, ...(key ? { key } : {}) },
       cleanups,
     );
     const { version } = JSON.parse(
@@ -72,11 +90,18 @@ const commands = {
       return { error: String(error?.message ?? error) };
     }
   },
+  /** Stops the device, as when its app quits or loses the network, keeping its stored state. */
+  async suspend() {
+    await closeSession();
+  },
+  /** Starts the device again on its stored state: the same account and keys, nothing restored. */
+  async resume() {
+    if (!opened?.config.dataPath) throw new Error("resume needs a device opened with dataPath");
+    device = await openEncryptedTestDevice(opened.host, opened.config, cleanups);
+    return { account: device.account };
+  },
   async close() {
-    while (cleanups.length)
-      await cleanups
-        .pop()()
-        .catch(() => undefined);
+    await closeSession();
     setImmediate(() => process.exit(0));
   },
 };

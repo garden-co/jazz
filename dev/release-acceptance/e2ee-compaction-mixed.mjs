@@ -40,12 +40,19 @@
  *  7. Alice rotates (the released client compacts nothing); Bob reads her
  *     next message and compacts what she left.
  *  8. Bob adds Carol (released, new account): she reads the whole room.
+ *  9. Bob adds Dave and Erin (released, new accounts), whose devices keep
+ *     their state as an app's do. Erin goes offline; Bob rotates, the old
+ *     version's deliveries are deleted, and the backend purges them (it
+ *     runs with `JAZZ_PURGE_HORIZON_MS=0`). Dave restarts on his stored
+ *     state and reads on.
+ * 10. Erin comes back online on her stored state after the purge: she reads
+ *     every message, and writes what Alice reads.
  *
  * The released backend, with released and candidate clients (the server
  * not upgraded yet):
- *  9. It refuses to start on the moved files, naming `systemPolicies`, so
+ * 11. It refuses to start on the moved files, naming `systemPolicies`, so
  *     the app stays on system policies 1.
- * 10. On the first files, Alice (released) and Bob (candidate) share a room
+ * 12. On the first files, Alice (released) and Bob (candidate) share a room
  *     both ways. Bob's `compact` is refused and his rotation deletes
  *     nothing; a new device of Alice's account reads every message; Alice
  *     rotates; Carol (candidate, new account) joins and reads the whole room.
@@ -62,6 +69,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -144,11 +152,18 @@ const cli = (project, argv, cwd) =>
     cwd,
   );
 
-/** Fork `script` from inside `project`, so its imports load that project's jazz-tools. */
-async function child(project, script, name) {
+/**
+ * Fork `script` from inside `project`, so its imports load that project's
+ * jazz-tools, with `env` added to this process's environment.
+ */
+async function child(project, script, name, env = {}) {
   const copy = join(project, script);
   cpSync(join(here, script), copy);
-  const proc = fork(copy, [], { cwd: project, stdio: ["ignore", "inherit", "inherit", "ipc"] });
+  const proc = fork(copy, [], {
+    cwd: project,
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+  });
   children.add(proc);
   const pending = new Map();
   let next = 0;
@@ -332,10 +347,44 @@ async function openDevice(host, project, name, files, key) {
   return { ...device, ...opened };
 }
 
+/**
+ * Polls the store directory at `path`, which its backend has open, until it
+ * has purged deleted key deliveries. A busy store is asked again.
+ */
+async function purged(path, what) {
+  const deadline = Date.now() + 30_000;
+  let last;
+  for (;;) {
+    try {
+      // The backend's store is a directory; its SQLite file is inside.
+      const db = new DatabaseSync(join(path, "jazz.sqlite"));
+      try {
+        db.exec("PRAGMA query_only = 1; PRAGMA busy_timeout = 1000");
+        const table = db
+          .prepare("SELECT name FROM sqlite_master WHERE name = '_jazz_purged_v1'")
+          .get();
+        const row = table && db.prepare("SELECT max(purged) AS purged FROM _jazz_purged_v1").get();
+        if (row?.purged > 0) return;
+        last = "nothing purged yet";
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      last = String(error?.message ?? error);
+    }
+    if (Date.now() > deadline) throw new Error(`${what}: the backend purged nothing (${last})`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
 /** The candidate's backend, moved to system policies 2 on the way. */
 async function candidateServer() {
   const store = join(work, "core.sqlite");
-  const server = await child(candidate, "e2ee-compaction-server.mjs", "backend");
+  // Deleted deliveries are purged at once, so a device that was offline
+  // across a compaction comes back after its deliveries' purge.
+  const server = await child(candidate, "e2ee-compaction-server.mjs", "backend", {
+    JAZZ_PURGE_HORIZON_MS: "0",
+  });
   let host = await step("the candidate's backend serves the released app files", () =>
     server.call("start", { appFile: first.appFile, permissionsFile: first.permissionsFile, store }),
   );
@@ -432,6 +481,53 @@ async function candidateServer() {
       await carol.call("close");
     },
   );
+  const sofar = ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3", "m5 bob v3"];
+  const kept = (name) => ({ ...first, dataPath: join(work, `${name}-data`) });
+  const [dave, erin] = await step(
+    `Bob adds Dave and Erin (${oldVersion}, new accounts, devices with stored state); they read`,
+    async () => {
+      const added = [await open(old, "dave", kept("dave")), await open(old, "erin", kept("erin"))];
+      for (const device of added) {
+        await bob.call("addMember", { room, account: device.account });
+        await device.call("read", { room, expect: [...sofar, "m6 carol v3"] });
+      }
+      await deliveries(server, room, [4], "after Dave and Erin joined");
+      return added;
+    },
+  );
+  await step(
+    `Erin (${oldVersion}) goes offline; Bob rotates, and the old version's deliveries are deleted and purged`,
+    async () => {
+      await erin.call("suspend");
+      await bob.call("rotate", { room });
+      await bob.call("write", { room, text: "m7 bob v4" });
+      // Alice, Carol, Dave and Erin get the new key; every delivery of the
+      // version before it is deleted, Erin's too, then purged.
+      await deliveries(server, room, [4], "after Bob's second rotation");
+      await purged(store, "after Bob's second rotation");
+    },
+  );
+  await step(`Dave (${oldVersion}) restarts on his stored state and reads on`, async () => {
+    await dave.call("suspend");
+    await dave.call("resume");
+    await dave.call("read", { room, expect: [...sofar, "m6 carol v3", "m7 bob v4"] });
+    await dave.call("write", { room, text: "m8 dave v4" });
+    await bob.call("read", { room, expect: ["m8 dave v4"] });
+  });
+  await step(
+    `Erin (${oldVersion}) comes back online on her stored state, after the purge, and reads on`,
+    async () => {
+      await erin.call("resume");
+      await erin.call("read", {
+        room,
+        expect: [...sofar, "m6 carol v3", "m7 bob v4", "m8 dave v4"],
+      });
+      await erin.call("write", { room, text: "m9 erin v4" });
+      await alice.call("read", { room, expect: ["m9 erin v4"] });
+    },
+  );
+  await dave.call("close");
+  await erin.call("close");
 
   await alice.call("close");
   await bob.call("close");
