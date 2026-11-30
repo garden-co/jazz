@@ -210,10 +210,11 @@ says what to do. `generate` never changes the version.
 To move your app to 2:
 
 1. Upgrade your Jazz server.
-2. Run `npx jazz-tools migrations create`, even if your schema hasn't changed. It moves the app to
-   the newest system policies and prints a line saying so. In an app with `schema.ts`, it writes
-   the version to `migrations/system-policies.ts`: commit that file with your migrations.
-   jazz-tools 2.0.0-beta.6 and older refuse an app with it, so they can't move the app back.
+2. Run `npx jazz-tools migrations create --name <name>`, even if your schema hasn't changed. It
+   moves the app to the newest system policies and prints a line saying so. In an app with
+   `schema.ts`, it writes the version to `migrations/system-policies.ts`: commit that file with
+   your migrations. jazz-tools 2.0.0-beta.6 and older refuse an app with it, so they can't move
+   the app back.
 3. Run `npx jazz-tools generate` and deploy.
 
 Clients built before the move keep working, and don't compact. Clients built after it do.
@@ -230,10 +231,12 @@ repeat it until `complete` is `true`:
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-compact-ts
 </include>
 
-The server never lets anyone delete a current member's newest delivery. Deliveries of a version a
-recovery rotation skipped are kept. The server can't check that a newer delivery opens, so a
-malicious member can leave someone waiting for a key until the next rotation. Deleted deliveries are
-removed from the server after 30 days (`JAZZ_PURGE_HORIZON_MS`).
+The server refuses a member's delete of a current member's newest delivery. Writes from your
+backend skip this check, so backend code can delete any delivery. Deliveries of a version a recovery
+rotation skipped are kept. The server can't check that a newer delivery or key change is genuine,
+so a malicious member can leave someone waiting for a key until the next rotation. A deleted
+delivery never gives anyone a key. Deleted deliveries are removed from the server after 30 days
+(`JAZZ_PURGE_HORIZON_MS`).
 
 ## Watch for failures
 

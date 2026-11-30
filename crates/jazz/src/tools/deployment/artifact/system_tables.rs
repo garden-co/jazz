@@ -850,13 +850,19 @@ pub fn supports_system_policies(version: u32) -> Result<(), UnsupportedSystemPol
     Ok(())
 }
 
-/// Refuses a system policies version this build does not derive, saying
-/// to upgrade `component` (the loader, the server).
-pub fn check_system_policies(version: u32, component: &str) -> Result<(), String> {
+/// Refuses a system policies version this build does not derive. Every
+/// side derives through it, so it names no component: the loaders and the
+/// deploy refuse such a version first, each saying what to upgrade.
+pub fn check_system_policies(version: u32) -> Result<(), String> {
     if version == 0 {
         return Err("system policies version 0 is not a version".to_owned());
     }
-    supports_system_policies(version).map_err(|unsupported| unsupported.message(component))
+    supports_system_policies(version).map_err(|unsupported| {
+        format!(
+            "system policies version {} is newer than this Jazz derives (up to {}): upgrade Jazz",
+            unsupported.version, unsupported.newest
+        )
+    })
 }
 
 /// The policies of every system table, derived from the app's encryption
@@ -876,7 +882,7 @@ pub fn derive_e2ee_policies(
     entries: &BTreeMap<String, EncryptionEntry>,
     settings: &EncryptionSettings,
 ) -> Result<Permissions, String> {
-    check_system_policies(settings.system_policies, "server")?;
+    check_system_policies(settings.system_policies)?;
     if !check_e2ee_fragment(schema)? {
         return Err("encryption is declared but the schema lacks Jazz's system tables".to_owned());
     }

@@ -26,7 +26,7 @@ use jazz::records::Value;
 use jazz::tools::deployment::artifact::system_tables::{
     COMPACTION_SYSTEM_POLICIES, MEMBERS, SPACE_DELIVERIES, SPACE_SUCCESSORS, derive_e2ee_policies,
 };
-use jazz::tools::deployment::artifact::{LoadedApp, load};
+use jazz::tools::deployment::artifact::{LoadedApp, load, load_backend};
 use jazz::tools::deployment::{
     DeploymentCatalogue, prepare_catalogue_change, prepare_encrypted_deployment,
 };
@@ -168,10 +168,43 @@ fn both_system_policies_versions_stay_live_on_one_store() {
     assert_eq!(pin(&server, b), Ok(()));
 }
 
+/// The app's relations as its generated bindings embed them.
+fn relations() -> serde_json::Value {
+    let app: serde_json::Value = serde_json::from_str(APP).unwrap();
+    let relations = app["tables"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(table, fields)| {
+            let relations = fields["relations"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, relation)| {
+                    let bound = match relation.get("rel") {
+                        Some(one) => {
+                            serde_json::json!({ "one": one, "column": relation["column"] })
+                        }
+                        None => serde_json::json!({
+                            "many": relation["reverse"],
+                            "relation": relation["relation"],
+                        }),
+                    };
+                    (name.clone(), bound)
+                })
+                .collect::<serde_json::Map<_, _>>();
+            (table.clone(), serde_json::Value::Object(relations))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    serde_json::Value::Object(relations)
+}
+
 /// A version newer than this Jazz knows is unsupported, not invalid: the
-/// loader and the deploy refuse it with their own typed refusal, which
-/// callers tell from a malformed file by its kind, not its prose. A value
-/// that is no version is refused as invalid.
+/// loaders and the deploy refuse it with their own typed refusal, which
+/// callers tell from a malformed file by its kind, not its prose. Each says
+/// what to upgrade: a backend that loads its generated bindings is told to
+/// upgrade the loader, not the server. A value that is no version is
+/// refused as invalid.
 #[test]
 fn an_unknown_system_policies_version_is_refused_as_unsupported() {
     use jazz::tools::deployment::DeploymentError;
@@ -203,6 +236,44 @@ fn an_unknown_system_policies_version_is_refused_as_unsupported() {
     }
 
     let app = app_at(serde_json::json!({})).unwrap();
+    let body = app.deployment_body(false);
+    let mut declared = body["encryption"].clone();
+    declared["settings"]["systemPolicies"] = unknown.into();
+    let bindings = serde_json::json!({
+        "schema": {
+            "current": app.current_hash().to_string(),
+            "schemas": body["schemas"],
+            "migrations": body["migrations"],
+            "encryption": declared,
+        },
+        "relations": relations(),
+    })
+    .to_string();
+    let mut supported = serde_json::from_str::<serde_json::Value>(&bindings).unwrap();
+    supported["schema"]["encryption"] = body["encryption"].clone();
+    load_backend(supported.to_string().as_bytes(), PERMISSIONS)
+        .unwrap_or_else(|error| panic!("the bindings load at a known version: {error}"));
+    let error = load_backend(bindings.as_bytes(), PERMISSIONS).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        ArtifactErrorKind::UnsupportedSystemPolicies,
+        "{error}"
+    );
+    assert!(error.to_string().contains("upgrade the loader"), "{error}");
+    let entries = app
+        .encryption()
+        .entries(&app.current_hash().to_string())
+        .unwrap();
+    let settings = EncryptionSettings {
+        system_policies: unknown,
+        ..Default::default()
+    };
+    let error = derive_e2ee_policies(app.current_schema(), entries, &settings).unwrap_err();
+    assert!(
+        error.contains("upgrade Jazz") && !error.contains("server"),
+        "{error}"
+    );
+
     let mut encryption = app.encryption().clone();
     encryption.settings.system_policies = unknown;
     let error = prepare_encrypted_deployment(

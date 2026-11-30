@@ -543,6 +543,7 @@ pub fn load_backend(bound: &[u8], permissions: &[u8]) -> Result<LoadedApp, Artif
         return Err(refuse(format!("no schema {current}, the current one")));
     }
     let encryption = bound.schema.encryption.unwrap_or_default();
+    check_system_policies(&encryption.settings)?;
     // A version after one that has the system tables keeps them whether or
     // not it declares encryption, as the loaders of the app file add them.
     let follows_carrier: Vec<SchemaHash> = bound
@@ -1178,20 +1179,28 @@ fn declarations_for_versions(
     }
 }
 
-fn read_app(json: &[u8]) -> Result<app_file::AppFile, ArtifactError> {
-    let root = read_version(APP_FILE, json)?;
-    refuse_todos(&root)?;
-    let file = app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))?;
-    if let Some(settings) = &file.settings
-        && let Err(unsupported) = system_tables::supports_system_policies(settings.system_policies)
-    {
-        return Err(ArtifactError {
+/// Refuses a system policies version newer than this loader derives, as
+/// unsupported: the loader is older than the app.
+fn check_system_policies(
+    settings: &crate::tools::public_schema::EncryptionSettings,
+) -> Result<(), ArtifactError> {
+    system_tables::supports_system_policies(settings.system_policies).map_err(|unsupported| {
+        ArtifactError {
             kind: ArtifactErrorKind::UnsupportedSystemPolicies,
             ..ArtifactError::new(format!(
                 "encryption.systemPolicies: {}",
                 unsupported.message("loader")
             ))
-        });
+        }
+    })
+}
+
+fn read_app(json: &[u8]) -> Result<app_file::AppFile, ArtifactError> {
+    let root = read_version(APP_FILE, json)?;
+    refuse_todos(&root)?;
+    let file = app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))?;
+    if let Some(settings) = &file.settings {
+        check_system_policies(settings)?;
     }
     // As the deploy refuses it: system policies apply to Jazz's system
     // tables, which only an app with encrypted tables has.
