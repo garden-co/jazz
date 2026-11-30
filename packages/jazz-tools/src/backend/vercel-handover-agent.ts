@@ -342,7 +342,15 @@ function receive(dataDir, port) {
         }
         // Done: nothing more may arrive. It ends once the answer is out,
         // whatever connections the sender still holds open.
-        res.on("finish", () => setTimeout(() => end(0), 200));
+        // Once the reply is out, or the sender dropped the connection first.
+        let ending = false;
+        const done = () => {
+          if (ending) return;
+          ending = true;
+          setTimeout(() => end(0), 200);
+        };
+        res.on("finish", done);
+        res.on("close", done);
         send(res, 200, st);
         return;
       }
