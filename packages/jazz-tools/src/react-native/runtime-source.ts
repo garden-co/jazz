@@ -335,6 +335,9 @@ export class ReactNativeRuntimeSource extends RuntimeSource<ReactNativeDbConfig>
         const appContext: AppContext = {
           appId: clientScope(context.config),
           accountId: context.config.accountId,
+          ...(context.config.localFirstFounding
+            ? { localFirstFounding: context.config.localFirstFounding }
+            : {}),
           schema: context.schema,
           driver: context.config.driver,
           serverUrl: context.config.serverUrl,

@@ -2552,6 +2552,29 @@ fn foreground_command(
                 tx_id: *tx_id.as_bytes(),
             }
         }
+        Request::UpdateLargeValuesWithOptions {
+            table,
+            row_id,
+            patch,
+            descriptors_json,
+            options_json,
+        } => {
+            let mutations: Vec<LargeValueUpdate> = serde_json::from_str(&descriptors_json)
+                .map_err(|error| {
+                    HostError::Argument(format!("invalid partial-value update descriptor: {error}"))
+                })?;
+            let write = binding.update_large_values_with_options(
+                &table,
+                &row_id,
+                &patch,
+                mutations,
+                &mutation_options(&options_json, None)?,
+            )?;
+            let (tx_id, _) = client.track(write);
+            Response::TransactionCommitted {
+                tx_id: *tx_id.as_bytes(),
+            }
+        }
         Request::DirectMutation {
             mutation,
             table,

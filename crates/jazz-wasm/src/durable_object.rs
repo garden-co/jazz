@@ -788,9 +788,15 @@ mod smoke {
     /// A local-first guest (keys from `seed`, a byte repeated) proving
     /// itself for `audience` at `now_seconds`: `{ proof, peer, subject }`,
     /// its self-signed proof, the peer identity its client names (with the
-    /// account founded in `audience`'s namespace) and its subject.
+    /// account founded in `founding`'s namespace, else `audience`'s) and its
+    /// subject.
     #[wasm_bindgen(js_name = testGuest)]
-    pub fn test_guest(seed: u8, audience: &str, now_seconds: u64) -> String {
+    pub fn test_guest(
+        seed: u8,
+        audience: &str,
+        now_seconds: u64,
+        founding: Option<String>,
+    ) -> String {
         use jazz::tools::identity;
         let seed = [seed; 32];
         let proof = identity::mint_jazz_self_signed_token_at(
@@ -802,7 +808,9 @@ mod smoke {
         )
         .expect("a proof");
         let subject = identity::derive_user_id(&seed).to_string();
-        let founding = jazz_server::portable::accounts::device_account_founding_app(audience);
+        let founding = jazz_server::portable::accounts::device_account_founding_app(
+            founding.as_deref().unwrap_or(audience),
+        );
         let peer = AuthorSubject::reserved(identity::DEVICE_ACCOUNT_ISSUER, &subject)
             .expect("a local-first author")
             .with_account(jazz::account_registry::device_account_id(
@@ -1484,10 +1492,11 @@ mod core_host {
             }
             let core = self.core.as_mut().ok_or_else(|| js("no admitted schema"))?;
             let thin = matches!(frames, SavedReads::Thin { .. });
+            // A restored socket is no new connection: never paced.
             let open = if thin {
                 ServerCore::open_thin_session
             } else {
-                ServerCore::open_session
+                ServerCore::reopen_session
             };
             let session = open(
                 core,
@@ -1606,7 +1615,7 @@ mod core_host {
             let secret = self.secret.clone();
             let app_id = jazz::tools::AppId::from_string(&self.app_id);
             let encrypts = self.encrypts();
-            let mut guest = |token: &str, peer, audience: Option<&str>| {
+            let mut guest = |token: &str, peer, audience: Option<&str>, founding: Option<&str>| {
                 let app_id = app_id.clone().map_err(|error| error.to_string())?;
                 let storage = self.registry()?;
                 jazz::db::block_on(jazz_server::portable::guest::admit_guest(
@@ -1614,6 +1623,7 @@ mod core_host {
                     token,
                     peer,
                     audience,
+                    founding,
                     app_id,
                     now / 1000,
                     &|| encrypts,
@@ -1692,7 +1702,10 @@ mod core_host {
             ) {
                 Ok(session) => session,
                 Err(error) => {
-                    return fail(jazz::wire::WireErrorCode::NotReady, error.to_string());
+                    return refused(error_frame(
+                        &error.durable_object_refusal(),
+                        client_features,
+                    ));
                 }
             };
             let socket = self.install_socket(
@@ -2562,7 +2575,9 @@ mod core_host {
                 .and_then(AccountRoute::from_path);
             match (method, route) {
                 ("GET", "app") => credentials.holder(&self.secret)?,
-                ("POST", "backend/admit") => credentials.backend(&self.secret)?,
+                ("POST", "backend/admit") | ("GET", "backend/features") => {
+                    credentials.backend(&self.secret)?
+                }
                 // As native: the admin secret, or for the routes a backend
                 // vouches for (resolve, login-or-register,
                 // found-local-first), the backend's when no admin secret is
@@ -2616,6 +2631,9 @@ mod core_host {
                 ("GET", "app") => answer(200, serde_json::json!({ "appId": self.app_id })),
                 // The backend's credential holds: it may open sessions.
                 ("POST", "backend/admit") => no_content(),
+                ("GET", "backend/features") => {
+                    answer(200, jazz_server::portable::admission::backend_features())
+                }
                 ("GET", "admin/migrations/graph") => match self.catalogue_index() {
                     Ok(index) => answer(200, index.migration_graph()),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
