@@ -141,3 +141,7 @@ path = "tests/durable_file.rs"
 [[test]]
 name = "maintained_differential"
 path = "tests/maintained_differential.rs"
+
+[[test]]
+name = "pinned_policy_differential"
+path = "tests/pinned_policy_differential.rs"
