@@ -23,6 +23,8 @@ mod band_chat_room_list_plan;
 mod binding_host;
 #[path = "../branch_column_evolution.rs"]
 mod branch_column_evolution;
+#[path = "../branch_view_partial_updates.rs"]
+mod branch_view_partial_updates;
 #[path = "../branch_view_sync.rs"]
 mod branch_view_sync;
 #[path = "../branch_views.rs"]
@@ -212,6 +214,8 @@ mod schema_renames;
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
 mod serializable_sqlite;
+#[path = "../serializable_stale_base.rs"]
+mod serializable_stale_base;
 #[path = "../serializable_sync.rs"]
 mod serializable_sync;
 #[path = "../serializable_windows.rs"]

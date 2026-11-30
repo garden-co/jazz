@@ -1462,8 +1462,9 @@ describe("createJazz", () => {
         });
       }
 
-      // A browser client names no app: the backend vouches for the endpoint
-      // its guest's proof is for.
+      // A client that names no app learns the app id from its backend and
+      // founds its guest under it; the backend vouches for the endpoint its
+      // guest's proof is for, beside that founding.
       const session = await createJazzClient({
         ...(scoping === "names the app" ? { appId } : {}),
         app,
@@ -1475,12 +1476,7 @@ describe("createJazz", () => {
       cleanups.push(() => session.close());
       const guest = session.getSnapshot().client!;
       const account = guest.session!.user!;
-      expect(account).toBe(
-        localFirstAccountId(
-          scoping === "names the app" ? appId : `${origin}/jazz`,
-          guest.session!.identity.subject,
-        ),
-      );
+      expect(account).toBe(localFirstAccountId(appId, guest.session!.identity.subject));
       const row = await guest.db
         .insert(app.todos, { title: "made as a guest", owner: account })
         .wait({ tier: "global" });

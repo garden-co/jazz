@@ -443,6 +443,8 @@ export class WebSocketCarrier {
   private resolveNegotiation!: (value: WebSocketNegotiation) => void;
   private rejectNegotiation!: (reason: unknown) => void;
   private negotiated = false;
+  /** The features the server's `Hello` negotiated, once it arrived. */
+  private negotiatedFeatures: number | undefined;
   /** Whether the prelude and Hello went out, after which frames may follow. */
   private helloSent = false;
   /** Frames sent ahead before the Hello went out, oldest first (`sendAhead`). */
@@ -620,6 +622,12 @@ export class WebSocketCarrier {
     return this.negotiated;
   }
 
+  /** The negotiated features, as `ready()` resolves with them, from the
+   * moment the server's `Hello` is read; `undefined` before. */
+  get features(): number | undefined {
+    return this.negotiatedFeatures;
+  }
+
   close(): void {
     if (this.closing) return;
     this.closing = true;
@@ -745,10 +753,9 @@ export class WebSocketCarrier {
         clearTimeout(this.handshakeTimer);
         const negotiation = decodeServerHello(frame, this.localFeatures);
         if ((negotiation.features & FEATURE_HEARTBEAT) !== 0) this.watchSilence();
-        this.resolveNegotiation({
-          ...negotiation,
-          features: negotiation.features & ~FEATURE_HEARTBEAT & ~FEATURE_TYPED_ERROR_REASON,
-        });
+        this.negotiatedFeatures =
+          negotiation.features & ~FEATURE_HEARTBEAT & ~FEATURE_TYPED_ERROR_REASON;
+        this.resolveNegotiation({ ...negotiation, features: this.negotiatedFeatures });
         continue;
       }
       if (this.negotiated && frame.byteLength === 1 && frame[0] === WIRE_FRAME_HEARTBEAT) {

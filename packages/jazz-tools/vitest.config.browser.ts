@@ -12,6 +12,14 @@ import {
   largeValueRewriteBackendAppend,
   largeValueRewriteBackendClose,
 } from "./tests/browser/large-value-rewrite-node.js";
+import {
+  encryptedNodePeerAddMember,
+  encryptedNodePeerClose,
+  encryptedNodePeerCreateProject,
+  encryptedNodePeerInsertTask,
+  encryptedNodePeerOpen,
+  encryptedNodePeerTaskTitles,
+} from "./tests/browser/encrypted-node-peer-node.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { defineConfig } from "vitest/config";
 import wasm from "vite-plugin-wasm";
@@ -279,6 +287,17 @@ export default defineConfig({
         sessionTabClose: async (_context, id) => closeSessionTab(id),
         encryptedSessionTab: async ({ context, page }, input) =>
           encryptedSessionTab(context, page, input),
+        encryptedNodePeerOpen: async (_context, id, frontUrl, options) =>
+          encryptedNodePeerOpen(id, frontUrl, options),
+        encryptedNodePeerCreateProject: async (_context, id, name) =>
+          encryptedNodePeerCreateProject(id, name),
+        encryptedNodePeerAddMember: async (_context, id, project, account) =>
+          encryptedNodePeerAddMember(id, project, account),
+        encryptedNodePeerInsertTask: async (_context, id, project, title) =>
+          encryptedNodePeerInsertTask(id, project, title),
+        encryptedNodePeerTaskTitles: async (_context, id, project) =>
+          encryptedNodePeerTaskTitles(id, project),
+        encryptedNodePeerClose: async (_context, id) => encryptedNodePeerClose(id),
         sessionTabCrash: async (_context, id) => crashSessionTab(id),
         sessionTabLeave: async (_context, id) => leaveSessionTab(id),
         sessionTabReturn: async (_context, id) => returnToSessionTab(id),
