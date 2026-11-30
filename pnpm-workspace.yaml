@@ -51,6 +51,12 @@ allowBuilds:
   workerd: true
 
 overrides:
+  # jazz-tools' Durable Object tests force evictions through Miniflare. The
+  # workerd that Miniflare 4.20260730.0 pins sometimes keeps a reference to an
+  # object with open hibernatable WebSockets, so the eviction times out after
+  # 30 s ("it still has active references") although the object is idle; newer
+  # workerd releases it. Drop this once a Miniflare release pins a newer workerd.
+  "miniflare@4.20260730.0>workerd": 1.20261129.1
   react: 19.2.4
   react-dom: 19.2.4
 
