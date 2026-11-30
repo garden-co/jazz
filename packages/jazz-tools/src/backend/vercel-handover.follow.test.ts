@@ -7,7 +7,12 @@ import { createServer, type Server } from "node:http";
 import { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { FENCE_FILE, GENERATION_TAG, LIVE_TAG, MOVED_FILE } from "./vercel-handover.js";
-import { openVercelCore, type SandboxHandle, type SandboxSdk } from "./vercel-store.js";
+import {
+  DEFAULT_ROTATE_AFTER_MS,
+  openVercelCore,
+  type SandboxHandle,
+  type SandboxSdk,
+} from "./vercel-store.js";
 
 const BASE = "jazz-prj-test-production";
 const G1 = `${BASE}-g1`;
@@ -69,7 +74,7 @@ function fakeSdk(boxes: Map<string, Box>): SandboxSdk {
         extendTimeout: async () => {},
       }),
       async runCommand({ args }) {
-        touch(`run ${args.slice(0, 3).join(" ").slice(0, 40)}`);
+        touch(`run ${args[2] ?? args.join(" ").slice(0, 40)}`);
         if (args[2] === "jazz-core-state") {
           return { exitCode: 0, stdout: async () => (b.port.up ? "listening 1\n" : "down\n") };
         }
@@ -130,7 +135,10 @@ async function box(files: Record<string, string> = {}): Promise<Box> {
   };
 }
 
-async function open(boxes: Map<string, Box>) {
+async function open(
+  boxes: Map<string, Box>,
+  rotate: { rotateAfterMs?: number } = { rotateAfterMs: 0 },
+) {
   const token = (() => {
     const part = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
     const [iss, aud, sub] = TRUST.split(" ");
@@ -141,7 +149,7 @@ async function open(boxes: Map<string, Box>) {
     options: {
       namespace: "production",
       region: "iad1",
-      rotateAfterMs: 0,
+      ...rotate,
       sdk: fakeSdk(boxes),
       backendCredential: () => token,
     },
@@ -257,6 +265,28 @@ describe("vercel() store following a handover", () => {
       // Recycling the base would have run a command there and resumed it.
       expect(base.touched.slice(touchedBefore)).toEqual([]);
       expect(base.status).toBe("stopped");
+    } finally {
+      await core.close();
+    }
+  }, 60_000);
+
+  it("hands nothing over unless the app turns handovers on", async () => {
+    // Pre-beta.7 deployments serving the same core can't follow a handover.
+    expect(DEFAULT_ROTATE_AFTER_MS).toBe(0);
+    const base = await box();
+    // A busy core whose session is older than the usual setting (20 h).
+    base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
+    const boxes = new Map([[BASE, base]]);
+    const { core } = await open(boxes, {});
+    try {
+      // Busy through the keepalive's first ticks (every 30 s).
+      for (let i = 0; i < 7; i++) {
+        await core.handle("GET", "/health", [], new Uint8Array());
+        await sleep(5_000);
+      }
+      expect(base.touched.filter((t) => t.includes("jazz-claim-handover"))).toEqual([]);
+      expect(base.files.has(FENCE_FILE)).toBe(false);
+      expect([...boxes.keys()]).toEqual([BASE]);
     } finally {
       await core.close();
     }

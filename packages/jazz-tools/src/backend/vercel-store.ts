@@ -294,7 +294,7 @@ const START_FAILURE_HOLD_MS = 30_000;
  * (`rotateAfterMs`): off by default, since older deployments can't follow a
  * handover.
  */
-const DEFAULT_ROTATE_AFTER_MS = 0;
+export const DEFAULT_ROTATE_AFTER_MS = 0;
 /** A wake's log names this step when it followed a handover to another Sandbox. */
 const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
