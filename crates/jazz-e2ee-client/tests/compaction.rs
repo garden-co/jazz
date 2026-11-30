@@ -1310,3 +1310,25 @@ fn idle_host_wakes_to_compact_after_sending_the_last_rotation_delivery() {
         runtime.stop();
     });
 }
+
+/// Alice finds a fully compacted space without fetching any delivery rows
+/// or reading each empty epoch individually.
+#[test]
+fn compacted_prefix_needs_no_delivery_reads() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        for _ in 0..4 {
+            assert_eq!(alice.rotate(&server, space), 1);
+        }
+        assert_eq!(alice.compact(&server, space).unwrap().deleted, 4);
+        alice.client.take_delivery_reads();
+        assert!(alice.compact(&server, space).unwrap().complete);
+        assert_eq!(alice.client.take_delivery_reads(), (0, 0, 0));
+    });
+}

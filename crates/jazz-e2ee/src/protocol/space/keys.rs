@@ -234,6 +234,7 @@ pub struct SpaceKeys {
     scope: SpaceScope,
     /// The chain's epochs when the keys were authenticated, root first.
     epochs: Vec<String>,
+    depth_by_epoch: BTreeMap<String, usize>,
     keys: BTreeMap<usize, Zeroizing<[u8; 32]>>,
 }
 
@@ -303,16 +304,15 @@ pub enum KeyCheck {
 impl SpaceKeys {
     /// No keys yet, for `chain`.
     pub fn new(chain: &SpaceChain) -> Self {
-        Self {
+        let mut keys = Self {
             application: chain.application.clone(),
             scope: chain.scope.clone(),
-            epochs: chain
-                .versions
-                .iter()
-                .map(|version| version.epoch_id.clone())
-                .collect(),
+            epochs: Vec::new(),
+            depth_by_epoch: BTreeMap::new(),
             keys: BTreeMap::new(),
-        }
+        };
+        keys.extend(chain);
+        keys
     }
 
     pub fn scope(&self) -> &SpaceScope {
@@ -359,7 +359,7 @@ impl SpaceKeys {
 
     /// The held version `epoch_id` of this space.
     pub fn version(&self, epoch_id: &str) -> Option<HeldVersion<'_>> {
-        let depth = self.epochs.iter().position(|epoch| epoch == epoch_id)?;
+        let &depth = self.depth_by_epoch.get(epoch_id)?;
         self.at(depth)
     }
 
@@ -413,6 +413,9 @@ impl SpaceKeys {
     /// Takes the later versions of a later read of the same chain.
     fn extend(&mut self, chain: &SpaceChain) {
         for version in &chain.versions[self.epochs.len()..] {
+            self.depth_by_epoch
+                .entry(version.epoch_id.clone())
+                .or_insert(self.epochs.len());
             self.epochs.push(version.epoch_id.clone());
         }
     }

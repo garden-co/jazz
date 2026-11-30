@@ -59,7 +59,10 @@ use jazz_e2ee::protocol::space::members::{DELIVERY_BATCH, DeliveryChain, Replaye
 use jazz_e2ee::protocol::space::{AccountDirectory, SpaceLedger};
 use jazz_e2ee::protocol::{Accepted, Position};
 
-use super::{ATTEMPTS, Replayed, epoch_deliveries_query, offline, protocol_address, space_query};
+use super::{
+    ATTEMPTS, Replayed, epoch_deliveries_query, epochs_deliveries_query, offline, protocol_address,
+    space_query,
+};
 use crate::account::rows::{self, account_id_cell};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
@@ -113,6 +116,53 @@ fn replaced_by(chain: &SpaceChain, account_id: &str) -> bool {
     };
     successor.row.author_account_id == account_id
         && successor.row.history_epoch_id == chain.versions[current - 1].epoch_id
+}
+
+/// Find the oldest occupied depth at this transaction's cut. Probe bounded
+/// sets on the space/epoch index, fetching only a row ID. A whole empty
+/// prefix needs no deliveries, member histories or key comparisons.
+async fn first_live_depth(
+    db: &Db,
+    tx: OpenTransactionId,
+    space: &SpaceAddress,
+    chain: &SpaceChain,
+    mut start: usize,
+    end: usize,
+) -> Result<Option<usize>, ClientError> {
+    let occupied = async |from: usize, to: usize| -> Result<bool, ClientError> {
+        let epochs = chain.versions[from..to]
+            .iter()
+            .map(|v| v.epoch_id.clone())
+            .collect();
+        let query = epochs_deliveries_query(space, &epochs, None)?
+            .expect("non-empty probe")
+            .select(["id"])
+            .limit(1);
+        Ok(!db
+            .tx_ref(tx)
+            .ledger_read_query(&query)
+            .await?
+            .rows
+            .is_empty())
+    };
+    let mut width = 1;
+    while start < end {
+        let mut stop = (start + width).min(end);
+        if occupied(start, stop).await? {
+            while stop - start > 1 {
+                let mid = start + (stop - start) / 2;
+                if occupied(start, mid).await? {
+                    stop = mid;
+                } else {
+                    start = mid;
+                }
+            }
+            return Ok(Some(start));
+        }
+        start = stop;
+        width = (width * 2).min(COMPACTION_BATCH);
+    }
+    Ok(None)
 }
 
 impl E2eeClient {
@@ -340,7 +390,8 @@ impl E2eeClient {
         };
         // Each epoch's deliveries, read once per transaction.
         let mut read: BTreeMap<String, Vec<Accepted<SpaceDelivery>>> = BTreeMap::new();
-        if target == Target::Replaced {
+        let current = chain.current_depth()?;
+        let first_depth = if target == Target::Replaced {
             // The author's step reads nothing more unless this account wrote
             // the current successor and the replaced version has deliveries
             // left: one indexed read once it is done.
@@ -354,7 +405,12 @@ impl E2eeClient {
                 return Ok(0);
             }
             read.insert(replaced.clone(), found);
-        }
+            current - 1
+        } else if let Some(depth) = first_live_depth(db, tx, address, &chain, 0, current).await? {
+            depth
+        } else {
+            return Ok(0);
+        };
         // Then every member's history, which the rule reads to decide
         // whether a recipient holds a newer version.
         let others: Vec<_> = whole
@@ -397,33 +453,30 @@ impl E2eeClient {
             return Ok(0);
         };
         let keys = &acquisition.keys;
-        let current = chain.current_depth()?;
-        let depths = match target {
-            Target::Replaced => current - 1..current,
-            Target::All => 0..current,
-        };
-        for depth in depths {
+        let mut start = first_depth;
+        while start < current {
+            let depth = if start == first_depth {
+                first_depth
+            } else if let Some(depth) =
+                first_live_depth(db, tx, address, &chain, start, current).await?
+            {
+                depth
+            } else {
+                break;
+            };
+            start = depth + 1;
             let epochs = narrow_compaction_epochs(&chain, keys, depth)?;
             if epochs.len() < 2 {
                 // Kept whole: the current, a skipped or a recovery-followed
                 // version, or one whose link this device has not verified.
                 continue;
             }
-            let epoch = &chain.versions[depth].epoch_id;
-            // The version first: one with no deliveries left needs no more
-            // reads. Then the next version.
-            for epoch_id in std::iter::once(epoch).chain(epochs.iter()) {
+            for epoch_id in &epochs {
                 if !read.contains_key(epoch_id) {
                     let query = epoch_deliveries_query(address, epoch_id, None)?;
                     let (found, _) = self.read_rows(db, tx, &skipped, query).await?;
                     read.insert(epoch_id.clone(), found);
                 }
-                if epoch_id == epoch && read[epoch_id].is_empty() {
-                    break;
-                }
-            }
-            if read[epoch].is_empty() {
-                continue;
             }
             let mut first = whole.clone();
             first.deliveries = epochs

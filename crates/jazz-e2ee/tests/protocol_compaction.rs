@@ -816,3 +816,56 @@ fn a_backlogs_narrow_read_takes_two_versions_and_reads_waiting_members_alone() {
     };
     assert_eq!(recipients(&found), [BOB, CAROL]);
 }
+
+/// In Alice's space with 200 already compacted versions, asking what each
+/// narrow read needs compares only its next successor. Count comparisons
+/// because an eager walk yields exactly the same epoch IDs.
+#[test]
+fn narrow_reads_compare_one_link_per_compacted_version() {
+    use jazz_e2ee::protocol::space::compact::take_compaction_link_comparisons;
+    use jazz_e2ee::protocol::space::{build, chain::SpaceVersion};
+    use jazz_e2ee::protocol::{Accepted, Position};
+
+    let world = space(19, &[ALICE]);
+    let read = world.read();
+    let mut chain = read.chain(&world).unwrap();
+    let mut keys = world.acquire(ALICE).keys;
+    let own = world.own(ALICE);
+    let author = build::Author::new(
+        &read.directory(&world),
+        ALICE,
+        &own.key,
+        &world.accounts[ALICE].device,
+    )
+    .unwrap();
+    let writer = world.writer(ALICE);
+    let mut random = TestRandom(20);
+    // No delivery rows: Alice wrote all the rotations and holds every key.
+    for depth in 1..=200 {
+        let rotation = build::rotate(&writer, &chain, &keys, &author, &[], &mut random).unwrap();
+        let position = Position(chain.root.position.0 + depth);
+        chain.versions.push(SpaceVersion {
+            epoch_id: rotation.successor.epoch_id.clone(),
+            successor: Some(Accepted::new(position, rotation.successor)),
+            position,
+        });
+        keys.authenticate(
+            &chain,
+            writer.registry,
+            &chain.last().epoch_id,
+            &rotation.key,
+        )
+        .unwrap();
+    }
+
+    take_compaction_link_comparisons();
+    for depth in 0..200 {
+        assert_eq!(
+            narrow_compaction_epochs(&chain, &keys, depth)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    assert_eq!(take_compaction_link_comparisons(), 200);
+}
