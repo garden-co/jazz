@@ -1006,9 +1006,14 @@ describe("encrypted declarations across sibling versions", () => {
       await project.accepted();
       expect((await project.publish(server)).schema.status).toBe("published");
 
-      // A third diverges from both shipped branches: both refuse it.
+      // A third diverges from both shipped branches: both refuse it. It
+      // keeps the system policies `migrations create` moved the app to.
+      const { encryption } = JSON.parse(
+        await readFile(join(project.dir, "jazz.app.json"), "utf8"),
+      ) as { encryption?: unknown };
       await project.write(
         app(tables("detail", sealed("a", "c"), ["title", "rank"]), {
+          encryption,
           history: {
             root: { tables: root },
             shipped: { tables: shipped },

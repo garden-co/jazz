@@ -376,9 +376,11 @@ export const permissions = definePermissions({
     const tables = (
       (await import(/* @vite-ignore */ "jazz-napi")) as { latestSystemTablesVersion(): number }
     ).latestSystemTablesVersion();
-    // The app as the first release's `migrations create` left it.
+    // The app as the first release's `migrations create` and `generate`
+    // left it: no version file, and a jazz.app.json that names no version.
     const [file] = await sidecars(cwd);
     await rm(join(cwd, "migrations", SYSTEM_POLICIES_FILE));
+    await rm(appFile);
     await generateApp({ cwd, force: true });
     expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toBeUndefined();
 
