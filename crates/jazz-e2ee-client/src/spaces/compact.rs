@@ -203,7 +203,7 @@ impl E2eeClient {
                 "compacting key deliveries needs encryption.systemPolicies \
                  {COMPACTION_SYSTEM_POLICIES}, but this app is on {}: move the app to it with \
                  `migrations create`",
-                self.system_policies()
+                self.system_policies().number()
             )));
         }
         self.compact_with(db, &protocol_address(space)?, Target::All, enter)

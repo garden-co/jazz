@@ -3,7 +3,8 @@
 //! once its delivery pass has nothing left to deliver, any member clears
 //! older versions with `compact`, and a member never loses a key it could
 //! obtain before. Every test runs on system policies version 2, the first
-//! that lets members delete a superseded delivery, and on its own thread
+//! that lets members delete a superseded delivery, but the last two, which
+//! check what a client does on another version. Each runs on its own thread
 //! with a time limit.
 
 mod common;
@@ -23,10 +24,12 @@ use jazz::tools::deployment::artifact::system_tables::{
     COMPACTION_SYSTEM_POLICIES, MEMBERS, SPACE_DELIVERIES, SPACE_SUCCESSORS, SPACES,
     derive_e2ee_policies, with_e2ee_fragment,
 };
+use jazz_e2ee::OsRandom;
 use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
+use jazz_e2ee::registry::Registry;
 use jazz_e2ee_client::{
-    AccountStatus, ClientError, Compaction, E2eeClient, MemoryStore, PendingApproval, PrivateStore,
-    Report,
+    AccountStatus, ClientConfig, ClientError, Compaction, E2eeClient, MemoryStore, PendingApproval,
+    PrivateStore, Report,
 };
 
 /// The app's encryption settings on the system policies version that lets
@@ -1739,4 +1742,96 @@ fn failed_sync_does_not_wake_itself_to_retry_compaction() {
         host.turn(&server);
         assert!(live(&server, space)[0].is_empty());
     });
+}
+
+/// Contract: a client checks the app's system policies version itself, not
+/// only through the server's refusal. Alice's and Bob's clients read
+/// version 1 from the app's settings, while the authority and their own
+/// databases run version 2's rules, which would accept the deletes: alice
+/// rotates and runs her pass, both call `compact`, and every delivery of
+/// both versions stays live.
+///
+/// ```text
+/// alice (client: policies 1) ──rotate, pass──► server (policies 2)
+/// alice, bob compact() ──Unsupported──✗  no delete sent
+/// server: v0 → bob, v1 → bob, both live
+/// ```
+#[test]
+fn a_first_version_apps_client_never_sends_a_compaction_delete() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let device = |who, node| {
+            let client = open_account(
+                Rc::new(MemoryStore::new()),
+                who,
+                EncryptionSettings::default(),
+                None,
+            );
+            let (db, link) = session(&client, &server, who, &compacting(), node, None);
+            let device = Device {
+                who,
+                client,
+                db,
+                _link: link,
+            };
+            assert_eq!(device.status(&server, &[]), AccountStatus::Active);
+            device
+        };
+        let alice = device(account(0xa1), 1);
+        let bob = device(account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        for device in [&alice, &bob] {
+            let error = device.compact(&server, space).unwrap_err();
+            assert!(
+                matches!(&error, ClientError::Unsupported(message) if message.contains("systemPolicies 2")),
+                "{error:?}"
+            );
+        }
+        pump(&server, &alice.db);
+        pump(&server, &bob.db);
+        assert_eq!(live(&server, space), vec![ids(&[&bob]), ids(&[&bob])]);
+        assert!(deleted_at(&server, space).iter().all(BTreeSet::is_empty));
+        assert_eq!(
+            bob.bodies(&server, space),
+            BTreeSet::from([SECRET.to_owned()])
+        );
+    });
+}
+
+/// Contract: a client opens only on a system policies version it knows.
+/// Alice's app names a version newer than her runtime: the open fails as
+/// unsupported, saying to upgrade, rather than following another
+/// version's rules. Version 0 is no version at all.
+#[test]
+fn a_client_refuses_a_system_policies_version_it_does_not_know() {
+    let open = |version| {
+        block_on(E2eeClient::open(ClientConfig {
+            store: Rc::new(MemoryStore::new()),
+            declarations: declarations_with(EncryptionSettings {
+                system_policies: version,
+                ..Default::default()
+            }),
+            account_id: account_id(account(0xa1)),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .err()
+        .unwrap_or_else(|| panic!("a client opened on system policies {version}"))
+    };
+    let error = open(COMPACTION_SYSTEM_POLICIES + 1);
+    assert!(
+        matches!(&error, ClientError::Unsupported(message)
+            if message.contains("version 3 is newer than this client supports (up to 2)")
+                && message.contains("upgrade the client")),
+        "{error:?}"
+    );
+    let error = open(0);
+    assert!(matches!(error, ClientError::Settings(_)), "{error:?}");
 }

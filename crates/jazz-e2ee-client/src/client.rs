@@ -9,7 +9,9 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
-use jazz::tools::deployment::artifact::system_tables::COMPACTION_SYSTEM_POLICIES;
+use jazz::tools::deployment::artifact::system_tables::{
+    LATEST_RELEASED_SYSTEM_POLICIES, UnsupportedSystemPolicies,
+};
 use jazz_e2ee::RandomSource;
 use jazz_e2ee::agility::SecretKey;
 use jazz_e2ee::protocol::ProtocolError;
@@ -51,6 +53,59 @@ struct DeviceLoad<'a> {
     domain: &'a AppDomain,
     account_id: &'a str,
     scope: &'a str,
+}
+
+/// The rules the server applies to the app's system tables, as this
+/// runtime reads them from the app's encryption settings
+/// (`systemPolicies`). Each version this runtime knows is named here, and
+/// what it does under each is decided here; it opens on no other version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemPolicies {
+    /// Version 1, the first release's: every key delivery is kept, so this
+    /// runtime never deletes one.
+    KeepDeliveries,
+    /// Version 2: a member may delete a key delivery its recipient has
+    /// superseded, so this runtime compacts.
+    Compaction,
+}
+
+// A new version must be named above before this runtime can open an app on it.
+const _: () = assert!(LATEST_RELEASED_SYSTEM_POLICIES == 2);
+
+impl SystemPolicies {
+    /// The version the settings name: an error for 0, which is no version,
+    /// and an unsupported error for one newer than this runtime knows,
+    /// whose rules it cannot follow.
+    fn of(version: u32) -> Result<Self, ClientError> {
+        match version {
+            1 => Ok(Self::KeepDeliveries),
+            2 => Ok(Self::Compaction),
+            0 => Err(ClientError::Settings(
+                "systemPolicies must be a positive integer".to_owned(),
+            )),
+            newer => Err(ClientError::Unsupported(format!(
+                "encryption.systemPolicies: {}",
+                UnsupportedSystemPolicies {
+                    version: newer,
+                    newest: LATEST_RELEASED_SYSTEM_POLICIES,
+                }
+                .message("client")
+            ))),
+        }
+    }
+
+    /// The version's number, as the settings write it.
+    pub(crate) fn number(self) -> u32 {
+        match self {
+            Self::KeepDeliveries => 1,
+            Self::Compaction => 2,
+        }
+    }
+
+    /// Whether members may delete a superseded key delivery.
+    pub(crate) fn compacts(self) -> bool {
+        matches!(self, Self::Compaction)
+    }
 }
 
 /// What a runtime opens with.
@@ -103,6 +158,8 @@ pub struct E2eeClient {
     hooks: Rc<Hooks>,
     store: Rc<dyn PrivateStore>,
     scope: String,
+    /// The app's system policies version, checked at open.
+    system_policies: SystemPolicies,
     /// The scope's incarnation this runtime writes into: a save after the
     /// scope was wiped elsewhere fails, and closes the runtime. Re-enrolment
     /// moves it to a new incarnation.
@@ -190,7 +247,9 @@ fn check_device(
 }
 
 impl E2eeClient {
-    /// Opens the runtime: checks the declarations and settings, loads the
+    /// Opens the runtime: checks the declarations and settings (a system
+    /// policies version newer than this runtime knows is
+    /// [`ClientError::Unsupported`]), loads the
     /// device (generating and storing one on first use, §2.1), the held
     /// keys and the floors of the account's scope. A record that fails its
     /// checks is skipped and reported ([`E2eeClient::on_report`]); a
@@ -206,6 +265,7 @@ impl E2eeClient {
             random,
             device_account,
         } = config;
+        let system_policies = SystemPolicies::of(declarations.settings.system_policies)?;
         let plans = plans(&declarations)?;
         let (registry, selected) =
             mechanisms::configure(&host, declarations.settings.mechanisms.as_ref())?;
@@ -291,6 +351,7 @@ impl E2eeClient {
             shared,
             store,
             scope,
+            system_policies,
             incarnation: Cell::new(incarnation),
             device_account: identity.into(),
             account_secret_root_id,
@@ -582,15 +643,15 @@ impl E2eeClient {
     }
 
     /// The app's system policies version (its encryption settings'
-    /// `systemPolicies`).
-    pub(crate) fn system_policies(&self) -> u32 {
-        self.hooks.declarations.settings.system_policies
+    /// `systemPolicies`), as checked at open.
+    pub(crate) fn system_policies(&self) -> SystemPolicies {
+        self.system_policies
     }
 
     /// Whether the app's system policies let members delete a superseded
-    /// key delivery (version 2 and later), so this client compacts.
+    /// key delivery, so this client compacts.
     pub(crate) fn compaction_allowed(&self) -> bool {
-        self.system_policies() >= COMPACTION_SYSTEM_POLICIES
+        self.system_policies.compacts()
     }
 
     /// The hooks to open the account's database with
