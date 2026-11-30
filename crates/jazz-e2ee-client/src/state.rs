@@ -585,6 +585,12 @@ pub(crate) struct WatchedRows<K> {
     /// The next delta is the stream's opening, kept as the rows already
     /// seen rather than reported as changes.
     baseline: bool,
+    /// Keep the rows of a baseline opening for [`Self::opening`].
+    keep_opening: bool,
+    /// The rows of the baseline opening, kept until forgotten.
+    opening: Option<Vec<jazz::db::CurrentRow>>,
+    /// The stream ended (rejected or closed).
+    ended: bool,
 }
 
 impl<K: Ord + Clone> WatchedRows<K> {
@@ -593,6 +599,9 @@ impl<K: Ord + Clone> WatchedRows<K> {
             stream,
             rows: BTreeMap::new(),
             baseline: false,
+            keep_opening: false,
+            opening: None,
+            ended: false,
         }
     }
 
@@ -603,6 +612,34 @@ impl<K: Ord + Clone> WatchedRows<K> {
             baseline: true,
             ..Self::new(stream)
         }
+    }
+
+    /// A baseline stream whose opening's rows are kept: what the opening
+    /// holds is not a change, but may still need work the caller does
+    /// once (see [`Self::opening`]).
+    pub fn from_baseline_keeping_opening(stream: jazz::db::SubscriptionStream) -> Self {
+        Self {
+            keep_opening: true,
+            ..Self::from_baseline(stream)
+        }
+    }
+
+    /// The rows the baseline opening held, once [`Self::changes`] read it
+    /// (none when the opening was not a baseline, so its rows were
+    /// changes, or the stream ended without one); `None` while the opening
+    /// has not been read yet. A browser tab's opening comes from its
+    /// worker some turns after the stream opens.
+    pub fn opening(&self) -> Option<&[jazz::db::CurrentRow]> {
+        if self.baseline && !self.ended {
+            return None;
+        }
+        Some(self.opening.as_deref().unwrap_or_default())
+    }
+
+    /// Drops the kept opening: the caller did its work.
+    pub fn forget_opening(&mut self) {
+        self.keep_opening = false;
+        self.opening = None;
     }
 
     /// The changed owners, and whether this stream must be opened again.
@@ -628,11 +665,18 @@ impl<K: Ord + Clone> WatchedRows<K> {
                     // be told one by one: not a baseline, so its rows are
                     // changes, as every row was before baselines.
                     if std::mem::take(&mut self.baseline) && !coalesced {
-                        self.rows = added
+                        let opened: Vec<_> = added
                             .into_iter()
                             .chain(updated)
-                            .filter_map(|row| Some((row.row_uuid(), (owner(&row)?, row.seq()))))
+                            .map(|row| row.row)
                             .collect();
+                        self.rows = opened
+                            .iter()
+                            .filter_map(|row| Some((row.row_uuid(), (owner(row)?, row.seq()))))
+                            .collect();
+                        if self.keep_opening {
+                            self.opening = Some(opened);
+                        }
                         continue;
                     }
                     let mut previous = if reset {
@@ -662,6 +706,7 @@ impl<K: Ord + Clone> WatchedRows<K> {
                 }
                 SubscriptionEvent::Rejected { .. } | SubscriptionEvent::Closed => {
                     closed = true;
+                    self.ended = true;
                 }
             }
         }

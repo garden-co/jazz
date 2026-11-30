@@ -1976,6 +1976,183 @@ fn held_versions(client: &E2eeClient, space: &SpaceAddress) -> usize {
     })
 }
 
+/// One app session of a returning device in a browser tab: the tab's
+/// database (the runtime's, non-durable, empty at each open) syncs with a
+/// worker's (keyless hooks), which syncs with the authority. The worker
+/// starts empty too, as one whose store was cleared or never persisted.
+struct TabSession {
+    client: Rc<E2eeClient>,
+    tab: Rc<Db>,
+    worker: Db,
+    _links: [Upstream; 2],
+    runtime: Rc<Encryption>,
+}
+
+impl Returning {
+    /// Opens the app in a tab behind a fresh worker, without running its
+    /// runtime yet.
+    fn open_tab(&self, server: &Db) -> TabSession {
+        use jazz::db::{DbConfig, DbIdentity, RemoteLinkHint};
+        use jazz::ids::NodeUuid;
+        let settings = EncryptionSettings::default();
+        let client = Rc::new(open_account(
+            Rc::new(self.store.clone()),
+            self.who,
+            settings.clone(),
+            None,
+        ));
+        let worker = block_on(Db::open(
+            DbConfig::new(
+                secure_schema_with(&settings),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([self.node | 0x80; 16]),
+                    author: self.who,
+                },
+            )
+            .with_e2ee(jazz_e2ee_client::KeylessHooks::hooks(declarations_with(
+                settings.clone(),
+            ))),
+        ))
+        .unwrap();
+        worker.defer_durability_acks();
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+        let (worker_link, _) = link_as(&worker, server, self.who);
+        let tab = block_on(Db::open(
+            DbConfig::new(
+                secure_schema_with(&settings),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([self.node | 0x40; 16]),
+                    author: self.who,
+                },
+            )
+            .with_e2ee(client.hooks()),
+        ))
+        .unwrap();
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let (tab_link, _) = link_as(&tab, &worker, self.who);
+        for _ in 0..20 {
+            block_on(tab.tick()).unwrap();
+            block_on(worker.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(block_on(client.prepare(&tab)).unwrap());
+        let status = drive(server, &[&tab, &worker], client.ensure_account(&tab));
+        assert_eq!(status.unwrap(), AccountStatus::Active);
+        let tab = Rc::new(tab);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            tab.clone(),
+        );
+        TabSession {
+            client,
+            tab,
+            worker,
+            _links: [worker_link, tab_link],
+            runtime,
+        }
+    }
+}
+
+impl TabSession {
+    /// Runs the runtime while the tab, worker and authority tick in an
+    /// order `seed` picks, as a browser's do independently, until `done`;
+    /// whether it got there.
+    fn run_until(&self, server: &Db, seed: u64, mut done: impl FnMut() -> bool) -> bool {
+        let mut state = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for _ in 0..3_000 {
+            self.runtime.drive();
+            let runtime = self.runtime.state();
+            assert!(runtime["error"].is_null(), "{runtime}");
+            if done() {
+                return true;
+            }
+            let dbs = [&*self.tab, &self.worker, server];
+            let mask = 1 + next() % 7;
+            let mut order = [0usize, 1, 2];
+            order.swap(0, next() % 3);
+            order.swap(1, 1 + next() % 2);
+            for i in order {
+                if mask & (1 << i) != 0 {
+                    block_on(dbs[i].tick()).unwrap();
+                }
+            }
+        }
+        false
+    }
+
+    fn close(self) {
+        self.runtime.stop();
+        drop(self);
+    }
+}
+
+/// Contract: a browser tab opened after deliveries were made to it while
+/// the app was closed (a rotation of a space it holds, an invitation to a
+/// new one) acquires them with no read asking, whatever order its tab,
+/// worker and server tick in. The tab's store starts empty and its watch's
+/// opening comes from the worker later: what that opening holds is listed
+/// for the background pass, not absorbed as already served.
+///
+/// ```text
+/// alice ──rotates S1, invites bob to N──► server   (bob's app closed)
+/// bob   ──opens a tab behind a fresh worker, no reads
+///       ──holds S1's new version and N's key
+/// ```
+#[test]
+fn a_tab_acquires_the_deliveries_made_while_it_was_closed() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let mut failed = Vec::new();
+        for seed in 0..8u64 {
+            let session = alice.open(&server);
+            let rotated = session.address(spaces[0]);
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &rotated),
+            )
+            .unwrap();
+            let invited = session.space_of(&server, &[alice.id(), bob.id()]);
+            let invited = session.address(invited);
+            session.settle(&server);
+            session.close();
+
+            let tab = bob.open_tab(&server);
+            let before = held_versions(&tab.client, &rotated);
+            let served = tab.run_until(&server, seed, || {
+                held_versions(&tab.client, &rotated) == before + 1
+                    && held_versions(&tab.client, &invited) == 1
+            });
+            if !served {
+                failed.push((
+                    seed,
+                    held_versions(&tab.client, &rotated) - before,
+                    held_versions(&tab.client, &invited),
+                    tab.client.take_work_for_test(),
+                ));
+            }
+            tab.close();
+        }
+        assert!(failed.is_empty(), "not acquired: {failed:?}");
+    });
+}
+
 /// Contract: a delivery that arrives after the watch opened is a change,
 /// served at once, even when the watch fell so far behind before its first
 /// read that its opening came coalesced with it (more changed rows than

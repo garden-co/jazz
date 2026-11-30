@@ -410,13 +410,15 @@ impl E2eeClient {
     }
 
     /// The spaces of the session's background pass (protocol §3.4): every
-    /// held space and every space a delivery to this account in the local
-    /// store names, each with whether one of those deliveries is of a
+    /// held space and every space a delivery to this account names, in the
+    /// local store or in `opening` (the rows the watch of these deliveries
+    /// opened with), each with whether one of those deliveries is of a
     /// version this device does not hold. Read from the local store only,
     /// and the held keys looked up once.
     pub(crate) async fn background_spaces(
         &self,
         db: &Db,
+        opening: &[jazz::db::CurrentRow],
     ) -> Result<Vec<BackgroundSpace>, ClientError> {
         #[cfg(any(test, feature = "testing"))]
         {
@@ -452,7 +454,7 @@ impl E2eeClient {
         }
         let held: BTreeSet<SpaceAddress> = spaces.keys().cloned().collect();
         let mut newer = BTreeSet::new();
-        for row in &stored {
+        for row in stored.iter().chain(opening) {
             let (Some(space), Some(jazz::records::Value::Uuid(epoch))) =
                 (crate::state::row_space(row), row.cell("keyEpochId"))
             else {

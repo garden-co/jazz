@@ -40,6 +40,26 @@ pub struct SpaceWatch {
 }
 
 impl SpaceWatch {
+    /// The deliveries to this account the watch opened with, once a sync
+    /// read the opening; `None` until then. They are not changes, so the
+    /// session's background pass lists their spaces: in a browser tab the
+    /// opening comes from the worker after the pass would otherwise have
+    /// listed an empty store, and it may hold deliveries made while the
+    /// app was closed.
+    pub(crate) fn delivery_opening(&self) -> Option<&[jazz::db::CurrentRow]> {
+        self.own
+            .iter()
+            .find(|(table, _)| *table == rows::SPACE_DELIVERIES)
+            .map_or(Some(&[][..]), |(_, rows)| rows.opening())
+    }
+
+    /// The background pass listed the deliveries' opening: drop it.
+    pub(crate) fn forget_delivery_opening(&mut self) {
+        for (_, rows) in &mut self.own {
+            rows.forget_opening();
+        }
+    }
+
     pub(super) fn covers_delivery(&self, space: &SpaceAddress) -> bool {
         self.interest.contains(space) && !self.unserved.contains(space)
     }
@@ -330,12 +350,19 @@ impl E2eeClient {
             let query = Query::from(table).filter(eq(col(column), lit(account.clone())));
             // The rows already stored when the app opens are not changes:
             // only what arrives or changes after the opening triggers work.
+            // The deliveries' opening is kept for the session's background
+            // pass, which acquires what it brings (see
+            // [`SpaceWatch::delivery_opening`]).
+            let stream = db
+                .subscribe(&db.prepare_query(&query)?, Default::default())
+                .await?;
             own.push((
                 table,
-                WatchedRows::from_baseline(
-                    db.subscribe(&db.prepare_query(&query)?, Default::default())
-                        .await?,
-                ),
+                if table == rows::SPACE_DELIVERIES {
+                    WatchedRows::from_baseline_keeping_opening(stream)
+                } else {
+                    WatchedRows::from_baseline(stream)
+                },
             ));
         }
         Ok(SpaceWatch {

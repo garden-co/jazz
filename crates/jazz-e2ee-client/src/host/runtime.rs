@@ -1801,12 +1801,18 @@ async fn main_loop(this: Rc<Encryption>) {
                     }
                 }
                 // The pass counts as started only once its spaces are
-                // listed: a failed listing is tried again after a wait.
+                // listed: a failed listing is tried again after a wait. It
+                // lists once the watch read the opening of its deliveries,
+                // which are not changes: a browser tab's opening comes from
+                // its worker turns later, and may bring deliveries made
+                // while the app was closed.
                 if background_due
                     && background_retry.is_none_or(|(_, at)| client.shared.now() >= at)
+                    && let Some(opening) = watch.delivery_opening()
                 {
-                    match client.background_spaces(&db).await {
+                    match client.background_spaces(&db, opening).await {
                         Ok(spaces) => {
+                            watch.forget_delivery_opening();
                             background = Some(BackgroundQueue::new(spaces));
                             background_due = false;
                             background_retry = None;
