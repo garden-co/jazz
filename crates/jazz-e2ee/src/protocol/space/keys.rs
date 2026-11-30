@@ -26,9 +26,21 @@
 //! reported. A provider failure fails the operation. Once a version is
 //! held, no further candidate of it is opened, so later bad deliveries of
 //! it are not reported.
+//!
+//! A device that already holds keys of the space may pass them to
+//! [`acquire_seeded`], which shortens the `history` walk and nothing else:
+//! candidates are opened and reported as above, and a walk ends at the
+//! first key it reaches that equals a usable held key, taking the keys
+//! further back from those held. A held key is usable only where a full
+//! walk of this chain with this registry would repeat the walk that held
+//! it: the held root and the successors up to it are the chain's, the
+//! `history` and marker envelopes from it back to the root are of routed
+//! mechanisms, and every key on that path is held and usable. A key that
+//! differs from the held one is walked and checked in full.
 
 use std::collections::BTreeMap;
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::envelope;
@@ -36,6 +48,7 @@ use crate::error::Error;
 use crate::registry::Registry;
 
 use super::super::account::{AccountEpochKeys, NonDerivedSealingKey};
+use super::super::content::HeldSpace;
 use super::super::derive;
 use super::super::domain::AccountDomain;
 use super::super::error::{ProtocolError, ProtocolResult};
@@ -119,6 +132,74 @@ pub(crate) fn marker(
     space_candidate(key_crypto::marker(registry, key, &context, envelope))
 }
 
+/// The held keys a `history` walk of one chain may end at, by depth. The
+/// history path from each depth here is here too.
+#[derive(Default)]
+struct HeldPaths<'h> {
+    keys: BTreeMap<usize, &'h [u8; 32]>,
+}
+
+impl<'h> HeldPaths<'h> {
+    fn new(
+        chain: &SpaceChain,
+        depths: &BTreeMap<&str, usize>,
+        registry: &Registry,
+        held: &'h HeldSpace,
+    ) -> Self {
+        let mut paths = Self::default();
+        if held.root != chain.root.row {
+            return paths;
+        }
+        let routed = |envelope: &[u8]| registry.key_wrapper_for(envelope).is_ok();
+        // Root first, so a version's `history` version is decided before it.
+        for (depth, version) in chain.versions.iter().enumerate() {
+            let usable = match &version.successor {
+                None => routed(&chain.root.row.verification),
+                Some(successor) => {
+                    let stored = depth
+                        .checked_sub(1)
+                        .and_then(|index| held.successors.get(index));
+                    // Past the first row that differs, the lineages are two
+                    // chains.
+                    if stored != Some(&successor.row) {
+                        break;
+                    }
+                    routed(&successor.row.verification)
+                        && routed(&successor.row.history)
+                        && chain
+                            .indexed_history_depth(depth, depths)
+                            .is_some_and(|previous| paths.keys.contains_key(&previous))
+                }
+            };
+            if usable && let Some(key) = held.key_at(depth) {
+                paths.keys.insert(depth, key);
+            }
+        }
+        paths
+    }
+
+    /// If `key` is the usable held key at `depth`, the held keys of the
+    /// history path from there, `depth` first.
+    fn path(
+        &self,
+        chain: &SpaceChain,
+        depths: &BTreeMap<&str, usize>,
+        depth: usize,
+        key: &[u8; 32],
+    ) -> Option<PathKeys> {
+        if !bool::from(self.keys.get(&depth)?.ct_eq(key)) {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut at = Some(depth);
+        while let Some(depth) = at {
+            path.push((depth, Zeroizing::new(**self.keys.get(&depth)?)));
+            at = chain.indexed_history_depth(depth, depths);
+        }
+        Some(path)
+    }
+}
+
 /// What authenticating one key against the chain showed.
 enum PathCheck {
     /// Every key the path reaches, by depth.
@@ -138,14 +219,18 @@ enum PathCheck {
 
 /// Authenticates `key` as the key of the version at `depth`: its marker,
 /// then each `history` link back to the root, each opened key checked by
-/// its version's marker.
+/// its version's marker. The walk ends early at a key `held` has.
 fn authenticate(
     chain: &SpaceChain,
     depths: &BTreeMap<&str, usize>,
     registry: &Registry,
+    held: &HeldPaths<'_>,
     depth: usize,
     key: Zeroizing<[u8; 32]>,
 ) -> ProtocolResult<PathCheck> {
+    if let Some(path) = held.path(chain, depths, depth, &key) {
+        return Ok(PathCheck::Ok(path));
+    }
     match version_marker(chain, registry, depth, &key)? {
         Outcome::Ok(()) => {}
         Outcome::Invalid => return Ok(PathCheck::Invalid),
@@ -171,6 +256,10 @@ fn authenticate(
             Outcome::Invalid => return Ok(PathCheck::BrokenHistory(at)),
             Outcome::Unsupported => return Ok(PathCheck::Unsupported),
         };
+        if let Some(path) = held.path(chain, depths, previous, &opened) {
+            keys.extend(path);
+            break;
+        }
         match version_marker(chain, registry, previous, &opened)? {
             Outcome::Ok(()) => {}
             Outcome::Invalid => return Ok(PathCheck::BrokenHistory(at)),
@@ -226,9 +315,10 @@ pub struct BrokenHistory {
 }
 
 /// Authenticated keys of one space, by depth in its chain. Built only by
-/// [`acquire`] or [`SpaceKeys::authenticate`], so every key passed its
-/// version's marker and the `history` links to the root. Keys are cleared
-/// on drop and never printed.
+/// [`acquire`], [`acquire_seeded`] or [`SpaceKeys::authenticate`], so every
+/// key passed its version's marker and the `history` links to the root, in
+/// that call or when it was first held. Keys are cleared on drop and never
+/// printed.
 pub struct SpaceKeys {
     application: AccountDomain,
     scope: SpaceScope,
@@ -397,8 +487,10 @@ impl SpaceKeys {
             return Ok(KeyCheck::Invalid);
         };
         self.extend(chain);
+        let held = HeldPaths::default();
+        let key = Zeroizing::new(*key);
         Ok(
-            match authenticate(chain, &depths, registry, depth, Zeroizing::new(*key))? {
+            match authenticate(chain, &depths, registry, &held, depth, key)? {
                 PathCheck::Ok(keys) => {
                     self.insert(keys);
                     KeyCheck::Accepted
@@ -482,6 +574,22 @@ pub fn acquire(
     accounts: &AccountDirectory<'_>,
     own: &AccountEpochKeys,
 ) -> ProtocolResult<Acquisition> {
+    acquire_seeded(chain, ledger, accounts, own, None)
+}
+
+/// [`acquire`] by a device that already holds `held` under the chain's
+/// root (§4.2, §6.2): the same result, with each `history` walk ending at
+/// the first usable held key it reaches (see the module documentation), so
+/// what lies behind that key is not unwrapped again. A held key that no
+/// candidate leads to is not added: it stays held. A holding of another
+/// root, or of rows the chain does not have, is not used.
+pub fn acquire_seeded(
+    chain: &SpaceChain,
+    ledger: &SpaceLedger,
+    accounts: &AccountDirectory<'_>,
+    own: &AccountEpochKeys,
+    held: Option<&HeldSpace>,
+) -> ProtocolResult<Acquisition> {
     chain.check_read(ledger, Some(accounts))?;
     let registry = accounts.registry();
     let account_id = own.account_id();
@@ -499,6 +607,9 @@ pub fn acquire(
     }
     let root_position = chain.root.position;
     let depths = chain.epoch_depths();
+    let held = held.map_or_else(HeldPaths::default, |held| {
+        HeldPaths::new(chain, &depths, registry, held)
+    });
     let mut keys = SpaceKeys::new(chain);
     let mut invalid_deliveries = Vec::new();
     let mut non_derived_deliveries = Vec::new();
@@ -523,7 +634,7 @@ pub fn acquire(
         {
             let (context, envelope) = version.account_envelope(chain)?;
             match try_candidate(
-                chain, &depths, registry, depth, epoch_key, &context, envelope,
+                chain, &depths, registry, &held, depth, epoch_key, &context, envelope,
             )? {
                 PathCheck::Ok(found) => {
                     keys.insert(found);
@@ -549,6 +660,7 @@ pub fn acquire(
                     chain,
                     &depths,
                     registry,
+                    &held,
                     depth,
                     epoch_key,
                     &context,
@@ -626,17 +738,19 @@ fn sealed_to_non_derived<'k>(
 }
 
 /// Opens one candidate for the version at `depth` and authenticates it.
+#[allow(clippy::too_many_arguments)]
 fn try_candidate(
     chain: &SpaceChain,
     depths: &BTreeMap<&str, usize>,
     registry: &Registry,
+    held: &HeldPaths<'_>,
     depth: usize,
     epoch_key: &[u8; 32],
     context: &[u8],
     envelope: &[u8],
 ) -> ProtocolResult<PathCheck> {
     match open_account_envelope(registry, epoch_key, context, envelope)? {
-        Outcome::Ok(key) => authenticate(chain, depths, registry, depth, key),
+        Outcome::Ok(key) => authenticate(chain, depths, registry, held, depth, key),
         Outcome::Invalid => Ok(PathCheck::Unopened),
         Outcome::Unsupported => Ok(PathCheck::Unsupported),
     }

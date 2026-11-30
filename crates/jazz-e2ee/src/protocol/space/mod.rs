@@ -25,7 +25,7 @@ pub mod members;
 pub use chain::{InvalidSpaceRoot, LostRoot, SpaceChain, SpaceRoots, SpaceVersion, Unresolved};
 pub use keys::{
     Acquisition, BrokenHistory, HeldVersion, InvalidDelivery, KeyCheck, NonDerivedDelivery,
-    SpaceKeys, acquire,
+    SpaceKeys, acquire, acquire_seeded,
 };
 pub use ledger::{AccountDirectory, AuthorCheck, Recipient, SpaceLedger};
 pub use members::{
