@@ -18,4 +18,10 @@ Clients whose copy of the row is current commit exactly as before. Mergeable wri
 - clients before 2.0.0-beta.6: `update`, `upsert` and `delete`;
 - beta.6 clients: `delete`.
 
-Against an upgraded server, those writes conflict every time, and retrying doesn't help until the client is upgraded. An `update` fails with a message saying to upgrade the client. An `upsert` or `delete` fails with the ordinary conflict message, because a current client's blind write looks the same and does succeed on retry. Mergeable writes from these clients, and writes through frozen views, keep working.
+Against an upgraded server, those writes conflict every time, and retrying doesn't help until the client is upgraded:
+
+- An `update` fails with a message saying to upgrade the client.
+- A serializable `delete` of an inherited row through a live branch view, from any client from 2.0.0-beta.0 through 2.0.0-beta.6, fails with the ordinary serialization conflict on every retry, with no hint why. The fix is upgrading the client. The server can't add a hint here, because a current client's blind delete looks the same and does succeed on retry.
+- A serializable `upsert` of an inherited row through a live branch view, from clients before 2.0.0-beta.6, fails the same way, and is fixed the same way.
+
+Mergeable writes from these clients, and writes through frozen views, keep working.
