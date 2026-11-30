@@ -37,6 +37,7 @@ import {
 } from "./vercel-handover.js";
 import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
+import { accountAppId } from "../accounts/local-first.js";
 
 export const VERCEL_CORE_PORT = 1625;
 
@@ -237,6 +238,13 @@ const FORWARDING_HEADER = "x-jazz-forwarding";
 /** A wake's log names this step when it found the core still opening its store. */
 const OPENING_STEP = "waited for its core to open its store";
 const KEEPALIVE_MS = 30_000;
+/**
+ * While a core is awake and in use, the backend asks it this often whether
+ * it is running low on memory: one small backend request whose answer
+ * carries the core's warning ({@link MEMORY_WARNING_HEADER}), so the warning
+ * reaches the function's log even when all app traffic goes over sockets.
+ */
+const MEMORY_PROBE_MS = 5 * 60_000;
 // A session that answers `/health` while connections to its core keep
 // ending without opening (none opening in between), for this long and this
 // many times, is stopped, so the next wake starts a fresh one. A core that
@@ -1099,6 +1107,28 @@ export function takeMemoryWarning(
     warn(`jazz: ${warning}`);
   }
   return headers.filter((_, index) => index !== at);
+}
+
+/**
+ * Ask `core` for its memory warning: a backend request on an app route,
+ * whose answer carries the warning while the core runs low, logged through
+ * {@link takeMemoryWarning}. Socket traffic carries no headers, so without
+ * this a backend whose app only syncs over sockets would never see it.
+ *
+ * @internal
+ */
+export async function probeMemoryWarning(
+  core: Pick<JazzCore, "handle" | "backendSecret">,
+  appId: string,
+): Promise<void> {
+  const response = await core.handle(
+    "GET",
+    `/apps/${encodeURIComponent(accountAppId(appId))}/backend/features`,
+    [["x-jazz-backend-secret", core.backendSecret]],
+    new Uint8Array(0),
+    "backend",
+  );
+  takeMemoryWarning(response.headers);
 }
 
 /** {@link takeMemoryWarning} for a fetch `Response`. */
@@ -2219,12 +2249,17 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   // `rotateAfterMs` old hands over to a fresh Sandbox.
   // Each instance reads the session fresh and only tops it up to `idleMs`
   // from now, so many instances don't stack their extensions.
+  let memoryProbedAt = Date.now();
   const keepalive = setInterval(() => {
     if (!live) return;
     if (sockets === 0 && Date.now() - lastActivity > idleMs) return;
     // Attempts that never reach the core aren't use: a session no
     // connection gets through to is left to time out, not kept awake.
     if (unreached) return;
+    if (Date.now() - memoryProbedAt >= MEMORY_PROBE_MS) {
+      memoryProbedAt = Date.now();
+      void probeMemoryWarning(live.core, live.appId).catch(() => {});
+    }
     void sdk.Sandbox.get({ name, resume: false, ...creds })
       .then((sbx) => {
         if (sbx.status !== "running") return;
