@@ -1,0 +1,561 @@
+// The handover's state machine against a scripted Vercel: which phases it
+// passes, what it leaves behind when it commits, and that every failure
+// before the commit leaves the source serving and nothing else around.
+// (The agent's copy itself is tested against real SQLite in
+// vercel-handover-agent.test.ts.)
+import { describe, expect, it } from "vitest";
+import {
+  FENCE_COMMIT_DEADLINE_MS,
+  FENCE_FILE,
+  FENCE_STALE_MS,
+  GENERATION_TAG,
+  HandoverAborted,
+  LIVE_TAG,
+  MOVED_FILE,
+  clearStaleFence,
+  fencedTrust,
+  generationName,
+  handOver,
+  liveGeneration,
+  liveName,
+  type HandoverPhase,
+  type HandoverSandbox,
+  type HandoverSdk,
+} from "./vercel-handover.js";
+
+const BASE = "jazz-prj-abc-production";
+const TRUST = "https://oidc.vercel.com/team aud owner:team:project:app:environment:production\n";
+
+interface FakeBox {
+  name: string;
+  status: string;
+  tags: Record<string, string>;
+  files: Map<string, Buffer>;
+  /** Whether its core runs. */
+  core: boolean;
+  deleted: boolean;
+  startedAt: Date;
+}
+
+/**
+ * Vercel with Sandboxes by name, each with files; `runCommand` plays the
+ * agents and the scripts the handover runs, as `script` says.
+ */
+function fakeVercel(script: {
+  receiverUp?: boolean;
+  /** What the source's agent reports, in order, one per status read. */
+  agent?: Array<Record<string, unknown>>;
+  coreStops?: boolean;
+  successorHealthy?: boolean;
+  /** Called when the handover stops the source's core. */
+  onCoreStopped?: (source: FakeBox) => void;
+}) {
+  const boxes = new Map<string, FakeBox>();
+  const drives = new Set<string>();
+  const calls: string[] = [];
+  let clock = 1_000_000;
+  const box = (name: string, files: Record<string, string> = {}): FakeBox => {
+    const b: FakeBox = {
+      name,
+      status: "running",
+      tags: {},
+      files: new Map(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)])),
+      core: true,
+      deleted: false,
+      startedAt: new Date(clock),
+    };
+    boxes.set(name, b);
+    return b;
+  };
+  let agentReads = 0;
+  const handle = (b: FakeBox): HandoverSandbox => ({
+    get status() {
+      return b.status;
+    },
+    region: "iad1",
+    get tags() {
+      return { ...b.tags };
+    },
+    domain: (port) => `https://${b.name}-${port}.example`,
+    currentSession: () => ({
+      startedAt: b.startedAt,
+      timeout: 600_000,
+      extendTimeout: async () => {},
+    }),
+    async runCommand({ args, detached }) {
+      const command = args.join(" ");
+      if (detached && command.includes(" receive ")) {
+        calls.push(`${b.name}: agent receives`);
+        return;
+      }
+      if (detached && command.includes(" send ")) {
+        calls.push(`${b.name}: agent sends`);
+        return;
+      }
+      if (command.includes("kill -TERM")) {
+        calls.push(`${b.name}: stop core`);
+        if (script.coreStops === false) return { exitCode: 1, stdout: async () => "" };
+        b.core = false;
+        script.onCoreStopped?.(b);
+        return { exitCode: 0, stdout: async () => "" };
+      }
+      if (command.includes("rm -f")) {
+        const words = command.split(/[\s;]+/);
+        for (const path of [...b.files.keys()]) {
+          if (
+            words.includes(path) ||
+            (words.includes("/tmp/jazz-handover-*") && path.startsWith("/tmp/jazz-handover-"))
+          ) {
+            b.files.delete(path);
+          }
+        }
+        return { exitCode: 0, stdout: async () => "" };
+      }
+      return { exitCode: 0, stdout: async () => "" };
+    },
+    async writeFiles(files) {
+      for (const f of files) b.files.set(f.path, f.content);
+    },
+    async readFileToBuffer({ path }) {
+      if (path.startsWith("/tmp/jazz-handover-") && path.endsWith(".json")) {
+        const steps = script.agent ?? [];
+        const finalizing = [...b.files.keys()].some((p) => p.endsWith(".finalize"));
+        const status = finalizing
+          ? { state: "finished" }
+          : (steps[Math.min(agentReads++, steps.length - 1)] ?? { state: "starting" });
+        return Buffer.from(
+          JSON.stringify({
+            heartbeat: clock,
+            mainBytes: 1,
+            mainSent: 1,
+            wal: { sent: 0, fileBytes: 0, frames: 0 },
+            error: null,
+            ...status,
+          }),
+        );
+      }
+      return b.files.get(path) ?? null;
+    },
+    async stop() {
+      calls.push(`${b.name}: stop`);
+      b.status = "stopped";
+      b.core = false;
+    },
+    async update({ tags, snapshotExpiration }) {
+      calls.push(`${b.name}: tags ${JSON.stringify(tags)}`);
+      b.tags = { ...tags };
+      if (snapshotExpiration === 0) calls.push(`${b.name}: snapshot never expires`);
+    },
+    async delete() {
+      calls.push(`${b.name}: delete`);
+      b.deleted = true;
+      boxes.delete(b.name);
+    },
+  });
+  const sdk: HandoverSdk = {
+    Sandbox: {
+      async get({ name }) {
+        const b = boxes.get(String(name));
+        if (!b) throw Object.assign(new Error("404 not found"), { response: { status: 404 } });
+        return handle(b);
+      },
+      async create(params) {
+        const name = String(params.name);
+        calls.push(`create ${name} ports ${JSON.stringify(params.ports)}`);
+        const b = box(name);
+        b.core = false;
+        b.tags = { ...(params.tags as Record<string, string>) };
+        return handle(b);
+      },
+    },
+    Drive: {
+      async get({ name }) {
+        if (!drives.has(String(name))) throw new Error("404");
+        return {
+          region: "iad1",
+          delete: async () => {
+            calls.push(`delete drive ${String(name)}`);
+            drives.delete(String(name));
+          },
+        };
+      },
+      async getOrCreate({ name }) {
+        calls.push(`drive ${String(name)}`);
+        drives.add(String(name));
+        return { region: "iad1" };
+      },
+    },
+  };
+  const run = async (sourceName = BASE, extra: { now?: () => number } = {}) => {
+    const phases: HandoverPhase[] = [];
+    const source = await sdk.Sandbox.get({ name: sourceName });
+    const started: string[] = [];
+    const result = await handOver({
+      sdk,
+      creds: {},
+      base: BASE,
+      source,
+      sourceName,
+      region: "iad1",
+      vcpus: 1,
+      idleMs: 300_000,
+      driveName: (name) => `${name}-data`,
+      maxDriveBytes: 10 * 1024 ** 3,
+      startServer: async (sbx) => {
+        const name = [...boxes.values()].find(
+          (b) => sbx.domain(1) === `https://${b.name}-1.example`,
+        )!.name;
+        started.push(name);
+        boxes.get(name)!.core = true;
+      },
+      healthy: async (url) =>
+        url.includes(`${BASE}-g`) ? script.successorHealthy !== false : true,
+      onPhase: (phase) => phases.push(phase),
+      now: extra.now ?? (() => clock),
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    }).then(
+      (to) => ({ to }),
+      (error: unknown) => ({ error: error as Error }),
+    );
+    return { ...result, phases, started };
+  };
+  // The receiver answers its status endpoint (or doesn't).
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) =>
+    String(input).includes("/handover/status")
+      ? new Response("{}", { status: script.receiverUp === false ? 503 : 200 })
+      : realFetch(input)) as typeof fetch;
+  const restore = () => {
+    globalThis.fetch = realFetch;
+  };
+  return { boxes, drives, calls, box, run, restore, tick: (ms: number) => (clock += ms) };
+}
+
+const following = { state: "following", wal: { sent: 100, fileBytes: 100, frames: 3 } };
+
+describe("vercel() handover", () => {
+  it("names generations after the base, and reads the live one from the base's tags", () => {
+    expect(generationName(BASE, 0)).toBe(BASE);
+    expect(generationName(BASE, 3)).toBe(`${BASE}-g3`);
+    expect(liveName(BASE, undefined)).toBe(BASE);
+    expect(liveName(BASE, { [LIVE_TAG]: `${BASE}-g2` })).toBe(`${BASE}-g2`);
+    expect(liveGeneration({ [GENERATION_TAG]: "2" })).toBe(2);
+    expect(liveGeneration({ [GENERATION_TAG]: "nonsense" })).toBe(0);
+  });
+
+  it("moves a core to its next generation and commits by tagging the base", async () => {
+    const vercel = fakeVercel({ agent: [{ state: "copying" }, following] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST, "/data/app-id": "app\n" });
+      const { to, phases, started } = await vercel.run();
+      expect(to).toBe(`${BASE}-g1`);
+      expect(phases).toEqual([
+        "successor-created",
+        "copying",
+        "caught-up",
+        "fenced",
+        "verified",
+        "successor-serving",
+        "committed",
+        "retired",
+      ]);
+      // The commit: one tag update on the base.
+      expect(vercel.boxes.get(BASE)!.tags).toEqual({
+        [LIVE_TAG]: `${BASE}-g1`,
+        [GENERATION_TAG]: "1",
+      });
+      // The successor publishes the agent's port and serves the core.
+      expect(vercel.calls).toContain(`create ${BASE}-g1 ports [1625,1626]`);
+      // The base, never resumed again, keeps its snapshot (and so its tags).
+      expect(vercel.calls).toContain(`${BASE}: snapshot never expires`);
+      expect(started).toEqual([`${BASE}-g1`]);
+      // The source never runs a core again: it says where the core went, its
+      // trust names no workload, and it is stopped (generation 0 is kept).
+      const source = vercel.boxes.get(BASE)!;
+      expect(source.files.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+      expect(source.files.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}\n`);
+      expect(source.files.has(FENCE_FILE)).toBe(false);
+      expect(source.status).toBe("stopped");
+      expect(source.deleted).toBe(false);
+      // The source's core stopped before the successor's started.
+      expect(vercel.calls.indexOf(`${BASE}: stop core`)).toBeLessThan(
+        vercel.calls.indexOf(`${BASE}: tags {"jazz-live":"${BASE}-g1","jazz-generation":"1"}`),
+      );
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("deletes a retired generation after the first, with its Drive", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      const base = vercel.box(BASE, { "/data/trust": TRUST });
+      base.status = "stopped";
+      base.tags = { [LIVE_TAG]: `${BASE}-g1`, [GENERATION_TAG]: "1" };
+      vercel.box(`${BASE}-g1`, { "/data/trust": TRUST });
+      vercel.drives.add(`${BASE}-g1-data`);
+      const { to } = await vercel.run(`${BASE}-g1`);
+      expect(to).toBe(`${BASE}-g2`);
+      expect(vercel.boxes.get(BASE)!.tags).toEqual({
+        [LIVE_TAG]: `${BASE}-g2`,
+        [GENERATION_TAG]: "2",
+      });
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(false);
+      expect(vercel.boxes.has(BASE)).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts before the fence when the successor's agent doesn't answer", async () => {
+    const vercel = fakeVercel({ receiverUp: false });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error, phases } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/the successor's agent did not answer/);
+      expect(phases).toEqual(["aborted"]);
+      // Nothing is left: no successor, no Drive, the source untouched.
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.drives.size).toBe(0);
+      const source = vercel.boxes.get(BASE)!;
+      expect(source.core).toBe(true);
+      expect(source.tags).toEqual({});
+      expect(source.files.get("/data/trust")?.toString()).toBe(TRUST);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts when the source's agent fails during the copy", async () => {
+    const vercel = fakeVercel({
+      agent: [{ state: "copying" }, { state: "failed", error: "disk on fire" }],
+    });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/the source's agent failed: disk on fire/);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.boxes.get(BASE)!.core).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts when the source's agent goes silent", async () => {
+    const vercel = fakeVercel({ agent: [{ state: "copying", heartbeat: 0 }] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error!.message).toMatch(/the source's agent went silent/);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("unfences the source and starts its core again when the successor's core doesn't answer", async () => {
+    const vercel = fakeVercel({ agent: [following], successorHealthy: false });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error, phases, started } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(phases).toEqual([
+        "successor-created",
+        "copying",
+        "caught-up",
+        "fenced",
+        "verified",
+        "aborted",
+      ]);
+      const source = vercel.boxes.get(BASE)!;
+      // The trust it had, no fence, its core started again, the base untouched.
+      expect(source.files.get("/data/trust")?.toString()).toBe(TRUST);
+      expect(source.files.has(FENCE_FILE)).toBe(false);
+      expect(started).toEqual([`${BASE}-g1`, BASE]);
+      expect(source.tags).toEqual({});
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.drives.size).toBe(0);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts when the source's core won't stop", async () => {
+    const vercel = fakeVercel({ agent: [following], coreStops: false });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error, started } = await vercel.run();
+      expect(error!.message).toMatch(/the source's core did not stop/);
+      expect(vercel.boxes.get(BASE)!.files.get("/data/trust")?.toString()).toBe(TRUST);
+      expect(started).toEqual([BASE]);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("never commits once another instance cleared its fence", async () => {
+    const vercel = fakeVercel({
+      agent: [following],
+      // Another instance's stale-fence recovery runs during the cutover.
+      onCoreStopped: (source) => source.files.delete(FENCE_FILE),
+    });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error!.message).toMatch(/the source's fence was cleared by another instance/);
+      expect(vercel.boxes.get(BASE)!.tags).toEqual({});
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("never commits past its deadline after the fence", async () => {
+    let now = 0;
+    let fenced = false;
+    const vercel = fakeVercel({
+      agent: [following],
+      onCoreStopped: () => {
+        fenced = true;
+      },
+    });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run(BASE, {
+        // Time runs normally until the fence, then jumps past the deadline.
+        now: () => (fenced ? now + FENCE_COMMIT_DEADLINE_MS + 1 : now++),
+      });
+      expect(error!.message).toMatch(/past the 60000 ms commit deadline|did not answer/);
+      expect(vercel.boxes.get(BASE)!.tags).toEqual({});
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("deletes a successor an earlier, aborted handover left behind before creating its own", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      vercel.box(`${BASE}-g1`);
+      vercel.drives.add(`${BASE}-g1-data`);
+      const { to } = await vercel.run();
+      expect(to).toBe(`${BASE}-g1`);
+      expect(vercel.calls.slice(0, 3)).toEqual([
+        `${BASE}-g1: stop`,
+        `${BASE}-g1: delete`,
+        `delete drive ${BASE}-g1-data`,
+      ]);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("refuses a core whose successor's name would be too long, creating nothing", async () => {
+    const vercel = fakeVercel({});
+    try {
+      const long = `jazz-${"x".repeat(123)}`;
+      const b = vercel.box(long, { "/data/trust": TRUST });
+      const source = (await (
+        await import("./vercel-handover.js")
+      )
+        .handOver({
+          sdk: {
+            Sandbox: {
+              get: async () => ({ ...b, tags: {}, update: async () => {} }) as never,
+              create: async () => {
+                throw new Error("created");
+              },
+            },
+            Drive: {
+              get: async () => {
+                throw new Error("404");
+              },
+              getOrCreate: async () => {
+                throw new Error("created");
+              },
+            },
+          },
+          creds: {},
+          base: long,
+          source: {
+            tags: {},
+            update: async () => {},
+            currentSession: () => ({
+              startedAt: new Date(),
+              timeout: 1,
+              extendTimeout: async () => {},
+            }),
+          } as never,
+          sourceName: long,
+          region: "iad1",
+          vcpus: 1,
+          idleMs: 1,
+          driveName: (n) => n,
+          maxDriveBytes: 1,
+          startServer: async () => {},
+          healthy: async () => true,
+        })
+        .catch((error: unknown) => error)) as Error;
+      expect(source).toBeInstanceOf(HandoverAborted);
+      expect(source.message).toMatch(
+        /isn't supported yet: its successor's name .* is longer than Vercel's 128 characters/,
+      );
+    } finally {
+      vercel.restore();
+    }
+  });
+});
+
+describe("vercel() handover fence recovery", () => {
+  const sandbox = (files: Record<string, string>) => {
+    const map = new Map(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]));
+    const commands: string[] = [];
+    return {
+      map,
+      commands,
+      sbx: {
+        readFileToBuffer: async ({ path }: { path: string }) => map.get(path) ?? null,
+        writeFiles: async (files: { path: string; content: Buffer }[]) => {
+          for (const f of files) map.set(f.path, f.content);
+        },
+        runCommand: async ({ args }: { args: string[] }) => {
+          commands.push(args.join(" "));
+          map.delete(FENCE_FILE);
+          return { exitCode: 0, stdout: async () => "" };
+        },
+      },
+    };
+  };
+
+  it("leaves a fence alone while its handover may still commit", async () => {
+    const { sbx, map } = sandbox({
+      [FENCE_FILE]: JSON.stringify({ since: 1_000 }),
+      "/data/trust": "fenced",
+    });
+    expect(await clearStaleFence(sbx, 1_000 + FENCE_STALE_MS - 1)).toBe(false);
+    expect(map.has(FENCE_FILE)).toBe(true);
+  });
+
+  it("clears a stale fence and gives the core its trust back", async () => {
+    const { sbx, map } = sandbox({
+      [FENCE_FILE]: JSON.stringify({ since: 1_000 }),
+      "/data/trust": "fenced",
+      "/data/trust.before-handover": TRUST,
+    });
+    expect(await clearStaleFence(sbx, 1_000 + FENCE_STALE_MS)).toBe(true);
+    expect(map.has(FENCE_FILE)).toBe(false);
+    expect(map.get("/data/trust")?.toString()).toBe(TRUST);
+  });
+
+  it("finds nothing to clear without a fence", async () => {
+    const { sbx } = sandbox({});
+    expect(await clearStaleFence(sbx)).toBe(false);
+  });
+
+  it("outlives any handover that could still commit", () => {
+    expect(FENCE_STALE_MS).toBeGreaterThan(2 * FENCE_COMMIT_DEADLINE_MS);
+  });
+});

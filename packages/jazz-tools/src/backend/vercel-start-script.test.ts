@@ -23,6 +23,7 @@ import {
   startScript,
 } from "./vercel-store.js";
 import { VERSION_ORDER } from "./fixtures/version-order.js";
+import { stopCoreScript } from "./vercel-handover.js";
 import { closedLoopbackPort } from "./fixtures/ports.js";
 
 // The start script's own version order, run in bash: it decides which core
@@ -328,6 +329,43 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     expect(await start("1.0.0")).toBe("running");
     expect(read("tmp/jazz-2.0.0.error")).toMatch(/^\S+ permanent:/);
     expect(read("tmp/jazz-1.0.0.error")).toBeUndefined();
+  });
+
+  it("never runs a core on a Drive whose core was handed over", async () => {
+    installFake("1.0.0");
+    writeFileSync(join(root, "data/moved"), "jazz-prj-x-production-g1\n");
+    expect(await start("1.0.0")).toBe(1);
+    expect(read("tmp/jazz-1.0.0.error")).toMatch(
+      /^\S+ moved: this core moved to jazz-prj-x-production-g1$/,
+    );
+    expect(read("servers.log")).toBeUndefined();
+  });
+
+  it("runs no core while a handover fences its Drive, and runs one again once it's gone", async () => {
+    installFake("1.0.0");
+    writeFileSync(join(root, "data/handover-fence"), '{"attempt":"a","since":1}');
+    expect(await start("1.0.0")).toBe(1);
+    expect(read("tmp/jazz-1.0.0.error")).toMatch(
+      /^\S+ transient: this core is being handed over \(\{"attempt":"a","since":1\}\)$/,
+    );
+    expect(read("servers.log")).toBeUndefined();
+    rmSync(join(root, "data/handover-fence"));
+    expect(await start("1.0.0")).toBe("running");
+  });
+
+  it("stops the running core for a handover's cutover", async () => {
+    installFake("1.0.0");
+    expect(await start("1.0.0")).toBe("running");
+    const running = read("tmp/jazz.pid");
+    const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
+    expect(stopped.status).toBe(0);
+    // Exited (this test's process reaps it later, so it may linger as a zombie).
+    const state = existsSync(`/proc/${running}/stat`)
+      ? readFileSync(`/proc/${running}/stat`, "utf8").split(" ")[2]
+      : "gone";
+    expect(["Z", "gone"]).toContain(state);
+    // With nothing running, it has nothing to do.
+    expect(spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]).status).toBe(0);
   });
 
   it("says why it won't run an older core than the Drive's", async () => {
