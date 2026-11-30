@@ -381,3 +381,73 @@ fn measure_strangers_insert_cost() {
         );
     }
 }
+
+/// bob's replica inserts a note and syncs it up; the authority applies the
+/// upload. On the authority, alice, bob and carol each hold a live query on
+/// `notes`: the applied row wakes bob's alone, keyed by the account of the
+/// creator the upload carries, and every maintained result equals a fresh
+/// read.
+///
+/// ```
+/// bob's replica ──insert──► upload as bob ──► authority applies it
+///                                              ──wake──► bob's live query only
+/// ```
+#[test]
+fn a_synced_write_wakes_only_its_creators_live_queries_on_the_authority() {
+    for form in FORMS {
+        a_synced_write_wakes_only_its_creators_live_queries_under(form);
+    }
+}
+
+fn a_synced_write_wakes_only_its_creators_live_queries_under(form: &str) {
+    let alice = login("alice", 0xa);
+    let bob = login("bob", 0xb);
+    let carol = login("carol", 0xc);
+    let server = open(schema(form), 1);
+    insert(&server, 0, &alice);
+    let replica = block_on(Db::open(DbConfig::new(
+        schema(form),
+        DbIdentity {
+            node: NodeUuid::from_bytes([2; 16]),
+            author: bob,
+        },
+    )))
+    .unwrap();
+    let (client_side, server_side) = duplex();
+    let _upstream = block_on(replica.connect_upstream(client_side));
+    block_on(server.accept_subscriber(server_side, bob)).unwrap();
+
+    let mut lives = vec![
+        subscribe(&server, "alice", Query::from("notes"), Some(alice)),
+        subscribe(&server, "bob", Query::from("notes"), Some(bob)),
+        subscribe(&server, "carol", Query::from("notes"), Some(carol)),
+    ];
+    check(&server, &mut lives, "subscribing");
+    assert_eq!(rows(&lives[0]), [row(0)]);
+    let mut last = server.fanout_stats().woken;
+
+    let write = block_on(replica.insert(
+        "notes",
+        body("bob's"),
+        InsertOptions {
+            row_id: Some(row(1)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    for _ in 0..8 {
+        block_on(replica.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(replica.tick()).unwrap();
+    block_on(
+        replica.wait_for_transaction(write.mergeable_tx_id(), jazz::tx::DurabilityTier::Global),
+    )
+    .expect("the authority must apply bob's insert");
+
+    check(&server, &mut lives, "the authority applies bob's insert");
+    assert_eq!(rows(&lives[0]), [row(0)], "{form}: alice");
+    assert_eq!(rows(&lives[1]), [row(1)], "{form}: bob");
+    assert!(rows(&lives[2]).is_empty(), "{form}: carol");
+    assert_eq!(woken(&server, &mut last), 1, "{form}: only bob's is woken");
+}
