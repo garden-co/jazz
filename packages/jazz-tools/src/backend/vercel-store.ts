@@ -2039,6 +2039,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
     throw error;
   }
   logStoreOpened(`jazz: store vercel namespace ${JSON.stringify(namespace)} (core ${name})`);
+  console.info(
+    rotateAfterMs > 0
+      ? `jazz: vercel(): core ${coreBase} hands over to a fresh Sandbox once a busy session is ${Math.round(rotateAfterMs / 60_000)} min old (rotateAfterMs)`
+      : `jazz: vercel(): core ${coreBase} never hands over (rotateAfterMs: 0)`,
+  );
   // Clients in this process (the backend's own session) reach the core through
   // an in-process origin, so each of their requests and reconnects wakes it;
   // they go on through the current remote core's own in-process origin, which
