@@ -149,7 +149,7 @@ impl SqliteProvider for ManagedConnections {
     }
 
     fn open_reader(&self) -> Result<HostReader, String> {
-        HostReader::from_storage(self()?).map_err(reader_error)
+        self().map(HostReader::from_storage)
     }
 }
 

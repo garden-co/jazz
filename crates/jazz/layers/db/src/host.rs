@@ -24,8 +24,6 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(feature = "sqlite")]
 use std::sync::Mutex;
-#[cfg(feature = "sqlite")]
-use std::time::Duration;
 
 use crate::storage::{OptionalExtension, params};
 
@@ -261,24 +259,21 @@ impl HostReader {
             Some(vfs) => Storage::open_with_flags_and_vfs(path, flags, vfs),
         }
         .map_err(storage)?;
-        Self::from_storage(conn)
+        Ok(Self::from_storage(conn))
     }
 
     /// Read the store [`StoreFile::shared_memory`] opened by `name`.
     pub fn shared_memory(name: &str) -> Result<Self, Error> {
-        Self::from_storage(
-            Storage::open_with_flags(shared_memory_uri(name), uri_flags()).map_err(storage)?,
-        )
+        Storage::open_with_flags(shared_memory_uri(name), uri_flags())
+            .map(Self::from_storage)
+            .map_err(storage)
     }
 
     /// Read host tables on an independently opened storage handle.
-    pub fn from_storage(conn: Storage) -> Result<Self, Error> {
-        // A WAL reader waits only while another connection recovers the
-        // log.
-        conn.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
-        Ok(Self {
+    pub fn from_storage(conn: Storage) -> Self {
+        Self {
             conn: Mutex::new(Some(conn)),
-        })
+        }
     }
 
     fn read<T>(&self, f: impl FnOnce(&Storage) -> Result<T, Error>) -> Result<T, Error> {

@@ -51,7 +51,6 @@ pub(super) trait Provider: Send {
     fn total_changes(&self) -> Command<'_, u64>;
     fn max_parameters(&self) -> SqlResult<usize>;
     fn is_autocommit(&self) -> bool;
-    fn busy_timeout(&self, timeout: std::time::Duration) -> SqlResult<()>;
     fn commit_hook(&self, hook: Option<CommitHook>) -> SqlResult<()>;
     fn rollback_hook(&self, hook: Option<RollbackHook>) -> SqlResult<()>;
     fn shared_reader(&self) -> Option<Storage>;
@@ -104,12 +103,6 @@ impl Storage {
     /// Whether no transaction or scope is open.
     pub fn is_autocommit(&self) -> bool {
         self.provider.is_autocommit()
-    }
-
-    /// How long a statement waits for another connection's lock (native
-    /// only: a managed store has no other connection).
-    pub fn busy_timeout(&self, timeout: std::time::Duration) -> SqlResult<()> {
-        self.provider.busy_timeout(timeout)
     }
 
     /// The rowid of the last row inserted.
@@ -286,10 +279,6 @@ impl Provider for rusqlite::Connection {
         self.is_autocommit()
     }
 
-    fn busy_timeout(&self, timeout: std::time::Duration) -> SqlResult<()> {
-        self.busy_timeout(timeout).map_err(Into::into)
-    }
-
     fn last_insert_rowid(&self) -> Command<'_, i64> {
         Either::Left(ready(Ok(self.last_insert_rowid())))
     }
@@ -403,10 +392,6 @@ impl<B: Backend> Provider for Managed<B> {
 
     fn is_autocommit(&self) -> bool {
         self.hooks.lock().expect("hooks").depth == 0
-    }
-
-    fn busy_timeout(&self, _timeout: std::time::Duration) -> SqlResult<()> {
-        Ok(())
     }
 
     fn last_insert_rowid(&self) -> Command<'_, i64> {
