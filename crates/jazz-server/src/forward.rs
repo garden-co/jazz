@@ -32,6 +32,10 @@ use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{info, warn};
 
+/// The forward format this build serves (`/data/moved`'s `format`), as
+/// jazz-napi's `forwardSupported()` reports it.
+pub const FORWARD_FORMAT: u32 = 1;
+
 /// The header a backend presents its credential in (jazz-tools' `CREDENTIAL_HEADER`).
 pub const CREDENTIAL_HEADER: &str = "x-jazz-backend-credential";
 /// Vercel's router sets it on an answer it gave itself: the request never reached the core.
@@ -80,7 +84,12 @@ pub fn read_moved(data_dir: &Path) -> Result<Option<Moved>, String> {
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     if text.trim().is_empty() {
-        return Ok(None);
+        // Fail closed: a moved file that says nothing is no license to open
+        // the store it was written to keep closed.
+        return Err(format!(
+            "{} is empty; not opening the store (a handover moved it)",
+            path.display()
+        ));
     }
     let moved: Moved = serde_json::from_str(text.trim()).map_err(|error| {
         format!(
@@ -88,7 +97,7 @@ pub fn read_moved(data_dir: &Path) -> Result<Option<Moved>, String> {
             path.display()
         )
     })?;
-    if moved.format != 1 {
+    if moved.format != FORWARD_FORMAT {
         return Err(format!(
             "{} has format {}, which this version doesn't read; not opening the store",
             path.display(),

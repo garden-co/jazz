@@ -329,4 +329,7 @@ fn reads_the_moved_file_of_a_handed_over_store() {
     assert!(read_moved(&store).unwrap_err().contains("format 2"));
     std::fs::write(dir.path().join("moved"), "jazz-prj-x-g1").unwrap();
     assert!(read_moved(&store).is_err());
+    // An empty one too: it fails closed.
+    std::fs::write(dir.path().join("moved"), "  \n").unwrap();
+    assert!(read_moved(&store).unwrap_err().contains("is empty"));
 }

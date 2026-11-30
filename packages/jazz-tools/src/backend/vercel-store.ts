@@ -684,12 +684,14 @@ exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
 }
 
 /**
- * Makes a retired first Sandbox forward (see vercel-handover.ts): installs
- * the core of `version` on its Drive if it isn't there, and names the
- * newest core on the Drive in `/data/version`, as the start script's
- * version rule reads it. That core starts as a forwarder on a moved Drive,
- * whichever version's start script starts it. Under the start lock, like a
- * start.
+ * Makes a retired first Sandbox forward (see vercel-handover.ts): downloads
+ * this version's core, proves it can forward (`forwardSupported()`, which
+ * only builds with jazz-server's forward mode export), and installs it as
+ * `FORWARDER_VERSION_PREFIX` + `version`, a version no release uses, newer
+ * than any, which `/data/version` then names. Every version's start script
+ * runs that core, which forwards on a moved Drive. A core that can't
+ * forward (an older `coreTarballUrl`, say) is never installed: the script
+ * fails, and the Drive stays fenced. Under the start lock, like a start.
  *
  * @internal
  */
@@ -704,28 +706,45 @@ data=${shellQuote(`${root}/data`)}
 run=${shellQuote(`${root}/tmp`)}
 exec 9>"$run/jazz.lock"
 flock 9
-newer() {
-  [ "$1" != "$2" ] && [ "$(printf '%s\\n%s\\n' "\${1//-/\\~}" "\${2//-/\\~}" | sort -V | tail -1)" = "\${1//-/\\~}" ]
-}
-version=${shellQuote(version)}
-addon="$data/bin/jazz-napi-$version.node"
-mkdir -p "$data/bin"
-if [ ! -s "$addon" ]; then
-  node -e ${shellQuote(DOWNLOAD_CORE)} ${shellQuote(tarballUrl)} "$run/download.kind" 2>"$run/download.err" \\
-    | tar xz -O ${CORE_ADDON} > "$addon.tmp" || true
-  [ -s "$addon.tmp" ] || { echo "the core download for $version was empty: $(head -c 300 "$run/download.err")"; exit 1; }
-  mv "$addon.tmp" "$addon"
+forwarder=${shellQuote(`${FORWARDER_VERSION_PREFIX}${version}`)}
+candidate="$run/jazz-forwarder-$$.node"
+rm -f "$candidate"
+# Always this version's own core, never a file of some name another build
+# left on the Drive.
+node -e ${shellQuote(DOWNLOAD_CORE)} ${shellQuote(tarballUrl)} "$run/download.kind" 2>"$run/download.err" \
+  | tar xz -O ${CORE_ADDON} > "$candidate" || true
+if [ ! -s "$candidate" ]; then
+  rm -f "$candidate"
+  echo "the core download from ${tarballUrl} was empty: $(head -c 300 "$run/download.err" 2>/dev/null)"
+  exit 1
 fi
-newest=$version
-for file in "$data"/bin/jazz-napi-*.node; do
-  candidate=\${file##*/jazz-napi-}
-  candidate=\${candidate%.node}
-  [ -s "$file" ] && newer "$candidate" "$newest" && newest=$candidate
-done
-printf '%s\\n' "$newest" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"
-echo "$newest"
+# Only a core that forwards may be the newest on a moved Drive: any other
+# would open the stale store there.
+if ! node -e ${shellQuote(FORWARD_CHECK)} "$candidate" 2>"$run/forward-check.err"; then
+  rm -f "$candidate"
+  echo "the core from ${tarballUrl} can't forward ($(head -c 300 "$run/forward-check.err")); the Drive stays fenced"
+  exit 3
+fi
+mkdir -p "$data/bin"
+mv "$candidate" "$data/bin/jazz-napi-$forwarder.node"
+printf '%s\\n' "$forwarder" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"
+echo "$forwarder"
 `;
 }
+
+/** A retired first Sandbox's forwarding core's version: newer than any release, used by none. */
+export const FORWARDER_VERSION_PREFIX = "9999.0.0-forwarder-";
+
+/**
+ * Exits 0 only for a core addon (at argv[1]) that can forward: one whose
+ * `forwardSupported()` (jazz-napi's) says forward format 1 or later.
+ *
+ * @internal
+ */
+export const FORWARD_CHECK =
+  "const addon = require(process.argv[1]);" +
+  " const format = typeof addon.forwardSupported === 'function' ? addon.forwardSupported() : 0;" +
+  " if (!(format >= 1)) { console.error('forwardSupported() is ' + format); process.exit(3); }";
 
 /**
  * The environment a core with `s3()` starts with: it assumes the

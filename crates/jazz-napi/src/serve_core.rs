@@ -259,6 +259,15 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     })
 }
 
+/// The forward format this core serves on a Drive a handover moved (see
+/// `jazz_server::forward`): a `vercel()` handover installs a core on a
+/// retired Drive only if this says 1 or more, since any other core would
+/// open the stale store there.
+#[napi(js_name = "forwardSupported")]
+pub fn forward_supported() -> u32 {
+    jazz_server::forward::FORWARD_FORMAT
+}
+
 /// Whether this process serves a core now.
 static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
