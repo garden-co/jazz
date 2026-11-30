@@ -90,6 +90,8 @@ mod follow_memo_policy;
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]
 mod gather_policy_double_ref;
+#[path = "../held_rows.rs"]
+mod held_rows;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../host_tables.rs"]
@@ -329,3 +331,6 @@ mod write_receipt_owner;
 
 #[path = "../transaction_read_prefix.rs"]
 mod transaction_read_prefix;
+
+#[path = "../listed_view_required_relations.rs"]
+mod listed_view_required_relations;

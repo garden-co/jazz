@@ -34,7 +34,10 @@ use crate::tools::{CmpOp, PolicyExpr};
 
 #[path = "fanout.rs"]
 mod fanout;
-pub use fanout::FanoutStats;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use crate::compile::set_hoist_pinned_policies;
+pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_rechecks_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
@@ -2209,6 +2212,8 @@ impl Db {
                 ingress: Cell::default(),
                 #[cfg(any(test, feature = "testing"))]
                 reclaim_passes: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                governed_builds: Cell::default(),
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
                 unit_inserts: RefCell::default(),
@@ -2260,6 +2265,7 @@ impl Db {
                 retention: RefCell::default(),
                 retention_by_version: RefCell::default(),
                 bundle_views: RefCell::default(),
+                governed_views: RefCell::default(),
                 version_stored_views: RefCell::default(),
                 store_retry: RefCell::default(),
                 authors: RefCell::new(AuthorCodes::default()),
@@ -2280,6 +2286,7 @@ impl Db {
                 closed: Default::default(),
                 conn,
                 follow_memo: Rc::default(),
+                facts: RefCell::default(),
                 wakes: Rc::default(),
                 held_acks: Default::default(),
                 ids: RefCell::new(
@@ -3341,7 +3348,17 @@ impl Db {
             .map_err(storage)
     }
 
-    /// Diagnostics: large-value reclaim passes this store ran.
+    /// Diagnostics: views governed by a bundle or another schema's
+    /// policies this store built (each pinned or governed handle reuses
+    /// one built from the same inputs).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn governed_view_builds_for_test(&self) -> u64 {
+        self.inner.governed_builds.get()
+    }
+
+    /// Diagnostics: large-value reclaim passes this store ran (passes that
+    /// found work and opened their transaction).
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn large_value_reclaim_passes_for_test(&self) -> u64 {
@@ -4019,6 +4036,12 @@ impl Db {
             active_prepared_shapes: shapes.len(),
             active_shape_params: live.iter().filter(|(_, bound)| *bound).count(),
         }
+    }
+
+    /// Rows this store's live results hold, kept current as results change:
+    /// a gauge any thread may read. Shared results count once.
+    pub fn held_rows(&self) -> Arc<HeldRows> {
+        self.inner.fan.borrow().held.clone()
     }
 
     pub fn fanout_stats(&self) -> fanout::FanoutStats {
@@ -11363,6 +11386,19 @@ struct Store {
     /// Views governed by a bundle's policies (see `Store::governed_view`),
     /// by bundle, with the view each was built from.
     bundle_views: RefCell<HashMap<crate::catalogue::BundleId, (Rc<Schema>, Rc<Schema>)>>,
+    /// Views [`Store::governed_by`] built, by version and governing
+    /// bundle, with what each was built from: one is reused only while
+    /// every input is the same `Rc`, and cleared when it reaches
+    /// [`GOVERNED_VIEWS_MAX`].
+    pub(crate) governed_views: RefCell<
+        HashMap<
+            (
+                crate::ids::SchemaVersionId,
+                Option<crate::catalogue::BundleId>,
+            ),
+            (GovernedFrom, Rc<Schema>),
+        >,
+    >,
     /// The stored views sessions' commits apply under (see
     /// `Store::session_stored_view`), by bundle and written version, with
     /// the stored view each was built from.
@@ -11483,6 +11519,10 @@ struct Store {
     /// followed key found, read once for every session following it
     /// (see `sync::FollowMemo`).
     follow_memo: Rc<RefCell<Option<sync::FollowMemo>>>,
+    /// What this store's own tables say and never changes once written
+    /// (see [`sync::StoreFacts`]): kept in memory instead of read per
+    /// request.
+    pub(crate) facts: RefCell<sync::StoreFacts>,
     /// Limits on local streaming uploads and on pushed nodes awaiting
     /// their commit.
     staging_policy: Cell<LargeValueStagingPolicy>,
@@ -11496,6 +11536,9 @@ struct Store {
     /// Large-value reclaim passes run (diagnostics).
     #[cfg(any(test, feature = "testing"))]
     reclaim_passes: Cell<u64>,
+    /// Views `Store::governed_by` built (diagnostics).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) governed_builds: Cell<u64>,
     /// The staging ingress window: (start ms, encoded bytes admitted).
     ingress: Cell<(u64, u64)>,
     /// Ticks' gatherings of composite support column sets (see
@@ -11585,6 +11628,32 @@ struct Store {
     add_creator_as_member: bool,
 }
 
+/// Most views [`Store::governed_by`] keeps: a store has a few versions and
+/// bundles, so reaching this means they churn, and it starts over.
+pub(crate) const GOVERNED_VIEWS_MAX: usize = 64;
+
+/// What a view [`Store::governed_by`] built was built from. The cache holds
+/// these `Rc`s, so a later change to the store's names, admitted versions
+/// or owner replaces them (`Rc::make_mut` copies a shared value) and the
+/// view is built again.
+pub(crate) struct GovernedFrom {
+    pub(crate) policies: Rc<Schema>,
+    pub(crate) names: Rc<crate::names::Names>,
+    pub(crate) admitted: Rc<Vec<(crate::ids::SchemaVersionId, JazzSchema)>>,
+    pub(crate) owner: Rc<Schema>,
+    pub(crate) owner_version: crate::ids::SchemaVersionId,
+}
+
+impl GovernedFrom {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.policies, &other.policies)
+            && Rc::ptr_eq(&self.names, &other.names)
+            && Rc::ptr_eq(&self.admitted, &other.admitted)
+            && Rc::ptr_eq(&self.owner, &other.owner)
+            && self.owner_version == other.owner_version
+    }
+}
+
 impl Store {
     #[inline]
     fn e2ee_hooks(&self) -> Option<&Rc<dyn crate::e2ee::E2eeHooks>> {
@@ -11611,10 +11680,18 @@ impl Store {
         {
             return Ok(0);
         }
-        #[cfg(any(test, feature = "testing"))]
-        self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         self.reclaimed_at.set(None);
         self.release_dropped_uploads(conn).await?;
+        // Most changed rows hold no large value: then the pass would find
+        // nothing, so it doesn't open its transaction.
+        if !crate::large::reclaim_pending(conn).await? {
+            if conn.is_autocommit() {
+                self.reclaimed_at.set(conn.total_changes().await.ok());
+            }
+            return Ok(0);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         let deleted = conn
             .scope("reclaim", async |conn| {
                 crate::large::reclaim(conn, &self.chunks, budget).await
@@ -13920,7 +13997,7 @@ impl TxRef<'_> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
-        let answer = if let Some((snapshot, pinned)) = snapshot
+        let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
@@ -13959,7 +14036,7 @@ impl TxRef<'_> {
             if pinned {
                 snapshot
             } else {
-                answer.unwrap_or(snapshot)
+                answer.as_ref().map_or(snapshot, |(at, _)| *at)
             }
         });
         let non_durable = self.db.inner.non_durable.get();
@@ -13984,7 +14061,8 @@ impl TxRef<'_> {
             // rows visible, as a serializable read's overlay shows them.
             // As outside a transaction, the query must have a synced shape.
             self.db.remote_shape(&prepared.query)?;
-            self.db
+            answer = self
+                .db
                 .fetch(
                     prepared,
                     None,
@@ -14009,7 +14087,7 @@ impl TxRef<'_> {
         };
         // Relations nest inside the overlay, so they see staged rows too.
         // Offloaded leaves are fetched as for any read.
-        let (rows, prepared) = self
+        let (mut rows, prepared) = self
             .db
             .fetching_with(&[], (), async |()| {
                 // Both remote hydration and offloaded chunks may yield while
@@ -14032,9 +14110,13 @@ impl TxRef<'_> {
                             view: through.view.clone(),
                             ..ReadSpec::default()
                         };
-                        let roots = inner
-                            .run_for_reader(&prepared, identity, &read, true)
-                            .await?;
+                        // Judged by its answer's listing, it reads
+                        // without its window (`listed_only`).
+                        let run = match &answer {
+                            Some(_) => sync::listed_read(&prepared),
+                            None => std::borrow::Cow::Borrowed(&*prepared),
+                        };
+                        let roots = inner.run_for_reader(&run, identity, &read, true).await?;
                         inner
                             .nest_relations(&prepared, identity, &read, roots)
                             .await
@@ -14043,6 +14125,11 @@ impl TxRef<'_> {
                 Ok((rows, prepared))
             })
             .await?;
+        // Only the rows the answer lists are the server's result
+        // (INV-SYNC-48), for a read that admits them by other rows.
+        if let Some((at, listed)) = &answer {
+            sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
+        }
         if let Some(snapshot) = snapshot {
             if admission.ledger
                 && rows.iter().any(|row| {

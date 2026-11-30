@@ -560,7 +560,7 @@ async fn seed_schema_catalogue(server: &JazzServer, schema: &jazz::tools::Schema
 /// migration is admitted; a later permissions head must not invent a
 /// self-referential lineage for them.
 async fn publish_v1_to_v2_catalogue_migration(server: &JazzServer) {
-    let response = reqwest::Client::new()
+    let response = jazz_server::http_client()
         .post(format!(
             "{}/apps/{}/admin/bundles",
             server.base_url(),

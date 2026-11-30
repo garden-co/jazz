@@ -475,12 +475,12 @@ impl S3ChunkStore {
         // Redirects are not followed: a cross-host one would carry the
         // session token along, and a bucket's 301 names its region, which
         // `send` handles itself.
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(OPERATION_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("s3 blobs: http client: {error}"))?;
-        let local_http = reqwest::Client::builder()
+        let local_http = crate::http_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()

@@ -267,6 +267,7 @@ pub async fn run(
         shutdown_timeout,
         diagnostics,
         limits,
+        None,
         ShutdownSignal::Process,
     )
     .await
@@ -285,6 +286,7 @@ pub async fn run_until(
     shutdown_timeout: Duration,
     diagnostics: DiagnosticsConfig,
     limits: resources::ServerResourceLimits,
+    memory_warning: Option<crate::memory_warning::MemoryWarningOptions>,
     signal: ShutdownSignal,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let app_id = AppId::from_string(app_id_str)?;
@@ -391,6 +393,24 @@ pub async fn run_until(
             .await
     }
     .map_err(|error| format!("failed to build server: {error}"))?;
+    // Serves until this function returns; its warning stops with it.
+    let _memory_warning = match (memory_warning, built.state.store.clone()) {
+        (Some(options), Some(store)) => {
+            let config = options.config(app_id_string.clone(), limits.memory_limit_bytes);
+            info!(
+                "Memory warning: past {}% of {} MiB",
+                config.threshold_percent,
+                config.budget.bytes() / (1024 * 1024)
+            );
+            Some(crate::memory_warning::WatchGuard(tokio::spawn(
+                crate::memory_warning::watch(
+                    crate::memory_warning::MemoryWarning::new(config),
+                    store,
+                ),
+            )))
+        }
+        _ => None,
+    };
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await?;
     let bound_addr = listener.local_addr()?;
     // Serves until this function returns, including while the app drains.

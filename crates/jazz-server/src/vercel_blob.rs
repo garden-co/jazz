@@ -197,7 +197,7 @@ impl VercelBlobChunkStore {
             .enable_all()
             .build()
             .map_err(|error| format!("vercel blobs: start runtime: {error}"))?;
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(OPERATION_TIMEOUT)
             .build()
             .map_err(|error| format!("vercel blobs: http client: {error}"))?;
