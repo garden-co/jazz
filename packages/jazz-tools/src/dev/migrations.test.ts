@@ -404,9 +404,9 @@ export const permissions = definePermissions({
       systemPolicies: later,
     });
     // Generated with this Jazz, the version is refused, never dropped.
-    await expect(generateApp({ cwd, force: true })).rejects.toThrow(
-      `unknown system policies version ${later}`,
-    );
+    await expect(generateApp({ cwd, force: true })).rejects.toMatchObject({
+      code: "JAZZ_UNSUPPORTED_SYSTEM_POLICIES",
+    });
   });
 });
 
