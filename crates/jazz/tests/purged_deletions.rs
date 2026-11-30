@@ -800,6 +800,34 @@ fn only_a_store_marked_as_the_authority_purges() {
     }
 }
 
+/// A store keeps what its authority purged when it is opened again without
+/// being marked as the authority (by a tool, or by a server before it marks
+/// it): a history read of the deliveries would miss the purged rows, so it
+/// is refused there too. A store that never purged answers it (above).
+#[test]
+fn a_history_read_is_refused_wherever_the_store_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let clock = Clock::now();
+    let server = authority(&path, &clock, 0);
+    deliver(&server, 1, [1, 2]);
+    supersede(&server, 1, [1]);
+    block_on(server.tick()).unwrap();
+    assert_eq!(stored_rows(&path), (1, 0), "the authority purged one");
+    drop(server);
+
+    let reopened = replica(0, &path);
+    let history = Query::from(format!("history.{SPACE_DELIVERIES}"))
+        .filter(eq(col("id"), lit(Value::Uuid(delivery_id(1, 1).0))));
+    let error = block_on(reopened.all(
+        &reopened.prepare_query(&history).unwrap(),
+        ReadOpts::default(),
+    ))
+    .map(|rows| rows.len())
+    .expect_err("a history read missing the purged delivery was answered");
+    assert!(error.message.contains("purges"), "{error}");
+}
+
 /// A subscription is refused exactly as a one-shot read is: a live history
 /// query of the deliveries would miss every purged row, and one at a cut
 /// below the purge would show a row deleted after it as never there.
