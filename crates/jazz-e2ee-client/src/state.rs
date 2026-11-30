@@ -145,6 +145,12 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// Compaction retained deliveries because a recipient's account history
+    /// could not be evaluated. Reported once per space and protocol reason.
+    CompactionSkipped {
+        space: DbSpaceAddress,
+        reason: &'static str,
+    },
     /// The compaction this device runs after a delivery pass over a space
     /// whose current version it rotated to failed or was refused, with its
     /// reason. Keys and deliveries are unaffected; the next pass tries again

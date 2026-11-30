@@ -540,7 +540,8 @@ fn compact_clears_versions_an_author_left_behind() {
             bob.compact(&server, space).unwrap(),
             Compaction {
                 deleted: 10,
-                complete: true
+                complete: true,
+                skipped: Default::default(),
             }
         );
         let mut compacted = vec![BTreeSet::new(); 6];
@@ -557,7 +558,8 @@ fn compact_clears_versions_an_author_left_behind() {
             bob.compact(&server, space).unwrap(),
             Compaction {
                 deleted: 0,
-                complete: true
+                complete: true,
+                skipped: Default::default(),
             }
         );
 
@@ -618,7 +620,8 @@ fn compacting_a_backlog_reads_two_versions_per_transaction() {
             alice.compact(&server, space).unwrap(),
             Compaction {
                 deleted: 15,
-                complete: true
+                complete: true,
+                skipped: Default::default(),
             }
         );
         let mut compacted = vec![BTreeSet::new(); 8];
@@ -1156,5 +1159,83 @@ fn compaction_requires_membership_when_the_root_is_hidden() {
         assert!(
             matches!(error, ClientError::Protocol(error) if error.code() == Some("not-a-member"))
         );
+    });
+}
+
+/// Alice retains Bob's and Carol's deliveries when their histories become
+/// unreadable. Repeated passes report each cause once and still compact Dan.
+#[test]
+fn compaction_reports_skipped_recipients_and_keeps_their_deliveries() {
+    within(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sqlite");
+        let store: Rc<dyn PrivateStore> = Rc::new(MemoryStore::new());
+        let space = {
+            let server = secure_authority_with(&compacting(), Some(&path));
+            let bob = active(&server, account(0xb0), 2);
+            let carol = active(&server, account(0xc0), 3);
+            let dan = active(&server, account(0xd0), 4);
+            let alice = device_on(&server, account(0xa1), Rc::clone(&store), 1);
+            assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+            let space = new_project(&server, &alice);
+            for recipient in [&bob, &carol, &dan] {
+                add_member(&server, &alice, space, &recipient.id());
+            }
+            alice.write(&server, space, SECRET);
+            assert_eq!(alice.pass(&server, space).unwrap(), 3);
+            assert_eq!(alice.rotate(&server, space), 3);
+            space
+        };
+        // Bob's root was the first inserted, Carol's device keys the second.
+        // Only the authority can manufacture these malformed account histories.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let column: String = conn.query_row(
+                "SELECT name FROM pragma_table_info('__e2ee_account_roots') WHERE name LIKE 'ledgerVersion%'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(conn.execute(&format!(
+                r#"UPDATE __e2ee_account_roots SET "{column}" = 2 WHERE rowid = (SELECT min(rowid) FROM __e2ee_account_roots)"#
+            ), []).unwrap(), 1);
+            assert_eq!(conn.execute(
+                "DELETE FROM __e2ee_device_keys WHERE rowid = (SELECT rowid FROM __e2ee_device_keys ORDER BY rowid LIMIT 1 OFFSET 1)",
+                [],
+            ).unwrap(), 1);
+        }
+        let server = secure_authority_with(&compacting(), Some(&path));
+        let alice = device_on(&server, account(0xa1), store, 5);
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let reports = observe_reports(&alice.client);
+        let expected = BTreeSet::from([
+            jazz_e2ee_client::SkippedRecipient {
+                account_id: account_id(account(0xb0)),
+                reason: "ledger-version",
+            },
+            jazz_e2ee_client::SkippedRecipient {
+                account_id: account_id(account(0xc0)),
+                reason: "missing-root-key",
+            },
+        ]);
+        for deleted in [1, 0] {
+            let result = alice.compact(&server, space).unwrap();
+            assert_eq!(result.skipped, expected);
+            assert_eq!(result.deleted, deleted);
+            assert!(result.complete);
+        }
+        assert_eq!(
+            live(&server, space)[0],
+            expected.iter().map(|r| r.account_id.clone()).collect()
+        );
+        let address = alice.address(space);
+        let mut reasons: Vec<_> = reports
+            .borrow()
+            .iter()
+            .filter_map(|report| match report {
+                Report::CompactionSkipped { space, reason } if *space == address => Some(*reason),
+                _ => None,
+            })
+            .collect();
+        reasons.sort();
+        assert_eq!(reasons, ["ledger-version", "missing-root-key"]);
     });
 }

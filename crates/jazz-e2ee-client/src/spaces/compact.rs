@@ -74,13 +74,22 @@ const COMPACTION_BATCH: usize = DELIVERY_BATCH;
 const MAX_COMPACTION_BATCHES: usize = 100;
 
 /// What [`E2eeClient::compact`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Compaction {
     /// Deliveries deleted.
     pub deleted: usize,
     /// `true` when nothing the rule allows was left to delete; `false` when
     /// the call stopped at its bound and another call can delete more.
     pub complete: bool,
+    /// Recipients whose account history could not be evaluated, with the protocol reason.
+    pub skipped: BTreeSet<SkippedRecipient>,
+}
+
+/// A recipient whose old deliveries compaction retained.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkippedRecipient {
+    pub account_id: String,
+    pub reason: &'static str,
 }
 
 /// Which versions a compaction looks at.
@@ -196,20 +205,38 @@ impl E2eeClient {
         if !self.shared.keys.borrow().online {
             return Err(offline());
         }
-        let mut deleted = 0;
+        let mut result = Compaction::default();
         for _ in 0..MAX_COMPACTION_BATCHES {
             let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
-                self.compact_step(db, tx, space, target).await
+                let mut recipients = BTreeSet::new();
+                let count = self
+                    .compact_step(db, tx, space, target, &mut recipients)
+                    .await?;
+                Ok((count, recipients))
             })
             .await;
             match outcome {
-                Ok(0) => {
-                    return Ok(Compaction {
-                        deleted,
-                        complete: true,
-                    });
+                Ok((count, recipients)) => {
+                    for recipient in recipients {
+                        let reason = recipient.reason;
+                        self.shared.event(
+                            format!(
+                                "compaction-skipped:{}:{}:{reason}",
+                                space.scope_id, space.identifier
+                            ),
+                            Report::CompactionSkipped {
+                                space: db_address(space),
+                                reason,
+                            },
+                        );
+                        result.skipped.insert(recipient);
+                    }
+                    result.deleted += count;
+                    if count == 0 {
+                        result.complete = true;
+                        break;
+                    }
                 }
-                Ok(count) => deleted += count,
                 // Any rejection but a conflict is a refusal: an older
                 // authority refuses these deletes without a reason.
                 Err(ClientError::Database(error))
@@ -225,10 +252,7 @@ impl E2eeClient {
                 Err(error) => return Err(self.forget_account_on(error)),
             }
         }
-        Ok(Compaction {
-            deleted,
-            complete: false,
-        })
+        Ok(result)
     }
 
     /// One compaction transaction: reads the space at one cut, finds the
@@ -241,6 +265,7 @@ impl E2eeClient {
         tx: OpenTransactionId,
         address: &SpaceAddress,
         target: Target,
+        recipients: &mut BTreeSet<SkippedRecipient>,
     ) -> Result<usize, ClientError> {
         let skipped = Cell::new(0);
         // Member rows this client cannot decode (a newer client's): an
@@ -433,6 +458,19 @@ impl E2eeClient {
                     }
                 }
             };
+            recipients.extend(
+                found
+                    .unsupported
+                    .into_iter()
+                    .map(|member| SkippedRecipient {
+                        account_id: member.account_id,
+                        reason: member.capability.code(),
+                    }),
+            );
+            recipients.extend(found.broken.into_iter().map(|member| SkippedRecipient {
+                account_id: member.account_id,
+                reason: member.contradiction.code(),
+            }));
             let mut deletable = found.deletable;
             if skipped_members.get() > 0 {
                 // Only a recipient's newer envelope counts then, never the

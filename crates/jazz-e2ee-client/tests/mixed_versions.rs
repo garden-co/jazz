@@ -544,7 +544,8 @@ fn first_release_and_newest_clients_share_spaces() {
         bob.compact(&server, hers).unwrap(),
         Compaction {
             deleted: 1,
-            complete: true
+            complete: true,
+            skipped: Default::default(),
         }
     );
     assert_eq!(deliveries_on(&server, hers, &alice, &bob), 1);

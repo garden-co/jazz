@@ -1364,7 +1364,16 @@ impl Encryption {
             "keysCompact" => {
                 let space = self.space_address(&text("table")?, &text("id")?).await?;
                 let done = client.compact(db, &space).await.map_err(describe)?;
-                json!({ "deleted": done.deleted, "complete": done.complete })
+                let skipped: Vec<_> = done
+                    .skipped
+                    .into_iter()
+                    .map(|recipient| {
+                        json!({
+                            "accountId": recipient.account_id, "reason": recipient.reason,
+                        })
+                    })
+                    .collect();
+                json!({ "deleted": done.deleted, "complete": done.complete, "skipped": skipped })
             }
             other => return Err(format!("unknown encryption operation `{other}`")),
         })
@@ -2021,6 +2030,9 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         }
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
+        }
+        Report::CompactionSkipped { space: at, reason } => {
+            json!({ "type": "compaction-skipped", "space": space(at), "reason": reason })
         }
         Report::CompactionFailed { space: at, reason } => {
             json!({ "type": "compaction-failed", "space": space(at), "reason": reason })

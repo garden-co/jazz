@@ -124,6 +124,8 @@ export type EncryptionReport =
   | { type: "rotation-failed"; space: ReportSpace; reason: string }
   /** A background pass could not deliver keys to members of the space. */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
+  /** Compaction retained deliveries for this reason, reported once per space and reason. */
+  | { type: "compaction-skipped"; space: ReportSpace; reason: string }
   /**
    * Removing the key deliveries a space no longer needs failed or was
    * refused after this device rotated it, for `reason`. Keys are unaffected;
@@ -956,12 +958,17 @@ export class Keys {
    * rotates a space already does this after delivering the new key; call it
    * for spaces that existed before, or whose rotation's author never
    * finished. Deliveries of the current version, and of a member that holds
-   * nothing newer, are kept. `complete` is false when the call stopped at
+   * nothing newer, are kept. `skipped` lists recipients whose account histories
+   * could not be evaluated and the protocol reason for each. `complete` is false when the call stopped at
    * its bound and another call can delete more. Needs
    * `encryption.systemPolicies` 2 in `jazz.app.json`: on 1 it throws,
    * touching nothing, and Jazz never compacts.
    */
-  compact(space: SpaceRef): Promise<{ deleted: number; complete: boolean }> {
+  compact(space: SpaceRef): Promise<{
+    deleted: number;
+    complete: boolean;
+    skipped: { accountId: string; reason: string }[];
+  }> {
     return this.call("keysCompact", { ...space });
   }
 }
