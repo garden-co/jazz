@@ -70,7 +70,7 @@ async fn the_testing_server_boots_an_encrypted_app() {
         .await
         .expect("an encrypted app boots on the testing server");
 
-    let response = reqwest::Client::new()
+    let response = jazz_server::http_client()
         .post(format!(
             "{}/apps/{}/admin/bundles",
             server.base_url(),
