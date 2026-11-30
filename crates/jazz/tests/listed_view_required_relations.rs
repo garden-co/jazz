@@ -854,3 +854,95 @@ fn asking_a_left_out_row_whole(deleted: bool) {
         );
     }
 }
+
+/// The other way round: Bob reopened the project Alice holds closed. The
+/// answer lists the task and ships its project as it is now, so Alice's
+/// windowed read reports the task, as a client and inside a transaction.
+#[test]
+fn a_windowed_read_reports_a_listed_row_its_replica_held_out() {
+    use jazz::query::OrderDirection;
+    let (alice, bob, project, task) = fixture();
+    let set = |status: &str| {
+        block_on(bob.update(
+            "projects",
+            project,
+            BTreeMap::from([("status".into(), Value::from(status))]),
+            Default::default(),
+        ))
+        .unwrap();
+        exchange(&alice, &bob);
+    };
+    // Alice learns the project is closed, then Bob reopens it.
+    let projects = alice.prepare_query(&Query::from("projects")).unwrap();
+    let learn_closed = || {
+        set("closed");
+        let id = OpenTransactionId::new();
+        block_on(alice.begin_serializable(id)).unwrap();
+        drive(
+            &[&alice, &bob],
+            alice
+                .tx_ref(id)
+                .all_prepared_at(&projects, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        block_on(alice.commit_serializable_handle(id)).unwrap();
+        exchange(&alice, &bob);
+    };
+    let open = Query::from("tasks")
+        .array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        )
+        .order_by("title", OrderDirection::Asc)
+        .limit(1);
+    let local = alice.prepare_query(&open).unwrap();
+    let held_closed = || {
+        assert!(
+            block_on(alice.all(&local, ReadOpts::default()))
+                .unwrap()
+                .is_empty(),
+            "Alice holds the project closed"
+        );
+    };
+    learn_closed();
+    held_closed();
+    set("open");
+    let bytes = postcard::to_allocvec(&open).unwrap();
+    let rows = match drive(
+        &[&alice, &bob],
+        alice.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => rows,
+        jazz::db::SerializedReadResult::Relation(relation) => {
+            relation.rows[..relation.root_count].to_vec()
+        }
+    };
+    assert_eq!(titles(&rows), ["before"], "the listed task was left out");
+    let _ = task;
+    learn_closed();
+    held_closed();
+    set("open");
+    let id = OpenTransactionId::new();
+    block_on(alice.begin_serializable(id)).unwrap();
+    let tx = alice.tx_ref(id);
+    pin(&alice, &bob, &tx);
+    let rows = drive(
+        &[&alice, &bob],
+        tx.all_prepared_at(&local, false, None, ReadTier::Remote),
+    )
+    .unwrap();
+    assert_eq!(
+        titles(&rows),
+        ["before"],
+        "pinned: the listed task was left out"
+    );
+}
