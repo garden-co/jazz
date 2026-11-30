@@ -1802,6 +1802,17 @@ mod core_host {
             !self.paused && self.core.as_ref().is_some_and(ServerCore::wants_tick)
         }
 
+        /// How long an idle core can wait before it wants a tick for work
+        /// that comes due later (see `ServerCore::next_tick_in_ms`), or
+        /// `undefined`: the host sets its alarm for then, sockets or not.
+        #[wasm_bindgen(js_name = nextTickMs)]
+        pub fn next_tick_ms(&self) -> Option<f64> {
+            if self.paused {
+                return None;
+            }
+            Some(self.core.as_ref()?.next_tick_in_ms()? as f64)
+        }
+
         #[wasm_bindgen(js_name = nextChunkPullTickMs)]
         pub fn next_chunk_pull_tick_ms(&self) -> Option<u32> {
             self.core.as_ref()?.db().next_chunk_pull_tick_ms()

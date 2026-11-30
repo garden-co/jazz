@@ -167,6 +167,13 @@ enum Term {
     Large(LargeColumn),
     /// An enum column's cell ([`EnumColumn`]).
     Enum(EnumColumn),
+    /// `$createdBy.account`: the account looked up from the row's stored
+    /// creator code (`cell`), and that code (`code`). Equality with a bound
+    /// account seeks the codes first (see [`creator_seek`]).
+    Creator {
+        cell: String,
+        code: String,
+    },
     /// A bound value (literal, parameter, session or claim value): its
     /// placeholder and the value itself.
     Bound(String, Sql),
@@ -183,6 +190,7 @@ impl Term {
             Term::Sql(sql) | Term::Bound(sql, _) => Some(sql),
             Term::Large(column) => Some(&column.cell),
             Term::Enum(column) => Some(&column.cell),
+            Term::Creator { cell, .. } => Some(cell),
             Term::Missing | Term::NaN => None,
         }
     }
@@ -4122,6 +4130,22 @@ fn is_range(op: &CmpOp) -> bool {
     matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
 }
 
+/// `$createdBy.account` equal to a bound (non-null) account, as the
+/// creator codes interned for that account and then the rows that carry one
+/// of them. With an index on the stored code, a read seeks: it costs the
+/// rows it matches, not the rows the table holds. An account has one code
+/// per login identity; `IN` takes them all.
+///
+/// `+n` drops the key's integer affinity, which would otherwise stop SQLite
+/// using the index on the untyped stored column. The `IS NOT NULL` guard
+/// keeps the result true or false, as the `IS` comparison it replaces is,
+/// so `NOT` and `OR` around it read the same.
+fn creator_seek(code: &str, account: &str) -> String {
+    format!(
+        "({code} IS NOT NULL AND {code} IN (SELECT +n FROM _jazz_authors WHERE account = {account}))"
+    )
+}
+
 fn cmp_plain(op: &CmpOp, l: &str, r: &str) -> String {
     match op {
         CmpOp::Eq => format!("({l} IS {r})"),
@@ -4209,6 +4233,12 @@ impl Ctx<'_> {
     /// A column as an operand: a large-capable column compares by its cell.
     fn column_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
         let sql = column_sql(table, alias, column)?;
+        if column == "$createdBy.account" {
+            return Ok(Term::Creator {
+                cell: sql,
+                code: stored_sql(alias, "$createdBy"),
+            });
+        }
         Ok(self.large_term(table, sql, column))
     }
 
@@ -4373,6 +4403,12 @@ impl Ctx<'_> {
         }
         Ok(match (left, right) {
             (Term::Missing | Term::NaN, _) | (_, Term::Missing | Term::NaN) => "0".to_owned(),
+            (Term::Creator { code, .. }, Term::Bound(value, sql))
+            | (Term::Bound(value, sql), Term::Creator { code, .. })
+                if op == CmpOp::Eq && !matches!(sql, Sql::Null) =>
+            {
+                creator_seek(&code, &value)
+            }
             // A range in a schema whose order is not tag order compares
             // ranks.
             (Term::Enum(column), right @ Term::Bound(..))
@@ -5089,6 +5125,44 @@ mod tests {
             "EXISTS (SELECT 1 FROM json_each(t.a) WHERE value = 3)",
         ] {
             assert_eq!(plain_exists(sql), None, "{sql}");
+        }
+    }
+
+    /// A creator seek has the value of the comparison it replaced on every
+    /// row, a row whose stored code is NULL included: true or false, never
+    /// NULL, so a bare `NOT` or `OR` around it selects the same rows.
+    /// (The compiler's own `NOT` is `NOT COALESCE(.., 0)`, which would hide
+    /// a NULL; the seek does not lean on that.)
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_creator_seek_reads_as_the_comparison_it_replaced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _jazz_authors (n INTEGER PRIMARY KEY, account BLOB);
+             INSERT INTO _jazz_authors VALUES (1, X'0A'), (2, X'0A'), (3, X'0B');
+             CREATE TABLE t (id INTEGER, code);
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, NULL), (5, 9);",
+        )
+        .unwrap();
+        let old = "((SELECT account FROM _jazz_authors WHERE n = t.code) IS ?1)";
+        let new = super::creator_seek("t.code", "?1");
+        // alice (two codes), bob, and an account with no code.
+        for account in [[0x0a], [0x0b], [0x0c]] {
+            for wrap in ["{}", "NOT {}", "({} OR 0)", "NOT ({} OR 0)", "({} AND 1)"] {
+                let values = |check: &str| -> Vec<(i64, Option<i64>)> {
+                    let sql = format!(
+                        "SELECT id, {} FROM t ORDER BY id",
+                        wrap.replace("{}", check)
+                    );
+                    let mut statement = conn.prepare(&sql).unwrap();
+                    statement
+                        .query_map([account.to_vec()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect()
+                };
+                assert_eq!(values(&new), values(old), "{wrap} for account {account:?}");
+            }
         }
     }
 }

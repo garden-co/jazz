@@ -204,9 +204,11 @@ pub struct WasmThinRouter {
 
 /// One step a [`WasmThinRouter`] releases: a message for the core, or a
 /// request frame for the backend's client (`serveThinTransaction`).
-#[wasm_bindgen(getter_with_clone)]
+#[wasm_bindgen]
 pub struct WasmThinStep {
+    #[wasm_bindgen(getter_with_clone)]
     pub core: Option<js_sys::Uint8Array>,
+    #[wasm_bindgen(getter_with_clone)]
     pub backend: Option<js_sys::Uint8Array>,
     /// The backend request's id.
     pub id: Option<f64>,

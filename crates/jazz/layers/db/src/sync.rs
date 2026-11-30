@@ -6084,12 +6084,14 @@ impl Store {
                 let mut seen = BTreeSet::new();
                 for ((t, row, branch), _) in written.iter().filter(|((t, ..), _)| t == *dep) {
                     for image in self.images(t, *row, branch, &columns).await {
-                        seen.extend(
-                            image
-                                .into_iter()
-                                .filter(|(c, _)| c == column)
-                                .map(|(_, v)| v),
-                        );
+                        for (_, value) in image.into_iter().filter(|(c, _)| c == column) {
+                            // A value that could not be known may be the
+                            // pinned one.
+                            let Some(value) = value else {
+                                return Ok(true);
+                            };
+                            seen.insert(value);
+                        }
                     }
                 }
                 values.insert(key.clone(), seen);
