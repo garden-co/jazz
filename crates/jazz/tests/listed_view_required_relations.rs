@@ -649,3 +649,300 @@ fn a_remote_read_waiting_for_rows_asked_whole_survives_a_disconnect() {
     }
     assert!(waited_offline > 0, "no cut left the read waiting offline");
 }
+
+/// Alice holds tasks "a" and "b", of two open projects; Bob closes "a"'s.
+/// Her replica still holds it open, so her first task of an open project
+/// by title is "a" here, but the server's window is "b": her answered read
+/// reports the window the answer lists (jazz#6460), as a client, inside a
+/// transaction (pinned) and as a tab through its worker, for each offset.
+#[test]
+fn a_windowed_read_reports_the_window_its_answer_lists() {
+    use jazz::query::OrderDirection;
+    for (offset, expected) in [(0, vec!["b"]), (1, Vec::<&str>::new())] {
+        let alice = open(1);
+        let bob = open(2);
+        block_on(bob.set_authority()).unwrap();
+        let (a, b) = duplex();
+        block_on(alice.connect_upstream(a));
+        bob.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+        block_on(alice.set_remote_link_hint(RemoteLinkHint::Live));
+        let tab = open(3);
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let (a, b) = duplex();
+        block_on(tab.connect_upstream(a));
+        alice.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+        let all = [&tab, &alice, &bob];
+        let tick = || {
+            for _ in 0..4 {
+                for db in all {
+                    block_on(db.tick()).unwrap();
+                }
+            }
+        };
+        tick();
+        let closing = project(&alice, "open");
+        let staying = project(&alice, "open");
+        for (title, project) in [("a", closing), ("b", staying)] {
+            block_on(alice.insert(
+                "tasks",
+                BTreeMap::from([
+                    ("title".into(), Value::from(title)),
+                    ("project".into(), Value::Uuid(project.0)),
+                ]),
+                Default::default(),
+            ))
+            .unwrap();
+        }
+        tick();
+        block_on(bob.update(
+            "projects",
+            closing,
+            BTreeMap::from([("status".into(), Value::from("closed"))]),
+            Default::default(),
+        ))
+        .unwrap();
+        tick();
+        let query = Query::from("tasks")
+            .array_subquery(
+                ArraySubquery::new("project", "projects", "id", "project")
+                    .filter(eq(col("status"), lit(Value::from("open"))))
+                    .requirement(ArraySubqueryRequirement::AtLeastOne),
+            )
+            .order_by("title", OrderDirection::Asc)
+            .limit(1)
+            .offset(offset);
+        let bytes = postcard::to_allocvec(&query).unwrap();
+        for (who, db) in [("client", &alice), ("tab", &tab)] {
+            let rows = match drive(
+                &all,
+                db.all_serialized_query(
+                    &bytes,
+                    ReadOpts::for_read_tier(ReadTier::Remote),
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .unwrap()
+            {
+                jazz::db::SerializedReadResult::Rows(rows) => rows,
+                jazz::db::SerializedReadResult::Relation(relation) => {
+                    relation.rows[..relation.root_count].to_vec()
+                }
+            };
+            assert_eq!(titles(&rows), expected, "{who}, offset {offset}");
+        }
+        let id = OpenTransactionId::new();
+        block_on(alice.begin_serializable(id)).unwrap();
+        let tx = alice.tx_ref(id);
+        pin(&alice, &bob, &tx);
+        let prepared = alice.prepare_query(&query).unwrap();
+        let rows = drive(
+            &all,
+            tx.all_prepared_at(&prepared, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        assert_eq!(titles(&rows), expected, "pinned, offset {offset}");
+    }
+}
+
+/// Records, for each read Alice sends, whether it resumes (carries a
+/// `since`).
+struct Resuming {
+    inner: Box<dyn jazz::db::Transport>,
+    resumes: std::rc::Rc<std::cell::RefCell<Vec<bool>>>,
+}
+
+impl jazz::db::Transport for Resuming {
+    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
+        if let jazz::db::SyncMessage::Read { since, .. } = &message {
+            self.resumes.borrow_mut().push(since.is_some());
+        }
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
+        self.inner.try_recv()
+    }
+}
+
+/// Asking for a row whole because a read through a required relation left
+/// it out says nothing about the row itself, so it costs no stored resume
+/// point: Alice's plain read of the tasks resumes after it (jazz#6459).
+/// When the row was in fact deleted, the resumed read leaves it out.
+#[test]
+fn asking_a_left_out_row_whole_keeps_stored_resume_points() {
+    for deleted in [false, true] {
+        asking_a_left_out_row_whole(deleted);
+    }
+}
+
+fn asking_a_left_out_row_whole(deleted: bool) {
+    let alice = open(1);
+    let bob = open(2);
+    block_on(bob.set_authority()).unwrap();
+    let resumes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (a, b) = duplex();
+    block_on(alice.connect_upstream(Box::new(Resuming {
+        inner: a,
+        resumes: resumes.clone(),
+    })));
+    bob.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+    block_on(alice.set_remote_link_hint(RemoteLinkHint::Live));
+    exchange(&alice, &bob);
+    let closing = project(&alice, "open");
+    let task = block_on(alice.insert(
+        "tasks",
+        BTreeMap::from([
+            ("title".into(), Value::from("t")),
+            ("project".into(), Value::Uuid(closing.0)),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid();
+    exchange(&alice, &bob);
+    let read = |query: &Query| {
+        let bytes = postcard::to_allocvec(query).unwrap();
+        match drive(
+            &[&alice, &bob],
+            alice.all_serialized_query(
+                &bytes,
+                ReadOpts::for_read_tier(ReadTier::Remote),
+                None,
+                None,
+                None,
+            ),
+        )
+        .unwrap()
+        {
+            jazz::db::SerializedReadResult::Rows(rows) => rows.len(),
+            jazz::db::SerializedReadResult::Relation(relation) => relation.root_count,
+        }
+    };
+    let tasks = Query::from("tasks");
+    assert_eq!(read(&tasks), 1);
+    assert_eq!(read(&tasks), 1);
+    assert_eq!(
+        resumes.borrow().last(),
+        Some(&true),
+        "a repeated read resumes"
+    );
+    if deleted {
+        block_on(bob.delete("tasks", task, Default::default())).unwrap();
+    } else {
+        block_on(bob.update(
+            "projects",
+            closing,
+            BTreeMap::from([("status".into(), Value::from("closed"))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+    exchange(&alice, &bob);
+    // Her replica holds the project open and the task: it is asked whole.
+    assert_eq!(read(&with_project(task, "open")), 0, "deleted: {deleted}");
+    if deleted {
+        assert_eq!(read(&tasks), 0, "a resumed read reported a deleted task");
+    } else {
+        assert_eq!(read(&tasks), 1);
+        assert_eq!(
+            resumes.borrow().last(),
+            Some(&true),
+            "asking a row whole forgot the tasks' resume point"
+        );
+    }
+}
+
+/// The other way round: Bob reopened the project Alice holds closed. The
+/// answer lists the task and ships its project as it is now, so Alice's
+/// windowed read reports the task, as a client and inside a transaction.
+#[test]
+fn a_windowed_read_reports_a_listed_row_its_replica_held_out() {
+    use jazz::query::OrderDirection;
+    let (alice, bob, project, task) = fixture();
+    let set = |status: &str| {
+        block_on(bob.update(
+            "projects",
+            project,
+            BTreeMap::from([("status".into(), Value::from(status))]),
+            Default::default(),
+        ))
+        .unwrap();
+        exchange(&alice, &bob);
+    };
+    // Alice learns the project is closed, then Bob reopens it.
+    let projects = alice.prepare_query(&Query::from("projects")).unwrap();
+    let learn_closed = || {
+        set("closed");
+        let id = OpenTransactionId::new();
+        block_on(alice.begin_serializable(id)).unwrap();
+        drive(
+            &[&alice, &bob],
+            alice
+                .tx_ref(id)
+                .all_prepared_at(&projects, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        block_on(alice.commit_serializable_handle(id)).unwrap();
+        exchange(&alice, &bob);
+    };
+    let open = Query::from("tasks")
+        .array_subquery(
+            ArraySubquery::new("project", "projects", "id", "project")
+                .filter(eq(col("status"), lit(Value::from("open"))))
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        )
+        .order_by("title", OrderDirection::Asc)
+        .limit(1);
+    let local = alice.prepare_query(&open).unwrap();
+    let held_closed = || {
+        assert!(
+            block_on(alice.all(&local, ReadOpts::default()))
+                .unwrap()
+                .is_empty(),
+            "Alice holds the project closed"
+        );
+    };
+    learn_closed();
+    held_closed();
+    set("open");
+    let bytes = postcard::to_allocvec(&open).unwrap();
+    let rows = match drive(
+        &[&alice, &bob],
+        alice.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => rows,
+        jazz::db::SerializedReadResult::Relation(relation) => {
+            relation.rows[..relation.root_count].to_vec()
+        }
+    };
+    assert_eq!(titles(&rows), ["before"], "the listed task was left out");
+    let _ = task;
+    learn_closed();
+    held_closed();
+    set("open");
+    let id = OpenTransactionId::new();
+    block_on(alice.begin_serializable(id)).unwrap();
+    let tx = alice.tx_ref(id);
+    pin(&alice, &bob, &tx);
+    let rows = drive(
+        &[&alice, &bob],
+        tx.all_prepared_at(&local, false, None, ReadTier::Remote),
+    )
+    .unwrap();
+    assert_eq!(
+        titles(&rows),
+        ["before"],
+        "pinned: the listed task was left out"
+    );
+}
