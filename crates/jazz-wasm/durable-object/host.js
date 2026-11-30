@@ -331,7 +331,19 @@ export function jazzCoreClass(wasm) {
       this.chunkIo = { out: false, failures: 0, retryAt: 0, logged: false };
       this.chunkFetches = { out: false, failures: 0, retryAt: 0, logged: false };
       this.bucketTimer = undefined;
-      for (const ws of ctx.getWebSockets()) {
+      // The alarm a previous load of this object stored outlives it: seed
+      // `alarmAt` from it before anything can schedule one, so
+      // `scheduleAlarm` never replaces an earlier stored alarm with a later
+      // one. No event is delivered until this completes.
+      ctx.blockConcurrencyWhile(async () => {
+        this.alarmAt = (await ctx.storage.getAlarm()) ?? undefined;
+        this.restoreSockets();
+      });
+    }
+
+    /** Resume the sockets that hibernated with this object. */
+    restoreSockets() {
+      for (const ws of this.ctx.getWebSockets()) {
         if (ws.readyState !== WebSocket.OPEN) continue;
         try {
           const saved = ws.deserializeAttachment();

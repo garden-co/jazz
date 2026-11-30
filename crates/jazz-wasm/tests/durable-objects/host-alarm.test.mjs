@@ -18,10 +18,12 @@ const hooks = registerHooks({
 const { jazzCoreClass } = await import("../../durable-object/host.js");
 hooks.deregister();
 
-function retryingHost(t) {
+function retryingHost(t, { storedAlarm } = {}) {
   let now = 10_000;
   t.mock.method(Date, "now", () => now);
-  let alarmAt;
+  // The alarm a previous load of the object left in storage.
+  let alarmAt = storedAlarm;
+  let loaded;
   let deadline = now;
   let failuresLeft = 2;
   let indexed = false;
@@ -52,7 +54,12 @@ function retryingHost(t) {
   const host = new Host(
     {
       getWebSockets: () => [],
+      blockConcurrencyWhile(callback) {
+        loaded = callback();
+        return loaded;
+      },
       storage: {
+        getAlarm: async () => alarmAt ?? null,
         setAlarm(at) {
           alarmAt = at;
           alarmWrites.push(at);
@@ -72,6 +79,7 @@ function retryingHost(t) {
     indexed: () => indexed,
     alarmAt: () => alarmAt,
     async request(at) {
+      await loaded;
       now = at;
       const response = await host.fetch(
         new Request("http://core/apps/test/admin/migrations/graph"),
@@ -79,6 +87,7 @@ function retryingHost(t) {
       assert.equal(response.status, 204);
     },
     async fireAlarm(at) {
+      await loaded;
       now = at;
       alarmAt = undefined;
       await host.alarm();
@@ -159,4 +168,21 @@ test("a throwing tick waits for the core back-off or the idle interval", async (
   await fixture.fireAlarm(13_000);
   assert.deepEqual(fixture.attempts, [13_000]);
   assert.equal(fixture.alarmAt(), 14_000);
+});
+
+test("a reloaded object keeps the earlier alarm its previous load stored", async (t) => {
+  const fixture = retryingHost(t, { storedAlarm: 10_500 });
+  await fixture.request(10_000);
+  // The creator retry is due at 11_000: the stored 10_500 alarm stays.
+  assert.deepEqual(fixture.attempts, [10_000]);
+  assert.deepEqual(fixture.alarmWrites, []);
+  assert.equal(fixture.alarmAt(), 10_500);
+
+  await fixture.fireAlarm(10_500);
+  assert.equal(fixture.alarmAt(), 11_000);
+  await fixture.fireAlarm(11_000);
+  await fixture.fireAlarm(fixture.alarmAt());
+  assert.deepEqual(fixture.attempts, [10_000, 11_000, 13_000]);
+  assert.equal(fixture.indexed(), true);
+  assert.equal(fixture.alarmAt(), undefined);
 });
