@@ -1010,3 +1010,89 @@ fn a_latest_only_base_on_another_nodes_commit_resolves_where_it_landed() {
     }
     assert_all(failures);
 }
+
+/// A client older than this check names no base row for a delete through
+/// a live view (the same as beta.0–5 clients for every live-view write of
+/// an inherited row). Its mergeable delete still lands, as before. Its
+/// serializable delete conflicts, and the message says the client needs
+/// an upgrade.
+#[test]
+fn an_older_clients_live_view_delete_without_a_base_row() {
+    let mut failures = Vec::new();
+    for serializable in [false, true] {
+        let core = open(0xc0, AuthorSubject::SYSTEM);
+        let place = Place::Live;
+        let net_seed = |core: &Db| {
+            block_on(core.insert(
+                "docs",
+                Column::Plain.cells("Plan"),
+                InsertOptions {
+                    row_id: Some(row()),
+                    target: ExactWriteTarget::Branch(main_branch()),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        };
+        net_seed(&core);
+        let author = AuthorSubject::for_test_bytes([0xb0; 16]);
+        let bob = open(0xb0, author);
+        let up = connect_tapped(&core, &bob, author);
+        let pump = || {
+            for _ in 0..12 {
+                block_on(bob.tick()).unwrap();
+                block_on(core.tick()).unwrap();
+            }
+            block_on(bob.tick()).unwrap();
+        };
+        let query = bob.prepare_query(&one(&place)).unwrap();
+        let mut opts = place.view();
+        opts.tier = ReadTier::Remote;
+        let _watching = block_on(bob.subscribe(&query, opts)).unwrap();
+        pump();
+        assert!(Net::state(&bob, &place).is_some(), "bob holds the row");
+
+        let delete = DeleteOptions {
+            target: place.target(),
+            ..Default::default()
+        };
+        let tx = if serializable {
+            let open_tx = OpenTransactionId::new();
+            block_on(bob.begin_serializable(open_tx)).unwrap();
+            block_on(bob.tx_ref(open_tx).delete("docs", row(), delete)).unwrap();
+            block_on(bob.commit_serializable_handle(open_tx)).unwrap().0
+        } else {
+            block_on(bob.delete("docs", row(), delete))
+                .unwrap()
+                .mergeable_tx_id()
+        };
+        block_on(bob.tick()).unwrap();
+        let mut stripped = 0;
+        for message in up.borrow_mut().iter_mut() {
+            if let jazz::db::SyncMessage::Commit { ops, .. } = message {
+                for op in ops.iter_mut() {
+                    stripped += op.bases.len();
+                    op.bases.clear();
+                }
+            }
+        }
+        assert_eq!(stripped, 1, "the new client names the base row");
+        pump();
+        let fate = block_on(bob.wait_for_transaction(tx, DurabilityTier::Global));
+        let deleted = Net::state(&core, &place).map(|(deleted, ..)| deleted);
+        let case = if serializable {
+            "serializable"
+        } else {
+            "mergeable"
+        };
+        match (serializable, fate) {
+            (false, Ok(_)) if deleted == Some(true) => {}
+            (true, Err(error))
+                if error.is_serialization_conflict()
+                    && error.message.contains("need an upgrade")
+                    && deleted == Some(false) => {}
+            (_, fate) => failures.push(format!("{case}: {fate:?}, deleted: {deleted:?}")),
+        }
+    }
+    assert_all(failures);
+}
