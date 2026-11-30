@@ -236,3 +236,75 @@ fn an_empty_read_through_a_required_include_keeps_the_root_row() {
     assert!(rows.is_empty(), "the task's project is gone");
     assert!(holds(&alice, task), "an empty answer evicted the task");
 }
+
+/// A `Remote` one-shot read reports only rows the answer lists
+/// (INV-SYNC-48), through a required relation too: once Bob deletes the
+/// task, Alice's read of it through its open project is empty, though her
+/// replica still holds the task and its project as she wrote them.
+#[test]
+fn a_remote_read_through_a_required_relation_leaves_out_a_deleted_root() {
+    let (alice, bob, _, task) = fixture();
+    block_on(bob.delete("tasks", task, Default::default())).unwrap();
+    exchange(&alice, &bob);
+    let bytes = postcard::to_allocvec(&with_project(task, "open")).unwrap();
+    let rows = match drive(
+        &[&alice, &bob],
+        alice.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => rows,
+        jazz::db::SerializedReadResult::Relation(relation) => {
+            relation.rows[..relation.root_count].to_vec()
+        }
+    };
+    assert!(
+        rows.is_empty(),
+        "a Remote read reported a task the authority deleted"
+    );
+}
+
+/// As above, for a tab reading through its worker (a relay): the worker
+/// holds the task and its project, Bob deletes the task, and the tab's
+/// `Remote` read of it through its open project is empty.
+#[test]
+fn a_tabs_remote_read_through_a_required_relation_leaves_out_a_deleted_root() {
+    let (worker, bob, _, task) = fixture();
+    let tab = open(3);
+    block_on(tab.set_non_durable_client());
+    block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+    let (a, b) = duplex();
+    block_on(tab.connect_upstream(a));
+    worker.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+    let all = [&tab, &worker, &bob];
+    let bytes = postcard::to_allocvec(&with_project(task, "open")).unwrap();
+    let read = |tab: &Db| match drive(
+        &all,
+        tab.all_serialized_query(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ),
+    )
+    .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => rows.len(),
+        jazz::db::SerializedReadResult::Relation(relation) => relation.root_count,
+    };
+    assert_eq!(read(&tab), 1, "the tab reads the task through its worker");
+    block_on(bob.delete("tasks", task, Default::default())).unwrap();
+    for _ in 0..4 {
+        for db in all {
+            block_on(db.tick()).unwrap();
+        }
+    }
+    assert_eq!(read(&tab), 0, "a tab's Remote read reported a deleted task");
+}
