@@ -23,7 +23,7 @@ import {
   startScript,
 } from "./vercel-store.js";
 import { VERSION_ORDER } from "./fixtures/version-order.js";
-import { stopCoreScript } from "./vercel-handover.js";
+import { RETIRED_VERSION, stopCoreScript } from "./vercel-handover.js";
 import { closedLoopbackPort } from "./fixtures/ports.js";
 
 // The start script's own version order, run in bash: it decides which core
@@ -333,7 +333,10 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
 
   it("never runs a core on a Drive whose core was handed over", async () => {
     installFake("1.0.0");
-    writeFileSync(join(root, "data/moved"), "jazz-prj-x-production-g1\n");
+    writeFileSync(
+      join(root, "data/moved"),
+      '{"format":1,"successor":"jazz-prj-x-production-g1"}\n',
+    );
     expect(await start("1.0.0")).toBe(1);
     expect(read("tmp/jazz-1.0.0.error")).toMatch(
       /^\S+ moved: this core moved to jazz-prj-x-production-g1$/,
@@ -391,6 +394,38 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
       ? readFileSync(`/proc/${lateStart.pid}/stat`, "utf8").split(" ")[2]
       : "gone";
     expect(["Z", "gone"]).toContain(state);
+  });
+
+  it("stops a start that hasn't yet exec'd its core when the cutover stops the core", async () => {
+    installFake("1.0.0");
+    // A start script past its lock and pid file, still bash for a moment.
+    const script = join(root, "tmp/jazz-start-late.sh");
+    writeFileSync(
+      script,
+      `echo $$ > "$R/tmp/jazz.pid"; sleep 1; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'\n`,
+    );
+    const late = spawn("bash", [script], { env: { ...process.env, R: root }, stdio: "ignore" });
+    children.push(late);
+    await new Promise((r) => setTimeout(r, 200));
+    const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
+    expect(stopped.status).toBe(0);
+    await new Promise((r) => setTimeout(r, 300));
+    const state = existsSync(`/proc/${late.pid}/stat`)
+      ? readFileSync(`/proc/${late.pid}/stat`, "utf8").split(" ")[2]
+      : "gone";
+    expect(["Z", "gone"]).toContain(state);
+  });
+
+  it("runs no core on a retired Drive, whatever version starts it and even without its trust", async () => {
+    installFake("1.0.0");
+    // What a retired source keeps: the retired version, no addon for it.
+    // Earlier versions' errors suggest deleting the trust file to re-pin.
+    writeFileSync(join(root, "data/version"), `${RETIRED_VERSION}\n`);
+    expect(await start("1.0.0")).toBe(1);
+    expect(read("tmp/jazz-1.0.0.error")).toMatch(
+      /^\S+ permanent: 9999\.0\.0-handed-over owns this Drive but its core is missing/,
+    );
+    expect(read("servers.log")).toBeUndefined();
   });
 
   it("says why it won't run an older core than the Drive's", async () => {

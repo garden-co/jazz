@@ -344,6 +344,11 @@ core now; later ones are deleted once they've handed over. Deployments of `jazz-
 version only know the first Sandbox: once a core has handed over, they report that it moved instead
 of reaching it, so don't roll back across this version.
 
+The first Sandbox's Drive still holds the store as it was before the first handover. No version of
+the Jazz server starts on it again, even if you delete its `/data/trust` to re-pin it: its
+`/data/version` names a core that doesn't exist, and `/data/moved` says where the core went. Don't
+copy data from it: the Sandbox the first Sandbox's `jazz-live` tag names holds the current data.
+
 ## Limits
 
 - Each namespace gets one persistent Sandbox and its Drive. Two apps in one Vercel project need

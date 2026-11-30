@@ -100,12 +100,56 @@ const COMMITTED: ReadonlySet<HandoverPhase> = new Set(["committed", "retired"]);
 export const FENCE_FILE = "/data/handover-fence";
 export const MOVED_FILE = "/data/moved";
 const TRUST_FILE = "/data/trust";
+const VERSION_FILE = "/data/version";
 const TRUST_BEFORE_FENCE_FILE = "/data/trust.before-handover";
 const AGENT_FILE = "/tmp/jazz-handover-agent.js";
 
+// # Encodings a handover stores (format 1)
+//
+// These outlive the process that wrote them, and other versions read them;
+// each is pinned byte for byte in vercel-handover.test.ts ("durable
+// encodings"). Changing one means a new format number here, a reader that
+// still accepts the old one, and a note in the changeset.
+//
+// - Sandbox names: generation 0 is `jazz-<project>-<namespace>` (unchanged);
+//   generation n >= 1 is `<base>-g<n>`, its Drive `driveName(<base>-g<n>)`.
+// - Tags on the base Sandbox: `jazz-live` (the live generation's Sandbox
+//   name; absent: the base) and `jazz-generation` (its n, decimal). On each
+//   successor: `jazz-core` (the base's name) and `jazz-generation`.
+// - `/data/handover-fence` (JSON): `{"format":1,"attempt":<uuid>,
+//   "successor":<name>,"since":<ms since epoch>}`. A fence of another
+//   format, or one that doesn't parse, is never cleared by this version.
+// - `/data/moved` (JSON plus newline): `{"format":1,"successor":<name>}`.
+//   Its presence alone stops this version's start script.
+// - `/data/trust` of a fenced or retired source: a line starting
+//   `handed-over:1 `, never a workload (`<issuer> <audience> <subject>`),
+//   so every version's start script refuses it as another workload's.
+// - `/data/version` of a retired source: `RETIRED_VERSION`, newer than any
+//   release and without an addon on the Drive, so every version's start
+//   script refuses to start any core there, even with `/data/trust`
+//   deleted (which earlier versions' errors suggest for re-pinning).
+export const HANDOVER_FORMAT = 1;
+
 /** What a fenced source's trust file says instead of a workload. */
 export const fencedTrust = (successor: string) =>
-  `handed-over: this core moves to Sandbox ${successor}; upgrade jazz-tools to reach it (do not delete this file) moved-to-${successor}`;
+  `handed-over:${HANDOVER_FORMAT} this core moves to Sandbox ${successor}; upgrade jazz-tools to reach it (do not delete this file) moved-to-${successor}`;
+
+/** A retired source's `/data/version`: newer than any core, whose addon never exists. */
+export const RETIRED_VERSION = "9999.0.0-handed-over";
+
+/** A source's `/data/handover-fence`. */
+export const fenceFile = (attempt: string, successor: string, since: number) =>
+  JSON.stringify({ format: HANDOVER_FORMAT, attempt, successor, since });
+
+/** A retired source's `/data/moved`. */
+export const movedFile = (successor: string) =>
+  `${JSON.stringify({ format: HANDOVER_FORMAT, successor })}\n`;
+
+/** The files that keep any core off a retired source's Drive, whatever its version. */
+const retiredFiles = (successor: string) => [
+  { path: MOVED_FILE, content: Buffer.from(movedFile(successor)) },
+  { path: VERSION_FILE, content: Buffer.from(`${RETIRED_VERSION}\n`) },
+];
 
 /** The name of generation `n` of the core whose base Sandbox is `base`. */
 export const generationName = (base: string, n: number) => (n === 0 ? base : `${base}-g${n}`);
@@ -126,7 +170,8 @@ export function handoverGuardScript(): string {
   return `# A Drive whose core was handed over never runs a core again; one being
 # handed over runs none until the handover commits or aborts.
 if [ -s "$data/moved" ]; then
-  fail moved "this core moved to $(cat "$data/moved")"
+  moved_to=$(sed -n 's/.*"successor":"\\([^"]*\\)".*/\\1/p' "$data/moved")
+  fail moved "this core moved to \${moved_to:-$(head -c 300 "$data/moved")}"
 fi
 if [ -e "$data/handover-fence" ]; then
   fail transient "this core is being handed over ($(head -c 300 "$data/handover-fence"))"
@@ -434,7 +479,10 @@ export async function handOver(params: HandoverParams): Promise<string> {
       resources: { vcpus: params.vcpus },
       timeout: 15 * 60_000,
       persistent: true,
-      keepLastSnapshots: { count: 1 },
+      // Its snapshot never expires: Vercel removes a Sandbox whose snapshot
+      // expired, and the base would then name one that is gone.
+      snapshotExpiration: 0,
+      keepLastSnapshots: { count: 1, expiration: 0 },
       mounts: { "/data": { drive: successorDrive, mode: "read-write" } },
       tags: { "jazz-core": base, [GENERATION_TAG]: String(generation) },
       ...creds,
@@ -512,9 +560,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
     await source.writeFiles([
       {
         path: FENCE_FILE,
-        content: Buffer.from(
-          JSON.stringify({ attempt, successor: successorName, since: fencedAt }),
-        ),
+        content: Buffer.from(fenceFile(attempt, successorName, fencedAt)),
       },
       ...(originalTrust ? [{ path: TRUST_BEFORE_FENCE_FILE, content: originalTrust }] : []),
       { path: TRUST_FILE, content: Buffer.from(`${fencedTrust(successorName)}\n`) },
@@ -632,9 +678,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
     // The source says where its core went before its fence goes; until then
     // `clearStaleFence` reads the base's tags before it unfences.
     await stillOurs();
-    await retry(() =>
-      source.writeFiles([{ path: MOVED_FILE, content: Buffer.from(`${successorName}\n`) }]),
-    );
+    await retry(() => source.writeFiles(retiredFiles(successorName)));
     await stillOurs();
     // A stopped Sandbox must not be touched again (that resumes it), so the
     // fence goes before the stop.
@@ -680,17 +724,24 @@ export async function clearStaleFence(
     "utf8",
   );
   if (raw === undefined) return "none";
-  let since = 0;
+  let fence: { format?: unknown; since?: unknown } | undefined;
   try {
-    since = Number(JSON.parse(raw).since) || 0;
+    fence = JSON.parse(raw);
   } catch {
-    // An unreadable fence is as old as can be.
+    fence = undefined;
   }
-  if (now - since < FENCE_STALE_MS) return "fresh";
+  if (fence?.format !== HANDOVER_FORMAT || typeof fence.since !== "number") {
+    // Another version's fence, or a damaged one: never settled here.
+    console.warn(
+      `jazz: vercel(): leaving a handover fence this version doesn't read (${raw.slice(0, 200)}); a newer jazz-tools settles it, or delete ${FENCE_FILE} by hand once no handover runs`,
+    );
+    return "unknown";
+  }
+  if (now - fence.since < FENCE_STALE_MS) return "fresh";
   const current = await live().catch(() => undefined);
   if (current === undefined) return "unknown";
   if (current !== self) {
-    await sbx.writeFiles([{ path: MOVED_FILE, content: Buffer.from(`${current}\n`) }]);
+    await sbx.writeFiles(retiredFiles(current));
     await sbx.runCommand({
       cmd: "bash",
       args: ["-c", `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f ${FENCE_FILE}; exit 0`],

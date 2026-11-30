@@ -263,6 +263,9 @@ describe("vercel() handover agent", () => {
       return st?.state === "following" && typeof st.wal.caughtUpAt === "number" ? st : undefined;
     });
     expect(caughtUp.wal.fileBytes - caughtUp.wal.sent).toBeGreaterThan(16 * 1024 * 1024);
+    // It stopped where the chain broke (the earlier generation's frames),
+    // never reading further than one chunk at a time.
+    expect(caughtUp.wal.largestRead).toBeLessThanOrEqual(8 * 1024 * 1024);
     db.close();
   }, 60_000);
 
@@ -318,6 +321,55 @@ describe("vercel() handover agent", () => {
     expect(escape.status).toBe(400);
   }, 30_000);
 
+  it("refuses to verify a copy whose frames or checksum differ from the source's", async () => {
+    // A real WAL with committed frames, as a sender would send it.
+    const dir = tempDir();
+    const db = new DatabaseSync(join(dir, "w.sqlite"));
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v)");
+    db.exec("INSERT INTO t VALUES (randomblob(100)); INSERT INTO t VALUES (randomblob(100))");
+    const wal = readFileSync(join(dir, "w.sqlite-wal"));
+    db.close();
+    const successor = tempDir();
+    const port = await freePort();
+    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
+    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const auth = { authorization: `Bearer ${TOKEN}` };
+    const generation = wal.subarray(16, 24).toString("hex");
+    const sent = await fetch(
+      `http://127.0.0.1:${port}/handover/wal?off=0&generation=${generation}`,
+      {
+        method: "POST",
+        headers: auth,
+        body: wal,
+      },
+    );
+    expect(sent.status).toBe(200);
+    const { wal: received } = (await sent.json()) as {
+      wal: { bytes: number; frames: number; checksum: [number, number] };
+    };
+    expect(received.frames).toBeGreaterThan(1);
+    const finish = (frames: number, checksum: [number, number]) =>
+      fetch(`http://127.0.0.1:${port}/handover/finish`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          mainBytes: 0,
+          files: [],
+          wal: { generation, bytes: received.bytes, frames, checksum },
+        }),
+      });
+    const moreFrames = await finish(received.frames + 1, received.checksum);
+    expect(moreFrames.status).toBe(409);
+    expect((await moreFrames.json()).error).toMatch(/WAL has \d+ frames in \d+ bytes, not/);
+    const otherChecksum = await finish(received.frames, [
+      received.checksum[0] ^ 1,
+      received.checksum[1],
+    ]);
+    expect(otherChecksum.status).toBe(409);
+    expect((await otherChecksum.json()).error).toMatch(/WAL checksum .*, not/);
+    expect(existsSync(join(successor, "store"))).toBe(false);
+  }, 30_000);
+
   it("refuses to verify a copy that misses the source's last frames", async () => {
     const successor = tempDir();
     const port = await freePort();
@@ -344,8 +396,8 @@ describe("vercel() handover agent", () => {
     writeFileSync(join(source, "store", "blob-store"), "vercel-blob:abc\n");
     const successor = tempDir();
     const port = await freePort();
-    startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await sleep(300);
+    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
+    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
     const status = join(source, "status.json");
     const finalize = join(source, "finalize");
     const sender = startNode(HANDOVER_AGENT, [

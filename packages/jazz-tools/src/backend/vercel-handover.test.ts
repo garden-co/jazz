@@ -12,8 +12,11 @@ import {
   HandoverAborted,
   LIVE_TAG,
   MOVED_FILE,
+  RETIRED_VERSION,
   clearStaleFence,
+  fenceFile,
   fencedTrust,
+  movedFile,
   generationName,
   handOver,
   liveGeneration,
@@ -195,6 +198,9 @@ function fakeVercel(script: {
       async create(params) {
         const name = String(params.name);
         calls.push(`create ${name} ports ${JSON.stringify(params.ports)}`);
+        calls.push(
+          `create ${name} snapshots ${JSON.stringify({ expiration: params.snapshotExpiration, keep: params.keepLastSnapshots })}`,
+        );
         const b = box(name);
         b.core = false;
         b.tags = { ...(params.tags as Record<string, string>) };
@@ -304,13 +310,20 @@ describe("vercel() handover", () => {
       });
       // The successor publishes the agent's port and serves the core.
       expect(vercel.calls).toContain(`create ${BASE}-g1 ports [1625,1626]`);
+      // A successor's snapshot never expires (Vercel would remove it, and the
+      // base would name a Sandbox that's gone).
+      expect(vercel.calls).toContain(
+        `create ${BASE}-g1 snapshots {"expiration":0,"keep":{"count":1,"expiration":0}}`,
+      );
       // The base, never resumed again, keeps its snapshot (and so its tags).
       expect(vercel.calls).toContain(`${BASE}: snapshot never expires`);
       expect(started).toEqual([`${BASE}-g1`]);
       // The source never runs a core again: it says where the core went, its
       // trust names no workload, and it is stopped (generation 0 is kept).
       const source = vercel.boxes.get(BASE)!;
-      expect(source.files.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+      expect(source.files.get(MOVED_FILE)?.toString()).toBe(
+        `{"format":1,"successor":"${BASE}-g1"}\n`,
+      );
       expect(source.files.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}\n`);
       expect(source.files.has(FENCE_FILE)).toBe(false);
       expect(source.status).toBe("stopped");
@@ -481,7 +494,9 @@ describe("vercel() handover", () => {
       // The successor the base now names is kept, never deleted.
       expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
       expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
-      expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+      expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(
+        `{"format":1,"successor":"${BASE}-g1"}\n`,
+      );
     } finally {
       vercel.restore();
     }
@@ -609,7 +624,9 @@ describe("vercel() handover", () => {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { phases } = await vercel.run();
       expect(phases).toContain("retired");
-      expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+      expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(
+        `{"format":1,"successor":"${BASE}-g1"}\n`,
+      );
     } finally {
       vercel.restore();
     }
@@ -644,6 +661,36 @@ describe("vercel() handover", () => {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { error } = await vercel.run();
       expect(error!.message).toMatch(/the copy did not catch up/);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("retires nothing once its fence is within a minute of stale", async () => {
+    // The commit lands in time, but the fence is 2.5 minutes old by then:
+    // another instance may take it over before a stop or delete finishes.
+    let late = 0;
+    const vercel = fakeVercel({
+      agent: [following],
+      duringUpdate: () => {
+        late = FENCE_STALE_MS - 30_000;
+      },
+    });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const base = vercel.boxes.get(BASE)!;
+      base.tags = { [LIVE_TAG]: `${BASE}-g1`, [GENERATION_TAG]: "1" };
+      base.status = "stopped";
+      vercel.box(`${BASE}-g1`, { "/data/trust": TRUST });
+      vercel.drives.add(`${BASE}-g1-data`);
+      let clock = 0;
+      const { to, phases } = await vercel.run(`${BASE}-g1`, { now: () => (clock += 1) + late });
+      expect(to).toBe(`${BASE}-g2`);
+      expect(phases).not.toContain("retired");
+      const g1 = vercel.boxes.get(`${BASE}-g1`)!;
+      expect(g1.deleted).toBe(false);
+      expect(g1.status).toBe("running");
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
     } finally {
       vercel.restore();
     }
@@ -743,7 +790,12 @@ describe("vercel() handover fence recovery", () => {
   const stale = 1_000 + FENCE_STALE_MS;
   const fenced = () =>
     sandbox({
-      [FENCE_FILE]: JSON.stringify({ since: 1_000 }),
+      [FENCE_FILE]: JSON.stringify({
+        format: 1,
+        attempt: "a",
+        successor: `${BASE}-g1`,
+        since: 1_000,
+      }),
       "/data/trust": fencedTrust(`${BASE}-g1`),
       "/data/trust.before-handover": TRUST,
     });
@@ -766,7 +818,9 @@ describe("vercel() handover fence recovery", () => {
     // the source: unfencing it would start a second writer on old data.
     const { sbx, map } = fenced();
     expect(await clearStaleFence(sbx, BASE, async () => `${BASE}-g1`, stale)).toBe("moved");
-    expect(map.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+    // No version's start script runs a core there any more.
+    expect(map.get("/data/version")?.toString()).toBe(`${RETIRED_VERSION}\n`);
+    expect(map.get(MOVED_FILE)?.toString()).toBe(`{"format":1,"successor":"${BASE}-g1"}\n`);
     expect(map.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}`);
   });
 
@@ -780,6 +834,21 @@ describe("vercel() handover fence recovery", () => {
     expect(map.has(MOVED_FILE)).toBe(false);
   });
 
+  it("never settles a fence of another format, or one that doesn't parse", async () => {
+    for (const raw of [
+      JSON.stringify({ format: 2, attempt: "a", successor: `${BASE}-g1`, since: 1_000 }),
+      JSON.stringify({ attempt: "a", successor: `${BASE}-g1`, since: 1_000 }),
+      '{"format":1,"since":',
+    ]) {
+      const { sbx, map } = sandbox({ [FENCE_FILE]: raw, "/data/trust": "fenced" });
+      expect(await clearStaleFence(sbx, BASE, async () => BASE, 10 * FENCE_STALE_MS)).toBe(
+        "unknown",
+      );
+      expect(map.get(FENCE_FILE)?.toString()).toBe(raw);
+      expect(map.get("/data/trust")?.toString()).toBe("fenced");
+    }
+  });
+
   it("finds nothing to settle without a fence", async () => {
     const { sbx } = sandbox({});
     expect(await clearStaleFence(sbx, BASE, async () => BASE)).toBe("none");
@@ -787,5 +856,35 @@ describe("vercel() handover fence recovery", () => {
 
   it("outlives any handover that could still commit", () => {
     expect(FENCE_STALE_MS).toBeGreaterThan(2 * FENCE_COMMIT_DEADLINE_MS);
+  });
+});
+
+// What a handover stores outlives the process that wrote it, and other
+// versions read it: each encoding is pinned byte for byte (format 1; see the
+// encodings comment in vercel-handover.ts).
+describe("vercel() handover durable encodings", () => {
+  it("names generations and tags as format 1 does", () => {
+    expect(generationName("jazz-prj-abc-production", 0)).toBe("jazz-prj-abc-production");
+    expect(generationName("jazz-prj-abc-production", 12)).toBe("jazz-prj-abc-production-g12");
+    expect([LIVE_TAG, GENERATION_TAG]).toEqual(["jazz-live", "jazz-generation"]);
+  });
+
+  it("writes the fence, the moved file, the trust and the retired version as format 1 does", () => {
+    expect(
+      fenceFile(
+        "0b6f6f8e-7d1c-4c8e-9a43-2f0e4f1d9c11",
+        "jazz-prj-abc-production-g1",
+        1796040000000,
+      ),
+    ).toBe(
+      '{"format":1,"attempt":"0b6f6f8e-7d1c-4c8e-9a43-2f0e4f1d9c11","successor":"jazz-prj-abc-production-g1","since":1796040000000}',
+    );
+    expect(movedFile("jazz-prj-abc-production-g1")).toBe(
+      '{"format":1,"successor":"jazz-prj-abc-production-g1"}\n',
+    );
+    expect(fencedTrust("jazz-prj-abc-production-g1")).toBe(
+      "handed-over:1 this core moves to Sandbox jazz-prj-abc-production-g1; upgrade jazz-tools to reach it (do not delete this file) moved-to-jazz-prj-abc-production-g1",
+    );
+    expect(RETIRED_VERSION).toBe("9999.0.0-handed-over");
   });
 });

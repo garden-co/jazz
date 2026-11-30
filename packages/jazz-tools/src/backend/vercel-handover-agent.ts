@@ -145,15 +145,23 @@ function walChecksum(buf, start, end, s1, s2, bigEndian) {
 function scanFrames(header, buf, chain) {
   const frameSize = FRAME_HEADER + header.pageSize;
   let s = chain;
-  let committed = { end: 0, frames: 0, checksum: chain };
+  // broken: the chain ended before the buffer did (a frame of an earlier
+  // WAL generation, or one being written): nothing past it belongs.
+  let committed = { end: 0, frames: 0, checksum: chain, broken: false };
   for (let at = 0, n = 0; at + frameSize <= buf.length; at += frameSize) {
-    if (buf.readUInt32BE(at + 8) !== header.salt1 || buf.readUInt32BE(at + 12) !== header.salt2) break;
+    if (buf.readUInt32BE(at + 8) !== header.salt1 || buf.readUInt32BE(at + 12) !== header.salt2) {
+      committed.broken = true;
+      break;
+    }
     s = walChecksum(buf, at, at + 8, s[0], s[1], header.bigEndian);
     s = walChecksum(buf, at + FRAME_HEADER, at + frameSize, s[0], s[1], header.bigEndian);
-    if (s[0] !== buf.readUInt32BE(at + 16) || s[1] !== buf.readUInt32BE(at + 20)) break;
+    if (s[0] !== buf.readUInt32BE(at + 16) || s[1] !== buf.readUInt32BE(at + 20)) {
+      committed.broken = true;
+      break;
+    }
     n++;
     // A commit frame says the database's size in pages after it.
-    if (buf.readUInt32BE(at + 4) !== 0) committed = { end: at + frameSize, frames: n, checksum: s };
+    if (buf.readUInt32BE(at + 4) !== 0) committed = { end: at + frameSize, frames: n, checksum: s, broken: false };
   }
   return committed;
 }
@@ -449,12 +457,14 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
       const want = Math.min(size - from, frames * frameSize);
       if (want < frameSize) return caughtUp();
       const buf = Buffer.alloc(want);
+      st.wal.largestRead = Math.max(st.wal.largestRead || 0, want);
       const got = fs.readSync(walFd, buf, 0, want, from);
       const scan = scanFrames(h, buf.subarray(0, got - (got % frameSize)), st.wal.checksum);
       if (scan.end === 0) {
-        // No whole transaction in this read: read more, unless the file has
-        // no more (a transaction still being written, or the WAL's end).
-        if (want < frames * frameSize) return caughtUp();
+        // No whole transaction in this read: read more, unless the chain
+        // broke (stale frames of an earlier generation, or a frame being
+        // written: the intact WAL ends there) or the file has no more.
+        if (scan.broken || want < frames * frameSize) return caughtUp();
         frames *= 2;
         continue;
       }
