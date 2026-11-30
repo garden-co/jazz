@@ -5813,9 +5813,23 @@ impl Store {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
-        self.refuse_purged_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         Ok(compiled)
+    }
+
+    /// Refuses a compiled read this store can't answer as asked, at a past
+    /// cut or over history: of a latest-only table, or of a table whose
+    /// deleted rows it purges. Every read path runs it after compiling, the
+    /// one-shot reads (`compile`) and the subscriptions alike
+    /// (`compile_tracked`), so a subscription is refused exactly as `all`
+    /// is and never misses what the store dropped.
+    pub(crate) fn refuse_unanswerable_read(
+        &self,
+        compiled: &Compiled,
+        read: &ReadSpec,
+    ) -> Result<(), Error> {
+        self.refuse_latest_only_cut(compiled, read)?;
+        self.refuse_purged_cut(compiled, read)
     }
 
     /// A read of a table whose deleted rows this authority purges, at a cut
@@ -5824,11 +5838,7 @@ impl Store {
     /// row. Both are refused rather than answered with another state
     /// ([`purge`]). In a serializable transaction the cut is its snapshot,
     /// and a retry reads a newer one. A replica purges nothing.
-    pub(crate) fn refuse_purged_cut(
-        &self,
-        compiled: &Compiled,
-        read: &ReadSpec,
-    ) -> Result<(), Error> {
+    fn refuse_purged_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
         if self.client().is_some() {
             return Ok(());
         }
@@ -5863,11 +5873,7 @@ impl Store {
     /// is refused rather than answered from another version (SPEC 4 §4.9,
     /// `INV-HIST-27`). A replica's settled read is not a past cut: it
     /// reads the superseded version the table keeps.
-    pub(crate) fn refuse_latest_only_cut(
-        &self,
-        compiled: &Compiled,
-        read: &ReadSpec,
-    ) -> Result<(), Error> {
+    fn refuse_latest_only_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
         let past = read.cut.is_some() && !read.settled_only;
         if !past && !compiled.versioned {
             return Ok(());

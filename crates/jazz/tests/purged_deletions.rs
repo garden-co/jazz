@@ -625,6 +625,50 @@ fn a_snapshot_or_history_read_past_a_purge_is_refused() {
     assert!(error.message.contains("purges"), "{error}");
 }
 
+/// A subscription is refused exactly as a one-shot read is: a live history
+/// query of the deliveries would miss every purged row, and one at a cut
+/// below the purge would show a row deleted after it as never there.
+#[test]
+fn a_subscription_past_a_purge_is_refused_as_a_read_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Clock::now();
+    let server = authority(&dir.path().join("server.sqlite"), &clock, 0);
+    deliver(&server, 1, [1, 2]);
+    let snapshot = block_on(server.capture_snapshot()).unwrap();
+    supersede(&server, 1, [1]);
+    block_on(server.tick()).unwrap();
+
+    let at_snapshot = ReadOpts {
+        read_view: jazz::protocol::ReadViewSpec {
+            source: jazz::protocol::ReadViewSourceSpec::Snapshot { snapshot },
+            include_deleted: false,
+        },
+        ..Default::default()
+    };
+    let history = Query::from(format!("history.{SPACE_DELIVERIES}"))
+        .filter(eq(col("id"), lit(Value::Uuid(delivery_id(1, 2).0))));
+    for (query, opts) in [(deliveries(), at_snapshot), (history, ReadOpts::default())] {
+        let prepared = server.prepare_query(&query).unwrap();
+        let read = block_on(server.all(&prepared, opts.clone())).unwrap_err();
+        let someone = AuthorSubject::for_test_bytes([7; 16]);
+        let subscriptions = [
+            block_on(server.subscribe(&prepared, opts.clone())),
+            block_on(server.subscribe_for_identity(&prepared, opts.clone(), someone)),
+            block_on(server.restore_subscription_for_identity(&prepared, opts.clone(), someone)),
+        ];
+        for subscribed in subscriptions {
+            let Err(error) = subscribed else {
+                panic!("a subscription past the purge was accepted; all() refused it: {read}");
+            };
+            assert_eq!(
+                (error.code, &error.message),
+                (read.code, &read.message),
+                "{error}"
+            );
+        }
+    }
+}
+
 /// The purge state's encoding, version 1, as a store writes it: the table
 /// `_jazz_purged_v1` with its exact definition, holding per stored table
 /// the position walked through and the newest delete position purged.
