@@ -50,8 +50,15 @@ export type {
 /** A self-signed proof may derive a Jazz-owned client author only at DB open. */
 export type NativeSelfSignedClientProof = {
   token: string;
+  /** What the token is for: its audience (a browser's endpoint scope, or an app id). */
   appId: string;
   claimedAuthor: string;
+  /**
+   * The app id the claimed author's account was founded under, where that
+   * isn't `appId` (a browser that learned its app's id). Left out for one
+   * founded under `appId`.
+   */
+  founding?: string;
 };
 
 // The proof-bearing native open ABI is the only authority that may derive a

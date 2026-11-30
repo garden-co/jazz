@@ -104,6 +104,13 @@ async function startedFor(url: string): Promise<[string, StartedJazzServer] | un
   return undefined;
 }
 
+/** The app backend (createJazz) a test started in front of a core, by its `/jazz` URL. */
+export async function jazzAppFrontAt(frontUrl: string): Promise<TestJazz> {
+  const front = (await startedFor(frontUrl))?.[1].front;
+  if (!front) throw new Error(`No Jazz app backend is running at ${frontUrl}`);
+  return front;
+}
+
 async function stopStarted(started: StartedJazzServer): Promise<void> {
   await started.front?.stop();
   await started.server.stop();

@@ -1237,13 +1237,16 @@ impl ServerRuntimeHandle {
         // Trusted links are served with full access; a session reads and
         // writes under its identity's policies.
         let served_as = trust.served_as(identity);
+        let paced = trust != CommitUnitTrust::TrustedBackend;
         let session = ServerSession(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
         let (output, receiver) = tokio_mpsc::unbounded_channel();
         let egress = Arc::new(Egress::default());
         self.insert_edge(session, receiver, Arc::clone(&egress))?;
         let opened = self
             .run(move |owner| {
-                Ok(owner.open_session(session, served_as, claims, bundle, output, egress))
+                Ok(owner.paced(paced).and_then(|()| {
+                    owner.open_session(session, served_as, claims, bundle, output, egress)
+                }))
             })
             .await;
         self.settle_open(session, opened)
@@ -1273,11 +1276,11 @@ impl ServerRuntimeHandle {
     pub(super) fn settle_open(
         &self,
         session: ServerSession,
-        opened: Result<Result<(), jazz::db::Error>, String>,
+        opened: Result<Result<(), SessionOpenError>, String>,
     ) -> Result<ServerSession, SessionOpenError> {
         let opened = match opened {
             Ok(Ok(())) => return Ok(session),
-            Ok(Err(error)) => SessionOpenError::Refused(error),
+            Ok(Err(error)) => error,
             Err(message) => SessionOpenError::Runtime(message),
         };
         self.edges()
@@ -1394,7 +1397,10 @@ impl ServerRuntimeHandle {
                 Ok(owner.open_thin_session(session, served_as, claims, bundle, output, egress))
             })
             .await;
-        self.settle_open(session, opened)
+        self.settle_open(
+            session,
+            opened.map(|opened| opened.map_err(SessionOpenError::Refused)),
+        )
     }
 
     /// Wait for room for a thin request `bytes` long on the wire, before
@@ -1631,6 +1637,10 @@ impl ServerRuntimeHandle {
     /// a publish that commits always ends them, so a deployment retried
     /// after a later failure (which then changes nothing) leaves no session
     /// on the permissions it replaced.
+    ///
+    /// A change that admits a schema version also ends every sync session,
+    /// told to reconnect later: its client resumes and is sent only what
+    /// changed, instead of every subscription's result again.
     pub async fn apply_catalogue(
         &self,
         change: CatalogueChange,

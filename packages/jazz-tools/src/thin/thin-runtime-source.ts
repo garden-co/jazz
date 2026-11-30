@@ -57,6 +57,8 @@ export class ThinRuntimeSource extends RuntimeSource<DbConfig> {
     const context: AppContext = {
       appId: clientScope(config),
       accountId: config.accountId,
+      // Stated beside its token, as the local-first client's is.
+      ...(config.localFirstFounding ? { localFirstFounding: config.localFirstFounding } : {}),
       schema,
       driver: { type: "memory" },
       serverUrl: config.serverUrl,

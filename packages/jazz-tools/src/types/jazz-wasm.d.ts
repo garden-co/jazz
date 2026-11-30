@@ -138,6 +138,7 @@ declare module "jazz-wasm" {
       token: string,
       appId: string,
       claimedAuthor: string,
+      founding?: string,
     ): WasmDb;
     /**
      * Host-only relay open; `database` is the physical database name admitted by broker
@@ -158,6 +159,7 @@ declare module "jazz-wasm" {
       appId: string,
       claimedAuthor: string,
       database: string,
+      founding?: string,
     ): Promise<WasmDb>;
     /**
      * Host-only relay open for an app that declares encryption: the worker holds and relays
@@ -171,14 +173,14 @@ declare module "jazz-wasm" {
       bindings: string,
       appId: string,
       environment: string,
-      proof?: { token: string; claimedAuthor: string; appId: string } | null,
+      proof?: { token: string; claimedAuthor: string; appId: string; founding?: string } | null,
     ): Promise<WasmDb>;
     /** An encrypted app's in-memory database with its runtime installed. */
     static openMemoryEncrypted(
       schema: Uint8Array,
       config: Uint8Array,
       runtime: EncryptionRuntime,
-      proof?: { token: string; claimedAuthor: string } | null,
+      proof?: { token: string; claimedAuthor: string; appId?: string; founding?: string } | null,
     ): WasmDb;
     encryptionCall(op: string, args?: unknown): Promise<string>;
     takeEncryptionReports(): string[];
@@ -269,6 +271,21 @@ declare module "jazz-wasm" {
       descriptors: unknown,
       updatedAtMs?: number | null,
     ): void;
+    updateLargeValuesWithOptions(
+      table: string,
+      rowId: Uint8Array,
+      patch: Uint8Array,
+      descriptors: unknown,
+      options?: { head?: unknown; base?: unknown; updatedAtMs?: number },
+    ): WasmWrite;
+    updateLargeValuesInTransactionWithOptions(
+      openTransactionId: string,
+      table: string,
+      rowId: Uint8Array,
+      patch: Uint8Array,
+      descriptors: unknown,
+      options?: { head?: unknown; base?: unknown; updatedAtMs?: number },
+    ): void;
     requestUpdatePermissionAdvice(
       table: string,
       rowId: Uint8Array,
@@ -342,6 +359,7 @@ declare module "jazz-wasm" {
       appId: string,
       claimedAuthor: string,
       localEpoch?: bigint,
+      founding?: string,
     ): Promise<WasmTransport>;
   }
 }

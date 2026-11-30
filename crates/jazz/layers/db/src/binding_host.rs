@@ -278,6 +278,23 @@ fn update_options_as<O: HostObject>(
     })
 }
 
+/// `{ head?, base?, updatedAtMs? }` of a partial-value update. Its identity
+/// is the binding's (or the transaction's), so `author` and `attribution`
+/// are refused rather than ignored.
+fn large_value_update_options<O: HostObject>(options: &O) -> HostResult<UpdateOptions> {
+    if options.has("author")? || options.has("attribution")? {
+        return Err(
+            "partial-value update options take no author or attribution: the write is the binding's own"
+                .into(),
+        );
+    }
+    Ok(UpdateOptions {
+        target: branch_view_target(options)?,
+        updated_at_ms: write_timestamp(options)?,
+        ..Default::default()
+    })
+}
+
 /// As [`update_options`]; the removed `branch` field is rejected even when
 /// `undefined`, so untyped callers cannot write to the root by accident.
 pub fn upsert_options<O: HostObject>(options: &O) -> HostResult<UpsertOptions> {
@@ -585,8 +602,12 @@ pub enum OpenAs<'a> {
     SelfSigned {
         /// The signed capability.
         token: &'a str,
-        /// The app it is for.
+        /// The app it is for: the audience it was signed for.
         app_id: &'a str,
+        /// The namespace the device account was founded in, when it is not
+        /// the audience (a browser founds under its app's id and signs for
+        /// its endpoint); `None` founds in the audience's.
+        founding: Option<&'a str>,
         /// The author it claims.
         claimed_author: &'a str,
     },
@@ -603,7 +624,18 @@ pub fn verify_self_signed(
     app_id: &str,
     claimed_author: &str,
 ) -> HostResult<AuthorSubject> {
-    verify_self_signed_until(token, app_id, claimed_author).map(|(author, _)| author)
+    verify_self_signed_founded(token, app_id, None, claimed_author)
+}
+
+/// [`verify_self_signed`] for a device account founded in `founding` (see
+/// [`OpenAs::SelfSigned`]).
+pub fn verify_self_signed_founded(
+    token: &str,
+    app_id: &str,
+    founding: Option<&str>,
+    claimed_author: &str,
+) -> HostResult<AuthorSubject> {
+    verify_self_signed_until(token, app_id, founding, claimed_author).map(|(author, _)| author)
 }
 
 fn now_seconds() -> HostResult<u64> {
@@ -617,14 +649,18 @@ fn now_seconds() -> HostResult<u64> {
 fn verify_self_signed_until(
     token: &str,
     app_id: &str,
+    founding: Option<&str>,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    Ok(jazz_types::identity::verify_client_runtime_author_until_at(
-        token,
-        app_id,
-        claimed_author,
-        now_seconds()?,
-    )?)
+    Ok(
+        jazz_types::identity::verify_client_runtime_author_founded_until_at(
+            token,
+            app_id,
+            founding,
+            claimed_author,
+            now_seconds()?,
+        )?,
+    )
 }
 
 /// The account-bound device-account author `proof` proves `claimed_author` is,
@@ -633,8 +669,12 @@ fn verify_device_account(
     proof: &SelfSignedProof,
     claimed_author: &str,
 ) -> HostResult<(AuthorSubject, u64)> {
-    let (author, expires_at) =
-        verify_self_signed_until(&proof.token, &proof.app_id, claimed_author)?;
+    let (author, expires_at) = verify_self_signed_until(
+        &proof.token,
+        &proof.app_id,
+        proof.founding.as_deref(),
+        claimed_author,
+    )?;
     if author.principal_parts().0 != AuthorSubject::DEVICE_ACCOUNT_ISSUER
         || author.account_id().is_none()
     {
@@ -666,9 +706,11 @@ pub fn open_identity(config: &mut OpenConfig, how: OpenAs<'_>) -> HostResult<(Db
         OpenAs::SelfSigned {
             token,
             app_id,
+            founding,
             claimed_author,
         } => {
-            config.identity.author = verify_self_signed(token, app_id, claimed_author)?;
+            config.identity.author =
+                verify_self_signed_founded(token, app_id, founding, claimed_author)?;
             Ok((config.identity.into(), false))
         }
     }
@@ -998,6 +1040,8 @@ pub struct Binding {
 struct SelfSignedProof {
     token: String,
     app_id: String,
+    /// The namespace the account was founded in, when not `app_id`.
+    founding: Option<String>,
     /// The proof's `exp` (Unix seconds), once verified: admission lapses then.
     expires_at: u64,
 }
@@ -1061,10 +1105,24 @@ impl Binding {
         app_id: &str,
         claimed_author: &str,
     ) -> HostResult<()> {
+        self.admit_founded_device_account_session(token, app_id, None, claimed_author)
+    }
+
+    /// [`Self::admit_device_account_session`] for a device account founded
+    /// in `founding`, when that is not the proof's audience `app_id` (see
+    /// [`OpenAs::SelfSigned`]).
+    pub fn admit_founded_device_account_session(
+        &self,
+        token: &str,
+        app_id: &str,
+        founding: Option<&str>,
+        claimed_author: &str,
+    ) -> HostResult<()> {
         self.require_trusted_backend()?;
         let mut proof = SelfSignedProof {
             token: token.to_owned(),
             app_id: app_id.to_owned(),
+            founding: founding.map(str::to_owned),
             expires_at: 0,
         };
         (_, proof.expires_at) = verify_device_account(&proof, claimed_author)?;
@@ -1251,6 +1309,26 @@ impl Binding {
                 .transpose()?,
             ..Default::default()
         };
+        self.write(block_on(self.db.update_with_large_value_mutations(
+            table, row, patch, mutations, options,
+        )))
+    }
+
+    /// [`Self::update_large_values`] with `{ head?, base?, updatedAtMs? }`:
+    /// through a branch view, the edits apply to the value the view shows
+    /// and copy an inherited row into the head (SPEC 11 §11.4). The write
+    /// is the binding's own, as [`Self::update_large_values`]'s is.
+    pub fn update_large_values_with_options<O: HostObject>(
+        &self,
+        table: &str,
+        row: &[u8],
+        patch: &[u8],
+        mutations: Vec<LargeValueUpdate>,
+        options: &O,
+    ) -> HostResult<Write> {
+        let row = row_uuid(row)?;
+        let patch = decode_cells(patch)?;
+        let options = large_value_update_options(options)?;
         self.write(block_on(self.db.update_with_large_value_mutations(
             table, row, patch, mutations, options,
         )))
@@ -1510,6 +1588,34 @@ impl Binding {
                 .transpose()?,
             identity: self.staged_identity(id, WriteIdentity::Database)?,
             ..Default::default()
+        };
+        let staged = block_on(
+            self.db
+                .tx_ref(id)
+                .update_with_large_value_mutations(table, row, patch, mutations, options),
+        );
+        self.staged(id, staged)
+    }
+
+    /// [`Self::update_large_values_in_transaction`] with
+    /// `{ head?, base?, updatedAtMs? }` (see
+    /// [`Self::update_large_values_with_options`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_large_values_in_transaction_with_options<O: HostObject>(
+        &self,
+        id: &str,
+        table: &str,
+        row: &[u8],
+        patch: &[u8],
+        mutations: Vec<LargeValueUpdate>,
+        options: &O,
+    ) -> HostResult<()> {
+        let id = open_transaction(id)?;
+        let row = row_uuid(row)?;
+        let patch = decode_cells(patch)?;
+        let options = UpdateOptions {
+            identity: self.staged_identity(id, WriteIdentity::Database)?,
+            ..large_value_update_options(options)?
         };
         let staged = block_on(
             self.db
