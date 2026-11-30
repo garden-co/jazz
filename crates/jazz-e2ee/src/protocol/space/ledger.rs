@@ -43,6 +43,10 @@ pub struct SpaceLedger {
     pub successors: Vec<Accepted<SpaceSuccessor>>,
     pub deliveries: Vec<Accepted<SpaceDelivery>>,
     kind: ReadKind,
+    /// The ID of the record whose successors on the read holds, when it
+    /// holds only those ([`SpaceLedger::successors_from`]); `None` when it
+    /// holds every successor of the address.
+    successors_from: Option<String>,
 }
 
 /// What a space read covers.
@@ -74,6 +78,31 @@ impl SpaceLedger {
             successors: Vec::new(),
             deliveries: Vec::new(),
             kind,
+            successors_from: None,
+        }
+    }
+
+    /// The same read, holding of the successors only those that follow the
+    /// record `tip_id` of a verified prefix: that record, and every
+    /// successor naming as `predecessor` its epoch or the epoch of a
+    /// successor the read holds. Only [`super::SpaceChain::resume`] from
+    /// that prefix takes it; a full replay refuses it.
+    pub fn successors_from(mut self, tip_id: impl Into<String>) -> Self {
+        self.successors_from = Some(tip_id.into());
+        self
+    }
+
+    /// The record a read of only some successors starts from.
+    pub fn successors_read_from(&self) -> Option<&str> {
+        self.successors_from.as_deref()
+    }
+
+    /// Fails with [`ProtocolError::InconsistentEvidence`] unless the read
+    /// holds every successor of the address.
+    pub(crate) fn require_all_successors(&self) -> ProtocolResult<()> {
+        match self.successors_from {
+            None => Ok(()),
+            Some(_) => Err(ProtocolError::InconsistentEvidence),
         }
     }
 
@@ -308,6 +337,8 @@ impl<'a> AccountDirectory<'a> {
         bytes: &[u8],
         signature: &[u8],
     ) -> ProtocolResult<AuthorCheck> {
+        #[cfg(test)]
+        AUTHOR_CHECKS.set(AUTHOR_CHECKS.get() + 1);
         // An author whose own account history contradicts itself cannot be
         // verified: its record is skipped, never a reason to stop the
         // space's replay (§3.4, "A member this client cannot evaluate").
@@ -422,4 +453,10 @@ impl Recipient {
     pub fn through(&self) -> Position {
         self.through
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Author checks run, for tests that count what a replay verifies.
+    pub(crate) static AUTHOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

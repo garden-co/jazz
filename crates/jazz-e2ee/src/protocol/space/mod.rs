@@ -22,7 +22,10 @@ pub mod keys;
 pub mod ledger;
 pub mod members;
 
-pub use chain::{InvalidSpaceRoot, LostRoot, SpaceChain, SpaceRoots, SpaceVersion, Unresolved};
+pub use chain::{
+    Divergence, InvalidSpaceRoot, LostRoot, Resumed, SpaceChain, SpaceRoots, SpaceVersion,
+    Unresolved, VerifiedPrefix,
+};
 pub use keys::{
     Acquisition, BrokenHistory, HeldVersion, InvalidDelivery, KeyCheck, NonDerivedDelivery,
     SpaceKeys, acquire,
