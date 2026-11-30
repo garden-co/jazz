@@ -4,7 +4,7 @@
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
+import { Miniflare, type WorkerOptions } from "miniflare";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -31,6 +31,7 @@ export async function startDurableObjectCore(
     backend?: boolean;
     /** More bindings for the Worker (test switches). */
     bindings?: Record<string, string>;
+    outboundService?: WorkerOptions["outboundService"];
     /** An R2 bucket for large values, bound as `JAZZ_BLOBS` (in memory). */
     blobs?: boolean;
   } = {},
@@ -51,6 +52,7 @@ export async function startDurableObjectCore(
     },
     compatibilityFlags: ["nodejs_compat"],
     ...(options.persist ? { durableObjectsPersist: options.persist } : {}),
+    outboundService: options.outboundService,
     ...(options.blobs ? { r2Buckets: ["JAZZ_BLOBS"] } : {}),
     bindings: { ...options.bindings, ...(secret && { JAZZ_CORE_SECRET: secret }) },
     host: "127.0.0.1",
