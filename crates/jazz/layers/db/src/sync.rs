@@ -13747,16 +13747,43 @@ impl Store {
         version: crate::ids::SchemaVersionId,
         policies: Rc<Schema>,
     ) -> Option<Rc<Schema>> {
-        if policies.bundle.is_some() && policies.jazz.version_id() == version {
-            return Some(Rc::new((*policies).clone().with_policies_of(policies)));
-        }
-        let admitted = self.admitted();
-        let jazz = if version == self.owner_version.get() {
-            &self.owner().jazz
-        } else {
-            &admitted.iter().find(|(id, _)| *id == version)?.1
+        // Built once for what it is built from: a thin session resolves its
+        // view per request, and building one clones a whole schema.
+        let built = GovernedFrom {
+            policies,
+            names: self.names(),
+            admitted: self.admitted(),
+            owner: self.owner(),
+            owner_version: self.owner_version.get(),
         };
-        Some(Rc::new(self.named(jazz).with_policies_of(policies)))
+        let key = (version, built.policies.bundle);
+        if let Some((from, view)) = self.governed_views.borrow().get(&key)
+            && from.same_as(&built)
+        {
+            return Some(view.clone());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.governed_builds.set(self.governed_builds.get() + 1);
+        let view = Rc::new(
+            if built.policies.bundle.is_some() && built.policies.jazz.version_id() == version {
+                (*built.policies)
+                    .clone()
+                    .with_policies_of(built.policies.clone())
+            } else {
+                let jazz = if version == built.owner_version {
+                    &built.owner.jazz
+                } else {
+                    &built.admitted.iter().find(|(id, _)| *id == version)?.1
+                };
+                self.named(jazz).with_policies_of(built.policies.clone())
+            },
+        );
+        let mut cache = self.governed_views.borrow_mut();
+        if cache.len() >= GOVERNED_VIEWS_MAX && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, (built, view.clone()));
+        Some(view)
     }
 
     /// `image`'s deltas made whole over the versions they name (SPEC
