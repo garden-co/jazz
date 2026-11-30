@@ -49,6 +49,23 @@ describe("vercel() core version order", () => {
   });
 });
 
+describe("vercel() core options", () => {
+  it("turns on the core's memory warning, naming the core", () => {
+    const trust = { issuer: "https://oidc.example", audience: "aud", subject: "sub" };
+    const options = (script: string) =>
+      JSON.parse(/"\$app_id" '(.*)'$/m.exec(script)![1]!) as Record<string, unknown>;
+    const core = "jazz-prj-1-production";
+    expect(
+      options(startScript("2.0.0", "https://example.invalid/core.tgz", trust, undefined, "", core))
+        .memoryWarning,
+    ).toEqual({ core });
+    // Without a name (scripts outside the store), the core starts without it.
+    expect(
+      options(startScript("2.0.0", "https://example.invalid/core.tgz", trust)).memoryWarning,
+    ).toBeUndefined();
+  });
+});
+
 // The downloader the start script runs, in this machine's Node: a 4xx is
 // permanent, a 5xx or a network error transient.
 describe("vercel() core download", () => {

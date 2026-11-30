@@ -61,9 +61,42 @@ pub(super) struct StoreThread {
     pub(super) fault: Arc<Mutex<Option<String>>>,
     /// The app the store serves (see [`AppStore::set_app`]).
     pub(super) app: Arc<Mutex<Option<String>>>,
+    /// The running runtime's held-rows gauge (see [`AppStore::held_rows`]).
+    pub(super) held: HeldGauge,
     /// Tests: runtime ticks so far.
     #[cfg(test)]
     pub(super) ticks: Arc<AtomicU64>,
+}
+
+/// The running runtime's [`jazz::db::HeldRows`], readable from any thread.
+#[derive(Clone, Default)]
+pub(super) struct HeldGauge(Arc<Mutex<Option<Arc<jazz::db::HeldRows>>>>);
+
+impl HeldGauge {
+    pub(super) fn publish(&self, held: Option<Arc<jazz::db::HeldRows>>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = held;
+        }
+    }
+
+    fn sample(&self) -> HeldRowsSample {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map_or_else(HeldRowsSample::default, |held| HeldRowsSample {
+                rows: held.rows(),
+                bytes: held.bytes(),
+            })
+    }
+}
+
+/// Rows live subscriptions hold, as [`AppStore::held_rows`] read them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldRowsSample {
+    pub rows: u64,
+    /// An estimate, from a sample of each result's rows.
+    pub bytes: u64,
 }
 
 /// The file a store lives in.
@@ -431,11 +464,13 @@ impl AppStore {
         let tick_queued = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(None));
         let app = Arc::new(Mutex::new(None));
-        let (thread_source, thread_ticks, thread_fault, thread_app) = (
+        let held = HeldGauge::default();
+        let (thread_source, thread_ticks, thread_fault, thread_app, thread_held) = (
             source.clone(),
             Arc::clone(&tick_queued),
             Arc::clone(&fault),
             Arc::clone(&app),
+            held.clone(),
         );
         #[cfg(test)]
         let ticks = Arc::new(AtomicU64::new(0));
@@ -463,6 +498,7 @@ impl AppStore {
                     tick_queued: thread_ticks,
                     fault: thread_fault,
                     app: thread_app,
+                    held: thread_held,
                     state: State::Idle(Ok(file)),
                     started: None,
                     restarted: None,
@@ -494,6 +530,7 @@ impl AppStore {
                 tick_queued,
                 fault,
                 app,
+                held,
                 #[cfg(test)]
                 ticks,
             }),
@@ -506,6 +543,12 @@ impl AppStore {
         if let Ok(mut slot) = self.inner.app.lock() {
             *slot = Some(app.into());
         }
+    }
+
+    /// Rows the running runtime's live subscriptions hold, and an estimate
+    /// of their bytes ([`jazz::db::HeldRows`]); zero while none runs.
+    pub fn held_rows(&self) -> HeldRowsSample {
+        self.inner.held.sample()
     }
 
     /// A store that lives as long as its handles.
@@ -762,6 +805,7 @@ pub(super) struct StoreLoop {
     pub(super) tick_queued: Arc<AtomicBool>,
     pub(super) fault: Arc<Mutex<Option<String>>>,
     pub(super) app: Arc<Mutex<Option<String>>>,
+    pub(super) held: HeldGauge,
     pub(super) state: State,
     /// What the running runtime was opened with, to restart it.
     pub(super) started: Option<Runtime>,
@@ -935,6 +979,7 @@ impl StoreLoop {
         });
         match opened {
             Ok(owner) => {
+                self.held.publish(Some(owner.db.held_rows()));
                 self.state = State::Running(owner);
                 self.started = Some(runtime);
                 // A runtime is serving again: the server is healthy.
@@ -1009,6 +1054,7 @@ impl StoreLoop {
             return;
         };
         self.started = None;
+        self.held.publish(None);
         // A runtime that panicked may panic again on its way down; the file
         // is reopened either way.
         let _ = catch_unwind(AssertUnwindSafe(move || owner.close()));
@@ -1152,6 +1198,11 @@ impl EgressRelease {
 }
 
 impl ServerRuntimeHandle {
+    /// Rows this runtime's live subscriptions hold ([`AppStore::held_rows`]).
+    pub fn held_rows(&self) -> HeldRowsSample {
+        self.inner.store.held_rows()
+    }
+
     /// Start a core runtime over `storage`.
     pub fn start_with_storage(schema: JazzSchema, storage: StorageConfig) -> Result<Self, String> {
         Self::start_with_storage_config(schema, storage, NodeRole::Core)

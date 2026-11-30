@@ -37,7 +37,7 @@ mod fanout;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use crate::compile::set_hoist_pinned_policies;
-pub use fanout::FanoutStats;
+pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_rechecks_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
@@ -4035,6 +4035,12 @@ impl Db {
             active_prepared_shapes: shapes.len(),
             active_shape_params: live.iter().filter(|(_, bound)| *bound).count(),
         }
+    }
+
+    /// Rows this store's live results hold, kept current as results change:
+    /// a gauge any thread may read. Shared results count once.
+    pub fn held_rows(&self) -> Arc<HeldRows> {
+        self.inner.fan.borrow().held.clone()
     }
 
     pub fn fanout_stats(&self) -> fanout::FanoutStats {
