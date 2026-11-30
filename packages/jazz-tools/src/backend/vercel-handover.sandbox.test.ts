@@ -32,6 +32,7 @@ import {
 import { createJazz, vercel } from "./index.js";
 import { app, permissions } from "./fixtures/vercel-store.js";
 import {
+  FORWARDER_VERSION_PREFIX,
   driveName,
   openVercelCore,
   type SandboxCommandResult,
@@ -284,10 +285,13 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         expect((await old.readFileToBuffer({ path: MOVED_FILE }))?.toString()).toBe(
           movedFile(successor, base),
         );
-        // The published core this test runs can't forward, so none is
-        // installed: the base stays unstartable.
+        // A core build that can forward is installed on the base as its
+        // forwarder; a published core that can't (2.0.0-beta.6) never is,
+        // and the base stays unstartable.
         expect((await old.readFileToBuffer({ path: "/data/version" }))?.toString().trim()).toBe(
-          RETIRED_VERSION,
+          env.JAZZ_E2E_CORE_TARBALL_URL
+            ? `${FORWARDER_VERSION_PREFIX}${env.JAZZ_E2E_CORE_VERSION ?? "2.0.0-beta.6"}`
+            : RETIRED_VERSION,
         );
         const acked = Number(
           (await old.readFileToBuffer({ path: "/data/handover-e2e-acked" }))?.toString(),
