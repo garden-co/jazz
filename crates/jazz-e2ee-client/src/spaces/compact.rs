@@ -224,20 +224,39 @@ impl E2eeClient {
         let Some(chain) = chain else {
             return;
         };
-        if !self.compaction_allowed()
-            || !replaced_by(&chain.verified(), &self.shared.account_id)
-            || self.shared.keys.borrow().compaction_refused.contains(space)
-        {
+        let verified = chain.verified();
+        if !self.compaction_allowed() || !replaced_by(&verified, &self.shared.account_id) {
             return;
         }
-        if let Err(error) = self
+        // Once the step completed for the current version, later passes in
+        // this run skip it until the next rotation. What it could delete
+        // only later (a recipient it skipped, an older delivery sent again)
+        // waits for that rotation, the next start, or an explicit `compact`.
+        let current = verified.last().epoch_id.clone();
+        {
+            let keys = self.shared.keys.borrow();
+            if keys.compaction_refused.contains(space)
+                || keys.compacted_at.get(space) == Some(&current)
+            {
+                return;
+            }
+        }
+        match self
             .compact_with(db, space, Target::Replaced, async |_| ())
             .await
         {
-            self.shared.flush(vec![Report::CompactionFailed {
+            Ok(done) if done.complete => {
+                self.shared
+                    .keys
+                    .borrow_mut()
+                    .compacted_at
+                    .insert(space.clone(), current);
+            }
+            Ok(_) => {}
+            Err(error) => self.shared.flush(vec![Report::CompactionFailed {
                 space: db_address(space),
                 reason: error.to_string(),
-            }]);
+            }]),
         }
     }
 

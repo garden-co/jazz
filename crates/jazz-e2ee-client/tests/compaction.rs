@@ -1835,3 +1835,55 @@ fn a_client_refuses_a_system_policies_version_it_does_not_know() {
     let error = open(0);
     assert!(matches!(error, ClientError::Settings(_)), "{error:?}");
 }
+
+/// Contract: the author's step runs once per version, not at every pass.
+/// Alice rotated, and her pass compacted what the old version left. Her
+/// later passes over the space read no more than Bob's, whose passes never
+/// compact; her next rotation runs the step again.
+#[test]
+fn the_authors_step_runs_once_per_version_not_at_every_pass() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        for member in [&bob, &carol] {
+            add_member(&server, &alice, space, &member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        assert_eq!(alice.rotate(&server, space), 2);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            vec![BTreeSet::new(), ids(&[&bob, &carol])]
+        );
+        assert_eq!(
+            bob.bodies(&server, space),
+            BTreeSet::from([SECRET.to_owned()])
+        );
+
+        let queries = |device: &Device| {
+            device.client.take_delivery_reads();
+            for _ in 0..3 {
+                assert_eq!(device.pass(&server, space).unwrap(), 0);
+            }
+            device.client.take_delivery_reads().2
+        };
+        assert_eq!(
+            queries(&alice),
+            queries(&bob),
+            "alice's passes compacted again"
+        );
+
+        assert_eq!(alice.rotate(&server, space), 2);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            vec![BTreeSet::new(), BTreeSet::new(), ids(&[&bob, &carol])],
+            "the next version's step ran"
+        );
+    });
+}
