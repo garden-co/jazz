@@ -3436,6 +3436,30 @@ fn superseded_deliveries_are_kept_under_the_first_policies() {
     assert!(world.holds(SPACE_DELIVERIES, bobs));
 }
 
+/// A recipient who left the space has only a deleted member row: its
+/// older delivery goes once a later version exists, though nobody
+/// delivered that version to it. Core's check reads live rows only, so a
+/// deleted member row is no membership.
+///
+/// ```text
+/// v0: bob, carol; bob removed; v0 ──ordinary──► v1 (not delivered to bob)
+/// carol ──delete bob's v0──► ✓ (bob is no member)
+/// ```
+#[test]
+fn a_former_members_older_delivery_is_deleted() {
+    let world = World::with_settings(&compacting());
+    let mut space = world.space(&[alice(), bob(), carol()]);
+    let bobs = world.deliver(&space, 0, alice(), bob());
+    world
+        .delete_in(Unit::Alone, alice(), MEMBERS, space.members[&bob()])
+        .expect("alice removes bob");
+    world.rotate(&mut space, 0);
+    world
+        .delete_in(Unit::Alone, carol(), SPACE_DELIVERIES, bobs)
+        .expect("bob left: his version 0 delivery is superseded");
+    assert!(!world.holds(SPACE_DELIVERIES, bobs));
+}
+
 #[test]
 fn only_superseded_deliveries_are_deleted_alone() {
     only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Alone);

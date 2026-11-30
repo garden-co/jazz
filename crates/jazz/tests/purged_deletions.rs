@@ -625,6 +625,106 @@ fn a_snapshot_or_history_read_past_a_purge_is_refused() {
     assert!(error.message.contains("purges"), "{error}");
 }
 
+/// A purge pass walks about a page of rows, but never stops inside a
+/// commit position: a transaction that deleted more deliveries than a page
+/// holds is purged whole, so the passes after it, which resume past that
+/// position, leave none of them behind.
+#[test]
+fn a_purge_page_finishes_the_position_it_stops_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let clock = Clock::now();
+    let server = authority(&path, &clock, 0);
+    for version in 1..=2 {
+        deliver(&server, version, 1..=200);
+    }
+    let tx = OpenTransactionId::new();
+    block_on(server.begin_mergeable(tx)).unwrap();
+    for version in 1..=2 {
+        for recipient in 1..=200 {
+            block_on(server.tx_ref(tx).delete(
+                SPACE_DELIVERIES,
+                delivery_id(version, recipient),
+                DeleteOptions::default(),
+            ))
+            .unwrap();
+        }
+    }
+    block_on(server.commit_mergeable_handle(tx)).unwrap();
+    for _ in 0..4 {
+        block_on(server.tick()).unwrap();
+    }
+    assert_eq!(stored_rows(&path), (0, 0), "a deleted delivery was left");
+}
+
+/// A read is refused by what the authority purged, not by how far its
+/// passes walked: a pass over live deliveries purges nothing, so a
+/// snapshot from before it still reads them.
+#[test]
+fn a_walk_that_purged_nothing_refuses_no_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Clock::now();
+    let server = authority(&dir.path().join("server.sqlite"), &clock, 0);
+    deliver(&server, 1, [1]);
+    let snapshot = block_on(server.capture_snapshot()).unwrap();
+    deliver(&server, 2, 1..=3);
+    block_on(server.tick()).unwrap();
+    let before = jazz::db::purge_rows_walked_for_test();
+    deliver(&server, 3, 1..=3);
+    block_on(server.tick()).unwrap();
+    assert!(
+        jazz::db::purge_rows_walked_for_test() > before,
+        "the pass walked"
+    );
+
+    let at_snapshot = ReadOpts {
+        read_view: jazz::protocol::ReadViewSpec {
+            source: jazz::protocol::ReadViewSourceSpec::Snapshot { snapshot },
+            include_deleted: false,
+        },
+        ..Default::default()
+    };
+    let rows = block_on(server.all(&server.prepare_query(&deliveries()).unwrap(), at_snapshot))
+        .expect("nothing was purged");
+    assert_eq!(rows.len(), 1);
+}
+
+/// A replica never purges, whatever its horizon: it keeps the tombstones
+/// of deliveries the authority deleted and purged, as they reached it.
+#[test]
+fn a_replica_never_purges() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Clock::now();
+    let server = authority(&dir.path().join("server.sqlite"), &clock, 0);
+    let path = dir.path().join("replica.sqlite");
+    let time = clock.0.clone();
+    let replica = block_on(Db::open_at(
+        config(1)
+            .with_clock(move || time.get())
+            .with_purge_horizon_ms(0),
+        &path,
+        FileOptions::default(),
+    ))
+    .unwrap();
+    let _link = link(&replica, &server);
+    let _watch = block_on(replica.subscribe(
+        &replica.prepare_query(&deliveries()).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap();
+    deliver(&server, 1, [1, 2]);
+    pump(&server, &[&replica]);
+    assert_eq!(held(&replica).len(), 2);
+
+    supersede(&server, 1, [1, 2]);
+    pump(&server, &[&replica]);
+    clock.advance(1_000);
+    pump(&server, &[&replica]);
+    assert_eq!(stored_rows(&dir.path().join("server.sqlite")), (0, 0));
+    assert!(held(&replica).is_empty());
+    assert_eq!(stored_rows(&path).0, 2, "the replica purged its tombstones");
+}
+
 /// Only a store marked as the authority purges. A local store with no
 /// upstream, a device that may connect one later, keeps a deleted
 /// delivery's tombstone and history whatever its horizon, and answers a
