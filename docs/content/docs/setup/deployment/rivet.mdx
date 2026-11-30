@@ -16,7 +16,7 @@ In order to run Jazz on Rivet, you run the Jazz core and the Jazz backend as sep
 
 - A TypeScript app running Node.js 22.18 or newer, with `jazz-tools` and `ws` installed. Jazz uses `ws` as an optional dependency to accept WebSocket upgrades on the Node HTTP server.
 - Rust 1.100 or newer and a native C/C++ build toolchain.
-- A Rivet 3.x Engine binary to run locally.
+- A Rivet 3.x Engine binary to run locally. Install it as a dev dependency of your app with `npm install --save-dev @rivetkit/engine-cli@3.1.1`; the commands below find it from there.
 
 ### Running the Jazz core
 
@@ -31,7 +31,7 @@ Set `JAZZ_CORE_SECRET` to the same secret in the Jazz core and backend environme
 
 ```sh
 export JAZZ_CORE_SECRET='<your-shared-secret>'
-export RIVET_ENGINE_BINARY_PATH=/absolute/path/to/rivet-engine
+export RIVET_ENGINE_BINARY_PATH="$(node -p 'require("@rivetkit/engine-cli").getEnginePath()')"
 jazz-rivet
 ```
 
