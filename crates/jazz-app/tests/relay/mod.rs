@@ -220,7 +220,9 @@ fn trusted_machine(authorization: Option<&str>) -> bool {
 
 /// `existingAccountOf`: the account the core holds for `user`, if any.
 async fn existing_account_of(backend: &Backend, user: &str) -> Result<Option<String>, u16> {
-    let response = reqwest::Client::new()
+    let response = jazz_native_transport::http_client_builder()
+        .build()
+        .unwrap()
         .post(format!(
             "{}/apps/{}/admin/accounts/resolve",
             backend.core, backend.app
@@ -529,7 +531,9 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
         return None;
     }
     let admin = |operation: &str, body: Value| {
-        reqwest::Client::new()
+        jazz_native_transport::http_client_builder()
+            .build()
+            .unwrap()
             .post(format!(
                 "{}/apps/{}/admin/accounts/{operation}",
                 backend.core, backend.app
@@ -584,7 +588,9 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
 
 /// The core resolves (or creates) the user's account.
 async fn account_of(backend: &Backend, user: &str) -> String {
-    let response: Value = reqwest::Client::new()
+    let response: Value = jazz_native_transport::http_client_builder()
+        .build()
+        .unwrap()
         .post(format!(
             "{}/apps/{}/admin/accounts/login-or-register",
             backend.core, backend.app

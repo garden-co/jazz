@@ -444,7 +444,7 @@ mod tests {
     #[tokio::test]
     async fn backend_features_name_local_first_founding_to_the_backend_only() {
         let core = JazzServer::start().await.expect("start test server");
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let url = format!(
             "{}/apps/{}/backend/features",
             core.base_url(),
@@ -478,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn login_or_register_is_atomic_and_revocation_is_permanent() {
         let core = JazzServer::start().await.expect("start test server");
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let admin = format!("{}/apps/{}/admin/accounts", core.base_url(), core.app_id());
         let identity = serde_json::json!({ "issuer": "jazz:app:test", "subject": "new-account" });
         let url = format!("{admin}/login-or-register");
@@ -551,7 +551,7 @@ mod tests {
     #[tokio::test]
     async fn a_backend_client_names_accounts_but_cannot_link_or_revoke() {
         let core = JazzServer::start().await.expect("start test server");
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let admin = format!("{}/apps/{}/admin/accounts", core.base_url(), core.app_id());
         let identity = serde_json::json!({ "issuer": "jazz:app:test", "subject": "user" });
         let other = serde_json::json!({ "issuer": "jazz:app:test", "subject": "other" });
@@ -620,7 +620,7 @@ mod tests {
     #[tokio::test]
     async fn admin_vouched_login_or_register_and_link_share_one_account() {
         let core = JazzServer::start().await.expect("start test server");
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let admin = format!("{}/apps/{}/admin/accounts", core.base_url(), core.app_id());
         let identity =
             |subject: &str| serde_json::json!({ "issuer": "jazz:app:test", "subject": subject });
@@ -697,7 +697,7 @@ mod tests {
     #[tokio::test]
     async fn admin_link_nonce_is_single_use() {
         let core = JazzServer::start().await.expect("start test server");
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let admin = format!("{}/apps/{}/admin/accounts", core.base_url(), core.app_id());
         let user =
             |subject: &str| serde_json::json!({ "issuer": "jazz:app:test", "subject": subject });
@@ -838,7 +838,7 @@ mod tests {
             "subject": "6f9619ff-8b86-5011-b42d-00c04fc964ff",
         });
         let nonce = Uuid::new_v4();
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let post = |core: &JazzServer, path: &str, body: serde_json::Value| {
             client
                 .post(format!(

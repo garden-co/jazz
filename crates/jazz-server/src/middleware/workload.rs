@@ -64,10 +64,10 @@ pub struct WorkloadVerifier {
 
 impl WorkloadVerifier {
     pub fn new(workload: TrustedWorkload) -> Self {
-        let http_client = reqwest::Client::builder()
+        let http_client = crate::http_client_builder()
             .timeout(Duration::from_secs(10))
             .build()
-            .unwrap_or_default();
+            .expect("a client with a preconfigured TLS backend builds");
         Self::with_client(workload, http_client)
     }
 
