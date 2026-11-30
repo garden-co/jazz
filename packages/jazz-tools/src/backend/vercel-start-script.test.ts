@@ -18,11 +18,15 @@ import {
   DOWNLOAD_CORE,
   claimRecycleScript,
   coreStateScript,
+  forwarderStartScript,
+  installForwarderScript,
   newerVersion,
   releaseRecycleScript,
   startScript,
 } from "./vercel-store.js";
 import { VERSION_ORDER } from "./fixtures/version-order.js";
+import { fencedTrust } from "./vercel-handover.js";
+import { RETIRED_VERSION, stopCoreScript } from "./vercel-handover.js";
 import { closedLoopbackPort } from "./fixtures/ports.js";
 
 // The start script's own version order, run in bash: it decides which core
@@ -132,8 +136,12 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
       join(root, "fakebin/node"),
       [
         "#!/bin/bash",
-        // A "flaky" URL fails like a network error; any other like a 404.
+        // Tarballs this test serves; a "flaky" URL fails like a network
+        // error; any other like a 404.
+        `if [[ "$2" == *fetch* ]] && [[ "$3" == *serve/* ]]; then cat "${join(root, "serve")}/\${3##*serve/}"; exit 0; fi`,
         'if [[ "$2" == *fetch* ]]; then [[ "$3" == *flaky* ]] && printf transient > "$4"; exit 1; fi',
+        // The forward check (FORWARD_CHECK): these fake cores forward when they say so.
+        'if [[ "$2" == *forwardSupported* ]]; then grep -q forward "$3" || { echo "forwardSupported() is 0" >&2; exit 3; }; exit 0; fi',
         "trap 'exit 0' TERM",
         'version=$(basename "$3" .node); version=${version#jazz-napi-}',
         `echo "$version $4 \${S3_BUCKET_NAME:-} $5" >> ${join(root, "servers.log")}`,
@@ -345,6 +353,252 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     expect(await start("1.0.0")).toBe("running");
     expect(read("tmp/jazz-2.0.0.error")).toMatch(/^\S+ permanent:/);
     expect(read("tmp/jazz-1.0.0.error")).toBeUndefined();
+  });
+
+  it("never runs a core on a Drive whose core was handed over", async () => {
+    installFake("1.0.0");
+    writeFileSync(
+      join(root, "data/moved"),
+      '{"format":1,"successor":"jazz-prj-x-production-g1"}\n',
+    );
+    expect(await start("1.0.0")).toBe(1);
+    expect(read("tmp/jazz-1.0.0.error")).toMatch(
+      /^\S+ moved: this core moved to jazz-prj-x-production-g1$/,
+    );
+    expect(read("servers.log")).toBeUndefined();
+  });
+
+  it("runs no core while a handover fences its Drive, and runs one again once it's gone", async () => {
+    installFake("1.0.0");
+    writeFileSync(join(root, "data/handover-fence"), '{"attempt":"a","since":1}');
+    expect(await start("1.0.0")).toBe(1);
+    expect(read("tmp/jazz-1.0.0.error")).toMatch(
+      /^\S+ transient: this core is being handed over \(\{"attempt":"a","since":1\}\)$/,
+    );
+    expect(read("servers.log")).toBeUndefined();
+    rmSync(join(root, "data/handover-fence"));
+    expect(await start("1.0.0")).toBe("running");
+  });
+
+  it("stops the running core for a handover's cutover", async () => {
+    installFake("1.0.0");
+    expect(await start("1.0.0")).toBe("running");
+    const running = read("tmp/jazz.pid");
+    const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
+    expect(stopped.status).toBe(0);
+    // Exited (this test's process reaps it later, so it may linger as a zombie).
+    const state = existsSync(`/proc/${running}/stat`)
+      ? readFileSync(`/proc/${running}/stat`, "utf8").split(" ")[2]
+      : "gone";
+    expect(["Z", "gone"]).toContain(state);
+    // With nothing running, it has nothing to do.
+    expect(spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]).status).toBe(0);
+  });
+
+  it("stops a core whose start was already under way when the handover fenced the Drive", async () => {
+    installFake("1.0.0");
+    // A start that passed its fence check holds the start lock, and only
+    // launches its core a moment later.
+    const lateStart = spawn(
+      "bash",
+      [
+        "-c",
+        `exec 9>"$R/tmp/jazz.lock"; flock 9; sleep 0.5; echo $$ > "$R/tmp/jazz.pid"; exec 9>&-; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'`,
+      ],
+      { env: { ...process.env, R: root }, stdio: "ignore" },
+    );
+    children.push(lateStart);
+    await new Promise((r) => setTimeout(r, 100));
+    writeFileSync(join(root, "data/handover-fence"), '{"attempt":"a","since":1}');
+    // The cutover's stop waits for that start, then stops its core.
+    const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
+    expect(stopped.status).toBe(0);
+    await new Promise((r) => setTimeout(r, 300));
+    const state = existsSync(`/proc/${lateStart.pid}/stat`)
+      ? readFileSync(`/proc/${lateStart.pid}/stat`, "utf8").split(" ")[2]
+      : "gone";
+    expect(["Z", "gone"]).toContain(state);
+  });
+
+  it("stops a start that hasn't yet exec'd its core when the cutover stops the core", async () => {
+    installFake("1.0.0");
+    // A start script past its lock and pid file, still bash for a moment.
+    const script = join(root, "tmp/jazz-start-late.sh");
+    writeFileSync(
+      script,
+      `echo $$ > "$R/tmp/jazz.pid"; sleep 1; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'\n`,
+    );
+    const late = spawn("bash", [script], { env: { ...process.env, R: root }, stdio: "ignore" });
+    children.push(late);
+    await new Promise((r) => setTimeout(r, 200));
+    const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
+    expect(stopped.status).toBe(0);
+    await new Promise((r) => setTimeout(r, 300));
+    const state = existsSync(`/proc/${late.pid}/stat`)
+      ? readFileSync(`/proc/${late.pid}/stat`, "utf8").split(" ")[2]
+      : "gone";
+    expect(["Z", "gone"]).toContain(state);
+  });
+
+  it("runs no core on a retired Drive, whatever version starts it and even without its trust", async () => {
+    installFake("1.0.0");
+    // What a retired source keeps: the retired version, no addon for it.
+    // Earlier versions' errors suggest deleting the trust file to re-pin.
+    writeFileSync(join(root, "data/version"), `${RETIRED_VERSION}\n`);
+    expect(await start("1.0.0")).toBe(1);
+    expect(read("tmp/jazz-1.0.0.error")).toMatch(
+      /^\S+ permanent: 9999\.0\.0-handed-over owns this Drive but its core is missing/,
+    );
+    expect(read("servers.log")).toBeUndefined();
+  });
+
+  /** A core tarball this test serves at http://test/serve/<name>, holding `addon`. */
+  function serveCore(name: string, addon: string) {
+    const dir = join(root, "serve-build", name);
+    mkdirSync(join(dir, "package"), { recursive: true });
+    writeFileSync(join(dir, "package/jazz-napi.linux-x64-gnu.node"), addon);
+    mkdirSync(join(root, "serve"), { recursive: true });
+    spawnSync("tar", ["czf", join(root, "serve", name), "-C", dir, "package"]);
+    return `http://test/serve/${name}`;
+  }
+  const installForwarder = (version: string, url: string, activate = true) =>
+    spawnSync("bash", ["-c", installForwarderScript(version, url, root, activate)], {
+      env: { ...process.env, PATH: `${join(root, "fakebin")}:${process.env.PATH}` },
+    });
+
+  /** jazz-tools 2.0.0-beta.6's own start script, as released (a fixture). */
+  async function startReleasedBeta6() {
+    const script = readFileSync(
+      join(import.meta.dirname, "fixtures/vercel-start-script-2.0.0-beta.6.sh"),
+      "utf8",
+    )
+      .replaceAll("@@VERSION@@", "2.0.0-beta.6")
+      .replaceAll("@@TARBALL_URL@@", "http://127.0.0.1:9/none.tgz")
+      .replaceAll("@@ISSUER@@", trust.issuer)
+      .replaceAll("@@AUDIENCE@@", trust.audience)
+      .replaceAll("@@SUBJECT@@", trust.subject)
+      .replaceAll("@@ROOT@@", root);
+    const path = join(root, `start-${Math.random()}.sh`);
+    writeFileSync(path, script);
+    const child = spawn("bash", [path], {
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
+      env: { ...process.env, PATH: `${join(root, "fakebin")}:${process.env.PATH}` },
+    });
+    child.stderr!.on("data", (chunk) => (stderr += chunk));
+    children.push(child);
+    const exited = new Promise<number>((resolve) =>
+      child.on("exit", (code) => resolve(code ?? -1)),
+    );
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const done = await Promise.race([exited, new Promise((r) => setTimeout(r, 50, "wait"))]);
+      if (done !== "wait") return done as number;
+      if (read("tmp/jazz.pid") === String(child.pid) && read("servers.log")) return "running";
+      if (Date.now() > deadline) throw new Error("start neither exited nor ran a server");
+    }
+  }
+
+  /** A first Sandbox's Drive right after its handover: moved, fenced, unstartable. */
+  function retiredBase() {
+    // The core it ran: beta.6's, which can't forward.
+    installFake("2.0.0-beta.6");
+    writeFileSync(join(root, "data/version"), `${RETIRED_VERSION}\n`);
+    writeFileSync(join(root, "data/trust"), `${fencedTrust("b-g1")}\n`);
+    writeFileSync(join(root, "data/moved"), '{"format":1,"successor":"b-g1","base":"b"}\n');
+    writeFileSync(join(root, "data/app-id"), "app\n");
+  }
+
+  it("installs a core that forwards under a version no release uses, and makes it the Drive's newest", () => {
+    retiredBase();
+    const done = installForwarder("2.0.0-beta.7", serveCore("forwarding.tgz", "addon forward"));
+    expect(done.status).toBe(0);
+    expect(read("data/version")).toBe("9999.0.0-forwarder-2.0.0-beta.7");
+    expect(read("data/bin/jazz-napi-9999.0.0-forwarder-2.0.0-beta.7.node")).toBe("addon forward");
+  });
+
+  it("never installs a core that can't forward, from a tarball or already on the Drive", () => {
+    retiredBase();
+    // An older coreTarballUrl (or a build of the same version string):
+    // the beta.6 core already on the Drive is no stand-in either.
+    const done = installForwarder("2.0.0-beta.6", serveCore("old-core.tgz", "addon"));
+    expect(done.status).toBe(3);
+    expect(done.stdout.toString()).toMatch(/can't forward .*the Drive stays fenced/);
+    expect(read("data/version")).toBe(RETIRED_VERSION);
+    expect(existsSync(join(root, "data/bin/jazz-napi-9999.0.0-forwarder-2.0.0-beta.6.node"))).toBe(
+      false,
+    );
+    // A failed download installs nothing either.
+    const failed = installForwarder("2.0.0-beta.7", "http://127.0.0.1:9/missing.tgz");
+    expect(failed.status).toBe(1);
+    expect(read("data/version")).toBe(RETIRED_VERSION);
+  });
+
+  it("released beta.6 start scripts run the forwarding core on a retired Drive, never the stale store's", async () => {
+    retiredBase();
+    expect(
+      installForwarder("2.0.0-beta.7", serveCore("forwarding.tgz", "addon forward")).status,
+    ).toBe(0);
+    // The handover gives the base its trust back once that core is in.
+    writeFileSync(join(root, "data/trust"), `${trust.issuer} ${trust.audience} ${trust.subject}\n`);
+    expect(await startReleasedBeta6()).toBe("running");
+    expect(servers().map((server) => server.version)).toEqual(["9999.0.0-forwarder-2.0.0-beta.7"]);
+  });
+
+  it("released beta.6 start scripts run no core on a retired Drive whose forwarder couldn't be installed", async () => {
+    retiredBase();
+    expect(installForwarder("2.0.0-beta.6", serveCore("old-core.tgz", "addon")).status).toBe(3);
+    // Fenced: the trust names no workload.
+    expect(await startReleasedBeta6()).toBe(1);
+    // And with the trust deleted, as beta.6's errors suggest: still nothing.
+    rmSync(join(root, "data/trust"));
+    expect(await startReleasedBeta6()).toBe(1);
+    expect(read("servers.log")).toBeUndefined();
+  });
+
+  it("installs the forwarding core ahead of the cutover without making it the Drive's core", () => {
+    retiredBase();
+    const url = serveCore("forwarding.tgz", "addon forward");
+    expect(installForwarder("2.0.0-beta.7", url, false).status).toBe(0);
+    expect(read("data/bin/jazz-napi-9999.0.0-forwarder-2.0.0-beta.7.node")).toBe("addon forward");
+    expect(read("data/version")).toBe(RETIRED_VERSION);
+    // At retirement it is checked again, then made the Drive's core.
+    rmSync(join(root, "serve/forwarding.tgz"));
+    expect(installForwarder("2.0.0-beta.7", url).status).toBe(0);
+    expect(read("data/version")).toBe("9999.0.0-forwarder-2.0.0-beta.7");
+  });
+
+  it("starts the forwarding core in a retired base right away, and nothing else", async () => {
+    retiredBase();
+    const run = () => {
+      const child = spawn("bash", ["-c", forwarderStartScript(trust, undefined, root)], {
+        stdio: "ignore",
+        env: { ...process.env, PATH: `${join(root, "fakebin")}:${process.env.PATH}` },
+      });
+      children.push(child);
+      return new Promise<number>((resolve) => child.on("exit", (code) => resolve(code ?? -1)));
+    };
+    // No forwarding core yet: it refuses (the retired version names none).
+    expect(await run()).toBe(1);
+    expect(read("servers.log")).toBeUndefined();
+    expect(
+      installForwarder("2.0.0-beta.7", serveCore("forwarding.tgz", "addon forward")).status,
+    ).toBe(0);
+    void run();
+    for (let i = 0; i < 100 && !read("servers.log"); i++)
+      await new Promise((r) => setTimeout(r, 50));
+    expect(servers().map((server) => server.version)).toEqual(["9999.0.0-forwarder-2.0.0-beta.7"]);
+  });
+
+  it("this version's start script never starts a core on a retired Drive: it follows the base", async () => {
+    retiredBase();
+    expect(
+      installForwarder("2.0.0-beta.7", serveCore("forwarding.tgz", "addon forward")).status,
+    ).toBe(0);
+    writeFileSync(join(root, "data/trust"), `${trust.issuer} ${trust.audience} ${trust.subject}\n`);
+    expect(await start("2.0.0-beta.7")).toBe(1);
+    expect(read("tmp/jazz-2.0.0-beta.7.error")).toMatch(/^\S+ moved: this core moved to b-g1$/);
+    expect(read("servers.log")).toBeUndefined();
   });
 
   it("says why it won't run an older core than the Drive's", async () => {
