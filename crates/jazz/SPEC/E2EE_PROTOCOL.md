@@ -2121,26 +2121,35 @@ applications and users never handle deliveries.
   for one. Applications should call it after adding members. A new member
   of a space no holder is looking at gets its key at the next session or
   reconnect of any holder, or when the app runs the pass.
-- **Opening the app.** The deliveries and member rows already in the
-  device's store when its watches open are not changes: an open acquires
-  only what arrives or changes after them, and a space a read waits for (a
-  report waiting for its key, or a read that left rows out) is served
-  before the other spaces. Once per session, from the start, a background
-  pass steps over every held space and every space a stored delivery to the
-  account names, one space at a time: it acquires the space when a stored
-  delivery is of a version the device does not hold, then runs the pass over
-  it (with the rest of this device's last rotation of it), even when that
-  acquisition failed. A step never holds the runtime: a read that is due,
-  an app call waiting for its turn or a connection notice stops a running
-  step and puts it back behind the others; background work never stops
-  background work. A step whose runs, from its first, last past 15 s has
-  failed. A space
-  is done only once its step succeeds: a step that failed offline waits for
-  the connection, one that failed online is tried again after 2 s, doubling
-  to 32 s (told `delivery-failed` once per space and reason), and neither
-  holds back the other spaces; a listing of the spaces that failed is tried
-  again the same way. The runtime asks its host to wake it at the earliest
-  time any of this work is due. The first connection of a session that
+- **Opening the app.** The deliveries and member rows a watch opens with
+  are not changes: an open acquires only what arrives or changes after
+  them, and a space a read waits for (a report waiting for its key, or a
+  read that left rows out) is served before the other spaces. An opening
+  that came coalesced with later changes (the reader fell more than its
+  backlog limit behind before reading it) is not a baseline: its rows are
+  changes. Once per session, from the start, a background pass steps over
+  every held space and every space a delivery to the account names, in the
+  local store or in the deliveries watch's opening, one space at a time; it
+  lists them once that opening was read (a browser tab's comes from its
+  worker later, and may hold deliveries made while the app was closed). A
+  step acquires the space when one of those deliveries is of a version the
+  device does not hold, then runs the pass over it (with the rest of this
+  device's last rotation of it), even when that acquisition failed. Reads
+  come first: a read that is due, app work, an app call waiting for its turn
+  or a connection notice stops a running step and puts it back behind the
+  others, and no step starts while a read is due; background work never
+  stops background work. Reads never starve the pass, though: once no step
+  has ended for 2 s, the next step gets its share and runs ahead of reads
+  and app work for up to 2 s (calls and connection notices still stop it),
+  so a read can wait up to that long behind it. A step that has run 15 s
+  in all, over its runs, has failed; time spent put back does not count.
+  A space is done only once its step succeeds: a step that failed offline
+  waits for the connection, one that failed online is tried again after
+  2 s, doubling to 32 s (told `delivery-failed` once per space and
+  reason), and neither holds back the other spaces; a listing of the
+  spaces that failed, and an opening of the key watch that failed (every
+  pass waits for the watch), are tried again the same way. The runtime
+  asks its host to wake it at the earliest time any of this work is due. The first connection of a session that
   started offline is not a reconnect: the steps waiting for it run. A
   connection that comes back after the session was online is a reconnect,
   and so is the first notice that the app is online when the session
