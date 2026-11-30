@@ -2605,6 +2605,7 @@ dependencies = [
  "futures-util",
  "jazz-app-support",
  "jazz-e2ee-client",
+ "jazz-native-transport",
  "jazz-server",
  "serde_json",
  "thiserror 2.0.18",
