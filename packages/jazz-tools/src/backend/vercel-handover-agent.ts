@@ -355,6 +355,7 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
     wal: { generation: null, sent: 0, frames: 0, checksum: null, fileBytes: 0, caughtUpAt: null },
     error: null,
   };
+  const started = Date.now();
   const save = () => { st.heartbeat = Date.now(); writeJsonAtomic(statusFile, st); };
   const fail = (message) => { st.state = "failed"; st.error = message; save(); fatal(message); };
   save();
@@ -503,8 +504,21 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
   save();
   log("copied " + st.mainBytes + " bytes of database; following the WAL");
 
-  // Until the backend asks for the cutover, having stopped the core.
-  while (!fs.existsSync(finalizeFile)) await new Promise((r) => setTimeout(r, 50));
+  // Until the backend asks for the cutover, having stopped the core. A
+  // handover whose backend went away (its function ended or was frozen)
+  // never asks: the read transaction this holds would keep the WAL from
+  // ever being checkpointed, so it gives up after a while.
+  const giveUpAt = started + Number(process.env.JAZZ_HANDOVER_MAX_MS || 40 * 60 * 1000);
+  while (!fs.existsSync(finalizeFile)) {
+    if (Date.now() > giveUpAt) {
+      following = false;
+      await follower;
+      db.exec("COMMIT");
+      db.close();
+      fail("no cutover came; releasing the store");
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
   st.state = "finalizing";
   save();
   following = false;

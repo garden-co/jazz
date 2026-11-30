@@ -63,17 +63,17 @@ export const LIVE_TAG = "jazz-live";
 export const GENERATION_TAG = "jazz-generation";
 
 /** A commit comes this soon after the fence, or the handover aborts. */
-export const FENCE_COMMIT_DEADLINE_MS = 60_000;
+export const FENCE_COMMIT_DEADLINE_MS = 30_000;
 /** Another instance clears a fence only once it is this old. */
-export const FENCE_STALE_MS = 180_000;
+export const FENCE_STALE_MS = 90_000;
 /** The commit's API call gives up after this long, well inside `FENCE_STALE_MS`. */
-const COMMIT_CALL_TIMEOUT_MS = 15_000;
+export const COMMIT_CALL_TIMEOUT_MS = 15_000;
 /**
  * Retiring touches the source (stop, delete) only while its fence is this
  * far from stale: what follows a check must finish before another instance
  * could take the fence over.
  */
-const RETIRE_MARGIN_MS = 60_000;
+const RETIRE_MARGIN_MS = 30_000;
 /** How long the copy may take before the handover gives up. */
 const COPY_DEADLINE_MS = 30 * 60_000;
 /** The source's agent writes its status every second; silence this long is failure. */
@@ -786,12 +786,19 @@ export async function clearStaleFence(
   /** The Sandbox the base's tags name as live; rejects when they can't be read. */
   live: () => Promise<string>,
   now: number = Date.now(),
+  /**
+   * Deletes the handover's successor (Sandbox and Drive) before the source
+   * is unfenced, so that a commit landing even later (its function frozen
+   * past every deadline) names a Sandbox that is gone, never a second core
+   * with an older copy. Rejects when it couldn't: then nothing is unfenced.
+   */
+  removeSuccessor?: (name: string) => Promise<void>,
 ): Promise<"none" | "fresh" | "unknown" | "unfenced" | "moved"> {
   const raw = (await sbx.readFileToBuffer({ path: FENCE_FILE }).catch(() => null))?.toString(
     "utf8",
   );
   if (raw === undefined) return "none";
-  let fence: { format?: unknown; since?: unknown } | undefined;
+  let fence: { format?: unknown; since?: unknown; successor?: unknown } | undefined;
   try {
     fence = JSON.parse(raw);
   } catch {
@@ -814,6 +821,20 @@ export async function clearStaleFence(
       args: ["-c", `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f ${FENCE_FILE}; exit 0`],
     });
     return "moved";
+  }
+  if (typeof fence.successor === "string" && fence.successor !== self) {
+    if (!removeSuccessor) return "unknown";
+    try {
+      await removeSuccessor(fence.successor);
+    } catch (error) {
+      console.warn(
+        `jazz: vercel(): not unfencing ${self}: its handover's successor ${fence.successor} couldn't be removed (${String(error)})`,
+      );
+      return "unknown";
+    }
+    // The tags may have changed while it was removed: read them again.
+    const again = await live().catch(() => undefined);
+    if (again !== self) return "unknown";
   }
   const before = await sbx.readFileToBuffer({ path: TRUST_BEFORE_FENCE_FILE }).catch(() => null);
   if (before) await sbx.writeFiles([{ path: TRUST_FILE, content: before }]);

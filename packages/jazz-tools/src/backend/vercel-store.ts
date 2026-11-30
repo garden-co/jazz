@@ -304,7 +304,7 @@ export const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
 /** A wake's log names this step when it followed a handover to another Sandbox. */
 const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
-const FENCE_CHECK_MS = 30_000;
+const FENCE_CHECK_MS = 10_000;
 /** After a handover that aborted, its session tries again this much later. */
 const HANDOVER_RETRY_MS = 10 * 60_000;
 
@@ -989,6 +989,24 @@ async function functionOidcToken(): Promise<string> {
 }
 
 /**
+ * Keep this function instance alive until `work` settles, through
+ * `waitUntil` from `@vercel/functions`, when it runs on Vercel. Says
+ * whether it could.
+ */
+async function keepFunctionAlive(work: Promise<unknown>): Promise<boolean> {
+  try {
+    const functions = (await backendNative().importPeer("@vercel/functions")) as {
+      waitUntil?: (promise: Promise<unknown>) => void;
+    };
+    if (typeof functions.waitUntil !== "function") return false;
+    functions.waitUntil(work.catch(() => {}));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A deployment only ever starts or reaches its own environment's core.
  * Custom environments run with VERCEL_ENV=preview and their own slug in
  * VERCEL_TARGET_ENV and in the token's subject.
@@ -1502,6 +1520,38 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
   const lookupLive = async (): Promise<string> =>
     liveName(coreBase, (await sdk.Sandbox.get({ name: coreBase, resume: false, ...creds })).tags);
 
+  /**
+   * Delete a successor generation a handover left uncommitted (its Sandbox,
+   * then its Drive once Vercel has detached it). Never the base.
+   */
+  const removeGeneration = async (generation: string) => {
+    if (generation === coreBase) throw new Error("never removes the base Sandbox");
+    const sbx = await sdk.Sandbox.get({ name: generation, resume: false, ...creds }).catch(
+      (error: unknown) => {
+        if (isNotFound(error)) return null;
+        throw error;
+      },
+    );
+    await sbx?.stop().catch(() => {});
+    await sbx?.delete?.();
+    for (let i = 0; ; i++) {
+      const drive = await sdk.Drive.get({ name: driveName(generation), ...creds }).catch(
+        (error: unknown) => {
+          if (isNotFound(error)) return null;
+          throw error;
+        },
+      );
+      if (!drive?.delete) return;
+      const refused = await drive.delete().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      if (refused === undefined) return;
+      if (i >= 30 || !/409|attached/i.test(String(refused))) throw refused;
+      await sleep(2_000);
+    }
+  };
+
   const resolveLive = async (): Promise<boolean> => {
     let baseSbx: SandboxHandle;
     try {
@@ -1804,9 +1854,14 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
             fenceCheckedAt = performance.now();
             // A fence whose handover can no longer commit: settle it by the
             // base's tags (see `clearStaleFence`).
-            const settled = await clearStaleFence(sbx, name, coreBase, lookupLive).catch(
-              () => "unknown",
-            );
+            const settled = await clearStaleFence(
+              sbx,
+              name,
+              coreBase,
+              lookupLive,
+              Date.now(),
+              removeGeneration,
+            ).catch(() => "unknown");
             if (settled === "moved") {
               steps.add("found a handover that committed but never retired its source");
               name = await lookupLive().catch(() => name);
@@ -1971,6 +2026,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
           const now = name === coreBase ? liveName(coreBase, running.tags) : name;
           if (now === name) {
             live.checkedAt = Date.now();
+            // A busy core whose session is old enough hands over, started
+            // here, in a request, so the function stays alive for it.
+            maybeRotate(running, "request");
             return live;
           }
           console.info(`jazz: vercel(): core ${coreBase} is served by Sandbox ${now}`);
@@ -2098,6 +2156,33 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
     }
   };
 
+  /**
+   * Start a handover of `sbx`'s core if its session is `rotateAfterMs`
+   * old. A handover must not be frozen half-way (Vercel freezes a function
+   * instance that has no request in flight, and a source fenced by a frozen
+   * handover stays down until the fence goes stale): it starts only from a
+   * request, under `waitUntil`, or from the keepalive while a socket's
+   * request is open.
+   */
+  /** The session this instance last tried to hand over, and when. */
+  let rotationTried: { session: number; at: number } | undefined;
+  const maybeRotate = (sbx: SandboxHandle, from: "request" | "socket") => {
+    if (rotateAfterMs <= 0 || rotating) return;
+    const session = sbx.currentSession().startedAt.getTime();
+    if (Date.now() - session < rotateAfterMs) return;
+    if (from === "socket" && sockets === 0) return;
+    // One try per session, then one every HANDOVER_RETRY_MS: an aborted
+    // handover, or one another instance claimed, isn't retried per request.
+    if (rotationTried?.session === session && Date.now() - rotationTried.at < HANDOVER_RETRY_MS) {
+      return;
+    }
+    rotationTried = { session, at: Date.now() };
+    rotating = rotate(sbx).finally(() => {
+      rotating = undefined;
+    });
+    if (from === "request") void keepFunctionAlive(rotating);
+  };
+
   // Keep the core awake while browsers are connected or requests are recent;
   // once quiet, its session timeout stops it. A busy core whose session is
   // `rotateAfterMs` old hands over to a fresh Sandbox.
@@ -2113,15 +2198,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       .then((sbx) => {
         if (sbx.status !== "running") return;
         const session = sbx.currentSession();
-        if (
-          rotateAfterMs > 0 &&
-          !rotating &&
-          Date.now() - session.startedAt.getTime() >= rotateAfterMs
-        ) {
-          rotating = rotate(sbx).finally(() => {
-            rotating = undefined;
-          });
-        }
+        maybeRotate(sbx, "socket");
         const left = session.startedAt.getTime() + session.timeout - Date.now();
         if (left < idleMs - KEEPALIVE_MS) return session.extendTimeout(idleMs - left);
       })

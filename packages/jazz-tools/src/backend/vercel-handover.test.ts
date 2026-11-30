@@ -5,6 +5,7 @@
 // vercel-handover-agent.test.ts.)
 import { describe, expect, it } from "vitest";
 import {
+  COMMIT_CALL_TIMEOUT_MS,
   FENCE_COMMIT_DEADLINE_MS,
   FENCE_FILE,
   FENCE_STALE_MS,
@@ -522,7 +523,7 @@ describe("vercel() handover", () => {
         // Time runs normally until the fence, then jumps past the deadline.
         now: () => (fenced ? now + FENCE_COMMIT_DEADLINE_MS + 1 : now++),
       });
-      expect(error!.message).toMatch(/past the 60000 ms commit deadline|did not answer/);
+      expect(error!.message).toMatch(/past the 30000 ms commit deadline|did not answer/);
       expect(vercel.boxes.get(BASE)!.tags).toEqual({});
     } finally {
       vercel.restore();
@@ -853,7 +854,16 @@ describe("vercel() handover fence recovery", () => {
 
   it("clears a stale fence whose handover never committed, and gives the core its trust back", async () => {
     const { sbx, map } = fenced();
-    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale)).toBe("unfenced");
+    const removed: string[] = [];
+    const remove = async (name: string) => {
+      removed.push(name);
+    };
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale, remove)).toBe(
+      "unfenced",
+    );
+    // Its successor went first: a commit landing even later names a Sandbox
+    // that is gone, never a second core.
+    expect(removed).toEqual([`${BASE}-g1`]);
     expect(map.has(FENCE_FILE)).toBe(false);
     expect(map.get("/data/trust")?.toString()).toBe(TRUST);
   });
@@ -896,13 +906,31 @@ describe("vercel() handover fence recovery", () => {
     }
   });
 
+  it("never unfences a source whose handover's successor couldn't be removed", async () => {
+    const { sbx, map } = fenced();
+    const failing = async () => {
+      throw new Error("Status code 500 is not ok");
+    };
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale, failing)).toBe(
+      "unknown",
+    );
+    expect(map.has(FENCE_FILE)).toBe(true);
+    // Nor without a way to remove it.
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale)).toBe("unknown");
+    expect(map.has(FENCE_FILE)).toBe(true);
+  });
+
   it("finds nothing to settle without a fence", async () => {
     const { sbx } = sandbox({});
     expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE)).toBe("none");
   });
 
-  it("outlives any handover that could still commit", () => {
-    expect(FENCE_STALE_MS).toBeGreaterThan(2 * FENCE_COMMIT_DEADLINE_MS);
+  it("outlives any handover that could still commit, with a wide margin", () => {
+    // A commit is sent before the deadline and gives up after the call's
+    // timeout; a stale fence comes well after both.
+    expect(
+      FENCE_STALE_MS - (FENCE_COMMIT_DEADLINE_MS + COMMIT_CALL_TIMEOUT_MS),
+    ).toBeGreaterThanOrEqual(45_000);
   });
 });
 

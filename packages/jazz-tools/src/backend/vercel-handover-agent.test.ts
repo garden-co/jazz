@@ -418,6 +418,31 @@ describe("vercel() handover agent", () => {
     expect(readFileSync(join(successor, "store", "blob-store"), "utf8")).toBe("vercel-blob:def\n");
   }, 60_000);
 
+  it("releases the store when no cutover comes", async () => {
+    const source = sourceDataDir(10);
+    const successor = tempDir();
+    const port = await freePort();
+    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
+    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const status = join(source, "status.json");
+    const sender = startNode(
+      HANDOVER_AGENT,
+      ["send", source, `http://127.0.0.1:${port}`, status, join(source, "finalize")],
+      { JAZZ_HANDOVER_MAX_MS: "1500" },
+    );
+    expect(await sender.exited).toBe(2);
+    expect(readJson(status)).toMatchObject({
+      state: "failed",
+      error: "no cutover came; releasing the store",
+    });
+    // Its read transaction is gone: a checkpoint can truncate the WAL again.
+    const db = new DatabaseSync(join(source, "store", "jazz.sqlite"));
+    db.exec("INSERT INTO rows(k, v) VALUES (randomblob(16), randomblob(10))");
+    const [busy] = Object.values(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as object);
+    db.close();
+    expect(busy).toBe(0);
+  }, 30_000);
+
   it("refuses to hand over a store holding files it doesn't copy", async () => {
     const source = sourceDataDir(10);
     writeFileSync(join(source, "store", "extra.bin"), "x");

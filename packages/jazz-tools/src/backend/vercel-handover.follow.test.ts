@@ -6,7 +6,13 @@
 import { createServer, type Server } from "node:http";
 import { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { FENCE_FILE, GENERATION_TAG, LIVE_TAG, MOVED_FILE } from "./vercel-handover.js";
+import {
+  FENCE_FILE,
+  FENCE_STALE_MS,
+  GENERATION_TAG,
+  LIVE_TAG,
+  MOVED_FILE,
+} from "./vercel-handover.js";
 import {
   DEFAULT_ROTATE_AFTER_MS,
   formatDuration,
@@ -80,6 +86,19 @@ function fakeSdk(boxes: Map<string, Box>): SandboxSdk {
         touch(`run ${args[2] ?? args.join(" ").slice(0, 40)}`);
         if (args[2] === "jazz-core-state") {
           return { exitCode: 0, stdout: async () => (b.port.up ? "listening 1\n" : "down\n") };
+        }
+        const command = args.join(" ");
+        // As the scripts do: removing files, and a start that runs a core
+        // only on a Drive no handover holds.
+        if (command.includes("rm -f")) {
+          for (const word of command.split(/[\s;]+/)) b.files.delete(word);
+        }
+        if (
+          command.includes("jazz-start-") &&
+          !b.files.has(FENCE_FILE) &&
+          !b.files.has(MOVED_FILE)
+        ) {
+          b.port.up = true;
         }
         return { exitCode: 0, stdout: async () => "" };
       },
@@ -316,6 +335,48 @@ describe("vercel() store following a handover", () => {
       await core.close();
     }
   }, 30_000);
+
+  it("brings a source back once a frozen handover's fence goes stale, removing its successor first", async () => {
+    // A handover fenced the base and stopped its core, created g1, and its
+    // function was frozen: no commit, no abort. The fence is almost stale.
+    const base = await box({
+      "/data/trust.before-handover": `${TRUST}\n`,
+      "/data/trust": "handed-over:1 frozen",
+    });
+    const g1 = await box();
+    base.files.set(
+      FENCE_FILE,
+      Buffer.from(
+        JSON.stringify({
+          format: 1,
+          attempt: "a",
+          successor: G1,
+          since: Date.now() - FENCE_STALE_MS + 3_000,
+        }),
+      ),
+    );
+    const boxes = new Map([
+      [BASE, base],
+      [G1, g1],
+    ]);
+    base.port.up = false;
+    const t0 = performance.now();
+    // Opening the store waits it out: the core isn't up until the fence is
+    // settled.
+    const { core, reached } = await open(boxes);
+    try {
+      // Back within the fence's staleness and one check (10 s), not minutes.
+      expect(performance.now() - t0).toBeLessThan(25_000);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      expect(reached.at(-1)).toBe(base.port.url);
+      expect(base.files.has(FENCE_FILE)).toBe(false);
+      expect(base.files.get("/data/trust")?.toString()).toBe(`${TRUST}\n`);
+      // Its uncommitted successor is gone: a late commit can't revive it.
+      expect(g1.status).toBe("stopped");
+    } finally {
+      await core.close();
+    }
+  }, 60_000);
 
   // A busy core whose session is older than the default (20 h), kept busy
   // through the keepalive's first ticks (every 30 s): what it attempts.
