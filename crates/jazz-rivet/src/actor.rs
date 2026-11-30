@@ -217,6 +217,7 @@ impl JazzActor {
         let prepared = ServerBuilder::new(app_id)
             .with_auth_config(self.auth.clone())
             .with_storage(StorageBackend::Managed(storage))
+            .with_store_stack(crate::storage::DB_THREAD_STACK)
             .with_blob_store(blobs)
             .prepare_storage()
             .await

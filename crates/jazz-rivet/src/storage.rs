@@ -20,6 +20,13 @@ pub struct Connection {
     stop: Arc<dyn Fn(String) + Send + Sync>,
 }
 
+/// The stack of the thread that polls an actor's `Db`. That thread polls the
+/// whole `Db` future and, through [`Connection`], Rivet's SQLite futures. In
+/// debug builds the `Db`'s sync path alone takes about 1.75 MiB, and the
+/// storage test about 2.1 MiB in all, more than a default 2 MiB thread
+/// (release builds: about 220 KiB). Only touched pages are committed.
+pub const DB_THREAD_STACK: usize = 8 * 1024 * 1024;
+
 fn error(cause: impl std::fmt::Display) -> SqlError {
     backend_error(1, cause.to_string())
 }

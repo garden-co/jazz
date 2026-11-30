@@ -102,6 +102,7 @@ pub struct ServerBuilder {
     heap_profiler: Option<HeapProfileDump>,
     max_websocket_connections: usize,
     max_websocket_connections_per_user: usize,
+    store_stack: Option<usize>,
 }
 
 impl ServerBuilder {
@@ -120,6 +121,7 @@ impl ServerBuilder {
             max_websocket_connections: crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS,
             max_websocket_connections_per_user:
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
+            store_stack: None,
         }
     }
 
@@ -150,6 +152,15 @@ impl ServerBuilder {
 
     pub fn with_storage(mut self, backend: StorageBackend) -> Self {
         self.storage_backend = backend;
+        self
+    }
+
+    /// Give the store thread, which polls the `Db`, a stack of `bytes`
+    /// instead of Rust's default for spawned threads. For a
+    /// [`StorageBackend::Managed`] backend whose own futures deepen the
+    /// `Db`'s (see [`StorageConfig::with_store_stack`]).
+    pub fn with_store_stack(mut self, bytes: usize) -> Self {
+        self.store_stack = Some(bytes);
         self
     }
 
@@ -428,6 +439,10 @@ impl ServerBuilder {
                 blob_dir: None,
                 record: None,
             },
+        };
+        let base = match self.store_stack {
+            Some(bytes) => base.with_store_stack(bytes),
+            None => base,
         };
         blobs.open_on(base, &owner, plan)
     }

@@ -136,7 +136,19 @@ impl Actor for TestActor {
         let connection = Connection::new(ctx.sql().clone(), runtime.clone(), move |reason| {
             let _ = ctx.stop_with_error(reason);
         });
-        tokio::task::spawn_blocking(move || runtime.block_on(exercise(connection))).await?;
+        // As in production, the Db runs on a thread with an explicit stack:
+        // tokio's blocking threads are 2 MiB whatever RUST_MIN_STACK says.
+        let (done, finished) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("jazz-rivet-test-db".into())
+            .stack_size(super::DB_THREAD_STACK)
+            .spawn(move || {
+                runtime.block_on(exercise(connection));
+                let _ = done.send(());
+            })?;
+        finished
+            .await
+            .map_err(|_| rivetkit::prelude::anyhow!("the Db thread panicked"))?;
         Response::from_parts(200, Default::default(), vec![])
     }
 }

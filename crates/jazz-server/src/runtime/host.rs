@@ -448,8 +448,11 @@ impl AppStore {
         let ticks = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let thread_tick_count = Arc::clone(&ticks);
-        let join = thread::Builder::new()
-            .name("jazz-server-store".to_owned())
+        let mut thread = thread::Builder::new().name("jazz-server-store".to_owned());
+        if let Some(bytes) = storage.store_stack {
+            thread = thread.stack_size(bytes);
+        }
+        let join = thread
             .spawn(move || {
                 let file = match thread_source.open() {
                     Ok(file) => {

@@ -91,6 +91,8 @@ impl Eq for ManagedStore {}
 pub struct StorageConfig {
     source: SqliteSource,
     blobs: Blobs,
+    /// The store thread's stack, if not Rust's default for spawned threads.
+    store_stack: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,6 +143,7 @@ impl StorageConfig {
         Self {
             source: SqliteSource::InMemory,
             blobs: Blobs::InFile,
+            store_stack: None,
         }
     }
 
@@ -148,6 +151,7 @@ impl StorageConfig {
         Self {
             source: SqliteSource::Managed(store),
             blobs: Blobs::InFile,
+            store_stack: None,
         }
     }
 
@@ -156,6 +160,7 @@ impl StorageConfig {
         Self {
             source: SqliteSource::File(path.into().join("jazz.sqlite")),
             blobs: Blobs::InFile,
+            store_stack: None,
         }
     }
 
@@ -171,6 +176,16 @@ impl StorageConfig {
         if !matches!(self.source, SqliteSource::InMemory) {
             self.blobs = blobs;
         }
+        self
+    }
+
+    /// The same store, its thread given a stack of `bytes`. The store thread
+    /// polls the whole `Db` future, and with it any [`ManagedStore`]
+    /// backend's futures, so a backend that bridges to another runtime
+    /// (Rivet's actor SQLite) sizes it explicitly instead of relying on the
+    /// default or on `RUST_MIN_STACK`.
+    pub fn with_store_stack(mut self, bytes: usize) -> Self {
+        self.store_stack = Some(bytes);
         self
     }
 }
