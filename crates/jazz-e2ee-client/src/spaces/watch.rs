@@ -341,6 +341,14 @@ impl E2eeClient {
     /// the deliveries addressed to it. Spaces join as
     /// [`E2eeClient::sync_spaces`] finds them.
     pub async fn watch_spaces(&self, db: &Db) -> Result<SpaceWatch, ClientError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.fail_watch_opens > 0 {
+                watch.fail_watch_opens -= 1;
+                return Err(crate::StoreError::Failed("watch failed for the test".into()).into());
+            }
+        }
         let account = account_id_cell(&self.shared.account_id)?;
         let mut own = Vec::new();
         for (table, column) in [

@@ -762,6 +762,9 @@ pub(crate) struct MemberWatch {
     /// Tests: the next sync fails before it serves anything.
     #[cfg(any(test, feature = "testing"))]
     pub fail_next_sync: bool,
+    /// Tests: how many of the next openings of the key watch fail.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_watch_opens: u32,
     /// Tests: how many of the next listings of the background pass's
     /// spaces fail.
     #[cfg(any(test, feature = "testing"))]

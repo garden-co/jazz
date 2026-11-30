@@ -849,6 +849,14 @@ impl E2eeClient {
             .map(|at| at.saturating_duration_since(now))
     }
 
+    /// Makes the next `count` openings of the key watch fail, as a failed
+    /// subscription would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_watch_opens_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_watch_opens = count;
+    }
+
     /// Makes the next [`E2eeClient::sync_spaces`] fail before it serves
     /// anything, as a failed read of the local store would.
     #[doc(hidden)]

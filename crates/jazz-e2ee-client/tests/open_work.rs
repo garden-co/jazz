@@ -2325,3 +2325,50 @@ fn a_step_waiting_put_back_does_not_use_up_its_bound() {
         session.close();
     });
 }
+
+/// Contract: a key watch whose opening failed is opened again after a
+/// wait the host is told, with nothing else waking the runtime, and the
+/// session's background pass then runs: the member whose adder died is
+/// served.
+///
+/// ```text
+/// bob ──start: watch ✗ (host told: wake within 2 s)──► wait ──► watch ✓
+///     ──background pass──► carol served
+/// ```
+#[test]
+fn a_failed_watch_opening_is_retried_and_the_background_pass_runs() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = carol_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[1]);
+        let session = bob.open_quiet(&server);
+        let told = Rc::new(std::cell::RefCell::new(Vec::new()));
+        session.bridge.set_store_wake(Some(Box::new({
+            let told = told.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    told.borrow_mut().push(delay);
+                }
+            }
+        })));
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_watch_opens_for_test(1);
+        session.turn(&server, 50);
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 0);
+        let last = told.borrow().last().copied().flatten();
+        assert!(
+            last.is_some_and(|delay| delay <= std::time::Duration::from_secs(2)),
+            "the host was told {last:?}, not the watch's retry"
+        );
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.drive_until(&server, |_| {
+            deliveries_to(&server, spaces[1], &carol.id()) == 1
+        });
+        session.close();
+    });
+}

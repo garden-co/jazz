@@ -1462,6 +1462,10 @@ async fn main_loop(this: Rc<Encryption>) {
     // a wait, failures in a row and when.
     let mut background_retry: Option<(u32, web_time::Instant)> = None;
     let mut background: Option<BackgroundQueue> = None;
+    // A failed opening of the key watch: tried again after a wait, which
+    // the host is told, failures in a row and when. Every pass of the
+    // session, the background pass included, waits for the watch.
+    let mut watch_retry: Option<(u32, web_time::Instant)> = None;
     let mut approval: Option<(String, _)> = None;
     let mut noticed = false;
     let mut retry_challenge_at = None;
@@ -1723,10 +1727,20 @@ async fn main_loop(this: Rc<Encryption>) {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         if this.status.get() == Some(AccountStatus::Active) {
-            if spaces.is_none() {
+            if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
                 match Box::pin(client.watch_spaces(&db)).await {
-                    Ok(watch) => spaces = Some(watch),
-                    Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
+                    Ok(watch) => {
+                        spaces = Some(watch);
+                        watch_retry = None;
+                    }
+                    Err(error) => {
+                        *this.last_error.borrow_mut() = Some(describe(error));
+                        let failures = watch_retry.map_or(1, |(failures, _)| failures + 1);
+                        watch_retry = Some((
+                            failures,
+                            client.shared.now() + crate::spaces::retry_delay(failures),
+                        ));
+                    }
                 }
             }
             if spaces.is_none() {
@@ -1834,7 +1848,12 @@ async fn main_loop(this: Rc<Encryption>) {
                 // reads this turn put in back-off wake the host on time.
                 this.set_background_deadline(pending_deadline(
                     &client,
-                    [retry_at, retry_challenge_at, recheck_at],
+                    [
+                        retry_at,
+                        retry_challenge_at,
+                        recheck_at,
+                        watch_retry.map(|(_, at)| at),
+                    ],
                     background.as_ref(),
                     background_retry,
                 ));
@@ -1896,7 +1915,12 @@ async fn main_loop(this: Rc<Encryption>) {
                             this.set_background_deadline(Some(
                                 pending_deadline(
                                     &client,
-                                    [retry_at, retry_challenge_at, recheck_at],
+                                    [
+                                        retry_at,
+                                        retry_challenge_at,
+                                        recheck_at,
+                                        watch_retry.map(|(_, at)| at),
+                                    ],
                                     Some(queue),
                                     background_retry,
                                 )
@@ -1964,7 +1988,12 @@ async fn main_loop(this: Rc<Encryption>) {
         // So does the retry wait of a rotation's remaining deliveries.
         this.set_background_deadline(pending_deadline(
             &client,
-            [retry_at, retry_challenge_at, recheck_at],
+            [
+                retry_at,
+                retry_challenge_at,
+                recheck_at,
+                watch_retry.map(|(_, at)| at),
+            ],
             background.as_ref(),
             background_retry,
         ));
@@ -1986,12 +2015,13 @@ async fn main_loop(this: Rc<Encryption>) {
     }
 }
 
-/// The earliest time any pending work is due: the loop's own retries,
-/// a rotation's rest, a read in back-off, a background step's retry or a
-/// retry of the background listing. No kind of work hides another's.
+/// The earliest time any pending work is due: the loop's own retries (the
+/// key watch's opening among them), a rotation's rest, a read in back-off,
+/// a background step's retry or a retry of the background listing. No kind
+/// of work hides another's.
 fn pending_deadline(
     client: &E2eeClient,
-    loop_retries: [Option<web_time::Instant>; 3],
+    loop_retries: [Option<web_time::Instant>; 4],
     background: Option<&BackgroundQueue>,
     background_retry: Option<(u32, web_time::Instant)>,
 ) -> Option<web_time::Instant> {
