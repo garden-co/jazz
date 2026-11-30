@@ -2062,6 +2062,47 @@ blocks the creation of that space on this client for good, never a competing
 root. Rows of the member accounts' histories that cannot be decoded do not
 make the space incomplete; they only make that account's history invalid.
 
+**Resuming from a verified prefix.** A device may record how far it
+verified a space's chain (§6.2, held-chain record) and later check only
+what follows. The record names the root, the successors to a depth with
+their positions, the cut of the read and the signing mechanisms the
+reader routed. A later read resumes from it only if the reader routes the
+same signing mechanisms and the read's cut is not earlier. The read then
+holds every root of the address, the recorded last successor (read by
+ID), and the successors that name as `predecessor` the last version's
+epoch or the epoch of one already read, in the reader's transaction, so a
+successor another writer adds to the same version meanwhile conflicts with
+it (§0 item 5). It also holds the public histories of this device's
+account, of the creators of the roots ordered before the recorded root,
+and of the authors of the successors read other than the recorded ones.
+The recorded root must be there with the same row and position, every
+root ordered before it must still be invalid, and the recorded last
+successor must be there with the same row and position. The chain rule
+then runs from the last recorded version, unchanged; the result is the
+chain a full replay of the same rows gives. A device that is more than 16
+predecessor reads behind reads every successor instead, and then every
+recorded successor must be there with the same row and position. Rows the
+record covers and their authors' histories are not read again, so a server
+that changes successors strictly inside the recorded prefix, leaving its
+root and last successor in place, is not noticed by this device (§8). The
+key walk of acquiring may end at a key the device holds when the root and
+successors up to it are the chain's and the links behind it are of routed
+mechanisms; the keys obtained are the same.
+
+**Forks.** A read that does not hold the recorded prefix as verified is
+replayed in full, in the same transaction. If that chain does not start
+with the recorded prefix (another root, a recorded version with another
+row or position, or, when the read shows the device's account as a member
+at a cut no earlier than the record's, no version where the record has
+one), the device emits a `chain-fork` encryption event `{space, depth,
+heldEpochId, shownEpochId}` (`shownEpochId` null when nothing is shown at
+that depth), once per space, depth and shown version, and refuses the
+acquisition: nothing of the read is used, and the held keys and the record
+stay. A device stays on the chain it verified; only wiping its E2EE state
+(§6.4) lets it adopt another. A read at an earlier cut, a read by a
+non-member (which reads no chain rows, R13, R15) and a chain unresolved
+inside the prefix show less, not another chain: they are not forks.
+
 ### 3.4 Members and deliveries
 
 Keys move by delivery only, and nobody asks for them: every member's
@@ -2978,6 +3019,38 @@ still opens the cells this device wrote under it. The lineage records also
 give the runtime its epoch-to-space lookup, which tells a `stale-space` cell
 (§4.3) by its epoch.
 
+**Held-chain records.** Beside each held-key document, a device keeps one
+held-chain record per space root, in a document of its own
+(`chain-<rootId>`): how far it verified that space's chain (§3.3,
+"Resuming from a verified prefix"). It is signed like a floor record
+(§6.3a):
+
+```text
+{ format: "jazz-e2ee-held-chain-v1",
+  binding: { application: Dₐ(self), device: deviceId, keys: <device hash> },
+  rootId, depth: "<decimal>", prefix: <lineage prefix hash>,
+  positions: [ "<decimal>", … ], through: "<decimal>",
+  mechanisms: [ { id, version }, … ], signature: [..] }
+```
+
+`prefix` is the lineage prefix hash of the root and the first `depth`
+successors of the held lineage, `positions` the position of the root and
+of each of them, `through` the cut of the read they were verified in, and
+`mechanisms` the signing mechanisms the reader routed, by ID then version.
+The device writes it after an acquisition, rotation or delivery pass, as
+deep as the held lineage the chain shows, and only when deeper than the
+record it keeps. A record is used only if its binding is this device's,
+its signature verifies, the held lineage has root `rootId` and its first
+`depth` successors hash to `prefix`, and its positions strictly increase,
+one per version, none after `through`. A longer held lineage is fine: a
+runtime that does not write the record may have extended it. A record that
+fails is skipped and reported, and the next acquisition replays the chain
+in full and writes a new one. A record of another format is refused and
+never overwritten (§6.1). A byte fixture pins the encoding
+(`content/local.rs`, `content/fixtures/held-chain-v1.json`). The
+held-key document is unchanged, and a runtime that loads only held-key
+and floor documents never reads the record.
+
 ### 6.3 Binding
 
 All private records are bound to the application id, the environment and the
@@ -2993,7 +3066,9 @@ generation, canonical root of that generation and its device's keys, and
 current epoch with its position (§2.4, "Floors"), for the device's own account and for every
 account it replays (authors, delivery recipients). Spaces have no floor: a
 space's state comes from the server, which E2EE does not protect against
-(§8).
+(§8). A device does keep how far it verified each space's chain (§6.2,
+held-chain records), and refuses a later chain that does not start with it
+(§3.3, "Forks").
 
 Each floor is signed by the device like a lineage record (`B(format, …)`,
 format `jazz-e2ee-floor-v1`) and advances only forward, after a verification
@@ -3067,6 +3142,7 @@ flattened into a bare `refused`. The data-error codes are exactly
 `invalid-ciphertext`, `empty-cell`, `stale-space` and
 `encryption-failed`. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
+`chain-fork` (§3.3),
 `conflicting-account-key` and `unsupported-account-key` (§2.12) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
 `root-malformed`, `root-foreign-account`, `root-key-mismatch`,
 `root-device-keys-missing`, `root-signature-invalid`, `root-kind-mismatch`
@@ -3093,6 +3169,7 @@ state the device already verified.
 | Encryption failed           | `encryption-failed`                                                                                                                                                                              | Fail the write                                                                                      | Submit plaintext                                                                               |
 | Provider failure            | The mechanism's `CryptoFailure` (distinct from `InvalidCiphertext`, `InvalidInput`, `NoKeyForMechanism` and a `false` verification), and a writer's failure to read back output it just produced | Fail the operation loudly; preserve the error                                                       | Report it as key unavailable, corrupted ciphertext or an invalid proof; try the next candidate |
 | Unsupported capability      | `ledger-version`, `signing-mechanism`, `signing-version`, `account-key-envelope`                                                                                                                 | Leave the dependent state unresolved                                                                | Treat the record as invalid                                                                    |
+| Chain fork                  | `chain-fork`                                                                                                                                                                                     | Report once per space, depth and shown version; refuse; keep the held keys and the record           | Use the read, or adopt the shown chain without a wipe                                          |
 | Intrinsic contradiction     | `conflicting-roots`, `conflicting-device-keys`, `missing-root-key`, `missing-signer-key`                                                                                                         | Fail current replay; skip only a candidate decided at a fixed signed cutoff                         | Pick one of the conflicting rows                                                               |
 | Unknown publication outcome | Publication outcome `unknown`                                                                                                                                                                    | Reconcile the original operation by its record IDs                                                  | Resubmit blindly or replay a callback or source                                                |
 | Recovery failures           | `recovery-root-mismatch`, `recovery-delivery-missing`, `recovery-delivery-unusable`                                                                                                              | Only candidate failures permit trying another delivery                                              | Attach private material to the error                                                           |
@@ -3216,6 +3293,13 @@ Properties:
 
 Limits:
 
+- **A device checks only what follows the chain it verified.** Once a
+  device has verified a space's chain to a version, it reads and checks
+  only the rows after it (§3.3). A server that changes rows strictly
+  inside that prefix, keeping the root and the last verified successor,
+  is not noticed by this device, though a device verifying from scratch
+  sees the changed chain. A chain that does not start with the verified
+  prefix is reported (`chain-fork`) and refused.
 - **A bad sealing key record works until its signer is removed.** Senders
   cannot check derivation (§2.12), so while a non-derived record of an
   account is the first valid one, they keep sealing to it, and a correct

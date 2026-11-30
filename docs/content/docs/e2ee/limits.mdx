@@ -57,6 +57,14 @@ has the full list and the reasons.
   protects your stored data, not your app from the people who run it.
 - Extra conditions in a space table's read rule decide which members Jazz sends rows to. Every
   member still gets the keys and can decrypt any encrypted value of the space they get hold of.
+- Each device remembers the key history of a space that it has checked. Later it checks only
+  what was added since. If the server shows it a history that doesn't start with the one it
+  checked, the device reports `chain-fork` and won't fetch keys for that space until the server
+  shows the checked history again. It keeps the keys it has. Only wiping the device's encryption
+  data makes it accept a different history.
+- A device doesn't notice if the server changes the part of a space's key history it has already
+  checked, as long as the first and the latest entries it checked stay the same. A device that
+  checks the space for the first time sees the change.
 - The backend can't read or compute on encrypted columns. Do that on a client.
 - Your backend doesn't need keys to serve an encrypted app. It stores and relays the encrypted
   values as they are, whether it runs on Node or in a Cloudflare Worker. A backend client that

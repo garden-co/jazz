@@ -211,6 +211,9 @@ the removed member may hold. Listen for this with `onReport`:
 - `rotation-failed`: the key wasn't changed before a write. The next write tries again. After a
   permission refusal, this client stops trying for the session.
 - `delivery-failed`: Jazz couldn't deliver keys to the space's members. It tries again later.
+- `chain-fork`: the server showed this device a key history for the space that differs from the
+  one it checked before. The device keeps its keys and refuses the server's version. See
+  [Encryption limits](/docs/e2ee/limits#what-the-server-can-do).
 
 ## On the backend
 
