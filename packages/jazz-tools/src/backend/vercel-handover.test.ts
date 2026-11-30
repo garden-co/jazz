@@ -245,8 +245,8 @@ function fakeVercel(script: {
         clock += ms;
       },
     }).then(
-      (to) => ({ to }),
-      (error: unknown) => ({ error: error as Error }),
+      (to) => ({ to, error: undefined as Error | undefined }),
+      (error: unknown) => ({ to: undefined as string | undefined, error: error as Error }),
     );
     return { ...result, phases, started };
   };
@@ -654,7 +654,7 @@ describe("vercel() handover", () => {
 
 describe("vercel() handover fence recovery", () => {
   const sandbox = (files: Record<string, string>) => {
-    const map = new Map(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]));
+    const map = new Map<string, Buffer>(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]));
     return {
       map,
       sbx: {

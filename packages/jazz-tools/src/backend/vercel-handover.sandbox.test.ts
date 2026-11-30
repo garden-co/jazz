@@ -18,7 +18,15 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { GENERATION_TAG, LIVE_TAG, MOVED_FILE, generationName } from "./vercel-handover.js";
-import { driveName, openVercelCore, type SandboxSdk, type VercelCore } from "./vercel-store.js";
+import { createJazz, vercel } from "./index.js";
+import { app, permissions } from "./fixtures/vercel-store.js";
+import {
+  driveName,
+  openVercelCore,
+  type SandboxCommandResult,
+  type SandboxSdk,
+  type VercelCore,
+} from "./vercel-store.js";
 
 const env = process.env;
 const enabled = !!(
@@ -85,11 +93,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         for (const name of [generationName(base, 2), successor, base]) {
           const sbx = await sdk.Sandbox.get({ name, ...credentials }).catch(() => null);
           await sbx?.stop().catch(() => {});
-          await sbx?.delete().catch(() => {});
+          await sbx?.delete?.().catch(() => {});
           const drive = await sdk.Drive.get({ name: driveName(name), ...credentials }).catch(
             () => null,
           );
-          await drive?.delete().catch(() => {});
+          await drive?.delete?.().catch(() => {});
         }
       });
       let opened: VercelCore | undefined;
@@ -151,7 +159,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
             'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync("/data/store/jazz.sqlite", { readOnly: true }); console.log(db.prepare("SELECT count(*) AS n, coalesce(max(seq), 0) AS m FROM handover_e2e").get().n); console.log(db.prepare("PRAGMA quick_check").get().quick_check);',
           ],
         });
-        const [rows, check] = (await counted.stdout()).trim().split("\n");
+        const [rows, check] = (await (counted as SandboxCommandResult).stdout()).trim().split("\n");
         expect(check).toBe("ok");
 
         // The source: its core moved, and its writer's count of acknowledged commits.
@@ -169,6 +177,127 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         console.info = info;
         console.warn = warn;
         await opened?.close().catch(() => {});
+      }
+    },
+    15 * 60_000,
+  );
+
+  it(
+    "keeps jazz clients writing and reading through a handover",
+    async () => {
+      const sdk = (await import("@vercel/sandbox")) as unknown as SandboxSdk & {
+        Sandbox: { get(p: Record<string, unknown>): Promise<any> };
+        Drive: { get(p: Record<string, unknown>): Promise<any> };
+      };
+      const ns = `handover-jazz-${randomUUID().slice(0, 8)}`;
+      const base = `jazz-${credentials.projectId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${ns}`;
+      cleanup.push(async () => {
+        for (const name of [generationName(base, 2), generationName(base, 1), base]) {
+          const sbx = await sdk.Sandbox.get({ name, ...credentials }).catch(() => null);
+          await sbx?.stop().catch(() => {});
+          await sbx?.delete?.().catch(() => {});
+          for (let i = 0; i < 20; i++) {
+            const drive = await sdk.Drive.get({ name: driveName(name), ...credentials }).catch(
+              () => null,
+            );
+            if (
+              !drive ||
+              (await drive.delete?.().then(
+                () => true,
+                () => false,
+              ))
+            )
+              break;
+            await new Promise((r) => setTimeout(r, 3_000));
+          }
+        }
+      });
+      const store = (rotateAfterMs: number) =>
+        vercel({
+          namespace: ns,
+          region: "iad1",
+          vcpus: 2,
+          idleMs: 10 * 60_000,
+          rotateAfterMs,
+          credentials,
+          backendCredential: () => env.JAZZ_E2E_OIDC_TOKEN!,
+          sdk,
+        });
+      const lines: string[] = [];
+      const info = console.info;
+      const warn = console.warn;
+      const capture =
+        (to: (...a: unknown[]) => void) =>
+        (...args: unknown[]) => {
+          lines.push(`${new Date().toISOString()} ${args.map(String).join(" ")}`);
+          to(...args);
+        };
+      console.info = capture(info);
+      console.warn = capture(warn);
+      // The instance that hands over (at its keepalive's first tick), and
+      // another function instance that only follows.
+      const rotating = await createJazz({ app, permissions, store: store(1) }).ready();
+      const following = await createJazz({ app, permissions, store: store(0) }).ready();
+      try {
+        const acked: Array<{ at: number; id: string; by: string }> = [];
+        const failures: string[] = [];
+        let stop = false;
+        const writer = async (jazz: typeof rotating, by: string) => {
+          let n = 0;
+          while (!stop) {
+            try {
+              const row = await jazz.db
+                .insert(app.notes, { text: `${by}-${n++}` })
+                .wait({ tier: "global" });
+              acked.push({ at: Date.now(), id: row.id, by });
+            } catch (error) {
+              failures.push(`${new Date().toISOString()} ${by}: ${String(error)}`);
+              await new Promise((r) => setTimeout(r, 200));
+            }
+          }
+        };
+        const writers = [
+          writer(rotating, "a1"),
+          writer(rotating, "a2"),
+          writer(following, "b1"),
+          writer(following, "b2"),
+        ];
+        const deadline = Date.now() + 6 * 60_000;
+        let committedAt: number | undefined;
+        for (;;) {
+          const b = await sdk.Sandbox.get({ name: base, ...credentials });
+          if (b.tags?.[LIVE_TAG] === generationName(base, 1)) {
+            committedAt ??= Date.now();
+            // Keep writing for a while after the commit.
+            if (Date.now() - committedAt > 45_000) break;
+          }
+          if (Date.now() > deadline) throw new Error(`no handover committed:\n${lines.join("\n")}`);
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+        stop = true;
+        await Promise.all(writers);
+        // Every acknowledged write reads back, from either instance.
+        const rows = await following.db.all(app.notes, { tier: "remote" });
+        const ids = new Set(rows.map((row: { id: string }) => row.id));
+        const missing = acked.filter((a) => !ids.has(a.id));
+        // Writes resumed after the commit on both instances.
+        const after = (by: string) =>
+          acked.filter((a) => a.by.startsWith(by) && a.at > committedAt! + 5_000);
+        const sorted = acked.map((a) => a.at).sort((x, y) => x - y);
+        let gap = 0;
+        for (let i = 1; i < sorted.length; i++) gap = Math.max(gap, sorted[i]! - sorted[i - 1]!);
+        info(
+          `handover jazz e2e: ${acked.length} writes acknowledged, ${missing.length} missing, longest gap ${gap} ms, ${failures.length} failures\n${failures.slice(0, 20).join("\n")}\n${lines.filter((l) => l.includes("jazz:")).join("\n")}`,
+        );
+        expect(missing).toEqual([]);
+        expect(after("a").length).toBeGreaterThan(0);
+        expect(after("b").length).toBeGreaterThan(0);
+        expect(gap).toBeLessThan(15_000);
+      } finally {
+        console.info = info;
+        console.warn = warn;
+        await rotating.close().catch(() => {});
+        await following.close().catch(() => {});
       }
     },
     15 * 60_000,
