@@ -2207,7 +2207,7 @@ impl Store {
             if reset
                 && let Some(pinned) = &group.prepared.schema
                 && let Some(policies) = &pinned.policies_from
-                && let Some(governed) = self.regoverned(pinned.jazz.version_id(), policies)
+                && let Some(governed) = self.regoverned(pinned.version, policies)
             {
                 group.prepared.schema = Some(governed);
             }
