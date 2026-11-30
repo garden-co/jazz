@@ -8,22 +8,25 @@
 //! one table per tick: never by an open, and never inside a write, an
 //! admission or a deploy.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use jazz::account_registry::AccountId;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ExactWriteTarget, FileOptions, InsertOptions, ReadOpts,
-    WriteIdentity, block_on,
+    CatalogueSchema, Db, DbConfig, DbIdentity, ExactWriteTarget, FileOptions, InsertOptions,
+    ReadOpts, SyncMessage, Transport, TransportError, WriteIdentity, block_on, decode_message,
+    encode_frames,
 };
-use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid, SchemaVersionId};
 use jazz::protocol::BranchSelector;
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::public_schema::Schema as PublicSchema;
-use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder};
 
 use crate::common::{
     allow_all_policies, compile_schema, exists, outer_eq, read_and_allow_all_writes, session_eq,
@@ -430,17 +433,62 @@ fn a_deploy_or_admission_that_adds_a_creator_policy_leaves_its_index_to_a_tick()
     }
 }
 
+/// The policies of each schema version a replica received, by version, as
+/// they came off the wire.
+type Received = Rc<RefCell<BTreeMap<SchemaVersionId, Vec<TablePolicies>>>>;
+
+/// A replica's upstream link that passes every message through the wire
+/// encoding, as a real link does, and records what each catalogue version
+/// it receives carries.
+struct Recording {
+    inner: Box<dyn Transport>,
+    received: Received,
+}
+
+impl Transport for Recording {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        let message = self.inner.try_recv()?;
+        let frames = encode_frames(message).unwrap();
+        assert_eq!(frames.len(), 1);
+        let message = decode_message(&frames[0]).unwrap();
+        if let SyncMessage::Catalogue(catalogue) | SyncMessage::Welcome { catalogue, .. } = &message
+        {
+            for version in &catalogue.versions {
+                if let CatalogueSchema::Known(version) = &version.schema {
+                    let policies = version
+                        .schema
+                        .public_schema()
+                        .values()
+                        .map(|table| table.policies.clone())
+                        .collect();
+                    self.received.borrow_mut().insert(version.id, policies);
+                }
+            }
+        }
+        Some(message)
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.inner.features()
+    }
+}
+
 /// Sync carries schema versions without their policies (a version is
 /// structural; permissions travel only in deploys), so a replica that
 /// receives a version adding a creator policy gains no creator check from
-/// it and has no creator index work to start: its creator checks come from
-/// its own schema and from deploys applied to it, which mark the work
-/// (see above). Should sync ever carry policies, this fails, and mirroring
-/// must mark the creator work as an admission does.
+/// it, and mirroring it rightly marks no creator index work: the replica's
+/// creator checks come from its own schema and from deploys applied to it,
+/// which do (see above). This checks what arrives, so it fails if the
+/// authority ever sends policies, and then mirroring must mark the work as
+/// an admission does.
 ///
 /// ```
-/// replica (notes, no creator policy), reopened ──connect──► no work
-/// authority ──admit version (creator policy)──► replica mirrors it
+/// replica (notes, no creator policy) ──connect──► no work
+/// authority ──admit version (creator policy)──► version arrives without policies
 /// replica ──tick──► still no work, no index; reads unchanged
 /// ```
 #[test]
@@ -464,8 +512,12 @@ fn a_version_received_through_sync_brings_no_creator_policy() {
     let path = dir.path().join("store.sqlite");
     drop(open_at(compile_schema(&notes(false)), &path));
     let replica = open_at(compile_schema(&notes(false)), &path);
+    let received = Received::default();
     let (up, down) = jazz::db::duplex();
-    let _link = block_on(replica.connect_upstream(up));
+    let _link = block_on(replica.connect_upstream(Box::new(Recording {
+        inner: up,
+        received: received.clone(),
+    })));
     block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
     let all = replica.prepare_query(&Query::from("notes")).unwrap();
     let _sub = block_on(replica.subscribe(&all, ReadOpts::default())).unwrap();
@@ -495,6 +547,11 @@ fn a_version_received_through_sync_brings_no_creator_policy() {
     assert!(
         replica.governed_view(id).is_some(),
         "the replica mirrored the version"
+    );
+    assert_eq!(
+        received.borrow().get(&id),
+        Some(&vec![TablePolicies::default()]),
+        "the version arrived with policies"
     );
     assert_eq!(replica.creator_index_due_in_ms(), None);
     assert!(creator_indexes(&path).is_empty());
@@ -863,7 +920,10 @@ fn a_creator_index_that_cannot_be_built_holds_up_nothing() {
 /// against `session.user`, or another table's `EXISTS` into it, in any of
 /// its policies. A check on the row being written (an insert's
 /// `with_check`) reads no stored rows, so gets none. Nor does a creator
-/// check under `NOT` (`not_by_account`), which no read can seek. A table with
+/// check under `NOT` (`not_by_account`), which no read can seek; one beside
+/// it in an `AND` still does (`and_not`). (A `NOT EXISTS` is not supported
+/// in core schemas yet, so no creator check reaches another table under
+/// `NOT`.) A table with
 /// none pays no extra index entry per write.
 #[test]
 fn only_tables_checked_by_creator_get_the_creator_index() {
@@ -879,6 +939,12 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
         .table(body("deleted_by_owner").policies(allow_all_policies().with_delete(own())))
         .table(body("plain").policies(allow_all_policies()))
         .table(body("not_by_account").policies(read_and_allow_all_writes(PolicyExpr::not(own()))))
+        .table(
+            body("and_not").policies(read_and_allow_all_writes(PolicyExpr::And(vec![
+                own(),
+                PolicyExpr::not(own()),
+            ]))),
+        )
         .table(body("insert_checked").policies(allow_all_policies().with_insert(own())))
         .table(body("vetted").policies(allow_all_policies()))
         .table(
@@ -921,10 +987,11 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let db = open_at(compile_schema(&schema), &path);
-    tick_until_indexed(&db, 6);
+    tick_until_indexed(&db, 7);
     assert_eq!(
         creator_indexes(&path),
         [
+            "and_not",
             "by_account",
             "by_record",
             "deleted_by_owner",
