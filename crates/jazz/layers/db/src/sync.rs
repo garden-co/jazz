@@ -4095,6 +4095,44 @@ pub(crate) struct FollowMemo {
     by: HashMap<FollowKey, Rc<Vec<Image>>>,
 }
 
+/// Facts of a store's own tables that never change once committed: its
+/// namespace, each node's code in `_jazz_nodes`, and which of its lazily
+/// created tables exist. Read once and kept, so a request does not read
+/// them again: on a Durable Object each read is a statement through the
+/// host.
+///
+/// Learned inside an open transaction, a fact holds only while that
+/// transaction is not rolled back: all of them are forgotten as soon as
+/// the connection's rollback count ([`crate::values::rollbacks`]) moves.
+#[derive(Default)]
+pub(crate) struct StoreFacts {
+    rollbacks: u64,
+    namespace: Option<[u8; 16]>,
+    nodes: HashMap<[u8; 16], i64>,
+    tables: HashSet<String>,
+}
+
+/// Most node codes [`StoreFacts`] keeps; it starts over past this.
+const NODE_CODES_MAX: usize = 4096;
+
+impl StoreFacts {
+    /// `facts`, forgetting everything if `conn` rolled back since.
+    fn current<'a>(
+        facts: &'a RefCell<StoreFacts>,
+        conn: &Storage,
+    ) -> std::cell::RefMut<'a, StoreFacts> {
+        let mut facts = facts.borrow_mut();
+        let rollbacks = crate::values::rollbacks(conn);
+        if facts.rollbacks != rollbacks {
+            *facts = StoreFacts {
+                rollbacks,
+                ..Default::default()
+            };
+        }
+        facts
+    }
+}
+
 /// Where a connection stood: its `total_changes()` and how many times it
 /// rolled back ([`crate::values::rollbacks`]). While both are as they
 /// were, every row is as it was.
@@ -8107,6 +8145,12 @@ impl Store {
     }
 
     async fn has_table(&self, name: &str) -> Result<bool, Error> {
+        if StoreFacts::current(&self.facts, &self.conn)
+            .tables
+            .contains(name)
+        {
+            return Ok(true);
+        }
         let count: i64 = self
             .conn
             .cached_row(
@@ -8116,6 +8160,13 @@ impl Store {
             )
             .await
             .map_err(storage)?;
+        // These tables are created when first needed and never dropped:
+        // one that exists is kept. One that does not is asked again.
+        if count > 0 {
+            StoreFacts::current(&self.facts, &self.conn)
+                .tables
+                .insert(name.to_owned());
+        }
         Ok(count > 0)
     }
 
@@ -8146,6 +8197,9 @@ impl Store {
 
     /// The namespace `_jazz_meta` holds, without minting one.
     pub(super) async fn stored_namespace(&self) -> Result<Option<[u8; 16]>, Error> {
+        if let Some(namespace) = StoreFacts::current(&self.facts, &self.conn).namespace {
+            return Ok(Some(namespace));
+        }
         let stored = match self
             .conn
             .cached_row(
@@ -8163,6 +8217,10 @@ impl Store {
             Err(crate::storage::SqlError::QueryReturnedNoRows) => None,
             Err(error) => return Err(storage(error)),
         };
+        // A namespace once stored is never replaced: keep it.
+        if stored.is_some() {
+            StoreFacts::current(&self.facts, &self.conn).namespace = stored;
+        }
         Ok(stored)
     }
 
@@ -8173,6 +8231,7 @@ impl Store {
         )
         .await
         .map_err(storage)?;
+        StoreFacts::current(&self.facts, &self.conn).namespace = Some(namespace);
         Ok(())
     }
 
@@ -8444,20 +8503,34 @@ impl Store {
     }
 
     async fn node_code(&self, node: [u8; 16]) -> Result<i64, Error> {
+        if let Some(code) = StoreFacts::current(&self.facts, &self.conn)
+            .nodes
+            .get(&node)
+        {
+            return Ok(*code);
+        }
         self.exec(
             "INSERT OR IGNORE INTO _jazz_nodes (node) VALUES (?1)",
             [node.to_vec()],
         )
         .await
         .map_err(storage)?;
-        self.conn
+        let code: i64 = self
+            .conn
             .cached_row(
                 "SELECT n FROM _jazz_nodes WHERE node = ?1",
                 [node.to_vec()],
                 |r| r.get(0),
             )
             .await
-            .map_err(storage)
+            .map_err(storage)?;
+        // A node's code never changes once its row is committed.
+        let mut facts = StoreFacts::current(&self.facts, &self.conn);
+        if facts.nodes.len() >= NODE_CODES_MAX {
+            facts.nodes.clear();
+        }
+        facts.nodes.insert(node, code);
+        Ok(code)
     }
 
     /// Record the cross-shard part `commit` refused, as its decider's
@@ -8727,6 +8800,9 @@ impl Store {
             self.exec("DELETE FROM _jazz_nodes WHERE n = ?1", [code])
                 .await
                 .map_err(storage)?;
+            StoreFacts::current(&self.facts, &self.conn)
+                .nodes
+                .retain(|_, kept| *kept != code);
             if pruned_txs {
                 self.exec("DELETE FROM _jazz_pruned_txs WHERE n = ?1", [code])
                     .await
@@ -19619,5 +19695,64 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(block_on(store.stored_namespace()).unwrap(), Some([8; 16]));
+    }
+
+    /// Alice's store keeps each node's code in memory once it is
+    /// interned, and forgets one interned inside a savepoint that rolls
+    /// back: the code it held may go to another node, so a kept one would
+    /// name the wrong node.
+    ///
+    /// A unit test: node codes are internal to the store (no public call
+    /// shows them), and no public call rolls back right after interning
+    /// one, so this drives the store's own savepoint.
+    ///
+    /// ```text
+    /// savepoint: intern bob -> code c, roll back
+    /// intern carol -> may take c
+    /// intern bob   -> a code of its own, as `_jazz_nodes` says
+    /// ```
+    #[test]
+    fn a_rolled_back_savepoint_forgets_the_node_codes_it_interned() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use crate::storage::Scoped;
+        use jazz_model::model::public_schema::SchemaBuilder;
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let alice = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = alice.inner.as_ref();
+        let (bob, carol) = ([0xb0; 16], [0xca; 16]);
+        let stored = |node: [u8; 16]| -> Option<i64> {
+            block_on(store.conn.cached_row(
+                "SELECT n FROM _jazz_nodes WHERE node = ?1",
+                [node.to_vec()],
+                |r| r.get(0),
+            ))
+            .optional()
+            .unwrap()
+        };
+
+        block_on(store.conn.db_scope_then("node", async || {
+            let code = store.node_code(bob).await.unwrap();
+            assert_eq!(store.node_code(bob).await.unwrap(), code, "kept");
+            Scoped::Undo(())
+        }))
+        .unwrap();
+        assert_eq!(stored(bob), None, "the savepoint rolled bob's row back");
+
+        let carol_code = block_on(store.node_code(carol)).unwrap();
+        let bob_code = block_on(store.node_code(bob)).unwrap();
+        assert_ne!(bob_code, carol_code);
+        assert_eq!(stored(bob), Some(bob_code));
+        assert_eq!(stored(carol), Some(carol_code));
+        assert_eq!(block_on(store.node_code(bob)).unwrap(), bob_code);
     }
 }

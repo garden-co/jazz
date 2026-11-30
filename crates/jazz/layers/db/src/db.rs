@@ -2280,6 +2280,7 @@ impl Db {
                 closed: Default::default(),
                 conn,
                 follow_memo: Rc::default(),
+                facts: RefCell::default(),
                 wakes: Rc::default(),
                 held_acks: Default::default(),
                 ids: RefCell::new(
@@ -11483,6 +11484,10 @@ struct Store {
     /// followed key found, read once for every session following it
     /// (see `sync::FollowMemo`).
     follow_memo: Rc<RefCell<Option<sync::FollowMemo>>>,
+    /// What this store's own tables say and never changes once written
+    /// (see [`sync::StoreFacts`]): kept in memory instead of read per
+    /// request.
+    pub(crate) facts: RefCell<sync::StoreFacts>,
     /// Limits on local streaming uploads and on pushed nodes awaiting
     /// their commit.
     staging_policy: Cell<LargeValueStagingPolicy>,
