@@ -287,6 +287,15 @@ const UNREACHED_RECYCLE_COUNT = 2;
 // instead of each waking the Sandbox into the same failure.
 const START_FAILURE_HOLD_MS = 30_000;
 
+/** `ms` for a log line: "20 h", "90 s", "1.5 min". */
+export function formatDuration(ms: number): string {
+  const trim = (n: number) => String(Number(n.toFixed(1)));
+  if (ms >= 3_600_000) return `${trim(ms / 3_600_000)} h`;
+  if (ms >= 60_000) return `${trim(ms / 60_000)} min`;
+  if (ms >= 1000) return `${trim(ms / 1000)} s`;
+  return `${ms} ms`;
+}
+
 /**
  * A busy core hands over to a fresh Sandbox once its session is this old
  * (`rotateAfterMs`), before Vercel's 24-hour session limit.
@@ -2075,7 +2084,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
   logStoreOpened(`jazz: store vercel namespace ${JSON.stringify(namespace)} (core ${name})`);
   console.info(
     rotateAfterMs > 0
-      ? `jazz: vercel(): core ${coreBase} hands over to a fresh Sandbox once a busy session is ${Math.round(rotateAfterMs / 60_000)} min old (rotateAfterMs)`
+      ? `jazz: vercel(): core ${coreBase} hands over to a fresh Sandbox once a busy session is ${formatDuration(rotateAfterMs)} old (rotateAfterMs)`
       : `jazz: vercel(): core ${coreBase} never hands over (rotateAfterMs: 0)`,
   );
   // Clients in this process (the backend's own session) reach the core through

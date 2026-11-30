@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { FENCE_FILE, GENERATION_TAG, LIVE_TAG, MOVED_FILE } from "./vercel-handover.js";
 import {
   DEFAULT_ROTATE_AFTER_MS,
+  formatDuration,
   openVercelCore,
   type SandboxHandle,
   type SandboxSdk,
@@ -343,4 +344,11 @@ describe("vercel() store following a handover", () => {
   it("hands nothing over with rotateAfterMs: 0", async () => {
     expect(await busyOldCore({ rotateAfterMs: 0 })).toEqual([]);
   }, 60_000);
+
+  it("says when a core hands over in the unit that reads best", () => {
+    expect(formatDuration(DEFAULT_ROTATE_AFTER_MS)).toBe("20 h");
+    expect(formatDuration(90_000)).toBe("1.5 min");
+    expect(formatDuration(30_000)).toBe("30 s");
+    expect(formatDuration(1)).toBe("1 ms");
+  });
 });
