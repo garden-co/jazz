@@ -742,6 +742,7 @@ export function jazzCoreClass(wasm) {
       try {
         this.guard(() => core.tick());
       } catch {
+        if (this.current() === core) this.scheduleAlarm(core);
         return;
       }
       let needsIdleTick = false;
@@ -778,20 +779,25 @@ export function jazzCoreClass(wasm) {
         const delay = core.wantsTick() ? 0 : core.nextChunkPullTickMs();
         if (delay !== undefined) this.flushTimer = setTimeout(() => this.flush(), delay);
       }
-      // One alarm serves both: the idle tick while sockets are open, and
-      // work the core has due later (a retried creator index step), which
-      // wakes even an object with no socket. The earlier one is kept.
-      let wakeAt;
-      if (needsIdleTick) wakeAt = Date.now() + wasm.DurableObjectCore.idleTickMs();
-      const dueIn = this.current() === core ? this.guard(() => core.nextTickMs()) : undefined;
-      if (dueIn !== undefined && dueIn > 0) {
-        wakeAt = Math.min(wakeAt ?? Infinity, Date.now() + dueIn);
+      if (this.current() === core) {
+        this.scheduleAlarm(core, needsIdleTick);
+        this.pumpBucket(core);
       }
-      if (wakeAt !== undefined && (this.alarmAt === undefined || wakeAt < this.alarmAt)) {
-        this.alarmAt = wakeAt;
-        this.ctx.storage.setAlarm(wakeAt);
-      }
-      if (this.current() === core) this.pumpBucket(core);
+    }
+
+    scheduleAlarm(core, needsIdleTick = false) {
+      // One alarm serves the socket idle tick and delayed core work. A tick
+      // can move the core's deadline later, so replace the previous alarm.
+      const dueIn = this.guard(() => core.nextTickMs());
+      const delay = Math.min(
+        dueIn ?? Infinity,
+        needsIdleTick ? wasm.DurableObjectCore.idleTickMs() : Infinity,
+      );
+      const wakeAt = delay === Infinity ? undefined : Date.now() + delay;
+      if (wakeAt === this.alarmAt) return;
+      this.alarmAt = wakeAt;
+      if (wakeAt === undefined) this.ctx.storage.deleteAlarm();
+      else this.ctx.storage.setAlarm(wakeAt);
     }
 
     /**
@@ -803,6 +809,7 @@ export function jazzCoreClass(wasm) {
       const core = this.current();
       if (core === null) return;
       if (this.sockets.size > 0 || this.guard(() => core.wantsTick())) this.flush();
+      else this.scheduleAlarm(core);
     }
   };
 }
