@@ -74,6 +74,8 @@ thiserror = "2"
 reqwest = { optional = true, version = "0.13", default-features = false, features = [
   "form",
   "json",
+  # The forwarder's Vercel API calls (forward.rs).
+  "query",
   "stream",
   "rustls-no-provider",
 ] }

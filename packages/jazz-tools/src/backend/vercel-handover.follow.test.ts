@@ -184,6 +184,7 @@ async function open(
   const core = await openVercelCore({
     options: {
       namespace: "production",
+      blobs: "sqlite",
       region: "iad1",
       ...rotate,
       sdk: fakeSdk(boxes),

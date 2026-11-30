@@ -76,6 +76,7 @@ const jazz = await createJazz({
   permissions,
   store: vercel({
     namespace: config.namespace,
+    blobs: "sqlite",
     region: "iad1",
     vcpus: 2,
     idleMs: 600000,
@@ -208,6 +209,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         opened = await openVercelCore({
           options: {
             namespace,
+            blobs: "sqlite",
             region: "iad1",
             vcpus: 2,
             idleMs: 10 * 60_000,
@@ -333,6 +335,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
       const store = (rotateAfterMs: number) =>
         vercel({
           namespace: ns,
+          blobs: "sqlite",
           region: "iad1",
           vcpus: 2,
           idleMs: 10 * 60_000,
@@ -533,6 +536,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         current = await openVercelCore({
           options: {
             namespace: ns,
+            blobs: "sqlite",
             region: "iad1",
             vcpus: 2,
             idleMs: 10 * 60_000,
