@@ -13,6 +13,8 @@ import {
   HandoverAborted,
   LIVE_TAG,
   MOVED_FILE,
+  KEEP_AWAKE_MIN_LEFT_MS,
+  KEEP_AWAKE_STEP_MS,
   RETIRED_VERSION,
   clearStaleFence,
   type SuccessorRemoval,
@@ -40,6 +42,8 @@ interface FakeBox {
   core: boolean;
   deleted: boolean;
   startedAt: Date;
+  /** Its session's length so far (extensions add to it). */
+  timeout: number;
 }
 
 /**
@@ -81,6 +85,7 @@ function fakeVercel(script: {
       core: true,
       deleted: false,
       startedAt: new Date(clock),
+      timeout: 600_000,
     };
     boxes.set(name, b);
     return b;
@@ -97,8 +102,10 @@ function fakeVercel(script: {
     domain: (port) => `https://${b.name}-${port}.example`,
     currentSession: () => ({
       startedAt: b.startedAt,
-      timeout: 600_000,
-      extendTimeout: async () => {},
+      timeout: b.timeout,
+      extendTimeout: async (ms: number) => {
+        b.timeout += ms;
+      },
     }),
     async runCommand({ args, detached }) {
       const command = args.join(" ");
@@ -283,7 +290,16 @@ function fakeVercel(script: {
   const restore = () => {
     globalThis.fetch = realFetch;
   };
-  return { boxes, drives, calls, box, run, restore, tick: (ms: number) => (clock += ms) };
+  return {
+    boxes,
+    drives,
+    calls,
+    box,
+    run,
+    restore,
+    tick: (ms: number) => (clock += ms),
+    now: () => clock,
+  };
 }
 
 const following = {
@@ -358,6 +374,25 @@ describe("vercel() handover", () => {
       expect(vercel.calls.indexOf(`${BASE}: stop core`)).toBeLessThan(
         vercel.calls.indexOf(`${BASE}: tags {"jazz-live":"${BASE}-g1","jazz-generation":"1"}`),
       );
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("keeps the source awake only a little ahead, so a retired base stops soon after", async () => {
+    // A base whose session has a minute left when the handover starts: the
+    // handover keeps it going, but never far past what it needs. A long
+    // extension would keep the retired base (now a forwarder) running for
+    // many minutes with no older deployment using it.
+    const vercel = fakeVercel({ agent: [{ state: "copying" }, following] });
+    try {
+      const base = vercel.box(BASE, { "/data/trust": TRUST, "/data/app-id": "app\n" });
+      base.startedAt = new Date(vercel.now() - base.timeout + 60_000);
+      const { phases } = await vercel.run();
+      expect(phases.at(-1)).toBe("retired");
+      const left = base.startedAt.getTime() + base.timeout - vercel.now();
+      expect(base.timeout).toBeGreaterThan(600_000);
+      expect(left).toBeLessThanOrEqual(KEEP_AWAKE_MIN_LEFT_MS + KEEP_AWAKE_STEP_MS);
     } finally {
       vercel.restore();
     }

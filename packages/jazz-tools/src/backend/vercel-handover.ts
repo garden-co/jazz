@@ -77,6 +77,13 @@ export const FENCE_STALE_MS = 90_000;
 /** The commit's API call gives up after this long (the update takes well under a second). */
 export const COMMIT_CALL_TIMEOUT_MS = 10_000;
 /**
+ * While a handover runs (it checks every second or so), it extends a
+ * Sandbox's session by `KEEP_AWAKE_STEP_MS` once less than
+ * `KEEP_AWAKE_MIN_LEFT_MS` is left: never more than both ahead.
+ */
+export const KEEP_AWAKE_MIN_LEFT_MS = 2 * 60_000;
+export const KEEP_AWAKE_STEP_MS = 2 * 60_000;
+/**
  * Retiring touches the source (stop, delete) only while its fence is this
  * far from stale: what follows a check must finish before another instance
  * could take the fence over.
@@ -386,10 +393,15 @@ export async function handOver(params: HandoverParams): Promise<string> {
     return fence.includes(attempt) && now() - fencedAt < FENCE_STALE_MS - marginMs;
   };
 
+  // Keeps a Sandbox's session from ending while the handover needs it, in
+  // small steps: the source is the base's forwarder afterwards, and a long
+  // extension would keep it running long after the handover, with no older
+  // deployment using it. A retired base then stops within its idle timeout.
   const keepAwake = async (sbx: HandoverSandbox) => {
     const session = sbx.currentSession();
     const left = session.startedAt.getTime() + session.timeout - now();
-    if (left < 5 * 60_000) await session.extendTimeout(10 * 60_000).catch(() => {});
+    if (left < KEEP_AWAKE_MIN_LEFT_MS)
+      await session.extendTimeout(KEEP_AWAKE_STEP_MS).catch(() => {});
   };
   const run = async (sbx: HandoverSandbox, script: string, ...args: string[]) => {
     const done = await sbx.runCommand({
