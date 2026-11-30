@@ -214,6 +214,8 @@ mod schema_renames;
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
 mod serializable_sqlite;
+#[path = "../serializable_stale_base.rs"]
+mod serializable_stale_base;
 #[path = "../serializable_sync.rs"]
 mod serializable_sync;
 #[path = "../serializable_windows.rs"]
