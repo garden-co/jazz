@@ -203,8 +203,9 @@ in the spec.
 Each rotation sends the new key to every member. The new key also opens the older versions, so
 Jazz deletes the older deliveries. This is called compaction.
 
-Compaction needs `encryption.systemPolicies` 2 in `jazz.app.json`. Apps start on 1, which keeps
-every delivery. On 1, Jazz doesn't compact, and `compact` throws an error that says what to do.
+Compaction needs `encryption.systemPolicies` 2 in `jazz.app.json`. An app without that setting is
+on 1, which keeps every delivery. On 1, Jazz doesn't compact, and `compact` throws an error that
+says what to do. `generate` never changes the version.
 
 To move your app to 2:
 
