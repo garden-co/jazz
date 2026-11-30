@@ -1184,7 +1184,8 @@ These checks are correct but still check every row of the table:
 - `{ "$createdBy.identity": session.identity }`, the exact login
 - conditions on `$updatedBy` or `$deletedBy`
 - a creator check inside `exists.<table>` followed by `.hop(…)`
-- a creator check under `not`, and inside `anyOf` unless every alternative can use an index
+- a creator check under `not` (Jazz builds no index for it), and inside `anyOf` unless every
+  alternative can use an index
 
 For more dynamic sharing or ownership models, prefer explicit tables and relations rather than
 encoding extra meaning into authorship alone.

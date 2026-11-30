@@ -1135,6 +1135,8 @@ pub(crate) const CREATOR_INDEX: [&str; 1] = ["$createdBy"];
 /// `using` clauses (read, update, delete) check its rows; an `EXISTS` in
 /// any policy checks the rows of the table it names. Relation-form
 /// policies (`ExistsRel`) are not followed: their creator checks scan.
+/// Nor is a creator check under `NOT`: SQLite cannot seek a negated `IN`,
+/// so the index would cost every write and serve no read.
 pub(crate) fn creator_checked<'a>(
     policies: impl IntoIterator<Item = (&'a str, &'a TablePolicies)>,
 ) -> std::collections::BTreeSet<String> {
@@ -1158,7 +1160,7 @@ pub(crate) fn creator_checked<'a>(
                     walk(part, table, own, out);
                 }
             }
-            PolicyExpr::Not(inner) => walk(inner, table, own, out),
+            PolicyExpr::Not(inner) => walk(inner, table, false, out),
             _ => {}
         }
     }

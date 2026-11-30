@@ -430,6 +430,83 @@ fn a_deploy_or_admission_that_adds_a_creator_policy_leaves_its_index_to_a_tick()
     }
 }
 
+/// Sync carries schema versions without their policies (a version is
+/// structural; permissions travel only in deploys), so a replica that
+/// receives a version adding a creator policy gains no creator check from
+/// it and has no creator index work to start: its creator checks come from
+/// its own schema and from deploys applied to it, which mark the work
+/// (see above). Should sync ever carry policies, this fails, and mirroring
+/// must mark the creator work as an admission does.
+///
+/// ```
+/// replica (notes, no creator policy), reopened ──connect──► no work
+/// authority ──admit version (creator policy)──► replica mirrors it
+/// replica ──tick──► still no work, no index; reads unchanged
+/// ```
+#[test]
+fn a_version_received_through_sync_brings_no_creator_policy() {
+    let alice = person(0);
+    let account = Value::Uuid(alice.account_id().unwrap().0);
+    let by_alice =
+        || Query::from("notes").filter(eq(col("$createdBy.account"), lit(account.clone())));
+    let server = block_on(Db::open(DbConfig::new(
+        compile_schema(&notes(false)),
+        DbIdentity {
+            node: NodeUuid::from_bytes([1; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    block_on(server.set_authority()).unwrap();
+    fill(&server, "notes", 20, &alice);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    drop(open_at(compile_schema(&notes(false)), &path));
+    let replica = open_at(compile_schema(&notes(false)), &path);
+    let (up, down) = jazz::db::duplex();
+    let _link = block_on(replica.connect_upstream(up));
+    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+    let all = replica.prepare_query(&Query::from("notes")).unwrap();
+    let _sub = block_on(replica.subscribe(&all, ReadOpts::default())).unwrap();
+    let pump = || {
+        for _ in 0..8 {
+            block_on(replica.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+    };
+    pump();
+    assert_eq!(replica.creator_index_due_in_ms(), None);
+
+    // A new version (a nullable column more) with the creator policy.
+    let version = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("body", ColumnType::Text)
+                    .nullable_column("tag", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(own())),
+            )
+            .build(),
+    );
+    let id = version.version_id();
+    block_on(server.admit_schema_with_lenses(version, &[])).unwrap();
+    pump();
+    assert!(
+        replica.governed_view(id).is_some(),
+        "the replica mirrored the version"
+    );
+    assert_eq!(replica.creator_index_due_in_ms(), None);
+    assert!(creator_indexes(&path).is_empty());
+    let cost = read_cost(
+        &replica,
+        by_alice(),
+        &AuthorSubject::SYSTEM,
+        ReadOpts::default(),
+    );
+    assert_eq!(cost.rows, 2);
+}
+
 /// A catalogue entry this build cannot decode (one a newer build wrote
 /// before a rollback, say) fails neither the open nor the creator index of
 /// another entry: the open reads no catalogue for the index, and the tick
@@ -782,10 +859,11 @@ fn a_creator_index_that_cannot_be_built_holds_up_nothing() {
 }
 
 /// Only tables whose rows a policy checks by creator get the index: the
-/// table's own read, update or delete policy (under `NOT` too), the whole
-/// `$createdBy` record against `session.user`, or another table's `EXISTS`
-/// into it, in any of its policies. A check on the row being written (an
-/// insert's `with_check`) reads no stored rows, so gets none. A table with
+/// table's own read, update or delete policy, the whole `$createdBy` record
+/// against `session.user`, or another table's `EXISTS` into it, in any of
+/// its policies. A check on the row being written (an insert's
+/// `with_check`) reads no stored rows, so gets none. Nor does a creator
+/// check under `NOT` (`not_by_account`), which no read can seek. A table with
 /// none pays no extra index entry per write.
 #[test]
 fn only_tables_checked_by_creator_get_the_creator_index() {
@@ -843,7 +921,7 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let db = open_at(compile_schema(&schema), &path);
-    tick_until_indexed(&db, 7);
+    tick_until_indexed(&db, 6);
     assert_eq!(
         creator_indexes(&path),
         [
@@ -851,7 +929,6 @@ fn only_tables_checked_by_creator_get_the_creator_index() {
             "by_record",
             "deleted_by_owner",
             "moved_to",
-            "not_by_account",
             "parents",
             "vetted"
         ]
