@@ -66,6 +66,14 @@ export const GENERATION_TAG = "jazz-generation";
 export const FENCE_COMMIT_DEADLINE_MS = 60_000;
 /** Another instance clears a fence only once it is this old. */
 export const FENCE_STALE_MS = 180_000;
+/** The commit's API call gives up after this long, well inside `FENCE_STALE_MS`. */
+const COMMIT_CALL_TIMEOUT_MS = 15_000;
+/**
+ * Retiring touches the source (stop, delete) only while its fence is this
+ * far from stale: what follows a check must finish before another instance
+ * could take the fence over.
+ */
+const RETIRE_MARGIN_MS = 60_000;
 /** How long the copy may take before the handover gives up. */
 const COPY_DEADLINE_MS = 30 * 60_000;
 /** The source's agent writes its status every second; silence this long is failure. */
@@ -275,6 +283,13 @@ export async function handOver(params: HandoverParams): Promise<string> {
       "this @vercel/sandbox has no Sandbox.update; handing a core over needs @vercel/sandbox 3.9.0 or later",
     );
   }
+  // Only the Sandbox the base names may hand over.
+  const live = liveName(base, baseSbx.tags);
+  if (live !== sourceName) {
+    throw new HandoverAborted(
+      `vercel(): not handing core ${base} over from ${sourceName}: the base names ${live} as live`,
+    );
+  }
   const generation = liveGeneration(baseSbx.tags) + 1;
   const successorName = generationName(base, generation);
   if (successorName.length > SANDBOX_NAME_MAX) {
@@ -289,6 +304,18 @@ export async function handOver(params: HandoverParams): Promise<string> {
   let successor: HandoverSandbox | undefined;
   let fencedAt: number | undefined;
   let originalTrust: Buffer | null = null;
+
+  /**
+   * Whether the source's fence is still this handover's, and at least
+   * `marginMs` from stale (when another instance may take it over).
+   */
+  const holdsFence = async (marginMs = 0) => {
+    if (fencedAt === undefined) return false;
+    const fence =
+      (await source.readFileToBuffer({ path: FENCE_FILE }).catch(() => null))?.toString("utf8") ??
+      "";
+    return fence.includes(attempt) && now() - fencedAt < FENCE_STALE_MS - marginMs;
+  };
 
   const keepAwake = async (sbx: HandoverSandbox) => {
     const session = sbx.currentSession();
@@ -378,6 +405,13 @@ export async function handOver(params: HandoverParams): Promise<string> {
     const existing = await sdk.Sandbox.get({ name: successorName, resume: false, ...creds }).catch(
       () => null,
     );
+    // The successor's name is a generation past the live one: never live,
+    // never the source. Checked anyway before anything of that name goes.
+    if (successorName === live || successorName === sourceName) {
+      throw new HandoverAborted(
+        `vercel(): not handing core ${base} over: its next generation ${successorName} is the live one`,
+      );
+    }
     if (existing) {
       // Left by a handover that aborted without cleaning up: never live (the
       // base names another), so it holds nothing anyone uses.
@@ -529,37 +563,50 @@ export async function handOver(params: HandoverParams): Promise<string> {
         `the cutover took ${now() - fencedAt} ms, past the ${FENCE_COMMIT_DEADLINE_MS} ms commit deadline`,
       );
     }
-    const failed = await baseSbx
-      .update({
-        tags: { ...baseSbx.tags, [LIVE_TAG]: successorName, [GENERATION_TAG]: String(generation) },
-        // The base is never resumed again, and Vercel removes a Sandbox whose
-        // snapshot expired: its snapshot never expires, so its tags, the
-        // core's address, stay.
-        snapshotExpiration: 0,
-        keepLastSnapshots: { count: 1, expiration: 0 },
-      })
-      .then(
+    const update = baseSbx.update({
+      tags: { ...baseSbx.tags, [LIVE_TAG]: successorName, [GENERATION_TAG]: String(generation) },
+      // The base is never resumed again, and Vercel removes a Sandbox whose
+      // snapshot expired: its snapshot never expires, so its tags, the
+      // core's address, stay.
+      snapshotExpiration: 0,
+      keepLastSnapshots: { count: 1, expiration: 0 },
+    });
+    const failed = await Promise.race([
+      update.then(
         () => undefined,
         (error: unknown) => ({ error }),
-      );
+      ),
+      sleep(COMMIT_CALL_TIMEOUT_MS).then(() => ({
+        error: new Error(`the commit's API call took over ${COMMIT_CALL_TIMEOUT_MS} ms`),
+      })),
+    ]);
     if (failed) {
       // A failed call may still have been applied (a timeout, a 5xx after
-      // the write): only the base's tags say whether the commit happened.
-      const live = await sdk.Sandbox.get({ name: base, resume: false, ...creds }).then(
+      // the write). Only a read-back that names the successor settles it
+      // here; anything else, even a read-back that names the source (it may
+      // be stale), leaves both sides as they are: the source fenced (no core
+      // runs on it), the successor and its Drive in place. An instance that
+      // finds the fence stale settles it by the base's tags then (see
+      // `clearStaleFence`).
+      const readBack = await sdk.Sandbox.get({ name: base, resume: false, ...creds }).then(
         (b) => liveName(base, b.tags),
         () => undefined,
       );
-      if (live === undefined) {
-        // Unknown: neither side may be thrown away. The source stays fenced
-        // (no core runs on it) and the successor stays; whichever instance
-        // finds the fence stale reads the tags and settles it either way
-        // (see `clearStaleFence`).
+      if (readBack !== successorName) {
         phase = "committed";
         throw new Error(
-          `vercel(): handing core ${base} over to ${successorName}: the commit failed (${String(failed.error)}) and the base couldn't be read back; the source stays fenced until a later wake settles it`,
+          `vercel(): handing core ${base} over to ${successorName}: the commit failed (${String(failed.error)}), and the base names ${readBack ?? "nothing readable"}; nothing was deleted, and the source stays fenced until a wake settles it by the base's tags in ${FENCE_STALE_MS / 1000} s`,
         );
       }
-      if (live !== successorName) throw failed.error;
+    }
+    // The commit landed. If it landed late, after another instance took the
+    // fence over (a frozen function, a slow API), the source may have served
+    // writes since: it is left exactly as it is, for a person to reconcile.
+    if (!(await holdsFence())) {
+      phase = "committed";
+      throw new Error(
+        `vercel(): handing core ${base} over to ${successorName}: the commit landed after the source's fence was taken over; ${sourceName} may hold writes the successor lacks. Nothing was retired or deleted: reconcile by hand (see the base Sandbox's ${LIVE_TAG} tag)`,
+      );
     }
     enter(
       "committed",
@@ -574,12 +621,23 @@ export async function handOver(params: HandoverParams): Promise<string> {
   // ---- retired ------------------------------------------------------------
   // Best effort: the commit already moved every lookup to the successor, and
   // the fence keeps any core off the source's Drive whatever happens here.
+  // Each step that can't be undone runs only while the fence is still this
+  // handover's, with time to spare: never on a source someone else took over.
   try {
-    // The fence goes only once the source says where its core went; until
-    // then `clearStaleFence` reads the base's tags before it unfences.
+    const stillOurs = async () => {
+      if (!(await holdsFence(RETIRE_MARGIN_MS))) {
+        throw new Error("its fence is no longer this handover's, or nearly stale");
+      }
+    };
+    // The source says where its core went before its fence goes; until then
+    // `clearStaleFence` reads the base's tags before it unfences.
+    await stillOurs();
     await retry(() =>
       source.writeFiles([{ path: MOVED_FILE, content: Buffer.from(`${successorName}\n`) }]),
     );
+    await stillOurs();
+    // A stopped Sandbox must not be touched again (that resumes it), so the
+    // fence goes before the stop.
     await run(source, `rm -f ${FENCE_FILE} ${TRUST_BEFORE_FENCE_FILE} /tmp/jazz-handover-*`);
     await source.stop();
     // Generation 0 stays: older versions look a core up by its name only, and
@@ -590,12 +648,10 @@ export async function handOver(params: HandoverParams): Promise<string> {
     }
     enter("retired", sourceName);
   } catch (error) {
-    // Still committed; the source stays fenced (never retired), and a wake
-    // that finds its fence stale marks it moved (see `clearStaleFence`).
-    params.onPhase?.(
-      "committed",
-      `retiring ${sourceName} failed, so it stays fenced: ${String(error)}`,
-    );
+    // Still committed; the source stays as it is (fenced unless it says
+    // where it moved), and a wake that finds its fence stale settles it by
+    // the base's tags (see `clearStaleFence`).
+    params.onPhase?.("committed", `retiring ${sourceName} failed, so it stays: ${String(error)}`);
   }
   return successorName;
 }

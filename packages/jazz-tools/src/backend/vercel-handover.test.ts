@@ -54,7 +54,9 @@ function fakeVercel(script: {
    * still failed), `lost` (nothing written), `unreadable` (nothing written,
    * and reading the base back fails too).
    */
-  updateFails?: "applied" | "lost" | "unreadable";
+  updateFails?: "applied" | "lost" | "unreadable" | "hangs";
+  /** Runs while the commit's tag update is in flight, before Vercel applies it. */
+  duringUpdate?: (boxes: Map<string, FakeBox>) => void;
   /** Writing the source's moved file fails this many times (Infinity: always). */
   movedWriteFails?: number;
 }) {
@@ -164,6 +166,8 @@ function fakeVercel(script: {
       b.core = false;
     },
     async update({ tags, snapshotExpiration }) {
+      script.duringUpdate?.(boxes);
+      if (script.updateFails === "hangs") return new Promise<void>(() => {});
       if (script.updateFails) {
         if (script.updateFails === "applied") b.tags = { ...tags };
         if (script.updateFails === "unreadable") baseUnreadable = true;
@@ -483,15 +487,80 @@ describe("vercel() handover", () => {
     }
   });
 
-  it("aborts a commit that Vercel didn't apply", async () => {
+  it("throws nothing away when Vercel answers a commit with an error and the base still names the source", async () => {
+    // The read-back may be stale: the commit may yet land. So nothing goes;
+    // the fence stays until a wake settles it by the base's tags.
     const vercel = fakeVercel({ agent: [following], updateFails: "lost" });
     try {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { error, started } = await vercel.run();
+      expect(error).not.toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/nothing was deleted, and the source stays fenced/);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
+      expect(vercel.boxes.get(BASE)!.files.has(FENCE_FILE)).toBe(true);
+      expect(started).toEqual([`${BASE}-g1`]);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("gives up on a commit call that hangs, throwing nothing away", async () => {
+    const vercel = fakeVercel({ agent: [following], updateFails: "hangs" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error!.message).toMatch(/the commit's API call took over 15000 ms/);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
+      expect(vercel.boxes.get(BASE)!.files.has(FENCE_FILE)).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("retires and deletes nothing when its commit lands after another instance took the fence over", async () => {
+    // g1 serves; its handover to g2 commits late: meanwhile another instance
+    // found the fence stale, unfenced g1, and g1's core served writes again.
+    const vercel = fakeVercel({
+      agent: [following],
+      duringUpdate: (boxes) => {
+        const g1 = boxes.get(`${BASE}-g1`)!;
+        g1.files.delete(FENCE_FILE);
+        g1.files.set("/data/trust", Buffer.from(TRUST));
+        g1.core = true;
+      },
+    });
+    try {
+      const base = vercel.box(BASE, { "/data/trust": TRUST });
+      base.status = "stopped";
+      base.tags = { [LIVE_TAG]: `${BASE}-g1`, [GENERATION_TAG]: "1" };
+      vercel.box(`${BASE}-g1`, { "/data/trust": TRUST });
+      vercel.drives.add(`${BASE}-g1-data`);
+      const { error, phases } = await vercel.run(`${BASE}-g1`);
+      expect(error!.message).toMatch(/the commit landed after the source's fence was taken over/);
+      expect(phases).not.toContain("retired");
+      // The source and its Drive, with whatever it acknowledged, stay.
+      const g1 = vercel.boxes.get(`${BASE}-g1`)!;
+      expect(g1.deleted).toBe(false);
+      expect(g1.status).toBe("running");
+      expect(g1.core).toBe(true);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
+      expect(g1.files.has(MOVED_FILE)).toBe(false);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("refuses to hand over from a Sandbox the base doesn't name as live", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      const base = vercel.box(BASE, { "/data/trust": TRUST });
+      base.tags = { [LIVE_TAG]: `${BASE}-g2`, [GENERATION_TAG]: "2" };
+      vercel.box(`${BASE}-g1`, { "/data/trust": TRUST });
+      const { error } = await vercel.run(`${BASE}-g1`);
       expect(error).toBeInstanceOf(HandoverAborted);
-      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
-      expect(vercel.boxes.get(BASE)!.files.get("/data/trust")?.toString()).toBe(TRUST);
-      expect(started).toEqual([`${BASE}-g1`, BASE]);
+      expect(error!.message).toMatch(/the base names .*-g2 as live/);
+      expect(vercel.calls.filter((c) => c.startsWith("create"))).toEqual([]);
     } finally {
       vercel.restore();
     }
@@ -503,7 +572,9 @@ describe("vercel() handover", () => {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { error, started } = await vercel.run();
       expect(error).not.toBeInstanceOf(HandoverAborted);
-      expect(error!.message).toMatch(/the source stays fenced until a later wake settles it/);
+      expect(error!.message).toMatch(
+        /the base names nothing readable; nothing was deleted, and the source stays fenced/,
+      );
       // Both sides stay as they were at the commit: the source fenced, its
       // core stopped, the successor and its Drive in place.
       const source = vercel.boxes.get(BASE)!;

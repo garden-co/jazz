@@ -155,6 +155,14 @@ async function open(boxes: Map<string, Box>) {
           response.headers.forEach((value, name) => headers.push([name, value]));
           return { status: response.status, headers, body: new Uint8Array() };
         },
+        openSocket(
+          _headers: unknown,
+          onEvent: (e: null, ev: { kind: string; code: number }) => void,
+        ) {
+          // A connection the router never passes to the core: it ends unopened.
+          setTimeout(() => onEvent(null, { kind: "close", code: 1006 }), 10);
+          return { send: () => true, close: () => {}, opened: new Promise<void>(() => {}) };
+        },
         close: async () => {},
       }) as never,
     version: "1.0.0",
@@ -162,6 +170,8 @@ async function open(boxes: Map<string, Box>) {
   });
   return { core, reached };
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("vercel() store following a handover", () => {
   it("reaches the successor once the base names it, never touching the retired source", async () => {
@@ -221,4 +231,34 @@ describe("vercel() store following a handover", () => {
       await core.close();
     }
   }, 30_000);
+
+  it("never recycles a Sandbox a handover retired, however its connections failed", async () => {
+    const base = await box();
+    const g1 = await box();
+    const boxes = new Map([[BASE, base]]);
+    const { core, reached } = await open(boxes);
+    try {
+      // Two connections end without reaching the base's core, 20 s apart:
+      // enough to recycle its session (UNREACHED_RECYCLE_MS/COUNT).
+      core.openSocket([], () => {});
+      await sleep(20_500);
+      core.openSocket([], () => {});
+      await sleep(500);
+      // Meanwhile another instance handed the core over to g1; the base
+      // retired and stopped.
+      boxes.set(G1, g1);
+      base.tags = { [LIVE_TAG]: G1, [GENERATION_TAG]: "1" };
+      base.files.set(MOVED_FILE, Buffer.from(`${G1}\n`));
+      base.port.up = false;
+      base.status = "stopped";
+      const touchedBefore = base.touched.length;
+      await core.handle("GET", "/health", [], new Uint8Array());
+      expect(reached.at(-1)).toBe(g1.port.url);
+      // Recycling the base would have run a command there and resumed it.
+      expect(base.touched.slice(touchedBefore)).toEqual([]);
+      expect(base.status).toBe("stopped");
+    } finally {
+      await core.close();
+    }
+  }, 60_000);
 });

@@ -286,6 +286,8 @@ const START_FAILURE_HOLD_MS = 30_000;
 
 /** A busy core hands over to a fresh Sandbox once its session is this old (`rotateAfterMs`). */
 const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
+/** A wake's log names this step when it followed a handover to another Sandbox. */
+const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
 const FENCE_CHECK_MS = 30_000;
 /** After a handover that aborted, its session tries again this much later. */
@@ -1591,7 +1593,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       // not after the health checks time out.
       await refuseForeignPin(sbx);
       let base = sbx.domain(VERCEL_CORE_PORT);
-      let ok = await healthy(base, 300, healthFails);
+      // A Sandbox this wake followed a handover to has just started serving:
+      // its route may take a moment, and its core needs no start.
+      let ok = await healthy(base, steps.has(FOLLOWED_STEP) ? 2_000 : 300, healthFails);
       /**
        * A handover is cutting over in this Sandbox, or moved its core away:
        * its core is down on purpose, and no start may run here. Until the
@@ -1600,7 +1604,10 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
        * handover left behind at most every `FENCE_CHECK_MS`.
        */
       let cuttingOver = false;
-      let fenceCheckedAt = -Infinity;
+      // A fence this wake finds is fresh: the first look at it comes later,
+      // and nothing reads the Sandbox meanwhile (a read on one that stopped
+      // in between would resume it).
+      let fenceCheckedAt = performance.now();
       if (!ok) {
         const held = await Promise.all(
           [MOVED_FILE, FENCE_FILE].map((path) =>
@@ -1622,7 +1629,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       let unroutedSince: number | undefined;
       while (!ok && sbx && performance.now() < deadline) {
         const fails: Record<string, number> = {};
-        ok = await healthy(base, cuttingOver ? 1_000 : 5_000, fails);
+        ok = await healthy(base, cuttingOver ? 500 : 5_000, fails);
         for (const [why, n] of Object.entries(fails))
           healthFails[why] = (healthFails[why] ?? 0) + n;
         if (ok) break;
@@ -1632,7 +1639,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
         const before = name;
         await resolveLive().catch(() => true);
         if (name !== before) {
-          steps.add(`followed its handover to ${name}`);
+          steps.add(FOLLOWED_STEP);
           sbx = null;
           break;
         }
@@ -1807,15 +1814,17 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
           live.checkedAt = Date.now();
           return live;
         }
-        // Only the Sandbox that serves the core now is ever recycled: an
-        // earlier one a handover retired would be resumed by the command.
-        if (live && unreachable() && live.name === name) {
+        if (live && unreachable()) {
           // Its `/health` would pass again: start a fresh session instead,
           // unless another waiter already did, or its core doesn't listen
-          // (then the wake below waits for it).
+          // (then the wake below waits for it). Only the Sandbox that serves
+          // the core now, and only while it runs: a Sandbox a handover
+          // retired, or one that stopped, would be resumed by the command.
           const why = `${unreached!.count} connections in ${Date.now() - unreached!.since} ms ended without reaching the core, which answers /health`;
           unreached = undefined;
-          await recycle(live.sbx, why);
+          await resolveLive().catch(() => true);
+          const current = live.name === name ? await getRunning() : null;
+          if (current) await recycle(current, why);
         }
         const before = live?.sbx.currentSession().startedAt.getTime();
         const { sbx, base } = await wake();
