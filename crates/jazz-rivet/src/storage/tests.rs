@@ -162,12 +162,6 @@ fn jazz_db_operations_on_actor_sqlite() {
     // only for this subprocess so parallel tests and local runners stay isolated.
     const CHILD: &str = "JAZZ_RIVET_DB_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let temp = tempfile::tempdir().unwrap();
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let binary = std::env::var_os("RIVET_ENGINE_BINARY_PATH").unwrap_or_else(|| {
             let output = Command::new("node")
                 .args(["-p", "require('@rivetkit/engine-cli').getEnginePath()"])
@@ -184,23 +178,39 @@ fn jazz_db_operations_on_actor_sqlite() {
             );
             String::from_utf8(output.stdout).unwrap().trim().into()
         });
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "storage::tests::jazz_db_operations_on_actor_sqlite",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env(CHILD, "1")
-            .env("RIVETKIT_STORAGE_PATH", temp.path())
-            .env("RIVET_ENGINE_BINARY_PATH", binary)
-            .env("RIVET_RUN_ENGINE_PORT", port.to_string())
-            .current_dir(temp.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
+        // A port found free can be taken before the engine binds it. Only
+        // that is retried, on fresh ports; any other failure is reported
+        // with the engine's logs.
+        const ATTEMPTS: usize = 3;
+        for attempt in 1..=ATTEMPTS {
+            let temp = tempfile::tempdir().unwrap();
+            let port = free_engine_port();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage::tests::jazz_db_operations_on_actor_sqlite",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env(CHILD, "1")
+                .env("RIVETKIT_STORAGE_PATH", temp.path())
+                .env("RIVET_ENGINE_BINARY_PATH", &binary)
+                .env("RIVET_RUN_ENGINE_PORT", port.to_string())
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            if status.success() {
+                return;
+            }
+            let logs = engine_logs(temp.path());
+            if attempt < ATTEMPTS && engine_port_taken(&logs) {
+                eprintln!("the engine's ports from {port} were taken; retrying on fresh ones");
+                continue;
+            }
+            panic!("the actor test failed ({status}); engine logs:\n{logs}");
+        }
+        unreachable!();
     }
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let mut registry = Registry::new();
@@ -213,7 +223,7 @@ fn jazz_db_operations_on_actor_sqlite() {
                 .pool_name("default"),
         );
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let serving = tokio::spawn(registry.serve_with_config(config, shutdown.clone()));
+        let mut serving = tokio::spawn(registry.serve_with_config(config, shutdown.clone()));
         let result = tokio::time::timeout(Duration::from_secs(90), async {
             let handle = client
                 .get_or_create("db-test", vec!["db".into()], Default::default())
@@ -222,10 +232,10 @@ fn jazz_db_operations_on_actor_sqlite() {
                 if let Ok(actor) = handle.resolve_handle().await {
                     break actor;
                 }
-                assert!(
-                    !serving.is_finished(),
-                    "Rivet registry exited during startup"
-                );
+                if serving.is_finished() {
+                    let exit = (&mut serving).await;
+                    panic!("Rivet registry exited during startup: {exit:?}");
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             };
             actor
@@ -242,4 +252,78 @@ fn jazz_db_operations_on_actor_sqlite() {
             response.text().await.unwrap()
         );
     });
+}
+
+/// The ports a local engine binds for `RIVET_RUN_ENGINE_PORT=port`: its
+/// guard, its peer API (`port + 1`) and its metrics (`port + 10`), as
+/// rivetkit-engine-process derives them.
+fn engine_ports(port: u16) -> Option<[u16; 3]> {
+    Some([port, port.checked_add(1)?, port.checked_add(10)?])
+}
+
+/// A port whose engine ports are all free now.
+fn free_engine_port() -> u16 {
+    loop {
+        let first = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let Some([_, peer, metrics]) = engine_ports(port) else {
+            continue;
+        };
+        if TcpListener::bind(("127.0.0.1", peer)).is_ok()
+            && TcpListener::bind(("127.0.0.1", metrics)).is_ok()
+        {
+            return port;
+        }
+    }
+}
+
+/// The engine's stdout and stderr logs under a storage path.
+fn engine_logs(storage: &std::path::Path) -> String {
+    let dir = storage.join(".rivetkit/var/logs/rivet-engine");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    if files.is_empty() {
+        return format!("(none in {})", dir.display());
+    }
+    files
+        .iter()
+        .map(|file| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let tail: String = text
+                .lines()
+                .rev()
+                .take(40)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("== {}\n{tail}", file.display())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether the engine stopped because one of its ports was taken: it
+/// exits with "Address in use" (Linux) or "Address already in use".
+fn engine_port_taken(logs: &str) -> bool {
+    let logs = logs.to_ascii_lowercase();
+    logs.contains("address in use") || logs.contains("address already in use")
+}
+
+/// Only the engine's own "port taken" exit counts as one: the line it
+/// writes to stderr on Linux and macOS, not any other startup failure.
+#[test]
+fn only_a_taken_port_is_retried() {
+    assert!(engine_port_taken(
+        "== stderr.log\nError: Address in use (os error 98)"
+    ));
+    assert!(engine_port_taken(
+        "Error: Address already in use (os error 48)"
+    ));
+    assert!(!engine_port_taken("Error: depot failed to open its log"));
+    assert!(engine_ports(65530).is_none());
+    assert_eq!(engine_ports(6420), Some([6420, 6421, 6430]));
 }
