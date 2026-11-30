@@ -9,9 +9,13 @@
 //! stays on the first release's. The other fixtures are what the loader and
 //! `derive_e2ee_policies` gave for it at that release.
 //!
+//! The app in `fixtures/two_space_tables/` has two space tables, so the pins
+//! also cover rules that name every space table, and their order.
+//!
 //! Version 2 of the system policies (`encryption.systemPolicies: 2`) is
 //! released too, and frozen the same way: its pins are in
-//! `fixtures/system_policies_2/`.
+//! `fixtures/system_policies_2/` and the two-space-table app's
+//! `derived_rules_v2.json`.
 //!
 //! These pins compare against stored hashes and bytes, not behaviour seen
 //! through a client, because those exact values are the contract. Core's own
@@ -41,8 +45,15 @@ const APP: &[u8] = include_bytes!("fixtures/first_release/jazz.app.json");
 const PERMISSIONS: &[u8] = include_bytes!("fixtures/first_release/jazz.permissions.json");
 const DERIVED_RULES: &str = include_str!("fixtures/first_release/derived_rules.json");
 const DEPLOY_BODY: &str = include_str!("fixtures/first_release/deploy_body.bytes");
+const TWO_SPACES_APP: &str = include_str!("fixtures/two_space_tables/jazz.app.json");
+const TWO_SPACES_PERMISSIONS: &[u8] =
+    include_bytes!("fixtures/two_space_tables/jazz.permissions.json");
+const TWO_SPACES_DERIVED_RULES: &str =
+    include_str!("fixtures/two_space_tables/derived_rules_v1.json");
 const V2_DERIVED_RULES: &str = include_str!("fixtures/system_policies_2/derived_rules.json");
 const V2_DEPLOY_BODY: &str = include_str!("fixtures/system_policies_2/deploy_body.bytes");
+const V2_TWO_SPACES_DERIVED_RULES: &str =
+    include_str!("fixtures/two_space_tables/derived_rules_v2.json");
 
 const CHANGED: &str = "The first release's E2EE system tables or their derived rules were changed. \
     They are frozen: add a later version instead, and do not update this pin.";
@@ -64,6 +75,16 @@ fn with_settings(app: &str, settings: serde_json::Value) -> String {
         &format!(r#""encryption": {settings}, "tables""#),
         1,
     )
+}
+
+/// The app with two space tables, under system policies `version`.
+fn two_spaces_app(version: u32, changed: &str) -> LoadedApp {
+    let app = with_settings(
+        TWO_SPACES_APP,
+        serde_json::json!({ "systemPolicies": version }),
+    );
+    load(app.as_bytes(), TWO_SPACES_PERMISSIONS)
+        .unwrap_or_else(|error| panic!("{changed} The app no longer loads: {error}"))
 }
 
 /// The first-release app under system policies version 2.
@@ -139,7 +160,8 @@ fn the_first_release_system_tables_are_frozen() {
 }
 
 /// Alice's first-release app gets the same system table policies, whether or
-/// not it allows account resets.
+/// not it allows account resets; so does Bob's app, whose rules name two
+/// space tables, in the same order.
 #[test]
 fn the_first_release_derived_rules_are_frozen() {
     assert_rules_pinned(
@@ -148,16 +170,27 @@ fn the_first_release_derived_rules_are_frozen() {
         CHANGED,
         "first_release",
     );
+    assert_rules_pinned(
+        &derived_rules(&two_spaces_app(1, CHANGED), 1, CHANGED),
+        TWO_SPACES_DERIVED_RULES,
+        CHANGED,
+        "two_space_tables",
+    );
 }
 
 /// Alice's backend and the server agree on the same permissions bundle after
-/// either is upgraded.
+/// either is upgraded; so do Bob's, whose app has two space tables.
 #[test]
 fn a_first_release_app_keeps_its_bundle_id() {
     assert_eq!(
         app().bundle().to_hex(),
         "cbd27adcec30c24dc684de011a348cd4e4e603b4267173ac94fc60cff6f85261",
         "{CHANGED}"
+    );
+    assert_eq!(
+        two_spaces_app(1, CHANGED).bundle().to_hex(),
+        "4abf7a1fa6cfc9c970815be44dcc27a8c014f0b27095e82eabd620be55b11e05",
+        "{CHANGED} App two_space_tables."
     );
 }
 
@@ -169,7 +202,7 @@ fn a_first_release_app_keeps_its_deploy_body() {
 
 /// Alice's app on system policies version 2 gets the same system table
 /// policies from every later Jazz, whether or not it allows account
-/// resets.
+/// resets; so does Bob's, with two space tables.
 #[test]
 fn version_2_derived_rules_are_frozen() {
     assert_rules_pinned(
@@ -178,9 +211,15 @@ fn version_2_derived_rules_are_frozen() {
         V2_CHANGED,
         "first_release",
     );
+    assert_rules_pinned(
+        &derived_rules(&two_spaces_app(2, V2_CHANGED), 2, V2_CHANGED),
+        V2_TWO_SPACES_DERIVED_RULES,
+        V2_CHANGED,
+        "two_space_tables",
+    );
 }
 
-/// Alice's backend on version 2 and the server agree on the same
+/// Alice's and Bob's backends on version 2 and the server agree on the same
 /// permissions bundle after either is upgraded.
 #[test]
 fn a_version_2_app_keeps_its_bundle_id() {
@@ -188,6 +227,11 @@ fn a_version_2_app_keeps_its_bundle_id() {
         version_2_app().bundle().to_hex(),
         "aaeff48e01ac5ba726d211a184bc303048cadeb31affc66a9a8945ba1153500d",
         "{V2_CHANGED}"
+    );
+    assert_eq!(
+        two_spaces_app(2, V2_CHANGED).bundle().to_hex(),
+        "9ba1e38be78009a9dbb3643bebd3cb0cc0581d2b337b74bf96a4403b8741eaf7",
+        "{V2_CHANGED} App two_space_tables."
     );
 }
 

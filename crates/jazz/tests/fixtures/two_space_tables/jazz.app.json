@@ -1,0 +1,15 @@
+{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": {
+    "rooms": { "columns": { "name": "string" } },
+    "folders": { "columns": { "name": "string" } },
+    "messages": {
+      "columns": { "roomId": { "type": "uuid", "references": "rooms" }, "text": "bytes" },
+      "encryption": { "space": "roomId", "scope": "rooms", "columns": { "text": "string" } }
+    },
+    "notes": {
+      "columns": { "folderId": { "type": "uuid", "references": "folders" }, "body": "bytes" },
+      "encryption": { "space": "folderId", "scope": "folders", "columns": { "body": "string" } }
+    }
+  }
+}
