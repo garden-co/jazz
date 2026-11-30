@@ -22,7 +22,6 @@ import {
   GENERATION_TAG,
   LIVE_TAG,
   MOVED_FILE,
-  RETIRED_VERSION,
   generationName,
   movedFile,
 } from "./vercel-handover.js";
@@ -100,6 +99,57 @@ const loop = async (by) => {
   }
 };
 await Promise.all([loop("b1"), loop("b2")]);
+await jazz.close();
+process.exit(0);
+`;
+
+/**
+ * A deployment of an earlier jazz-tools version (installed in
+ * `JAZZ_E2E_OLD_JAZZ_DIR`): it knows the core only by its first Sandbox.
+ * Writes until SIGTERM, then reads every row back and reports.
+ */
+const OLD_DEPLOYMENT = String.raw`
+import { createJazz, vercel } from "jazz-tools/backend";
+import { testApp } from "jazz-tools/testing";
+const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
+const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
+const sdk = await import("@vercel/sandbox");
+const config = JSON.parse(process.env.OLD_CONFIG);
+const jazz = await createJazz({
+  app,
+  permissions,
+  store: vercel({
+    namespace: config.namespace,
+    region: "iad1",
+    vcpus: 2,
+    idleMs: 600000,
+    credentials: config.credentials,
+    backendCredential: () => config.oidc,
+    sdk,
+  }),
+}).ready();
+console.log(JSON.stringify({ ready: Date.now() }));
+let stop = false;
+process.on("SIGTERM", () => { stop = true; });
+const acked = [];
+let failures = 0;
+const loop = async (by) => {
+  let n = 0;
+  while (!stop) {
+    try {
+      const row = await jazz.db.insert(app.notes, { text: by + "-" + n++ }).wait({ tier: "global" });
+      acked.push({ at: Date.now(), id: row.id, by });
+    } catch (error) {
+      failures++;
+      console.log(JSON.stringify({ failure: String(error).slice(0, 300), at: Date.now() }));
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+};
+await Promise.all([loop("o1"), loop("o2")]);
+const rows = await jazz.db.all(app.notes, { tier: "remote" });
+const ids = new Set(rows.map((row) => row.id));
+console.log(JSON.stringify({ done: true, acked, missing: acked.filter((a) => !ids.has(a.id)).length, failures }));
 await jazz.close();
 process.exit(0);
 `;
@@ -214,10 +264,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         // The source: its core moved, and its writer's count of acknowledged commits.
         const old = await sdk.Sandbox.get({ name: base, resume: true, ...credentials });
         expect((await old.readFileToBuffer({ path: MOVED_FILE }))?.toString()).toBe(
-          movedFile(successor),
+          movedFile(successor, base),
         );
+        // Its newest core forwards (the version this test opened it with).
         expect((await old.readFileToBuffer({ path: "/data/version" }))?.toString().trim()).toBe(
-          RETIRED_VERSION,
+          env.JAZZ_E2E_CORE_VERSION ?? "2.0.0-beta.6",
         );
         const acked = Number(
           (await old.readFileToBuffer({ path: "/data/handover-e2e-acked" }))?.toString(),
@@ -398,6 +449,150 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         console.warn = warn;
         await rotating.close().catch(() => {});
         follower.kill("SIGKILL");
+      }
+    },
+    15 * 60_000,
+  );
+
+  it.skipIf(!env.JAZZ_E2E_CORE_TARBALL_URL || !env.JAZZ_E2E_OLD_JAZZ_DIR)(
+    "keeps a deployment of an earlier version writing through handovers, through the first Sandbox",
+    async () => {
+      const sdk = (await import("@vercel/sandbox")) as unknown as SandboxSdk & {
+        Sandbox: { get(p: Record<string, unknown>): Promise<any> };
+        Drive: { get(p: Record<string, unknown>): Promise<any> };
+      };
+      const ns = `handover-old-${randomUUID().slice(0, 8)}`;
+      const base = `jazz-${credentials.projectId.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${ns}`;
+      const g1 = generationName(base, 1);
+      cleanup.push(async () => {
+        for (const name of [
+          ...Array.from({ length: 4 }, (_, i) => generationName(base, 4 - i)),
+          base,
+        ]) {
+          const sbx = await sdk.Sandbox.get({ name, ...credentials }).catch(() => null);
+          await sbx?.stop().catch(() => {});
+          await sbx?.delete?.().catch(() => {});
+          for (let i = 0; i < 20; i++) {
+            const drive = await sdk.Drive.get({ name: driveName(name), ...credentials }).catch(
+              () => null,
+            );
+            if (
+              !drive ||
+              (await drive.delete?.().then(
+                () => true,
+                () => false,
+              ))
+            )
+              break;
+            await new Promise((r) => setTimeout(r, 3_000));
+          }
+        }
+      });
+      const lines: string[] = [];
+      const info = console.info;
+      const warn = console.warn;
+      const capture =
+        (to: (...a: unknown[]) => void) =>
+        (...args: unknown[]) => {
+          lines.push(`${new Date().toISOString()} ${args.map(String).join(" ")}`);
+          to(...args);
+        };
+      console.info = capture(info);
+      console.warn = capture(warn);
+      let current: VercelCore | undefined;
+      const old = spawn(process.execPath, ["--input-type=module", "-e", OLD_DEPLOYMENT], {
+        cwd: env.JAZZ_E2E_OLD_JAZZ_DIR,
+        env: {
+          ...process.env,
+          VERCEL: "1",
+          VERCEL_ENV: "preview",
+          VERCEL_PROJECT_ID: credentials.projectId,
+          OLD_CONFIG: JSON.stringify({ namespace: ns, credentials, oidc: env.JAZZ_E2E_OIDC_TOKEN }),
+        },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      let out = "";
+      old.stdout!.on("data", (d) => (out += d));
+      const exited = new Promise((resolve) => old.on("exit", resolve));
+      cleanup.push(async () => old.kill("SIGKILL"));
+      try {
+        // This version opens the core first (with this build's core), and
+        // hands it over at its keepalive's first tick.
+        current = await openVercelCore({
+          options: {
+            namespace: ns,
+            region: "iad1",
+            vcpus: 2,
+            idleMs: 10 * 60_000,
+            rotateAfterMs: 1,
+            coreTarballUrl: env.JAZZ_E2E_CORE_TARBALL_URL,
+            credentials,
+            backendCredential: () => env.JAZZ_E2E_OIDC_TOKEN!,
+            sdk,
+          },
+          openRemote: ({ url }) => ({ serverUrl: url, close: async () => {} }) as never,
+          version: "2.0.0-beta.7-e2e",
+          env: { VERCEL_PROJECT_ID: credentials.projectId },
+        });
+        const until = async (what: string, check: () => Promise<boolean>, ms: number) => {
+          const deadline = Date.now() + ms;
+          while (!(await check())) {
+            if (Date.now() > deadline)
+              throw new Error(`timed out: ${what}\n${lines.join("\n")}\n${out}`);
+            await new Promise((r) => setTimeout(r, 1_000));
+          }
+        };
+        await until(
+          "the earlier deployment to open",
+          async () => out.includes('"ready"'),
+          3 * 60_000,
+        );
+        await until(
+          "the first handover",
+          async () =>
+            (await sdk.Sandbox.get({ name: base, ...credentials })).tags?.[LIVE_TAG] === g1,
+          4 * 60_000,
+        );
+        const committedAt = Date.now();
+        // Only the earlier deployment from here on: nothing of this version
+        // keeps g1 awake or follows the handover for it.
+        await current.close();
+        current = undefined;
+        await new Promise((r) => setTimeout(r, 30_000));
+        // g1 stops (as when idle): the first Sandbox's forwarder must wake it.
+        const stoppedAt = Date.now();
+        await (await sdk.Sandbox.get({ name: g1, ...credentials })).stop();
+        await new Promise((r) => setTimeout(r, 60_000));
+        old.kill("SIGTERM");
+        await exited;
+        const result = JSON.parse(out.split("\n").find((l) => l.includes('"done"'))!) as {
+          acked: Array<{ at: number; id: string; by: string }>;
+          missing: number;
+          failures: number;
+        };
+        let gap = 0;
+        for (const by of ["o1", "o2"]) {
+          const times = result.acked.filter((a) => a.by === by).map((a) => a.at);
+          for (let i = 1; i < times.length; i++) gap = Math.max(gap, times[i]! - times[i - 1]!);
+        }
+        const afterCommit = result.acked.filter((a) => a.at > committedAt + 10_000).length;
+        const afterWake = result.acked.filter((a) => a.at > stoppedAt + 20_000).length;
+        info(
+          `handover old-deployment e2e: ${result.acked.length} writes acknowledged, ${result.missing} missing, ${result.failures} failures, longest gap ${gap} ms, ${afterCommit} after the handover, ${afterWake} after g1 stopped\n${lines.filter((l) => l.includes("jazz:")).join("\n")}`,
+        );
+        expect(result.missing).toBe(0);
+        expect(afterCommit).toBeGreaterThan(0);
+        expect(afterWake).toBeGreaterThan(0);
+        // The base forwards: it runs this build's core, which serves no store.
+        const baseSbx = await sdk.Sandbox.get({ name: base, ...credentials });
+        expect((await baseSbx.readFileToBuffer({ path: "/data/version" }))?.toString().trim()).toBe(
+          "2.0.0-beta.7-e2e",
+        );
+      } finally {
+        console.info = info;
+        console.warn = warn;
+        await current?.close().catch(() => {});
+        old.kill("SIGKILL");
       }
     },
     15 * 60_000,
