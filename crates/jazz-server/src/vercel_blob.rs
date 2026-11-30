@@ -715,6 +715,50 @@ mod tests {
         assert!(error.message.contains("does not hold its node"), "{error}");
     }
 
+    /// The v1 store layout, as bytes: a store under the default Rivet
+    /// prefix (`jazz/<app id>/`) writes the literal owner blob and node blob
+    /// below, and a store opened over a Blob store that already holds
+    /// exactly those blobs reads and deletes the node. A change here strands
+    /// every store written before it.
+    #[test]
+    fn v1_layout_fixture() {
+        const OWNER: &str = crate::blob_fixtures::OWNER;
+        const PREFIX: &str = crate::blob_fixtures::PREFIX;
+        let (key, bytes) = crate::blob_fixtures::node();
+        let owner_name = format!("{PREFIX}.jazz-owner");
+        let node_name = format!("{PREFIX}{}", crate::blob_fixtures::NODE_NAME);
+
+        let blob = mock::MockBlob::start();
+        let store = VercelBlobChunkStore::new(blob.options(PREFIX), OWNER.to_owned()).unwrap();
+        block(store.put(&key, &bytes)).unwrap();
+        assert_eq!(
+            *blob.state.blobs.lock().unwrap(),
+            std::collections::BTreeMap::from([
+                (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+                (node_name.clone(), bytes.clone()),
+            ])
+        );
+
+        let seeded = mock::MockBlob::start();
+        seeded.state.blobs.lock().unwrap().extend([
+            (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+            (node_name, bytes.clone()),
+        ]);
+        let store = VercelBlobChunkStore::new(seeded.options(PREFIX), OWNER.to_owned()).unwrap();
+        assert_eq!(block(store.get(&key)).unwrap().as_deref(), Some(&bytes[..]));
+        block(store.delete(&key)).unwrap();
+        assert_eq!(
+            seeded
+                .state
+                .blobs
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&owner_name]
+        );
+    }
+
     /// A prefix is claimed by the first store to use it; another store is
     /// refused there before it writes or deletes anything.
     #[test]

@@ -9,6 +9,8 @@ mod kv;
 #[cfg(feature = "native")]
 pub mod middleware;
 // Shared with the Durable Object host (jazz-wasm); not a stable API.
+#[cfg(all(test, feature = "native"))]
+mod blob_fixtures;
 #[doc(hidden)]
 pub mod portable;
 #[cfg(feature = "native")]

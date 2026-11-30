@@ -189,7 +189,7 @@ impl JazzActor {
         {
             return Ok(core.clone());
         }
-        let app_id = jazz::tools::AppId::from_name(ctx.actor_id());
+        let app_id = crate::blobs::actor_app_id(ctx.actor_id());
         let owner = app_id.to_string();
         let (destination, blobs) = requested
             .as_ref()
