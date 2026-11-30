@@ -130,7 +130,8 @@ const jazz = await createJazz({
 }).ready();
 console.log(JSON.stringify({ ready: Date.now() }));
 let stop = false;
-process.on("SIGTERM", () => { stop = true; });
+// SIGTERM closes Jazz itself (graceful shutdown): the test stops it with SIGUSR2.
+process.on("SIGUSR2", () => { stop = true; });
 const acked = [];
 let failures = 0;
 const loop = async (by) => {
@@ -563,7 +564,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         const stoppedAt = Date.now();
         await (await sdk.Sandbox.get({ name: g1, ...credentials })).stop();
         await new Promise((r) => setTimeout(r, 60_000));
-        old.kill("SIGTERM");
+        old.kill("SIGUSR2");
         await exited;
         const result = JSON.parse(out.split("\n").find((l) => l.includes('"done"'))!) as {
           acked: Array<{ at: number; id: string; by: string }>;
@@ -578,7 +579,13 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         const afterCommit = result.acked.filter((a) => a.at > committedAt + 10_000).length;
         const afterWake = result.acked.filter((a) => a.at > stoppedAt + 20_000).length;
         info(
-          `handover old-deployment e2e: ${result.acked.length} writes acknowledged, ${result.missing} missing, ${result.failures} failures, longest gap ${gap} ms, ${afterCommit} after the handover, ${afterWake} after g1 stopped\n${lines.filter((l) => l.includes("jazz:")).join("\n")}`,
+          `${out
+            .split("\n")
+            .filter((l) => l.includes("failure"))
+            .slice(0, 15)
+            .join(
+              "\n",
+            )}\nhandover old-deployment e2e: ${result.acked.length} writes acknowledged, ${result.missing} missing, ${result.failures} failures, longest gap ${gap} ms, ${afterCommit} after the handover, ${afterWake} after g1 stopped\n${lines.filter((l) => l.includes("jazz:")).join("\n")}`,
         );
         expect(result.missing).toBe(0);
         expect(afterCommit).toBeGreaterThan(0);
