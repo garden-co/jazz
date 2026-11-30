@@ -2609,7 +2609,7 @@ impl Db {
         let Some(namespace) = inner.namespace().await? else {
             return Ok(None);
         };
-        if !inner.names_confirmed(&schema.jazz.version_id()) {
+        if !inner.names_confirmed(&schema.version) {
             return Ok(None);
         }
         Ok(Some(
@@ -2654,7 +2654,7 @@ impl Db {
         let active_schema = self.operation_schema();
         let inner = self.inner.without_overlay();
         let schema = active_schema.clone();
-        let version = schema.jazz.version_id();
+        let version = schema.version;
         let namespace = inner.namespace().await?;
         let (Some(namespace), true) = (namespace, inner.names_confirmed(&version)) else {
             return Err(Error::new(
@@ -3659,7 +3659,10 @@ impl Db {
         // validates, stores or uploads the query.
         let (physical, planned) = self.inner.plan_query(&schema, query)?;
         let query = physical.as_ref();
-        let mut shape = format!("{query:?}{:?}", schema.jazz.version_id());
+        // `schema.version` is `schema.jazz.version_id()`, kept when the
+        // schema was built: computing it hashes the whole schema.
+        debug_assert_eq!(schema.version, schema.jazz.version_id());
+        let mut shape = format!("{query:?}{:?}", schema.version);
         // The held epochs a rewritten query's tokens were computed for: a
         // new one is a new query, even offline, where its text is the same.
         // So is a new residual: its filter and window are not in the text.
