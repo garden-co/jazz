@@ -401,6 +401,19 @@ impl ReplayedSpaceChain {
     ) -> ProtocolResult<Option<Self>> {
         Ok(SpaceChain::replay(ledger, accounts)?.map(Self))
     }
+
+    /// [`SpaceChain::resume`]: the chain a full replay of the same rows
+    /// gives, or why the read could not be resumed from `prefix`.
+    pub fn resume(
+        prefix: &super::VerifiedPrefix,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+    ) -> ProtocolResult<Result<Self, super::Divergence>> {
+        Ok(match SpaceChain::resume(prefix, ledger, accounts)? {
+            super::Resumed::Chain(chain) => Ok(Self(*chain)),
+            super::Resumed::Diverged(divergence) => Err(divergence),
+        })
+    }
 }
 
 impl std::ops::Deref for ReplayedSpaceChain {

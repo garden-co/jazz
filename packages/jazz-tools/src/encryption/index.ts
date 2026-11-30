@@ -125,6 +125,22 @@ export type EncryptionReport =
   /** A background pass could not deliver keys to members of the space. */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
+   * The server showed this device a key chain for `space` that does not
+   * start with the one it verified before: at `depth` it verified
+   * `heldEpochId` and was shown `shownEpochId` (null: nothing there). The
+   * device keeps the chain it verified and refuses the space's key reads
+   * until the server shows that chain again; only wiping the device's
+   * encryption state adopts another. Told once per space, depth and shown
+   * version.
+   */
+  | {
+      type: "chain-fork";
+      space: ReportSpace;
+      depth: number;
+      heldEpochId: string;
+      shownEpochId: string | null;
+    }
+  /**
    * Reports Jazz kept for the app while nothing took them, past its limit:
    * `count` reports were dropped. Ordinary reports go first. If all queued
    * reports are challenges, only a new challenge can replace the oldest.

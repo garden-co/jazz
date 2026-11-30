@@ -1992,6 +1992,15 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         } => json!({
             "type": "broken-history", "space": space(at), "epochId": key_epoch_id, "author": author,
         }),
+        Report::ChainFork {
+            space: at,
+            depth,
+            held_epoch_id,
+            shown_epoch_id,
+        } => json!({
+            "type": "chain-fork", "space": space(at), "depth": depth,
+            "heldEpochId": held_epoch_id, "shownEpochId": shown_epoch_id,
+        }),
         Report::AccountReset {
             account,
             space: at,

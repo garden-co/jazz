@@ -119,6 +119,20 @@ pub enum Report {
         key_epoch_id: String,
         author: String,
     },
+    /// The server showed this device a chain of `space` that does not
+    /// start with the chain the device verified before (protocol §3.3,
+    /// "Forks"): at `depth`, the device verified version `held_epoch_id`
+    /// and the server shows `shown_epoch_id`, or no version there
+    /// (`None`). Nothing of that read is used; the device stays on the
+    /// chain it verified and refuses the space's acquisitions until the
+    /// server shows that chain again. Once per space, depth and shown
+    /// version.
+    ChainFork {
+        space: DbSpaceAddress,
+        depth: usize,
+        held_epoch_id: String,
+        shown_epoch_id: Option<String>,
+    },
     /// A member account whose current generation is above 0: its encryption
     /// was reset (protocol §2.11), once per space, account and generation.
     AccountReset {
@@ -691,7 +705,35 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: what the server shows of a space's roots and successors,
+    /// applied to every read of them (a server altering its answers).
+    #[cfg(any(test, feature = "testing"))]
+    pub server_view: Option<std::rc::Rc<ServerView>>,
+    /// Tests: chain reads by kind, and successor rows read.
+    #[cfg(any(test, feature = "testing"))]
+    pub chain_read_counts: ChainReadCounts,
     pub by_account: BTreeMap<(&'static str, String), BTreeSet<SpaceAddress>>,
+}
+
+/// Tests: rewrites the roots and successors a read returns.
+#[cfg(any(test, feature = "testing"))]
+pub type ServerView = dyn Fn(
+    &mut Vec<jazz_e2ee::protocol::Accepted<jazz_e2ee::protocol::records::space::SpaceRoot>>,
+    &mut Vec<jazz_e2ee::protocol::Accepted<jazz_e2ee::protocol::records::space::SpaceSuccessor>>,
+);
+
+/// Tests: how a runtime read space chains.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChainReadCounts {
+    /// Chains resumed from a verified prefix.
+    pub resumed: usize,
+    /// Chains replayed from every successor.
+    pub replayed: usize,
+    /// Successor rows read, by either.
+    pub successor_rows: usize,
+    /// Held-chain records written.
+    pub records_written: usize,
 }
 
 /// The rest of a rotation this device made: the members it still delivers

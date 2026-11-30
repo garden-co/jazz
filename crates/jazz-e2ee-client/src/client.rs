@@ -16,8 +16,8 @@ use jazz_e2ee::protocol::account::AccountFloor;
 use jazz_e2ee::protocol::account::build::LocalDevice;
 use jazz_e2ee::protocol::content::HeldSpace;
 use jazz_e2ee::protocol::content::local::{
-    DeviceSecrets, FLOOR_FORMAT, FloorRecord, FloorVerifier, StoredApproval, StoredDevice,
-    decode_device_document,
+    DeviceSecrets, FLOOR_FORMAT, FloorRecord, FloorVerifier, HELD_CHAIN_FORMAT, HeldChainRecord,
+    StoredApproval, StoredDevice, decode_device_document,
 };
 use jazz_e2ee::protocol::content::store::{
     HeldKeyRecord, Rejected, RejectedRecord, SealedKeys, StoreOwner,
@@ -25,8 +25,8 @@ use jazz_e2ee::protocol::content::store::{
 use jazz_e2ee::protocol::derive;
 use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
 use jazz_e2ee::protocol::domain::AppDomain;
-#[cfg(any(test, feature = "testing"))]
 use jazz_e2ee::protocol::records::space::SpaceAddress;
+use jazz_e2ee::protocol::space::{SpaceChain, VerifiedPrefix};
 use jazz_e2ee::registry::Registry;
 
 use crate::account::OwnAccount;
@@ -39,6 +39,8 @@ use crate::store::{PrivateStore, ScopeDocuments, StoreError, Stored};
 const DEVICE_DOCUMENT: &str = "device";
 const HELD_PREFIX: &str = "held-";
 const FLOOR_PREFIX: &str = "floor-";
+/// Held-chain records, one per space root this device verified (§6.2).
+const CHAIN_PREFIX: &str = "chain-";
 /// Attempts of a save that keeps meeting another writer's save.
 const SAVE_ATTEMPTS: usize = 3;
 
@@ -88,10 +90,24 @@ struct HeldDocumentState {
     sealed: SealedKeys,
 }
 
+/// One held-chain record as last read or written.
+#[derive(Default)]
+struct ChainDocumentState {
+    /// The store's revision of the document, `None` before it exists.
+    revision: Option<u64>,
+    /// The stored record, decoded but not checked yet.
+    unchecked: Option<HeldChainRecord>,
+    /// The verified prefix the record holds, once checked; `None` when it
+    /// failed its checks or there is none.
+    prefix: Option<VerifiedPrefix>,
+}
+
 #[derive(Default)]
 struct Documents {
     held: BTreeMap<String, HeldDocumentState>,
     floors: BTreeMap<String, (Option<AccountFloor>, u64)>,
+    /// Held-chain records by root ID.
+    chains: BTreeMap<String, ChainDocumentState>,
     /// Documents of a format this runtime does not read: never written.
     unrecognised: BTreeSet<String>,
 }
@@ -405,7 +421,9 @@ impl E2eeClient {
             return Ok(());
         }
         for name in self.store.list(&self.scope).await? {
-            if (name.starts_with(HELD_PREFIX) || name.starts_with(FLOOR_PREFIX))
+            if (name.starts_with(HELD_PREFIX)
+                || name.starts_with(FLOOR_PREFIX)
+                || name.starts_with(CHAIN_PREFIX))
                 && let Some(stored) = self.store.load(&self.scope, &name).await?
             {
                 self.accept_document(&mut documents, &name, stored, &mut floor_verifier)
@@ -431,8 +449,206 @@ impl E2eeClient {
             }
         } else if let Some(account_id) = name.strip_prefix(FLOOR_PREFIX) {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
+        } else if let Some(root_id) = name.strip_prefix(CHAIN_PREFIX) {
+            self.read_chain_record(documents, name, root_id, stored);
         }
         Ok(())
+    }
+
+    /// Decodes one held-chain record; it is checked against the held
+    /// lineage when an acquisition first needs it. A record of this format
+    /// that does not decode is damaged and replaced at the next write; one
+    /// of another format is a newer runtime's, never overwritten.
+    fn read_chain_record(
+        &self,
+        documents: &mut Documents,
+        name: &str,
+        root_id: &str,
+        stored: Stored,
+    ) {
+        let unchecked = match HeldChainRecord::decode(&stored.bytes) {
+            Ok(record) => Some(record),
+            Err(_) if floor_format(&stored.bytes).as_deref() == Some(HELD_CHAIN_FORMAT) => {
+                self.skipped(name, "a held-chain record that does not decode");
+                None
+            }
+            Err(_) => {
+                documents.unrecognised.insert(name.to_owned());
+                self.skipped(
+                    name,
+                    "a held-chain record of a format this runtime does not read",
+                );
+                None
+            }
+        };
+        documents.chains.insert(
+            root_id.to_owned(),
+            ChainDocumentState {
+                revision: Some(stored.revision),
+                unchecked,
+                prefix: None,
+            },
+        );
+    }
+
+    /// The prefix of `address`'s chain this device verified and recorded,
+    /// if any: the record of a held root of the address that passes its
+    /// checks against that root's held lineage (§6.2). A record is checked
+    /// once; one that fails is skipped and reported, and the next
+    /// acquisition replays in full and writes a new one. A provider failure
+    /// fails.
+    pub(crate) async fn verified_prefix(
+        &self,
+        address: &SpaceAddress,
+    ) -> Result<Option<VerifiedPrefix>, ClientError> {
+        let mut documents = self.documents.lock().await;
+        let roots: Vec<String> = self
+            .shared
+            .keys
+            .borrow()
+            .held
+            .roots_of(address)
+            .iter()
+            .map(|space| space.root_id().to_owned())
+            .collect();
+        for root_id in roots {
+            let Some(state) = documents.chains.get_mut(&root_id) else {
+                continue;
+            };
+            if let Some(record) = state.unchecked.take() {
+                let checked = {
+                    let keys = self.shared.keys.borrow();
+                    let space = keys
+                        .held
+                        .space(&root_id)
+                        .ok_or(ProtocolError::InconsistentEvidence)?;
+                    let device = self.shared.device()?;
+                    Self::owner_of(&self.shared, &device).load_held_chain(
+                        &record,
+                        space.root(),
+                        space.successors(),
+                    )?
+                };
+                match checked {
+                    Ok(prefix) => state.prefix = Some(prefix),
+                    Err(reason) => {
+                        self.skipped(&format!("{CHAIN_PREFIX}{root_id}"), format!("{reason:?}"))
+                    }
+                }
+            }
+            if let Some(prefix) = &state.prefix {
+                return Ok(Some(prefix.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Records how far this device verified `chain`: as deep as the held
+    /// lineage of its root that the chain shows (§6.2), signed by the
+    /// device. Written only when deeper than the record kept, so an
+    /// acquisition that verified nothing new writes nothing. A save that
+    /// meets another writer's reads that record and keeps the deeper.
+    pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
+        let root_id = chain.root.row.id.clone();
+        let depth = {
+            let keys = self.shared.keys.borrow();
+            let Some(held) = keys.held.space(&root_id) else {
+                return Ok(());
+            };
+            if *held.root() != chain.root.row {
+                return Ok(());
+            }
+            held.successors()
+                .iter()
+                .zip(chain.versions.iter().skip(1))
+                .take_while(|(held, version)| {
+                    version
+                        .successor
+                        .as_ref()
+                        .is_some_and(|successor| successor.row == **held)
+                })
+                .count()
+        };
+        let Some(prefix) = chain.verified_prefix(depth) else {
+            return Ok(());
+        };
+        let name = format!("{CHAIN_PREFIX}{root_id}");
+        let mut documents = self.documents.lock().await;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            if documents.unrecognised.contains(&name) {
+                return Ok(());
+            }
+            let state = documents.chains.entry(root_id.clone()).or_default();
+            if state
+                .prefix
+                .as_ref()
+                .is_some_and(|kept| kept.depth() >= depth)
+            {
+                return Ok(());
+            }
+            let bytes = {
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device)
+                    .seal_held_chain(&prefix)?
+                    .encode()?
+            };
+            match retry_save(
+                self.store
+                    .save(
+                        &self.scope,
+                        self.incarnation.get(),
+                        &name,
+                        &bytes,
+                        state.revision,
+                    )
+                    .await,
+            ) {
+                Ok(Some(revision)) => {
+                    self.ensure_open()?;
+                    state.revision = Some(revision);
+                    state.unchecked = None;
+                    state.prefix = Some(prefix);
+                    #[cfg(any(test, feature = "testing"))]
+                    {
+                        self.shared
+                            .member_watch
+                            .borrow_mut()
+                            .chain_read_counts
+                            .records_written += 1;
+                    }
+                    return Ok(());
+                }
+                Ok(None) => {
+                    // Another writer saved a record of this root: check it,
+                    // and keep it if it is as deep.
+                    documents.chains.remove(&root_id);
+                    match self.store.load(&self.scope, &name).await? {
+                        Some(stored) => {
+                            self.read_chain_record(&mut documents, &name, &root_id, stored);
+                        }
+                        None => {
+                            documents.chains.insert(root_id.clone(), Default::default());
+                        }
+                    }
+                    let state = documents.chains.get_mut(&root_id).expect("just inserted");
+                    if let Some(record) = state.unchecked.take() {
+                        let keys = self.shared.keys.borrow();
+                        if let Some(space) = keys.held.space(&root_id) {
+                            let device = self.shared.device()?;
+                            if let Ok(theirs) = Self::owner_of(&self.shared, &device)
+                                .load_held_chain(&record, space.root(), space.successors())?
+                            {
+                                state.prefix = Some(theirs);
+                            }
+                        }
+                    }
+                }
+                Err(StoreError::Wiped) => return Err(self.close()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
     }
 
     fn skipped(&self, document: &str, reason: impl Into<String>) {
@@ -771,6 +987,21 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_next_sync_for_test(&self) {
         self.shared.member_watch.borrow_mut().fail_next_sync = true;
+    }
+
+    /// How this runtime read space chains since the last call.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_chain_read_counts(&self) -> crate::state::ChainReadCounts {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().chain_read_counts)
+    }
+
+    /// Rewrites what the server shows of space roots and successors to
+    /// this runtime from now on (`None`: what the server holds).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_server_view_for_test(&self, view: Option<Rc<crate::state::ServerView>>) {
+        self.shared.member_watch.borrow_mut().server_view = view;
     }
 
     /// Public account histories requested since the last call.

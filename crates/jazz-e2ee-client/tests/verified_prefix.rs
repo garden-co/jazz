@@ -1,0 +1,662 @@
+//! A device that verified a space's chain keeps a signed record of how far
+//! it got (`E2EE_PROTOCOL.md` §3.3, §6.2) and later reads and checks only
+//! what follows: against a real authority with the system tables, through
+//! the runtime's public calls. What the server shows is altered only
+//! through the runtime's test view of the rows it reads.
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use common::*;
+use jazz::db::{Db, block_on};
+use jazz::e2ee::EncryptionSettings;
+use jazz::ids::AuthorSubject;
+use jazz::query::Query;
+use jazz::records::Value;
+use jazz_e2ee::OsRandom;
+use jazz_e2ee::agility::MechanismConfig;
+use jazz_e2ee::protocol::content::local::HeldChainRecord;
+use jazz_e2ee::protocol::domain::AppDomain;
+use jazz_e2ee::protocol::records::space::{SpaceRoot, SpaceSuccessor};
+use jazz_e2ee::protocol::space::AccountDirectory;
+use jazz_e2ee::protocol::space::build::{Author, SpaceWriter, space_root};
+use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
+use jazz_e2ee::registry::Registry;
+use jazz_e2ee_client::{
+    ChainReadCounts, ClientError, E2eeClient, MemoryStore, PrivateStore, Report, SpaceKeyState,
+};
+
+const MEMBERS: &str = "__e2ee_members";
+
+/// Runs `test` on its own thread; a hang fails after five minutes.
+fn within(test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(300)) {
+        Ok(()) => thread.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => thread.join().unwrap(),
+        Err(_) => panic!("the test did not finish in five minutes"),
+    }
+}
+
+/// One account's runtime and client database on `server`.
+struct Device {
+    who: AuthorSubject,
+    client: E2eeClient,
+    db: Db,
+    store: MemoryStore,
+    _link: jazz::db::Upstream,
+}
+
+impl Device {
+    fn open(server: &Db, who: AuthorSubject, store: MemoryStore, node: u8) -> Self {
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(store.clone()), who, settings.clone(), None);
+        let (db, link) = session(&client, server, who, &settings, node, None);
+        let device = Self {
+            who,
+            client,
+            db,
+            store,
+            _link: link,
+        };
+        let status = drive(
+            server,
+            &[&device.db],
+            device.client.ensure_account(&device.db),
+        );
+        assert_eq!(status.unwrap(), jazz_e2ee_client::AccountStatus::Active);
+        device
+    }
+
+    fn id(&self) -> String {
+        account_id(self.who)
+    }
+
+    fn activate(&self, server: &Db) {
+        let status = drive(server, &[&self.db], self.client.ensure_account(&self.db));
+        assert_eq!(status.unwrap(), jazz_e2ee_client::AccountStatus::Active);
+    }
+
+    fn address(&self, space: uuid::Uuid) -> jazz::e2ee::SpaceAddress {
+        let scope = block_on(self.db.table_identity("projects"))
+            .unwrap()
+            .unwrap()
+            .0;
+        jazz::e2ee::SpaceAddress {
+            scope_id: scope.to_string(),
+            identifier: space.to_string(),
+        }
+    }
+
+    fn acquire(&self, server: &Db, space: uuid::Uuid) -> Result<SpaceKeyState, ClientError> {
+        pump(server, &self.db);
+        drive(
+            server,
+            &[&self.db],
+            self.client.acquire(&self.db, &self.address(space)),
+        )
+    }
+
+    fn rotate(&self, server: &Db, space: uuid::Uuid) {
+        pump(server, &self.db);
+        drive(
+            server,
+            &[&self.db],
+            self.client.rotate(&self.db, &self.address(space)),
+        )
+        .unwrap();
+    }
+
+    /// The depths of the keys held for `space`.
+    fn held_depths(&self, space: uuid::Uuid) -> Vec<usize> {
+        let address = address(&self.db, space);
+        self.client.with_held(|held| {
+            held.roots_of(&address)
+                .into_iter()
+                .flat_map(|root| root.held().map(|(depth, _)| depth))
+                .collect()
+        })
+    }
+
+    /// The epoch at `depth` of the lineage held for `space`.
+    fn epoch_at(&self, space: uuid::Uuid, depth: usize) -> String {
+        let address = address(&self.db, space);
+        self.client.with_held(|held| {
+            held.roots_of(&address)[0]
+                .epoch_at(depth)
+                .unwrap()
+                .to_owned()
+        })
+    }
+
+    /// The held-chain record of the space's root, as stored.
+    fn record(&self) -> (String, String, Vec<u8>) {
+        let scope = self.store.scopes().pop().unwrap();
+        let name = block_on(self.store.list(&scope))
+            .unwrap()
+            .into_iter()
+            .find(|name| name.starts_with("chain-"))
+            .expect("a held-chain record");
+        let bytes = block_on(self.store.load(&scope, &name))
+            .unwrap()
+            .unwrap()
+            .bytes;
+        (scope, name, bytes)
+    }
+}
+
+fn add_member(server: &Db, by: &Device, space: uuid::Uuid, account: &str) {
+    let scope = block_on(by.db.table_identity("projects"))
+        .unwrap()
+        .unwrap()
+        .0;
+    let cells = BTreeMap::from([
+        ("scopeId".to_owned(), Value::Uuid(scope)),
+        ("identifier".to_owned(), Value::Uuid(space)),
+        (
+            "accountId".to_owned(),
+            Value::Uuid(uuid::Uuid::parse_str(account).unwrap()),
+        ),
+    ]);
+    block_on(server.insert(MEMBERS, cells, Default::default())).unwrap();
+    pump(server, &by.db);
+}
+
+fn member_row(server: &Db, account: &str) -> jazz::ids::RowUuid {
+    all(server, Query::from(MEMBERS))
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.cell("accountId") == Some(Value::Uuid(uuid::Uuid::parse_str(account).unwrap()))
+        })
+        .unwrap()
+        .row_uuid()
+}
+
+fn remove_member(server: &Db, account: &str) {
+    block_on(server.delete(MEMBERS, member_row(server, account), Default::default())).unwrap();
+}
+
+fn deliver(server: &Db, holder: &Device, others: &[&Device], space: uuid::Uuid) -> usize {
+    let mut dbs: Vec<&Db> = vec![&holder.db];
+    dbs.extend(others.iter().map(|device| &device.db));
+    pump(server, &holder.db);
+    drive(
+        server,
+        &dbs,
+        deliver_for(&holder.client, &holder.db, &holder.address(space)),
+    )
+    .unwrap()
+}
+
+/// Alice's space with one note, Bob a member holding its root key.
+fn shared_space(server: &Db) -> (Device, Device, uuid::Uuid) {
+    let alice = Device::open(server, account(0xa1), MemoryStore::new(), 1);
+    let bob = Device::open(server, account(0xb0), MemoryStore::new(), 2);
+    let space = project(&alice.db, "plans");
+    pump(server, &alice.db);
+    add_member(server, &alice, space, &alice.id());
+    add_member(server, &alice, space, &bob.id());
+    drive(
+        server,
+        &[&alice.db],
+        host_write(&alice.client, &alice.db, async || {
+            alice
+                .db
+                .insert("notes", note(space, SECRET), Default::default())
+                .await
+        }),
+    )
+    .unwrap();
+    pump(server, &alice.db);
+    drive(server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+    deliver(server, &alice, &[&bob], space);
+    (alice, bob, space)
+}
+
+fn counts(device: &Device) -> ChainReadCounts {
+    device.client.take_chain_read_counts()
+}
+
+fn forks(reports: &[Report]) -> Vec<Report> {
+    reports
+        .iter()
+        .filter(|report| matches!(report, Report::ChainFork { .. }))
+        .cloned()
+        .collect()
+}
+
+/// Contract: once bob's device has verified alice's space to version 100,
+/// a later acquisition reads every root, the last successor it verified
+/// and what follows it, and nothing of the 99 successors before: one
+/// rotation later it reads two successor rows where a full replay reads
+/// 101, holds the new key, and records the deeper prefix.
+///
+/// ```text
+/// alice ──rotate ×100──► server ──acquire (full replay, record 100)──► bob
+/// alice ──rotate──► server ──acquire (tip 100 + successor 101)──► bob
+/// ```
+#[test]
+fn a_later_acquisition_reads_only_what_follows_the_verified_prefix() {
+    within(|| {
+        const DEPTH: usize = 100;
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        for _ in 0..DEPTH {
+            alice.rotate(&server, space);
+        }
+        counts(&bob);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let first = counts(&bob);
+        assert_eq!(
+            (first.replayed, first.resumed, first.successor_rows),
+            (1, 0, DEPTH)
+        );
+        assert_eq!(first.records_written, 1);
+
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let later = counts(&bob);
+        assert_eq!(
+            later,
+            ChainReadCounts {
+                resumed: 1,
+                replayed: 0,
+                successor_rows: 2,
+                records_written: 1,
+            }
+        );
+        assert_eq!(bob.held_depths(space).last(), Some(&(DEPTH + 1)));
+
+        // Nothing new: the record is not written again.
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(counts(&bob).records_written, 0);
+    });
+}
+
+/// Contract: a held-chain record that is missing, altered, another
+/// device's, or over another lineage is skipped (reported, except a
+/// missing one), and bob's next acquisition replays the chain in full,
+/// succeeds, and writes a new record that the one after resumes from.
+///
+/// ```text
+/// bob's store: chain record ──{deleted, flipped signature byte, alice's
+///   record, re-signed over another prefix}──► reopen ──acquire──► full
+///   replay, held, record written ──acquire──► resumed
+/// ```
+#[test]
+fn a_missing_or_altered_chain_record_is_skipped_and_written_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, bytes) = bob.record();
+        let (_, alice_name, alice_bytes) = alice.record();
+        assert_eq!(alice_name, name, "both record the same root");
+        let resign = |change: &dyn Fn(&mut HeldChainRecord)| {
+            let mut record = HeldChainRecord::decode(&bytes).unwrap();
+            change(&mut record);
+            let device = bob.client.device().unwrap().clone();
+            let registry = Registry::builtin();
+            let signer = registry
+                .signer(device.signing.public.mechanism.as_mechanism())
+                .unwrap();
+            record.signature = signer
+                .sign(&device.signing, &record.signed_bytes().unwrap())
+                .unwrap();
+            record.encode().unwrap()
+        };
+        let mut flipped = HeldChainRecord::decode(&bytes).unwrap();
+        flipped.signature[0] ^= 1;
+        let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
+            ("deleted", None),
+            ("flipped", Some(flipped.encode().unwrap())),
+            ("another device's", Some(alice_bytes)),
+            (
+                "another lineage's",
+                Some(resign(&|record| record.prefix = "0".repeat(64))),
+            ),
+        ];
+        for (node, (case, replaced)) in (3..).zip(cases) {
+            let store = MemoryStore::new();
+            for doc in block_on(bob.store.list(&scope)).unwrap() {
+                let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+                if doc != name {
+                    store.overwrite(&scope, &doc, stored.bytes);
+                } else if let Some(replaced) = &replaced {
+                    store.overwrite(&scope, &doc, replaced.clone());
+                }
+            }
+            let reopened = Device::open(&server, bob.who, store, node);
+            assert_eq!(
+                reopened.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "{case}"
+            );
+            let skipped: Vec<_> = reopened
+                .client
+                .take_reports()
+                .into_iter()
+                .filter(|report| {
+                    matches!(report, Report::SkippedRecord { document, .. } if *document == name)
+                })
+                .collect();
+            assert_eq!(skipped.len(), usize::from(replaced.is_some()), "{case}");
+            let counts = counts(&reopened);
+            assert_eq!(
+                (counts.replayed, counts.resumed, counts.records_written),
+                (1, 0, 1),
+                "{case}"
+            );
+            assert_eq!(
+                reopened.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held
+            );
+            assert_eq!(
+                reopened.client.take_chain_read_counts().resumed,
+                1,
+                "{case}"
+            );
+        }
+    });
+}
+
+/// A root of `space` by alice's device, valid at `position`, that is not
+/// the space's root.
+fn another_valid_root(
+    alice: &Device,
+    space: uuid::Uuid,
+    position: Position,
+) -> Accepted<SpaceRoot> {
+    let registry = Registry::builtin();
+    let domain = AppDomain::new(
+        &app_id().as_object_id().uuid().to_string(),
+        Some(ENVIRONMENT),
+    )
+    .unwrap();
+    let address = address(&alice.db, space);
+    let records = alice
+        .client
+        .with_account(|account| {
+            let ledgers = vec![account.public.clone()];
+            let directory =
+                AccountDirectory::new(&ledgers, &domain, &registry, account.public.through)
+                    .unwrap();
+            let device = alice.client.device().unwrap().clone();
+            let author =
+                Author::new(&directory, alice.client.account_id(), &account.key, &device).unwrap();
+            let writer = SpaceWriter {
+                suite: registry.select(&MechanismConfig::default()).unwrap(),
+                registry: &registry,
+                domain: &domain,
+                account_id: alice.client.account_id(),
+            };
+            space_root(&writer, &address, &author, &mut OsRandom).unwrap()
+        })
+        .unwrap();
+    Accepted::new(position, records.root)
+}
+
+type View = dyn Fn(&mut Vec<Accepted<SpaceRoot>>, &mut Vec<Accepted<SpaceSuccessor>>);
+
+/// Contract: once bob verified alice's space to version 3, a server that
+/// shows him another chain is reported once, as `chain-fork`, and refused:
+/// the acquisition fails, his held keys and his record do not change, and
+/// a server that shows the verified chain again is read as before. The
+/// server here hides version 3, moves it, shows a valid root ordered before
+/// the space's, or (to a device 17 versions behind, which reads every
+/// successor) changes version 2.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 ── s3
+/// server shows     R ── s1 ── s2          (s3 hidden)      ──► fork at 3
+///                  R ── s1 ── s2 ── s3'   (s3 moved)       ──► fork at 3
+///             R' < R                      (earlier root)   ──► fork at 0
+///                  R ── s1 ── s2' …       (s2 altered)     ──► fork at 2
+/// ```
+#[test]
+fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        for _ in 0..3 {
+            alice.rotate(&server, space);
+        }
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let seen = observe_reports(&bob.client);
+        let tip_id = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, space))[0].successors()[2]
+                .id
+                .clone()
+        });
+        let root = bob
+            .client
+            .with_held(|held| held.roots_of(&address(&bob.db, space))[0].root().id.clone());
+        let root_position = Rc::new(RefCell::new(None));
+        let watched = root_position.clone();
+        let view = |view: Rc<View>| Some(view);
+        let earlier = Rc::new(RefCell::new(None::<Accepted<SpaceRoot>>));
+        let injected = earlier.clone();
+        let cases: Vec<(&str, Rc<View>, usize, Option<usize>)> = vec![
+            (
+                "hidden tip",
+                Rc::new({
+                    let tip_id = tip_id.clone();
+                    move |_: &mut Vec<Accepted<SpaceRoot>>,
+                          successors: &mut Vec<Accepted<SpaceSuccessor>>| {
+                        successors.retain(|row| row.row.id != tip_id)
+                    }
+                }),
+                3,
+                None,
+            ),
+            (
+                "moved tip",
+                Rc::new({
+                    let tip_id = tip_id.clone();
+                    move |_: &mut Vec<Accepted<SpaceRoot>>,
+                          successors: &mut Vec<Accepted<SpaceSuccessor>>| {
+                        for row in successors.iter_mut().filter(|row| row.row.id == tip_id) {
+                            row.position = Position(row.position.0 + 1);
+                        }
+                    }
+                }),
+                3,
+                Some(3),
+            ),
+            (
+                "earlier root",
+                Rc::new(
+                    move |roots: &mut Vec<Accepted<SpaceRoot>>,
+                          _: &mut Vec<Accepted<SpaceSuccessor>>| {
+                        if let Some(root) = roots.iter().find(|row| row.row.id == root) {
+                            *watched.borrow_mut() = Some(root.position);
+                        }
+                        if let Some(earlier) = injected.borrow().clone() {
+                            roots.push(earlier);
+                        }
+                    },
+                ),
+                0,
+                Some(0),
+            ),
+        ];
+        // The forged root sits just before the space's own.
+        bob.client
+            .set_server_view_for_test(view(cases[2].1.clone()));
+        bob.acquire(&server, space).unwrap();
+        let position = root_position.borrow().unwrap();
+        *earlier.borrow_mut() = Some(another_valid_root(&alice, space, Position(position.0 - 1)));
+        bob.client.set_server_view_for_test(None);
+        // A refused read leaves the account to be verified again.
+        bob.activate(&server);
+
+        // A later write, so a read's cut is past the last successor.
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let held = bob.held_depths(space);
+        let (_, _, record) = bob.record();
+        for (case, alteration, depth, shown) in cases {
+            seen.borrow_mut().clear();
+            bob.client.set_server_view_for_test(Some(alteration));
+            for _ in 0..2 {
+                let refused = bob.acquire(&server, space);
+                assert!(
+                    matches!(
+                        refused,
+                        Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
+                    ),
+                    "{case}: {refused:?}"
+                );
+            }
+            let reported = forks(&seen.borrow());
+            let shown_epoch = shown.map(|depth| match depth {
+                0 => earlier.borrow().as_ref().unwrap().row.epoch_id.clone(),
+                _ => bob.epoch_at(space, depth),
+            });
+            assert_eq!(
+                reported,
+                [Report::ChainFork {
+                    space: bob.address(space),
+                    depth,
+                    held_epoch_id: bob.epoch_at(space, depth),
+                    shown_epoch_id: shown_epoch,
+                }],
+                "{case}: one report for two refused acquisitions"
+            );
+            assert_eq!(bob.held_depths(space), held, "{case}: nothing used");
+            assert_eq!(bob.record().2, record, "{case}: the record is kept");
+            bob.client.set_server_view_for_test(None);
+            // A refused read leaves the account to be verified again.
+            bob.activate(&server);
+            assert_eq!(
+                bob.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "{case}"
+            );
+        }
+
+        // Seventeen versions on, bob reads every successor: one altered
+        // inside what he verified is a fork.
+        for _ in 0..17 {
+            alice.rotate(&server, space);
+        }
+        let altered = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, space))[0].successors()[1]
+                .id
+                .clone()
+        });
+        seen.borrow_mut().clear();
+        bob.client.set_server_view_for_test(Some(Rc::new(
+            move |_: &mut Vec<Accepted<SpaceRoot>>,
+                  successors: &mut Vec<Accepted<SpaceSuccessor>>| {
+                for row in successors.iter_mut().filter(|row| row.row.id == altered) {
+                    row.row.signature[0] ^= 1;
+                }
+            },
+        )));
+        assert!(bob.acquire(&server, space).is_err());
+        assert_eq!(
+            forks(&seen.borrow()),
+            [Report::ChainFork {
+                space: bob.address(space),
+                depth: 2,
+                held_epoch_id: bob.epoch_at(space, 2),
+                shown_epoch_id: None,
+            }]
+        );
+        assert_eq!(bob.held_depths(space), held);
+        bob.client.set_server_view_for_test(None);
+        // A refused read leaves the account to be verified again.
+        bob.activate(&server);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space).last(), Some(&20));
+    });
+}
+
+/// Contract: bob, removed from alice's space, reads no chain rows at all:
+/// that is no fork. Once he is a member again, his next acquisition
+/// resumes from what he verified.
+#[test]
+fn a_device_that_is_no_longer_a_member_sees_no_fork() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        remove_member(&server, &bob.id());
+        let seen = observe_reports(&bob.client);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::NoRoot);
+        assert!(forks(&seen.borrow()).is_empty());
+        add_member(&server, &alice, space, &bob.id());
+        counts(&bob);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(counts(&bob).resumed, 1);
+    });
+}
+
+/// Contract: carol verified alice's space to version 1 (K1). Bob, who
+/// never got K1, recovers: his successor K2 wraps K0, so K1 is skipped.
+/// Carol's next acquisition resumes across K2, reads her delivery of the
+/// skipped K1 and bob's delivery of K2, saves, and after a restart offline
+/// every key she held before is held, with K2.
+///
+/// ```text
+/// K0 ── K1 (alice, bob out) ── K2 (bob's recovery, history K0, K1 skipped)
+/// carol: verified to K1 ──resume──► K2 ──save──► reopen offline: K0 K1 K2
+/// ```
+#[test]
+fn a_resume_across_a_recovery_rotation_keeps_every_key_after_an_offline_reopen() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        let carol = Device::open(&server, account(0xc0), MemoryStore::new(), 3);
+        add_member(&server, &alice, space, &carol.id());
+        deliver(&server, &alice, &[&carol], space);
+        assert_eq!(carol.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+
+        remove_member(&server, &bob.id());
+        alice.rotate(&server, space);
+        assert_eq!(carol.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &bob.db);
+        drive(
+            &server,
+            &[&bob.db],
+            bob.client.recover_rotation(&bob.db, &bob.address(space)),
+        )
+        .unwrap();
+        deliver(&server, &bob, &[&carol], space);
+        let before = carol.held_depths(space);
+        assert_eq!(before, [0, 1]);
+
+        counts(&carol);
+        assert_eq!(carol.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(counts(&carol).resumed, 1);
+        assert_eq!(carol.held_depths(space), [0, 1, 2]);
+
+        let reopened = open_account(
+            Rc::new(carol.store.clone()),
+            carol.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        reopened.set_online(false);
+        let depths = reopened.with_held(|held| {
+            held.spaces()
+                .iter()
+                .flat_map(|space| space.held().map(|(depth, _)| depth))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(depths, [0, 1, 2], "every key held before is held");
+    });
+}
