@@ -48,9 +48,12 @@ function retryingHost(t, { storedAlarm } = {}) {
       }
     },
   };
-  const Host = jazzCoreClass({
-    DurableObjectCore: { open: () => core, idleTickMs: () => 1_000 },
-  });
+  const Host = jazzCoreClass(
+    {
+      DurableObjectCore: { open: () => core, idleTickMs: () => 1_000 },
+    },
+    "sqlite",
+  );
   const host = new Host(
     {
       getWebSockets: () => [],

@@ -220,6 +220,8 @@ mod schema_renames;
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
 mod serializable_sqlite;
+#[path = "../serializable_stale_base.rs"]
+mod serializable_stale_base;
 #[path = "../serializable_sync.rs"]
 mod serializable_sync;
 #[path = "../serializable_windows.rs"]
@@ -333,3 +335,6 @@ mod write_receipt_owner;
 
 #[path = "../transaction_read_prefix.rs"]
 mod transaction_read_prefix;
+
+#[path = "../listed_view_required_relations.rs"]
+mod listed_view_required_relations;
