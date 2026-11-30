@@ -233,6 +233,39 @@ describe("vercel() handover agent", () => {
     expect(commits).toBeGreaterThan(50);
   }, 120_000);
 
+  it("is caught up once it has sent the WAL's intact frames, however large the WAL file stays", async () => {
+    const source = sourceDataDir(10);
+    const store = join(source, "store", "jazz.sqlite");
+    // A 20 MB burst, checkpointed, then one small commit: SQLite restarts
+    // the WAL from its start, and the file keeps its size.
+    const db = new DatabaseSync(store);
+    db.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE burst(v BLOB)");
+    const insert = db.prepare("INSERT INTO burst VALUES (randomblob(4000))");
+    db.exec("BEGIN");
+    for (let i = 0; i < 5_000; i++) insert.run();
+    db.exec("COMMIT");
+    db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    db.exec("INSERT INTO burst VALUES (x'00')");
+    const successor = tempDir();
+    const port = await freePort();
+    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
+    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const status = join(source, "status.json");
+    startNode(HANDOVER_AGENT, [
+      "send",
+      source,
+      `http://127.0.0.1:${port}`,
+      status,
+      join(source, "finalize"),
+    ]);
+    const caughtUp = await waitFor("the copy to catch up", () => {
+      const st = readJson(status);
+      return st?.state === "following" && typeof st.wal.caughtUpAt === "number" ? st : undefined;
+    });
+    expect(caughtUp.wal.fileBytes - caughtUp.wal.sent).toBeGreaterThan(16 * 1024 * 1024);
+    db.close();
+  }, 60_000);
+
   it("sends the trust the core had before its fence", async () => {
     const source = sourceDataDir(10);
     const successor = tempDir();

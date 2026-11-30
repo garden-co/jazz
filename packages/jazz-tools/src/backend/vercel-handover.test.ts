@@ -49,7 +49,16 @@ function fakeVercel(script: {
   successorHealthy?: boolean;
   /** Called when the handover stops the source's core. */
   onCoreStopped?: (source: FakeBox) => void;
+  /**
+   * How the commit's tag update fails: `applied` (Vercel wrote it, the call
+   * still failed), `lost` (nothing written), `unreadable` (nothing written,
+   * and reading the base back fails too).
+   */
+  updateFails?: "applied" | "lost" | "unreadable";
+  /** Writing the source's moved file fails this many times (Infinity: always). */
+  movedWriteFails?: number;
 }) {
+  let baseUnreadable = false;
   const boxes = new Map<string, FakeBox>();
   const drives = new Set<string>();
   const calls: string[] = [];
@@ -114,6 +123,10 @@ function fakeVercel(script: {
       return { exitCode: 0, stdout: async () => "" };
     },
     async writeFiles(files) {
+      if (files.some((f) => f.path === MOVED_FILE) && (script.movedWriteFails ?? 0) > 0) {
+        script.movedWriteFails! -= 1;
+        throw new Error("Status code 502 is not ok");
+      }
       for (const f of files) b.files.set(f.path, f.content);
     },
     async readFileToBuffer({ path }) {
@@ -128,9 +141,18 @@ function fakeVercel(script: {
             heartbeat: clock,
             mainBytes: 1,
             mainSent: 1,
-            wal: { sent: 0, fileBytes: 0, frames: 0 },
             error: null,
             ...status,
+            // "now": the agent's last pass reached the WAL's end just now.
+            wal: {
+              sent: 0,
+              fileBytes: 0,
+              frames: 0,
+              ...(status as { wal?: object }).wal,
+              ...((status as { wal?: { caughtUpAt?: unknown } }).wal?.caughtUpAt === "now"
+                ? { caughtUpAt: clock }
+                : {}),
+            },
           }),
         );
       }
@@ -142,6 +164,12 @@ function fakeVercel(script: {
       b.core = false;
     },
     async update({ tags, snapshotExpiration }) {
+      if (script.updateFails) {
+        if (script.updateFails === "applied") b.tags = { ...tags };
+        if (script.updateFails === "unreadable") baseUnreadable = true;
+        calls.push(`${b.name}: tags update failed (${script.updateFails})`);
+        throw new Error("Status code 504 is not ok");
+      }
       calls.push(`${b.name}: tags ${JSON.stringify(tags)}`);
       b.tags = { ...tags };
       if (snapshotExpiration === 0) calls.push(`${b.name}: snapshot never expires`);
@@ -155,6 +183,7 @@ function fakeVercel(script: {
   const sdk: HandoverSdk = {
     Sandbox: {
       async get({ name }) {
+        if (baseUnreadable && name === BASE) throw new Error("Status code 503 is not ok");
         const b = boxes.get(String(name));
         if (!b) throw Object.assign(new Error("404 not found"), { response: { status: 404 } });
         return handle(b);
@@ -233,7 +262,10 @@ function fakeVercel(script: {
   return { boxes, drives, calls, box, run, restore, tick: (ms: number) => (clock += ms) };
 }
 
-const following = { state: "following", wal: { sent: 100, fileBytes: 100, frames: 3 } };
+const following = {
+  state: "following",
+  wal: { sent: 100, fileBytes: 100, frames: 3, caughtUpAt: "now" },
+};
 
 describe("vercel() handover", () => {
   it("names generations after the base, and reads the live one from the base's tags", () => {
@@ -435,6 +467,117 @@ describe("vercel() handover", () => {
     }
   });
 
+  it("treats a commit Vercel applied but answered with an error as committed", async () => {
+    const vercel = fakeVercel({ agent: [following], updateFails: "applied" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { to, phases } = await vercel.run();
+      expect(to).toBe(`${BASE}-g1`);
+      expect(phases).toContain("committed");
+      // The successor the base now names is kept, never deleted.
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
+      expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts a commit that Vercel didn't apply", async () => {
+    const vercel = fakeVercel({ agent: [following], updateFails: "lost" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error, started } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.boxes.get(BASE)!.files.get("/data/trust")?.toString()).toBe(TRUST);
+      expect(started).toEqual([`${BASE}-g1`, BASE]);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("throws nothing away when a commit's outcome can't be known", async () => {
+    const vercel = fakeVercel({ agent: [following], updateFails: "unreadable" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error, started } = await vercel.run();
+      expect(error).not.toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/the source stays fenced until a later wake settles it/);
+      // Both sides stay as they were at the commit: the source fenced, its
+      // core stopped, the successor and its Drive in place.
+      const source = vercel.boxes.get(BASE)!;
+      expect(source.files.has(FENCE_FILE)).toBe(true);
+      expect(source.core).toBe(false);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
+      expect(started).toEqual([`${BASE}-g1`]);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("keeps the source fenced when it can't record where its core moved", async () => {
+    const vercel = fakeVercel({ agent: [following], movedWriteFails: Infinity });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { to, phases } = await vercel.run();
+      expect(to).toBe(`${BASE}-g1`);
+      expect(phases).not.toContain("retired");
+      // The fence stays, so a stale-fence check reads the base's tags (see
+      // the fence recovery tests) rather than unfencing it.
+      expect(vercel.boxes.get(BASE)!.files.has(FENCE_FILE)).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  }, 20_000);
+
+  it("retries recording where the core moved", async () => {
+    const vercel = fakeVercel({ agent: [following], movedWriteFails: 2 });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { phases } = await vercel.run();
+      expect(phases).toContain("retired");
+      expect(vercel.boxes.get(BASE)!.files.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+    } finally {
+      vercel.restore();
+    }
+  }, 20_000);
+
+  it("is caught up when the agent reached the WAL's end, however large the WAL file", async () => {
+    // SQLite reuses the WAL file: after a burst it stays large.
+    const vercel = fakeVercel({
+      agent: [
+        {
+          state: "following",
+          wal: { sent: 1_000, fileBytes: 500_000_000, frames: 3, caughtUpAt: "now" },
+        },
+      ],
+    });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { to } = await vercel.run();
+      expect(to).toBe(`${BASE}-g1`);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("isn't caught up until the agent reached the WAL's end", async () => {
+    const vercel = fakeVercel({
+      agent: [
+        { state: "following", wal: { sent: 100, fileBytes: 100, frames: 3, caughtUpAt: null } },
+      ],
+    });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error!.message).toMatch(/the copy did not catch up/);
+    } finally {
+      vercel.restore();
+    }
+  });
+
   it("deletes a successor an earlier, aborted handover left behind before creating its own", async () => {
     const vercel = fakeVercel({ agent: [following] });
     try {
@@ -512,47 +655,63 @@ describe("vercel() handover", () => {
 describe("vercel() handover fence recovery", () => {
   const sandbox = (files: Record<string, string>) => {
     const map = new Map(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]));
-    const commands: string[] = [];
     return {
       map,
-      commands,
       sbx: {
         readFileToBuffer: async ({ path }: { path: string }) => map.get(path) ?? null,
         writeFiles: async (files: { path: string; content: Buffer }[]) => {
           for (const f of files) map.set(f.path, f.content);
         },
         runCommand: async ({ args }: { args: string[] }) => {
-          commands.push(args.join(" "));
-          map.delete(FENCE_FILE);
+          for (const word of args.join(" ").split(/[\s;]+/)) map.delete(word);
           return { exitCode: 0, stdout: async () => "" };
         },
       },
     };
   };
+  const stale = 1_000 + FENCE_STALE_MS;
+  const fenced = () =>
+    sandbox({
+      [FENCE_FILE]: JSON.stringify({ since: 1_000 }),
+      "/data/trust": fencedTrust(`${BASE}-g1`),
+      "/data/trust.before-handover": TRUST,
+    });
 
   it("leaves a fence alone while its handover may still commit", async () => {
-    const { sbx, map } = sandbox({
-      [FENCE_FILE]: JSON.stringify({ since: 1_000 }),
-      "/data/trust": "fenced",
-    });
-    expect(await clearStaleFence(sbx, 1_000 + FENCE_STALE_MS - 1)).toBe(false);
+    const { sbx, map } = fenced();
+    expect(await clearStaleFence(sbx, BASE, async () => BASE, stale - 1)).toBe("fresh");
     expect(map.has(FENCE_FILE)).toBe(true);
   });
 
-  it("clears a stale fence and gives the core its trust back", async () => {
-    const { sbx, map } = sandbox({
-      [FENCE_FILE]: JSON.stringify({ since: 1_000 }),
-      "/data/trust": "fenced",
-      "/data/trust.before-handover": TRUST,
-    });
-    expect(await clearStaleFence(sbx, 1_000 + FENCE_STALE_MS)).toBe(true);
+  it("clears a stale fence whose handover never committed, and gives the core its trust back", async () => {
+    const { sbx, map } = fenced();
+    expect(await clearStaleFence(sbx, BASE, async () => BASE, stale)).toBe("unfenced");
     expect(map.has(FENCE_FILE)).toBe(false);
     expect(map.get("/data/trust")?.toString()).toBe(TRUST);
   });
 
-  it("finds nothing to clear without a fence", async () => {
+  it("never unfences a source whose handover committed: it marks it moved instead", async () => {
+    // The commit flipped the base, but the function died before retiring
+    // the source: unfencing it would start a second writer on old data.
+    const { sbx, map } = fenced();
+    expect(await clearStaleFence(sbx, BASE, async () => `${BASE}-g1`, stale)).toBe("moved");
+    expect(map.get(MOVED_FILE)?.toString()).toBe(`${BASE}-g1\n`);
+    expect(map.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}`);
+  });
+
+  it("leaves a stale fence alone while the base's tags can't be read", async () => {
+    const { sbx, map } = fenced();
+    const unreadable = async (): Promise<string> => {
+      throw new Error("Status code 503 is not ok");
+    };
+    expect(await clearStaleFence(sbx, BASE, unreadable, stale)).toBe("unknown");
+    expect(map.has(FENCE_FILE)).toBe(true);
+    expect(map.has(MOVED_FILE)).toBe(false);
+  });
+
+  it("finds nothing to settle without a fence", async () => {
     const { sbx } = sandbox({});
-    expect(await clearStaleFence(sbx)).toBe(false);
+    expect(await clearStaleFence(sbx, BASE, async () => BASE)).toBe("none");
   });
 
   it("outlives any handover that could still commit", () => {

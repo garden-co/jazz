@@ -284,6 +284,8 @@ const START_FAILURE_HOLD_MS = 30_000;
 
 /** A busy core hands over to a fresh Sandbox once its session is this old (`rotateAfterMs`). */
 const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
+/** A wake that finds a handover cutting over checks its fence at most this often. */
+const FENCE_CHECK_MS = 30_000;
 /** After a handover that aborted, its session tries again this much later. */
 const HANDOVER_RETRY_MS = 10 * 60_000;
 
@@ -1341,6 +1343,10 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
    * all (a 404): then, and only then, may a wake create one. Any other
    * failure is a `LookupError`.
    */
+  /** The Sandbox the base's tags name as live (no `name` change); rejects when unreadable. */
+  const lookupLive = async (): Promise<string> =>
+    liveName(coreBase, (await sdk.Sandbox.get({ name: coreBase, resume: false, ...creds })).tags);
+
   const resolveLive = async (): Promise<boolean> => {
     let baseSbx: SandboxHandle;
     try {
@@ -1590,29 +1596,55 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       }
       /** Since when this session's core has listened while the router said it doesn't. */
       let unroutedSince: number | undefined;
-      /** A handover is cutting over: look up where the core went often, not every 5 s. */
+      /**
+       * A handover is cutting over in this Sandbox: its core is down on
+       * purpose. Until it answers again, or the base names another Sandbox,
+       * this wake only looks (about two API calls a second), and settles a
+       * fence the handover left behind at most every `FENCE_CHECK_MS`.
+       */
       let cuttingOver = false;
+      let fenceCheckedAt = -Infinity;
       while (!ok && sbx && performance.now() < deadline) {
         const fails: Record<string, number> = {};
-        ok = await healthy(base, cuttingOver ? 500 : 5_000, fails);
+        ok = await healthy(base, cuttingOver ? 1_000 : 5_000, fails);
         for (const [why, n] of Object.entries(fails))
           healthFails[why] = (healthFails[why] ?? 0) + n;
         if (ok) break;
-        const failure = await startError(sbx);
-        cuttingOver = !!failure?.handingOver;
-        if (failure?.moved || failure?.handingOver) {
+        const failure = cuttingOver ? undefined : await startError(sbx);
+        if (failure?.handingOver) cuttingOver = true;
+        if (failure?.moved || cuttingOver) {
           // A handover moved this core, or is cutting over: follow it once it
-          // committed. A fence its handover left behind is cleared once it
-          // can no longer commit (see `clearStaleFence`).
-          if (failure.handingOver && (await clearStaleFence(sbx).catch(() => false))) {
-            steps.add("cleared a handover's stale fence");
-          }
+          // committed.
           const before = name;
           await resolveLive().catch(() => true);
           if (name !== before) {
             steps.add(`followed its handover to ${name}`);
             sbx = null;
             break;
+          }
+          if (cuttingOver && performance.now() - fenceCheckedAt >= FENCE_CHECK_MS) {
+            fenceCheckedAt = performance.now();
+            // A fence whose handover can no longer commit: settle it by the
+            // base's tags (see `clearStaleFence`).
+            const settled = await clearStaleFence(sbx, name, lookupLive).catch(() => "unknown");
+            if (settled === "moved") {
+              steps.add("found a handover that committed but never retired its source");
+              const now = await lookupLive().catch(() => name);
+              name = now;
+              sbx = null;
+              break;
+            }
+            if (settled === "unfenced" || settled === "none") {
+              if (settled === "unfenced") steps.add("cleared a handover's stale fence");
+              cuttingOver = false;
+              await startServer(sbx);
+              continue;
+            }
+          }
+          if (cuttingOver) {
+            sbx = await getRunning();
+            if (sbx) base = sbx.domain(VERCEL_CORE_PORT);
+            continue;
           }
         }
         if (failure?.permanent) await giveUp(sbx, failure.why);

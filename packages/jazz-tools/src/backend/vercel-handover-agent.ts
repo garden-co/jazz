@@ -338,7 +338,7 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
     heartbeat: Date.now(),
     mainBytes: 0,
     mainSent: 0,
-    wal: { generation: null, sent: 0, frames: 0, checksum: null, fileBytes: 0 },
+    wal: { generation: null, sent: 0, frames: 0, checksum: null, fileBytes: 0, caughtUpAt: null },
     error: null,
   };
   const save = () => { st.heartbeat = Date.now(); writeJsonAtomic(statusFile, st); };
@@ -411,23 +411,27 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
   let walFd = null;
   let header = null;
   let following = true;
+  // When a pass last reached the end of the WAL's intact frames: the copy
+  // is caught up then. (The WAL file's size says nothing: SQLite reuses the
+  // file, so it keeps the size of its largest burst.)
+  const caughtUp = () => { st.wal.caughtUpAt = Date.now(); };
   async function followWal() {
     if (walFd === null) {
-      if (!fs.existsSync(walPath)) return;
+      if (!fs.existsSync(walPath)) return caughtUp();
       walFd = fs.openSync(walPath, "r");
     }
     const size = fs.fstatSync(walFd).size;
     st.wal.fileBytes = size;
     const headBuf = Buffer.alloc(WAL_HEADER);
-    if (fs.readSync(walFd, headBuf, 0, WAL_HEADER, 0) < WAL_HEADER) return;
+    if (fs.readSync(walFd, headBuf, 0, WAL_HEADER, 0) < WAL_HEADER) return caughtUp();
     const h = parseWalHeader(headBuf);
-    if (!h) return;
+    if (!h) return caughtUp();
     if (!header || h.generation !== header.generation) {
       // A new WAL generation: every frame of the previous one is in the
       // database file already (or none was sent), so it starts over.
       if (header) log("WAL restarted (generation " + h.generation + ")");
       header = h;
-      st.wal = { generation: h.generation, sent: 0, frames: 0, checksum: h.checksum, fileBytes: size };
+      st.wal = { generation: h.generation, sent: 0, frames: 0, checksum: h.checksum, fileBytes: size, caughtUpAt: null };
     }
     const frameSize = FRAME_HEADER + h.pageSize;
     // Whole frames per read; doubled while one transaction is larger.
@@ -435,14 +439,14 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
     for (;;) {
       const from = st.wal.sent === 0 ? WAL_HEADER : st.wal.sent;
       const want = Math.min(size - from, frames * frameSize);
-      if (want < frameSize) return;
+      if (want < frameSize) return caughtUp();
       const buf = Buffer.alloc(want);
       const got = fs.readSync(walFd, buf, 0, want, from);
       const scan = scanFrames(h, buf.subarray(0, got - (got % frameSize)), st.wal.checksum);
       if (scan.end === 0) {
         // No whole transaction in this read: read more, unless the file has
         // no more (a transaction still being written, or the WAL's end).
-        if (want < frames * frameSize) return;
+        if (want < frames * frameSize) return caughtUp();
         frames *= 2;
         continue;
       }

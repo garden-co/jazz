@@ -70,8 +70,8 @@ export const FENCE_STALE_MS = 180_000;
 const COPY_DEADLINE_MS = 30 * 60_000;
 /** The source's agent writes its status every second; silence this long is failure. */
 const AGENT_SILENT_MS = 20_000;
-/** The cutover waits for the WAL copy to be behind by at most this much. */
-const CAUGHT_UP_BYTES = 16 * 1024 * 1024;
+/** The cutover waits for the WAL copy to have reached the WAL's end this recently. */
+const CAUGHT_UP_WITHIN_MS = 3_000;
 
 export type HandoverPhase =
   | "claimed"
@@ -138,11 +138,23 @@ export function stopCoreScript(root = ""): string {
   return `set -u
 data=${q(`${root}/data`)}
 run=${q(`${root}/tmp`)}
-pid=$(cat "$run/jazz.pid" 2>/dev/null || true)
-cmdline=$(tr '\\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" || true)
+# Under the start lock, for the whole stop: a start that passed its fence
+# check before the fence finishes first (and is stopped below), and no start
+# begins until this one is done (and then sees the fence).
+exec 9>"$run/jazz.lock"
+flock 9
 # Gone, or exited and not yet reaped by its parent (a zombie runs nothing).
 running() { [ -e "/proc/$1" ] && [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != Z ]; }
-if [ -n "$pid" ] && [[ "$cmdline" == *"$data/bin/jazz-napi-"* ]]; then
+pid=$(cat "$run/jazz.pid" 2>/dev/null || true)
+cmdline=$(tr '\\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" || true)
+# A start that just let go of the lock is still its start script for a
+# moment, until it execs the core.
+for _ in $(seq 50); do
+  [ -n "$pid" ] && running "$pid" && [[ "$cmdline" == *jazz-start-* ]] || break
+  sleep 0.1
+  cmdline=$(tr '\\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" || true)
+done
+if [ -n "$pid" ] && running "$pid" && [[ "$cmdline" == *"$data/bin/jazz-napi-"* || "$cmdline" == *jazz-start-* ]]; then
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq $(( \${1:-30} * 10 ))); do running "$pid" || exit 0; sleep 0.1; done
   kill -KILL "$pid" 2>/dev/null || true
@@ -234,7 +246,7 @@ interface AgentStatus {
   heartbeat: number;
   mainBytes: number;
   mainSent: number;
-  wal: { sent: number; fileBytes: number; frames: number };
+  wal: { sent: number; fileBytes: number; frames: number; caughtUpAt?: number | null };
   error: string | null;
 }
 
@@ -421,9 +433,13 @@ export async function handOver(params: HandoverParams): Promise<string> {
       if (status && now() - status.heartbeat > AGENT_SILENT_MS) {
         return await abort(`the source's agent went silent ${now() - status.heartbeat} ms ago`);
       }
+      // Caught up: a pass of the agent's (by its own clock) reached the end
+      // of the WAL's intact frames recently.
+      const caughtUpAt = status?.wal.caughtUpAt;
       if (
         status?.state === "following" &&
-        status.wal.fileBytes - status.wal.sent <= CAUGHT_UP_BYTES
+        typeof caughtUpAt === "number" &&
+        status.heartbeat - caughtUpAt <= CAUGHT_UP_WITHIN_MS
       )
         break;
       if (now() > copyDeadline)
@@ -495,14 +511,38 @@ export async function handOver(params: HandoverParams): Promise<string> {
         `the cutover took ${now() - fencedAt} ms, past the ${FENCE_COMMIT_DEADLINE_MS} ms commit deadline`,
       );
     }
-    await baseSbx.update({
-      tags: { ...baseSbx.tags, [LIVE_TAG]: successorName, [GENERATION_TAG]: String(generation) },
-      // The base is never resumed again, and Vercel removes a Sandbox whose
-      // snapshot expired: its snapshot never expires, so its tags, the
-      // core's address, stay.
-      snapshotExpiration: 0,
-      keepLastSnapshots: { count: 1, expiration: 0 },
-    });
+    const failed = await baseSbx
+      .update({
+        tags: { ...baseSbx.tags, [LIVE_TAG]: successorName, [GENERATION_TAG]: String(generation) },
+        // The base is never resumed again, and Vercel removes a Sandbox whose
+        // snapshot expired: its snapshot never expires, so its tags, the
+        // core's address, stay.
+        snapshotExpiration: 0,
+        keepLastSnapshots: { count: 1, expiration: 0 },
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => ({ error }),
+      );
+    if (failed) {
+      // A failed call may still have been applied (a timeout, a 5xx after
+      // the write): only the base's tags say whether the commit happened.
+      const live = await sdk.Sandbox.get({ name: base, resume: false, ...creds }).then(
+        (b) => liveName(base, b.tags),
+        () => undefined,
+      );
+      if (live === undefined) {
+        // Unknown: neither side may be thrown away. The source stays fenced
+        // (no core runs on it) and the successor stays; whichever instance
+        // finds the fence stale reads the tags and settles it either way
+        // (see `clearStaleFence`).
+        phase = "committed";
+        throw new Error(
+          `vercel(): handing core ${base} over to ${successorName}: the commit failed (${String(failed.error)}) and the base couldn't be read back; the source stays fenced until a later wake settles it`,
+        );
+      }
+      if (live !== successorName) throw failed.error;
+    }
     enter(
       "committed",
       `${successorName} serves core ${base}, ${now() - fencedAt} ms after the fence`,
@@ -517,7 +557,11 @@ export async function handOver(params: HandoverParams): Promise<string> {
   // Best effort: the commit already moved every lookup to the successor, and
   // the fence keeps any core off the source's Drive whatever happens here.
   try {
-    await source.writeFiles([{ path: MOVED_FILE, content: Buffer.from(`${successorName}\n`) }]);
+    // The fence goes only once the source says where its core went; until
+    // then `clearStaleFence` reads the base's tags before it unfences.
+    await retry(() =>
+      source.writeFiles([{ path: MOVED_FILE, content: Buffer.from(`${successorName}\n`) }]),
+    );
     await run(source, `rm -f ${FENCE_FILE} ${TRUST_BEFORE_FENCE_FILE} /tmp/jazz-handover-*`);
     await source.stop();
     // Generation 0 stays: older versions look a core up by its name only, and
@@ -531,35 +575,57 @@ export async function handOver(params: HandoverParams): Promise<string> {
     }
     enter("retired", sourceName);
   } catch (error) {
+    // Still committed; the source stays fenced (never retired), and a wake
+    // that finds its fence stale marks it moved (see `clearStaleFence`).
     params.onPhase?.(
-      "retired",
-      `cleaning up ${sourceName} failed (its core stays fenced): ${String(error)}`,
+      "committed",
+      `retiring ${sourceName} failed, so it stays fenced: ${String(error)}`,
     );
   }
   return successorName;
 }
 
 /**
- * Clear a fence another instance's handover left behind and never committed
- * or aborted (its function died): once it is `FENCE_STALE_MS` old, the
- * handover can't commit any more, so the source's core may start again.
- * Returns whether it cleared one.
+ * Settle a fence another instance's handover left behind (its function died,
+ * or its commit's outcome was unknown) once it is `FENCE_STALE_MS` old, when
+ * that handover can no longer commit:
+ *
+ * - if the base's tags name another Sandbox, the handover did commit: the
+ *   source is marked as moved there (and stays fenced from older versions
+ *   by its trust file), never unfenced;
+ * - if they name this Sandbox, it didn't: the trust comes back, the fence
+ *   goes, and the core may start here again;
+ * - if they can't be read, nothing changes.
  */
 export async function clearStaleFence(
   sbx: Pick<HandoverSandbox, "readFileToBuffer" | "writeFiles" | "runCommand">,
+  /** This Sandbox's name. */
+  self: string,
+  /** The Sandbox the base's tags name as live; rejects when they can't be read. */
+  live: () => Promise<string>,
   now: number = Date.now(),
-): Promise<boolean> {
+): Promise<"none" | "fresh" | "unknown" | "unfenced" | "moved"> {
   const raw = (await sbx.readFileToBuffer({ path: FENCE_FILE }).catch(() => null))?.toString(
     "utf8",
   );
-  if (raw === undefined) return false;
+  if (raw === undefined) return "none";
   let since = 0;
   try {
     since = Number(JSON.parse(raw).since) || 0;
   } catch {
     // An unreadable fence is as old as can be.
   }
-  if (now - since < FENCE_STALE_MS) return false;
+  if (now - since < FENCE_STALE_MS) return "fresh";
+  const current = await live().catch(() => undefined);
+  if (current === undefined) return "unknown";
+  if (current !== self) {
+    await sbx.writeFiles([{ path: MOVED_FILE, content: Buffer.from(`${current}\n`) }]);
+    await sbx.runCommand({
+      cmd: "bash",
+      args: ["-c", `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f ${FENCE_FILE}; exit 0`],
+    });
+    return "moved";
+  }
   const before = await sbx.readFileToBuffer({ path: TRUST_BEFORE_FENCE_FILE }).catch(() => null);
   if (before) await sbx.writeFiles([{ path: TRUST_FILE, content: before }]);
   await sbx.runCommand({
@@ -569,7 +635,19 @@ export async function clearStaleFence(
       `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f ${FENCE_FILE} ${TRUST_BEFORE_FENCE_FILE}; exit 0`,
     ],
   });
-  return true;
+  return "unfenced";
+}
+
+/** `f`, tried up to 3 times. */
+async function retry<T>(f: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await f();
+    } catch (error) {
+      if (i >= 2) throw error;
+      await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+    }
+  }
 }
 
 /** Poll `check` every `everyMs` until it holds or `timeoutMs` passed. */

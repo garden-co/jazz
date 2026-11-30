@@ -368,6 +368,31 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     expect(spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]).status).toBe(0);
   });
 
+  it("stops a core whose start was already under way when the handover fenced the Drive", async () => {
+    installFake("1.0.0");
+    // A start that passed its fence check holds the start lock, and only
+    // launches its core a moment later.
+    const lateStart = spawn(
+      "bash",
+      [
+        "-c",
+        `exec 9>"$R/tmp/jazz.lock"; flock 9; sleep 0.5; echo $$ > "$R/tmp/jazz.pid"; exec 9>&-; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'`,
+      ],
+      { env: { ...process.env, R: root }, stdio: "ignore" },
+    );
+    children.push(lateStart);
+    await new Promise((r) => setTimeout(r, 100));
+    writeFileSync(join(root, "data/handover-fence"), '{"attempt":"a","since":1}');
+    // The cutover's stop waits for that start, then stops its core.
+    const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
+    expect(stopped.status).toBe(0);
+    await new Promise((r) => setTimeout(r, 300));
+    const state = existsSync(`/proc/${lateStart.pid}/stat`)
+      ? readFileSync(`/proc/${lateStart.pid}/stat`, "utf8").split(" ")[2]
+      : "gone";
+    expect(["Z", "gone"]).toContain(state);
+  });
+
   it("says why it won't run an older core than the Drive's", async () => {
     installFake("1.0.0");
     writeFileSync(join(root, "data/version"), "9.0.0\n");
