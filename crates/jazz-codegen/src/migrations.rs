@@ -50,10 +50,30 @@ pub fn create(
         todos: Vec::new(),
         note: None,
     };
+    // Every `migrations create` moves an app with Jazz's system tables to the
+    // newest system policies, whatever else it writes: when it writes no
+    // version, by the file's `encryption.systemPolicies` alone.
+    let policies_only = |app: &App, note: Option<String>| -> Result<Created, CodegenError> {
+        let moved = move_policies_only(text, has_system_tables(app))?;
+        let (app, moved_note) = match moved {
+            Some((app, moved_note)) => (app, Some(moved_note)),
+            None => (text.to_string(), None),
+        };
+        let note = match (note, moved_note) {
+            (Some(note), Some(moved)) => Some(format!("{note}\n{moved}")),
+            (note, moved) => note.or(moved),
+        };
+        Ok(Created {
+            app,
+            changed: false,
+            todos: Vec::new(),
+            note,
+        })
+    };
     let Some(bindings) = bindings else {
         // No bindings: the app has no earlier version yet.
-        App::load(app_json).map_err(CodegenError::from_artifact)?;
-        return Ok(unchanged());
+        let app = App::load(app_json).map_err(CodegenError::from_artifact)?;
+        return policies_only(&app, None);
     };
     let recorded = bindings::read(lang, bindings)?;
     // The file as it is: when it already holds the bindings' version,
@@ -71,7 +91,7 @@ pub fn create(
         Ok(app) => {
             if bindings::check_recorded_version(&app.compiled, &recorded)? {
                 if app.compiled.current != recorded.current {
-                    return Ok(unchanged());
+                    return policies_only(&app, None);
                 }
                 let (_, fragment) =
                     artifact::migration_target_schema(app_json, &recorded.current_schema)
@@ -128,12 +148,12 @@ pub fn create(
         // declarations against the version whose rows it will keep.
         let app = loaded.map_err(CodegenError::from_artifact)?;
         bindings::check_index_transition(&recorded, to, app.compiled.current_entries())?;
-        return Ok(Created {
-            note: Some(
+        return policies_only(
+            &app,
+            Some(
                 "only single-column indexes changed: no migration needed; run `npx jazz-tools generate`".into(),
             ),
-            ..unchanged()
-        });
+        );
     }
     let version = SchemaHash::compute(from).to_string()[..12].to_string();
 
@@ -216,6 +236,38 @@ pub fn create(
         todos,
         note: moved,
     })
+}
+
+/// Whether `app`'s current version has Jazz's system tables: an encrypted
+/// app, whose system policies a `migrations create` moves.
+fn has_system_tables(app: &App) -> bool {
+    app.compiled
+        .current_schema()
+        .iter()
+        .any(|(name, _)| artifact::system_tables::is_system_table(name.as_str()))
+}
+
+/// `text` with an app that has Jazz's system tables moved to the newest
+/// system policies, keeping its system tables version (a newer one needs a
+/// version and a migration), and the note saying so; `None` when nothing
+/// moved.
+fn move_policies_only(
+    text: &str,
+    system_tables: bool,
+) -> Result<Option<(String, String)>, CodegenError> {
+    if !system_tables {
+        return Ok(None);
+    }
+    let mut root = artifact::json::parse(text.as_bytes()).map_err(CodegenError::new)?;
+    let Json::Object(top) = &mut root else {
+        return Err(CodegenError::new(format!(
+            "{}: must be a JSON object",
+            artifact::APP_FILE
+        )));
+    };
+    let tables = usize::try_from(number(top, "systemTablesVersion").unwrap_or(1))
+        .map_err(|_| CodegenError::new("systemTablesVersion is out of range"))?;
+    Ok(move_to_newest(top, Some(tables))?.map(|note| (artifact::json::print(&root), note)))
 }
 
 /// `top[key]` as a whole number, when it is one.

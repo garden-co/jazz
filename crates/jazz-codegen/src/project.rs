@@ -351,6 +351,18 @@ pub fn migrations_create(
         }
     }
     let Some((lang, text)) = committed else {
+        // No version to migrate from, but the app still moves to the newest
+        // system policies, as every `migrations create` moves it.
+        if let Some(&Selected { lang, .. }) = langs.first() {
+            let created = crate::migrations::create(lang, &app_json, None, name)
+                .map_err(ProjectError::from_codegen)?;
+            if created.app.as_bytes() != app_json.as_slice() {
+                std::fs::write(&app_path, &created.app)
+                    .map_err(|error| format!("{}: {error}", shown(&app_path)))?;
+                outcome.changed = true;
+            }
+            outcome.notes.extend(created.note);
+        }
         outcome.notes.push(
             "no committed bindings, so no earlier version to migrate from: run `npx jazz-tools generate`"
                 .into(),
@@ -612,6 +624,101 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Alice's encrypted JSON app has no bindings yet, so `migrations create`
+    /// has no version to migrate from. It still moves the app to the newest
+    /// system policies, saying so, and points her at `generate`, which
+    /// never moves it.
+    #[test]
+    fn migrations_create_moves_an_app_without_bindings_to_newer_system_policies() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        let first = ENCRYPTED.replacen(
+            r#""tables""#,
+            &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+            1,
+        );
+        std::fs::write(&app_path, &first).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "move").unwrap();
+        assert!(outcome.changed, "{outcome:?}");
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert_eq!(outcome.notes[0], moved, "{:?}", outcome.notes);
+        assert!(outcome.notes[1].contains("run `npx jazz-tools generate`"));
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        assert!(file.get("migrations").is_none() && file.get("history").is_none());
+
+        let again = migrations_create(&dir, &langs, "again").unwrap();
+        assert!(!again.changed && again.notes.len() == 1, "{again:?}");
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), text);
+
+        // An app without encrypted tables has no system policies to move.
+        let plain = r#"{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": { "notes": { "columns": { "title": "string" } } }
+}
+"#;
+        std::fs::write(&app_path, plain).unwrap();
+        let untouched = migrations_create(&dir, &langs, "plain").unwrap();
+        assert!(!untouched.changed, "{untouched:?}");
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), plain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Alice's encrypted app on the first system policies only gains a
+    /// single-column index: no migration is needed, and `migrations create`
+    /// still moves the app to the newest system policies, saying so.
+    #[test]
+    fn migrations_create_moves_an_index_only_change_to_newer_system_policies() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        let first = ENCRYPTED
+            .replacen(
+                r#""tables""#,
+                &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+                1,
+            )
+            .replacen(
+                r#""columns": { "detail": "bytes" },"#,
+                r#""columns": { "detail": "bytes", "rank": "int?" },"#,
+                1,
+            );
+        std::fs::write(&app_path, &first).unwrap();
+        generate(&dir, &langs, false).unwrap();
+        let index_only = first.replacen(
+            r#""columns": { "detail": "bytes", "rank": "int?" },"#,
+            r#""columns": { "detail": "bytes", "rank": "int?" }, "indexes": ["rank"],"#,
+            1,
+        );
+        assert_ne!(index_only, first);
+        std::fs::write(&app_path, &index_only).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "index").unwrap();
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert!(
+            outcome.notes.iter().any(|note| note.contains(&moved)),
+            "{:?}",
+            outcome.notes
+        );
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Alice regenerates TypeScript bindings with a dropped column in their history.
     #[test]
     fn typescript_bindings_protect_recorded_history() {
@@ -671,12 +778,34 @@ mod tests {
     }
 
     /// Both commands accept the app file as it is and regenerate the bindings.
+    /// `migrations create` writes no version or migration: at most it moves
+    /// the app to the newest system policies, as every run does, and then
+    /// has already regenerated them.
     fn assert_accepted(dir: &Path, langs: &[Selected]) {
-        assert!(!migrations_create(dir, langs, "edit").unwrap().changed);
-        assert_eq!(
-            generate(dir, langs, false).unwrap().written,
-            [Lang::Rust.file()]
-        );
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(dir.join(APP_FILE)).unwrap()).unwrap()
+        };
+        let without_policies = |mut app: serde_json::Value| {
+            if let Some(settings) = app
+                .get_mut("encryption")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                settings.remove("systemPolicies");
+                if settings.is_empty() {
+                    app.as_object_mut().unwrap().remove("encryption");
+                }
+            }
+            app
+        };
+        let before = read();
+        let created = migrations_create(dir, langs, "edit").unwrap();
+        assert_eq!(without_policies(read()), without_policies(before));
+        let generated = generate(dir, langs, false).unwrap();
+        if created.changed {
+            assert_eq!(generated.current, [Lang::Rust.file()]);
+        } else {
+            assert_eq!(generated.written, [Lang::Rust.file()]);
+        }
         generate(dir, langs, true).unwrap();
     }
 

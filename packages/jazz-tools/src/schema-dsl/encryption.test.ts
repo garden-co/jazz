@@ -54,6 +54,35 @@ function withoutMarker(text: string): unknown {
   return rest;
 }
 
+/** `jazz.app.json` without its `encryption.systemPolicies`. */
+function withoutPolicies(text: string): unknown {
+  const app = JSON.parse(text) as { encryption?: Record<string, unknown> };
+  const { systemPolicies: _policies, ...encryption } = app.encryption ?? {};
+  return {
+    ...app,
+    encryption: Object.keys(encryption).length > 0 ? encryption : undefined,
+  };
+}
+
+/**
+ * `migrations create` then `generate` on a JSON app's directory accept the
+ * app. When `migrations create` changes the file, it only moves
+ * `encryption.systemPolicies` (every `migrations create` moves an encrypted
+ * app to the newest system policies), writing no history version or
+ * migration, and regenerates the bindings itself.
+ */
+async function acceptedByMigrationsCreate(dir: string, name: string): Promise<void> {
+  const path = join(dir, "jazz.app.json");
+  const before = await readFile(path, "utf8");
+  const created = await migrationsCreateForDir(dir, name);
+  const after = await readFile(path, "utf8");
+  expect(created.todos).toEqual([]);
+  if (created.changed) expect(withoutPolicies(after)).toEqual(withoutPolicies(before));
+  else expect(after).toBe(before);
+  const generated = await generateForDir(dir);
+  expect(created.changed ? generated.current : generated.written).toEqual(["jazz.generated.ts"]);
+}
+
 describe("declaring encryption in schema.ts", () => {
   it("generates the hand-written encrypted fixture app", async () => {
     const root = await project(`
@@ -874,8 +903,7 @@ describe("encrypted declarations across an index edit", () => {
       const first = await publish();
 
       await writeFile(path, notes(detail("a", "b", "c"), ["title"]));
-      expect((await migrationsCreateForDir(root, "index-title")).changed).toBe(false);
-      expect((await generateForDir(root)).written).toEqual(["jazz.generated.ts"]);
+      await acceptedByMigrationsCreate(root, "index-title");
       await generateForDir(root, { check: true });
       const next = await publish();
       expect(next.schema.status).toBe("published");
@@ -944,8 +972,7 @@ describe("encrypted declarations across sibling versions", () => {
         expect(await readFile(bindings)).toEqual(original);
       },
       async accepted() {
-        expect((await migrationsCreateForDir(dir, "edit")).changed).toBe(false);
-        expect((await generateForDir(dir)).written).toEqual(["jazz.generated.ts"]);
+        await acceptedByMigrationsCreate(dir, "edit");
         await generateForDir(dir, { check: true });
       },
       publish: async (server: Awaited<ReturnType<typeof startLocalJazzServer>>) =>

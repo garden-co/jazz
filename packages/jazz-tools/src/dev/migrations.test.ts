@@ -387,6 +387,48 @@ export const permissions = definePermissions({
     expect(again.note).toBeUndefined();
   });
 
+  it("moves the app and says so at every migrations create: the first, and one that writes only a snapshot", async () => {
+    const policies = await latest();
+    const tables = (
+      (await import(/* @vite-ignore */ "jazz-napi")) as { latestSystemTablesVersion(): number }
+    ).latestSystemTablesVersion();
+    const moved = `moved the app to Jazz's system tables version ${tables} and system policies version ${policies}`;
+    const cwd = await tempDir();
+    await writeFile(join(cwd, "package.json"), '{"type":"module"}');
+    const notes = `s.table({ title: s.string().encrypted(), rank: s.int().optional() }, {}, { space: "id" })`;
+    const writeSchema = (table: string) =>
+      writeFile(
+        join(cwd, "schema.ts"),
+        `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({ notes: ${table} });
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+      );
+    await writeSchema(notes);
+    const first = await createAppMigration({ cwd, name: "initial" });
+    expect(first.note).toBe(moved);
+
+    // The sidecar as the first release's tooling wrote it.
+    const [file] = await sidecars(cwd);
+    const path = join(cwd, "migrations", "snapshots", file!);
+    const sidecar = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...sidecar, systemPolicies: 1 }));
+    await generateApp({ cwd, force: true });
+
+    // An index-only edit: a snapshot and no migration.
+    await writeSchema(`${notes}.indexOnly(["rank"])`);
+    const indexed = await createAppMigration({ cwd, name: "index" });
+    expect(indexed.file).toBeUndefined();
+    expect(indexed.snapshot).toBeDefined();
+    expect(indexed.note).toBe(moved);
+    await generateApp({ cwd, force: true });
+    expect(JSON.parse(await readFile(join(cwd, "jazz.app.json"), "utf8")).encryption).toEqual({
+      systemPolicies: policies,
+    });
+  });
+
   it("carries the recorded version into jazz.app.json, and refuses one it doesn't know", async () => {
     const { cwd, appFile } = await encryptedApp();
     // The first release's version is left out of the file.

@@ -1353,8 +1353,25 @@ export async function createMigration(options: {
     return `snapshots/${snapshotFile}`;
   };
 
+  // Every `migrations create` records the newest system policies for an
+  // encrypted app (generate's baseline records none), and says so when the
+  // app moves.
+  const policiesBefore = await recordedSystemPolicies(migrationsDir);
+  const policiesNote = (tablesVersion: number) =>
+    !options.baselineOnly &&
+    Object.keys(currentEntries).length > 0 &&
+    napi.latestSystemPolicies() > policiesBefore
+      ? `moved the app to Jazz's system tables version ${tablesVersion} and system policies version ${napi.latestSystemPolicies()}`
+      : undefined;
   if (!baseline) {
-    return { changed: true, initial: true, toHash: current.hash, snapshot: await writeSnapshot() };
+    const note = policiesNote(await systemTablesVersionOf(current.schema));
+    return {
+      changed: true,
+      initial: true,
+      toHash: current.hash,
+      snapshot: await writeSnapshot(),
+      ...(note ? { note } : {}),
+    };
   }
   if (!files && hasSystemTables(baseline.schema))
     files = await loadMigrationFiles(migrationsDir, options.loadModule, true);
@@ -1406,12 +1423,14 @@ export async function createMigration(options: {
     !movingTables &&
     !(await requiresMigration(authoredTables(baseline.schema), authoredTables(current.schema)))
   ) {
+    const note = policiesNote(await systemTablesVersionOf(current.schema));
     return {
       changed: true,
       migrationRequired: false,
       fromHash: baseline.hash,
       toHash: current.hash,
       snapshot: await writeSnapshot(),
+      ...(note ? { note } : {}),
     };
   }
   // An encrypted app moves to the newest system tables and system policies
@@ -1419,7 +1438,6 @@ export async function createMigration(options: {
   // author's migration covers the app's own tables alone.
   let note: string | undefined;
   if (hasSystemTables(current.schema)) {
-    const policiesBefore = await recordedSystemPolicies(migrationsDir);
     const policies = napi.latestSystemPolicies();
     const moved = latestTables > (await systemTablesVersionOf(current.schema));
     if (moved) current = await snapshotFromVersion(options.currentTables, latestTables);

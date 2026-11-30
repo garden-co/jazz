@@ -386,6 +386,7 @@ export async function createMigration(options: CreateMigrationOptions): Promise<
         ? `Wrote the snapshot ${relative(process.cwd(), result.snapshot) || result.snapshot}: no migration is needed for this change.`
         : "No schema changes since the latest snapshot in migrations/snapshots: no migration needed.",
     );
+    if (result.note) console.log(`It ${result.note}.`);
     return null;
   }
   const file = relative(process.cwd(), result.file) || result.file;
