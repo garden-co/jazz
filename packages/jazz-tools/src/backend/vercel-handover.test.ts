@@ -3,7 +3,7 @@
 // before the commit leaves the source serving and nothing else around.
 // (The agent's copy itself is tested against real SQLite in
 // vercel-handover-agent.test.ts.)
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   COMMIT_CALL_TIMEOUT_MS,
   FENCE_COMMIT_DEADLINE_MS,
@@ -15,6 +15,7 @@ import {
   MOVED_FILE,
   RETIRED_VERSION,
   clearStaleFence,
+  type SuccessorRemoval,
   fenceFile,
   fencedTrust,
   movedFile,
@@ -523,7 +524,9 @@ describe("vercel() handover", () => {
         // Time runs normally until the fence, then jumps past the deadline.
         now: () => (fenced ? now + FENCE_COMMIT_DEADLINE_MS + 1 : now++),
       });
-      expect(error!.message).toMatch(/past the 30000 ms commit deadline|did not answer/);
+      expect(error!.message).toMatch(
+        new RegExp(`past the ${FENCE_COMMIT_DEADLINE_MS} ms commit deadline|did not answer`),
+      );
       expect(vercel.boxes.get(BASE)!.tags).toEqual({});
     } finally {
       vercel.restore();
@@ -571,7 +574,9 @@ describe("vercel() handover", () => {
     try {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { error } = await vercel.run();
-      expect(error!.message).toMatch(/the commit's API call took over 15000 ms/);
+      expect(error!.message).toContain(
+        `the commit's API call took over ${COMMIT_CALL_TIMEOUT_MS} ms`,
+      );
       expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
       expect(vercel.boxes.get(BASE)!.files.has(FENCE_FILE)).toBe(true);
     } finally {
@@ -852,20 +857,78 @@ describe("vercel() handover fence recovery", () => {
     expect(map.has(FENCE_FILE)).toBe(true);
   });
 
+  /** A successor removal that logs what it did, and runs `during` at each step. */
+  const removal = (during: Partial<Record<"stop" | "deleteSandbox", () => void>> = {}) => {
+    const done: string[] = [];
+    const ops: SuccessorRemoval = {
+      stop: async (name) => {
+        done.push(`stop ${name}`);
+        during.stop?.();
+      },
+      deleteSandbox: async (name) => {
+        done.push(`delete Sandbox ${name}`);
+        during.deleteSandbox?.();
+      },
+    };
+    return { done, ops };
+  };
+
   it("clears a stale fence whose handover never committed, and gives the core its trust back", async () => {
     const { sbx, map } = fenced();
-    const removed: string[] = [];
-    const remove = async (name: string) => {
-      removed.push(name);
-    };
-    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale, remove)).toBe(
-      "unfenced",
-    );
-    // Its successor went first: a commit landing even later names a Sandbox
-    // that is gone, never a second core.
-    expect(removed).toEqual([`${BASE}-g1`]);
+    const { done, ops } = removal();
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale, ops)).toBe("unfenced");
+    // Its successor's Sandbox went first: a commit landing even later names
+    // a Sandbox that is gone, never a second core. Its Drive stays (a later
+    // handover's leftover sweep deletes it).
+    expect(done).toEqual([`stop ${BASE}-g1`, `delete Sandbox ${BASE}-g1`]);
     expect(map.has(FENCE_FILE)).toBe(false);
     expect(map.get("/data/trust")?.toString()).toBe(TRUST);
+  });
+
+  it("marks the source moved, deleting nothing, when the commit lands while its successor stops", async () => {
+    // A frozen handover thaws and commits, or the first read of the tags was
+    // stale: the successor is the live core, merely stopped, and any wake
+    // resumes it.
+    const { sbx, map } = fenced();
+    let tags = BASE;
+    const { done, ops } = removal({ stop: () => (tags = `${BASE}-g1`) });
+    expect(await clearStaleFence(sbx, BASE, BASE, async () => tags, stale, ops)).toBe("moved");
+    expect(done).toEqual([`stop ${BASE}-g1`]);
+    expect(map.get(MOVED_FILE)?.toString()).toBe(
+      `{"format":1,"successor":"${BASE}-g1","base":"${BASE}"}\n`,
+    );
+    expect(map.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}`);
+  });
+
+  it("keeps the source fenced, and never touches a Drive, when the commit lands while its successor is deleted", async () => {
+    const { sbx, map } = fenced();
+    let tags = BASE;
+    const { done, ops } = removal({ deleteSandbox: () => (tags = `${BASE}-g1`) });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await clearStaleFence(sbx, BASE, BASE, async () => tags, stale, ops)).toBe("unknown");
+      // The live store is on the successor's Drive, which nothing deleted;
+      // the log says how to bring the core back.
+      expect(done).toEqual([`stop ${BASE}-g1`, `delete Sandbox ${BASE}-g1`]);
+      expect(String(errors.mock.calls[0]?.[0])).toContain(`create a Sandbox named ${BASE}-g1`);
+    } finally {
+      errors.mockRestore();
+    }
+    expect(map.has(FENCE_FILE)).toBe(true);
+    expect(map.get("/data/trust")?.toString()).toBe(`${fencedTrust(`${BASE}-g1`)}`);
+  });
+
+  it("keeps the source fenced when the tags can't be read after its successor stopped", async () => {
+    const { sbx, map } = fenced();
+    let reads = 0;
+    const tags = async () => {
+      if (reads++ === 0) return BASE;
+      throw new Error("Status code 503 is not ok");
+    };
+    const { done, ops } = removal();
+    expect(await clearStaleFence(sbx, BASE, BASE, tags, stale, ops)).toBe("unknown");
+    expect(done).toEqual([`stop ${BASE}-g1`]);
+    expect(map.has(FENCE_FILE)).toBe(true);
   });
 
   it("never unfences a source whose handover committed: it marks it moved instead", async () => {
@@ -911,10 +974,13 @@ describe("vercel() handover fence recovery", () => {
     const failing = async () => {
       throw new Error("Status code 500 is not ok");
     };
-    expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale, failing)).toBe(
-      "unknown",
-    );
-    expect(map.has(FENCE_FILE)).toBe(true);
+    for (const ops of [
+      { stop: failing, deleteSandbox: async () => {} },
+      { stop: async () => {}, deleteSandbox: failing },
+    ]) {
+      expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale, ops)).toBe("unknown");
+      expect(map.has(FENCE_FILE)).toBe(true);
+    }
     // Nor without a way to remove it.
     expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, stale)).toBe("unknown");
     expect(map.has(FENCE_FILE)).toBe(true);
@@ -930,7 +996,7 @@ describe("vercel() handover fence recovery", () => {
     // timeout; a stale fence comes well after both.
     expect(
       FENCE_STALE_MS - (FENCE_COMMIT_DEADLINE_MS + COMMIT_CALL_TIMEOUT_MS),
-    ).toBeGreaterThanOrEqual(45_000);
+    ).toBeGreaterThanOrEqual(60_000);
   });
 });
 

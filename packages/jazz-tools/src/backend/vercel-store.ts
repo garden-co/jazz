@@ -39,6 +39,7 @@ import {
   liveName,
   type HandoverSandbox,
   type HandoverSdk,
+  type SuccessorRemoval,
 } from "./vercel-handover.js";
 import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
@@ -1526,35 +1527,32 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
     liveName(coreBase, (await sdk.Sandbox.get({ name: coreBase, resume: false, ...creds })).tags);
 
   /**
-   * Delete a successor generation a handover left uncommitted (its Sandbox,
-   * then its Drive once Vercel has detached it). Never the base.
+   * How a stale-fence settle takes a handover's uncommitted successor out of
+   * the way: its Sandbox only, never its Drive (see `clearStaleFence`).
+   * Never the base.
    */
-  const removeGeneration = async (generation: string) => {
+  const getGeneration = async (generation: string) => {
     if (generation === coreBase) throw new Error("never removes the base Sandbox");
-    const sbx = await sdk.Sandbox.get({ name: generation, resume: false, ...creds }).catch(
+    return sdk.Sandbox.get({ name: generation, resume: false, ...creds }).catch(
       (error: unknown) => {
         if (isNotFound(error)) return null;
         throw error;
       },
     );
-    await sbx?.stop().catch(() => {});
-    await sbx?.delete?.();
-    for (let i = 0; ; i++) {
-      const drive = await sdk.Drive.get({ name: driveName(generation), ...creds }).catch(
-        (error: unknown) => {
-          if (isNotFound(error)) return null;
-          throw error;
-        },
-      );
-      if (!drive?.delete) return;
-      const refused = await drive.delete().then(
-        () => undefined,
-        (error: unknown) => error,
-      );
-      if (refused === undefined) return;
-      if (i >= 30 || !/409|attached/i.test(String(refused))) throw refused;
-      await sleep(2_000);
-    }
+  };
+  const uncommittedSuccessor: SuccessorRemoval = {
+    stop: async (generation) => {
+      const sbx = await getGeneration(generation);
+      if (!sbx || sbx.status === "stopped") return;
+      await sbx.stop().catch(async (error: unknown) => {
+        // Already stopping or stopped (a race with Vercel's own stop) is fine.
+        const now = await getGeneration(generation);
+        if (now && now.status !== "stopped" && now.status !== "stopping") throw error;
+      });
+    },
+    deleteSandbox: async (generation) => {
+      await (await getGeneration(generation))?.delete?.();
+    },
   };
 
   const resolveLive = async (): Promise<boolean> => {
@@ -1865,7 +1863,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
               coreBase,
               lookupLive,
               Date.now(),
-              removeGeneration,
+              uncommittedSuccessor,
             ).catch(() => "unknown");
             if (settled === "moved") {
               steps.add("found a handover that committed but never retired its source");

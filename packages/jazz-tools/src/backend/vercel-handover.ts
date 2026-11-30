@@ -62,12 +62,20 @@ export const LIVE_TAG = "jazz-live";
 /** The base Sandbox's tag counting its handovers (the live generation). */
 export const GENERATION_TAG = "jazz-generation";
 
-/** A commit comes this soon after the fence, or the handover aborts. */
-export const FENCE_COMMIT_DEADLINE_MS = 30_000;
-/** Another instance clears a fence only once it is this old. */
+/**
+ * A commit comes this soon after the fence, or the handover aborts. Fence to
+ * commit takes about a second on real Vercel (the copy is caught up before
+ * the fence, so only the last frames move after it).
+ */
+export const FENCE_COMMIT_DEADLINE_MS = 20_000;
+/**
+ * Another instance clears a fence only once it is this old: a minute past
+ * the latest a commit could still land (deadline plus the call's timeout),
+ * for clocks and an API that applies a call late.
+ */
 export const FENCE_STALE_MS = 90_000;
-/** The commit's API call gives up after this long, well inside `FENCE_STALE_MS`. */
-export const COMMIT_CALL_TIMEOUT_MS = 15_000;
+/** The commit's API call gives up after this long (the update takes well under a second). */
+export const COMMIT_CALL_TIMEOUT_MS = 10_000;
 /**
  * Retiring touches the source (stop, delete) only while its fence is this
  * far from stale: what follows a check must finish before another instance
@@ -777,6 +785,14 @@ export async function handOver(params: HandoverParams): Promise<string> {
  *   goes, and the core may start here again;
  * - if they can't be read, nothing changes.
  */
+/** How a stale-fence settle takes a handover's uncommitted successor out of the way. */
+export interface SuccessorRemoval {
+  /** Stops its Sandbox; resolves when there is none. */
+  stop(name: string): Promise<void>;
+  /** Deletes its Sandbox, never its Drive; resolves when there is none. */
+  deleteSandbox(name: string): Promise<void>;
+}
+
 export async function clearStaleFence(
   sbx: Pick<HandoverSandbox, "readFileToBuffer" | "writeFiles" | "runCommand">,
   /** This Sandbox's name. */
@@ -787,12 +803,16 @@ export async function clearStaleFence(
   live: () => Promise<string>,
   now: number = Date.now(),
   /**
-   * Deletes the handover's successor (Sandbox and Drive) before the source
-   * is unfenced, so that a commit landing even later (its function frozen
-   * past every deadline) names a Sandbox that is gone, never a second core
-   * with an older copy. Rejects when it couldn't: then nothing is unfenced.
+   * Takes the handover's successor out of the way before the source is
+   * unfenced, so that a commit landing even later (its function frozen past
+   * every deadline) names a Sandbox that is gone, never a second core with
+   * an older copy. Each rejects when it couldn't: then nothing is unfenced.
+   * Never its Drive: the tags may name the successor by the time it goes
+   * (a commit that landed meanwhile, or a stale read of the tags), and its
+   * Drive is then the live store. A later handover's leftover sweep deletes
+   * the Drive, once the tags verifiably name another Sandbox.
    */
-  removeSuccessor?: (name: string) => Promise<void>,
+  successor?: SuccessorRemoval,
 ): Promise<"none" | "fresh" | "unknown" | "unfenced" | "moved"> {
   const raw = (await sbx.readFileToBuffer({ path: FENCE_FILE }).catch(() => null))?.toString(
     "utf8",
@@ -814,27 +834,52 @@ export async function clearStaleFence(
   if (now - fence.since < FENCE_STALE_MS) return "fresh";
   const current = await live().catch(() => undefined);
   if (current === undefined) return "unknown";
-  if (current !== self) {
-    await sbx.writeFiles(retiredFiles(current, base));
+  const markMoved = async (to: string) => {
+    await sbx.writeFiles(retiredFiles(to, base));
     await sbx.runCommand({
       cmd: "bash",
       args: ["-c", `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f ${FENCE_FILE}; exit 0`],
     });
-    return "moved";
-  }
+    return "moved" as const;
+  };
+  if (current !== self) return markMoved(current);
   if (typeof fence.successor === "string" && fence.successor !== self) {
-    if (!removeSuccessor) return "unknown";
+    const next = fence.successor;
+    if (!successor) return "unknown";
+    // 1. Stop it: undone by any wake if it turns out to be live.
     try {
-      await removeSuccessor(fence.successor);
+      await successor.stop(next);
     } catch (error) {
       console.warn(
-        `jazz: vercel(): not unfencing ${self}: its handover's successor ${fence.successor} couldn't be removed (${String(error)})`,
+        `jazz: vercel(): not unfencing ${self}: its handover's successor ${next} couldn't be stopped (${String(error)})`,
       );
       return "unknown";
     }
-    // The tags may have changed while it was removed: read them again.
+    // 2. The tags may have changed meanwhile: a commit that landed makes the
+    //    successor live, merely stopped, and the source moved.
+    const afterStop = await live().catch(() => undefined);
+    if (afterStop === undefined) return "unknown";
+    if (afterStop !== self) return markMoved(afterStop);
+    // 3. Its Sandbox goes, so a commit landing later can't resume an old
+    //    copy; its Drive stays.
+    try {
+      await successor.deleteSandbox(next);
+    } catch (error) {
+      console.warn(
+        `jazz: vercel(): not unfencing ${self}: its handover's successor ${next} couldn't be deleted (${String(error)})`,
+      );
+      return "unknown";
+    }
+    // 4. Only a source the tags still name is unfenced.
     const again = await live().catch(() => undefined);
-    if (again !== self) return "unknown";
+    if (again !== self) {
+      if (again !== undefined) {
+        console.error(
+          `jazz: vercel(): core ${base}'s handover to ${next} committed while its stale fence was being settled, and ${next}'s Sandbox was deleted. Its Drive holds the live store and was kept: create a Sandbox named ${next} with that Drive to bring the core back. ${self} stays fenced.`,
+        );
+      }
+      return "unknown";
+    }
   }
   const before = await sbx.readFileToBuffer({ path: TRUST_BEFORE_FENCE_FILE }).catch(() => null);
   if (before) await sbx.writeFiles([{ path: TRUST_FILE, content: before }]);

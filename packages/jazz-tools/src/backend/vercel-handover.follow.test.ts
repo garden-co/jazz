@@ -58,7 +58,12 @@ interface Box {
   startedAt: Date;
   /** What touched it (commands, file reads and writes), with whether it was stopped then. */
   touched: string[];
+  /** Runs when it is stopped (the tags changing meanwhile, say). */
+  onStop?: () => void;
 }
+
+/** Drives deleted through the fake SDK, by any test. */
+const deletedDrives: string[] = [];
 
 function fakeSdk(boxes: Map<string, Box>): SandboxSdk {
   const handle = (name: string): SandboxHandle => {
@@ -112,6 +117,10 @@ function fakeSdk(boxes: Map<string, Box>): SandboxSdk {
       },
       async stop() {
         b.status = "stopped";
+        b.onStop?.();
+      },
+      async delete() {
+        boxes.delete(name);
       },
     };
   };
@@ -132,8 +141,13 @@ function fakeSdk(boxes: Map<string, Box>): SandboxSdk {
       },
     },
     Drive: {
-      async get() {
-        return { region: "iad1" };
+      async get(params: { name: string }) {
+        return {
+          region: "iad1",
+          delete: async () => {
+            deletedDrives.push(params.name);
+          },
+        };
       },
       async getOrCreate() {
         throw new Error("no core is created in these tests");
@@ -371,8 +385,52 @@ describe("vercel() store following a handover", () => {
       expect(reached.at(-1)).toBe(base.port.url);
       expect(base.files.has(FENCE_FILE)).toBe(false);
       expect(base.files.get("/data/trust")?.toString()).toBe(`${TRUST}\n`);
-      // Its uncommitted successor is gone: a late commit can't revive it.
+      // Its uncommitted successor's Sandbox is gone, so a late commit can't
+      // revive it; its Drive is left for a later handover's sweep.
       expect(g1.status).toBe("stopped");
+      expect(boxes.has(G1)).toBe(false);
+      expect(deletedDrives).toEqual([]);
+    } finally {
+      await core.close();
+    }
+  }, 60_000);
+
+  it("follows a frozen handover that commits while its stale fence is settled, deleting nothing", async () => {
+    // The handover thaws and commits just as another instance stops its
+    // successor: the successor is the live core, merely stopped.
+    const base = await box({
+      "/data/trust.before-handover": `${TRUST}\n`,
+      "/data/trust": "handed-over:1 frozen",
+    });
+    const g1 = await box();
+    base.files.set(
+      FENCE_FILE,
+      Buffer.from(
+        JSON.stringify({
+          format: 1,
+          attempt: "a",
+          successor: G1,
+          since: Date.now() - FENCE_STALE_MS + 3_000,
+        }),
+      ),
+    );
+    g1.onStop = () => {
+      base.tags = { [LIVE_TAG]: G1, [GENERATION_TAG]: "1" };
+    };
+    const boxes = new Map([
+      [BASE, base],
+      [G1, g1],
+    ]);
+    base.port.up = false;
+    const { core, reached } = await open(boxes);
+    try {
+      await core.handle("GET", "/health", [], new Uint8Array());
+      // It woke the successor again and serves from it; the source is moved.
+      expect(reached.at(-1)).toBe(g1.port.url);
+      expect(boxes.has(G1)).toBe(true);
+      expect(deletedDrives).toEqual([]);
+      expect(base.files.has(MOVED_FILE)).toBe(true);
+      expect(base.files.has(FENCE_FILE)).toBe(false);
     } finally {
       await core.close();
     }
@@ -404,6 +462,57 @@ describe("vercel() store following a handover", () => {
 
   it("hands nothing over with rotateAfterMs: 0", async () => {
     expect(await busyOldCore({ rotateAfterMs: 0 })).toEqual([]);
+  }, 60_000);
+
+  it("starts a due handover from a request, keeping the function alive for it with waitUntil", async () => {
+    // As Vercel's runtime provides it to @vercel/functions' waitUntil.
+    const kept: Promise<unknown>[] = [];
+    const context = Symbol.for("@vercel/request-context");
+    const global = globalThis as Record<symbol, unknown>;
+    global[context] = { get: () => ({ waitUntil: (p: Promise<unknown>) => kept.push(p) }) };
+    const base = await box();
+    base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
+    const { core } = await open(new Map([[BASE, base]]), {});
+    try {
+      // The wake itself starts nothing; the first request past the
+      // ensure cache does, long before the keepalive's first tick (30 s).
+      expect(base.touched.filter((t) => t.includes("jazz-claim-handover"))).toEqual([]);
+      await sleep(11_000);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      await sleep(1_000);
+      expect(base.touched.filter((t) => t.includes("jazz-claim-handover"))).toEqual([
+        "run jazz-claim-handover",
+      ]);
+      expect(kept).toHaveLength(1);
+      await kept[0];
+    } finally {
+      delete global[context];
+      await core.close();
+    }
+  }, 30_000);
+
+  /**
+   * A core whose session is past due by `overdueMs`, with no requests and no
+   * sockets after its wake: what the keepalive's first tick attempts.
+   */
+  async function quietOverdueCore(overdueMs: number) {
+    const base = await box();
+    base.startedAt = new Date(Date.now() - DEFAULT_ROTATE_AFTER_MS - overdueMs);
+    const { core } = await open(new Map([[BASE, base]]), {});
+    try {
+      await sleep(31_000);
+      return base.touched.filter((t) => t.includes("jazz-claim-handover"));
+    } finally {
+      await core.close();
+    }
+  }
+
+  it("leaves a due handover to requests for its grace period (30 min by default)", async () => {
+    expect(await quietOverdueCore(10 * 60_000)).toEqual([]);
+  }, 60_000);
+
+  it("starts a due handover from the keepalive once its grace period passed without requests", async () => {
+    expect(await quietOverdueCore(31 * 60_000)).toEqual(["run jazz-claim-handover"]);
   }, 60_000);
 
   it("says when a core hands over in the unit that reads best", () => {

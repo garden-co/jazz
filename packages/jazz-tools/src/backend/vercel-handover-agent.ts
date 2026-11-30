@@ -326,8 +326,12 @@ function receive(dataDir, port) {
           return send(res, error.code || 500, { error: error.message, state: st });
         }
         send(res, 200, st);
-        // Done: nothing more may arrive.
-        setTimeout(() => server.close(() => process.exit(0)), 200);
+        // Done: nothing more may arrive. It exits once the answer is out,
+        // whatever connections the sender still holds open.
+        setTimeout(() => {
+          server.close(() => process.exit(0));
+          setTimeout(() => process.exit(0), 1000);
+        }, 200);
         return;
       }
       return send(res, 404, { error: "no such endpoint" });
@@ -552,7 +556,8 @@ if (role === "receive") {
   receive(args[0], Number(args[1]));
 } else if (role === "send") {
   const [dataDir, target, statusFile, finalizeFile] = args;
-  sendStore(dataDir, target, statusFile, finalizeFile).catch((error) => {
+  // It exits once finished, whatever connections or timers are still open.
+  sendStore(dataDir, target, statusFile, finalizeFile).then(() => process.exit(0), (error) => {
     try {
       const st = JSON.parse(fs.readFileSync(statusFile, "utf8"));
       writeJsonAtomic(statusFile, { ...st, state: "failed", error: String(error && error.message || error), heartbeat: Date.now() });
