@@ -283,7 +283,7 @@ each server its own `path`.
 | `vcpus`          | `1`                                                                   | Sandbox size, 2 GB of memory per vCPU                                                                                                                                |
 | `maxDriveBytes`  | 10 GiB                                                                | The most data the environment's Drive holds                                                                                                                          |
 | `idleMs`         | 5 minutes                                                             | How long the Sandbox stays up with no requests or clients                                                                                                            |
-| `rotateAfterMs`  | 20 hours                                                              | Hands a busy core over to a fresh Sandbox once its session is this old; `0` turns it off. See [Long-running cores](#long-running-cores)                              |
+| `rotateAfterMs`  | `0` (off)                                                             | Hands a busy core over to a fresh Sandbox once its session is this old. See [Long-running cores](#long-running-cores)                                                |
 | `coreTarballUrl` | the Linux `jazz-napi` package for your installed `jazz-tools` version | Which Jazz core build the Sandbox runs                                                                                                                               |
 | `blobs`          | `vercelBlob()` if a Blob store is connected, otherwise `"sqlite"`     | Where large values go; see [Large values](#large-values)                                                                                                             |
 | `local`          | `sqlite({ path: ".jazz/local" })`                                     | The store used outside Vercel                                                                                                                                        |
@@ -331,8 +331,9 @@ cores open with their data.
 ## Long-running cores
 
 Vercel ends a Sandbox session after 24 hours (Pro). A core that is busy all day would then restart
-cold, and a store of several GB reads slowly from its Drive until it is warm again. So once a busy
-core's session is `rotateAfterMs` old (20 hours by default), the backend hands the core over to a
+cold, and a store of several GB reads slowly from its Drive until it is warm again. With
+`rotateAfterMs` set (20 hours, `20 * 60 * 60_000`, is the usual setting), once a busy core's session
+is that old, the backend hands the core over to a
 fresh Sandbox: the new Sandbox copies the store from the running core while it keeps serving, the
 running core stops, the new one takes over with the copy, warm, and clients reconnect to it. Writes
 pause for about a second during the switch; nothing that was acknowledged is lost. If anything goes
@@ -341,8 +342,10 @@ wrong before the switch, the old core starts again and the new Sandbox is delete
 The new Sandbox is named after the first, `jazz-<project>-<namespace>-g1`, then `-g2`, and so on,
 each with a Drive of its own. The first Sandbox stays, stopped, and points to the one that serves the
 core now; later ones are deleted once they've handed over. Deployments of `jazz-tools` before this
-version only know the first Sandbox: once a core has handed over, they report that it moved instead
-of reaching it, so don't roll back across this version.
+version only know the first Sandbox: once a core has handed over, they can't reach it. Their writes
+hang until they time out (the reason shows only in the first Sandbox's `/data/server.log`), and their
+requests keep waking the first Sandbox. That's why handovers are off by default: turn them on only
+once no deployment before this version serves the core, including one you might roll back to.
 
 The first Sandbox's Drive still holds the store as it was before the first handover. No version of
 the Jazz server starts on it again, even if you delete its `/data/trust` to re-pin it: its

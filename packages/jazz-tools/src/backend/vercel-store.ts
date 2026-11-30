@@ -126,9 +126,14 @@ export interface VercelStoreOptions {
    * Hand a busy core over to a fresh, warm Sandbox once its session is this
    * old, instead of letting the session run into Vercel's maximum session
    * length (24 hours on Pro), after which the core would restart cold.
-   * Defaults to 20 hours; `0` turns handovers off. Only a core that is in
-   * use hands over: an idle one stops on its own and starts fresh on its
-   * next request.
+   * Off by default (`0`); 20 hours (`20 * 60 * 60_000`) is the usual
+   * setting. Only a core that is in use hands over: an idle one stops on its
+   * own and starts fresh on its next request.
+   *
+   * Turn it on only once no deployment of a jazz-tools version before this
+   * one serves the core (including one you might roll back to): after its
+   * first handover, such a deployment can't reach the core, and its writes
+   * hang until they time out.
    */
   rotateAfterMs?: number;
   /**
@@ -284,8 +289,12 @@ const UNREACHED_RECYCLE_COUNT = 2;
 // instead of each waking the Sandbox into the same failure.
 const START_FAILURE_HOLD_MS = 30_000;
 
-/** A busy core hands over to a fresh Sandbox once its session is this old (`rotateAfterMs`). */
-const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
+/**
+ * A busy core hands over to a fresh Sandbox once its session is this old
+ * (`rotateAfterMs`): off by default, since older deployments can't follow a
+ * handover.
+ */
+const DEFAULT_ROTATE_AFTER_MS = 0;
 /** A wake's log names this step when it followed a handover to another Sandbox. */
 const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
