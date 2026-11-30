@@ -49,6 +49,7 @@ use crate::storage::Scoped;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
 use crate::values::CachedRow;
+use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT};
 use std::cell::Cell as StdCell;
@@ -2859,6 +2860,12 @@ pub(crate) struct Client {
     /// Each with the version of it this store must also hold, if any: an
     /// own commit's, which it could not install (0 for none).
     whole: HashMap<WholeRow, u64>,
+    /// By one-shot request id, the rows its answer left out though this
+    /// store's view of the read admits them by rows the answer does not
+    /// ship, asked for whole instead of evicted ([`admits_by_other_rows`]):
+    /// the read reports once each arrived, or its eviction did. `None`
+    /// while the answer is still being judged.
+    owed: HashMap<u64, Option<Vec<WholeRow>>>,
     /// Fates of own commits applied only once rows they name as written,
     /// which this store could not install, arrived whole (the commit stays
     /// pending meanwhile, so its writes stay visible), and the fates that
@@ -2890,6 +2897,73 @@ pub(crate) struct Relayed {
 /// A session's commit a relay uploads: (session, the commit's id, the rows
 /// it wrote).
 type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
+
+/// The relations among `arrays` that a row needs to be admitted, nested
+/// ones too, reduced to what admits it: no columns, no partial reads.
+fn required_arrays(arrays: &[crate::query::ArraySubquery]) -> Vec<crate::query::ArraySubquery> {
+    use crate::query::ArraySubqueryRequirement;
+    arrays
+        .iter()
+        .filter(|array| array.requirement != ArraySubqueryRequirement::Optional)
+        .map(|array| {
+            let mut array = array.clone();
+            array.select = Some(Vec::new());
+            array.partial.clear();
+            array.nested_arrays = required_arrays(&array.nested_arrays);
+            array
+        })
+        .collect()
+}
+
+/// Whether `query` admits a root row by reading other rows: a required
+/// include or relation, a join, a reachability, inheritance or policy atom,
+/// or a relation facade. An optional include or relation only shapes the
+/// output, and a window is judged by `evict_unanswered` pass by pass.
+///
+/// A one-shot answer to such a read does not judge the replica's cached
+/// rows: it leaves a root row out when the rows that admit it no longer
+/// match, though the root row itself is unchanged and readable, and it
+/// does not ship the rows that failed to match, so the replica cannot tell
+/// that apart from the root row leaving (jazz#6456). A live read's listing
+/// still judges them: the replica keeps only the rows some live read holds,
+/// and the server keeps those current.
+fn admits_by_other_rows(query: &Query) -> bool {
+    use crate::query::ArraySubqueryRequirement;
+    !query.joins.is_empty()
+        || !query.reachable.is_empty()
+        || !query.inherits.is_empty()
+        || !query.policy_branches.is_empty()
+        || query.relation.is_some()
+        || query.includes.iter().any(|include| include.require)
+        || query
+            .array_subqueries
+            .iter()
+            .any(|array| array.requirement != ArraySubqueryRequirement::Optional)
+}
+
+/// A one-shot read of `query` that admits its rows by other rows reports
+/// only the rows its answer, complete through `through`, lists
+/// (INV-SYNC-48): a row the replica admits by a stale copy of another row
+/// (a project closed upstream that it still holds open) is not the
+/// server's result, though it is not evicted ([`admits_by_other_rows`]).
+/// This store's pending versions, and versions past the answer, are not
+/// the answer's to judge. A windowed read is left as it is: dropping a row
+/// would not bring up the next.
+pub(crate) fn listed_only(
+    query: &Query,
+    rows: &mut Vec<CurrentRow>,
+    through: u64,
+    listed: &[[u8; 16]],
+) {
+    if !admits_by_other_rows(query) || query.limit.is_some() || query.offset > 0 {
+        return;
+    }
+    let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
+    rows.retain(|row| {
+        let at = row.seq();
+        !at.accepted() || at.seq > through || listed.contains(row.id.0.as_bytes())
+    });
+}
 
 /// A relayed read's upstream answer: its query, binding, whether it read
 /// deleted rows, its read view, the rows it listed and the seq it is
@@ -3272,6 +3346,10 @@ pub(crate) struct Session {
     /// Fetches whose upstream answer arrived, or that this relay already
     /// asked its upstream to refresh: served from this store.
     fetched_upstream: BTreeSet<u64>,
+    /// Of those, the ones that admit their rows by other rows: the rows
+    /// their upstream's answer listed, and the seq it is complete through.
+    /// The session is served only those ([`listed_only`]).
+    fetched_listed: HashMap<u64, (u64, Vec<[u8; 16]>)>,
     /// A relay's pulls of nodes it is still fetching from its upstream:
     /// answered from its store once they arrive (or are unavailable).
     parked_pulls: Vec<WirePull>,
@@ -3369,6 +3447,7 @@ impl Session {
             version: None,
             bundle: None,
             fetched_upstream: BTreeSet::new(),
+            fetched_listed: HashMap::new(),
             parked_pulls: Vec::new(),
             store_failed_pulls: Rc::default(),
             deferred_pulls: Rc::default(),
@@ -9510,8 +9589,18 @@ impl Client {
             .any(|rows| rows.contains(row))
     }
 
+    /// Whether one-shot request `id`'s answer is still being judged, or
+    /// rows it asked for whole have not arrived (see `Client::owed`).
+    fn owes(&self, id: u64) -> bool {
+        self.owed.get(&id).is_some_and(|rows| {
+            rows.as_ref()
+                .is_none_or(|rows| rows.iter().any(|row| self.whole.contains_key(row)))
+        })
+    }
+
     fn forget_once(&mut self, id: u64) {
         self.answers.remove(&id);
+        self.owed.remove(&id);
         self.reads.remove(&id);
         self.port.queues.outbox.borrow_mut().retain(|message| {
             !matches!(message, SyncMessage::Read { id: read, span: ReadSpan::Once { .. }, .. } if *read == id)
@@ -9639,6 +9728,7 @@ impl Client {
             catalogued: false,
             context: None,
             whole: HashMap::new(),
+            owed: HashMap::new(),
             deferred: VecDeque::new(),
             releasing: None,
             forgotten: false,
@@ -9887,6 +9977,7 @@ impl Db {
         include_deleted: bool,
         view: &ReadViewSourceSpec,
         through: u64,
+        admitted: bool,
     ) -> Result<Option<(PreparedQuery, ReadSpec)>, Error> {
         // A history read lists versions and a flat join tuples, not the
         // rows a replica caches.
@@ -9894,11 +9985,18 @@ impl Db {
             return Ok(None);
         }
         // Only which rows the view holds matters: ids, not values (whose
-        // large chunks may not be here yet), nor included rows.
+        // large chunks may not be here yet), nor included rows. `admitted`:
+        // the rows the read itself admits, by its required includes and
+        // relations too.
         let mut query = remote_query(query).into_owned();
         query.select = Some(Vec::new());
-        query.includes.clear();
-        query.array_subqueries.clear();
+        if admitted {
+            query.includes.retain(|include| include.require);
+            query.array_subqueries = required_arrays(&query.array_subqueries);
+        } else {
+            query.includes.clear();
+            query.array_subqueries.clear();
+        }
         let prepared = PreparedQuery {
             query,
             binding: binding.clone(),
@@ -9935,6 +10033,14 @@ impl Db {
     /// row a pending write touches waits for the server's own word on it.
     /// Each pass reads the view again, so rows that move up into a window
     /// are checked too.
+    ///
+    /// `ask_only`, for a one-shot read that admits its rows by other rows
+    /// ([`admits_by_other_rows`]): the answer cannot say a row it leaves out
+    /// left, only that the read no longer admits it, so each row the read
+    /// admits here and the answer leaves out is asked for whole instead of
+    /// evicted. The server ships it as it is, or its eviction. Returns the
+    /// rows asked for.
+    #[allow(clippy::too_many_arguments)]
     async fn evict_unanswered(
         &self,
         query: Query,
@@ -9943,13 +10049,14 @@ impl Db {
         view: &ReadViewSourceSpec,
         listed: &[[u8; 16]],
         through: u64,
-    ) -> Result<(), Error> {
+        ask_only: bool,
+    ) -> Result<Vec<WholeRow>, Error> {
         let active_schema = self.operation_schema();
         let Some((prepared, read)) = self
-            .listed_view(&query, &binding, include_deleted, view, through)
+            .listed_view(&query, &binding, include_deleted, view, through, ask_only)
             .await?
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
         let (table, head, base) = {
@@ -9973,7 +10080,7 @@ impl Db {
             // Ordering by a value whose chunks are not here yet: the rows
             // are reconciled by a later answer.
             let rows = match inner.run(&prepared, None, &read).await {
-                Err(error) if crate::large::is_missing(&error) => return Ok(()),
+                Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
                 rows => rows?,
             };
             let mut stale: Vec<RowUuid> = rows
@@ -9987,10 +10094,11 @@ impl Db {
                 stale.retain(|row| !client.holds_row(&table, row.0.as_bytes()));
             }
             if stale.is_empty() || stale == previous {
-                return Ok(());
+                return Ok(Vec::new());
             }
             let mut evict = Vec::new();
             let mut ask = Vec::new();
+            let mut asked = Vec::new();
             for &row in &stale {
                 let id = row.0.as_bytes().to_vec();
                 for image in inner.images_where(&table, false, "id = ?1", &[&id]).await? {
@@ -10002,7 +10110,9 @@ impl Db {
                     if !image.at.accepted() || image.at.seq > through || overlaid {
                         continue;
                     }
-                    if head.as_ref().is_none_or(|head| *head == image.key) {
+                    if ask_only {
+                        asked.push((table.clone(), *row.0.as_bytes(), image.key));
+                    } else if head.as_ref().is_none_or(|head| *head == image.key) {
                         evict.push((row, image.key));
                     } else if let (Some(head), Some(base)) = (&head, &base)
                         && *base == image.key
@@ -10028,6 +10138,12 @@ impl Db {
             }
             for named in ask {
                 inner.ask_whole(named, 0).await?;
+            }
+            if ask_only {
+                // Nothing left the view, so a second pass would judge the
+                // same rows.
+                inner.ask_whole_all(&asked).await?;
+                return Ok(asked);
             }
             previous = stale;
         }
@@ -10723,7 +10839,8 @@ impl Store {
 impl Db {
     /// Ask the server for one read and wait for its answer, unless the
     /// link cannot answer or `deadline` passes. Returns the server seq the
-    /// answer is complete through, if it answered, or why it refused.
+    /// answer is complete through and the rows it listed, if it answered,
+    /// or why it refused.
     /// `strict` (a Remote read): the read waits for an answer while the
     /// link is down or there is no server, asking again on each new
     /// connection, since an answer the last one owed is lost with it.
@@ -10742,7 +10859,7 @@ impl Db {
         coverage: Option<&dyn Fn() -> bool>,
         strict: bool,
         view: &ReadViewSourceSpec,
-    ) -> Result<Option<Pos>, Error> {
+    ) -> Result<Option<(Pos, Vec<[u8; 16]>)>, Error> {
         let tier = reach.tier;
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
@@ -10896,14 +11013,46 @@ impl Db {
                 }
             }
         };
+        // A read that admits its rows by other rows reports once the rows
+        // its answer left out, asked for whole, arrived (or their
+        // evictions did): until then the replica may hold them as it last
+        // had them (INV-SYNC-48). A read that could fall back to local data
+        // stops waiting as it would for its answer.
+        if answer.is_some()
+            && let Some((id, connection)) = request.asked
+        {
+            let waited = self
+                .poll_operation(|| {
+                    let inner = self.inner.without_overlay();
+                    let client = inner.client().expect("client");
+                    if !client.owes(id) {
+                        return Poll::Ready(Ok(()));
+                    }
+                    // As for its answer: a link this store refused answers
+                    // nothing, and a Remote read fails with why.
+                    if strict && let Some(error) = client.refused_link() {
+                        return Poll::Ready(Err(error.clone()));
+                    }
+                    let replaced = client.connection > connection;
+                    drop(client);
+                    if (!strict && (replaced || !answerable(inner)))
+                        || deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending
+                })
+                .await;
+            if let Some(mut client) = self.inner.without_overlay().client_mut() {
+                client.owed.remove(&id);
+            }
+            waited?;
+        }
         // An answer lists its result's rows (as of `at`, for a pinned
         // read): cached rows the replica's settled view of it holds and the
         // answer lacks lost their listing (INV-SYNC-14), though no
         // subscription saw them leave.
-        let Some((through, _listed)) = answer else {
-            return Ok(None);
-        };
-        Ok(Some(through))
+        Ok(answer)
     }
 
     /// Observe only between SQL operations. A wait for a remote answer releases
@@ -11918,6 +12067,7 @@ impl Db {
                             let resumable = client.whole.is_empty();
                             let mut live_watermark = None;
                             let mut once = false;
+                            let mut asks = None;
                             if let Some(read) = client.reads.get_mut(&id) {
                                 let (listed, save_after) = match &mut read.lifetime {
                                     // A one-shot answer lists its result, as
@@ -11928,8 +12078,15 @@ impl Db {
                                     // though nothing else would say so
                                     // (jazz#6399). Versions past it are not
                                     // its to judge (`evict_unanswered`).
+                                    // One that admits its rows by other rows
+                                    // asks for the rows it leaves out whole
+                                    // ([`admits_by_other_rows`]); its read
+                                    // reports once they arrived.
                                     ReadLifetime::Once { .. } => {
                                         once = true;
+                                        if admits_by_other_rows(&read.query) {
+                                            asks = Some(id);
+                                        }
                                         (Some(members.clone().unwrap_or_default()), global)
                                     }
                                     ReadLifetime::Live(live) => {
@@ -11977,11 +12134,16 @@ impl Db {
                                         listed,
                                         through,
                                         if save_after { read.watermark } else { None },
+                                        asks,
                                     ));
                                 }
                             }
                             if once {
                                 client.reads.remove(&id);
+                            }
+                            // Judged below, before the read may report.
+                            if let Some(id) = asks {
+                                client.owed.insert(id, None);
                             }
                             if let Some(slot) = client.answers.get_mut(&id) {
                                 *slot = Some(Ok((at, members.unwrap_or_default())));
@@ -12365,10 +12527,35 @@ impl Db {
         // replica's view of that result holds and the server's lacks lost
         // their listing (INV-SYNC-14), as rows a commit took away do. A
         // resumed opening lists its result too.
-        for (query, binding, include_deleted, view, listed, through, watermark) in answered_remotes
+        for (query, binding, include_deleted, view, listed, through, watermark, asks) in
+            answered_remotes
         {
-            self.evict_unanswered(query, binding, include_deleted, &view, &listed, through)
-                .await?;
+            let asked = self
+                .evict_unanswered(
+                    query,
+                    binding,
+                    include_deleted,
+                    &view,
+                    &listed,
+                    through,
+                    asks.is_some(),
+                )
+                .await;
+            if let Some(id) = asks {
+                let client = &mut *self.inner.without_overlay().client_mut().expect("client");
+                match &asked {
+                    // A read already dropped is owed nothing.
+                    Ok(rows) => {
+                        if let Some(slot) = client.owed.get_mut(&id) {
+                            *slot = Some(rows.clone());
+                        }
+                    }
+                    Err(_) => {
+                        client.owed.remove(&id);
+                    }
+                }
+            }
+            asked?;
             if let Some(watermark) = watermark {
                 let inner = self.inner.without_overlay();
                 if inner.client().expect("client").whole.is_empty() {
@@ -13054,6 +13241,7 @@ impl Store {
             return (Vec::new(), Vec::new());
         };
         let mut answers = Vec::new();
+        let mut listings = Vec::new();
         let can_wait = may_wait(client.hint.get());
         let now = Instant::now();
         let mut ready = Vec::new();
@@ -13077,7 +13265,10 @@ impl Store {
                 });
                 continue;
             }
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)));
+            // An answer whose left-out rows are owed whole is served once
+            // they arrived.
+            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
+                && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
@@ -13085,6 +13276,7 @@ impl Store {
                 continue;
             }
             let answer = client.answers.remove(&fetch.upstream).flatten();
+            client.owed.remove(&fetch.upstream);
             let SyncMessage::Read { id, .. } = &fetch.message else {
                 continue;
             };
@@ -13104,14 +13296,18 @@ impl Store {
                         ..
                     } = &fetch.ask
                     {
-                        answers.push((
-                            (**query).clone(),
-                            binding.clone(),
-                            *include_deleted,
-                            (**view).clone(),
-                            listed,
-                            through.seq,
-                        ));
+                        if admits_by_other_rows(query) {
+                            listings.push((*id, through.seq, listed));
+                        } else {
+                            answers.push((
+                                (**query).clone(),
+                                binding.clone(),
+                                *include_deleted,
+                                (**view).clone(),
+                                listed,
+                                through.seq,
+                            ));
+                        }
                     }
                     ready.push((*id, fetch.message));
                 }
@@ -13132,6 +13328,9 @@ impl Store {
         client.relayed_fetches = kept;
         let session = &mut self.sessions.borrow_mut()[index];
         session.outbox.extend(refused);
+        for (id, through, listed) in listings {
+            session.fetched_listed.insert(id, (through, listed));
+        }
         let ready = ready
             .into_iter()
             .map(|(id, message)| {
@@ -13665,6 +13864,40 @@ impl Store {
     /// this store holds a stale version, so the watermarks that may count
     /// it as held are forgotten and none is stored (see `Client::whole`). `seq`: a version of the row
     /// an own commit produced, which this store must hold too (0 for none).
+    /// [`Self::ask_whole`] for each of `rows`, in one `ResendWhole`.
+    async fn ask_whole_all(&self, rows: &[WholeRow]) -> Result<(), Error> {
+        let mut tables: BTreeMap<&str, Vec<[u8; 16]>> = BTreeMap::new();
+        for (table, id, _) in rows {
+            tables.entry(table.as_str()).or_default().push(*id);
+        }
+        for (table, ids) in tables {
+            self.forget_watermarks_holding(table, &ids).await?;
+        }
+        let client = &mut *self.client_mut().expect("client");
+        let asked: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                let owed = client.whole.entry((*row).clone()).or_default();
+                // Not already asked for, in a message still to go out.
+                *owed == 0 && !client.port.queues.outbox.borrow().iter().any(|message| {
+                    matches!(message, SyncMessage::ResendWhole { rows } if rows.iter().any(
+                        |held| held.0 == row.0 && held.1 == row.1 && held.2 == row.2 && held.3 == 0
+                    ))
+                })
+            })
+            .map(|(table, id, key)| (table.clone(), *id, key.clone(), 0))
+            .collect();
+        if !asked.is_empty() {
+            client
+                .port
+                .queues
+                .outbox
+                .borrow_mut()
+                .push(SyncMessage::ResendWhole { rows: asked });
+        }
+        Ok(())
+    }
+
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
         self.forget_watermarks_holding(&table, &[id]).await?;
         let client = &mut *self.client_mut().expect("client");
@@ -14166,8 +14399,16 @@ impl Db {
         // a pinned read): cached rows they left out are not served as the
         // reader's (INV-SYNC-14).
         for (query, binding, include_deleted, view, listed, through) in answers {
-            self.evict_unanswered(query, binding, include_deleted, &view, &listed, through)
-                .await?;
+            self.evict_unanswered(
+                query,
+                binding,
+                include_deleted,
+                &view,
+                &listed,
+                through,
+                false,
+            )
+            .await?;
         }
         for message in relayed.into_iter().rev() {
             inbound.push_front(message);
@@ -16567,11 +16808,21 @@ impl Db {
                 // store answers only later: there a missing chunk is what
                 // makes the read wait for the fetch before it answers.
                 let local = inner.client().is_none() && inner.chunks.never_fetches();
-                let rows = if local && !session_read_decodes_cells() {
+                let mut rows = if local && !session_read_decodes_cells() {
                     inner.run_without_cells(&prepared, policy, &read).await?
                 } else {
                     inner.run(&prepared, policy, &read).await?
                 };
+                // A relayed read that admits its rows by other rows is
+                // served the rows its upstream listed. Taken once the rows
+                // are read: a read still waiting for chunks fails before
+                // this, and is served again.
+                let listing = inner.sessions.borrow_mut()[index]
+                    .fetched_listed
+                    .remove(&id);
+                if let Some((through, listed)) = &listing {
+                    listed_only(&query, &mut rows, *through, listed);
+                }
                 let unchanged: HashSet<RowUuid> = rows
                     .iter()
                     .filter(|row| {
@@ -18516,14 +18767,17 @@ impl Db {
                 let mut spec = ReadSpec::of(&opts, inner).await?;
                 {
                     // It reads as far as the answer it fetched settled.
-                    if let Some(at) = fetched
+                    if let Some((at, _)) = &fetched
                         && spec.position == Position::Known
                     {
-                        spec.position = Position::At(at);
+                        spec.position = Position::At(*at);
                     }
-                    let (roots, left_out) = inner
+                    let (mut roots, left_out) = inner
                         .run_for_reader_reporting(&prepared, identity, &spec, false)
                         .await?;
+                    if let Some((at, listed)) = &fetched {
+                        listed_only(&prepared.query, &mut roots, at.seq, listed);
+                    }
                     *unreadable.borrow_mut() = left_out;
                     inner
                         .nest_relations(&prepared, identity, &spec, roots)

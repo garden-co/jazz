@@ -533,8 +533,9 @@ for one query's result:
 - `span: Once { at }` answers it once, at the current state (`at` empty) or
   as of position `at`. An answer as of `at` lists its result as of `at`, and
   the replica judges by it the cached rows its view holds as of `at`: one the
-  listing leaves out is evicted as for a current answer, unless the replica
-  holds a version of it past `at`, which is not that answer's to judge.
+  listing leaves out is evicted (or asked for whole) as for a current answer,
+  unless the replica holds a version of it past `at`, which is not that
+  answer's to judge.
 - `tier` says how far the read reaches past a relay: `LocalOnly` is served
   from the relay's store, `LocalFirst` from it too while the relay asks its
   upstream, `Remote` once its upstream answered. An authority's store is the
@@ -552,6 +553,17 @@ always present for a one-shot read, and for a live read's opening and window
 changes when the read is limited or the opening could not tell what left it.
 Cached rows `members` leaves out are no longer in that result; the replica
 evicts them (a row a pending write touches waits for the server's word on it).
+A one-shot read that admits its rows by other rows (a required include or
+relation, a join, a reachability, inheritance or policy atom) is the
+exception: its answer leaves a row out when the rows that admit it no longer
+match, and does not ship those, so it cannot say the row itself left. The
+replica asks for each cached row the read admits and the answer leaves out
+whole (`ResendWhole`) instead of evicting it, and the server ships it as it
+is, or its eviction. The read reports once those arrived, and only the rows
+`members` lists, besides the replica's own pending versions and versions past
+`through` (a windowed read is reported as the replica's view of it): a stale
+copy of a row that admits another is not the server's result (`INV-SYNC-48`).
+A relay serves such a relayed read the same way.
 A row is evicted only when no live read on the replica holds it: the server
 also sends each live read's held rows (its results and the rows that support
 them, union arms and policy rows included) as `Holds { id, added, removed }`.
