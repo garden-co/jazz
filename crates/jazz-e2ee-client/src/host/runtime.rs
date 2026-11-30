@@ -1813,7 +1813,7 @@ async fn main_loop(this: Rc<Encryption>) {
                     match client.background_spaces(&db, opening).await {
                         Ok(spaces) => {
                             watch.forget_delivery_opening();
-                            background = Some(BackgroundQueue::new(spaces));
+                            background = Some(BackgroundQueue::new(spaces, client.shared.now()));
                             background_due = false;
                             background_retry = None;
                         }
@@ -1838,10 +1838,13 @@ async fn main_loop(this: Rc<Encryption>) {
                     background.as_ref(),
                     background_retry,
                 ));
-                let blocked = client.reads_due()
-                    || !this.uses.borrow().is_empty()
-                    || !this.commands.borrow().is_empty();
+                // Reads first, but not forever: once the pass has made no
+                // progress for its wait, its next step gets its share and
+                // runs ahead of reads and the app's work for a while.
                 let now = client.shared.now();
+                let starved = background.as_ref().is_some_and(|queue| queue.starved(now));
+                let read_load = client.reads_due() || !this.uses.borrow().is_empty();
+                let blocked = (read_load && !starved) || !this.commands.borrow().is_empty();
                 if !blocked
                     && let Some(queue) = background.as_mut()
                     && let Some(mut step) = queue.next_due(now)
@@ -1851,15 +1854,17 @@ async fn main_loop(this: Rc<Encryption>) {
                     // app queued work, a call waits for its turn, or the
                     // connection changed (its requests went to the old
                     // one), the step is dropped and put back, and the next
-                    // turn serves the rest. A step that outlasts its bound
-                    // has failed.
+                    // turn serves the rest. Only a step given its share
+                    // holds reads and the app's work, until the share ends;
+                    // calls and connection changes still stop it.
                     // A step that outlasts its bound has failed. The bound
-                    // counts from the step's first run: being stopped and
-                    // put back does not renew it.
+                    // counts the time the step runs, over all its runs:
+                    // being stopped and put back does not renew it, and
+                    // waiting put back does not use it up.
                     let notices = this.notices.get();
-                    let limit = *step
-                        .limit
-                        .get_or_insert(client.shared.now() + BACKGROUND_STEP_LIMIT);
+                    let started = now;
+                    let share_ends = starved.then(|| started + BACKGROUND_SHARE);
+                    let limit = started + BACKGROUND_STEP_LIMIT.saturating_sub(step.ran);
                     let outcome = {
                         let queue = &*queue;
                         let mut running = Box::pin(client.background_step(&db, &step.space));
@@ -1868,10 +1873,10 @@ async fn main_loop(this: Rc<Encryption>) {
                                 return Poll::Ready(StepOutcome::Done(outcome));
                             }
                             let now = client.shared.now();
+                            let sharing = share_ends.is_some_and(|ends| now < ends);
                             // Background work never pre-empts background
                             // work: a stalled step ends at its bound.
-                            if client.reads_due()
-                                || !this.uses.borrow().is_empty()
+                            if (!sharing && (client.reads_due() || !this.uses.borrow().is_empty()))
                                 || !this.commands.borrow().is_empty()
                                 || this.notices.get() != notices
                                 || this.gate.waiting.get()
@@ -1882,8 +1887,12 @@ async fn main_loop(this: Rc<Encryption>) {
                                 return Poll::Ready(StepOutcome::TimedOut);
                             }
                             // Every wake republishes the earliest deadline
-                            // of all pending work, this step's bound
-                            // included: none is lost while it waits.
+                            // of all pending work, this step's bound and
+                            // the end of its share included: none is lost
+                            // while it waits.
+                            let own = share_ends
+                                .filter(|_| sharing)
+                                .map_or(limit, |ends| ends.min(limit));
                             this.set_background_deadline(Some(
                                 pending_deadline(
                                     &client,
@@ -1891,12 +1900,19 @@ async fn main_loop(this: Rc<Encryption>) {
                                     Some(queue),
                                     background_retry,
                                 )
-                                .map_or(limit, |at| at.min(limit)),
+                                .map_or(own, |at| at.min(own)),
                             ));
                             Poll::Pending
                         })
                         .await
                     };
+                    let ended = client.shared.now();
+                    step.ran += ended.saturating_duration_since(started);
+                    // A step that ended, or was given its share, is
+                    // progress: reads come first again for the next wait.
+                    if share_ends.is_some() || !matches!(outcome, StepOutcome::Interrupted) {
+                        queue.progressed(ended);
+                    }
                     match outcome {
                         // A step that served its space is done.
                         StepOutcome::Done(Ok(_)) => {}
@@ -1997,6 +2013,17 @@ fn pending_deadline(
 /// one stalled space delays the next due one by at most this.
 const BACKGROUND_STEP_LIMIT: Duration = Duration::from_secs(15);
 
+/// The longest reads and the app's work hold back the background pass:
+/// after this long without a step ending, the next step gets its share.
+/// Reads still come first nearly always: a healthy step takes tens of
+/// milliseconds, so a share held is short.
+const BACKGROUND_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a step given its share runs ahead of reads and the app's work
+/// before they may stop it again. Calls and connection changes stop it at
+/// once, as any step.
+const BACKGROUND_SHARE: Duration = Duration::from_secs(2);
+
 /// How a background step's run ended.
 enum StepOutcome {
     Done(Result<usize, ClientError>),
@@ -2011,6 +2038,8 @@ enum StepOutcome {
 /// holds back no other space.
 struct BackgroundQueue {
     steps: VecDeque<BackgroundStep>,
+    /// When a step last ended or was given its share, or the pass began.
+    progress_at: web_time::Instant,
 }
 
 struct BackgroundStep {
@@ -2025,12 +2054,13 @@ struct BackgroundStep {
     waits_online: bool,
     /// The reason of the last `delivery-failed` it told.
     told: Option<String>,
-    /// When its run, from the first, has lasted too long.
-    limit: Option<web_time::Instant>,
+    /// How long it ran, over its runs since it last failed: it fails
+    /// once that reaches [`BACKGROUND_STEP_LIMIT`].
+    ran: Duration,
 }
 
 impl BackgroundQueue {
-    fn new(spaces: Vec<crate::spaces::BackgroundSpace>) -> Self {
+    fn new(spaces: Vec<crate::spaces::BackgroundSpace>, now: web_time::Instant) -> Self {
         Self {
             steps: spaces
                 .into_iter()
@@ -2041,10 +2071,22 @@ impl BackgroundQueue {
                     retry_at: None,
                     waits_online: false,
                     told: None,
-                    limit: None,
+                    ran: Duration::ZERO,
                 })
                 .collect(),
+            progress_at: now,
         }
+    }
+
+    /// The pass made no progress for [`BACKGROUND_WAIT`]: its next step
+    /// gets its share.
+    fn starved(&self, now: web_time::Instant) -> bool {
+        now >= self.progress_at + BACKGROUND_WAIT
+    }
+
+    /// A step ended, or ran its share: the wait starts again.
+    fn progressed(&mut self, now: web_time::Instant) {
+        self.progress_at = now;
     }
 
     fn is_due(step: &BackgroundStep, now: web_time::Instant) -> bool {
@@ -2065,7 +2107,7 @@ impl BackgroundQueue {
     /// back; online, until its retry time, later after each failure.
     fn failed(&mut self, mut step: BackgroundStep, now: web_time::Instant, online: bool) {
         step.tried = true;
-        step.limit = None;
+        step.ran = Duration::ZERO;
         if online {
             step.failures += 1;
             step.retry_at = Some(now + crate::spaces::retry_delay(step.failures));

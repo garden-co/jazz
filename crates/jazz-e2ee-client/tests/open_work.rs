@@ -2208,3 +2208,120 @@ fn a_delivery_coalesced_into_the_watch_opening_is_a_change() {
         session.close();
     });
 }
+
+/// Contract: steady read load does not starve the background pass: with a
+/// read due at every turn, a step held back for its wait still runs to the
+/// end, and the member who lacks a key is served without a
+/// `delivery-failed`.
+///
+/// ```text
+/// bob ──reads due at every turn (10 ms apart)
+///     ──background step S1 waits ≤ 2 s, then runs unstopped──► carol served
+/// ```
+#[test]
+fn steady_reads_do_not_starve_the_background_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = carol_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let session = bob.open_quiet(&server);
+        let heard = observe_reports(&session.client);
+        let target = session.address(spaces[0]);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        let mut served = false;
+        for turn in 0..6_000 {
+            // A read of a space this device knows nothing of: due now.
+            let unknown = SpaceAddress {
+                scope_id: target.scope_id.clone(),
+                identifier: uuid::Uuid::new_v4().to_string(),
+            };
+            session.client.queue_missing_for_test(
+                "notes",
+                &unknown,
+                &uuid::Uuid::new_v4().to_string(),
+                1,
+            );
+            session.runtime.drive();
+            session.work();
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            session
+                .client
+                .advance_settle_clock(std::time::Duration::from_millis(10));
+            if turn % 20 == 0 && deliveries_to(&server, spaces[0], &carol.id()) == 1 {
+                served = true;
+                break;
+            }
+        }
+        assert!(served, "the background pass never served carol");
+        assert_eq!(delivery_failures(&heard, &target), Vec::<String>::new());
+        session.close();
+    });
+}
+
+/// Contract: a step's 15 s bound counts the time it runs, not the time it
+/// waits put back: a step stopped midway for a read, which then waits
+/// behind another space's stalled step past its own bound, completes when
+/// it runs again and is not told `delivery-failed`.
+///
+/// ```text
+/// bob ──step A: pass begins ──► read due: A put back
+///     ──step B stalls ──► 16 s: B timed out ──► A again ──► carol served
+/// ```
+#[test]
+fn a_step_waiting_put_back_does_not_use_up_its_bound() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        // Carol is a member of every space, and lacks every key.
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let adder = alice.open_quiet(&server);
+        for space in &spaces {
+            adder.add_member(&server, *space, &carol.id());
+        }
+        let keyless = adder.space_of(&server, &[alice.id(), bob.id()]);
+        adder.close();
+
+        let session = bob.open_quiet(&server);
+        let heard = observe_reports(&session.client);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        let work =
+            session.drive_until(&server, |work| work.iter().any(|(kind, _)| *kind == "pass"));
+        let (_, first) = work.into_iter().find(|(kind, _)| *kind == "pass").unwrap();
+        let first_space: uuid::Uuid = first.identifier.parse().unwrap();
+        assert_eq!(deliveries_to(&server, first_space, &carol.id()), 0);
+        // The steps after this one stall.
+        session.client.hold_background_steps_for_test(true);
+        let _read = session.follow(
+            &server,
+            Query::from("notes").filter(eq(col("projectId"), lit(Value::Uuid(keyless)))),
+        );
+        let work = session.drive_until(&server, |work| {
+            work.iter()
+                .any(|(kind, space)| *kind == "background" && *space != first)
+        });
+        assert_eq!(deliveries_to(&server, first_space, &carol.id()), 0);
+        let (_, stalled) = work
+            .into_iter()
+            .find(|(kind, space)| *kind == "background" && *space != first)
+            .unwrap();
+        session.turn(&server, 50);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(16));
+        session.client.hold_background_steps_for_test(false);
+        session.drive_until(&server, |_| {
+            deliveries_to(&server, first_space, &carol.id()) == 1
+        });
+        assert_eq!(delivery_failures(&heard, &first), Vec::<String>::new());
+        assert_eq!(delivery_failures(&heard, &stalled).len(), 1);
+        session.close();
+    });
+}
