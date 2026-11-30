@@ -1017,6 +1017,8 @@ impl E2eeClient {
         self.shared.member_watch.borrow().delivery_mark_checks
     }
 
+    /// Chains a delivery pass verified afresh, by a full replay or by a
+    /// resume from the verified prefix, rather than reused.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn delivery_chain_replays(&self) -> usize {

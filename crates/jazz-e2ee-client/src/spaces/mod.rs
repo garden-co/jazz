@@ -288,12 +288,7 @@ impl E2eeClient {
         if !all_members {
             members_query = members_query.filter(eq(col("accountId"), lit(account.clone())));
         }
-        let resume_from = match purpose {
-            SpaceReadPurpose::Acquire | SpaceReadPurpose::WriteCheck => {
-                self.verified_prefix(address).await?
-            }
-            _ => None,
-        };
+        let resume_from = self.verified_prefix(address).await?;
         let mut ledger = if all_members {
             SpaceLedger::whole_space(address.clone(), Position(through))
         } else {
@@ -312,10 +307,14 @@ impl E2eeClient {
             ledger.members = members;
             all_successors = Some(successors);
         }
+        let batch: Option<Vec<String>> = match &purpose {
+            SpaceReadPurpose::RotationBatch(batch) => Some(batch.to_vec()),
+            _ => None,
+        };
         let accounts_of = |ledger: &SpaceLedger, prefix: Option<&VerifiedPrefix>| {
             let mut named = BTreeSet::from([own.clone()]);
             named.extend(resume_accounts(ledger, prefix));
-            if let SpaceReadPurpose::RotationBatch(batch) = &purpose {
+            if let Some(batch) = &batch {
                 // Recipient selection already ran. This transaction only needs
                 // the histories of its recipients who are still members.
                 let members = ledger.member_accounts();
@@ -363,7 +362,39 @@ impl E2eeClient {
                 suffix.through,
             )?;
             self.space_floors(&accounts, &directory).await?;
-            match ReplayedSpaceChain::resume(prefix, &suffix, &directory)? {
+            let resumed_chain = if let SpaceReadPurpose::Deliver(previous) = &mut purpose {
+                // A delivery pass reuses its chain while the read shows the
+                // same rows (`DeliveryChain::reuse`).
+                let reused = match previous.as_ref() {
+                    Some(previous) => previous.reuse(&suffix, &directory)?,
+                    None => None,
+                };
+                match reused {
+                    Some(chain) => Ok(chain),
+                    None => {
+                        #[cfg(any(test, feature = "testing"))]
+                        {
+                            self.shared.member_watch.borrow_mut().delivery_chain_replays += 1;
+                        }
+                        match DeliveryChain::resume(
+                            prefix,
+                            &suffix,
+                            &directory,
+                            &self.shared.registry,
+                        )? {
+                            Ok(delivery) => {
+                                let chain = delivery.verified();
+                                **previous = Some(delivery);
+                                Ok(chain)
+                            }
+                            Err(diverged) => Err(diverged),
+                        }
+                    }
+                }
+            } else {
+                ReplayedSpaceChain::resume(prefix, &suffix, &directory)?
+            };
+            match resumed_chain {
                 Ok(chain) => {
                     #[cfg(any(test, feature = "testing"))]
                     {

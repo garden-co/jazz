@@ -434,6 +434,9 @@ pub struct DeliveryChain<'a> {
     authors: Vec<PublicAccountLedger>,
     domain: AppDomain,
     registry: &'a Registry,
+    /// The verified prefix the chain was resumed from, when its read held
+    /// only the successors after it; `None` after a full replay.
+    resumed_from: Option<super::VerifiedPrefix>,
 }
 
 impl<'a> DeliveryChain<'a> {
@@ -452,7 +455,36 @@ impl<'a> DeliveryChain<'a> {
             authors: Self::author_history(ledger, accounts),
             domain: accounts.domain().clone(),
             registry,
+            resumed_from: None,
         }))
+    }
+
+    /// [`DeliveryChain::replay`] by [`SpaceChain::resume`] from `prefix`:
+    /// the chain a full replay of the same rows gives, kept with the rows
+    /// read, or why the read could not be resumed. A later read is reused
+    /// only if it is of the same kind: the successors after the same
+    /// prefix, or every successor.
+    pub fn resume(
+        prefix: &super::VerifiedPrefix,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+        registry: &'a Registry,
+    ) -> ProtocolResult<Result<Self, super::Divergence>> {
+        if !std::ptr::eq(registry, accounts.registry()) {
+            return Err(ProtocolError::InconsistentEvidence);
+        }
+        Ok(match SpaceChain::resume(prefix, ledger, accounts)? {
+            super::Resumed::Chain(chain) => Ok(Self {
+                chain: *chain,
+                roots: ledger.roots.clone(),
+                successors: ledger.successors.clone(),
+                authors: Self::author_history(ledger, accounts),
+                domain: accounts.domain().clone(),
+                registry,
+                resumed_from: Some(prefix.clone()),
+            }),
+            super::Resumed::Diverged(divergence) => Err(divergence),
+        })
     }
 
     pub fn verified(&self) -> ReplayedSpaceChain {
@@ -467,7 +499,9 @@ impl<'a> DeliveryChain<'a> {
         ledger: &SpaceLedger,
         accounts: &AccountDirectory<'_>,
     ) -> ProtocolResult<Option<ReplayedSpaceChain>> {
+        let read_from = self.resumed_from.as_ref().map(|prefix| prefix.tip_id());
         if ledger.address != *self.chain.address()
+            || ledger.successors_read_from() != read_from
             || ledger.through < self.chain.through()
             || &self.domain != accounts.domain()
             || !std::ptr::eq(self.registry, accounts.registry())
@@ -480,11 +514,21 @@ impl<'a> DeliveryChain<'a> {
         let reused = self.chain.at_matching_read(ledger, accounts)?;
         // The invariant `author_history` relies on, checked where it is cheap
         // to: a reused chain is the chain a fresh replay of this read gives.
-        debug_assert_eq!(
-            SpaceChain::replay(ledger, accounts)?.as_ref(),
-            Some(&reused),
-            "a reused delivery chain differs from a fresh replay"
-        );
+        #[cfg(debug_assertions)]
+        {
+            let fresh = match &self.resumed_from {
+                None => SpaceChain::replay(ledger, accounts)?,
+                Some(prefix) => match SpaceChain::resume(prefix, ledger, accounts)? {
+                    super::Resumed::Chain(chain) => Some(*chain),
+                    super::Resumed::Diverged(_) => None,
+                },
+            };
+            debug_assert_eq!(
+                fresh.as_ref(),
+                Some(&reused),
+                "a reused delivery chain differs from a fresh replay"
+            );
+        }
         Ok(Some(ReplayedSpaceChain(reused)))
     }
 
@@ -500,6 +544,8 @@ impl<'a> DeliveryChain<'a> {
     /// author whose history does not replay is left out: its records were
     /// skipped, and they stay skipped while it is left out of both reads;
     /// once it replays it appears in only one, and the comparison fails.
+    /// A resumed read does not hold the accounts of rows the prefix covers,
+    /// which are not checked again: they are left out of both reads alike.
     /// Debug builds check the result against a fresh replay in [`Self::reuse`].
     fn author_history(
         ledger: &SpaceLedger,

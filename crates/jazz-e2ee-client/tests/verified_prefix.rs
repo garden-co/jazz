@@ -660,3 +660,132 @@ fn a_resume_across_a_recovery_rotation_keeps_every_key_after_an_offline_reopen()
         assert_eq!(depths, [0, 1, 2], "every key held before is held");
     });
 }
+
+/// Contract: once alice verified her space, a rotation reads only what
+/// follows what she verified, in the rotation's transaction and in the
+/// acquisition that follows it: no full replay, a handful of successor
+/// rows however long the chain.
+///
+/// ```text
+/// alice (verified to 20) ──rotate: tip 20, no successor──► s21
+///                        ──acquire: tip 20 + s21──► record 21
+/// ```
+#[test]
+fn a_rotation_reads_only_what_follows_the_verified_prefix() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = shared_space(&server);
+        for _ in 0..20 {
+            alice.rotate(&server, space);
+        }
+        counts(&alice);
+        alice.rotate(&server, space);
+        assert_eq!(
+            counts(&alice),
+            ChainReadCounts {
+                resumed: 2,
+                replayed: 0,
+                successor_rows: 3,
+                records_written: 1,
+            }
+        );
+    });
+}
+
+/// Contract: a delivery pass of a space its device verified resumes too:
+/// alice delivers the current version to carol, a new member, without
+/// replaying the chain.
+#[test]
+fn a_delivery_pass_reads_only_what_follows_the_verified_prefix() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = shared_space(&server);
+        for _ in 0..20 {
+            alice.rotate(&server, space);
+        }
+        let carol = Device::open(&server, account(0xc0), MemoryStore::new(), 3);
+        add_member(&server, &alice, space, &carol.id());
+        counts(&alice);
+        assert_eq!(deliver(&server, &alice, &[&carol], space), 1);
+        let pass = counts(&alice);
+        assert_eq!(pass.replayed, 0, "{pass:?}");
+        assert!(pass.resumed >= 1, "{pass:?}");
+        assert!(pass.successor_rows <= 2 * pass.resumed, "{pass:?}");
+        assert_eq!(carol.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+    });
+}
+
+/// Contract: the rest of a rotation, delivered in later batches, resumes
+/// too: alice rotates for 101 other members, and the batch that serves
+/// the last one reads only what follows what she verified.
+#[test]
+fn a_later_delivery_batch_reads_only_what_follows_the_verified_prefix() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = shared_space(&server);
+        for seed in 1..=100 {
+            let member = Device::open(&server, account(seed), MemoryStore::new(), seed + 100);
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.rotate(&server, space);
+        counts(&alice);
+        let address = alice.address(space);
+        assert_eq!(
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.finish_rotation_for_test(&alice.db, &address)
+            )
+            .unwrap(),
+            1
+        );
+        let batch = counts(&alice);
+        assert_eq!((batch.resumed, batch.replayed), (1, 0), "{batch:?}");
+    });
+}
+
+/// Contract: alice and bob, both verified to the same version, rotate at
+/// once. Each rotation reads the successors of that version in its own
+/// transaction, so the one that commits second conflicts, reads again and
+/// rotates on top of the first: no two successors name the same version,
+/// and both devices end up holding the newest.
+///
+/// ```text
+/// alice ──read tip s1 (no successor)──┐        ┌──► s2 (predecessor s1)
+/// bob   ──read tip s1 (no successor)──┴─commit─┴──✗ conflict ──read again──► s3 (predecessor s2)
+/// ```
+#[test]
+fn two_devices_rotating_from_one_version_make_one_successor_of_it() {
+    within(|| {
+        const SUCCESSORS: &str = "__e2ee_space_successors";
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        pump(&server, &alice.db);
+        let (a, b) = drive(
+            &server,
+            &[&alice.db, &bob.db],
+            futures::future::join(
+                alice.client.rotate(&alice.db, &alice.address(space)),
+                bob.client.rotate(&bob.db, &bob.address(space)),
+            ),
+        );
+        a.unwrap();
+        b.unwrap();
+        let predecessors: Vec<Value> = all(&server, Query::from(SUCCESSORS))
+            .unwrap()
+            .iter()
+            .map(|row| row.cell("predecessor").unwrap())
+            .collect();
+        assert_eq!(predecessors.len(), 3);
+        let distinct: std::collections::BTreeSet<String> = predecessors
+            .iter()
+            .map(|value| format!("{value:?}"))
+            .collect();
+        assert_eq!(distinct.len(), 3, "one successor per version");
+        assert_eq!(alice.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(alice.held_depths(space).last(), Some(&3));
+    });
+}
