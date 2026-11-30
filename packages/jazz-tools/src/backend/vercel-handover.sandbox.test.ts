@@ -221,6 +221,12 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           version: env.JAZZ_E2E_CORE_VERSION ?? "2.0.0-beta.6",
           env: { VERCEL_PROJECT_ID: credentials.projectId },
         });
+        // Requests, as a busy app sends them: a handover starts from one.
+        const opened_ = opened;
+        const ticker = setInterval(() => {
+          void opened_.handle("GET", "/health", [], new Uint8Array()).catch(() => {});
+        }, 3_000);
+        cleanup.push(async () => clearInterval(ticker));
         const source = await sdk.Sandbox.get({ name: base, ...credentials });
         const appId = (await source.readFileToBuffer({ path: "/data/app-id" }))!.toString().trim();
         await source.writeFiles([
@@ -242,6 +248,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           await new Promise((r) => setTimeout(r, 2_000));
         }
         // No further handover in this test.
+        clearInterval(ticker);
         await opened.close();
         opened = undefined;
         expect((await sdk.Sandbox.get({ name: base, ...credentials })).tags?.[GENERATION_TAG]).toBe(
@@ -539,6 +546,12 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           version: "2.0.0-beta.7-e2e",
           env: { VERCEL_PROJECT_ID: credentials.projectId },
         });
+        // Requests, as a busy app sends them: a handover starts from one.
+        const current_ = current;
+        const ticker = setInterval(() => {
+          void current_.handle("GET", "/health", [], new Uint8Array()).catch(() => {});
+        }, 3_000);
+        cleanup.push(async () => clearInterval(ticker));
         const until = async (what: string, check: () => Promise<boolean>, ms: number) => {
           const deadline = Date.now() + ms;
           while (!(await check())) {
@@ -561,6 +574,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         const committedAt = Date.now();
         // Only the earlier deployment from here on: nothing of this version
         // keeps g1 awake or follows the handover for it.
+        clearInterval(ticker);
         await current.close();
         current = undefined;
         await new Promise((r) => setTimeout(r, 30_000));
