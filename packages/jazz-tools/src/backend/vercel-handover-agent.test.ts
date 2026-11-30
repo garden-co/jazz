@@ -109,7 +109,17 @@ function startNode(script: string, args: string[], env: Record<string, string> =
   child.stdout!.on("data", (d) => (out += d));
   child.stderr!.on("data", (d) => (err += d));
   const name = `${script === HANDOVER_AGENT ? args[0] : "the writer"} (pid ${child.pid})`;
-  const exit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  // The agent ends itself with SIGKILL, after logging "exiting <code>" (see
+  // `end` in the agent): that code is its exit code. Read once its output
+  // is all in ("close", not "exit").
+  const exit = new Promise<number | null>((resolve) =>
+    child.on("close", (code, signal) => {
+      const logged = /exiting (\d+)\n$/.exec(err);
+      resolve(
+        signal === "SIGKILL" && logged && script === HANDOVER_AGENT ? Number(logged[1]) : code,
+      );
+    }),
+  );
   const proc = {
     child,
     /** Its exit code; a process that doesn't exit in time fails the test with every process's log. */

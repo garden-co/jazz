@@ -81,9 +81,21 @@ const STORE_MIRRORS = new Set(["store-id", "blob-store", "app-id", "inspect-toke
 function log(message) {
   process.stderr.write(new Date().toISOString() + " jazz handover " + role + ": " + message + "\n");
 }
+/**
+ * Ends the agent with code, which it logs as its last line ("exiting
+ * <code>"). It ends with SIGKILL rather than process.exit: Node's native
+ * teardown can hang (about once in 300 runs, a futex wait after the exit
+ * handlers ran), and by now everything the agent did is durable (files
+ * fsynced, status written, the reply sent). Nobody reads its exit status:
+ * the backend follows the status file and the receiver's /handover/status.
+ */
+function end(code) {
+  log("exiting " + code);
+  process.kill(process.pid, "SIGKILL");
+}
 function fatal(message) {
   log("failed: " + message);
-  process.exit(2);
+  end(2);
 }
 function sha256(buffer) {
   return crypto.createHash("sha256").update(buffer).digest("hex");
@@ -187,7 +199,10 @@ function receive(dataDir, port) {
     error: null,
   };
   let header = null;
-  const save = () => writeJsonAtomic(stateFile, st);
+  // Nothing is saved once verified: the staging dir that held the state is gone.
+  const save = () => {
+    if (st.state !== "verified") writeJsonAtomic(stateFile, st);
+  };
   save();
 
   function readBody(req, limit) {
@@ -325,13 +340,10 @@ function receive(dataDir, port) {
           }
           return send(res, error.code || 500, { error: error.message, state: st });
         }
-        send(res, 200, st);
-        // Done: nothing more may arrive. It exits once the answer is out,
+        // Done: nothing more may arrive. It ends once the answer is out,
         // whatever connections the sender still holds open.
-        setTimeout(() => {
-          server.close(() => process.exit(0));
-          setTimeout(() => process.exit(0), 1000);
-        }, 200);
+        res.on("finish", () => setTimeout(() => end(0), 200));
+        send(res, 200, st);
         return;
       }
       return send(res, 404, { error: "no such endpoint" });
@@ -557,7 +569,7 @@ if (role === "receive") {
 } else if (role === "send") {
   const [dataDir, target, statusFile, finalizeFile] = args;
   // It exits once finished, whatever connections or timers are still open.
-  sendStore(dataDir, target, statusFile, finalizeFile).then(() => process.exit(0), (error) => {
+  sendStore(dataDir, target, statusFile, finalizeFile).then(() => end(0), (error) => {
     try {
       const st = JSON.parse(fs.readFileSync(statusFile, "utf8"));
       writeJsonAtomic(statusFile, { ...st, state: "failed", error: String(error && error.message || error), heartbeat: Date.now() });
