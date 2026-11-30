@@ -10282,12 +10282,15 @@ impl Db {
         // A branch-view write over a live base whose head row this replica
         // held no version of copied the base's row: it was built on that
         // version, which the authority merges its text over when the head
-        // has a version by then, or the base moved (SPEC 11 §11.4).
+        // has a version by then, or the base moved (SPEC 11 §11.4). A
+        // delete names it too: a serializable one is checked against it
+        // (INV-TX-20).
         if relayed.is_none() {
             for (index, op) in ops.iter().enumerate() {
                 let (name, row, target) = match op {
                     StagedOp::Update(name, row, _, opts) => (name, row, &opts.target),
                     StagedOp::Upsert(name, row, _, _, opts) => (name, row, &opts.target),
+                    StagedOp::Delete(name, row, opts) => (name, row, &opts.target),
                     _ => continue,
                 };
                 let WriteTarget::BranchView {
@@ -17734,6 +17737,23 @@ impl Db {
         // applied: a base on a rejected commit rejects the upload. A relay
         // renames the bases for its upstream; the authority resolves them.
         let by_row = self.inner.without_overlay().row_ops(&ops);
+        // What a serializable upload's latest-only writes were built on,
+        // which `built` keeps none of (INV-TX-20).
+        let latest = if matches!(kind, WireKind::Serializable { .. }) && !relay {
+            match self
+                .inner
+                .without_overlay()
+                .latest_only_bases(id, identity.as_ref(), &prepared, &bases)
+                .await
+            {
+                Ok(latest) => latest,
+                Err(error) => {
+                    return Err((error, mentioned(self.inner.without_overlay()).await));
+                }
+            }
+        } else {
+            HashMap::new()
+        };
         let (bases, mut built, landed) = {
             let inner = self.inner.without_overlay();
             let resolved = if let Err(error) = inner.check_bases(&prepared, &by_row, &bases) {
@@ -17851,6 +17871,9 @@ impl Db {
             .await
             .map_err(|e| (e, Vec::new()))?;
         let inherit_policies = self.view_policies();
+        // A serializable upload is first-committer-wins against what each
+        // written row was built on (INV-TX-20), checked where it lands.
+        let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
@@ -17874,6 +17897,11 @@ impl Db {
                         inner.apply_as(op, who, seq, None, Some(retention)).await?;
                     }
                     inner.finish_checks(seq).await?;
+                    if serializable {
+                        inner
+                            .check_serializable_bases(&ops, &prepared, &latest, seq)
+                            .await?;
+                    }
                     inner.settle_possession().await
                 })
                 .await;
@@ -18200,7 +18228,8 @@ impl Store {
             if !held || !readable {
                 return Err(Error::new(
                     ErrorCode::WriteRejected,
-                    "a branch-view write names a base version it cannot be merged over",
+                    "a branch-view write names a base version of the row it copied that it cannot use: \
+                     another row's, on another branch than the view's base, or one it may not read or this store does not hold",
                 ));
             }
         }
