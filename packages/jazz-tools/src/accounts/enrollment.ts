@@ -44,6 +44,12 @@ export type JWTAuth = string | { getToken(request?: TokenRequest): Promise<strin
 /** @internal */
 export interface TokenRequest {
   fresh?: boolean;
+  /**
+   * @internal What the token is for, where it isn't its sync audience: the
+   * app id a device account was founded under, for the proof it sends its
+   * backend's routes (`db.getDeviceAccountProof()`).
+   */
+  audience?: string;
 }
 
 export interface BackendAuth {
@@ -64,6 +70,13 @@ interface HandleCredentials {
    */
   delegated?: Readonly<{ claims: Record<string, unknown>; bearer?: AppBearer }>;
   localFirstSecret?: string;
+  /**
+   * The app id a local-first account was founded under, when it wasn't its
+   * client's endpoint (see `localFirstFoundingOf`).
+   */
+  founding?: string;
+  /** For a user the backend signed in: the app id it named, read when asked. */
+  foundingLater?: () => string | undefined;
   invalidated: Set<() => void>;
 }
 const credentials = new WeakMap<AccountHandle, HandleCredentials>();
@@ -79,12 +92,19 @@ const NIL_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
 
 /** @internal Native key derivation stays in Rust; hosts prepare it before use. */
 export interface LocalFirstAccountFactory {
-  create(): { accountId: string; identity: AccountIdentity; auth: JWTAuth; secret?: string };
+  create(): {
+    accountId: string;
+    identity: AccountIdentity;
+    auth: JWTAuth;
+    secret?: string;
+    founding?: string;
+  };
   restore?(secret: string): {
     accountId: string;
     identity: AccountIdentity;
     auth: JWTAuth;
     secret?: string;
+    founding?: string;
   };
 }
 
@@ -142,10 +162,39 @@ function mintHandle(
   identity: AccountIdentity,
   auth: JWTAuth,
   localFirstSecret?: string,
+  founding?: string,
 ): AccountHandle {
   const handle = new EnrolledAccount(id, identity) as AccountHandle;
-  credentials.set(handle, { registry, auth, localFirstSecret, invalidated: new Set() });
+  credentials.set(handle, {
+    registry,
+    auth,
+    localFirstSecret,
+    ...(founding !== undefined ? { founding } : {}),
+    invalidated: new Set(),
+  });
   return handle;
+}
+
+/**
+ * @internal The app id a local-first account was founded under, which its
+ * client states beside its proof (`local_first_founding`) and uses as its
+ * end-to-end encryption domain; `undefined` for an account founded under
+ * its client's endpoint (every one before the browser learned its app's id),
+ * and for any other account.
+ */
+export function localFirstFoundingOf(handle: AccountHandle): string | undefined {
+  if (handle.identity.issuer !== "urn:jazz:local-first") return undefined;
+  return credentials.get(handle)?.founding;
+}
+
+/**
+ * @internal The app id an account's end-to-end encryption domain is, where it
+ * isn't its client's scope: a device account's founding, or, for a user the
+ * app's backend signed in, the app id that backend named.
+ */
+export function encryptionAppIdOf(handle: AccountHandle): string | undefined {
+  const material = credentials.get(handle);
+  return material?.founding ?? material?.foundingLater?.();
 }
 
 /** Export a local signing root for passphrase/passkey backup. Never store it in UI snapshots. */
@@ -155,6 +204,32 @@ export function exportLocalFirstSecret(handle: AccountHandle): string {
     throw new AccountAuthError("device_account_recovery_unavailable");
   parseAuthSecret(material.localFirstSecret);
   return material.localFirstSecret;
+}
+
+/**
+ * The secret of a local-first account, which is its encryption recovery
+ * secret too; `undefined` for any other account (one the app signs in).
+ */
+export function deviceAccountSecretOf(account: AccountHandle): string | undefined {
+  if (account.identity.issuer !== "urn:jazz:local-first") return undefined;
+  try {
+    return exportLocalFirstSecret(account);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * How the encryption runtime reads a local-first account's secret when it
+ * needs it; `undefined` for any other account, which recovers with a
+ * recovery key of its own (`recovery.create`/`enable`).
+ */
+export function deviceAccountSecretReader(
+  account: AccountHandle,
+): (() => string | undefined) | undefined {
+  return deviceAccountSecretOf(account) === undefined
+    ? undefined
+    : () => deviceAccountSecretOf(account);
 }
 
 /** @internal Context creation validates the opaque handle and refresh identity. */
@@ -271,6 +346,13 @@ export function createAccountManagerWithRuntime(options: {
   fetch?: typeof fetch;
   /** Sent as `Authorization: Bearer` on sign-in requests to the app's backend. */
   bearer?: AppBearer;
+  /**
+   * The app id the backend named (see `learnFounding`): a user it signs in
+   * encrypts under it, as its Node and native clients do.
+   */
+  foundingApp?: () => string | undefined;
+  /** Learn that app id now, on a device that hasn't yet (before a backend sign-in). */
+  foundingReady?: () => Promise<void>;
 }): AccountManager<JWTAuth> {
   const registry = options.registry.replace(/\/$/, "");
   const bearer = options.bearer;
@@ -324,14 +406,23 @@ export function createAccountManagerWithRuntime(options: {
       createLocalFirst() {
         const local = options.localFirst.create();
         return retain(
-          mintHandle(registry, local.accountId, local.identity, local.auth, local.secret),
+          mintHandle(
+            registry,
+            local.accountId,
+            local.identity,
+            local.auth,
+            local.secret,
+            local.founding,
+          ),
         );
       },
       restoreLocalFirst(secret) {
         parseAuthSecret(secret);
         const local = options.localFirst.restore?.(secret);
         if (!local) throw new AccountAuthError("device_account_restore_unavailable");
-        return retain(mintHandle(registry, local.accountId, local.identity, local.auth, secret));
+        return retain(
+          mintHandle(registry, local.accountId, local.identity, local.auth, secret, local.founding),
+        );
       },
       async admitBackend(auth) {
         const started = epoch;
@@ -360,7 +451,11 @@ export function createAccountManagerWithRuntime(options: {
         });
         return retain(handle);
       },
-      loginWithBackend: () => backendAccount(() => requestBackendSignIn(registry, backendFetch)),
+      loginWithBackend: () =>
+        backendAccount(async () => {
+          await options.foundingReady?.().catch(() => {});
+          return requestBackendSignIn(registry, backendFetch);
+        }),
       async linkWithBackend(account) {
         // The guest proves itself by signing a challenge the backend issued
         // for the signed-in user, never with its sync token: a proof links
@@ -379,12 +474,13 @@ export function createAccountManagerWithRuntime(options: {
             LINK_GUEST_KEY_MISSING_MESSAGE,
           );
         const secret = material.localFirstSecret;
-        // The namespace the guest's account was founded in (its token's
-        // audience: the app id, or the endpoint for an app-less client), so
-        // the backend founds the same account.
-        const audience = material.auth
-          ? parseJwtPayload(await tokenFor(material.auth))?.aud
-          : undefined;
+        // The namespace the guest's account was founded in (the app id it
+        // learned from its backend, else its token's audience: the app id,
+        // or the endpoint for an app-less client), so the backend founds the
+        // same account.
+        const audience =
+          material.founding ??
+          (material.auth ? parseJwtPayload(await tokenFor(material.auth))?.aud : undefined);
         const linked = await backendAccount(async () => {
           const challenge = await requestBackendLinkChallenge(registry, backendFetch);
           if (credentials.get(account) !== material)
@@ -415,6 +511,7 @@ export function createAccountManagerWithRuntime(options: {
             restored.identity,
             restored.auth,
             options.restoredLocalFirstSecret,
+            restored.founding,
           ),
         )
       : options.restoredBackendUser
@@ -453,6 +550,9 @@ export function createAccountManagerWithRuntime(options: {
     const handle = new EnrolledAccount(id, identity, delegatedClaims) as AccountHandle;
     credentials.set(handle, {
       registry,
+      // Read when its Db opens: a remembered user reopens before the app id
+      // is learned, on a device that learns it as it starts.
+      ...(options.foundingApp ? { foundingLater: options.foundingApp } : {}),
       delegated: Object.freeze({
         claims: delegatedClaims,
         ...(bearer ? { bearer } : {}),

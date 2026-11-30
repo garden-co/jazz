@@ -854,6 +854,34 @@ pub fn device_account_audience(
     })
 }
 
+/// The app id a trusted backend states a browser's device account was
+/// founded under, when its proof is signed for the endpoint instead (the
+/// prelude's `local_first_founding`). Honoured only with the backend secret,
+/// and only when it names this app; see
+/// [`crate::portable::guest::guest_founding`].
+pub const DEVICE_ACCOUNT_FOUNDING_HEADER: &str = "X-Jazz-Local-First-Founding";
+
+/// The namespace a device-account founder on this request founds its account
+/// in: the app id a trusted backend states, or else the `audience` its proof
+/// was verified against ([`device_account_audience`]).
+pub fn device_account_founding(
+    headers: &HeaderMap,
+    audience: &str,
+    app_id: AppId,
+    config: &AuthConfig,
+) -> Result<String, UnauthenticatedResponse> {
+    // A header that is not text is refused as an empty one is.
+    let stated = headers
+        .get(DEVICE_ACCOUNT_FOUNDING_HEADER)
+        .map(|founding| founding.to_str().unwrap_or(""));
+    crate::portable::guest::guest_founding(stated, audience, app_id, || {
+        let provided = headers
+            .get("X-Jazz-Backend-Secret")
+            .and_then(|value| value.to_str().ok());
+        validate_backend_secret(provided, config).map_err(|(_, message)| message)
+    })
+}
+
 /// The registry namespace a device-account founder's account id derives from:
 /// the audience its proof was verified against, read as an app id.
 pub fn device_account_founding_app(audience: &str) -> AppId {

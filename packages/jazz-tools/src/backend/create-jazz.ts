@@ -1,3 +1,4 @@
+import { hasSystemTables } from "../encryption/table-names.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { verifyChallenge } from "../local-first-auth/server.js";
 import { BACKEND_SIGNING_KEY_ROUTE, backendSigningKeys } from "./signing-key.js";
@@ -7,6 +8,7 @@ import type { Duplex } from "node:stream";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { JazzCoreSocketEvent } from "jazz-napi";
+import { declaresEncryption, keylessBackend } from "../encryption/node-host.js";
 import { backendNative, inProcessCore } from "./backend-native.js";
 import {
   BINDING_ORIGIN,
@@ -70,7 +72,7 @@ import {
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
-import type { BackendSchemaInput } from "./create-jazz-context.js";
+import { DEFAULT_ENVIRONMENT, type BackendSchemaInput } from "./create-jazz-context.js";
 import { openThinSessionClient } from "./thin-session-client.js";
 import { asksThinResults, ThinRelay, type ThinTransactionClient } from "./thin-relay.js";
 import {
@@ -109,6 +111,7 @@ import {
   type InspectorOptions,
 } from "./inspect.js";
 import { createInspectorUi } from "./inspect-ui.js";
+import { takeStatedFounding } from "./stated-founding.js";
 import type { InspectSessionInfo } from "../inspect/protocol.js";
 export type { InspectEvent, InspectGrant, InspectHook, InspectorOptions } from "./inspect.js";
 export {
@@ -1827,6 +1830,7 @@ interface OpenedJazz extends Omit<Jazz, "ready" | "db" | "attach"> {
  * declare to its core.
  */
 async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise<OpenedJazz> {
+  await compiledApp(initial);
   const store = opening.kind === "durableObjects" ? await durableObjectCore(opening) : opening;
   let options = initial;
   let { basePath, publicUrls, allowedOrigins } = jazzSettings(options);
@@ -1848,16 +1852,19 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   // A vercel() core says which it opened itself.
   if (store.kind !== "vercel") logStoreOpened(storeOpenedLine(store, opening.kind));
   const appId = core.appId;
+  // The environment the backend's own session opens the app in; the
+  // clients serving thin sessions' transactions build their keyless hooks
+  // for the same one.
+  const environment = DEFAULT_ENVIRONMENT;
   const issuer = BACKEND_USER_ISSUER;
   // An in-memory store's agent tokens last as long as its data: this process.
   const memoryTokenSecret = newTokenSecret();
 
   /** Publish `next`'s bundle: what it is pinned by. Publishing one already published changes nothing. */
   const publish = async (next: CreateJazzOptions) => {
-    await compiledPermissions(next);
     return applyBundle(core.serverUrl, {
       ...next,
-      loaded: compiled.get(next)!,
+      loaded: await compiledApp(next),
       appId,
       adminSecret: core.adminSecret,
       quiet: testHarnessOptions.has(next),
@@ -1872,8 +1879,9 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     pin = published ?? (await publish(next));
     const session = await openJazzSession({
       appId,
+      env: environment,
       app: next.app,
-      permissions: await compiledPermissions(next),
+      permissions: compiledPermissionsOf(next),
       serverUrl: core.serverUrl,
       driver: { type: "memory" },
       initial: { backendSecret: core.backendSecret },
@@ -2091,6 +2099,118 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       );
     }
     return JSON.parse(text) as unknown;
+  }
+
+  /**
+   * Whether the core founds a device account under this app's id when this
+   * backend vouches for that namespace (`local_first_founding`), from
+   * `GET /apps/<id>/backend/features`: true, false (a core that says no, or
+   * one from before the route, which answers 404 and founds a browser's
+   * device accounts under the endpoint only), or undefined while the core
+   * can't be asked (unreachable, a 5xx, still starting). Only answers are
+   * kept: a yes for good, a no for a few minutes (the core may be upgraded);
+   * an unknown is asked again next time, never taken for a no.
+   */
+  let localFirstFoundingKnown: { supported: boolean; at: number } | undefined;
+  let localFirstFoundingAsked: Promise<boolean | undefined> | undefined;
+  async function coreFoundsUnderAppId(): Promise<boolean | undefined> {
+    const known = localFirstFoundingKnown;
+    if (known && (known.supported || Date.now() - known.at < 5 * 60_000)) return known.supported;
+    localFirstFoundingAsked ??= (async () => {
+      let supported: boolean | undefined;
+      try {
+        const response = await core.handle(
+          "GET",
+          `/apps/${encodeURIComponent(accountAppId(appId))}/backend/features`,
+          [["x-jazz-backend-secret", core.backendSecret]],
+          new Uint8Array(0),
+          "backend",
+        );
+        if (response.status === 404) supported = false;
+        else if (response.status === 200) {
+          const features = JSON.parse(new TextDecoder().decode(response.body)) as {
+            localFirstFounding?: unknown;
+          };
+          supported = features?.localFirstFounding === true;
+        }
+      } catch {
+        // Unreachable or unreadable: unknown, asked again next time.
+      }
+      if (supported !== undefined) localFirstFoundingKnown = { supported, at: Date.now() };
+      return supported;
+    })().finally(() => {
+      localFirstFoundingAsked = undefined;
+    });
+    return localFirstFoundingAsked;
+  }
+
+  /**
+   * What a browser asks before it founds a device account
+   * (`GET <basePath>/apps/<scope>/accounts/founding`): the app id to found it
+   * under, when the core founds device accounts under it on this backend's
+   * word (see `coreFoundsUnderAppId`), else nothing, and the browser founds
+   * under its endpoint as before. The app id isn't secret: it names the app.
+   * POSTed a device key's proof (its plain-text body), also where that
+   * key's account was founded (`founded`: "app", one of this endpoint's
+   * URLs, or null for a key the core doesn't know).
+   */
+  async function localFirstFounding(request: Request): Promise<Response> {
+    // GET: the app id. POST, with a device key's proof as its plain-text
+    // body: also where that key's account was founded. Both are requests a
+    // page on another origin makes with no preflight.
+    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST")
+      return new Response(null, { status: 405 });
+    const supported = await coreFoundsUnderAppId();
+    // Not known yet: the browser asks again (an app that encrypts waits),
+    // rather than found its first account under the endpoint for good.
+    if (supported === undefined)
+      return new Response("core unavailable", {
+        status: 503,
+        headers: { "Cache-Control": "no-store", "Retry-After": "5" },
+      });
+    if (!supported) return Response.json({}, { headers: { "Cache-Control": "no-store" } });
+    // A key the browser restores (a backup, another browser) proves itself
+    // (a proof signed by that key, POSTed as the body): say which
+    // namespace its account was founded in, so the browser opens that
+    // account, not one under its own default. Only to the key's holder.
+    // A proof is a few hundred bytes: a body that says it's longer isn't read.
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    const body =
+      request.method === "POST" && !(declared > MAX_FOUNDING_PROOF_BYTES)
+        ? (await request.text()).trim()
+        : "";
+    const token =
+      body.length > 0 &&
+      body.length <= MAX_FOUNDING_PROOF_BYTES &&
+      parseJwtPayload(body)?.iss === LOCAL_FIRST_JWT_ISSUER
+        ? body
+        : null;
+    const proven = token === null ? null : guestAudience(request, token);
+    let founded: "app" | "endpoint" | null | undefined;
+    if (proven) {
+      const { subject } = proven;
+      try {
+        const { account } = await adminAccounts("resolve", {
+          identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
+        });
+        if (account === localFirstAccountId(appId, subject)) founded = "app";
+        else if (
+          endpointAudiences(request).some(
+            (endpoint) => account === localFirstAccountId(endpoint, subject),
+          )
+        )
+          founded = "endpoint";
+        // Any other account (another endpoint's): unknown, said as nothing.
+      } catch (error) {
+        const { status, code } = error as { status?: number; code?: string };
+        if (status === 404 && code === "identity_not_assigned") founded = null;
+        // Otherwise unknown: the browser keeps its default.
+      }
+    }
+    return Response.json(
+      { appId: accountAppId(appId), ...(founded !== undefined ? { founded } : {}) },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   /**
@@ -2594,6 +2714,9 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       trusted: link.trusted,
       webSocket,
       migrations: shippedMigrations(resolveSchemaSource(options.app)),
+      // An app that declares encryption: the client holds no keys, as the
+      // backend's own does, and refuses encrypted writes itself.
+      keyless: keylessBackend(options.app, appId, environment),
     });
     thinClients += 1;
     let closed = false;
@@ -3043,6 +3166,13 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     if (separateAuth) {
       for (const field of PRELUDE_CREDENTIAL_FIELDS) delete parsed[field];
     }
+    // The namespace a guest founded its device account under (this app's id),
+    // stated beside its token: the backend's word on it, once checked here,
+    // is what the core founds by (top-level `local_first_founding`). Never
+    // passed on as the client stated it.
+    // Read from `auth` alone: a top-level copy is the backend's word, which
+    // a client never states (`PRELUDE_CREDENTIAL_FIELDS` drops it).
+    const statedFounding = takeStatedFounding(parsed, auth);
     const client = await backendClients.resolve(request);
     if (client === "refused") return UNVERIFIED_CREDENTIAL;
     if (client?.kind === "backend") {
@@ -3084,6 +3214,19 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       if (!audience) return UNVERIFIED_CREDENTIAL;
       // Guests are off unless the app's `authenticate` lets this one in.
       if (!(await acceptsGuest(request))) return UNVERIFIED_CREDENTIAL;
+      // A founding other than this app's id, or one a core that founds only
+      // under the endpoint would ignore (and then refuse the account for):
+      // refused here, by a reason the client can read.
+      if (statedFounding != null) {
+        if (statedFounding !== accountAppId(appId)) return UNVERIFIED_CREDENTIAL;
+        const supported = await coreFoundsUnderAppId();
+        // Not known yet: a dropped link the client retries, not a refusal.
+        if (supported === undefined)
+          throw new Error(
+            "createJazz: the core can't be asked yet whether it founds device accounts under the app id",
+          );
+        if (!supported) return UNVERIFIED_CREDENTIAL;
+      }
       if (audience.endpoint === undefined) {
         // Its own token decides who it is; the backend's secret only vouches
         // for the bundle this socket is pinned to (see `pinnedSocket`).
@@ -3100,6 +3243,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       const vouched = {
         ...parsed,
         local_first_audience: audience.endpoint,
+        ...(statedFounding != null ? { local_first_founding: statedFounding } : {}),
         auth: vouchedAuth(auth),
       };
       // The backend's word on the endpoint needs backend access; the
@@ -3808,6 +3952,12 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   async function route(request: Request, upgrades: boolean): Promise<Response> {
     const path = innerPath(request);
     if (path === null) return new Response("Not found", { status: 404 });
+    // Read by a page on any origin (a backend on another origin than its
+    // app): it carries no cookie, and says nothing that isn't public but to
+    // the holder of the key a proof names.
+    if (/^\/apps\/[^/]+\/accounts\/founding$/.test(path)) {
+      return withFoundingCors(await localFirstFounding(request));
+    }
     if (request.method !== "GET" && request.method !== "HEAD" && !originAllowed(request)) {
       return new Response("origin not allowed", { status: 403 });
     }
@@ -4041,6 +4191,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   } | null = null;
   const inspector = createInspector({
     appId,
+    browserFounding: async () => ((await coreFoundsUnderAppId()) ? accountAppId(appId) : undefined),
     get basePath() {
       return basePath;
     },
@@ -4234,7 +4385,7 @@ const testHarnessOptions = new WeakSet<CreateJazzOptions>();
 /** What the Rust loader made of each options' bindings and permissions file, once checked. */
 const compiled = new WeakMap<CreateJazzOptions, LoadedBackendApp>();
 
-/** The checked permissions of options {@link compiledPermissions} has loaded. */
+/** The checked permissions of options {@link compiledApp} has loaded. */
 function compiledPermissionsOf(options: CreateJazzOptions): CompiledPermissionsMap {
   const loaded = compiled.get(options);
   if (!loaded) throw new Error("createJazz: the app's permissions are not loaded yet");
@@ -4249,9 +4400,9 @@ function compiledPermissionsOf(options: CreateJazzOptions): CompiledPermissionsM
  * app's schema. A deployed backend without jazz.app.json in reach checks
  * only the permissions.
  */
-async function compiledPermissions(options: CreateJazzOptions): Promise<CompiledPermissionsMap> {
+async function compiledApp(options: CreateJazzOptions): Promise<LoadedBackendApp> {
   const cached = compiled.get(options);
-  if (cached) return cached.permissions;
+  if (cached) return cached;
   const bound = boundAppOf(options.app);
   // Jazz's loader through a static jazz-napi import, so bundlers and file
   // tracers (Next.js, Vercel) ship the addon with the backend.
@@ -4275,9 +4426,26 @@ async function compiledPermissions(options: CreateJazzOptions): Promise<Compiled
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`createJazz: ${message}`, { cause: error });
   }
+  // Like the Rust runtime, check the current schema's system tables. They
+  // also carry forward into versions that remove their encryption declarations.
+  const current = bound.schema.schemas.find(
+    ({ hash }) => hash.toLowerCase() === loaded.current,
+  )?.schema;
+  const tables = isRecord(current) ? current.tables : undefined;
+  const hasEncryptionTables = isRecord(tables) && hasSystemTables(tables);
+  if (
+    hasEncryptionTables &&
+    (!declaresEncryption(options.app) ||
+      typeof (backendNative().Db as { openMemoryAsBackendKeyless?: unknown })
+        .openMemoryAsBackendKeyless !== "function")
+  ) {
+    throw new Error(
+      "createJazz: this backend cannot open the encrypted app with keyless hooks; rebuild the Jazz native artifact",
+    );
+  }
   for (const warning of loaded.warnings) console.warn(`jazz: ${warning}`);
   compiled.set(options, loaded);
-  return loaded.permissions;
+  return loaded;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -5068,12 +5236,22 @@ const HELLO_WAIT_MS = 1_000;
  */
 const UNVERIFIED_CREDENTIAL = "unverified-credential";
 
+/** The longest device-key proof the founding route's lookup reads. */
+const MAX_FOUNDING_PROOF_BYTES = 4096;
+
+/** The founding route's answer, readable by a page on any origin (it sends no cookie). */
+function withFoundingCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", "*");
+  return new Response(response.body, { status: response.status, headers });
+}
+
 /**
  * Prelude slots that carry a credential. When the client sends a distinct
  * `auth` object, `admitPrelude` reads these from `auth` alone and drops any
  * top-level copy, so a credential it checks is exactly the one forwarded to
- * the core (`local_first_audience` is the backend's own word on a guest's
- * endpoint, never the client's).
+ * the core (`local_first_audience` and `local_first_founding` are the
+ * backend's own word on a guest's endpoint and founding, never the client's).
  */
 const PRELUDE_CREDENTIAL_FIELDS = [
   "jwt_token",
@@ -5081,6 +5259,7 @@ const PRELUDE_CREDENTIAL_FIELDS = [
   "admin_secret",
   "backend_session",
   "local_first_audience",
+  "local_first_founding",
 ] as const;
 
 /**

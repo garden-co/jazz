@@ -230,6 +230,7 @@ fn waits_for_chunks(op: &ThinOp) -> bool {
             | ThinOp::Delete { .. }
             | ThinOp::Restore { .. }
             | ThinOp::UpdateLargeValues { .. }
+            | ThinOp::UpdateLargeValuesWithOptions { .. }
     )
 }
 
@@ -820,6 +821,8 @@ fn event_body(event: SubscriptionEvent) -> (ThinBody, bool) {
             settled,
             tier,
             coalesced: _,
+            // A thin client's server has no encryption hooks.
+            unreadable: _,
         }) => (
             ThinBody::Event {
                 delta,
@@ -1156,6 +1159,39 @@ fn serve_thin_op(
                 updated_at_ms: *updated_at_ms,
                 ..UpdateOptions::default()
             };
+            match transaction {
+                Some(transaction) => {
+                    let (open, state) = session_transaction(thin, transaction)?;
+                    staged(
+                        state,
+                        row,
+                        noted(block_on(db.tx_ref(open).update_with_large_value_mutations(
+                            table, row, patch, mutations, options,
+                        ))),
+                    )
+                }
+                None => written(noted(block_on(db.update_with_large_value_mutations(
+                    table, row, patch, mutations, options,
+                )))),
+            }
+        }
+        ThinOp::UpdateLargeValuesWithOptions {
+            table,
+            row,
+            patch,
+            mutations,
+            options,
+            transaction,
+        } => {
+            let row = RowUuid::from_bytes(*row);
+            let patch = decode_cells(patch).map_err(host_error)?;
+            let mutations: Vec<LargeValueUpdate> =
+                serde_json::from_slice(mutations).map_err(|error| {
+                    argument(format!("invalid partial-value update descriptor: {error}"))
+                })?;
+            let json = options_json(options)?;
+            let mut options = update_options(&json).map_err(host_error)?;
+            as_session(&mut options.identity, identity)?;
             match transaction {
                 Some(transaction) => {
                     let (open, state) = session_transaction(thin, transaction)?;

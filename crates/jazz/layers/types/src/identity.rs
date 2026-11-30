@@ -5,6 +5,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const KEY_NAMESPACE: Uuid = Uuid::from_bytes([
     0x6a, 0x61, 0x7a, 0x7a, 0x2d, 0x61, 0x75, 0x74, 0x68, 0x2d, 0x6b, 0x65, 0x79, 0x2d, 0x76, 0x31,
@@ -16,6 +17,75 @@ const SIGN_DOMAIN: &str = "jazz-auth-sign-v1";
 /// and is signed into every token, so it stays `urn:jazz:local-first`.
 pub const DEVICE_ACCOUNT_ISSUER: &str = "urn:jazz:local-first";
 pub const ANONYMOUS_ISSUER: &str = "urn:jazz:anonymous";
+
+/// The portable text prefix for a device account or recovery secret.
+pub const SECRET_PREFIX: &str = "jazz-auth-v1:";
+
+/// The refusal of a device account secret given as 64 hexadecimal
+/// characters, the format hosts passed before `jazz-auth-v1:` text.
+pub const LEGACY_HEX_SECRET: &str = "invalid device account secret: got 64 hexadecimal characters, the format of earlier Jazz versions; this build expects `jazz-auth-v1:` followed by 43 unpadded base64url characters. The Jazz JavaScript package and its native or wasm build are probably different versions: install matching versions";
+
+/// The refusal of a device account secret without the `jazz-auth-v1:` prefix.
+pub const UNPREFIXED_SECRET: &str = "invalid device account secret: expected `jazz-auth-v1:` followed by 43 unpadded base64url characters";
+
+/// A 32-byte account or recovery secret, wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceAccountSecret(Zeroizing<[u8; 32]>);
+
+impl std::fmt::Debug for DeviceAccountSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceAccountSecret(..)")
+    }
+}
+
+impl DeviceAccountSecret {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Decode exactly 32 bytes of canonical, unpadded base64url. Text
+    /// without the prefix is refused with the format expected, and 64
+    /// hexadecimal characters (what hosts passed before this format) as a
+    /// likely version mismatch between the host package and this build.
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
+        let invalid = "invalid device account secret";
+        let Some(payload) = text.strip_prefix(SECRET_PREFIX) else {
+            return Err(
+                if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    LEGACY_HEX_SECRET
+                } else {
+                    UNPREFIXED_SECRET
+                },
+            );
+        };
+        let payload = Some(payload).filter(|s| s.len() == 43).ok_or(invalid)?;
+        let mut bytes = Zeroizing::new([0; 32]);
+        URL_SAFE_NO_PAD
+            .decode_slice(payload, &mut *bytes)
+            .map_err(|_| invalid)?;
+        Ok(Self(bytes))
+    }
+
+    /// Take ownership of a host's text and wipe it on success or failure.
+    pub fn parse_owned(text: String) -> Result<Self, &'static str> {
+        Self::parse(&Zeroizing::new(text))
+    }
+
+    pub fn format(&self) -> Zeroizing<String> {
+        let mut payload = Zeroizing::new([0; 43]);
+        URL_SAFE_NO_PAD
+            .encode_slice(self.as_bytes(), &mut *payload)
+            .expect("32 bytes encode to 43 characters");
+        let mut text = Zeroizing::new(String::with_capacity(SECRET_PREFIX.len() + payload.len()));
+        text.push_str(SECRET_PREFIX);
+        text.push_str(std::str::from_utf8(&*payload).expect("base64url is ASCII"));
+        text
+    }
+}
 
 const KNOWN_SELF_SIGNED_ISSUERS: &[&str] = &[DEVICE_ACCOUNT_ISSUER, ANONYMOUS_ISSUER];
 
@@ -188,6 +258,32 @@ pub fn verify_client_runtime_author_until_at(
     claimed_author: &str,
     now_seconds: u64,
 ) -> Result<(AuthorSubject, u64), String> {
+    verify_client_runtime_author_founded_until_at(
+        token,
+        expected_audience,
+        None,
+        claimed_author,
+        now_seconds,
+    )
+}
+
+/// [`verify_client_runtime_author_until_at`] for a device account founded in
+/// `founding`, when that is not the proof's audience: a browser signs its
+/// proofs for the endpoint it syncs with, and founds its account under the
+/// app id its backend told it (`local_first_founding`). `None` founds in the
+/// audience's namespace, as before.
+pub fn verify_client_runtime_author_founded_until_at(
+    token: &str,
+    expected_audience: &str,
+    founding: Option<&str>,
+    claimed_author: &str,
+    now_seconds: u64,
+) -> Result<(AuthorSubject, u64), String> {
+    let founding = match founding.map(str::trim) {
+        Some("") => return Err("empty device-account founding namespace".into()),
+        Some(founding) => founding,
+        None => expected_audience,
+    };
     let verified = verify_jazz_self_signed_proof_at(token, expected_audience, now_seconds)?;
     let expires_at = verified.expires_at;
     let author = AuthorSubject::reserved(verified.issuer, &verified.user_id)
@@ -198,8 +294,8 @@ pub fn verify_client_runtime_author_until_at(
         if verified.issuer != DEVICE_ACCOUNT_ISSUER {
             return Err("only device-account proofs can found accounts".into());
         }
-        let app = crate::app_id::AppId::from_string(expected_audience)
-            .unwrap_or_else(|_| crate::app_id::AppId::from_name(expected_audience));
+        let app = crate::app_id::AppId::from_string(founding)
+            .unwrap_or_else(|_| crate::app_id::AppId::from_name(founding));
         author.with_account(crate::account_registry::device_account_id(
             *app.uuid(),
             &verified.user_id,
@@ -766,5 +862,92 @@ mod tests {
         let error = verify_client_runtime_author_at(&mismatched_sub, APP_ID, &claimed, NOW)
             .expect_err("a signed token with a mismatched sub must fail");
         assert!(error.contains("sub mismatch"), "unexpected error: {error}");
+    }
+
+    /// A browser signs for its endpoint and founds its account under the app
+    /// id its backend told it: the account the author names derives from the
+    /// founding namespace, never from the audience, and the proof is still
+    /// checked against the audience.
+    #[test]
+    fn a_founded_author_derives_its_account_from_the_founding_namespace() {
+        const ENDPOINT: &str = "https://app.example.com/jazz";
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        const NOW: u64 = 1_000_100;
+        let token = mint_jazz_self_signed_token_at(
+            &alice_seed(),
+            DEVICE_ACCOUNT_ISSUER,
+            ENDPOINT,
+            60,
+            1_000_050,
+        )
+        .unwrap();
+        let subject = verify_jazz_self_signed_proof_at(&token, ENDPOINT, NOW)
+            .unwrap()
+            .user_id;
+        let author = |namespace: &str| {
+            let app = crate::app_id::AppId::from_string(namespace)
+                .unwrap_or_else(|_| crate::app_id::AppId::from_name(namespace));
+            AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+                .unwrap()
+                .with_account(crate::account_registry::device_account_id(
+                    *app.uuid(),
+                    &subject,
+                ))
+                .canonical()
+                .to_owned()
+        };
+        let founded = author(APP);
+        let endpoint_founded = author(ENDPOINT);
+
+        let (verified, _) = verify_client_runtime_author_founded_until_at(
+            &token,
+            ENDPOINT,
+            Some(APP),
+            &founded,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(verified.canonical(), founded);
+        assert!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                Some(APP),
+                &endpoint_founded,
+                NOW,
+            )
+            .is_err(),
+            "an account founded under the endpoint is not the one founded under the app id"
+        );
+        assert!(
+            verify_client_runtime_author_founded_until_at(&token, APP, Some(APP), &founded, NOW)
+                .is_err(),
+            "the proof is still checked against its own audience"
+        );
+        assert!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                Some(" "),
+                &founded,
+                NOW
+            )
+            .is_err(),
+            "an empty founding namespace is refused"
+        );
+        // Without one, the account derives from the audience, as before.
+        assert_eq!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                None,
+                &endpoint_founded,
+                NOW,
+            )
+            .unwrap()
+            .0
+            .canonical(),
+            endpoint_founded
+        );
     }
 }

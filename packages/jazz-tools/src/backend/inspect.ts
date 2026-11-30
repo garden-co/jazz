@@ -126,6 +126,12 @@ export interface InspectorOptions {
 /** What the inspector needs from the createJazz it serves. */
 export interface InspectorDeps {
   appId: string;
+  /**
+   * The app id browsers found device accounts under and encrypt under, when
+   * the core founds them under it on the backend's word; else undefined, and
+   * they use their endpoint.
+   */
+  browserFounding?(): Promise<string | undefined>;
   basePath: string;
   /** The URLs browsers reach this backend's `basePath` at, when configured. */
   publicUrls: string[];
@@ -947,6 +953,7 @@ export function createInspector(deps: InspectorDeps) {
         const whoami: InspectWhoami = {
           appId: deps.appId,
           clientAppId: accountAppId(endpointScope(endpointUrl(request))),
+          browserFoundingAppId: (await deps.browserFounding?.()) ?? null,
           by: admitted.by,
           via: admitted.via,
           write: admitted.write,

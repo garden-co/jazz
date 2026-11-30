@@ -111,6 +111,8 @@ export interface PublicSession {
 export interface AppContext {
   /** @internal Registry-admitted account supplied by an account handle. */
   accountId?: string;
+  /** @internal The app id a device account was founded under (see `DbConfig.localFirstFounding`). */
+  localFirstFounding?: string;
   /** Application identifier (used for isolation) */
   appId: string;
 

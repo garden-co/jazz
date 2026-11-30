@@ -7,6 +7,7 @@ import type { JazzClient } from "./client.js";
 import type { DbConfig } from "./db.js";
 import type { AuthFailureReason } from "./auth-state.js";
 import type { TextAnchors } from "./text-anchors.js";
+import type { Encryption } from "../encryption/index.js";
 
 export interface RuntimeTokenOptions {
   secret: string;
@@ -20,7 +21,7 @@ export interface RuntimeClientContext<RuntimeConfig extends DbConfig = DbConfig>
   schema: WasmSchema;
   /** The migrations the app defining `schema` ships (see {@link ClientMigrations}). */
   migrations?: ClientMigrations;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   /** The server admitted the client's link (again): an earlier refusal no longer holds. */
   onAuthRestored?: () => void;
   /**
@@ -119,7 +120,7 @@ export interface BrowserWorkerConnectionContext<RuntimeConfig extends DbConfig =
   config: RuntimeConfig;
   schema: WasmSchema;
   client: JazzClient;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   onAuthRestored: () => void;
   /** The worker namespace's explicit offline state changed. */
   onExplicitOfflineChange?: (offline: boolean) => void;
@@ -140,7 +141,7 @@ export interface BrowserFollowerConnectionContext<RuntimeConfig extends DbConfig
   config: RuntimeConfig;
   client: JazzClient;
   port: MessagePort;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   onAuthRestored: () => void;
   /** The worker namespace's explicit offline state changed. */
   onExplicitOfflineChange?: (offline: boolean) => void;
@@ -189,6 +190,14 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
     waitForReconnect?(signal?: AbortSignal): Promise<void>;
     onExplicitOfflineChange?(listener: (offline: boolean) => void, signal: AbortSignal): void;
   };
+
+  /**
+   * The end-to-end encryption handle of the database this source opened,
+   * for an app that declares encryption and a host that installed its runtime.
+   */
+  encryptionHandle(): Encryption | undefined {
+    return undefined;
+  }
 
   /** Admission-bound native sources reject updates before any public state changes. */
   assertAuthUpdateAllowed(): void {}
