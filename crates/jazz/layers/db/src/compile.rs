@@ -404,6 +404,7 @@ pub struct Compiled {
     pub partial: Vec<Option<crate::query::Part>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     static HOIST_PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
@@ -411,9 +412,20 @@ thread_local! {
 /// Whether reads compiled on this thread pin their root read policy to
 /// their filters (`Ctx::pinned_term`). On by default; the differential
 /// tests turn it off for the reference result.
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub fn set_hoist_pinned_policies(on: bool) {
     HOIST_PINS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn hoist_pins() -> bool {
+    HOIST_PINS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn hoist_pins() -> bool {
+    true
 }
 
 impl<'a> Ctx<'a> {
@@ -445,7 +457,7 @@ impl<'a> Ctx<'a> {
             pins: Vec::new(),
             capture_pins: false,
             pinning: false,
-            hoist_pins: HOIST_PINS.with(std::cell::Cell::get),
+            hoist_pins: hoist_pins(),
         }
     }
 
@@ -4166,7 +4178,6 @@ fn literal_of(value: &Sql) -> Option<&[u8]> {
 }
 
 impl Ctx<'_> {
-    /// A column as an operand: a large-capable column compares by its cell.
     /// [`Self::column_term`] for a comparison in the root read policy:
     /// a pinned column of the root row reads as its filter's placeholder
     /// (see `root_rows`). Kept a plain SQL term, so the comparison is
@@ -4195,6 +4206,7 @@ impl Ctx<'_> {
         result
     }
 
+    /// A column as an operand: a large-capable column compares by its cell.
     fn column_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
         let sql = column_sql(table, alias, column)?;
         Ok(self.large_term(table, sql, column))
@@ -4683,9 +4695,11 @@ impl Ctx<'_> {
 }
 
 /// Whether a filter `column IS literal` may pin `column` for the root's
-/// read policy: a scalar stored cell compared as it is (not an enum, a
-/// large-capable cell, an array or JSON, an elided or author column), so a
-/// value equal to it under `IS` stands in for it in every comparison.
+/// read policy: a number, bool or uuid cell compared as it is, so a value
+/// equal to it under `IS` stands in for it in every comparison. Not an
+/// enum, an array or JSON, an elided or author column, and not text or
+/// bytes: those are large-capable, and a large cell compares by its own
+/// rules (`cmp_large`), which a pin would bypass.
 fn pinnable(table: &Table, column: &str) -> bool {
     let Some(col) = table.column(column) else {
         return column == "id";
@@ -4706,8 +4720,6 @@ fn pinnable(table: &Table, column: &str) -> bool {
                     | ValueType::I64
                     | ValueType::F64
                     | ValueType::Bool
-                    | ValueType::String
-                    | ValueType::Bytes
                     | ValueType::Uuid
             )
         )

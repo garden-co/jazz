@@ -14,9 +14,10 @@
 //! | self-referencing EXISTS: inner `this` has the pin's    | `items_self`,         |
 //! |   column name                                          | `memberships`         |
 //! | literal comparison on a pinned column, OR-ed           | `items_rank`          |
-//! | pins: org (uuid, NULL too), rank, label, id, and two   | `random_query`        |
-//! |   conflicting pins of one column                       |                       |
-//! | filters that must not pin: OR, NOT, `!=`             | `random_query`        |
+//! | pins: org (uuid, NULL too), rank (bigint), id, and two | `random_query`        |
+//! |   conflicting pins of one column (org or rank)         |                       |
+//! | filters that must not pin: OR, NOT, `!=`, and `label`  | `random_query`        |
+//! |   equality (text is large-capable, never pinned)       |                       |
 //! | ordered, limited and offset windows                    | `random_query`        |
 //! | non-members, members, banned members                   | every reader          |
 //! | live results through membership, pinned-column,       | `live`                |
@@ -356,7 +357,15 @@ impl World {
         if table != "memberships" {
             if rng.next(4) == 0 {
                 query = query.filter(eq(col("rank"), lit(Value::I64(rng.next(4) as i64))));
+                // Sometimes a second, maybe conflicting, pin of rank.
+                if rng.next(4) == 0 {
+                    query = query.filter(eq(col("rank"), lit(Value::I64(rng.next(4) as i64))));
+                }
             }
+            if rng.next(6) == 0 {
+                query = query.filter(not(eq(col("rank"), lit(Value::I64(rng.next(4) as i64)))));
+            }
+            // Text equality: compared as a large-capable cell, never a pin.
             if rng.next(5) == 0 {
                 query = query.filter(eq(
                     col("label"),
