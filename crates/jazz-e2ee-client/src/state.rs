@@ -2,7 +2,7 @@
 //! device, the held keys, the catalogue identities the cell contexts name,
 //! and the reports reads leave for the runtime.
 
-use std::cell::{Cell, Ref, RefCell};
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -797,8 +797,10 @@ pub(crate) struct Shared {
     pub(crate) member_removals: RefCell<VecDeque<(RowUuid, web_time::Instant)>>,
     /// The system tables version of the app's schema, as
     /// `E2eeClient::prepare` last read it from the database: `None` before
-    /// then, or when the schema has none.
-    pub(crate) system_tables: Cell<Option<usize>>,
+    /// then, or when the schema has none. Only the test fixture's later
+    /// table reads it.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) system_tables: std::cell::Cell<Option<usize>>,
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
@@ -848,6 +850,7 @@ impl Shared {
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
             system_tables: Default::default(),
             held_clock: Default::default(),
             collectors: Default::default(),

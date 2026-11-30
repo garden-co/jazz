@@ -9,9 +9,7 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
-use jazz::tools::deployment::artifact::system_tables::{
-    COMPACTION_SYSTEM_POLICIES, system_tables_version,
-};
+use jazz::tools::deployment::artifact::system_tables::COMPACTION_SYSTEM_POLICIES;
 use jazz_e2ee::RandomSource;
 use jazz_e2ee::agility::SecretKey;
 use jazz_e2ee::protocol::ProtocolError;
@@ -605,18 +603,18 @@ impl E2eeClient {
     /// (protocol §4.1). `false` while the database has not observed them:
     /// until then encrypted tables can be neither read nor written, so a
     /// client that has never synced cannot encrypt or decrypt.
-    ///
-    /// It also reads which system tables the app's schema has, so that a
-    /// feature that needs a later version than the app is on reports
-    /// [`ClientError::Unsupported`] and touches no table the app lacks.
-    /// System tables that match no version this Jazz knows count as none:
-    /// what the first release's tables give keeps working, and every later
-    /// feature is unsupported.
     pub async fn prepare(&self, db: &Db) -> Result<bool, ClientError> {
-        let version = system_tables_version(db.current_schema().public_schema())
+        // No feature this Jazz ships needs system tables after the first
+        // release's; only the test fixture's later table reads which ones
+        // the app's schema has.
+        #[cfg(any(test, feature = "testing"))]
+        self.shared.system_tables.set(
+            jazz::tools::deployment::artifact::system_tables::system_tables_version(
+                db.current_schema().public_schema(),
+            )
             .ok()
-            .flatten();
-        self.shared.system_tables.set(version);
+            .flatten(),
+        );
         // A refused creation is found among the refusals the store keeps.
         db.track_upstream_rejections();
         let catalogue = Catalogue::resolve(db, &self.shared.plans).await?;
@@ -630,42 +628,36 @@ impl E2eeClient {
     /// The system tables version of the app's schema, as
     /// [`E2eeClient::prepare`] last read it: `None` before then, or when the
     /// schema has no system tables of a version this Jazz knows.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn system_tables_version(&self) -> Option<usize> {
         self.shared.system_tables.get()
     }
 
-    /// Refuses `feature`, which needs system tables `version`, when the
-    /// app's schema is on an earlier one: the client reads and writes only
-    /// the system tables the app's version has. Every feature that needs a
-    /// system tables version after the first calls it first; today only the
-    /// test fixture's does.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
-    pub(crate) fn require_system_tables(
-        &self,
-        version: usize,
-        feature: &str,
-    ) -> Result<(), ClientError> {
-        match self.system_tables_version() {
-            Some(have) if have >= version => Ok(()),
-            have => Err(ClientError::Unsupported(format!(
-                "{feature} needs Jazz's system tables version {version}, but this app's schema \
-                 has {}: move the app to a newer version with `migrations create`",
-                have.map_or("none this Jazz knows".to_owned(), |have| format!(
-                    "version {have}"
-                ))
-            ))),
-        }
-    }
-
     /// How many rows the test fixture's system table holds: a stand-in for
     /// a feature that needs a later system tables version than the first.
+    /// It reads only a table the app's schema has: on an earlier version it
+    /// reports [`ClientError::Unsupported`] and touches nothing. System
+    /// tables that match no version this Jazz knows count as none.
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub async fn test_events(&self, db: &Db) -> Result<usize, ClientError> {
         use jazz::tools::deployment::artifact::system_tables::{
             TEST_EVENTS, test_fixture_system_tables_version,
         };
-        self.require_system_tables(test_fixture_system_tables_version(), "reading test events")?;
+        let version = test_fixture_system_tables_version();
+        match self.system_tables_version() {
+            Some(have) if have >= version => {}
+            have => {
+                return Err(ClientError::Unsupported(format!(
+                    "reading test events needs Jazz's system tables version {version}, but this \
+                     app's schema has {}: move the app to a newer version with `migrations create`",
+                    have.map_or("none this Jazz knows".to_owned(), |have| format!(
+                        "version {have}"
+                    ))
+                )));
+            }
+        }
         let query = db.prepare_query(&jazz::query::Query::from(TEST_EVENTS))?;
         let read = jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly);
         Ok(db.all(&query, read).await?.len())
