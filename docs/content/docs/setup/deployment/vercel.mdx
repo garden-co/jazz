@@ -335,7 +335,7 @@ cold, and a store of several GB reads slowly from its Drive until it is warm aga
 core's session is `rotateAfterMs` old (20 hours by default; `0` turns it off), the backend hands the
 core over to a fresh Sandbox: the new Sandbox copies the store from the running core while it keeps
 serving, the running core stops, the new one takes over with the copy, warm, and clients reconnect
-to it. Writes pause for a few seconds during the switch (2.5–4 s in our tests, up to about 6 s for an older deployment following it); nothing that was acknowledged is lost. If
+to it. Writes pause for a few seconds during the switch (2.5–4 s in our tests, up to about 7 s for an older deployment following it); nothing that was acknowledged is lost. If
 anything goes wrong before the switch, the old core starts again and the new Sandbox is deleted.
 
 The new Sandbox is named after the first, `jazz-<project>-<namespace>-g1`, then `-g2`, and so on,
