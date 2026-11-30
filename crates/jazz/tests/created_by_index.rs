@@ -1042,7 +1042,7 @@ fn a_branched_table_seeks_by_creator_within_a_branch() {
 /// Not a check: prints what a creator-policy read costs at 12, 1,002 and
 /// 10,002 rows, for the record. Run with `--ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "#1787: measurement only, not a check; run with --ignored --nocapture"]
 fn measure_creator_policy_read_cost() {
     let alice = person(0);
     for others in [10, 1_000, 10_000] {

@@ -353,7 +353,7 @@ fn a_rejected_insert_leaves_its_creators_live_query() {
 /// 1,001 rows while 0, 100 or 1,000 accounts hold a live query on it, for
 /// the record. Run with `--ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "#1787: measurement only, not a check; run with --ignored --nocapture"]
 fn measure_strangers_insert_cost() {
     for watchers in [0usize, 100, 1_000] {
         let db = open(schema(FORMS[0]), 1);
