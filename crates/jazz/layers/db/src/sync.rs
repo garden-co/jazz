@@ -2891,6 +2891,32 @@ pub(crate) struct Relayed {
 /// it wrote).
 type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
 
+/// Whether `query` admits a root row by reading other rows: a required
+/// include or relation, a join, a reachability, inheritance or policy atom,
+/// or a relation facade. An optional include or relation only shapes the
+/// output, and a window is judged by `evict_unanswered` pass by pass.
+///
+/// A one-shot answer to such a read does not judge the replica's cached
+/// rows: it leaves a root row out when the rows that admit it no longer
+/// match, though the root row itself is unchanged and readable, and it
+/// does not ship the rows that failed to match, so the replica cannot tell
+/// that apart from the root row leaving (jazz#6456). A live read's listing
+/// still judges them: the replica keeps only the rows some live read holds,
+/// and the server keeps those current.
+fn admits_by_other_rows(query: &Query) -> bool {
+    use crate::query::ArraySubqueryRequirement;
+    !query.joins.is_empty()
+        || !query.reachable.is_empty()
+        || !query.inherits.is_empty()
+        || !query.policy_branches.is_empty()
+        || query.relation.is_some()
+        || query.includes.iter().any(|include| include.require)
+        || query
+            .array_subqueries
+            .iter()
+            .any(|array| array.requirement != ArraySubqueryRequirement::Optional)
+}
+
 /// A relayed read's upstream answer: its query, binding, whether it read
 /// deleted rows, its read view, the rows it listed and the seq it is
 /// complete through.
@@ -11925,9 +11951,15 @@ impl Db {
                                     // though nothing else would say so
                                     // (jazz#6399). Versions past it are not
                                     // its to judge (`evict_unanswered`).
+                                    // One that admits its rows by other rows
+                                    // judges nothing ([`admits_by_other_rows`]).
                                     ReadLifetime::Once { .. } => {
                                         once = true;
-                                        (Some(members.clone().unwrap_or_default()), global)
+                                        (
+                                            (!admits_by_other_rows(&read.query))
+                                                .then(|| members.clone().unwrap_or_default()),
+                                            global,
+                                        )
                                     }
                                     ReadLifetime::Live(live) => {
                                         // Answered, it is no longer refused: a
@@ -13100,6 +13132,7 @@ impl Store {
                         span: ReadSpan::Once { .. },
                         ..
                     } = &fetch.ask
+                        && !admits_by_other_rows(query)
                     {
                         answers.push((
                             (**query).clone(),
