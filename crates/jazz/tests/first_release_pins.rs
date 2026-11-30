@@ -9,6 +9,10 @@
 //! stays on the first release's. The other fixtures are what the loader and
 //! `derive_e2ee_policies` gave for it at that release.
 //!
+//! Version 2 of the system policies (`encryption.systemPolicies: 2`) is
+//! released too, and frozen the same way: its pins are in
+//! `fixtures/system_policies_2/`.
+//!
 //! These pins compare against stored hashes and bytes, not behaviour seen
 //! through a client, because those exact values are the contract. Core's own
 //! write guards are in neither, so the last tests pin what they refuse.
@@ -37,13 +41,90 @@ const APP: &[u8] = include_bytes!("fixtures/first_release/jazz.app.json");
 const PERMISSIONS: &[u8] = include_bytes!("fixtures/first_release/jazz.permissions.json");
 const DERIVED_RULES: &str = include_str!("fixtures/first_release/derived_rules.json");
 const DEPLOY_BODY: &str = include_str!("fixtures/first_release/deploy_body.bytes");
+const V2_DERIVED_RULES: &str = include_str!("fixtures/system_policies_2/derived_rules.json");
+const V2_DEPLOY_BODY: &str = include_str!("fixtures/system_policies_2/deploy_body.bytes");
 
 const CHANGED: &str = "The first release's E2EE system tables or their derived rules were changed. \
     They are frozen: add a later version instead, and do not update this pin.";
 
+const V2_CHANGED: &str = "Version 2 of the E2EE system policies, or the rules Jazz derives \
+    under it, was changed. A released version is frozen: add a later version instead, and do \
+    not update this pin.";
+
 fn app() -> LoadedApp {
     load(APP, PERMISSIONS)
         .unwrap_or_else(|error| panic!("{CHANGED} The app no longer loads: {error}"))
+}
+
+/// `app` with `encryption` set to `settings`, its tables left exactly as
+/// written.
+fn with_settings(app: &str, settings: serde_json::Value) -> String {
+    app.replacen(
+        r#""tables""#,
+        &format!(r#""encryption": {settings}, "tables""#),
+        1,
+    )
+}
+
+/// The first-release app under system policies version 2.
+fn version_2_app() -> LoadedApp {
+    let app = with_settings(
+        std::str::from_utf8(APP).unwrap(),
+        serde_json::json!({ "systemPolicies": 2 }),
+    );
+    load(app.as_bytes(), PERMISSIONS)
+        .unwrap_or_else(|error| panic!("{V2_CHANGED} The app no longer loads: {error}"))
+}
+
+/// The rules Jazz derives for `app`'s system tables under system policies
+/// `version`, whether or not it allows account resets.
+fn derived_rules(app: &LoadedApp, version: u32, changed: &str) -> serde_json::Value {
+    let entries = app
+        .encryption()
+        .entries(&app.current_hash().to_string())
+        .expect("the app declares encryption");
+    let rules = |allow_account_reset| {
+        let settings = EncryptionSettings {
+            allow_account_reset,
+            system_policies: version,
+            ..Default::default()
+        };
+        derive_e2ee_policies(app.current_schema(), entries, &settings)
+            .unwrap_or_else(|error| panic!("{changed} {error}"))
+    };
+    serde_json::json!({
+        "default": rules(false),
+        "allowAccountReset": rules(true),
+    })
+}
+
+/// `derived` is the pinned JSON, table by table.
+fn assert_rules_pinned(derived: &serde_json::Value, pinned: &str, changed: &str, app: &str) {
+    let pinned: serde_json::Value = serde_json::from_str(pinned).unwrap();
+    for (settings, tables) in pinned.as_object().unwrap() {
+        for (table, policies) in tables.as_object().unwrap() {
+            assert_eq!(
+                &derived[settings][table], policies,
+                "{changed} App {app}, table {table}, settings {settings}."
+            );
+        }
+    }
+    assert!(
+        *derived == pinned,
+        "{changed} App {app}: a table gained rules."
+    );
+}
+
+fn assert_body_pinned(app: &LoadedApp, pinned: &str, changed: &str) {
+    let body = serde_json::to_string(&app.deployment_body(false)).unwrap();
+    assert!(
+        body == pinned,
+        "{changed} The deploy body differs from byte {}.",
+        body.bytes()
+            .zip(pinned.bytes())
+            .take_while(|(a, b)| a == b)
+            .count()
+    );
 }
 
 /// Alice's first-release app gets the same system tables, columns and
@@ -61,33 +142,12 @@ fn the_first_release_system_tables_are_frozen() {
 /// not it allows account resets.
 #[test]
 fn the_first_release_derived_rules_are_frozen() {
-    let app = app();
-    let entries = app
-        .encryption()
-        .entries(&app.current_hash().to_string())
-        .expect("the app declares encryption");
-    let rules = |allow_account_reset| {
-        let settings = EncryptionSettings {
-            allow_account_reset,
-            ..Default::default()
-        };
-        derive_e2ee_policies(app.current_schema(), entries, &settings)
-            .unwrap_or_else(|error| panic!("{CHANGED} {error}"))
-    };
-    let derived = serde_json::json!({
-        "default": rules(false),
-        "allowAccountReset": rules(true),
-    });
-    let pinned: serde_json::Value = serde_json::from_str(DERIVED_RULES).unwrap();
-    for (settings, tables) in pinned.as_object().unwrap() {
-        for (table, policies) in tables.as_object().unwrap() {
-            assert_eq!(
-                &derived[settings][table], policies,
-                "{CHANGED} Table {table}, settings {settings}."
-            );
-        }
-    }
-    assert!(derived == pinned, "{CHANGED} A table gained rules.");
+    assert_rules_pinned(
+        &derived_rules(&app(), 1, CHANGED),
+        DERIVED_RULES,
+        CHANGED,
+        "first_release",
+    );
 }
 
 /// Alice's backend and the server agree on the same permissions bundle after
@@ -104,15 +164,38 @@ fn a_first_release_app_keeps_its_bundle_id() {
 /// Alice's backend publishes the same bytes at startup after a Jazz upgrade.
 #[test]
 fn a_first_release_app_keeps_its_deploy_body() {
-    let body = serde_json::to_string(&app().deployment_body(false)).unwrap();
-    assert!(
-        body == DEPLOY_BODY,
-        "{CHANGED} The deploy body differs from byte {}.",
-        body.bytes()
-            .zip(DEPLOY_BODY.bytes())
-            .take_while(|(a, b)| a == b)
-            .count()
+    assert_body_pinned(&app(), DEPLOY_BODY, CHANGED);
+}
+
+/// Alice's app on system policies version 2 gets the same system table
+/// policies from every later Jazz, whether or not it allows account
+/// resets.
+#[test]
+fn version_2_derived_rules_are_frozen() {
+    assert_rules_pinned(
+        &derived_rules(&version_2_app(), 2, V2_CHANGED),
+        V2_DERIVED_RULES,
+        V2_CHANGED,
+        "first_release",
     );
+}
+
+/// Alice's backend on version 2 and the server agree on the same
+/// permissions bundle after either is upgraded.
+#[test]
+fn a_version_2_app_keeps_its_bundle_id() {
+    assert_eq!(
+        version_2_app().bundle().to_hex(),
+        "aaeff48e01ac5ba726d211a184bc303048cadeb31affc66a9a8945ba1153500d",
+        "{V2_CHANGED}"
+    );
+}
+
+/// Alice's backend on version 2 publishes the same bytes at startup after a
+/// Jazz upgrade.
+#[test]
+fn a_version_2_app_keeps_its_deploy_body() {
+    assert_body_pinned(&version_2_app(), V2_DEPLOY_BODY, V2_CHANGED);
 }
 
 const GUARD_CHANGED: &str = "A write guard the first release relies on for its E2EE system tables \
