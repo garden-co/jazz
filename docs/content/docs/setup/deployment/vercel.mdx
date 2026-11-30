@@ -346,7 +346,8 @@ Deployments of earlier `jazz-tools` versions, such as one you roll back to, only
 Sandbox. It forwards them: its newest core, installed by the handover, starts there as a forwarder
 instead of opening the store, passes their requests and sockets on to the core that serves it now,
 and wakes that core and keeps it awake while they use it. So they keep working, through one extra
-hop, and the first Sandbox runs only while they use it.
+hop, and the first Sandbox runs only while they use it. The forwarder is the one from the `jazz-tools` version that
+did the first handover, and later handovers don't replace it.
 
 The first Sandbox's Drive still holds the store as it was before the first handover, and no core
 ever opens it again: don't delete its `/data/moved`, and don't copy data from it. The Sandbox the
