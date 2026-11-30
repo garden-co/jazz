@@ -4915,6 +4915,11 @@ impl Store {
         }
         let owner = Rc::new(self.named(&self.owner().jazz));
         self.owner.replace(owner.clone());
+        // No creator index work: a mirrored version is structural (sync
+        // carries no policies or permissions), so it brings no creator
+        // check. This store's creator checks come from its own schema (an
+        // open) and from deploys applied to it (`apply_catalogue`), which
+        // mark the work.
         self.reset_everything().await;
         // This store's own sessions (a worker's tabs) are sent the versions
         // it just took.
@@ -5186,8 +5191,8 @@ impl Store {
     /// Neither an open nor a replica's sync tick calls it: a store that is
     /// opened, read and ticked but never written keeps its file. Missing a
     /// write path only costs a scan at the next open, never a wrong seq:
-    /// an uncovered table is always scanned. The same scopes build the
-    /// They also let later ticks build the creator indexes the store lacks
+    /// an uncovered table is always scanned. Calling it also lets later
+    /// ticks build the creator indexes the store lacks
     /// ([`Store::build_next_creator_index`]); the write itself builds none.
     pub(crate) async fn cover_commit_seq(&self) -> Result<(), Error> {
         self.creator_armed.set(true);
