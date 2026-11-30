@@ -23,6 +23,18 @@ import type {
   WebSocketConstructor,
 } from "../runtime/native-runtime/websocket.js";
 import { backendNative } from "./backend-native.js";
+import {
+  FENCE_FILE,
+  HandoverAborted,
+  MOVED_FILE,
+  clearStaleFence,
+  handOver,
+  handoverGuardScript,
+  liveName,
+  type HandoverSandbox,
+  type HandoverSdk,
+  type SuccessorRemoval,
+} from "./vercel-handover.js";
 import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
 
@@ -100,6 +112,16 @@ export interface VercelStoreOptions {
    */
   idleMs?: number;
   /**
+   * Hand a busy core over to a fresh, warm Sandbox once its session is this
+   * old, instead of letting the session run into Vercel's maximum session
+   * length (24 hours on Pro), after which the core would restart cold.
+   * Defaults to 20 hours; `0` turns handovers off. Only a core that is in
+   * use hands over: an idle one stops on its own and starts fresh on its
+   * next request. Deployments of earlier jazz-tools versions keep reaching
+   * the core through its first Sandbox, which forwards to the live one.
+   */
+  rotateAfterMs?: number;
+  /**
    * Where the core comes from: an npm tarball of
    * `@garden-co/jazz-napi-linux-x64-gnu`, the Node addon the Sandbox runs
    * it with. Defaults to the registry's tarball of the installed version
@@ -128,13 +150,19 @@ export interface SandboxSdk {
     create(params: Record<string, unknown>): Promise<SandboxHandle>;
   };
   Drive: {
-    get(params: Record<string, unknown>): Promise<{ readonly region: string }>;
-    getOrCreate(params: Record<string, unknown>): Promise<{ readonly region: string }>;
+    get(
+      params: Record<string, unknown>,
+    ): Promise<{ readonly region: string; delete?(): Promise<void> }>;
+    getOrCreate(
+      params: Record<string, unknown>,
+    ): Promise<{ readonly region: string; delete?(): Promise<void> }>;
   };
 }
 
 export interface SandboxHandle {
   readonly status: string;
+  /** Its tags; the base Sandbox's `jazz-live` names the core's live Sandbox (see vercel-handover.ts). */
+  readonly tags?: Record<string, string>;
   /** The region the Sandbox is configured to run in. */
   readonly region: string;
   domain(port: number): string;
@@ -153,6 +181,14 @@ export interface SandboxHandle {
   writeFiles(files: { path: string; content: Buffer }[]): Promise<void>;
   readFileToBuffer(file: { path: string }): Promise<Buffer | null>;
   stop(): Promise<void>;
+  /** Replace its tags (a handover's commit, on the base Sandbox). */
+  update?(params: {
+    tags?: Record<string, string>;
+    snapshotExpiration?: number;
+    keepLastSnapshots?: { count: number; expiration?: number };
+  }): Promise<void>;
+  /** Remove it for good (a retired successor generation). */
+  delete?(): Promise<void>;
 }
 
 /** What a command run in the Sandbox (`@vercel/sandbox`'s `CommandFinished`) reports. */
@@ -196,6 +232,8 @@ const ENSURE_FRESH_MS = 10_000;
  * listening, or is stopping): the request never reached the core.
  */
 const ROUTER_ERROR_HEADER = "x-vercel-error";
+/** A retired first Sandbox's forwarder marks its `/health` with it (jazz-server's forward.rs). */
+const FORWARDING_HEADER = "x-jazz-forwarding";
 /** A wake's log names this step when it found the core still opening its store. */
 const OPENING_STEP = "waited for its core to open its store";
 const KEEPALIVE_MS = 30_000;
@@ -209,6 +247,32 @@ const UNREACHED_RECYCLE_COUNT = 2;
 // After a start that can't succeed, requests fail fast for this long
 // instead of each waking the Sandbox into the same failure.
 const START_FAILURE_HOLD_MS = 30_000;
+
+/** `ms` for a log line: "20 h", "90 s", "1.5 min". */
+export function formatDuration(ms: number): string {
+  const trim = (n: number) => String(Number(n.toFixed(1)));
+  if (ms >= 3_600_000) return `${trim(ms / 3_600_000)} h`;
+  if (ms >= 60_000) return `${trim(ms / 60_000)} min`;
+  if (ms >= 1000) return `${trim(ms / 1000)} s`;
+  return `${ms} ms`;
+}
+
+/**
+ * A busy core hands over to a fresh Sandbox once its session is this old
+ * (`rotateAfterMs`), before Vercel's 24-hour session limit.
+ */
+export const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
+/**
+ * How long past `rotateAfterMs` a handover waits for a request to start it
+ * (under `waitUntil`) before the keepalive's timer starts it anyway.
+ */
+const TIMER_HANDOVER_GRACE_MS = 30 * 60_000;
+/** A wake's log names this step when it followed a handover to another Sandbox. */
+const FOLLOWED_STEP = "followed its handover";
+/** A wake that finds a handover cutting over checks its fence at most this often. */
+const FENCE_CHECK_MS = 10_000;
+/** After a handover that aborted, its session tries again this much later. */
+const HANDOVER_RETRY_MS = 10 * 60_000;
 
 /** What the core in a Sandbox is doing, from `coreStateScript` (`unknown`: the check failed). */
 type CoreState =
@@ -263,9 +327,13 @@ async function healthy(base: string, timeoutMs: number, diag: Record<string, num
       const response = await fetch(`${base}/health`, {
         signal: AbortSignal.timeout(2000),
       });
-      if (response.ok) return true;
+      // A retired first Sandbox's forwarder answers too, for older
+      // deployments; this one looks the live core up instead.
+      if (response.ok && !response.headers.has(FORWARDING_HEADER)) return true;
       const routerError = response.headers.get("x-vercel-error");
-      why = `http ${response.status}${routerError ? ` ${routerError}` : ""}`;
+      why = response.headers.has(FORWARDING_HEADER)
+        ? "forwarding"
+        : `http ${response.status}${routerError ? ` ${routerError}` : ""}`;
     } catch (error) {
       const e = error as { name?: string; cause?: { code?: string } };
       why = e.name === "TimeoutError" ? "timeout" : (e.cause?.code ?? e.name ?? "error");
@@ -436,6 +504,40 @@ set -C
 }
 
 /**
+ * Claims the handover of the session started at `$1` (its start in
+ * milliseconds), as `claimRecycleScript` claims a recycle: one handover per
+ * session at a time, across every function instance.
+ *
+ * @internal
+ */
+export function claimHandoverScript(
+  /** @internal Prefix for /tmp, for tests. */
+  root = "",
+): string {
+  return `set -u
+run=${shellQuote(`${root}/tmp`)}
+find "$run" -maxdepth 1 -name 'jazz-handover-claim-*' ! -name "jazz-handover-claim-$1" -delete 2>/dev/null
+set -C
+{ : > "$run/jazz-handover-claim-$1"; } 2>/dev/null
+`;
+}
+
+/**
+ * Gives back the claim on the session started at `$1`'s handover, so a later
+ * attempt may try again.
+ *
+ * @internal
+ */
+export function releaseHandoverScript(
+  /** @internal Prefix for /tmp, for tests. */
+  root = "",
+): string {
+  return `set -u
+rm -f ${shellQuote(`${root}/tmp`)}/"jazz-handover-claim-$1" 2>/dev/null || true
+`;
+}
+
+/**
  * Gives back the claim on the recycle of the session started at `$1`, after
  * a stop that failed, so another waiter can try.
  *
@@ -491,7 +593,8 @@ trust=${shellQuote(trustLine)}
 # A start that gives up says why in this version's error file, which the
 # function reads and reports instead of waiting for a server that won't
 # come: "<start id> permanent: …" when retrying can't help (the function then stops
-# the Sandbox), "<start id> transient: …" when a later start may succeed.
+# the Sandbox), "<start id> transient: …" when a later start may succeed, and
+# "<start id> moved: …" when this core was handed over to another Sandbox.
 error_file="$run/jazz-$version.error"
 rm -f "$error_file"
 fail() {
@@ -500,7 +603,7 @@ fail() {
   exit 1
 }
 trap 'fail transient "the start script failed at line $LINENO"' ERR
-# The first start pins the workload this core trusts; a start for another
+${handoverGuardScript()}# The first start pins the workload this core trusts; a start for another
 # workload never retargets it.
 pinned=$(cat "$data/trust" 2>/dev/null || true)
 if [ -n "$pinned" ] && [ "$pinned" != "$trust" ]; then
@@ -562,6 +665,116 @@ exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
   )}
 `;
 }
+
+/**
+ * Makes a retired first Sandbox forward (see vercel-handover.ts): downloads
+ * this version's core, proves it can forward (`forwardSupported()`, which
+ * only builds with jazz-server's forward mode export), and installs it as
+ * `FORWARDER_VERSION_PREFIX` + `version`, a version no release uses, newer
+ * than any, which `/data/version` then names. Every version's start script
+ * runs that core, which forwards on a moved Drive. A core that can't
+ * forward (an older `coreTarballUrl`, say) is never installed: the script
+ * fails, and the Drive stays fenced. Under the start lock, like a start.
+ *
+ * @internal
+ */
+export function installForwarderScript(
+  version: string,
+  tarballUrl: string,
+  /** @internal Prefix for /data and /tmp, for tests. */
+  root = "",
+  /** Make it the Drive's core (`/data/version`); without, only install it. */
+  activate = true,
+): string {
+  return `set -euo pipefail
+data=${shellQuote(`${root}/data`)}
+run=${shellQuote(`${root}/tmp`)}
+exec 9>"$run/jazz.lock"
+flock 9
+forwarder=${shellQuote(`${FORWARDER_VERSION_PREFIX}${version}`)}
+target="$data/bin/jazz-napi-$forwarder.node"
+candidate="$run/jazz-forwarder-$$.node"
+rm -f "$candidate"
+# Installed already (before the cutover, say): checked again, never trusted.
+if [ -s "$target" ] && node -e ${shellQuote(FORWARD_CHECK)} "$target" 2>/dev/null; then
+  ${activate ? `printf '%s\\n' "$forwarder" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"` : ":"}
+  echo "$forwarder"
+  exit 0
+fi
+# This version's own core, never a file of some name another build left on
+# the Drive.
+node -e ${shellQuote(DOWNLOAD_CORE)} ${shellQuote(tarballUrl)} "$run/download.kind" 2>"$run/download.err" \
+  | tar xz -O ${CORE_ADDON} > "$candidate" || true
+if [ ! -s "$candidate" ]; then
+  rm -f "$candidate"
+  echo "the core download from ${tarballUrl} was empty: $(head -c 300 "$run/download.err" 2>/dev/null)"
+  exit 1
+fi
+# Only a core that forwards may be the newest on a moved Drive: any other
+# would open the stale store there.
+if ! node -e ${shellQuote(FORWARD_CHECK)} "$candidate" 2>"$run/forward-check.err"; then
+  rm -f "$candidate"
+  echo "the core from ${tarballUrl} can't forward ($(head -c 300 "$run/forward-check.err")); the Drive stays fenced"
+  exit 3
+fi
+mkdir -p "$data/bin"
+mv "$candidate" "$target"
+${activate ? `printf '%s\\n' "$forwarder" > "$data/version.tmp" && mv "$data/version.tmp" "$data/version"` : ":"}
+echo "$forwarder"
+`;
+}
+
+/**
+ * Starts the forwarding core in a retired first Sandbox (a moved Drive
+ * whose `/data/version` names an installed forwarder), as an older
+ * version's start script would, but right away: the handover runs it when
+ * it retires the Sandbox. Refuses anything else.
+ *
+ * @internal
+ */
+export function forwarderStartScript(
+  trust: TrustedWorkload,
+  blobs?: SandboxBlobs,
+  /** @internal Prefix for /data and /tmp, for tests. */
+  root = "",
+): string {
+  return `set -euo pipefail
+data=${shellQuote(`${root}/data`)}
+run=${shellQuote(`${root}/tmp`)}
+exec 9>"$run/jazz.lock"
+flock 9
+[ -s "$data/moved" ] || { echo "not a moved Drive"; exit 1; }
+version=$(cat "$data/version" 2>/dev/null || true)
+case "$version" in
+  ${FORWARDER_VERSION_PREFIX}*) ;;
+  *) echo "no forwarding core is installed ($version)"; exit 1 ;;
+esac
+addon="$data/bin/jazz-napi-$version.node"
+[ -s "$addon" ] || { echo "$addon is missing"; exit 1; }
+app_id=$(cat "$data/app-id")
+printf '%s\\n' "$version" > "$run/jazz.version"
+echo $$ > "$run/jazz.pid"
+date +%s > "$run/jazz.launched"
+exec 9>&-${blobsSetup(blobs)}
+exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
+    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, undefined)),
+  )} >>"$data/server.log" 2>&1
+`;
+}
+
+/** A retired first Sandbox's forwarding core's version: newer than any release, used by none. */
+export const FORWARDER_VERSION_PREFIX = "9999.0.0-forwarder-";
+
+/**
+ * Exits 0 only for a core addon (at argv[1]) that can forward: one whose
+ * `forwardSupported()` (jazz-napi's) says forward format 1 or later.
+ *
+ * @internal
+ */
+export const FORWARD_CHECK =
+  "const addon = require(process.argv[1]);" +
+  " const format = typeof addon.forwardSupported === 'function' ? addon.forwardSupported() : 0;" +
+  " if (!(format >= 1)) { console.error('forwardSupported() is ' + format); process.exit(3); }";
 
 function blobsSetup(blobs: SandboxBlobs | undefined): string {
   if (!blobs || !("bucket" in blobs)) return "";
@@ -748,6 +961,24 @@ async function functionOidcToken(): Promise<string> {
     `vercel(): no current Vercel OIDC token (enable OIDC for the project, or pass backendCredential)` +
       (failure ? `: ${String(failure)}` : ""),
   );
+}
+
+/**
+ * Keep this function instance alive until `work` settles, through
+ * `waitUntil` from `@vercel/functions`, when it runs on Vercel. Says
+ * whether it could.
+ */
+async function keepFunctionAlive(work: Promise<unknown>): Promise<boolean> {
+  try {
+    const functions = (await backendNative().importPeer("@vercel/functions")) as {
+      waitUntil?: (promise: Promise<unknown>) => void;
+    };
+    if (typeof functions.waitUntil !== "function") return false;
+    functions.waitUntil(work.catch(() => {}));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1150,9 +1381,18 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       "vercel(): VERCEL_PROJECT_ID is not set; enable system environment variables, or pass credentials with its projectId",
     );
   }
-  const { name, namespace } = coreName(project, options.namespace, env);
-  const drive = driveName(name);
-  warnFunctionRegion(name, region, env);
+  const { name: coreBase, namespace } = coreName(project, options.namespace, env);
+  // The base Sandbox's Drive: only a core's first Sandbox is ever provisioned
+  // here (successors are created by a handover, with Drives of their own).
+  const drive = driveName(coreBase);
+  /**
+   * The Sandbox that serves the core now: the base Sandbox, or the
+   * generation its `jazz-live` tag names after a handover (see
+   * vercel-handover.ts). Every lookup by name uses it; `resolveLive`
+   * refreshes it.
+   */
+  let name = coreBase;
+  warnFunctionRegion(coreBase, region, env);
   const creds = options.credentials ?? {};
   const idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
   const backendCredential = options.backendCredential ?? functionOidcToken;
@@ -1192,13 +1432,35 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     starts.push(id);
     if (starts.length > 20) starts.shift();
     const path = `/tmp/${id}.sh`;
-    await sbx.writeFiles([{ path, content: script }]);
+    // Kept on the Drive too: a retired first Sandbox's forwarder starts this
+    // core with it when it wakes this Sandbox (jazz-server's forward.rs).
+    await sbx.writeFiles([
+      { path, content: script },
+      { path: "/data/start.sh", content: script },
+    ]);
     await sbx.runCommand({
       cmd: "bash",
       args: ["-lc", `exec bash ${path} >>/data/server.log 2>&1`],
       ...(credentialEnv && { env: credentialEnv }),
       detached: true,
     });
+  };
+
+  /** Install this version's core on a retired first Sandbox (see `installForwarderScript`). */
+  const installForwarder = async (sbx: SandboxHandle, activate: boolean) => {
+    const done = await sbx.runCommand({
+      cmd: "bash",
+      args: [
+        "-c",
+        installForwarderScript(version, tarballUrl, "", activate),
+        "jazz-install-forwarder",
+      ],
+    });
+    if (!done || done.exitCode !== 0) {
+      throw new Error(
+        `the install script exited with ${done?.exitCode ?? "no status"}: ${(await done?.stdout())?.slice(0, 300) ?? ""}`,
+      );
+    }
   };
 
   /**
@@ -1214,9 +1476,16 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     )
       ?.toString("utf8")
       .trim();
-    const match = text ? /^(\S+) (permanent|transient): (.*)$/s.exec(text) : null;
+    const match = text ? /^(\S+) (permanent|transient|moved): (.*)$/s.exec(text) : null;
     if (!match || !starts.includes(match[1]!)) return undefined;
-    return { permanent: match[2] === "permanent", why: match[3]! };
+    return {
+      permanent: match[2] === "permanent",
+      /** This Sandbox's core was handed over: look up the one that serves it now. */
+      moved: match[2] === "moved",
+      /** A handover is cutting over in this Sandbox (or left a fence behind). */
+      handingOver: match[3]!.startsWith("this core is being handed over"),
+      why: match[3]!,
+    };
   };
 
   /**
@@ -1261,6 +1530,63 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       if (!extended) return null;
     }
     return sbx;
+  };
+
+  /**
+   * Point `name` at the Sandbox that serves the core now, as the base
+   * Sandbox's tags say. Returns `false` only when there is no base Sandbox at
+   * all (a 404): then, and only then, may a wake create one. Any other
+   * failure is a `LookupError`.
+   */
+  /** The Sandbox the base's tags name as live (no `name` change); rejects when unreadable. */
+  const lookupLive = async (): Promise<string> =>
+    liveName(coreBase, (await sdk.Sandbox.get({ name: coreBase, resume: false, ...creds })).tags);
+
+  /**
+   * How a stale-fence settle takes a handover's uncommitted successor out of
+   * the way: its Sandbox only, never its Drive (see `clearStaleFence`).
+   * Never the base.
+   */
+  const getGeneration = async (generation: string) => {
+    if (generation === coreBase) throw new Error("never removes the base Sandbox");
+    return sdk.Sandbox.get({ name: generation, resume: false, ...creds }).catch(
+      (error: unknown) => {
+        if (isNotFound(error)) return null;
+        throw error;
+      },
+    );
+  };
+  const uncommittedSuccessor: SuccessorRemoval = {
+    stop: async (generation) => {
+      const sbx = await getGeneration(generation);
+      if (!sbx || sbx.status === "stopped") return;
+      await sbx.stop().catch(async (error: unknown) => {
+        // Already stopping or stopped (a race with Vercel's own stop) is fine.
+        const now = await getGeneration(generation);
+        if (now && now.status !== "stopped" && now.status !== "stopping") throw error;
+      });
+    },
+    deleteSandbox: async (generation) => {
+      await (await getGeneration(generation))?.delete?.();
+    },
+  };
+
+  const resolveLive = async (): Promise<boolean> => {
+    let baseSbx: SandboxHandle;
+    try {
+      baseSbx = await sdk.Sandbox.get({ name: coreBase, resume: false, ...creds });
+    } catch (error) {
+      if (isNotFound(error)) {
+        name = coreBase;
+        return false;
+      }
+      throw new LookupError(`vercel(): could not look up core ${coreBase}: ${String(error)}`);
+    }
+    const live = liveName(coreBase, baseSbx.tags);
+    if (live !== name)
+      console.info(`jazz: vercel(): core ${coreBase} is served by Sandbox ${live}`);
+    name = live;
+    return true;
   };
 
   /**
@@ -1324,6 +1650,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     const pinned = (await sbx.readFileToBuffer({ path: "/data/trust" }).catch(() => null))
       ?.toString("utf8")
       .trim();
+    // A handed-over core's trust names no workload: the start script's
+    // handover guard says where it went, and the wake follows it.
+    if (pinned?.startsWith("handed-over:")) return;
     if (pinned && pinned !== trustLine) {
       throw new Error(
         `vercel(): core ${name} trusts ${pinned.split(" ").at(-1)}, not this deployment (${trust.subject}). ` +
@@ -1437,7 +1766,16 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     for (;;) {
       while (!sbx) {
         try {
-          const existing = await findSandbox();
+          const baseExists = await resolveLive();
+          const existing = baseExists ? await findSandbox() : null;
+          // Only the base Sandbox is ever created by a wake: a successor
+          // generation the base names but Vercel doesn't find is looked up
+          // again, never provisioned.
+          if (!existing && name !== coreBase) {
+            throw new LookupError(
+              `vercel(): core ${coreBase}'s live Sandbox ${name} was not found`,
+            );
+          }
           // Before resuming, which starts its server: a core elsewhere is
           // never woken.
           if (existing) refuseRegionMove(`core ${name}`, existing.region, region);
@@ -1475,20 +1813,89 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       // not after the health checks time out.
       await refuseForeignPin(sbx);
       let base = sbx.domain(VERCEL_CORE_PORT);
-      let ok = await healthy(base, 300, healthFails);
+      // A Sandbox this wake followed a handover to has just started serving:
+      // its route may take a moment, and its core needs no start.
+      let ok = await healthy(base, steps.has(FOLLOWED_STEP) ? 2_000 : 300, healthFails);
+      /**
+       * A handover is cutting over in this Sandbox, or moved its core away:
+       * its core is down on purpose, and no start may run here. Until the
+       * core answers again, or the base names another Sandbox, this wake
+       * only looks (about two API calls a second), and settles a fence the
+       * handover left behind at most every `FENCE_CHECK_MS`.
+       */
+      let cuttingOver = false;
+      // A fence this wake finds is fresh: the first look at it comes later,
+      // and nothing reads the Sandbox meanwhile (a read on one that stopped
+      // in between would resume it).
+      let fenceCheckedAt = performance.now();
       if (!ok) {
-        steps.add("started its server");
-        await startServer(sbx);
+        const held = await Promise.all(
+          [MOVED_FILE, FENCE_FILE].map((path) =>
+            sbx!.readFileToBuffer({ path }).then(
+              (file) => file !== null,
+              () => false,
+            ),
+          ),
+        );
+        if (held.some(Boolean)) {
+          cuttingOver = true;
+          steps.add("found it handed over");
+        } else {
+          steps.add("started its server");
+          await startServer(sbx);
+        }
       }
       /** Since when this session's core has listened while the router said it doesn't. */
       let unroutedSince: number | undefined;
       while (!ok && sbx && performance.now() < deadline) {
         const fails: Record<string, number> = {};
-        ok = await healthy(base, 5_000, fails);
+        ok = await healthy(base, cuttingOver ? 500 : 5_000, fails);
         for (const [why, n] of Object.entries(fails))
           healthFails[why] = (healthFails[why] ?? 0) + n;
         if (ok) break;
-        const failure = await startError(sbx);
+        // Before anything else touches this Sandbox: is it still the one
+        // that serves the core? A handover may have moved it, and any
+        // command or file read resumes a Sandbox that stopped meanwhile.
+        const before = name;
+        await resolveLive().catch(() => true);
+        if (name !== before) {
+          steps.add(FOLLOWED_STEP);
+          sbx = null;
+          break;
+        }
+        sbx = await getRunning();
+        if (!sbx) break;
+        base = sbx.domain(VERCEL_CORE_PORT);
+        const failure = cuttingOver ? undefined : await startError(sbx);
+        if (failure?.handingOver || failure?.moved) cuttingOver = true;
+        if (cuttingOver) {
+          if (performance.now() - fenceCheckedAt >= FENCE_CHECK_MS) {
+            fenceCheckedAt = performance.now();
+            // A fence whose handover can no longer commit: settle it by the
+            // base's tags (see `clearStaleFence`).
+            const settled = await clearStaleFence(
+              sbx,
+              name,
+              coreBase,
+              lookupLive,
+              Date.now(),
+              uncommittedSuccessor,
+            ).catch(() => "unknown");
+            if (settled === "moved") {
+              steps.add("found a handover that committed but never retired its source");
+              name = await lookupLive().catch(() => name);
+              sbx = null;
+              break;
+            }
+            if (settled === "unfenced" || settled === "none") {
+              // No handover holds it (any more): back to an ordinary wake.
+              if (settled === "unfenced") steps.add("cleared a handover's stale fence");
+              cuttingOver = false;
+              await startServer(sbx);
+            }
+          }
+          continue;
+        }
         if (failure?.permanent) await giveUp(sbx, failure.why);
         if (failure) lastTransient = failure.why;
         // Only the Sandbox itself tells a core that is still opening its
@@ -1572,7 +1979,15 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   };
 
   let live:
-    | { sbx: SandboxHandle; base: string; appId: string; core: JazzCore; checkedAt: number }
+    | {
+        sbx: SandboxHandle;
+        /** The Sandbox `sbx` is: `name` when it was resolved. */
+        name: string;
+        base: string;
+        appId: string;
+        core: JazzCore;
+        checkedAt: number;
+      }
     | undefined;
   let pending: Promise<NonNullable<typeof live>> | undefined;
   let lastActivity = Date.now();
@@ -1622,17 +2037,33 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       return Promise.reject(failed.error);
     pending ??= (async () => {
       try {
-        if (live && !suspect && (await getRunning())) {
-          live.checkedAt = Date.now();
-          return live;
+        const running = live && !suspect ? await getRunning() : null;
+        if (live && running) {
+          // The first Sandbox's tags come with this check for free: if a
+          // handover moved the core away from it, follow (its forwarder
+          // would serve this instance too, through an extra hop).
+          const now = name === coreBase ? liveName(coreBase, running.tags) : name;
+          if (now === name) {
+            live.checkedAt = Date.now();
+            // A busy core whose session is old enough hands over, started
+            // here, in a request, so the function stays alive for it.
+            maybeRotate(running, "request");
+            return live;
+          }
+          console.info(`jazz: vercel(): core ${coreBase} is served by Sandbox ${now}`);
+          name = now;
         }
         if (live && unreachable()) {
           // Its `/health` would pass again: start a fresh session instead,
           // unless another waiter already did, or its core doesn't listen
-          // (then the wake below waits for it).
+          // (then the wake below waits for it). Only the Sandbox that serves
+          // the core now, and only while it runs: a Sandbox a handover
+          // retired, or one that stopped, would be resumed by the command.
           const why = `${unreached!.count} connections in ${Date.now() - unreached!.since} ms ended without reaching the core, which answers /health`;
           unreached = undefined;
-          await recycle(live.sbx, why);
+          await resolveLive().catch(() => true);
+          const current = live.name === name ? await getRunning() : null;
+          if (current) await recycle(current, why);
         }
         const before = live?.sbx.currentSession().startedAt.getTime();
         const { sbx, base } = await wake();
@@ -1648,12 +2079,14 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
         await refuseForeignPin(sbx);
         if (live?.base === base) {
           live.sbx = sbx;
+          live.name = name;
           live.checkedAt = Date.now();
           return live;
         }
         const replaced = live?.core;
         live = {
           sbx,
+          name,
           base,
           appId: coreAppId,
           core: await openRemote({ appId: coreAppId, url: base, backendCredential }),
@@ -1672,8 +2105,118 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     return pending;
   };
 
+  const rotateAfterMs = options.rotateAfterMs ?? DEFAULT_ROTATE_AFTER_MS;
+  /** The handover this instance runs, if any. */
+  let rotating: Promise<void> | undefined;
+  /**
+   * Hand the core over to a fresh Sandbox (see vercel-handover.ts), if this
+   * instance claims `source`'s session's handover; otherwise another
+   * instance runs it, or ran it.
+   */
+  const rotate = async (source: SandboxHandle) => {
+    const session = String(source.currentSession().startedAt.getTime());
+    const claim = await source
+      .runCommand({
+        cmd: "bash",
+        args: ["-c", claimHandoverScript(), "jazz-claim-handover", session],
+      })
+      .catch(() => undefined);
+    if (claim?.exitCode !== 0) return;
+    const from = name;
+    const t0 = performance.now();
+    try {
+      const to = await handOver({
+        sdk: sdk as unknown as HandoverSdk,
+        creds,
+        base: coreBase,
+        source: source as HandoverSandbox,
+        sourceName: from,
+        region,
+        vcpus: options.vcpus ?? 1,
+        idleMs,
+        driveName,
+        maxDriveBytes: options.maxDriveBytes ?? 10 * 1024 ** 3,
+        startServer: (sbx) => startServer(sbx as SandboxHandle),
+        installForwarder: (sbx, activate) => installForwarder(sbx as SandboxHandle, activate),
+        startForwarder: async (sbx) => {
+          await (sbx as SandboxHandle).runCommand({
+            cmd: "bash",
+            args: ["-c", forwarderStartScript(trust, blobs), "jazz-start-forwarder"],
+            detached: true,
+          });
+        },
+        healthy: (url, timeoutMs) => healthy(url, timeoutMs, {}),
+        onPhase: (phase, detail) =>
+          console.info(
+            `jazz: vercel(): handover of core ${coreBase} from ${from}: ${phase}${detail ? ` (${detail})` : ""}`,
+          ),
+      });
+      console.info(
+        `jazz: vercel(): core ${coreBase} handed over from ${from} to ${to} in ${since(t0)} ms`,
+      );
+      name = to;
+      distrust();
+    } catch (error) {
+      console.warn(
+        error instanceof HandoverAborted
+          ? `jazz: ${error.message}; trying again in ${HANDOVER_RETRY_MS / 60_000} minutes`
+          : `jazz: vercel(): handing core ${coreBase} over failed: ${String(error)}`,
+      );
+      // Another attempt in this session, later.
+      const retry = setTimeout(() => {
+        void source
+          .runCommand({
+            cmd: "bash",
+            args: ["-c", releaseHandoverScript(), "jazz-release-handover", session],
+          })
+          .catch(() => {});
+      }, HANDOVER_RETRY_MS);
+      (retry as { unref?: () => void }).unref?.();
+    }
+  };
+
+  /**
+   * Start a handover of `sbx`'s core if its session is `rotateAfterMs`
+   * old. A handover must not be frozen half-way (Vercel freezes a function
+   * instance that has no request in flight, and a source fenced by a frozen
+   * handover stays down until the fence goes stale): it starts only from a
+   * request, under `waitUntil`, or from the keepalive while a socket's
+   * request is open; the keepalive starts one anyway once requests had
+   * their chance.
+   */
+  /** The session this instance last tried to hand over, and when. */
+  let rotationTried: { session: number; at: number } | undefined;
+  const maybeRotate = (sbx: SandboxHandle, from: "request" | "timer") => {
+    if (rotateAfterMs <= 0 || rotating) return;
+    const session = sbx.currentSession().startedAt.getTime();
+    const age = Date.now() - session;
+    if (age < rotateAfterMs) return;
+    // From the keepalive's timer only while a socket's request is open, or
+    // once requests had their chance (a backend whose only traffic is its
+    // own Jazz client makes none): a freeze then costs at most a stale
+    // fence's settling (FENCE_STALE_MS plus a check), never a lost write.
+    if (
+      from === "timer" &&
+      sockets === 0 &&
+      age < rotateAfterMs + Math.min(TIMER_HANDOVER_GRACE_MS, rotateAfterMs / 4)
+    ) {
+      return;
+    }
+    // One try per session, then one every HANDOVER_RETRY_MS: an aborted
+    // handover, or one another instance claimed, isn't retried per request.
+    if (rotationTried?.session === session && Date.now() - rotationTried.at < HANDOVER_RETRY_MS) {
+      return;
+    }
+    rotationTried = { session, at: Date.now() };
+    rotating = rotate(sbx).finally(() => {
+      rotating = undefined;
+    });
+    if (from === "request") void keepFunctionAlive(rotating);
+  };
+
   // Keep the core awake while browsers are connected or requests are recent;
-  // once quiet, its session timeout stops it.
+  // once quiet, its session timeout stops it. A busy core whose session is
+  // `rotateAfterMs` old hands over to a fresh Sandbox.
   // Each instance reads the session fresh and only tops it up to `idleMs`
   // from now, so many instances don't stack their extensions.
   const keepalive = setInterval(() => {
@@ -1686,6 +2229,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       .then((sbx) => {
         if (sbx.status !== "running") return;
         const session = sbx.currentSession();
+        maybeRotate(sbx, "timer");
         const left = session.startedAt.getTime() + session.timeout - Date.now();
         if (left < idleMs - KEEPALIVE_MS) return session.extendTimeout(idleMs - left);
       })
@@ -1704,6 +2248,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     throw error;
   }
   logStoreOpened(`jazz: store vercel namespace ${JSON.stringify(namespace)} (core ${name})`);
+  console.info(
+    rotateAfterMs > 0
+      ? `jazz: vercel(): core ${coreBase} hands over to a fresh Sandbox once a busy session is ${formatDuration(rotateAfterMs)} old (rotateAfterMs)`
+      : `jazz: vercel(): core ${coreBase} never hands over (rotateAfterMs: 0)`,
+  );
   // Clients in this process (the backend's own session) reach the core through
   // an in-process origin, so each of their requests and reconnects wakes it;
   // they go on through the current remote core's own in-process origin, which

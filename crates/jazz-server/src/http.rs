@@ -20,6 +20,14 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().tls_backend_preconfigured(tls)
 }
 
+/// The same TLS configuration, for clients other than reqwest's (the
+/// forwarder's WebSockets, forward.rs).
+pub(crate) fn tls_client_config() -> std::sync::Arc<rustls::ClientConfig> {
+    static TLS: OnceLock<std::sync::Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS.get_or_init(|| std::sync::Arc::new(tls_config()))
+        .clone()
+}
+
 /// A client from [`http_client_builder`], otherwise as reqwest's default.
 #[doc(hidden)]
 pub fn http_client() -> reqwest::Client {

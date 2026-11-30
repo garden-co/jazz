@@ -681,6 +681,14 @@ export interface ExplainedReadRow {
 }
 
 /**
+ * The forward format this core serves on a Drive a handover moved (see
+ * `jazz_server::forward`): a `vercel()` handover installs a core on a
+ * retired Drive only if this says 1 or more, since any other core would
+ * open the stale store there.
+ */
+export declare function forwardSupported(): number
+
+/**
  * The bindings for `appJson` (a `jazz.app.json` text) in `lang` (`"ts"`):
  * the whole `jazz.generated.ts`.
  */
