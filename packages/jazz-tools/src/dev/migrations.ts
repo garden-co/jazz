@@ -713,7 +713,13 @@ async function loadMigrationFiles(
 ): Promise<LoadedMigrationFile[]> {
   const out: LoadedMigrationFile[] = [];
   for (const name of await listDir(migrationsDir)) {
-    if (!name.endsWith(".ts") || name.endsWith(".d.ts") || name === "index.ts") continue;
+    if (
+      !name.endsWith(".ts") ||
+      name.endsWith(".d.ts") ||
+      name === "index.ts" ||
+      name === SYSTEM_POLICIES_FILE
+    )
+      continue;
     const file = join(migrationsDir, name);
     // A stub's TODOs are decisions `migrations create` left to the author:
     // a migration with one left would publish the wrong lens.
@@ -807,42 +813,53 @@ function entriesFile(snapshotFile: string): string {
   return snapshotFile.replace(/\.json$/i, ".encryption.json");
 }
 
-/**
- * A `<snapshot>.encryption.json`'s text. `systemPolicies`, when given, records
- * the version of the policies Jazz derives for its system tables that
- * `migrations create` moved the app to (see {@link recordedSystemPolicies}).
- */
-export function encryptionEntriesText(
-  entries: Record<string, unknown>,
-  systemPolicies?: number,
-): string {
-  const file =
-    systemPolicies === undefined ? { tables: entries } : { tables: entries, systemPolicies };
-  return `${JSON.stringify(file, null, 2)}\n`;
+/** A `<snapshot>.encryption.json`'s text. */
+export function encryptionEntriesText(entries: Record<string, unknown>): string {
+  return `${JSON.stringify({ tables: entries }, null, 2)}\n`;
 }
 
 /**
- * The app's `encryption.systemPolicies`: the newest version any
- * `<snapshot>.encryption.json` records, 1 (the first release's) when none
- * does. `migrations create` records the newest version Jazz has in the
- * sidecar it writes, so the app moves only there, and never back.
+ * `migrations/system-policies.ts`: the version of the policies Jazz derives
+ * for its system tables that `migrations create` moved a `schema.ts` app to
+ * ({@link recordedSystemPolicies}).
+ *
+ * It is a `.ts` file in `migrations/` so that jazz-tools 2.0.0-beta.6 and
+ * older, which load every such file as a migration and read nothing else
+ * they don't know, refuse the app, naming the file, instead of writing it
+ * back to the first release's version.
  */
-export async function recordedSystemPolicies(migrationsDir: string): Promise<number> {
-  const dir = join(migrationsDir, "snapshots");
-  let version = 1;
-  for (const file of await listDir(dir)) {
-    if (!file.toLowerCase().endsWith(".encryption.json")) continue;
-    const recorded = (
-      JSON.parse(await readFile(join(dir, file), "utf8")) as { systemPolicies?: unknown }
-    ).systemPolicies;
-    if (recorded === undefined) continue;
-    if (typeof recorded !== "number" || !Number.isInteger(recorded) || recorded < 1)
-      throw new Error(
-        `migrations/snapshots/${file}: \`systemPolicies\` must be a positive integer. It is written by \`jazz-tools migrations create\`; don't edit it.`,
-      );
-    version = Math.max(version, recorded);
-  }
-  return version;
+export const SYSTEM_POLICIES_FILE = "system-policies.ts";
+
+/** `migrations/system-policies.ts`'s text for `version`. */
+export function systemPoliciesText(version: number): string {
+  return [
+    "// Written by `jazz-tools migrations create`; don't edit it.",
+    `// This app is on Jazz's system policies version ${version}, which needs jazz-tools newer`,
+    "// than 2.0.0-beta.6. Older versions refuse this file, so they can't move the app back.",
+    `export default { systemPolicies: ${version} };`,
+    "",
+  ].join("\n");
+}
+
+/**
+ * The app's `encryption.systemPolicies`: what `migrations/system-policies.ts`
+ * records, 1 (the first release's) without that file. `migrations create`
+ * writes the newest version Jazz has there, so the app moves only there,
+ * and never back.
+ */
+export async function recordedSystemPolicies(
+  migrationsDir: string,
+  loadModule: ModuleLoader,
+): Promise<number> {
+  const file = join(migrationsDir, SYSTEM_POLICIES_FILE);
+  if (!(await listDir(migrationsDir)).includes(SYSTEM_POLICIES_FILE)) return 1;
+  const recorded = (unwrapDefault((await loadModule(file)).default) as { systemPolicies?: unknown })
+    ?.systemPolicies;
+  if (typeof recorded !== "number" || !Number.isInteger(recorded) || recorded < 1)
+    throw new Error(
+      `migrations/${SYSTEM_POLICIES_FILE}: export default { systemPolicies: <a positive integer> }. It is written by \`jazz-tools migrations create\`; don't edit it.`,
+    );
+  return recorded;
 }
 
 /**
@@ -1088,7 +1105,7 @@ export async function loadMigrationHistory(options: {
     tables = withEntries(tables, currentEntries, currentShort);
     await checkSnapshotEncryption(currentSnapshot, previousEntries, tables, currentEntries);
   }
-  const systemPolicies = await recordedSystemPolicies(options.migrationsDir);
+  const systemPolicies = await recordedSystemPolicies(options.migrationsDir, options.loadModule);
   if (files.length === 0)
     return {
       tables,
@@ -1345,26 +1362,34 @@ export async function createMigration(options: {
     if (Object.keys(currentEntries).length > 0)
       await writeFile(
         join(migrationsDir, "snapshots", entriesFile(snapshotFile)),
-        encryptionEntriesText(
-          currentEntries,
-          options.baselineOnly ? undefined : napi.latestSystemPolicies(),
-        ),
+        encryptionEntriesText(currentEntries),
       );
     return `snapshots/${snapshotFile}`;
   };
 
-  // Every `migrations create` records the newest system policies for an
-  // encrypted app (generate's baseline records none), and says so when the
-  // app moves.
-  const policiesBefore = await recordedSystemPolicies(migrationsDir);
-  const policiesNote = (tablesVersion: number) =>
+  // Every `migrations create` moves an encrypted app to the newest system
+  // policies (generate's baseline moves nothing), writing
+  // `migrations/system-policies.ts`, and says so.
+  const policiesBefore = await recordedSystemPolicies(migrationsDir, options.loadModule);
+  const movesPolicies =
     !options.baselineOnly &&
     Object.keys(currentEntries).length > 0 &&
-    napi.latestSystemPolicies() > policiesBefore
-      ? `moved the app to Jazz's system tables version ${tablesVersion} and system policies version ${napi.latestSystemPolicies()}`
-      : undefined;
+    napi.latestSystemPolicies() > policiesBefore;
+  const movePolicies = async () => {
+    if (!movesPolicies) return;
+    await mkdir(migrationsDir, { recursive: true });
+    await writeFile(
+      join(migrationsDir, SYSTEM_POLICIES_FILE),
+      systemPoliciesText(napi.latestSystemPolicies()),
+    );
+  };
+  const policiesNote = async (tablesVersion: number) => {
+    if (!movesPolicies) return undefined;
+    await movePolicies();
+    return `moved the app to Jazz's system tables version ${tablesVersion} and system policies version ${napi.latestSystemPolicies()}`;
+  };
   if (!baseline) {
-    const note = policiesNote(await systemTablesVersionOf(current.schema));
+    const note = await policiesNote(await systemTablesVersionOf(current.schema));
     return {
       changed: true,
       initial: true,
@@ -1406,24 +1431,15 @@ export async function createMigration(options: {
     if (!hasSystemTables(current.schema)) return { changed: false };
     movingTables = latestTables > (await systemTablesVersionOf(current.schema));
     if (!movingTables) {
-      const policies = napi.latestSystemPolicies();
-      if (policies <= (await recordedSystemPolicies(migrationsDir))) return { changed: false };
-      const sidecar = join(migrationsDir, "snapshots", entriesFile(baseline.file));
-      const recorded = JSON.parse(await readFile(sidecar, "utf8")) as {
-        tables: Record<string, unknown>;
-      };
-      await writeFile(sidecar, encryptionEntriesText(recorded.tables, policies));
-      return {
-        changed: true,
-        note: `moved the app to Jazz's system tables version ${latestTables} and system policies version ${policies}`,
-      };
+      const note = await policiesNote(latestTables);
+      return note ? { changed: true, note } : { changed: false };
     }
   }
   if (
     !movingTables &&
     !(await requiresMigration(authoredTables(baseline.schema), authoredTables(current.schema)))
   ) {
-    const note = policiesNote(await systemTablesVersionOf(current.schema));
+    const note = await policiesNote(await systemTablesVersionOf(current.schema));
     return {
       changed: true,
       migrationRequired: false,
@@ -1441,7 +1457,7 @@ export async function createMigration(options: {
     const policies = napi.latestSystemPolicies();
     const moved = latestTables > (await systemTablesVersionOf(current.schema));
     if (moved) current = await snapshotFromVersion(options.currentTables, latestTables);
-    if (moved || policies > policiesBefore)
+    if (moved || movesPolicies)
       note = `moved the app to Jazz's system tables version ${latestTables} and system policies version ${policies}`;
   }
   const toShort = shortSchemaHash(current.hash);
@@ -1460,6 +1476,7 @@ export async function createMigration(options: {
   await mkdir(migrationsDir, { recursive: true });
   await writeFile(join(migrationsDir, file), stub);
   const snapshot = await writeSnapshot();
+  await movePolicies();
   return {
     changed: true,
     migrationRequired: true,

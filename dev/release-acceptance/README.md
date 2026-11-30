@@ -202,7 +202,11 @@ node dev/release-acceptance/e2ee-compaction-mixed.mjs
 ```
 
 The released CLI writes the app. The candidate's `migrations create` moves it
-to system policies 2. Then the script runs both directions:
+to system policies 2, and the released CLI then refuses the moved app at every
+command that reads its files (naming `migrations/system-policies.ts`, or
+`jazz.app.json`'s `systemPolicies` for `schema compile`) without writing
+anything.
+Then the script runs both directions:
 
 - The candidate's backend serves first the released files, then the moved
   ones on the same store. The released client makes and rotates a room, and a

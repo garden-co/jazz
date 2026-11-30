@@ -16,6 +16,8 @@ import {
   loadMigrationHistory,
   snapshotFromVersion,
   snapshotToVersion,
+  SYSTEM_POLICIES_FILE,
+  systemPoliciesText,
   type ModuleLoader,
 } from "./migrations.js";
 import { createAppMigration, generateApp } from "./project.js";
@@ -338,18 +340,33 @@ export const permissions = definePermissions({
     ).latestSystemPolicies();
   }
 
-  it("records the newest version each time migrations create writes a version", async () => {
+  it("records the newest version in migrations/system-policies.ts, beside the migrations", async () => {
     const { cwd, writeSchema } = await encryptedApp();
     await writeSchema(", rank: s.int().optional()");
     await createAppMigration({ cwd, name: "add-rank" });
+    expect(await readFile(join(cwd, "migrations", SYSTEM_POLICIES_FILE), "utf8")).toBe(
+      systemPoliciesText(await latest()),
+    );
+    // The sidecars keep the tables' declarations alone, as the first release reads them.
     const files = await sidecars(cwd);
     expect(files).toHaveLength(2);
     for (const file of files) {
       const sidecar = JSON.parse(
         await readFile(join(cwd, "migrations", "snapshots", file), "utf8"),
       );
-      expect(sidecar.systemPolicies).toBe(await latest());
+      expect(Object.keys(sidecar)).toEqual(["tables"]);
     }
+  });
+
+  it("refuses a migrations/system-policies.ts it didn't write", async () => {
+    const { cwd } = await encryptedApp();
+    await writeFile(
+      join(cwd, "migrations", SYSTEM_POLICIES_FILE),
+      "export default { systemPolicies: 0 };\n",
+    );
+    await expect(generateApp({ cwd, force: true })).rejects.toThrow(
+      `migrations/${SYSTEM_POLICIES_FILE}: export default { systemPolicies: <a positive integer> }`,
+    );
   });
 
   it("moves an unchanged app on the first version to the newest at migrations create, saying so", async () => {
@@ -359,15 +376,13 @@ export const permissions = definePermissions({
     const tables = (
       (await import(/* @vite-ignore */ "jazz-napi")) as { latestSystemTablesVersion(): number }
     ).latestSystemTablesVersion();
-    // The sidecar as the first release's `migrations create` wrote it.
+    // The app as the first release's `migrations create` left it.
     const [file] = await sidecars(cwd);
-    const path = join(cwd, "migrations", "snapshots", file!);
-    const sidecar = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(path, JSON.stringify({ ...sidecar, systemPolicies: 1 }));
+    await rm(join(cwd, "migrations", SYSTEM_POLICIES_FILE));
     await generateApp({ cwd, force: true });
     expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toBeUndefined();
 
-    // No schema change: no migration or snapshot, only the recorded version.
+    // No schema change: no migration or snapshot, only system-policies.ts.
     const created = await createAppMigration({ cwd, name: "move" });
     expect(created).toMatchObject({ changed: true, todos: [] });
     expect(created.file).toBeUndefined();
@@ -410,11 +425,8 @@ export const permissions = definePermissions({
     const first = await createAppMigration({ cwd, name: "initial" });
     expect(first.note).toBe(moved);
 
-    // The sidecar as the first release's tooling wrote it.
-    const [file] = await sidecars(cwd);
-    const path = join(cwd, "migrations", "snapshots", file!);
-    const sidecar = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(path, JSON.stringify({ ...sidecar, systemPolicies: 1 }));
+    // The app as the first release's tooling left it.
+    await rm(join(cwd, "migrations", SYSTEM_POLICIES_FILE));
     await generateApp({ cwd, force: true });
 
     // An index-only edit: a snapshot and no migration.
@@ -436,11 +448,8 @@ export const permissions = definePermissions({
     expect(JSON.parse(await readFile(appFile, "utf8")).encryption).toEqual(
       policies > 1 ? { systemPolicies: policies } : undefined,
     );
-    const [file] = await sidecars(cwd);
-    const path = join(cwd, "migrations", "snapshots", file!);
     const later = (await latest()) + 1;
-    const sidecar = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(path, JSON.stringify({ ...sidecar, systemPolicies: later }));
+    await writeFile(join(cwd, "migrations", SYSTEM_POLICIES_FILE), systemPoliciesText(later));
     const { loadTsApp } = await import("./ts-project.js");
     expect((await loadTsApp(cwd, { loadModule })).app.encryption).toEqual({
       systemPolicies: later,

@@ -487,14 +487,8 @@ export const permissions = definePermissions({
 });`,
     );
     await createAppMigration({ cwd: root, name: "initial" });
-    // The sidecar as the first release's `migrations create` wrote it.
-    const snapshots = join(root, "migrations", "snapshots");
-    const [sidecar] = (await readdir(snapshots)).filter((file) =>
-      file.endsWith(".encryption.json"),
-    );
-    const path = join(snapshots, sidecar!);
-    const recorded = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(path, JSON.stringify({ ...recorded, systemPolicies: 1 }));
+    // The app as the first release's `migrations create` left it.
+    await rm(join(root, "migrations", "system-policies.ts"));
     await generateApp({ cwd: root, force: true });
 
     const { result, logs } = await captureConsoleLogs(() =>
@@ -526,14 +520,8 @@ export const permissions = definePermissions({
     const notes = `s.table({ title: s.string().encrypted(), rank: s.int().optional() }, {}, { space: "id" })`;
     await writeFile(join(root, "schema.ts"), schema(notes));
     await createAppMigration({ cwd: root, name: "initial" });
-    // The sidecar as the first release's `migrations create` wrote it.
-    const snapshots = join(root, "migrations", "snapshots");
-    const [sidecar] = (await readdir(snapshots)).filter((file) =>
-      file.endsWith(".encryption.json"),
-    );
-    const path = join(snapshots, sidecar!);
-    const recorded = JSON.parse(await readFile(path, "utf8"));
-    await writeFile(path, JSON.stringify({ ...recorded, systemPolicies: 1 }));
+    // The app as the first release's `migrations create` left it.
+    await rm(join(root, "migrations", "system-policies.ts"));
     await generateApp({ cwd: root, force: true });
 
     await writeFile(join(root, "schema.ts"), schema(`${notes}.indexOnly(["rank"])`));

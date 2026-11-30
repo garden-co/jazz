@@ -17,6 +17,7 @@ import { printTs } from "./cli.js";
 import { parseExpr } from "./expr.js";
 import { formatTs, layout, printPermissions, printSchemaTs } from "./index.js";
 import { printMigrations } from "./migrations.js";
+import { systemPoliciesText } from "../dev/migrations.js";
 import { expandDefs } from "./defs.js";
 
 const REPO = join(__dirname, "..", "..", "..", "..");
@@ -515,7 +516,7 @@ describe("the schema printer", () => {
     }
   });
 
-  it("records the app's system policies in the current version's sidecar, even without history", async () => {
+  it("records the app's system policies in migrations/system-policies.ts, even without history", async () => {
     const app = {
       format: 1,
       tables: {
@@ -540,8 +541,8 @@ describe("the schema printer", () => {
       JSON.parse(out.files["migrations/snapshots/20261116T000000-000000000000.encryption.json"]!),
     ).toEqual({
       tables: { rooms: { space: "id", scope: "rooms", columns: { name: "string" } } },
-      systemPolicies: 2,
     });
+    expect(out.files["migrations/system-policies.ts"]).toBe(systemPoliciesText(2));
     expect(printSchemaTs(app, { format: 1, tables: {} } as PermissionsJson).unsupported).toEqual(
       [],
     );

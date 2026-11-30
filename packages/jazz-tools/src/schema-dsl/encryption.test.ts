@@ -309,7 +309,7 @@ describe("later versions of an encrypted app", () => {
     );
     expect(
       JSON.parse(await readFile(join(root, "migrations", "snapshots", sidecar), "utf8")),
-    ).toEqual({ tables: { messages: TEXT_ENTRY }, systemPolicies: expect.any(Number) });
+    ).toEqual({ tables: { messages: TEXT_ENTRY } });
 
     const files = await secondVersion(root, chat({ rooms: ", topic: s.string().optional()" }));
     const app = JSON.parse(files.app) as {
@@ -499,18 +499,9 @@ describe("later versions of an encrypted app", () => {
     expect(sidecars.map((file) => file.replace(".encryption.json", ".json"))).toEqual(
       snapshots.filter((file) => !file.endsWith(".encryption.json")),
     );
-    // The current version's sidecar also records the app's system policies.
-    const { systemPolicies } = JSON.parse(files.app).encryption;
-    expect(systemPolicies).toBeGreaterThan(1);
     for (const sidecar of sidecars)
       expect(await readFile(join(printed, "migrations", "snapshots", sidecar), "utf8")).toBe(
-        JSON.stringify(
-          sidecar === sidecars.at(-1)
-            ? { tables: { messages: TEXT_ENTRY }, systemPolicies }
-            : { tables: { messages: TEXT_ENTRY } },
-          null,
-          2,
-        ) + "\n",
+        JSON.stringify({ tables: { messages: TEXT_ENTRY } }, null, 2) + "\n",
       );
 
     // generate reads the printed migrations, history and declarations as the originals.

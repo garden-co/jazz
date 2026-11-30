@@ -3,9 +3,15 @@
  * (`m.defineMigration`, the .64 stub shape) and `migrations/snapshots/*.json`
  * (the engine schema of each version, as `migrations create` writes them),
  * with `<snapshot>.encryption.json` beside the snapshot of each version that
- * declares encryption: a snapshot holds only what is stored.
+ * declares encryption (a snapshot holds only what is stored), and
+ * `migrations/system-policies.ts` for an app past the first system policies.
  */
-import { encryptionEntries, encryptionEntriesText } from "../dev/migrations.js";
+import {
+  SYSTEM_POLICIES_FILE,
+  encryptionEntries,
+  encryptionEntriesText,
+  systemPoliciesText,
+} from "../dev/migrations.js";
 import type { AppJson, ColumnJson, MigrateOpJson, MigrationJson, TableJson } from "./app-json.js";
 import { jsLiteral, member, propKey } from "./names.js";
 import { isVersion } from "./index.js";
@@ -62,9 +68,9 @@ export async function printMigrations(
       (column) => typeof column === "object" && column.sealedType !== undefined,
     ),
   );
-  // The app's system policies version lives in the current version's
-  // sidecar, and each version's system tables version in its snapshot: an
-  // app past the first needs them printed even without history.
+  // The app's system policies version lives in `migrations/system-policies.ts`,
+  // and each version's system tables version in its snapshot: an app past
+  // the first needs them printed even without history.
   const policies = app.encryption?.systemPolicies;
   const systemPolicies = isVersion(policies) && policies > 1 ? policies : undefined;
   const tablesVersion = (path: string, version: unknown): number => {
@@ -113,17 +119,10 @@ export async function printMigrations(
     files[`${file}.json`] = JSON.stringify(snapshot.schema, null, 2) + "\n";
     const entries = encryptionEntries(tablesOf(name || undefined)!);
     if (Object.keys(entries).length > 0)
-      files[`${file}.encryption.json`] = encryptionEntriesText(
-        entries,
-        name ? undefined : systemPolicies,
-      );
-    else if (!name && systemPolicies !== undefined)
-      unsupported.push({
-        path: "encryption.systemPolicies",
-        text: JSON.stringify(systemPolicies),
-        reason: "the current version declares no encryption, so no sidecar can record it",
-      });
+      files[`${file}.encryption.json`] = encryptionEntriesText(entries);
   }
+  if (systemPolicies !== undefined)
+    files[`migrations/${SYSTEM_POLICIES_FILE}`] = systemPoliciesText(systemPolicies);
 
   migrations.forEach((migration, index) => {
     const path = `migrations[${index}]`;

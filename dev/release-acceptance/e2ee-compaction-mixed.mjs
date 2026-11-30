@@ -20,26 +20,32 @@
  *  1. The released CLI writes the app (`migrations create`, `generate`): its
  *     files are what an app made with that release has, on system policies 1.
  *  2. The candidate's `migrations create` moves the unchanged app to system
- *     policies 2; `generate` writes it, and `generate --check` is clean.
+ *     policies 2, writing `migrations/system-policies.ts`; `generate` writes
+ *     it, and `generate --check` is clean.
+ *  3. The released CLI refuses the moved app at every command that reads its
+ *     files, and writes nothing: it never moves the app back to system
+ *     policies 1. `generate`, `generate --check` and `migrations create` name
+ *     `migrations/system-policies.ts`; `schema compile`, which reads only
+ *     `jazz.app.json`, names its `systemPolicies`.
  *
  * The candidate's backend, with released and candidate clients:
- *  3. The candidate's backend serves the first files. Alice (released) makes
+ *  4. The candidate's backend serves the first files. Alice (released) makes
  *     a room, writes, and adds Bob (candidate, first files); Bob reads, and his
  *     `compact` is refused on system policies 1.
- *  4. The backend restarts on the same store with the moved files. Bob, now
+ *  5. The backend restarts on the same store with the moved files. Bob, now
  *     on them, rotates the room: the old version's deliveries are deleted.
  *     Alice reads what Bob wrote under the new key and writes; Bob reads it.
- *  5. A new device of Alice's account (released, no local state) reads every
+ *  6. A new device of Alice's account (released, no local state) reads every
  *     message, though the deliveries it was first given are gone.
- *  6. Alice rotates (the released client compacts nothing); Bob reads her
+ *  7. Alice rotates (the released client compacts nothing); Bob reads her
  *     next message and compacts what she left.
- *  7. Bob adds Carol (released, new account): she reads the whole room.
+ *  8. Bob adds Carol (released, new account): she reads the whole room.
  *
  * The released backend, with released and candidate clients (the server
  * not upgraded yet):
- *  8. It refuses to start on the moved files, naming `systemPolicies`, so
+ *  9. It refuses to start on the moved files, naming `systemPolicies`, so
  *     the app stays on system policies 1.
- *  9. On the first files, Alice (released) and Bob (candidate) share a room
+ * 10. On the first files, Alice (released) and Bob (candidate) share a room
  *     both ways. Bob's `compact` is refused and his rotation deletes
  *     nothing; a new device of Alice's account reads every message; Alice
  *     rotates; Carol (candidate, new account) joins and reads the whole room.
@@ -274,6 +280,10 @@ const moved = await step(
       `systemPolicies is ${app.encryption?.systemPolicies}`,
     );
     check(isDeepStrictEqual(app.tables, first.app.tables), "the move changed the app's tables");
+    check(
+      existsSync(join(dir, "migrations", "system-policies.ts")),
+      "no migrations/system-policies.ts",
+    );
     return {
       dir,
       appFile: join(dir, "jazz.app.json"),
@@ -281,6 +291,39 @@ const moved = await step(
     };
   },
 );
+
+await step(`the ${oldVersion} CLI refuses the moved app and never writes it back`, () => {
+  const dir = join(old, "moved-app");
+  cpSync(moved.dir, dir, { recursive: true });
+  const tree = () => spawnSync("ls", ["-laR", "--time-style=full-iso"], { cwd: dir }).stdout;
+  const before = { app: readFileSync(join(dir, "jazz.app.json"), "utf8"), tree: tree() };
+  const marker = "migrations/system-policies.ts";
+  for (const [argv, names] of [
+    [["generate"], marker],
+    [["generate", "--check"], marker],
+    [["migrations", "create", "--name", "back"], marker],
+    [["schema", "compile"], "jazz.app.json: encryption: unknown key `systemPolicies`"],
+  ]) {
+    const command = argv.join(" ");
+    let refused;
+    try {
+      cli(old, argv, dir);
+    } catch (error) {
+      refused = String(error.message);
+    }
+    check(refused !== undefined, `${command} ran on the moved app`);
+    const line = refused.split("\n").find((text) => text.includes(names));
+    check(line !== undefined, `${command} didn't say ${names}:\n${refused}`);
+    console.log(`  ${command} said: ${line.trim()}`);
+    const after = { app: readFileSync(join(dir, "jazz.app.json"), "utf8"), tree: tree() };
+    check(isDeepStrictEqual(after, before), `${command} wrote to the app`);
+  }
+  const app = JSON.parse(before.app);
+  check(
+    app.encryption?.systemPolicies === 2,
+    `systemPolicies is ${app.encryption?.systemPolicies}`,
+  );
+});
 
 /** A device in its own process, signed in to `host`'s app. */
 async function openDevice(host, project, name, files, key) {
