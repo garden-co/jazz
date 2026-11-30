@@ -649,3 +649,100 @@ fn a_remote_read_waiting_for_rows_asked_whole_survives_a_disconnect() {
     }
     assert!(waited_offline > 0, "no cut left the read waiting offline");
 }
+
+/// Alice holds tasks "a" and "b", of two open projects; Bob closes "a"'s.
+/// Her replica still holds it open, so her first task of an open project
+/// by title is "a" here, but the server's window is "b": her answered read
+/// reports the window the answer lists (jazz#6460), as a client, inside a
+/// transaction (pinned) and as a tab through its worker, for each offset.
+#[test]
+fn a_windowed_read_reports_the_window_its_answer_lists() {
+    use jazz::query::OrderDirection;
+    for (offset, expected) in [(0, vec!["b"]), (1, Vec::<&str>::new())] {
+        let alice = open(1);
+        let bob = open(2);
+        block_on(bob.set_authority()).unwrap();
+        let (a, b) = duplex();
+        block_on(alice.connect_upstream(a));
+        bob.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+        block_on(alice.set_remote_link_hint(RemoteLinkHint::Live));
+        let tab = open(3);
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let (a, b) = duplex();
+        block_on(tab.connect_upstream(a));
+        alice.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+        let all = [&tab, &alice, &bob];
+        let tick = || {
+            for _ in 0..4 {
+                for db in all {
+                    block_on(db.tick()).unwrap();
+                }
+            }
+        };
+        tick();
+        let closing = project(&alice, "open");
+        let staying = project(&alice, "open");
+        for (title, project) in [("a", closing), ("b", staying)] {
+            block_on(alice.insert(
+                "tasks",
+                BTreeMap::from([
+                    ("title".into(), Value::from(title)),
+                    ("project".into(), Value::Uuid(project.0)),
+                ]),
+                Default::default(),
+            ))
+            .unwrap();
+        }
+        tick();
+        block_on(bob.update(
+            "projects",
+            closing,
+            BTreeMap::from([("status".into(), Value::from("closed"))]),
+            Default::default(),
+        ))
+        .unwrap();
+        tick();
+        let query = Query::from("tasks")
+            .array_subquery(
+                ArraySubquery::new("project", "projects", "id", "project")
+                    .filter(eq(col("status"), lit(Value::from("open"))))
+                    .requirement(ArraySubqueryRequirement::AtLeastOne),
+            )
+            .order_by("title", OrderDirection::Asc)
+            .limit(1)
+            .offset(offset);
+        let bytes = postcard::to_allocvec(&query).unwrap();
+        for (who, db) in [("client", &alice), ("tab", &tab)] {
+            let rows = match drive(
+                &all,
+                db.all_serialized_query(
+                    &bytes,
+                    ReadOpts::for_read_tier(ReadTier::Remote),
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .unwrap()
+            {
+                jazz::db::SerializedReadResult::Rows(rows) => rows,
+                jazz::db::SerializedReadResult::Relation(relation) => {
+                    relation.rows[..relation.root_count].to_vec()
+                }
+            };
+            assert_eq!(titles(&rows), expected, "{who}, offset {offset}");
+        }
+        let id = OpenTransactionId::new();
+        block_on(alice.begin_serializable(id)).unwrap();
+        let tx = alice.tx_ref(id);
+        pin(&alice, &bob, &tx);
+        let prepared = alice.prepare_query(&query).unwrap();
+        let rows = drive(
+            &all,
+            tx.all_prepared_at(&prepared, false, None, ReadTier::Remote),
+        )
+        .unwrap();
+        assert_eq!(titles(&rows), expected, "pinned, offset {offset}");
+    }
+}

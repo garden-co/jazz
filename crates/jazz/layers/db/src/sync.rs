@@ -2947,15 +2947,20 @@ fn admits_by_other_rows(query: &Query) -> bool {
 /// (a project closed upstream that it still holds open) is not the
 /// server's result, though it is not evicted ([`admits_by_other_rows`]).
 /// This store's pending versions, and versions past the answer, are not
-/// the answer's to judge. A windowed read is left as it is: dropping a row
-/// would not bring up the next.
+/// the answer's to judge.
+///
+/// A windowed read's `rows` are its result without the window
+/// ([`listed_read`]): the listed rows are the server's window (with the
+/// rows before its offset, [`remote_query`]), which this store holds once
+/// the answer arrived, so they are windowed here in the read's order with
+/// this store's own versions (jazz#6460).
 pub(crate) fn listed_only(
     query: &Query,
     rows: &mut Vec<CurrentRow>,
     through: u64,
     listed: &[[u8; 16]],
 ) {
-    if !admits_by_other_rows(query) || query.limit.is_some() || query.offset > 0 {
+    if !admits_by_other_rows(query) {
         return;
     }
     let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
@@ -2963,6 +2968,24 @@ pub(crate) fn listed_only(
         let at = row.seq();
         !at.accepted() || at.seq > through || listed.contains(row.id.0.as_bytes())
     });
+    // The answer lists what the server read ([`remote_query`]): past an
+    // offset, the whole prefix, which the replica windows itself.
+    rows.drain(..query.offset.min(rows.len()));
+    if let Some(limit) = query.limit {
+        rows.truncate(limit);
+    }
+}
+
+/// The query a read of `prepared` runs here when its result is judged by
+/// an answer's listing ([`listed_only`]): without its window, if it has
+/// one, since the listing is the window.
+pub(crate) fn listed_read(prepared: &PreparedQuery) -> std::borrow::Cow<'_, PreparedQuery> {
+    let query = prepared.query();
+    if admits_by_other_rows(query) && (query.limit.is_some() || query.offset > 0) {
+        std::borrow::Cow::Owned(prepared.unwindowed())
+    } else {
+        std::borrow::Cow::Borrowed(prepared)
+    }
 }
 
 /// A relayed read's upstream answer: its query, binding, whether it read
@@ -16805,16 +16828,24 @@ impl Db {
                 // store answers only later: there a missing chunk is what
                 // makes the read wait for the fetch before it answers.
                 let local = inner.client().is_none() && inner.chunks.never_fetches();
-                let mut rows = if local && !session_read_decodes_cells() {
-                    inner.run_without_cells(&prepared, policy, &read).await?
-                } else {
-                    inner.run(&prepared, policy, &read).await?
-                };
                 // A relayed read that admits its rows by other rows is
-                // served the rows its upstream listed. Taken once the rows
-                // are read: a read still waiting for chunks fails before
-                // this, and is served again.
-                let listing = inner.sessions.borrow_mut()[index]
+                // served the rows its upstream listed, read without its
+                // window. Taken once the rows are read: a read still
+                // waiting for chunks fails before that, and is served again.
+                let listing = inner.sessions.borrow()[index]
+                    .fetched_listed
+                    .get(&id)
+                    .cloned();
+                let run = match &listing {
+                    Some(_) => listed_read(&prepared),
+                    None => std::borrow::Cow::Borrowed(&prepared),
+                };
+                let mut rows = if local && !session_read_decodes_cells() {
+                    inner.run_without_cells(&run, policy, &read).await?
+                } else {
+                    inner.run(&run, policy, &read).await?
+                };
+                inner.sessions.borrow_mut()[index]
                     .fetched_listed
                     .remove(&id);
                 if let Some((through, listed)) = &listing {
@@ -18743,8 +18774,12 @@ impl Db {
                     {
                         spec.position = Position::At(*at);
                     }
+                    let run = match &fetched {
+                        Some(_) => listed_read(&prepared),
+                        None => std::borrow::Cow::Borrowed(&*prepared),
+                    };
                     let (mut roots, left_out) = inner
-                        .run_for_reader_reporting(&prepared, identity, &spec, false)
+                        .run_for_reader_reporting(&run, identity, &spec, false)
                         .await?;
                     if let Some((at, listed)) = &fetched {
                         listed_only(&prepared.query, &mut roots, at.seq, listed);
