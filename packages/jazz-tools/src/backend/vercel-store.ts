@@ -1590,13 +1590,16 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       }
       /** Since when this session's core has listened while the router said it doesn't. */
       let unroutedSince: number | undefined;
+      /** A handover is cutting over: look up where the core went often, not every 5 s. */
+      let cuttingOver = false;
       while (!ok && sbx && performance.now() < deadline) {
         const fails: Record<string, number> = {};
-        ok = await healthy(base, 5_000, fails);
+        ok = await healthy(base, cuttingOver ? 500 : 5_000, fails);
         for (const [why, n] of Object.entries(fails))
           healthFails[why] = (healthFails[why] ?? 0) + n;
         if (ok) break;
         const failure = await startError(sbx);
+        cuttingOver = !!failure?.handingOver;
         if (failure?.moved || failure?.handingOver) {
           // A handover moved this core, or is cutting over: follow it once it
           // committed. A fence its handover left behind is cleared once it
