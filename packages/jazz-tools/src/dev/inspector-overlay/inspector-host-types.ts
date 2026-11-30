@@ -11,6 +11,7 @@ export type InspectorHostConfig = Pick<
   | "appId"
   | "accountId"
   | "accountRegistryAuthority"
+  | "localFirstFounding"
   | "serverUrl"
   | "env"
   | "driver"

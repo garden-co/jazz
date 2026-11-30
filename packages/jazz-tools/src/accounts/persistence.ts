@@ -11,6 +11,9 @@ import { accountAppId, localFirstAccountId, localFirstFactory } from "./local-fi
 import { parseJwtPayload } from "../runtime/client-session.js";
 import { generateAuthSecret } from "../runtime/auth-secret-store.js";
 import { parseAuthSecret } from "../runtime/auth-secret-codec.js";
+import { AccountAuthError } from "./registry-client.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 
 /** Platform storage: use browser storage or an OS-protected store on native hosts. */
 export interface AccountStore {
@@ -57,6 +60,15 @@ export interface AccountStore {
 // dropped, a root's entry goes with the root, and older clients drop the
 // field on their next write. It never outlives the root's own key in the same
 // record, and whoever can read it can read that key, which mints such tokens.
+//
+// `foundingApp` (optional) is the app id this device's backend named for
+// founding device accounts under (`learnFounding`), and `foundings` the app id
+// each root's account was founded under, keyed by `foundingKey(root)` (never
+// the root itself). A root with no entry founded its account under its
+// client's endpoint, as every root did before, and keeps it: its account id
+// follows from the namespace, so a root never changes namespace. An older
+// client drops both fields on its next write; the default browser store keeps
+// a copy beside the record that restores them (see `browserAccountStore`).
 interface StoredAccounts {
   format: "jazz-account-selection-v1";
   roots: string[];
@@ -66,7 +78,25 @@ interface StoredAccounts {
   signedOut?: true;
   recentDevice?: string;
   tokens?: Record<string, string>;
+  foundingApp?: string;
+  foundings?: Record<string, string>;
 }
+
+/** @internal What a root's `foundings` entry is keyed by: a digest, so the record names no key twice. */
+export function foundingKey(root: string): string {
+  return bytesToHex(sha256(new TextEncoder().encode(`jazz-account-founding-v1\0${root}`))).slice(
+    0,
+    32,
+  );
+}
+
+/**
+ * What the app's backend answered when asked which app id to found device
+ * accounts under: `answered` false when it couldn't be asked (offline, a
+ * network error); `appId` undefined when it names none (an older backend, or
+ * a core that founds device accounts under the endpoint only).
+ */
+export type FoundingAnswer = { answered: false } | { answered: true; appId?: string };
 // About 45 bytes an entry: room for every link a long-open tab may outlive.
 const FORGOTTEN_ACCOUNTS_LIMIT = 1024;
 const BACKEND_USER_FORMAT = "jazz-backend-user-v1";
@@ -144,6 +174,25 @@ function decode(value: string | null): StoredAccounts {
     ...(parsed.signedOut && parsed.selected === null ? { signedOut: true as const } : {}),
     ...(parsed.recentDevice ? { recentDevice: parsed.recentDevice } : {}),
     ...decodeTokens(parsed.tokens, parsed.roots),
+    ...decodeFoundings(parsed),
+  };
+}
+
+/** The founding record's readable part (see `StoredAccounts`), for roots the record keeps. */
+function decodeFoundings(
+  parsed: StoredAccounts,
+): Pick<StoredAccounts, "foundingApp" | "foundings"> {
+  const app = typeof parsed.foundingApp === "string" ? parsed.foundingApp : undefined;
+  const value = parsed.foundings;
+  const foundings: Record<string, string> = {};
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const kept = new Set(parsed.roots.map(foundingKey));
+    for (const [key, founding] of Object.entries(value as Record<string, unknown>))
+      if (typeof founding === "string" && kept.has(key)) foundings[key] = founding;
+  }
+  return {
+    ...(app !== undefined ? { foundingApp: app } : {}),
+    ...(Object.keys(foundings).length ? { foundings } : {}),
   };
 }
 
@@ -261,6 +310,30 @@ export function keepDeviceKeyOnSignOut(accounts: AccountManager<JWTAuth>): void 
   keepNextSignedOutKey.add(accounts);
 }
 
+const restoredFoundingPrimers = new WeakMap<
+  AccountManager<JWTAuth>,
+  (root: string) => Promise<void>
+>();
+/**
+ * @internal Before restoring a device key this device doesn't keep (a backup,
+ * another browser's key), learn where its account was founded, so restoring
+ * it opens that account rather than one under this device's default. Throws
+ * `device_account_restore_needs_backend` while the backend can't say.
+ */
+export async function primeRestoredFounding(
+  accounts: AccountManager<JWTAuth>,
+  root: string,
+): Promise<void> {
+  await restoredFoundingPrimers.get(accounts)?.(root);
+}
+const foundingAppReaders = new WeakMap<AccountManager<JWTAuth>, () => string | undefined>();
+/**
+ * @internal The app id the backend named for founding device accounts under,
+ * as far as this manager knows (see `StoredAccounts.foundingApp`).
+ */
+export function deviceFoundingApp(accounts: AccountManager<JWTAuth>): string | undefined {
+  return foundingAppReaders.get(accounts)?.();
+}
 const keptAccountReaders = new WeakMap<
   AccountManager<JWTAuth>,
   (account: string) => Promise<boolean>
@@ -311,9 +384,83 @@ export async function prepareAccountManager(options: {
    * the backend is unreachable. A record already stored is then dropped.
    */
   rememberBackendUser?: boolean;
+  /**
+   * Ask the app's backend which app id to found device accounts under
+   * (`learnFounding`), for a client whose `appId` is its endpoint scope: a
+   * new root founds its account under the id it names, and states it beside
+   * its proof. Asked only while this device knows none; a device with no root
+   * yet waits for the answer. `required` (an app that encrypts): such a
+   * device keeps asking until the backend answers, since an account founded
+   * under the endpoint can't hold its keys.
+   */
+  founding?: {
+    learn(): Promise<FoundingAnswer>;
+    required?: boolean;
+    /** Learn it before a backend sign-in (false where this host can't sign in). */
+    beforeSignIn?: boolean;
+    /**
+     * How long a `required` first run waits for the backend before it fails
+     * (`device_account_founding_needs_backend`), warning on each failed
+     * attempt, and the backend it names. Unset (a browser): it waits until
+     * online, however long.
+     */
+    deadline?: { ms: number; backend: string };
+    /**
+     * Where the account of the key that signed `proof` (a token for this
+     * client's audience) was founded, as the backend's core knows it: under
+     * the app id (`appId`), under the endpoint, null for a key it doesn't
+     * know; undefined when it can't say.
+     */
+    locate?(proof: string): Promise<
+      | {
+          appId?: string;
+          founded: "app" | "endpoint" | null;
+          /** Not the core's word: a backend that names no app id (or 404s). */
+          inferred?: true;
+        }
+      | undefined
+    >;
+  };
 }) {
   const remembers = options.rememberBackendUser ?? true;
   const stored = decode(await options.store.read());
+  // The founding namespaces this manager knows of (see `StoredAccounts`):
+  // the record's and every later read's, so a root keeps the one it was
+  // founded under whichever tab founded it.
+  const knownFoundings = new Map<string, string>(Object.entries(stored.foundings ?? {}));
+  const knownRoots = new Set(stored.roots);
+  let foundingApp = stored.foundingApp;
+  const noteFoundings = (latest: StoredAccounts) => {
+    for (const root of latest.roots) knownRoots.add(root);
+    for (const [key, founding] of Object.entries(latest.foundings ?? {}))
+      if (!knownFoundings.has(key)) knownFoundings.set(key, founding);
+    foundingApp ??= latest.foundingApp;
+  };
+  /** Write the foundings this manager knows of into `latest`, for the roots it keeps. */
+  const writeFoundings = (latest: StoredAccounts) => {
+    noteFoundings(latest);
+    const foundings: Record<string, string> = {};
+    for (const root of latest.roots) {
+      const key = foundingKey(root);
+      const founding = knownFoundings.get(key);
+      if (founding !== undefined) foundings[key] = founding;
+    }
+    if (Object.keys(foundings).length) latest.foundings = foundings;
+    else delete latest.foundings;
+    if (foundingApp !== undefined) latest.foundingApp = foundingApp;
+  };
+  /**
+   * The app id a new root founds its account under: the one the backend
+   * named, recorded for the root; undefined (the endpoint) while none is known.
+   */
+  const foundNew = (root: string): string | undefined => {
+    knownRoots.add(root);
+    if (foundingApp !== undefined) knownFoundings.set(foundingKey(root), foundingApp);
+    return foundingApp;
+  };
+  /** The app id `root` founded its account under, or undefined for its endpoint. */
+  const foundingOf = (root: string): string | undefined =>
+    knownFoundings.get(foundingKey(root)) ?? (knownRoots.has(root) ? undefined : foundNew(root));
   if (!remembers) delete stored.backendUser;
   pruneTokens(stored, Date.now() / 1000);
   // Each root's token for this app, minted at most once while it may be
@@ -362,6 +509,7 @@ export async function prepareAccountManager(options: {
             (latest.tokens ??= {})[root] = token;
           }
           pruneTokens(latest, Date.now() / 1000);
+          writeFoundings(latest);
           return JSON.stringify(latest);
         }),
       )
@@ -373,12 +521,16 @@ export async function prepareAccountManager(options: {
     if (rootAccounts.has(root)) return rootAccounts.get(root);
     const subject = parseJwtPayload(mintToken(root, options.appId))?.sub;
     const account =
-      typeof subject === "string" ? localFirstAccountId(options.appId, subject) : undefined;
+      typeof subject === "string"
+        ? localFirstAccountId(knownFoundings.get(foundingKey(root)) ?? options.appId, subject)
+        : undefined;
     rootAccounts.set(root, account);
     return account;
   };
   /** Drop every root a tombstone names, keeping the selection only if it survives. */
   const dropForgotten = (accounts: StoredAccounts) => {
+    // A root's account follows from its founding: know the record's first.
+    noteFoundings(accounts);
     const tombstone = new Set(accounts.forgottenAccounts ?? []);
     if (tombstone.size === 0) return;
     const selected = accounts.selected === null ? null : accounts.roots[accounts.selected]!;
@@ -403,6 +555,10 @@ export async function prepareAccountManager(options: {
   // an adoption: retaining it must not take its account off the tombstone.
   const startupSecret = stored.selected === null ? undefined : stored.roots[stored.selected];
   let restoringStartup = startupSecret !== undefined;
+  // The device account whose sign-out began (`signOutRequested`) and hasn't
+  // finished: the record already says signed out, so this is how the
+  // sign-out, once it finishes, finds the root `clearOnSignOut` forgets.
+  let signingOutRoot: string | undefined;
   const save = () => {
     const roots = [...stored.roots];
     const selected = stored.selected === null ? null : stored.roots[stored.selected]!;
@@ -437,6 +593,7 @@ export async function prepareAccountManager(options: {
           else delete latest.recentDevice;
           // Older versions kept an external account's assignment here.
           delete (latest as { assignment?: unknown }).assignment;
+          writeFoundings(latest);
           return JSON.stringify(latest);
         }),
       )
@@ -449,6 +606,7 @@ export async function prepareAccountManager(options: {
     void writes.catch(() => {});
     return writes;
   };
+  let learningOnce: Promise<boolean> | undefined;
   const manager = createAccountManagerWithRuntime({
     registry: options.registry,
     fetch: options.fetch,
@@ -456,8 +614,39 @@ export async function prepareAccountManager(options: {
     backend: options.backend,
     restoredLocalFirstSecret: startupSecret,
     restoredBackendUser: stored.backendUser,
+    foundingApp: () => foundingApp,
+    // A user the backend signs in encrypts under the app id: learn it first
+    // on a device that hasn't (one attempt; the sign-in needs the backend).
+    foundingReady: async () => {
+      if (!options.founding?.beforeSignIn || foundingApp !== undefined) return;
+      learningOnce ??= learnOnce(options.founding).finally(() => {
+        learningOnce = undefined;
+      });
+      // No answer (a backend that names none is an answer: no warning).
+      if (!(await learningOnce))
+        console.warn(
+          "jazz: couldn't learn the app's id from its backend before signing in, so this session encrypts under the endpoint's domain; the next session that learns it uses the app's id, and shows as a new device",
+        );
+    },
     selectionDurability: {
+      signOutRequested(account) {
+        const root = stored.selected === null ? undefined : stored.roots[stored.selected];
+        const ownRoot = root !== undefined && rootAccount(root) === account.id;
+        if (!ownRoot && stored.backendUser?.account !== account.id) return;
+        // Signed out as of now, across reloads, even if the client can't
+        // close yet (writes that can't upload): a reload opens no one, and
+        // the account's key and writes stay on this device for its next
+        // sign-in. The session goes on in this tab until the sign-out
+        // finishes or is retried.
+        if (ownRoot) signingOutRoot = root;
+        stored.selected = null;
+        delete stored.backendUser;
+        stored.signedOut = true;
+        return save().catch((error) => manager.reportPersistenceError(error));
+      },
       selectionChanged(next) {
+        const signingOut = signingOutRoot;
+        signingOutRoot = undefined;
         // Creating/restoring a local handle already queued its root and selection.
         if (next?.identity.issuer === "urn:jazz:local-first") {
           keepNextSignedOutKey.delete(manager);
@@ -471,7 +660,7 @@ export async function prepareAccountManager(options: {
           // `clearOnSignOut` forgets the device account's key with it, so
           // nothing on this device reopens it (its local data is wiped too).
           const signedOutRoot =
-            stored.selected === null ? undefined : stored.roots[stored.selected];
+            stored.selected === null ? signingOut : stored.roots[stored.selected];
           const account = signedOutRoot === undefined ? undefined : rootAccount(signedOutRoot);
           // Unless another tab still has the account's store open: the last
           // tab out decides (`keepDeviceKeyOnSignOut`).
@@ -480,7 +669,8 @@ export async function prepareAccountManager(options: {
           if (!remembers && !keep && account !== undefined) {
             unforgetting.delete(account);
             forgetting.add(account);
-            stored.roots.splice(stored.selected!, 1);
+            const index = stored.roots.indexOf(signedOutRoot!);
+            if (index >= 0) stored.roots.splice(index, 1);
             if (stored.recentDevice === account) delete stored.recentDevice;
           }
           stored.selected = null;
@@ -514,6 +704,7 @@ export async function prepareAccountManager(options: {
     localFirst: localFirstFactory({
       appId: options.appId,
       mintToken,
+      founding: { of: foundingOf, create: foundNew },
       generateSecret: options.generateSecret,
       isSecretRetained: async (secret) => {
         const latest = decode(await options.store.read());
@@ -547,6 +738,40 @@ export async function prepareAccountManager(options: {
     }),
   });
   restoringStartup = false;
+  foundingAppReaders.set(manager, () => foundingApp);
+  restoredFoundingPrimers.set(manager, async (root) => {
+    const locate = options.founding?.locate;
+    if (!locate || knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
+    // A fresh proof by the key itself: the backend answers only its holder.
+    const located = await locate(options.mintToken(root, options.appId)).catch(() => undefined);
+    if (knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
+    // Not located (offline, or no answer): restoring it now would bind it to
+    // a namespace it may not have, for good. Refused until the backend says.
+    // An app that encrypts can't take a backend's silence for the endpoint:
+    // a misrouted proxy (404) would bind an account its core refuses.
+    if (!located || (located.inferred && options.founding?.required))
+      throw new AccountAuthError(
+        "device_account_restore_needs_backend",
+        undefined,
+        "restoreDeviceAccount(key): this device doesn't keep that key, and the app's backend couldn't say which account it opens. Try again online.",
+      );
+    if (located.appId !== undefined) foundingApp ??= located.appId;
+    if (located.founded === "app" && located.appId !== undefined) {
+      knownFoundings.set(foundingKey(root), located.appId);
+      knownRoots.add(root);
+    } else if (located.founded === "endpoint") {
+      // Founded under the endpoint (before its browser learned the app's id).
+      knownRoots.add(root);
+    }
+    // null: a key the core doesn't know yet founds as a new one does.
+  });
+  if (options.founding && foundingApp === undefined) {
+    const learning = learnFounding(options.founding);
+    // A device founding its first account waits for the answer; any other
+    // learns it for its next new root.
+    if (stored.roots.length === 0 && !stored.signedOut) await learning;
+    else void learning;
+  }
   forgottenReaders.set(manager, async (account) =>
     (decode(await options.store.read()).forgottenAccounts ?? []).includes(account),
   );
@@ -600,12 +825,16 @@ export async function prepareAccountManager(options: {
             } else if (!latest.signedOut && latest.roots.length === 0) {
               // A device no one used yet: start it with a new device account.
               latest.selected = latest.roots.push(candidate) - 1;
+              noteFoundings(latest);
+              knownRoots.delete(candidate);
+              foundNew(candidate);
               winner = candidate;
             } else {
               // Signed out on purpose, or it keeps a device account to
               // reopen (`reopenDeviceAccount()`): start signed out.
               winner = undefined;
             }
+            writeFoundings(latest);
             return JSON.stringify(latest);
           }),
         );
@@ -626,4 +855,80 @@ export async function prepareAccountManager(options: {
   });
   await writes;
   return manager;
+
+  /**
+   * Ask the backend which app id to found device accounts under, and keep
+   * the answer. An app that requires one asks again (with backoff, and when
+   * the browser says it is online) while this device founded nothing yet.
+   */
+  /** Ask the backend once and keep its answer; whether it answered. */
+  async function learnOnce(founding: NonNullable<typeof options.founding>): Promise<boolean> {
+    const answer: FoundingAnswer = await founding
+      .learn()
+      .catch((): FoundingAnswer => ({ answered: false }));
+    if (!answer.answered) return false;
+    if (answer.appId !== undefined && answer.appId !== foundingApp) {
+      foundingApp = answer.appId;
+      writes = writes
+        .catch(() => {})
+        .then(() =>
+          options.store.update((current) => {
+            const latest = decode(current);
+            writeFoundings(latest);
+            return JSON.stringify(latest);
+          }),
+        );
+      await writes.catch(() => {});
+    }
+    return true;
+  }
+
+  async function learnFounding(founding: NonNullable<typeof options.founding>): Promise<void> {
+    const started = Date.now();
+    for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {
+      if (await learnOnce(founding)) return;
+      // Only a device about to found its first account waits: one signed out
+      // on purpose (a shared device) founds none until someone asks.
+      if (
+        !founding.required ||
+        foundingApp !== undefined ||
+        knownRoots.size > 0 ||
+        stored.signedOut
+      )
+        return;
+      const deadline = founding.deadline;
+      if (deadline) {
+        const left = deadline.ms - (Date.now() - started);
+        if (left <= 0)
+          throw new AccountAuthError(
+            "device_account_founding_needs_backend",
+            undefined,
+            `This app encrypts, and its first device account is founded under the app id its backend names, but the backend at ${deadline.backend} didn't answer within ${Math.round(deadline.ms / 1000)} s. Check that it's reachable, or pass appId.`,
+          );
+        console.warn(
+          `jazz: waiting for the app's backend at ${deadline.backend} to name its app id before founding this device account (it didn't answer); retrying for up to ${Math.ceil(left / 1000)} s more`,
+        );
+        await onlineOrAfter(Math.min(delay, left));
+        continue;
+      }
+      await onlineOrAfter(delay);
+    }
+  }
+}
+
+/** Resolves after `ms`, or sooner when the browser says it is back online. */
+function onlineOrAfter(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const target = globalThis as {
+      addEventListener?: (type: string, listener: () => void) => void;
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
+    const done = () => {
+      clearTimeout(timer);
+      target.removeEventListener?.("online", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    target.addEventListener?.("online", done);
+  });
 }

@@ -279,18 +279,47 @@ pub enum SessionOpenError {
     /// The runtime could not open it (its thread is gone, its state is
     /// poisoned).
     Runtime(String),
+    /// Not now: the runtime is reopening the sessions a schema change
+    /// ended a batch at a time (the reconnect pacer). Retrying later
+    /// opens it.
+    Busy(String),
 }
 
 impl std::fmt::Display for SessionOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(error) => write!(f, "{error}"),
-            Self::Runtime(message) => f.write_str(message),
+            Self::Runtime(message) | Self::Busy(message) => f.write_str(message),
         }
     }
 }
 
 impl SessionOpenError {
+    /// What every host tells a client whose session was not opened for now
+    /// ([`Self::Busy`]): not ready, retry later, which a client answers by
+    /// retrying shortly without reporting an outage. `None` for the other
+    /// refusals, which each host reports as it does.
+    pub fn retry_later(&self) -> Option<jazz::wire::WireError> {
+        match self {
+            Self::Busy(message) => Some(jazz::wire::WireError::new(
+                WireErrorCode::NotReady,
+                WireRetry::Later,
+                message.clone(),
+            )),
+            Self::Refused(_) | Self::Runtime(_) => None,
+        }
+    }
+
+    /// What a Durable Object host tells a client whose session was not
+    /// opened: retry later when paced ([`Self::retry_later`]), else not
+    /// ready and never retried (its refusals clear only with a new
+    /// deployment, which the app's reload picks up).
+    pub fn durable_object_refusal(&self) -> jazz::wire::WireError {
+        self.retry_later().unwrap_or_else(|| {
+            jazz::wire::WireError::new(WireErrorCode::NotReady, WireRetry::Never, self.to_string())
+        })
+    }
+
     /// Whether `self` contains `needle` (as its message shows it).
     pub fn contains(&self, needle: &str) -> bool {
         self.to_string().contains(needle)
@@ -355,14 +384,110 @@ struct Owner {
     app: Option<String>,
     /// Whether the account registry the checks beside the account tables
     /// read is installed.
-    #[cfg(feature = "native")]
     registry_installed: bool,
     /// Runs a network chunk store's I/O beside this thread.
     #[cfg(feature = "native")]
     chunk_io: Option<ChunkIoRunner>,
+    /// Paces the reconnects of the sessions a schema change ended.
+    reconnects: ReconnectPacer,
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
+}
+
+/// How many sync sessions open per [`RECONNECT_WINDOW`] while the sessions
+/// a schema change ended reconnect.
+const RECONNECT_BATCH: usize = 16;
+/// See [`RECONNECT_BATCH`].
+const RECONNECT_WINDOW: Duration = Duration::from_millis(100);
+/// How long reconnects are paced after a schema change at the latest,
+/// unless the ended sessions need longer at the pace (see
+/// [`ReconnectPacer`]).
+const RECONNECT_PACING_MAX: Duration = Duration::from_secs(10);
+
+/// A schema change ends every sync session at once, and their clients come
+/// back within one backoff window (about 50-100 ms). Each reopened session
+/// re-runs its queries, cheaply once it resumes, but all of them at once
+/// would hold the store for as long as every session's queries take. So,
+/// once sessions ended, at most [`RECONNECT_BATCH`] sync sessions open per
+/// [`RECONNECT_WINDOW`], for as long as the ended ones take to come back at
+/// that pace, and on while a window still turned someone away (a client's
+/// not-ready backoff has no jitter, so the last ones come back together).
+/// Others are told "not ready, later", which a client answers by retrying
+/// after a short backoff (25 ms doubling to 1 s) without reporting an
+/// outage. Pacing ends at the latest [`RECONNECT_PACING_MAX`] after the
+/// change, or twice as long as the ended sessions take at the pace if
+/// that is longer, however many are still turned away. A trusted backend's
+/// sessions and thin sessions are not paced: a backend serves requests
+/// that wait on it. Authority links and relays are.
+#[derive(Default)]
+struct ReconnectPacer {
+    pacing: Option<Pacing>,
+}
+
+struct Pacing {
+    /// Pacing ends at the first window past this that turned no one away.
+    until: Instant,
+    /// And at this, whatever (see [`RECONNECT_PACING_MAX`]).
+    deadline: Instant,
+    /// The current window's start, how many it opened, and whether it
+    /// turned anyone away.
+    window: Instant,
+    opened: usize,
+    refused: bool,
+}
+
+impl ReconnectPacer {
+    /// `ended` sessions were just ended at `now`.
+    fn start(&mut self, ended: usize, now: Instant) {
+        if ended == 0 {
+            return;
+        }
+        let windows = u32::try_from(ended.div_ceil(RECONNECT_BATCH)).unwrap_or(u32::MAX);
+        let until = now + RECONNECT_WINDOW.saturating_mul(windows);
+        // Long enough for the ended sessions twice over at the pace, and
+        // at least the cap.
+        let deadline = now
+            + RECONNECT_PACING_MAX.max(RECONNECT_WINDOW.saturating_mul(windows.saturating_mul(2)));
+        let until = match &self.pacing {
+            Some(pacing) => until.max(pacing.until),
+            None => until,
+        };
+        self.pacing = Some(Pacing {
+            until: until.min(deadline),
+            deadline,
+            window: now,
+            opened: 0,
+            refused: false,
+        });
+    }
+
+    /// Whether a sync session may open at `now` (and count it if so).
+    fn admit(&mut self, now: Instant) -> bool {
+        let Some(pacing) = &mut self.pacing else {
+            return true;
+        };
+        if now >= pacing.deadline {
+            self.pacing = None;
+            return true;
+        }
+        if now.duration_since(pacing.window) >= RECONNECT_WINDOW {
+            if now >= pacing.until && !pacing.refused {
+                self.pacing = None;
+                return true;
+            }
+            pacing.window = now;
+            pacing.opened = 0;
+            pacing.refused = false;
+        }
+        if pacing.opened < RECONNECT_BATCH {
+            pacing.opened += 1;
+            true
+        } else {
+            pacing.refused = true;
+            false
+        }
+    }
 }
 
 struct OwnerSession {
@@ -1050,6 +1175,19 @@ impl Owner {
 
 type InitialCatalogue = (CatalogueChange, crate::portable::deployment::KeptValues);
 
+/// Make the account registry's tables in `db`'s store, inside the scope the
+/// caller has open (`HostTables::host_sql` nests a savepoint in it).
+async fn open_registry_tables(db: &Db) -> Result<(), jazz::db::Error> {
+    use jazz::host::HostTables;
+    db.host_sql(&mut async |conn: &jazz::storage::Storage| {
+        crate::portable::accounts::open(conn)
+            .await
+            .map_err(|error| format!("open the account registry: {error}"))
+            .map_err(crate::portable::accounts::storage_error)
+    })
+    .await
+}
+
 #[cfg(feature = "native")]
 fn schema_encrypts<'a>(mut table_names: impl Iterator<Item = &'a str>) -> bool {
     table_names.any(|name| name == jazz::tools::deployment::artifact::system_tables::MEMBERS)
@@ -1089,36 +1227,35 @@ impl Owner {
             }
             _ => None,
         };
-        let mut owner =
-            Self::open_on(schema, file, any_stored_catalogue, app, initial, |config| {
-                match &chunk_store {
-                    Some(choice) if choice.network => config
-                        .with_chunk_store(Arc::clone(&choice.store))
-                        .with_host_chunk_io(),
-                    Some(choice) => config.with_chunk_store(Arc::clone(&choice.store)),
-                    None => config,
-                }
-            })?;
+        let mut owner = Self::open_on(
+            schema,
+            file,
+            any_stored_catalogue,
+            app,
+            initial,
+            false,
+            |config| match &chunk_store {
+                Some(choice) if choice.network => config
+                    .with_chunk_store(Arc::clone(&choice.store))
+                    .with_host_chunk_io(),
+                Some(choice) => config.with_chunk_store(Arc::clone(&choice.store)),
+                None => config,
+            },
+        )?;
         owner.chunk_io = chunk_io;
         // The checks beside the E2EE account tables' policies read the
         // account registry the store keeps beside the rows.
         // The registry names the app's founding namespace, parsed as device
         // accounts' ids derive from it (`device_account_founding_app`).
         let installed = match (registry_available, owner.app.as_deref()) {
-            (true, Some(app)) => {
-                let app = crate::portable::accounts::device_account_founding_app(app);
-                owner.db.set_account_registry(Rc::new(
-                    crate::server::account_store::RegistryFounders::new(*app.uuid()),
-                ));
-                true
-            }
+            (true, Some(_)) => owner.install_registry(),
             _ => false,
         };
         // Without a registry an account founded locally that later signs in
         // through an external login would count as founded by the app, so
         // an encrypted app is not served without one.
         owner.registry_installed = installed;
-        if !installed && owner.encrypts() {
+        if owner.registry_missing() {
             return Err(CatalogueApplyError::Rejected(REGISTRY_REQUIRED.to_owned()));
         }
         Ok(owner)
@@ -1130,13 +1267,17 @@ impl Owner {
     /// again. `schema` is current instead when the store has no revision
     /// yet, or (unless `any_stored_catalogue`) none whose catalogue admits
     /// `schema`. `configure` adds the host's chunk store, if any, to the
-    /// store's configuration.
+    /// store's configuration. With `registry_tables`, the account
+    /// registry's tables are made in `initial`'s transaction, for a host
+    /// whose registry lives in this store: the deployment and the registry
+    /// commit together or not at all.
     fn open_on(
         schema: JazzSchema,
         file: StoreFile,
         any_stored_catalogue: bool,
         app: Option<String>,
         initial: Option<InitialCatalogue>,
+        registry_tables: bool,
         configure: impl FnOnce(jazz::db::DbConfig) -> jazz::db::DbConfig,
     ) -> Result<Self, CatalogueApplyError> {
         let rows =
@@ -1171,7 +1312,13 @@ impl Owner {
                 file,
                 change,
                 &kept,
-                async |db| crate::portable::deployment::check_stored_columns(db, &kept).await,
+                async |db| {
+                    crate::portable::deployment::check_stored_columns(db, &kept).await?;
+                    if registry_tables {
+                        open_registry_tables(db).await?;
+                    }
+                    Ok(())
+                },
             )),
             None => block_on(Db::open_file(config, file)),
         }
@@ -1191,17 +1338,43 @@ impl Owner {
             slice: Rc::default(),
             catalogue,
             app,
-            #[cfg(feature = "native")]
             registry_installed: false,
             #[cfg(feature = "native")]
             chunk_io: None,
+            reconnects: ReconnectPacer::default(),
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
         })
     }
 
+    /// Install the account registry the checks beside the E2EE account
+    /// tables' policies read, on the store's own connection
+    /// ([`crate::portable::accounts::RegistryFounders`]). The registry names
+    /// the app's founding namespace, parsed as device accounts' ids derive
+    /// from it (`device_account_founding_app`). False, and nothing
+    /// installed, for a core opened for no app.
+    fn install_registry(&mut self) -> bool {
+        let Some(app) = self.app.as_deref() else {
+            return false;
+        };
+        let app = crate::portable::accounts::device_account_founding_app(app);
+        self.db
+            .set_account_registry(Rc::new(crate::portable::accounts::RegistryFounders::new(
+                *app.uuid(),
+            )));
+        self.registry_installed = true;
+        true
+    }
+
+    /// Whether the app encrypts columns and no account registry is
+    /// installed: such a runtime is not served, since an account founded
+    /// locally that later signs in through an external login would count as
+    /// founded by the app.
+    fn registry_missing(&self) -> bool {
+        !self.registry_installed && self.encrypts()
+    }
+
     /// Whether the app's schema has Jazz's E2EE system tables.
-    #[cfg(feature = "native")]
     fn encrypts(&self) -> bool {
         // The admitted versions, not the owner's schema: a running server
         // keeps its first schema while deployments admit later ones.
@@ -1215,21 +1388,13 @@ impl Owner {
         Ok(())
     }
 
-    /// Apply `change` to the store's catalogue in one transaction, and with
-    /// `supersedes` (a bundle the change publishes new to this store) end
-    /// every session pinned to another bundle (see
-    /// `ServerRuntimeHandle::apply_catalogue`). How many sessions ended,
+    /// Apply `change` to the store's catalogue in one transaction, keeping
+    /// `kept` host-table values in it (see [`Db::apply_catalogue_checked`]),
+    /// and with `supersedes` (a bundle the change publishes new to this
+    /// store) end every session pinned to another bundle (see
+    /// `ServerRuntimeHandle::apply_catalogue`). A change that admits a
+    /// schema version ends every sync session too. How many sessions ended,
     /// which they did even when a later step failed, and the outcome.
-    fn apply_catalogue(
-        &mut self,
-        change: CatalogueChange,
-        supersedes: Option<jazz::catalogue::BundleId>,
-    ) -> (usize, Result<(), CatalogueApplyError>) {
-        self.apply_catalogue_keeping(change, supersedes, &[])
-    }
-
-    /// [`Self::apply_catalogue`], keeping `kept` host-table values in the
-    /// same transaction (see [`Db::apply_catalogue_checked`]).
     fn apply_catalogue_keeping(
         &mut self,
         change: CatalogueChange,
@@ -1237,23 +1402,41 @@ impl Owner {
         kept: &[crate::portable::deployment::KeptValue],
     ) -> (usize, Result<(), CatalogueApplyError>) {
         let mut ended = 0;
+        let admits = !change.admit.is_empty();
         let result = (|| {
             block_on(self.db.apply_catalogue_checked(change, kept, async |db| {
                 crate::portable::deployment::check_stored_columns(db, kept).await
             }))
             .map_err(CatalogueApplyError::from)?;
+            // A new version restates every subscription in place, and a
+            // sync session would ship its whole results again in one tick.
+            // Ended now, before any tick serves that, its client reconnects
+            // and resumes: it is sent only what changed since what it holds.
+            if admits {
+                ended = self.end_sync_sessions(&schema_changed_error());
+                self.reconnects.start(ended, Instant::now());
+                if ended > 0 {
+                    tracing::info!(
+                        ended,
+                        "new schema version: sync sessions reconnect and resume"
+                    );
+                }
+            }
             if let Some(published) = supersedes {
-                ended = self.end_pinned_sessions(
+                // Sync sessions ended above already: what is left pinned
+                // to another bundle is thin.
+                let pinned = self.end_pinned_sessions(
                     &|bundle| *bundle != published,
                     &superseded_error(&published),
                 );
-                if ended > 0 {
+                if pinned > 0 {
                     tracing::info!(
                         bundle = %published,
-                        ended,
+                        ended = pinned,
                         "new permissions bundle: sessions pinned to others reconnect"
                     );
                 }
+                ended += pinned;
             }
             #[cfg(all(test, feature = "native"))]
             if std::mem::take(&mut self.fail_next_reload) {
@@ -1337,6 +1520,21 @@ impl Owner {
         self.thin.clear();
     }
 
+    /// Whether a new sync session may open now ([`ReconnectPacer`]): a
+    /// host asks before it opens one for a connection, not for a socket it
+    /// restores.
+    /// `paced` is false for a trusted backend's session (see
+    /// [`ReconnectPacer`]).
+    fn paced(&mut self, paced: bool) -> Result<(), SessionOpenError> {
+        if !paced || self.reconnects.admit(Instant::now()) {
+            Ok(())
+        } else {
+            Err(SessionOpenError::Busy(
+                "reopening sessions after a schema change; retry shortly".to_owned(),
+            ))
+        }
+    }
+
     fn open_session(
         &mut self,
         session: ServerSession,
@@ -1345,7 +1543,7 @@ impl Owner {
         bundle: Option<jazz::catalogue::BundleId>,
         output: tokio_mpsc::UnboundedSender<Outbound>,
         egress: Arc<Egress>,
-    ) -> Result<(), jazz::db::Error> {
+    ) -> Result<(), SessionOpenError> {
         let claims = (identity != AuthorSubject::SYSTEM).then(|| {
             block_on(self.db.set_identity_claims(identity, claims.clone()));
             claims
@@ -1360,7 +1558,8 @@ impl Owner {
             identity,
             claims,
             bundle,
-        ))?;
+        ))
+        .map_err(SessionOpenError::Refused)?;
         self.sessions.insert(
             session,
             OwnerSession {
@@ -1442,6 +1641,17 @@ impl Owner {
         }
         ended += self.end_pinned_thin_sessions(ends, error);
         ended
+    }
+
+    /// End every sync session (not thin ones, which hold no replica to
+    /// resume from), telling each `error` first. How many ended.
+    fn end_sync_sessions(&mut self, error: &jazz::wire::WireError) -> usize {
+        let ending: Vec<ServerSession> = self.sessions.keys().copied().collect();
+        for &id in &ending {
+            let _ = self.sessions[&id].output.send((Err(error.clone()), 0));
+            self.close_session(id);
+        }
+        ending.len()
     }
 
     fn close_session(&mut self, session: ServerSession) {
@@ -1619,6 +1829,17 @@ impl Owner {
     }
 }
 
+/// What a sync session is told when a new schema version is admitted:
+/// reconnect later, as for new permissions. The client resumes, so it is
+/// sent only what changed rather than every result again.
+fn schema_changed_error() -> jazz::wire::WireError {
+    jazz::wire::WireError::new(
+        WireErrorCode::NotReady,
+        WireRetry::Later,
+        "schema changed: a new schema version was published; reconnect and resume",
+    )
+}
+
 /// What a session pinned to a bundle other than `published` is told when it
 /// ends: reconnect later. `NotReady` with `Later` is the close every client
 /// already answers by reconnecting with backoff, so new permissions need no
@@ -1638,6 +1859,79 @@ fn superseded_error(published: &jazz::catalogue::BundleId) -> jazz::wire::WireEr
 mod tests {
     use super::*;
     use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchema};
+
+    /// After `ended` sessions end, a batch opens per window for as long as
+    /// they take at that pace, and on while a window still turns someone
+    /// away; then nothing is paced.
+    #[test]
+    fn the_reconnect_pacer_opens_a_batch_per_window_for_a_while() {
+        let start = Instant::now();
+        let at = |windows: u32| start + RECONNECT_WINDOW * windows;
+        let mut pacer = ReconnectPacer::default();
+        assert!(
+            pacer.admit(start),
+            "nothing is paced before a schema change"
+        );
+        // 40 sessions are 3 windows at the pace.
+        pacer.start(40, start);
+        let opened = (0..40).filter(|_| pacer.admit(start)).count();
+        assert_eq!(opened, RECONNECT_BATCH, "one batch per window");
+        let opened = (0..40).filter(|_| pacer.admit(at(1))).count();
+        assert_eq!(opened, RECONNECT_BATCH, "the next window opens another");
+        assert!(
+            pacer.admit(at(3)),
+            "past the pace, a window that turned someone away goes on"
+        );
+        let opened = (0..40).filter(|_| pacer.admit(at(3))).count();
+        assert_eq!(opened, RECONNECT_BATCH - 1);
+        // That window turned some away too: the next is paced as well.
+        assert_eq!(
+            (0..40).filter(|_| pacer.admit(at(4))).count(),
+            RECONNECT_BATCH
+        );
+        // The one after opens what came; one that turns no one away ends it.
+        let mut quiet = ReconnectPacer::default();
+        quiet.start(16, start);
+        assert!(quiet.admit(start));
+        assert!(
+            (0..40).all(|_| quiet.admit(at(1))),
+            "a quiet window past the pace ends it"
+        );
+        quiet.start(0, at(2));
+        assert!(quiet.admit(at(2)), "ending no session paces nothing");
+        // A steady trickle turned away keeps it on, but not past the cap.
+        let mut busy = ReconnectPacer::default();
+        busy.start(16, start);
+        let mut now = start;
+        while now < start + RECONNECT_PACING_MAX {
+            (0..=RECONNECT_BATCH).for_each(|_| {
+                busy.admit(now);
+            });
+            now += RECONNECT_WINDOW;
+        }
+        assert!((0..40).all(|_| busy.admit(now)), "pacing ends at its cap");
+        // More sessions than the cap paces: twice as long as they take.
+        let mut many = ReconnectPacer::default();
+        many.start(RECONNECT_BATCH * 200, start);
+        let late = start + RECONNECT_PACING_MAX + RECONNECT_WINDOW;
+        let opened = (0..40).filter(|_| many.admit(late)).count();
+        assert_eq!(opened, RECONNECT_BATCH, "still paced past the cap");
+    }
+
+    /// A paced session open tells the client to retry later on every host:
+    /// a Durable Object host's other refusals stay final, but a paced one
+    /// must not stop the client's link for good.
+    #[test]
+    fn a_paced_session_open_retries_later_on_every_host() {
+        let busy = SessionOpenError::Busy("paced".to_owned());
+        for error in [busy.retry_later().unwrap(), busy.durable_object_refusal()] {
+            assert_eq!(error.code, WireErrorCode::NotReady);
+            assert_eq!(error.retry, WireRetry::Later);
+        }
+        let refused = SessionOpenError::Runtime("gone".to_owned());
+        assert_eq!(refused.retry_later(), None);
+        assert_eq!(refused.durable_object_refusal().retry, WireRetry::Never);
+    }
 
     #[test]
     fn only_server_side_failures_ask_the_client_to_reconnect() {

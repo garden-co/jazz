@@ -9,6 +9,8 @@ import {
   accountToken,
   delegatedAccountClaims,
   deviceAccountSecretReader,
+  localFirstFoundingOf,
+  encryptionAppIdOf,
   AccountAuthError,
   onAccountInvalidated,
 } from "./enrollment.js";
@@ -33,7 +35,13 @@ import { isRenewableAuthFailure } from "../runtime/auth-state.js";
 /** Public clients always select an enrolled account, never an unverified principal. */
 export type AccountDbConfig = Omit<
   DbConfig,
-  "secret" | "jwtToken" | "cookieSession" | "adminSecret" | "accountId" | "accountRegistryAuthority"
+  | "secret"
+  | "jwtToken"
+  | "cookieSession"
+  | "adminSecret"
+  | "accountId"
+  | "accountRegistryAuthority"
+  | "localFirstFounding"
 > & {
   account: AccountHandle;
 };
@@ -59,6 +67,7 @@ function accountContextScope(config: AccountDbConfig): string {
     "adminSecret",
     "accountId",
     "accountRegistryAuthority",
+    "localFirstFounding",
   ]) {
     if (Object.hasOwn(config, key)) throw new AccountAuthError("account_handle_required");
   }
@@ -108,16 +117,23 @@ export async function resolveAccountRuntimeConfig(config: AccountDbConfig): Prom
       },
       accountId: account.id,
       accountRegistryAuthority: registry,
+      // Its encryption domain: the app id the backend named. It states no
+      // founding (it sends no token of its own).
+      ...(encryptionAppIdOf(account) !== undefined
+        ? { localFirstFounding: encryptionAppIdOf(account) }
+        : {}),
     };
     admitAccountConfig(delegated, account);
     return delegated;
   }
   const jwtToken = await accountToken(account, registry);
+  const founding = localFirstFoundingOf(account);
   const resolved: DbConfig = {
     ...runtimeConfig,
     jwtToken,
     accountId: account.id,
     accountRegistryAuthority: registry,
+    ...(founding !== undefined ? { localFirstFounding: founding } : {}),
   };
   if (account.identity.issuer === "urn:jazz:local-first") {
     setTrustedReservedSession(
@@ -171,6 +187,13 @@ export async function createAccountDbWithRuntimeSource(
     const opening = lease;
     lease = undefined;
     db = await createDbWithRuntimeSource(resolved, runtimeSource, opening);
+    // Its proof for the backend's routes, for the app id it was founded under.
+    if (resolved.localFirstFounding && account.identity.issuer === "urn:jazz:local-first")
+      await db
+        .renewFoundingProof(account)
+        .catch((error) =>
+          console.warn("jazz: couldn't mint the device account's proof for its backend", error),
+        );
     // An encrypted app starts verifying its account at open, not at its first query.
     if (resolved.encryption) db.openClientFor(resolveSchemaSource(resolved.encryption.app));
     if (invalidated) {

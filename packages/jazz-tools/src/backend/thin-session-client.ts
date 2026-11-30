@@ -51,6 +51,8 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
   const parsed = JSON.parse(new TextDecoder().decode(options.prelude)) as {
     peer_identity?: string;
     auth?: Record<string, unknown>;
+    /** The founding this backend vouched for (`admitPrelude`). */
+    local_first_founding?: unknown;
   };
   const author = options.trusted ? SYSTEM_AUTHOR : parsed.peer_identity;
   if (!author) throw new Error("a thin session's prelude names its peer identity");
@@ -72,7 +74,13 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
       keyless: options.keyless,
       ...(options.trusted
         ? { backendMode: true, readAuthorizationHost: "trusted-serving" as const }
-        : { selfSignedClientProof: guestProof(parsed.auth?.jwt_token, author) }),
+        : {
+            selfSignedClientProof: guestProof(
+              parsed.auth?.jwt_token,
+              author,
+              parsed.local_first_founding,
+            ),
+          }),
     },
   );
   const client = JazzClient.connectWithRuntime(
@@ -103,10 +111,21 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
  * guest signed lets a client act as a local-first identity. The core checks
  * the token again on the link.
  */
-function guestProof(token: unknown, author: string): NativeSelfSignedClientProof | undefined {
+/** @internal Exported for tests. */
+export function guestProof(
+  token: unknown,
+  author: string,
+  founding: unknown,
+): NativeSelfSignedClientProof | undefined {
   if (typeof token !== "string") return undefined;
   const audience = parseJwtPayload(token)?.aud;
   const appId = Array.isArray(audience) ? audience[0] : audience;
   if (typeof appId !== "string") return undefined;
-  return { token, appId, claimedAuthor: author };
+  // Founded under the app id its backend vouched for (an endpoint proof).
+  return {
+    token,
+    appId,
+    claimedAuthor: author,
+    ...(typeof founding === "string" ? { founding } : {}),
+  };
 }

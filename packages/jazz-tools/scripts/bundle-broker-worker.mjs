@@ -68,10 +68,11 @@ function assertOutputMayBePublished(outputDir) {
 
 /**
  * Instantiate each build's glue (as esbuild embeds it) against the binary
- * that ships beside it, before either is published.
+ * that ships beside it, before either is published. `modules` may hold each
+ * build's already compiled binary, by position, so it is not compiled again.
  */
-export async function assertWorkerWasmBuildsInstantiate(builds = workerWasmBuilds) {
-  for (const wasmBuild of builds) {
+export async function assertWorkerWasmBuildsInstantiate(builds = workerWasmBuilds, modules = []) {
+  for (const [index, wasmBuild] of builds.entries()) {
     const glue = await build({
       entryPoints: [resolve(wasmBuild.dir, wasmBuild.glue)],
       bundle: true,
@@ -83,7 +84,7 @@ export async function assertWorkerWasmBuildsInstantiate(builds = workerWasmBuild
     });
     try {
       await assertWasmGlueInstantiates(
-        await readFile(resolve(wasmBuild.dir, wasmBuild.wasm)),
+        modules[index] ?? (await readFile(resolve(wasmBuild.dir, wasmBuild.wasm))),
         glue.outputFiles[0].text,
       );
     } catch (error) {
@@ -102,7 +103,8 @@ export async function bundleBrokerWorker(outputDir = canonicalOutputDir, entryPo
   const stagedWorker = resolve(staging, "jazz-broker-worker.js");
   const outfile = resolve(outputDir, "jazz-broker-worker.js");
   try {
-    await build({
+    const bundle = await build({
+      write: false,
       entryPoints: [entryPoint],
       outfile: stagedWorker,
       // Correctness consumers pin both wasm-bindgen glue and the binary.  A
@@ -125,7 +127,17 @@ export async function bundleBrokerWorker(outputDir = canonicalOutputDir, entryPo
     // asset. Refuse to publish a worker whose embedded wasm-bindgen glue cannot
     // instantiate the binary it is built alongside: the browser otherwise reports
     // an opaque missing-import error only after the SharedWorker has started.
-    await assertWorkerWasmBuildsInstantiate();
+    // Stage each binary first and compile the staged copy once: the checks
+    // below run against exactly the bytes that are published.
+    for (const { dir, wasm } of workerWasmBuilds)
+      await copyFile(resolve(dir, wasm), resolve(staging, wasm));
+    const wasmModules = await Promise.all(
+      workerWasmBuilds.map(async ({ wasm }) =>
+        WebAssembly.compile(await readFile(resolve(staging, wasm))),
+      ),
+    );
+    await assertWorkerWasmBuildsInstantiate(workerWasmBuilds, wasmModules);
+    const workerSource = bundle.outputFiles[0].text;
 
     // Bundlers that start the worker from its URL (Next.js/Turbopack copies
     // it into `media/` byte for byte) ship exactly this file, so it has to be
@@ -133,20 +145,15 @@ export async function bundleBrokerWorker(outputDir = canonicalOutputDir, entryPo
     // Minified after the check above, which evaluates wasm-bindgen's glue by
     // its generated names. No code splitting: the bundlers that copy the file
     // would not emit its chunks.
-    const minified = await transform(await readFile(stagedWorker, "utf8"), {
+    const minified = await transform(workerSource, {
       format: "esm",
       target: "es2022",
       legalComments: "none",
       minify: true,
     });
-    // Each embedded glue serves exactly one of the binaries copied below.
+    // Each embedded glue serves exactly one of the binaries staged above.
     assertWasmGluePairs(
-      await Promise.all(
-        workerWasmBuilds.map(async ({ label, dir, wasm }) => ({
-          label,
-          bytes: await readFile(resolve(dir, wasm)),
-        })),
-      ),
+      workerWasmBuilds.map(({ label }, index) => ({ label, bytes: wasmModules[index] })),
       minified.code,
     );
     await writeFile(stagedWorker, minified.code);
@@ -158,8 +165,6 @@ export async function bundleBrokerWorker(outputDir = canonicalOutputDir, entryPo
     // one complete, package-owned worker artifact; applications do not need to
     // copy Jazz assets into their own public directory. A worker fetches only
     // the binary of the build its realm loads.
-    for (const { dir, wasm } of workerWasmBuilds)
-      await copyFile(resolve(dir, wasm), resolve(staging, wasm));
     await rename(stagedWorker, outfile);
     for (const { wasm } of workerWasmBuilds)
       await rename(resolve(staging, wasm), resolve(outputDir, wasm));

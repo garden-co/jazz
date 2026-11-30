@@ -32,6 +32,26 @@ pub(super) async fn admit_backend(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What this core supports that the app's backend needs to know before it
+/// relies on it, asked with the backend secret. An older core answers 404,
+/// which a backend reads as none of these:
+///
+/// - `localFirstFounding`: a browser's device account, whose proof is signed
+///   for the endpoint, founds under this app's id when the backend states
+///   that id as the prelude's `local_first_founding`.
+pub(super) async fn backend_features(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Failure> {
+    crate::middleware::auth::validate_backend_secret(
+        headers
+            .get("x-jazz-backend-secret")
+            .and_then(|value| value.to_str().ok()),
+        &state.auth_config,
+    )?;
+    Ok(Json(crate::portable::admission::backend_features()))
+}
+
 /// The app's backend, vouching for the identities it names: its admin
 /// secret, or the backend secret a backend client holds (a backend client may
 /// already act as any user on its sockets, so naming the user's account here
@@ -102,26 +122,18 @@ pub(super) async fn login_or_register_for_admin(
     Ok(response(request.identity, assignment))
 }
 
-/// The rule that an encrypting app serves only device accounts founded
-/// in its own namespace (E2EE protocol R5, R6): the registry keeps no record
-/// of which namespace founded an account, so an account founded for another
-/// audience could not be told from the app's own, and no account record is
-/// accepted for it. Founding one is refused at the first point the server
-/// sees it, here, and the registry view refuses its records
-/// (`founded_for_another_audience`) for any that exist already.
+/// [`crate::portable::accounts::refuse_foreign_founding`] for this server:
+/// whether the runtime's app encrypts is asked only for a foreign namespace.
 async fn refuse_foreign_founding(state: &ServerState, app: uuid::Uuid) -> Result<(), &'static str> {
-    if app == *state.app_id.uuid() {
-        return Ok(());
-    }
-    let encrypts = match state.runtime() {
-        Some(runtime) => runtime.encrypts().await.unwrap_or(true),
-        None => false,
-    };
-    if encrypts {
-        Err("an app that encrypts columns serves device accounts founded for its own app id only")
+    let encrypts = if app == *state.app_id.uuid() {
+        false
     } else {
-        Ok(())
-    }
+        match state.runtime() {
+            Some(runtime) => accounts::encrypts_or_unknown(runtime.encrypts().await),
+            None => false,
+        }
+    };
+    crate::portable::accounts::refuse_foreign_founding(*state.app_id.uuid(), app, || encrypts)
 }
 
 /// The app's backend vouches for a local-first guest
@@ -381,8 +393,9 @@ pub(super) async fn resolve_assignment(
 
 /// Offline local founding becomes durable on the first authenticated
 /// connection: what [`crate::portable::guest::founding_command`] runs for a
-/// local-first guest, in the namespace of the audience its proof was
-/// verified against (see
+/// local-first guest, in the app id its backend states it was founded under
+/// ([`crate::middleware::auth::DEVICE_ACCOUNT_FOUNDING_HEADER`]), or else
+/// the namespace of the audience its proof was verified against (see
 /// [`crate::middleware::auth::DEVICE_ACCOUNT_AUDIENCE_HEADER`]).
 pub(in crate::server) async fn admit_local_founder(
     state: &ServerState,
@@ -394,12 +407,18 @@ pub(in crate::server) async fn admit_local_founder(
         state.app_id,
         &state.auth_config,
     )?;
-    let Some(command) = crate::portable::guest::founding_command(principal, &audience) else {
+    let founding = crate::middleware::auth::device_account_founding(
+        headers,
+        &audience,
+        state.app_id,
+        &state.auth_config,
+    )?;
+    let Some(command) = crate::portable::guest::founding_command(principal, &founding) else {
         return Ok(());
     };
     refuse_foreign_founding(
         state,
-        *crate::portable::accounts::device_account_founding_app(&audience).uuid(),
+        *crate::portable::accounts::device_account_founding_app(&founding).uuid(),
     )
     .await?;
     if let Some(registry) = &state.accounts {
@@ -419,6 +438,40 @@ fn response(identity: Principal, assignment: Assignment) -> Json<AccountResponse
 mod tests {
     use super::*;
     use crate::server::testing::JazzServer;
+
+    /// A backend asks its core what it supports before it relies on it: on
+    /// the backend secret only. (An older core has no such route: 404.)
+    #[tokio::test]
+    async fn backend_features_name_local_first_founding_to_the_backend_only() {
+        let core = JazzServer::start().await.expect("start test server");
+        let client = reqwest::Client::new();
+        let url = format!(
+            "{}/apps/{}/backend/features",
+            core.base_url(),
+            core.app_id()
+        );
+        let answer = client
+            .get(&url)
+            .header("x-jazz-backend-secret", JazzServer::BACKEND_SECRET)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(
+            answer.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({ "localFirstFounding": true })
+        );
+        for refused in [
+            client.get(&url),
+            client.get(&url).header("x-jazz-backend-secret", "wrong"),
+        ] {
+            assert_eq!(
+                refused.send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        core.shutdown().await;
+    }
 
     /// Concurrent first-device requests and a lost-response retry must resolve
     /// one immutable assignment at Core.
