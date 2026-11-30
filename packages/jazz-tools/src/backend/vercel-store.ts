@@ -30,7 +30,9 @@ import type {
 } from "../runtime/native-runtime/websocket.js";
 import { backendNative } from "./backend-native.js";
 import {
+  FENCE_FILE,
   HandoverAborted,
+  MOVED_FILE,
   clearStaleFence,
   handOver,
   handoverGuardScript,
@@ -1590,62 +1592,75 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       await refuseForeignPin(sbx);
       let base = sbx.domain(VERCEL_CORE_PORT);
       let ok = await healthy(base, 300, healthFails);
-      if (!ok) {
-        steps.add("started its server");
-        await startServer(sbx);
-      }
-      /** Since when this session's core has listened while the router said it doesn't. */
-      let unroutedSince: number | undefined;
       /**
-       * A handover is cutting over in this Sandbox: its core is down on
-       * purpose. Until it answers again, or the base names another Sandbox,
-       * this wake only looks (about two API calls a second), and settles a
-       * fence the handover left behind at most every `FENCE_CHECK_MS`.
+       * A handover is cutting over in this Sandbox, or moved its core away:
+       * its core is down on purpose, and no start may run here. Until the
+       * core answers again, or the base names another Sandbox, this wake
+       * only looks (about two API calls a second), and settles a fence the
+       * handover left behind at most every `FENCE_CHECK_MS`.
        */
       let cuttingOver = false;
       let fenceCheckedAt = -Infinity;
+      if (!ok) {
+        const held = await Promise.all(
+          [MOVED_FILE, FENCE_FILE].map((path) =>
+            sbx!.readFileToBuffer({ path }).then(
+              (file) => file !== null,
+              () => false,
+            ),
+          ),
+        );
+        if (held.some(Boolean)) {
+          cuttingOver = true;
+          steps.add("found it handed over");
+        } else {
+          steps.add("started its server");
+          await startServer(sbx);
+        }
+      }
+      /** Since when this session's core has listened while the router said it doesn't. */
+      let unroutedSince: number | undefined;
       while (!ok && sbx && performance.now() < deadline) {
         const fails: Record<string, number> = {};
         ok = await healthy(base, cuttingOver ? 1_000 : 5_000, fails);
         for (const [why, n] of Object.entries(fails))
           healthFails[why] = (healthFails[why] ?? 0) + n;
         if (ok) break;
+        // Before anything else touches this Sandbox: is it still the one
+        // that serves the core? A handover may have moved it, and any
+        // command or file read resumes a Sandbox that stopped meanwhile.
+        const before = name;
+        await resolveLive().catch(() => true);
+        if (name !== before) {
+          steps.add(`followed its handover to ${name}`);
+          sbx = null;
+          break;
+        }
+        sbx = await getRunning();
+        if (!sbx) break;
+        base = sbx.domain(VERCEL_CORE_PORT);
         const failure = cuttingOver ? undefined : await startError(sbx);
-        if (failure?.handingOver) cuttingOver = true;
-        if (failure?.moved || cuttingOver) {
-          // A handover moved this core, or is cutting over: follow it once it
-          // committed.
-          const before = name;
-          await resolveLive().catch(() => true);
-          if (name !== before) {
-            steps.add(`followed its handover to ${name}`);
-            sbx = null;
-            break;
-          }
-          if (cuttingOver && performance.now() - fenceCheckedAt >= FENCE_CHECK_MS) {
+        if (failure?.handingOver || failure?.moved) cuttingOver = true;
+        if (cuttingOver) {
+          if (performance.now() - fenceCheckedAt >= FENCE_CHECK_MS) {
             fenceCheckedAt = performance.now();
             // A fence whose handover can no longer commit: settle it by the
             // base's tags (see `clearStaleFence`).
             const settled = await clearStaleFence(sbx, name, lookupLive).catch(() => "unknown");
             if (settled === "moved") {
               steps.add("found a handover that committed but never retired its source");
-              const now = await lookupLive().catch(() => name);
-              name = now;
+              name = await lookupLive().catch(() => name);
               sbx = null;
               break;
             }
             if (settled === "unfenced" || settled === "none") {
+              // No handover holds it (any more): back to an ordinary wake.
               if (settled === "unfenced") steps.add("cleared a handover's stale fence");
               cuttingOver = false;
               await startServer(sbx);
-              continue;
             }
           }
-          if (cuttingOver) {
-            sbx = await getRunning();
-            if (sbx) base = sbx.domain(VERCEL_CORE_PORT);
-            continue;
-          }
+          continue;
         }
         if (failure?.permanent) await giveUp(sbx, failure.why);
         if (failure) lastTransient = failure.why;

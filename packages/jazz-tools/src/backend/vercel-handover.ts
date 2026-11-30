@@ -314,6 +314,25 @@ export async function handOver(params: HandoverParams): Promise<string> {
     }
   };
 
+  /**
+   * Delete a Drive once its Sandbox let go of it: a Sandbox's stop or
+   * delete detaches its Drive a little later, and until then Vercel refuses
+   * (409).
+   */
+  const deleteDrive = async (drive: string) => {
+    for (let i = 0; ; i++) {
+      const handle = await sdk.Drive.get({ name: drive, ...creds }).catch(() => null);
+      if (!handle?.delete) return;
+      const refused = await handle.delete().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      if (refused === undefined) return;
+      if (i >= 30 || !/409|attached/i.test(String(refused))) throw refused;
+      await sleep(2_000);
+    }
+  };
+
   /** Undo everything before the commit; the source serves on. */
   const abort = async (why: string): Promise<never> => {
     const problems: string[] = [];
@@ -343,10 +362,9 @@ export async function handOver(params: HandoverParams): Promise<string> {
       await successor
         .delete?.()
         .catch((error) => problems.push(`deleting ${successorName}: ${String(error)}`));
-      const drive = await sdk.Drive.get({ name: successorDrive, ...creds }).catch(() => null);
-      await drive
-        ?.delete?.()
-        .catch((error) => problems.push(`deleting Drive ${successorDrive}: ${String(error)}`));
+      await deleteDrive(successorDrive).catch((error) =>
+        problems.push(`deleting Drive ${successorDrive}: ${String(error)}`),
+      );
     }
     enter("aborted", why);
     const message = `vercel(): handing core ${base} over from ${sourceName} to ${successorName} aborted: ${why}`;
@@ -365,9 +383,9 @@ export async function handOver(params: HandoverParams): Promise<string> {
       // base names another), so it holds nothing anyone uses.
       await existing.stop().catch(() => {});
       await existing.delete?.();
-      const drive = await sdk.Drive.get({ name: successorDrive, ...creds }).catch(() => null);
-      await drive?.delete?.();
     }
+    // A Drive left without its Sandbox, too (a delete that came too early).
+    await deleteDrive(successorDrive);
     await sdk.Drive.getOrCreate({
       name: successorDrive,
       region: params.region,
@@ -568,10 +586,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
     // must find a Sandbox that says it moved, not none (which would create one).
     if (sourceName !== base) {
       await source.delete?.();
-      const drive = await sdk.Drive.get({ name: params.driveName(sourceName), ...creds }).catch(
-        () => null,
-      );
-      await drive?.delete?.();
+      await deleteDrive(params.driveName(sourceName));
     }
     enter("retired", sourceName);
   } catch (error) {

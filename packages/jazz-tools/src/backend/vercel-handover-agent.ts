@@ -259,7 +259,8 @@ function receive(dataDir, port) {
     fsyncPath(live);
     fsyncPath(dataDir);
     st.state = "verified";
-    save();
+    // Nothing is left to stage; the state stays in memory for /status.
+    fs.rmSync(staging, { recursive: true, force: true });
     log("verified: " + st.mainBytes + " bytes of database, " + st.wal.frames + " WAL frames");
   }
 
