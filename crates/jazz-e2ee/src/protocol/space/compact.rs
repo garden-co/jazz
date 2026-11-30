@@ -128,14 +128,26 @@ pub enum NarrowCompaction {
     Further(FurtherRead),
 }
 
+#[cfg(feature = "conformance")]
+std::thread_local! {
+    static LINK_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes the number of successor comparisons made on this thread by compaction.
+#[cfg(feature = "conformance")]
+#[doc(hidden)]
+pub fn take_compaction_link_comparisons() -> usize {
+    LINK_COMPARISONS.replace(0)
+}
+
 /// The versions after `depth` whose envelopes can stand in for a delivery
 /// of `depth`: from `depth + 1` up, while each successor is ordinary and
 /// its key is held. Empty, with the reason, when nothing can.
-fn ordinary_run(
-    chain: &SpaceChain,
-    keys: &SpaceKeys,
+fn ordinary_run<'a>(
+    chain: &'a SpaceChain,
+    keys: &'a SpaceKeys,
     depth: usize,
-) -> ProtocolResult<Result<Vec<usize>, KeptVersion>> {
+) -> ProtocolResult<Result<impl Iterator<Item = usize> + 'a, KeptVersion>> {
     let current = chain.current_depth()?;
     if depth > current {
         return Err(ProtocolError::InvalidRecord("depth beyond the chain"));
@@ -146,29 +158,30 @@ fn ordinary_run(
     if chain.skipped().contains(&depth) {
         return Ok(Err(KeptVersion::Skipped));
     }
-    let mut run = Vec::new();
-    for above in depth + 1..=current {
+    let link = move |above: usize| {
         let version = &chain.versions[above];
         let successor = &version
             .successor
             .as_ref()
             .expect("every version after the root has a successor")
             .row;
+        #[cfg(feature = "conformance")]
+        LINK_COMPARISONS.set(LINK_COMPARISONS.get() + 1);
         if successor.history_epoch_id != chain.versions[above - 1].epoch_id {
-            break;
+            return Err(KeptVersion::RecoveryFollowed);
         }
         if !keys.holds(&version.epoch_id) {
-            if run.is_empty() {
-                return Ok(Err(KeptVersion::LinkNotVerified));
-            }
-            break;
+            return Err(KeptVersion::LinkNotVerified);
         }
-        run.push(above);
+        Ok(())
+    };
+    let first = depth + 1;
+    if let Err(reason) = link(first) {
+        return Ok(Err(reason));
     }
-    if run.is_empty() {
-        return Ok(Err(KeptVersion::RecoveryFollowed));
-    }
-    Ok(Ok(run))
+    Ok(Ok(std::iter::once(first).chain(
+        (first + 1..=current).take_while(move |at| link(*at).is_ok()),
+    )))
 }
 
 /// The epochs a compaction of the version at `depth` reads the deliveries
@@ -215,8 +228,7 @@ fn epochs_up_to(
     );
     if let Ok(run) = ordinary_run(chain, keys, depth)? {
         epochs.extend(
-            run.into_iter()
-                .take(limit)
+            run.take(limit)
                 .map(|at| chain.versions[at].epoch_id.clone()),
         );
     }
@@ -249,7 +261,7 @@ pub fn compactable(
     keys: &SpaceKeys,
     depth: usize,
 ) -> ProtocolResult<VersionCompaction> {
-    match decide(chain, ledger, &[], accounts, keys, depth, true)? {
+    match decide(chain, ledger, &[], accounts, keys, depth, ReadRun::Whole)? {
         NarrowCompaction::Decided(found) => Ok(found),
         NarrowCompaction::Further(_) => Err(ProtocolError::InconsistentEvidence),
     }
@@ -278,11 +290,32 @@ pub fn compactable_narrow(
     keys: &SpaceKeys,
     depth: usize,
 ) -> ProtocolResult<NarrowCompaction> {
-    decide(chain, first, further, accounts, keys, depth, false)
+    if further.is_empty() {
+        let first_only = decide(chain, first, further, accounts, keys, depth, ReadRun::First)?;
+        if matches!(&first_only, NarrowCompaction::Decided(found) if found.waiting.is_empty()) {
+            return Ok(first_only);
+        }
+    }
+    decide(
+        chain,
+        first,
+        further,
+        accounts,
+        keys,
+        depth,
+        ReadRun::Narrow,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadRun {
+    First,
+    Narrow,
+    Whole,
 }
 
 /// The rule over `ledger`, which covers the version and the run's first
-/// version for every recipient (`whole_run`: every version of the run),
+/// version for every recipient (every version for a whole-run read),
 /// and over `further`, each the rest of the run for one account.
 fn decide(
     chain: &SpaceChain,
@@ -291,7 +324,7 @@ fn decide(
     accounts: &AccountDirectory<'_>,
     keys: &SpaceKeys,
     depth: usize,
-    whole_run: bool,
+    coverage: ReadRun,
 ) -> ProtocolResult<NarrowCompaction> {
     chain.check_read(ledger, Some(accounts))?;
     keys.check_chain(chain)?;
@@ -303,7 +336,13 @@ fn decide(
         .ok_or(ProtocolError::InvalidRecord("depth beyond the chain"))?
         .epoch_id;
     let run = match ordinary_run(chain, keys, depth)? {
-        Ok(run) => run,
+        Ok(run) => run
+            .take(if coverage == ReadRun::First {
+                1
+            } else {
+                usize::MAX
+            })
+            .collect::<Vec<_>>(),
         Err(reason) => {
             return Ok(NarrowCompaction::Decided(VersionCompaction::kept(
                 epoch_id, reason,
@@ -327,7 +366,7 @@ fn decide(
     let mut whole = true;
     for (index, at) in run.iter().enumerate() {
         let version = &chain.versions[*at].epoch_id;
-        if index == 0 || whole_run {
+        if index == 0 || coverage == ReadRun::Whole {
             ledger.require_epoch(version)?;
         } else if ledger.require_epoch(version).is_err() {
             whole = false;

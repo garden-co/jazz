@@ -35,7 +35,7 @@ use crate::error::ClientError;
 use crate::hooks::code;
 use crate::state::{Missing, Report, SettleBackoff, Shared, db_address};
 
-pub use compact::Compaction;
+pub use compact::{Compaction, SkippedRecipient};
 pub use delivery::MEMBER_LIMIT;
 use delivery::Rotation;
 pub use watch::{SpaceWatch, account_watch_queries, watch_queries};

@@ -1106,9 +1106,12 @@ impl Encryption {
         // A space's row is a local catalogue lookup: it never waits for the
         // loop's work.
         let _turn = match op {
-            "keysDeliver" | "retryWrite" | "prepareSpace" | "retryWithCurrentKey" | "spaceRow" => {
-                None
-            }
+            "keysDeliver"
+            | "keysCompact"
+            | "retryWrite"
+            | "prepareSpace"
+            | "retryWithCurrentKey"
+            | "spaceRow" => None,
             _ => Some(self.gate.enter().await),
         };
         let (client, db) = (&self.client, &*self.db);
@@ -1363,8 +1366,28 @@ impl Encryption {
             }
             "keysCompact" => {
                 let space = self.space_address(&text("table")?, &text("id")?).await?;
-                let done = client.compact(db, &space).await.map_err(describe)?;
-                json!({ "deleted": done.deleted, "complete": done.complete })
+                let done = client
+                    .compact_in_turns(db, &space, async |batch| {
+                        if batch > 0 {
+                            // The previous transaction has ended. Let queued reads,
+                            // deliveries and rotations take the gate on this drive.
+                            (self.wake)();
+                            yield_now().await;
+                        }
+                        self.gate.enter().await
+                    })
+                    .await
+                    .map_err(describe)?;
+                let skipped: Vec<_> = done
+                    .skipped
+                    .into_iter()
+                    .map(|recipient| {
+                        json!({
+                            "accountId": recipient.account_id, "reason": recipient.reason,
+                        })
+                    })
+                    .collect();
+                json!({ "deleted": done.deleted, "complete": done.complete, "skipped": skipped })
             }
             other => return Err(format!("unknown encryption operation `{other}`")),
         })
@@ -2021,6 +2044,9 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         }
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
+        }
+        Report::CompactionSkipped { space: at, reason } => {
+            json!({ "type": "compaction-skipped", "space": space(at), "reason": reason })
         }
         Report::CompactionFailed { space: at, reason } => {
             json!({ "type": "compaction-failed", "space": space(at), "reason": reason })
@@ -2964,6 +2990,27 @@ mod tests {
             json!({
                 "type": "unsupported-account-key", "recordId": "record",
                 "signerId": "signer", "capability": "signing-version"
+            })
+        );
+    }
+
+    /// Alice's background compaction refusal reaches the JS report listener
+    /// with its reason and space. This checks the host's JSON binding.
+    #[test]
+    fn compaction_failure_reports_the_space_and_reason_to_js() {
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::new_v4().to_string(),
+            identifier: uuid::Uuid::new_v4().to_string(),
+        };
+        let report = Report::CompactionFailed {
+            space: space.clone(),
+            reason: "delete refused".into(),
+        };
+        assert_eq!(
+            report_json(&report, |_| Some("projects".into())),
+            json!({
+                "type": "compaction-failed", "reason": "delete refused",
+                "space": { "id": space.identifier, "scopeId": space.scope_id, "table": "projects" }
             })
         );
     }
