@@ -1239,3 +1239,74 @@ fn compaction_reports_skipped_recipients_and_keeps_their_deliveries() {
         assert_eq!(reasons, ["ledger-version", "missing-root-key"]);
     });
 }
+
+/// Alice rotates with one delivery left after the first batch. Once the host
+/// sends it, only a wake requested by the idle runtime may start another turn.
+///
+/// rotation → last delivery → idle host → requested wake → old delivery removed
+#[test]
+fn idle_host_wakes_to_compact_after_sending_the_last_rotation_delivery() {
+    use jazz_e2ee_client::host::{
+        bridge::JsStore,
+        runtime::{Built, Encryption},
+    };
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 0xa1);
+        let space = new_project(&server, &alice);
+        alice.write(&server, space, SECRET);
+        let bob = active(&server, account(1), 1);
+        add_member(&server, &alice, space, &bob.id());
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+
+        let db = Rc::new(alice.db);
+        let store = Rc::new(JsStore::default());
+        let asked = Rc::new(std::cell::Cell::new(false));
+        let flag = asked.clone();
+        store.set_wake(Box::new(move || flag.set(true)));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: Rc::new(alice.client),
+                reports: Rc::default(),
+            },
+            store,
+            db.clone(),
+        );
+        // While a turn waits for transport, its replies drive the host. At
+        // idle the final poll has consumed those replies and their wakes.
+        let turn = || {
+            drive(&server, &[&db], async {
+                loop {
+                    asked.set(false);
+                    runtime.drive();
+                    let state = runtime.state();
+                    assert!(state["error"].is_null(), "{state}");
+                    if state["stage"] == "idle" {
+                        break;
+                    }
+                    futures::pending!();
+                }
+            })
+        };
+        turn();
+        for seed in 2..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &bob, space, &member.id());
+        }
+        let args = serde_json::json!({ "table": "projects", "id": space.to_string() });
+        let rotated = drive(&server, &[&db], runtime.call("keysRotate".into(), args)).unwrap();
+        assert_eq!(rotated["delivered"], DELIVERY_BATCH);
+        turn();
+        let rows = live(&server, space);
+        assert_eq!(rows[0], ids(&[&bob]));
+        assert_eq!(rows[1].len(), DELIVERY_BATCH + 1);
+        assert!(
+            asked.get(),
+            "the idle host received no wake after the final delivery"
+        );
+        turn();
+        assert!(live(&server, space)[0].is_empty());
+        runtime.stop();
+    });
+}
