@@ -520,7 +520,13 @@ fn refused(
             "accepted; the authority now holds {:?}",
             Net::state(&net.core, place)
         )),
-        Err(error) if !error.is_conflict() => Err(format!("refused, not as a conflict: {error:?}")),
+        Err(error) if !error.is_serialization_conflict() => Err(format!(
+            "refused, not as a serialization conflict: {error:?}"
+        )),
+        // Every writer here is a current client: a retry builds on the row.
+        Err(error) if error.message.contains("upgrade") => {
+            Err(format!("a current client is told to upgrade: {error:?}"))
+        }
         Err(_) if Net::state(&net.core, place).as_ref() != Some(&alice) => Err(format!(
             "refused, but the authority holds {:?}, not alice's {alice:?}",
             Net::state(&net.core, place)
@@ -1011,30 +1017,36 @@ fn a_latest_only_base_on_another_nodes_commit_resolves_where_it_landed() {
     assert_all(failures);
 }
 
-/// A client older than this check names no base row for a delete through
-/// a live view (the same as beta.0–5 clients for every live-view write of
-/// an inherited row). Its mergeable delete still lands, as before. Its
-/// serializable delete conflicts, and the message says the client needs
-/// an upgrade.
+/// A client older than this check sends a write through a live view of an
+/// inherited row without naming the base row it copied: beta.0–5 clients
+/// for every such write, beta.6 clients for deletes. Simulated by removing
+/// the base from a current client's upload.
+/// - A mergeable delete still lands, as before.
+/// - A serializable update conflicts, and the message says to upgrade: a
+///   current client always names the row it updates, since an update is
+///   staged only over a row it holds.
+/// - A serializable delete conflicts with the plain message: a current
+///   client's blind delete names no base either, and a retry fixes that.
 #[test]
-fn an_older_clients_live_view_delete_without_a_base_row() {
+fn an_older_clients_live_view_write_without_a_base_row() {
     let mut failures = Vec::new();
-    for serializable in [false, true] {
+    for (write, serializable) in [
+        (Write::Delete, false),
+        (Write::Delete, true),
+        (Write::Update, true),
+    ] {
         let core = open(0xc0, AuthorSubject::SYSTEM);
         let place = Place::Live;
-        let net_seed = |core: &Db| {
-            block_on(core.insert(
-                "docs",
-                Column::Plain.cells("Plan"),
-                InsertOptions {
-                    row_id: Some(row()),
-                    target: ExactWriteTarget::Branch(main_branch()),
-                    ..Default::default()
-                },
-            ))
-            .unwrap();
-        };
-        net_seed(&core);
+        block_on(core.insert(
+            "docs",
+            Column::Plain.cells("Plan"),
+            InsertOptions {
+                row_id: Some(row()),
+                target: ExactWriteTarget::Branch(main_branch()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
         let author = AuthorSubject::for_test_bytes([0xb0; 16]);
         let bob = open(0xb0, author);
         let up = connect_tapped(&core, &bob, author);
@@ -1052,17 +1064,27 @@ fn an_older_clients_live_view_delete_without_a_base_row() {
         pump();
         assert!(Net::state(&bob, &place).is_some(), "bob holds the row");
 
-        let delete = DeleteOptions {
+        let delete = || DeleteOptions {
             target: place.target(),
             ..Default::default()
         };
+        let update = || UpdateOptions {
+            target: place.target(),
+            ..Default::default()
+        };
+        let cells = || Column::Plain.cells("Bob's plan");
         let tx = if serializable {
             let open_tx = OpenTransactionId::new();
             block_on(bob.begin_serializable(open_tx)).unwrap();
-            block_on(bob.tx_ref(open_tx).delete("docs", row(), delete)).unwrap();
+            let tx = bob.tx_ref(open_tx);
+            match write {
+                Write::Delete => block_on(tx.delete("docs", row(), delete())).map(drop),
+                _ => block_on(tx.update("docs", row(), cells(), update())).map(drop),
+            }
+            .unwrap();
             block_on(bob.commit_serializable_handle(open_tx)).unwrap().0
         } else {
-            block_on(bob.delete("docs", row(), delete))
+            block_on(bob.delete("docs", row(), delete()))
                 .unwrap()
                 .mergeable_tx_id()
         };
@@ -1076,22 +1098,28 @@ fn an_older_clients_live_view_delete_without_a_base_row() {
                 }
             }
         }
-        assert_eq!(stripped, 1, "the new client names the base row");
+        assert_eq!(stripped, 1, "a current client names the base row");
         pump();
         let fate = block_on(bob.wait_for_transaction(tx, DurabilityTier::Global));
-        let deleted = Net::state(&core, &place).map(|(deleted, ..)| deleted);
-        let case = if serializable {
-            "serializable"
-        } else {
-            "mergeable"
+        let state = Net::state(&core, &place);
+        let unchanged = Some((false, String::new(), "Plan".to_owned()));
+        let case = format!("{write:?}, serializable: {serializable}");
+        let ok = match (write, serializable, &fate) {
+            (_, false, Ok(_)) => state.as_ref().is_some_and(|(deleted, ..)| *deleted),
+            (Write::Update, true, Err(error)) => {
+                error.is_serialization_conflict()
+                    && error.message.contains("upgrade the client")
+                    && state == unchanged
+            }
+            (_, true, Err(error)) => {
+                error.is_serialization_conflict()
+                    && !error.message.contains("upgrade")
+                    && state == unchanged
+            }
+            _ => false,
         };
-        match (serializable, fate) {
-            (false, Ok(_)) if deleted == Some(true) => {}
-            (true, Err(error))
-                if error.is_serialization_conflict()
-                    && error.message.contains("need an upgrade")
-                    && deleted == Some(false) => {}
-            (_, fate) => failures.push(format!("{case}: {fate:?}, deleted: {deleted:?}")),
+        if !ok {
+            failures.push(format!("{case}: {fate:?}, the row now: {state:?}"));
         }
     }
     assert_all(failures);

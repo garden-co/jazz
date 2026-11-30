@@ -6,16 +6,16 @@ Serializable transactions are now first-committer-wins against the row a write w
 
 Such a commit is now refused, and the row keeps the other writer's edit. The client sees the same rejection any serializable conflict gives: in TypeScript, a `PersistedWriteRejectedError` with code `"serialization_conflict"`; in Rust, an error whose `is_serialization_conflict()` is true. The rejection sends the client the current row, so retrying the transaction builds on it and commits. This also applies to:
 
-- an `upsert` of a row the client never loaded that another writer created meanwhile;
+- an `upsert` or `delete` of a row the client never loaded that another writer created meanwhile;
 - writes on branches;
-- writes through branch views, live or frozen.
+- writes through branch views, live or frozen;
+- latest-only tables.
 
 Clients whose copy of the row is current commit exactly as before. Mergeable writes are unchanged.
 
-This also applies to latest-only tables.
+**Breaking:** upgrade clients that write serializably through live branch views. A client now names the base row it copied when it writes a row the view inherits, and an upgraded server checks it. Released clients don't name it for these serializable writes of an inherited row:
 
-**Upgrade clients that write serializably through live branch views.** These clients now name the base row they copied when they write a row the view inherits. Against an upgraded server, the following serializable writes of an inherited row are refused as a conflict until the client is upgraded, and retrying doesn't help. The error message says the client needs an upgrade.
-- From clients before 2.0.0-beta.6: `update`, `upsert` and `delete`.
-- From beta.6 clients: `delete`.
+- clients before 2.0.0-beta.6: `update`, `upsert` and `delete`;
+- beta.6 clients: `delete`.
 
-Mergeable writes and frozen views aren't affected.
+Against an upgraded server, those writes conflict every time, and retrying doesn't help until the client is upgraded. An `update` fails with a message saying to upgrade the client. An `upsert` or `delete` fails with the ordinary conflict message, because a current client's blind write looks the same and does succeed on retry. Mergeable writes from these clients, and writes through frozen views, keep working.

@@ -879,14 +879,18 @@ impl Store {
                 // The head masks its base.
                 continue;
             }
-            if let Some(base_key) = live_view_base(ops, &table, row, &key)?
+            if let Some((base_key, update)) = live_view_base(ops, &table, row, &key)?
                 && self
                     .missed(&table, row, &base_key, built(&base_key), seq)
                     .await?
             {
-                return Err(match named(&base_key) {
-                    Some(_) => Error::serialization_conflict(),
-                    None => unnamed_view_base(),
+                // An update is staged only over a row its writer holds, so
+                // a current client always names the base row it copied:
+                // only a client too old to name it sends one without.
+                // An upsert or delete may be blind, which a retry fixes.
+                return Err(match (named(&base_key), update) {
+                    (None, true) => unnamed_view_base(),
+                    _ => Error::serialization_conflict(),
                 });
             }
         }
@@ -1009,28 +1013,30 @@ impl Store {
     }
 }
 
-/// A serializable branch-view write that copied the base's row named no
-/// version of it, so it counts as built on none. A client before
-/// 2.0.0-beta.6 (or, for deletes, before this check) names none.
+/// A serializable branch-view update that copied the base's row named no
+/// version of it. A current client always names it (an update is staged
+/// only over a row its writer holds); a client before 2.0.0-beta.6 never
+/// does, so its retries conflict too.
 fn unnamed_view_base() -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::SerializationConflict,
         "SerializationConflict (reason: Serializable transaction conflicted with another write; \
-         a serializable branch-view write named no version of the base row it copied: \
-         clients that do not name it need an upgrade)",
+         a serializable branch-view update named no version of the base row it copied, \
+         which clients before 2.0.0-beta.6 never name: upgrade the client)",
     )
 }
 
 /// The base key a branch-view write of `table`'s row `row` into head key
-/// `head` showed the row from, when that base is live; `None` for any
-/// other write, and for a frozen base, whose cut no later write moves.
+/// `head` showed the row from, when that base is live, and whether the
+/// write is an update; `None` for any other write, and for a frozen base,
+/// whose cut no later write moves.
 fn live_view_base(
     ops: &[PreparedWrite],
     table: &str,
     row: RowUuid,
     head: &[u8],
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Option<(Vec<u8>, bool)>, Error> {
     for prepared in ops {
         if prepared.op.table() != table || prepared.op.row() != Some(row) {
             continue;
@@ -1054,7 +1060,8 @@ fn live_view_base(
         }
         let base = layout.selector_key(base)?;
         if base != head {
-            return Ok(Some(base));
+            let update = matches!(prepared.op, StagedOp::Update(..));
+            return Ok(Some((base, update)));
         }
     }
     Ok(None)

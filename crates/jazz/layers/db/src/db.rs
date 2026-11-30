@@ -9025,7 +9025,8 @@ impl Store {
             {
                 return Err(Error::new(
                     ErrorCode::WriteRejected,
-                    "a branch-view write names a base version it cannot be merged over",
+                    "a branch-view write names a base version of the row it copied that it cannot use: \
+                     another row's, on another branch than the view's base, or one it may not read or this store does not hold",
                 ));
             }
             let head_row = (table.stored.clone(), row, head_key);
