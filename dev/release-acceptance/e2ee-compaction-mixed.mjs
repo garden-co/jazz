@@ -13,12 +13,16 @@
  *                              packages/jazz-tools, built with
  *                              `pnpm --filter jazz-tools build:runtime`)
  *     [--work <dir>]           where to put the app, stores and projects
+ *     [--direction <which>]    `candidate-server`, `released-server` or
+ *                              `both` (the default)
  *
  * Steps, each printed PASS or FAIL (the first FAIL stops the run, exit 1):
  *  1. The released CLI writes the app (`migrations create`, `generate`): its
  *     files are what an app made with that release has, on system policies 1.
  *  2. The candidate's `migrations create` moves the unchanged app to system
  *     policies 2; `generate` writes it, and `generate --check` is clean.
+ *
+ * The candidate's backend, with released and candidate clients:
  *  3. The candidate's backend serves the first files. Alice (released) makes
  *     a room, writes, and adds Bob (candidate, first files); Bob reads, and his
  *     `compact` is refused on system policies 1.
@@ -30,6 +34,15 @@
  *  6. Alice rotates (the released client compacts nothing); Bob reads her
  *     next message and compacts what she left.
  *  7. Bob adds Carol (released, new account): she reads the whole room.
+ *
+ * The released backend, with released and candidate clients (the server
+ * not upgraded yet):
+ *  8. It refuses to start on the moved files, naming `systemPolicies`, so
+ *     the app stays on system policies 1.
+ *  9. On the first files, Alice (released) and Bob (candidate) share a room
+ *     both ways. Bob's `compact` is refused and his rotation deletes
+ *     nothing; a new device of Alice's account reads every message; Alice
+ *     rotates; Carol (candidate, new account) joins and reads the whole room.
  */
 import { spawnSync, fork } from "node:child_process";
 import {
@@ -55,6 +68,11 @@ const option = (name, fallback) => {
   return at >= 0 ? args[at + 1] : fallback;
 };
 const oldVersion = option("--old", "2.0.0-beta.6");
+const direction = option("--direction", "both");
+if (!["both", "candidate-server", "released-server"].includes(direction))
+  throw new Error(
+    `--direction must be both, candidate-server or released-server, not ${direction}`,
+  );
 const work = resolve(option("--work", mkdtempSync(join(tmpdir(), "jazz-e2ee-compaction-mixed-"))));
 mkdirSync(work, { recursive: true });
 console.log(`work directory: ${work}`);
@@ -86,7 +104,8 @@ function oldProject() {
   writeJson(join(dir, "package.json"), { private: true, type: "module" });
   run(
     "npm",
-    ["install", "--no-audit", "--no-fund", "--loglevel=error", `jazz-tools@${oldVersion}`],
+    // `ws` is the backend's peer dependency for its sync sockets.
+    ["install", "--no-audit", "--no-fund", "--loglevel=error", `jazz-tools@${oldVersion}`, "ws@8"],
     dir,
   );
   return dir;
@@ -263,108 +282,198 @@ const moved = await step(
   },
 );
 
-const store = join(work, "core.sqlite");
-const server = await child(candidate, "e2ee-compaction-server.mjs", "backend");
-let host = await step("the candidate's backend serves the released app files", () =>
-  server.call("start", { appFile: first.appFile, permissionsFile: first.permissionsFile, store }),
-);
-const open = async (project, name, files, key) => {
+/** A device in its own process, signed in to `host`'s app. */
+async function openDevice(host, project, name, files, key) {
   const device = await child(project, "e2ee-compaction-client.mjs", name);
   const opened = await device.call("open", { ...host, ...files, key });
   return { ...device, ...opened };
-};
+}
 
-const alice = await step(`Alice (${oldVersion}) opens a device`, () => open(old, "alice", first));
-let bob = await step("Bob (candidate, the released app files) opens a device", () =>
-  open(candidate, "bob", first),
-);
-const room = await step("Alice makes a room, writes and adds Bob; Bob reads", async () => {
-  const id = await alice.call("createRoom", { name: "band" });
-  await alice.call("write", { room: id, text: "m1 alice v1" });
-  await alice.call("addMember", { room: id, account: bob.account });
-  await bob.call("read", { room: id, expect: ["m1 alice v1"] });
-  // Alice holds the room's first key through its root: Bob has its one delivery.
-  await deliveries(server, id, [1], "after Bob joined");
-  return id;
-});
-await step("on system policies 1, Bob's compact is refused and deletes nothing", async () => {
-  const { error } = await bob.call("compact", { room });
-  check(/systemPolicies/.test(error ?? ""), `compact was not refused: ${error}`);
-  await deliveries(server, room, [1], "after the refused compact");
-});
+/** The candidate's backend, moved to system policies 2 on the way. */
+async function candidateServer() {
+  const store = join(work, "core.sqlite");
+  const server = await child(candidate, "e2ee-compaction-server.mjs", "backend");
+  let host = await step("the candidate's backend serves the released app files", () =>
+    server.call("start", { appFile: first.appFile, permissionsFile: first.permissionsFile, store }),
+  );
+  const open = (project, name, files, key) => openDevice(host, project, name, files, key);
 
-await step("the backend restarts on the same store with the moved app files", async () => {
-  await server.call("stop");
-  host = await server.call("start", {
-    appFile: moved.appFile,
-    permissionsFile: moved.permissionsFile,
-    store,
-    port: host.port,
+  const alice = await step(`Alice (${oldVersion}) opens a device`, () => open(old, "alice", first));
+  let bob = await step("Bob (candidate, the released app files) opens a device", () =>
+    open(candidate, "bob", first),
+  );
+  const room = await step("Alice makes a room, writes and adds Bob; Bob reads", async () => {
+    const id = await alice.call("createRoom", { name: "band" });
+    await alice.call("write", { room: id, text: "m1 alice v1" });
+    await alice.call("addMember", { room: id, account: bob.account });
+    await bob.call("read", { room: id, expect: ["m1 alice v1"] });
+    // Alice holds the room's first key through its root: Bob has its one delivery.
+    await deliveries(server, id, [1], "after Bob joined");
+    return id;
   });
-});
-const bobKey = bob.key;
-await bob.call("close");
-bob = await step("Bob opens a device on the moved app files", () =>
-  open(candidate, "bob2", moved, bobKey),
-);
-await step(
-  "Bob rotates: the old version's deliveries are deleted, and Alice and Bob read on",
-  async () => {
-    await bob.call("read", { room, expect: ["m1 alice v1"] });
+  await step("on system policies 1, Bob's compact is refused and deletes nothing", async () => {
+    const { error } = await bob.call("compact", { room });
+    check(/systemPolicies/.test(error ?? ""), `compact was not refused: ${error}`);
+    await deliveries(server, room, [1], "after the refused compact");
+  });
+
+  await step("the backend restarts on the same store with the moved app files", async () => {
+    await server.call("stop");
+    host = await server.call("start", {
+      appFile: moved.appFile,
+      permissionsFile: moved.permissionsFile,
+      store,
+      port: host.port,
+    });
+  });
+  const bobKey = bob.key;
+  await bob.call("close");
+  bob = await step("Bob opens a device on the moved app files", () =>
+    open(candidate, "bob2", moved, bobKey),
+  );
+  await step(
+    "Bob rotates: the old version's deliveries are deleted, and Alice and Bob read on",
+    async () => {
+      await bob.call("read", { room, expect: ["m1 alice v1"] });
+      await bob.call("rotate", { room });
+      await bob.call("write", { room, text: "m2 bob v2" });
+      // Bob holds the new key through the rotation he wrote, Alice through her
+      // delivery; his delivery of the first key is gone.
+      await deliveries(server, room, [1], "after Bob's rotation and compaction");
+      await alice.call("read", { room, expect: ["m1 alice v1", "m2 bob v2"] });
+      await alice.call("write", { room, text: "m3 alice v2" });
+      await bob.call("read", { room, expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2"] });
+    },
+  );
+  await step(
+    `a new device of Alice's account (${oldVersion}, no local state) reads every message`,
+    async () => {
+      const fresh = await open(old, "alice-fresh", first, alice.key);
+      await fresh.call("read", { room, expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2"] });
+      await fresh.call("close");
+    },
+  );
+  await step(
+    `Alice (${oldVersion}) rotates and compacts nothing; Bob reads on and compacts`,
+    async () => {
+      await alice.call("rotate", { room });
+      await alice.call("write", { room, text: "m4 alice v3" });
+      await bob.call("read", {
+        room,
+        expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3"],
+      });
+      await deliveries(server, room, [1, 1], "after Alice's rotation");
+      const { result, error } = await bob.call("compact", { room });
+      check(
+        result && result.deleted === 1 && result.complete,
+        `Bob's compact: ${JSON.stringify(result ?? error)}`,
+      );
+      await deliveries(server, room, [1], "after Bob's compact");
+      await bob.call("write", { room, text: "m5 bob v3" });
+      await alice.call("read", { room, expect: ["m4 alice v3", "m5 bob v3"] });
+    },
+  );
+  await step(
+    `Bob adds Carol (${oldVersion}, a new account): she reads the whole room`,
+    async () => {
+      const carol = await open(old, "carol", first);
+      await bob.call("addMember", { room, account: carol.account });
+      await carol.call("read", {
+        room,
+        expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3", "m5 bob v3"],
+      });
+      await deliveries(server, room, [2], "after Carol joined");
+      await carol.call("write", { room, text: "m6 carol v3" });
+      await alice.call("read", { room, expect: ["m6 carol v3"] });
+      await bob.call("read", { room, expect: ["m6 carol v3"] });
+      await carol.call("close");
+    },
+  );
+
+  await alice.call("close");
+  await bob.call("close");
+  await server.call("stop");
+  await server.call("exit");
+}
+
+/** The released backend: the app stays on system policies 1. */
+async function releasedServer() {
+  const store = join(work, "released-core.sqlite");
+  const server = await child(old, "e2ee-compaction-server.mjs", "released backend");
+  await step(`the ${oldVersion} backend refuses the moved app files`, async () => {
+    const refused = await server
+      .call("start", {
+        appFile: moved.appFile,
+        permissionsFile: moved.permissionsFile,
+        store: join(work, "refused-core.sqlite"),
+      })
+      .then(
+        () => undefined,
+        (error) => error,
+      );
+    check(/systemPolicies/.test(String(refused?.message)), `it started: ${refused}`);
+    console.log(`  ${oldVersion} said: ${String(refused.message).split("\n")[0].slice(0, 300)}`);
+  });
+  const host = await step(`the ${oldVersion} backend serves the released app files`, () =>
+    server.call("start", { appFile: first.appFile, permissionsFile: first.permissionsFile, store }),
+  );
+  const open = (project, name, files, key) => openDevice(host, project, name, files, key);
+  const alice = await step(`Alice (${oldVersion}) opens a device`, () => open(old, "alice", first));
+  const bob = await step("Bob (candidate) opens a device", () => open(candidate, "bob", first));
+  const room = await step("Alice makes a room, writes and adds Bob; Bob reads", async () => {
+    const id = await alice.call("createRoom", { name: "band" });
+    await alice.call("write", { room: id, text: "m1 alice v1" });
+    await alice.call("addMember", { room: id, account: bob.account });
+    await bob.call("read", { room: id, expect: ["m1 alice v1"] });
+    await deliveries(server, id, [1], "after Bob joined");
+    return id;
+  });
+  await step("Bob's compact is refused; his rotation deletes nothing; both read on", async () => {
+    const { error } = await bob.call("compact", { room });
+    check(/systemPolicies/.test(error ?? ""), `compact was not refused: ${error}`);
     await bob.call("rotate", { room });
     await bob.call("write", { room, text: "m2 bob v2" });
-    // Bob holds the new key through the rotation he wrote, Alice through her
-    // delivery; his delivery of the first key is gone.
-    await deliveries(server, room, [1], "after Bob's rotation and compaction");
     await alice.call("read", { room, expect: ["m1 alice v1", "m2 bob v2"] });
+    await deliveries(server, room, [1, 1], "after Bob's rotation");
+    // The author's step after its delivery pass deletes nothing on version 1.
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    await deliveries(server, room, [1, 1], "a while after Bob's rotation");
     await alice.call("write", { room, text: "m3 alice v2" });
     await bob.call("read", { room, expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2"] });
-  },
-);
-await step(
-  `a new device of Alice's account (${oldVersion}, no local state) reads every message`,
-  async () => {
-    const fresh = await open(old, "alice-fresh", first, alice.key);
-    await fresh.call("read", { room, expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2"] });
-    await fresh.call("close");
-  },
-);
-await step(
-  `Alice (${oldVersion}) rotates and compacts nothing; Bob reads on and compacts`,
-  async () => {
-    await alice.call("rotate", { room });
-    await alice.call("write", { room, text: "m4 alice v3" });
-    await bob.call("read", {
-      room,
-      expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3"],
-    });
-    await deliveries(server, room, [1, 1], "after Alice's rotation");
-    const { result, error } = await bob.call("compact", { room });
-    check(
-      result && result.deleted === 1 && result.complete,
-      `Bob's compact: ${JSON.stringify(result ?? error)}`,
-    );
-    await deliveries(server, room, [1], "after Bob's compact");
-    await bob.call("write", { room, text: "m5 bob v3" });
-    await alice.call("read", { room, expect: ["m4 alice v3", "m5 bob v3"] });
-  },
-);
-await step(`Bob adds Carol (${oldVersion}, a new account): she reads the whole room`, async () => {
-  const carol = await open(old, "carol", first);
-  await bob.call("addMember", { room, account: carol.account });
-  await carol.call("read", {
-    room,
-    expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3", "m5 bob v3"],
   });
-  await deliveries(server, room, [2], "after Carol joined");
-  await carol.call("write", { room, text: "m6 carol v3" });
-  await alice.call("read", { room, expect: ["m6 carol v3"] });
-  await bob.call("read", { room, expect: ["m6 carol v3"] });
-  await carol.call("close");
-});
+  await step(
+    `a new device of Alice's account (${oldVersion}, no local state) reads every message`,
+    async () => {
+      const fresh = await open(old, "alice-fresh", first, alice.key);
+      await fresh.call("read", { room, expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2"] });
+      await fresh.call("close");
+    },
+  );
+  await step(
+    "Alice rotates; Carol (candidate, a new account) joins and reads the whole room",
+    async () => {
+      await alice.call("rotate", { room });
+      await alice.call("write", { room, text: "m4 alice v3" });
+      await bob.call("read", { room, expect: ["m4 alice v3"] });
+      await deliveries(server, room, [1, 1, 1], "after Alice's rotation");
+      const carol = await open(candidate, "carol", first);
+      await alice.call("addMember", { room, account: carol.account });
+      await carol.call("read", {
+        room,
+        expect: ["m1 alice v1", "m2 bob v2", "m3 alice v2", "m4 alice v3"],
+      });
+      await carol.call("write", { room, text: "m5 carol v3" });
+      await alice.call("read", { room, expect: ["m5 carol v3"] });
+      await bob.call("read", { room, expect: ["m5 carol v3"] });
+      await carol.call("close");
+    },
+  );
+  await alice.call("close");
+  await bob.call("close");
+  await server.call("stop");
+  await server.call("exit");
+}
 
-await alice.call("close");
-await bob.call("close");
-await server.call("stop");
-await server.call("exit");
+if (direction !== "released-server") await candidateServer();
+if (direction !== "candidate-server") await releasedServer();
 console.log("PASS all");

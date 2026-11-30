@@ -202,11 +202,19 @@ node dev/release-acceptance/e2ee-compaction-mixed.mjs
 ```
 
 The released CLI writes the app. The candidate's `migrations create` moves it
-to system policies 2, and its backend serves first the released files, then
-the moved ones on the same store. The released client makes and rotates a
-room, and a fresh device and a new member of that release read it all, while
-the candidate's client rotates and compacts. The steps are in the script's
-header. Each prints `PASS` or `FAIL`. The first failure stops the run with exit
+to system policies 2. Then the script runs both directions:
+
+- The candidate's backend serves first the released files, then the moved
+  ones on the same store. The released client makes and rotates a room, and a
+  fresh device and a new member of that release read it all, while the
+  candidate's client rotates and compacts.
+- The released backend refuses the moved files, so the app stays on system
+  policies 1. On the released files the candidate's clients share a room with
+  the released one both ways, their `compact` is refused, and their rotations
+  delete nothing.
+
+`--direction candidate-server` or `released-server` runs one of them. The
+steps are in the script's header. Each prints `PASS` or `FAIL`. The first failure stops the run with exit
 code 1. `--old-project` and `--new-project` take projects that already install
 each version, such as one made from a release candidate's packed tarballs with
 npm `overrides`. `--work` keeps the app, the stores and the projects in a
