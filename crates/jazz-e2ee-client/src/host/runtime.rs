@@ -1712,6 +1712,9 @@ async fn main_loop(this: Rc<Encryption>) {
             recheck_at = None;
         }
         if this.status.get() != Some(AccountStatus::Active) {
+            // The key watch opens only while active: an active status tries
+            // it at once.
+            watch_retry = None;
             // The pass needs an active device: answer what waits for it.
             while let Some(reply) = this.commands.borrow_mut().pop_front() {
                 let _ = reply.send(Err(
@@ -1848,14 +1851,9 @@ async fn main_loop(this: Rc<Encryption>) {
                 // reads this turn put in back-off wake the host on time.
                 this.set_background_deadline(pending_deadline(
                     &client,
-                    [
-                        retry_at,
-                        retry_challenge_at,
-                        recheck_at,
-                        watch_retry.map(|(_, at)| at),
-                    ],
+                    [retry_at, retry_challenge_at, recheck_at],
                     background.as_ref(),
-                    background_retry,
+                    [background_retry, watch_retry],
                 ));
                 // Reads first, but not forever: once the pass has made no
                 // progress for its wait, its next step gets its share and
@@ -1915,14 +1913,9 @@ async fn main_loop(this: Rc<Encryption>) {
                             this.set_background_deadline(Some(
                                 pending_deadline(
                                     &client,
-                                    [
-                                        retry_at,
-                                        retry_challenge_at,
-                                        recheck_at,
-                                        watch_retry.map(|(_, at)| at),
-                                    ],
+                                    [retry_at, retry_challenge_at, recheck_at],
                                     Some(queue),
-                                    background_retry,
+                                    [background_retry, watch_retry],
                                 )
                                 .map_or(own, |at| at.min(own)),
                             ));
@@ -1988,14 +1981,9 @@ async fn main_loop(this: Rc<Encryption>) {
         // So does the retry wait of a rotation's remaining deliveries.
         this.set_background_deadline(pending_deadline(
             &client,
-            [
-                retry_at,
-                retry_challenge_at,
-                recheck_at,
-                watch_retry.map(|(_, at)| at),
-            ],
+            [retry_at, retry_challenge_at, recheck_at],
             background.as_ref(),
-            background_retry,
+            [background_retry, watch_retry],
         ));
         drop(turn);
         // A wake from queueing work may have been consumed while this
@@ -2015,15 +2003,15 @@ async fn main_loop(this: Rc<Encryption>) {
     }
 }
 
-/// The earliest time any pending work is due: the loop's own retries (the
-/// key watch's opening among them), a rotation's rest, a read in back-off,
-/// a background step's retry or a retry of the background listing. No kind
+/// The earliest time any pending work is due: the loop's own retries, a
+/// rotation's rest, a read in back-off, a background step's retry, or a
+/// retry of the background listing or of the key watch's opening. No kind
 /// of work hides another's.
 fn pending_deadline(
     client: &E2eeClient,
-    loop_retries: [Option<web_time::Instant>; 4],
+    loop_retries: [Option<web_time::Instant>; 3],
     background: Option<&BackgroundQueue>,
-    background_retry: Option<(u32, web_time::Instant)>,
+    session_retries: [Option<(u32, web_time::Instant)>; 2],
 ) -> Option<web_time::Instant> {
     let now = client.shared.now();
     loop_retries
@@ -2032,8 +2020,24 @@ fn pending_deadline(
         .chain(client.next_rotation_retry())
         .chain(client.next_settle_retry())
         .chain(background.and_then(|queue| queue.next_retry(now)))
-        .chain(background_retry.map(|(_, at)| at).filter(|at| *at > now))
+        .chain(
+            session_retries
+                .into_iter()
+                .filter_map(|retry| retry_after(retry, now)),
+        )
         .min()
+}
+
+/// When a retry of the background listing or of the key watch's opening
+/// is due, if after `now`. One already due is tried on the next turn, or
+/// waits for a state that tries it (an active account): it is never
+/// published, as a deadline in the past would hide every later one from
+/// the host, which drops it.
+fn retry_after(
+    retry: Option<(u32, web_time::Instant)>,
+    now: web_time::Instant,
+) -> Option<web_time::Instant> {
+    retry.map(|(_, at)| at).filter(|at| *at > now)
 }
 
 /// The longest a background step may run, over all its runs, before it
@@ -2450,6 +2454,21 @@ mod zeroized_allocation;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retry already due is never published as a deadline: the host
+    /// drops a past one, and it would hide every later deadline with it.
+    #[test]
+    fn a_due_retry_is_not_a_deadline() {
+        let now = web_time::Instant::now();
+        let later = now + Duration::from_secs(2);
+        assert_eq!(retry_after(Some((1, now)), now), None);
+        assert_eq!(
+            retry_after(Some((1, now - Duration::from_secs(1))), now),
+            None
+        );
+        assert_eq!(retry_after(Some((1, later)), now), Some(later));
+        assert_eq!(retry_after(None, now), None);
+    }
 
     fn run<T>(future: impl Future<Output = T>) -> T {
         jazz::db::block_on(future)
