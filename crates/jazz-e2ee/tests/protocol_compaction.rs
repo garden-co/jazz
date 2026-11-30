@@ -869,3 +869,23 @@ fn narrow_reads_compare_one_link_per_compacted_version() {
     }
     assert_eq!(take_compaction_link_comparisons(), 200);
 }
+
+/// Alice keeps Bob's only usable delivery when his supposed newer
+/// envelope predates the space root. Carol has a genuine newer delivery.
+#[test]
+fn a_delivery_before_the_root_cannot_replace_a_members_older_key() {
+    use jazz_e2ee::protocol::Position;
+    let mut world = space(21, &[ALICE, BOB, CAROL]);
+    let newer = world.rotate(ALICE);
+    let root = world.space.roots[0].position;
+    let bob = world
+        .space
+        .deliveries
+        .iter_mut()
+        .find(|d| d.row.key_epoch_id == newer && d.row.recipient_account_id == BOB)
+        .unwrap();
+    bob.position = Position(root.0 - 1);
+    let result = compaction(&world, ALICE, 0);
+    assert_eq!(result.waiting, [BOB]);
+    assert_eq!(recipients(&result), [CAROL]);
+}

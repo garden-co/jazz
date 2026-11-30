@@ -2994,6 +2994,27 @@ mod tests {
         );
     }
 
+    /// Alice's background compaction refusal reaches the JS report listener
+    /// with its reason and space. This checks the host's JSON binding.
+    #[test]
+    fn compaction_failure_reports_the_space_and_reason_to_js() {
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::new_v4().to_string(),
+            identifier: uuid::Uuid::new_v4().to_string(),
+        };
+        let report = Report::CompactionFailed {
+            space: space.clone(),
+            reason: "delete refused".into(),
+        };
+        assert_eq!(
+            report_json(&report, |_| Some("projects".into())),
+            json!({
+                "type": "compaction-failed", "reason": "delete refused",
+                "space": { "id": space.identifier, "scopeId": space.scope_id, "table": "projects" }
+            })
+        );
+    }
+
     /// A report on an obsolete scope still identifies the space after its table went away.
     #[test]
     fn a_report_preserves_an_unknown_scope() {

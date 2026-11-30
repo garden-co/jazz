@@ -195,11 +195,13 @@ fn remove_member(server: &Db, space: uuid::Uuid, account: &str) {
     let account = Value::Uuid(uuid::Uuid::parse_str(account).unwrap());
     let row = all(
         server,
-        Query::from(MEMBERS).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+        Query::from(MEMBERS)
+            .filter(eq(col("identifier"), lit(Value::Uuid(space))))
+            .filter(eq(col("accountId"), lit(account))),
     )
     .unwrap()
     .into_iter()
-    .find(|row| row.cell("accountId") == Some(account.clone()))
+    .next()
     .unwrap()
     .row_uuid();
     block_on(server.delete(MEMBERS, row, Default::default())).unwrap();
@@ -1190,13 +1192,7 @@ fn compaction_reports_skipped_recipients_and_keeps_their_deliveries() {
         // Only the authority can manufacture these malformed account histories.
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            let column: String = conn.query_row(
-                "SELECT name FROM pragma_table_info('__e2ee_account_roots') WHERE name LIKE 'ledgerVersion%'",
-                [], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(conn.execute(&format!(
-                r#"UPDATE __e2ee_account_roots SET "{column}" = 2 WHERE rowid = (SELECT min(rowid) FROM __e2ee_account_roots)"#
-            ), []).unwrap(), 1);
+            upgrade_first_account_root(&conn);
             assert_eq!(conn.execute(
                 "DELETE FROM __e2ee_device_keys WHERE rowid = (SELECT rowid FROM __e2ee_device_keys ORDER BY rowid LIMIT 1 OFFSET 1)",
                 [],
@@ -1240,16 +1236,83 @@ fn compaction_reports_skipped_recipients_and_keeps_their_deliveries() {
     });
 }
 
+struct WakeHost {
+    runtime: Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    client: Rc<E2eeClient>,
+    db: Rc<Db>,
+    asked: Rc<std::cell::Cell<bool>>,
+    _link: jazz::db::Upstream,
+}
+
+impl WakeHost {
+    fn new(device: Device) -> Self {
+        use jazz_e2ee_client::host::{
+            bridge::JsStore,
+            runtime::{Built, Encryption},
+        };
+        let db = Rc::new(device.db);
+        let client = Rc::new(device.client);
+        let bridge = Rc::new(JsStore::default());
+        let asked = Rc::new(std::cell::Cell::new(false));
+        let flag = asked.clone();
+        bridge.set_wake(Box::new(move || flag.set(true)));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            bridge,
+            db.clone(),
+        );
+        Self {
+            runtime,
+            client,
+            db,
+            asked,
+            _link: device._link,
+        }
+    }
+
+    fn call(&self, server: &Db, op: &str, space: uuid::Uuid) -> Result<serde_json::Value, String> {
+        drive(
+            server,
+            &[&self.db],
+            self.runtime.call(
+                op.into(),
+                serde_json::json!({ "table": "projects", "id": space.to_string() }),
+            ),
+        )
+    }
+
+    /// Transport replies drive an in-progress turn. A wake from the final
+    /// poll tells the idle host to start another one.
+    fn turn(&self, server: &Db) {
+        drive(server, &[&self.db], async {
+            loop {
+                self.asked.set(false);
+                self.runtime.drive();
+                if self.runtime.state()["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+    }
+}
+
+impl Drop for WakeHost {
+    fn drop(&mut self) {
+        self.runtime.stop();
+    }
+}
+
 /// Alice rotates with one delivery left after the first batch. Once the host
 /// sends it, only a wake requested by the idle runtime may start another turn.
 ///
 /// rotation → last delivery → idle host → requested wake → old delivery removed
 #[test]
 fn idle_host_wakes_to_compact_after_sending_the_last_rotation_delivery() {
-    use jazz_e2ee_client::host::{
-        bridge::JsStore,
-        runtime::{Built, Encryption},
-    };
     within(|| {
         let server = secure_authority_with(&compacting(), None);
         let alice = active(&server, account(0xa1), 0xa1);
@@ -1259,55 +1322,32 @@ fn idle_host_wakes_to_compact_after_sending_the_last_rotation_delivery() {
         add_member(&server, &alice, space, &bob.id());
         assert_eq!(alice.pass(&server, space).unwrap(), 1);
 
-        let db = Rc::new(alice.db);
-        let store = Rc::new(JsStore::default());
-        let asked = Rc::new(std::cell::Cell::new(false));
-        let flag = asked.clone();
-        store.set_wake(Box::new(move || flag.set(true)));
-        let runtime = Encryption::new(
-            Built {
-                spaces: serde_json::json!({}),
-                client: Rc::new(alice.client),
-                reports: Rc::default(),
-            },
-            store,
-            db.clone(),
-        );
-        // While a turn waits for transport, its replies drive the host. At
-        // idle the final poll has consumed those replies and their wakes.
+        let host = WakeHost::new(alice);
         let turn = || {
-            drive(&server, &[&db], async {
-                loop {
-                    asked.set(false);
-                    runtime.drive();
-                    let state = runtime.state();
-                    assert!(state["error"].is_null(), "{state}");
-                    if state["stage"] == "idle" {
-                        break;
-                    }
-                    futures::pending!();
-                }
-            })
+            host.turn(&server);
+            assert!(
+                host.runtime.state()["error"].is_null(),
+                "{}",
+                host.runtime.state()
+            );
         };
         turn();
         for seed in 2..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
             let member = active(&server, account(seed), seed);
             add_member(&server, &bob, space, &member.id());
         }
-        let args = serde_json::json!({ "table": "projects", "id": space.to_string() });
-        let rotated = drive(&server, &[&db], runtime.call("keysRotate".into(), args)).unwrap();
+        let rotated = host.call(&server, "keysRotate", space).unwrap();
         assert_eq!(rotated["delivered"], DELIVERY_BATCH);
         turn();
         let rows = live(&server, space);
         assert_eq!(rows[0], ids(&[&bob]));
         assert_eq!(rows[1].len(), DELIVERY_BATCH + 1);
         assert!(
-            asked.get(),
+            host.asked.get(),
             "the idle host received no wake after the final delivery"
         );
         turn();
         assert!(live(&server, space)[0].is_empty());
-        runtime.stop();
     });
 }
 
@@ -1406,5 +1446,297 @@ fn a_read_gets_its_key_between_compaction_batches() {
             serde_json::json!({ "deleted": 4, "complete": true, "skipped": [] })
         );
         runtime.stop();
+    });
+}
+
+/// Bob joined the authority first. Change just his account root to a ledger
+/// version Alice cannot interpret when she next opens the space.
+fn upgrade_first_account_root(conn: &rusqlite::Connection) {
+    let column: String = conn.query_row(
+                "SELECT name FROM pragma_table_info('__e2ee_account_roots') WHERE name LIKE 'ledgerVersion%'",
+                [], |row| row.get(0),
+            ).unwrap();
+    assert_eq!(conn.execute(&format!(
+                r#"UPDATE __e2ee_account_roots SET "{column}" = 2 WHERE rowid = (SELECT min(rowid) FROM __e2ee_account_roots)"#
+            ), []).unwrap(), 1);
+}
+
+/// Alice's host refuses compaction while offline even if transport is still
+/// connected. Reconnecting lets the same public operation delete Bob's old delivery.
+#[test]
+fn keys_compact_refuses_offline_and_returns_the_committed_result_online() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        let before = live(&server, space);
+        let host = WakeHost::new(alice);
+        let compact = || host.call(&server, "keysCompact", space);
+        host.runtime.set_online(false);
+        let err = compact().unwrap_err();
+        assert!(err.contains("this client is offline"), "{err}");
+        assert_eq!(live(&server, space), before);
+        host.runtime.set_online(true);
+        assert_eq!(
+            compact().unwrap(),
+            serde_json::json!({"deleted":1,"complete":true,"skipped":[]})
+        );
+        assert_eq!(live(&server, space), [BTreeSet::new(), ids(&[&bob])]);
+    });
+}
+
+/// Bob authored the last successor. If Alice cannot evaluate his history,
+/// even a known ordinary prefix keeps all its deliveries.
+#[test]
+fn an_unresolved_successor_leaves_the_whole_space_alone() {
+    within(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sqlite");
+        let store: Rc<dyn PrivateStore> = Rc::new(MemoryStore::new());
+        let (space, before) = {
+            let server = secure_authority_with(&compacting(), Some(&path));
+            let bob = active(&server, account(0xb0), 2);
+            let alice = device_on(&server, account(0xa1), store.clone(), 1);
+            assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+            let space = new_project(&server, &alice);
+            add_member(&server, &alice, space, &bob.id());
+            alice.write(&server, space, SECRET);
+            assert_eq!(alice.pass(&server, space).unwrap(), 1);
+            assert_eq!(alice.rotate(&server, space), 1);
+            assert_eq!(bob.rotate(&server, space), 1);
+            (space, live(&server, space))
+        };
+        upgrade_first_account_root(&rusqlite::Connection::open(&path).unwrap());
+        let server = secure_authority_with(&compacting(), Some(&path));
+        let alice = device_on(&server, account(0xa1), store, 3);
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let done = alice.compact(&server, space).unwrap();
+        assert!(done.complete);
+        assert_eq!(done.deleted, 0);
+        assert_eq!(live(&server, space), before);
+    });
+}
+
+/// After Alice exhausts retries on conflicting deletes, her next automatic
+/// pass still attempts compaction and reports its outcome.
+#[test]
+fn compaction_conflicts_do_not_disable_the_next_author_pass() {
+    fn conflict(mut message: SyncMessage) -> SyncMessage {
+        if let SyncMessage::Fate {
+            outcome:
+                Outcome::Refused {
+                    error: WireError::Rejected { reason, message },
+                    ..
+                },
+            ..
+        } = &mut message
+            && message.contains("DELETE policy denied")
+        {
+            *reason = Some(jazz::db::Reason::SerializationConflict.as_str().into());
+            *message = "competing commit".into();
+        }
+        message
+    }
+    within(|| {
+        let server = authority_refusing_delivery_deletes();
+        let settings = compacting();
+        let who = account(0xa1);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let (db, link, _) = session_with(&client, &server, who, &settings, 1, None, Some(conflict));
+        let alice = Device {
+            who,
+            client,
+            db,
+            _link: link,
+        };
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        let err = alice.compact(&server, space).unwrap_err();
+        assert!(
+            matches!(err, ClientError::Database(ref e) if e.is_serialization_conflict()),
+            "{err:?}"
+        );
+        let reports = observe_reports(&alice.client);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert!(reports.borrow().iter().any(|report| matches!(report,
+            Report::CompactionFailed { space: at, reason } if *at == alice.address(space) && reason.contains("competing commit"))),
+            "the author must retry after conflicts");
+    });
+}
+
+/// A newer membership schema lets a row omit the account ID Alice's
+/// decoder requires. Alice cannot infer Bob's absence, but Carol's newer
+/// delivery still permits deletion of her old one.
+#[test]
+fn an_undecodable_member_preserves_deliveries_without_a_known_member_row() {
+    within(|| {
+        let mut schema = secure_schema_with(&compacting()).public_schema().clone();
+        let members = schema
+            .get_mut(&jazz::tools::public_schema::TableName::from(MEMBERS))
+            .unwrap();
+        let index = members.columns.column_index("accountId").unwrap();
+        members.columns.columns[index].nullable = true;
+        let schema = JazzSchema::new(&schema).unwrap();
+        let server = block_on(Db::open(jazz::db::DbConfig::new(
+            schema.clone(),
+            identity(0),
+        )))
+        .unwrap();
+        block_on(server.set_authority()).unwrap();
+        let device = |seed, node| {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, compacting(), None);
+            let (db, link, _) =
+                recorded_session_with(&client, &server, who, schema.clone(), node, None);
+            let device = Device {
+                who,
+                client,
+                db,
+                _link: link,
+            };
+            assert_eq!(device.status(&server, &[]), AccountStatus::Active);
+            device
+        };
+        let alice = device(0xa1, 1);
+        let bob = device(0xb0, 2);
+        let carol = device(0xc0, 3);
+        let space = new_project(&server, &alice);
+        for member in [&bob, &carol] {
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 2);
+        remove_member(&server, space, &bob.id());
+        assert_eq!(alice.rotate(&server, space), 1);
+        let scope = block_on(alice.db.table_identity("projects"))
+            .unwrap()
+            .unwrap()
+            .0;
+        block_on(server.insert(
+            MEMBERS,
+            BTreeMap::from([
+                ("scopeId".into(), Value::Uuid(scope)),
+                ("identifier".into(), Value::Uuid(space)),
+            ]),
+            Default::default(),
+        ))
+        .unwrap();
+        let reports = observe_reports(&alice.client);
+        let done = alice.compact(&server, space).unwrap();
+        alice.client.flush_reports();
+        assert!(reports.borrow().iter().any(
+            |r| matches!(r, Report::SkippedRecord { document, .. } if document.starts_with(MEMBERS))
+        ));
+        assert_eq!(done.deleted, 1);
+        assert_eq!(live(&server, space), [ids(&[&bob]), ids(&[&carol])]);
+    });
+}
+
+/// Carol joined after Alice rotated. Bob delivered the current version to
+/// Carol while Alice was away. On startup Alice sends her own envelope and
+/// queues compaction for another host turn.
+#[test]
+fn startup_queues_an_author_step_after_finishing_a_rotations_rest() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let store: Rc<dyn PrivateStore> = Rc::new(MemoryStore::new());
+        let who = account(0xa1);
+        let alice = device_on(&server, who, store.clone(), 1);
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        let bob = active(&server, account(0xb0), 2);
+        let carol = active(&server, account(0xc0), 3);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        assert_eq!(alice.rotate(&server, space), 1);
+        drop(alice);
+        add_member(&server, &bob, space, &carol.id());
+        assert!(bob.bodies(&server, space).contains(SECRET));
+        assert_eq!(bob.pass(&server, space).unwrap(), 1);
+
+        let alice = device_on(&server, who, store, 4);
+        let host = WakeHost::new(alice);
+        host.turn(&server);
+        assert!(
+            host.runtime.state()["error"].is_null(),
+            "{}",
+            host.runtime.state()
+        );
+        let epoch = versions(&server, space).pop().unwrap();
+        let to_carol = Query::from(SPACE_DELIVERIES)
+            .filter(eq(col("keyEpochId"), lit(epoch)))
+            .filter(eq(
+                col("recipientAccountId"),
+                lit(Value::Uuid(uuid::Uuid::parse_str(&carol.id()).unwrap())),
+            ));
+        assert_eq!(
+            all(&server, to_carol).unwrap().len(),
+            2,
+            "both Bob and Alice delivered"
+        );
+        assert!(
+            host.asked.get(),
+            "startup did not queue a turn after sending Alice's delivery"
+        );
+        host.client.take_delivery_reads();
+        host.turn(&server);
+        assert_eq!(
+            host.client.take_delivery_reads(),
+            (0, 0, 1),
+            "the author checked the replaced epoch"
+        );
+    });
+}
+
+/// Alice's host leaves an author's step queued when sync fails, and waits for
+/// an external wake before retrying. A persistent sync failure must not spin.
+#[test]
+fn failed_sync_does_not_wake_itself_to_retry_compaction() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let host = WakeHost::new(alice);
+        host.turn(&server);
+        let rotated = host.call(&server, "keysRotate", space).unwrap();
+        assert_eq!(rotated["delivered"], 1);
+        // A transport batch may still need a wake. With sync repeatedly
+        // failing, an idle host must stop once those messages are drained.
+        for _ in 0..5 {
+            host.client.fail_next_sync_for_test();
+            host.turn(&server);
+            assert!(
+                host.runtime.state()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sync failed")
+            );
+            if !host.asked.get() {
+                break;
+            }
+            pump(&server, &host.db);
+        }
+        assert!(
+            !host.asked.get(),
+            "a failed sync must wait for another trigger"
+        );
+        assert_eq!(live(&server, space)[0], ids(&[&bob]));
+        host.turn(&server);
+        assert!(live(&server, space)[0].is_empty());
     });
 }
