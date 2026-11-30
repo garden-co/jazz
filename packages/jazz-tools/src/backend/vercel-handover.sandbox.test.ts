@@ -13,6 +13,9 @@
 //   JAZZ_E2E_VERCEL_PROJECT_ID=…   a project of that team (the Sandboxes go there)
 //   JAZZ_E2E_OIDC_TOKEN=…          that project's OIDC token (`vercel env pull`)
 //   JAZZ_E2E_CORE_VERSION=…        a published core version, e.g. 2.0.0-beta.6
+//   JAZZ_E2E_CORE_TARBALL_URL=…    or the core build under test (every test then
+//                                  runs it: this jazz-tools may pass the core
+//                                  options a published core doesn't know)
 //
 // Everything it creates is deleted at the end, whether it passed or not.
 import { spawn } from "node:child_process";
@@ -81,6 +84,7 @@ const jazz = await createJazz({
     vcpus: 2,
     idleMs: 600000,
     rotateAfterMs: 0,
+    ...(config.coreTarballUrl ? { coreTarballUrl: config.coreTarballUrl } : {}),
     credentials: config.credentials,
     backendCredential: () => config.oidc,
     sdk,
@@ -215,6 +219,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
             idleMs: 10 * 60_000,
             // Hands over at the keepalive's first tick (within 30 s).
             rotateAfterMs: 1,
+            coreTarballUrl: env.JAZZ_E2E_CORE_TARBALL_URL,
             credentials,
             backendCredential: () => env.JAZZ_E2E_OIDC_TOKEN!,
             sdk,
@@ -340,6 +345,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           vcpus: 2,
           idleMs: 10 * 60_000,
           rotateAfterMs,
+          coreTarballUrl: env.JAZZ_E2E_CORE_TARBALL_URL,
           credentials,
           backendCredential: () => env.JAZZ_E2E_OIDC_TOKEN!,
           sdk,
@@ -380,6 +386,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           ...process.env,
           FOLLOWER_CONFIG: JSON.stringify({
             namespace: ns,
+            coreTarballUrl: env.JAZZ_E2E_CORE_TARBALL_URL,
             credentials,
             oidc: env.JAZZ_E2E_OIDC_TOKEN,
           }),
