@@ -7,6 +7,8 @@
 #[cfg(feature = "native")]
 mod kv;
 #[cfg(feature = "native")]
+pub mod memory_warning;
+#[cfg(feature = "native")]
 pub mod middleware;
 // Shared with the Durable Object host (jazz-wasm); not a stable API.
 #[doc(hidden)]

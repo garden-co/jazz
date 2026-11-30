@@ -503,6 +503,8 @@ export function startScript(
   blobs?: VercelS3 | VercelBlob,
   /** @internal Prefix for /data and /tmp, for tests. */
   root = "",
+  /** The core's Sandbox name, for its memory warning. */
+  core?: string,
 ): string {
   const trustLine = `${trust.issuer} ${trust.audience} ${trust.subject}`;
   return `#!/bin/bash
@@ -595,7 +597,7 @@ date +%s > "$run/jazz.launched"
 exec 9>&-
 # The core admits only the deploying function's own workload.${blobsSetup(blobs)}
 exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
-    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs)),
+    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core)),
   )}
 `;
 }
@@ -630,6 +632,7 @@ function coreOptions(
   dataDir: string,
   trust: TrustedWorkload,
   blobs: VercelS3 | VercelBlob | undefined,
+  core: string | undefined,
 ): Record<string, unknown> {
   // A bucket or Blob store is claimed for the core's environment: one
   // environment's OIDC token reaches the whole store, so preview and
@@ -657,6 +660,10 @@ function coreOptions(
             ...(blobs.prefix === undefined ? {} : { prefix: blobs.prefix }),
           },
     trustedWorkload: { issuer: trust.issuer, audience: trust.audience, subject: trust.subject },
+    // Warns, in its log and on its responses to this backend, when what its
+    // store and its live subscriptions hold nears its memory: its cgroup
+    // limit, else 2 GiB per vCPU.
+    ...(core === undefined ? {} : { memoryWarning: { core } }),
   };
 }
 
@@ -872,6 +879,56 @@ export function refuseRegionMove(what: string, actual: string, configured: strin
       "Moving a core to another region isn't supported yet: its data would have to be copied (https://github.com/garden-co/jazz/issues/5441). " +
       `To keep using this core, pass \`region: ${JSON.stringify(actual)}\`.`,
   );
+}
+
+/**
+ * The header a core started by `vercel()` sets on its responses while its
+ * memory is running low: the core's own warning, which names the app and
+ * the core. The backend logs it and never passes it on.
+ *
+ * @internal
+ */
+export const MEMORY_WARNING_HEADER = "x-jazz-memory-warning";
+/** The backend logs a core's memory warning at most this often, per process. */
+const MEMORY_WARNING_EVERY_MS = 10 * 60_000;
+const WARNED_MEMORY_AT = Symbol.for("jazz-tools.vercel.warnedMemoryAt");
+const warnedMemory = globalThis as { [WARNED_MEMORY_AT]?: number };
+
+/**
+ * Log a core's memory warning (see {@link MEMORY_WARNING_HEADER}) at most
+ * once per {@link MEMORY_WARNING_EVERY_MS} in this process, and return the
+ * headers without it.
+ *
+ * @internal
+ */
+export function takeMemoryWarning(
+  headers: string[][],
+  now = Date.now(),
+  warn: (message: string) => void = console.warn,
+): string[][] {
+  const at = headers.findIndex(([name]) => name?.toLowerCase() === MEMORY_WARNING_HEADER);
+  if (at < 0) return headers;
+  const warning = headers[at]![1];
+  const last = warnedMemory[WARNED_MEMORY_AT];
+  if (warning && (last === undefined || now - last >= MEMORY_WARNING_EVERY_MS)) {
+    warnedMemory[WARNED_MEMORY_AT] = now;
+    warn(`jazz: ${warning}`);
+  }
+  return headers.filter((_, index) => index !== at);
+}
+
+/** {@link takeMemoryWarning} for a fetch `Response`. */
+function takeResponseMemoryWarning(response: Response): Response {
+  const warning = response.headers.get(MEMORY_WARNING_HEADER);
+  if (warning === null) return response;
+  takeMemoryWarning([[MEMORY_WARNING_HEADER, warning]]);
+  const headers = new Headers(response.headers);
+  headers.delete(MEMORY_WARNING_HEADER);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 /** Said once per process, like the Blob store warning. */
@@ -1165,7 +1222,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       ? refuseOtherEnvironmentsBlobStore(blobs.storeId, environmentOf(trust), token, params.fetch)
       : undefined;
   void storeChecked?.catch(() => {});
-  const script = Buffer.from(startScript(version, tarballUrl, trust, blobs));
+  const script = Buffer.from(startScript(version, tarballUrl, trust, blobs, "", name));
 
   /** This instance's recent starts, by id (its script's file name). */
   const starts: string[] = [];
@@ -1703,14 +1760,14 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       // Kept to send again only when that costs little: a clone tees the
       // body, buffering a streamed upload whole while the first send runs.
       const again = resendable(request, init?.body) ? request.clone() : undefined;
-      const response = await send(request);
+      const response = takeResponseMemoryWarning(await send(request));
       if (!response.headers.has(ROUTER_ERROR_HEADER)) return response;
       // Refused before it reached the core: wake it (for the next request
       // too) and send it again.
       distrust();
       if (!again) return response;
       void response.body?.cancel().catch(() => {});
-      return send(again);
+      return takeResponseMemoryWarning(await send(again));
     },
     WebSocket: wakingWebSocket(async () => (await ensure()).core.serverUrl, {
       dropped: distrust,
@@ -1725,13 +1782,17 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
     adminSecret: first.core.adminSecret,
     backendSecret: first.core.backendSecret,
     async handle(method, path, headers, body, access) {
-      const response = await (await ensure()).core.handle(method, path, headers, body, access);
+      const sent = async () => {
+        const response = await (await ensure()).core.handle(method, path, headers, body, access);
+        return { ...response, headers: takeMemoryWarning(response.headers) };
+      };
+      const response = await sent();
       if (!response.headers.some(([name]) => name!.toLowerCase() === ROUTER_ERROR_HEADER))
         return response;
       // Refused before it reached the core (a core stopping or restarting
       // while this instance still trusted it): wake it and send it again.
       distrust();
-      return (await ensure()).core.handle(method, path, headers, body, access);
+      return sent();
     },
     openSocket(headers, onEvent, access) {
       sockets++;

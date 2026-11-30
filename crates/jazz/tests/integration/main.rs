@@ -90,6 +90,8 @@ mod follow_memo_policy;
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]
 mod gather_policy_double_ref;
+#[path = "../held_rows.rs"]
+mod held_rows;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../host_tables.rs"]
