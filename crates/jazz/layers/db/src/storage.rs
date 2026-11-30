@@ -747,13 +747,22 @@ impl Rows<'_> {
         match self {
             #[cfg(feature = "sqlite")]
             Self::Native(rows) => Ok(rows.next()?.map(Row::Native)),
-            Self::Managed(rows) => query::QueryRows::next_row(&mut rows.0).await,
+            Self::Managed(rows) => Ok(checked_command(rows.interrupted, rows.cursor.next())
+                .await?
+                .map(|cells| Row::Managed {
+                    cells,
+                    columns: &rows.columns,
+                })),
         }
     }
 }
 
 /// A host cursor and its column names, borrowed by each row it yields.
-pub struct ManagedRows<'a>(query::HostedRows<'a, Box<dyn erased::Rows + 'a>>);
+pub struct ManagedRows<'a> {
+    cursor: Box<dyn erased::Rows + 'a>,
+    interrupted: &'a AtomicBool,
+    columns: Vec<String>,
+}
 
 /// Rows mapped by a function ([`Statement::query_map`]).
 pub struct MappedRows<'a, F> {

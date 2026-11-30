@@ -33,12 +33,3 @@ impl<C: Cursor> Rows for C {
         Cursor::columns(self)
     }
 }
-
-impl Cursor for Box<dyn Rows + '_> {
-    async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
-        (**self).next().await
-    }
-    fn columns(&self) -> &[String] {
-        (**self).columns()
-    }
-}

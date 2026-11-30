@@ -2,11 +2,9 @@
 //! Dispatch once per operation. Statements and their cursors have their own lifetimes.
 
 use super::*;
-use crate::host::HostPair;
 #[cfg(feature = "sqlite")]
 use futures::future::ready;
 use futures::future::{Either, LocalBoxFuture, Ready};
-use query::PrefixRead;
 
 type CommitHook = Box<dyn FnMut() -> bool + Send>;
 type RollbackHook = Box<dyn FnMut() + Send>;
@@ -45,7 +43,6 @@ pub(super) trait Provider: Send {
         bind_root: bool,
         body: &mut dyn ScopeBody,
     ) -> Result<(), Error>;
-    async fn read_prefix(&self, read: PrefixRead<'_>) -> SqlResult<Vec<HostPair>>;
     fn execute_batch<'a>(&'a self, sql: &'a str) -> Command<'a, ()>;
     fn execute_schema_script<'a>(&'a self, sql: &'a str) -> Command<'a, ()> {
         self.execute_batch(sql)
@@ -247,9 +244,6 @@ impl Provider for rusqlite::Connection {
         }
     }
 
-    async fn read_prefix(&self, read: PrefixRead<'_>) -> SqlResult<Vec<HostPair>> {
-        read.native(self).await
-    }
     async fn transaction(
         &self,
         storage: &Storage,
@@ -343,10 +337,6 @@ impl<B: Backend> Provider for Managed<B> {
             interrupted: self.interrupted.clone(),
             hooks: Arc::default(),
         }))
-    }
-    async fn read_prefix(&self, read: PrefixRead<'_>) -> SqlResult<Vec<HostPair>> {
-        read.hosted(&*self.backend.current(), &self.interrupted)
-            .await
     }
     async fn transaction(
         &self,
