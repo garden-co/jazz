@@ -16,6 +16,8 @@ const load = (): BackendNative =>
 
 provideBackendNative(
   new Proxy({} as BackendNative, {
-    get: (_target, key) => load()[key as keyof BackendNative],
+    // Loading an optional peer (@vercel/functions, say) needs no addon.
+    get: (_target, key) =>
+      key === "importPeer" ? importNodePeer : load()[key as keyof BackendNative],
   }),
 );
