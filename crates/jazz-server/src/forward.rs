@@ -322,28 +322,8 @@ impl Forwarder {
         }
     }
 
-    /// The live core, looked up again if `wake` or stale; `wake` also
-    /// resumes its Sandbox and starts its core when it doesn't answer.
-    async fn target(&self, token: &str, claims: &Claims, wake: bool) -> Result<Target, String> {
-        if !wake
-            && let Some(target) = self.target.lock().await.clone()
-            && target.checked.elapsed() < TARGET_FRESH
-        {
-            return Ok(target);
-        }
-        let asked = Instant::now();
-        let _one = self.waking.lock().await;
-        // Another request may have looked it up (or woken it, if this one
-        // wakes) while this one waited.
-        if let Some(target) = self.target.lock().await.clone()
-            && (if wake {
-                target.woken.is_some_and(|woken| woken > asked)
-            } else {
-                target.checked > asked
-            })
-        {
-            return Ok(target);
-        }
+    /// The Sandbox the base's `jazz-live` tag names now.
+    async fn live_name(&self, token: &str, claims: &Claims) -> Result<String, String> {
         let base = self
             .api(
                 reqwest::Method::GET,
@@ -374,68 +354,107 @@ impl Forwarder {
                 "the base Sandbox's {LIVE_TAG} tag is not a Sandbox name"
             ));
         }
-        let resume: &[(&str, &str)] = if wake { &[("resume", "true")] } else { &[] };
-        let found = self
-            .api(
-                reqwest::Method::GET,
-                &format!("/v2/sandboxes/{live}"),
-                claims,
-                token,
-                resume,
-                None,
-            )
-            .await?;
-        let url = found
-            .get("routes")
-            .and_then(|r| r.as_array())
-            .and_then(|routes| {
-                routes
-                    .iter()
-                    .find(|r| r.get("port").and_then(|p| p.as_u64()) == Some(CORE_PORT))
-            })
-            .and_then(|r| r.get("url").and_then(|u| u.as_str()))
-            .map(|u| {
-                if u.starts_with("http") {
-                    u.to_owned()
-                } else {
-                    format!("https://{u}")
-                }
-            })
-            .ok_or_else(|| format!("Sandbox {live} publishes no port {CORE_PORT}"))?;
-        let session = found
-            .pointer("/session/id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let ends_at = match (
-            found.pointer("/session/startedAt").and_then(|v| v.as_u64()),
-            found.pointer("/session/timeout").and_then(|v| v.as_u64()),
-        ) {
-            (Some(started), Some(timeout)) => Some(started + timeout),
-            _ => None,
-        };
-        if wake && !self.healthy(&url).await {
-            info!("forwarding: starting the core in {live}");
-            self.api(
-                reqwest::Method::POST,
-                &format!("/v2/sandboxes/sessions/{session}/cmd"),
-                claims,
-                token,
-                &[],
-                Some(serde_json::json!({ "command": "bash", "args": ["-c", START_COMMAND], "env": {} })),
-            )
-            .await?;
-            let deadline = Instant::now() + WAKE_DEADLINE;
-            while !self.healthy(&url).await {
-                if Instant::now() > deadline {
-                    return Err(format!(
-                        "the core in {live} did not answer in {}s",
-                        WAKE_DEADLINE.as_secs()
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
+        Ok(live)
+    }
+
+    /// The live core, looked up again if `wake` or stale; `wake` also
+    /// resumes its Sandbox and starts its core when it doesn't answer.
+    async fn target(&self, token: &str, claims: &Claims, wake: bool) -> Result<Target, String> {
+        if !wake
+            && let Some(target) = self.target.lock().await.clone()
+            && target.checked.elapsed() < TARGET_FRESH
+        {
+            return Ok(target);
         }
+        let asked = Instant::now();
+        let _one = self.waking.lock().await;
+        // Another request may have looked it up (or woken it, if this one
+        // wakes) while this one waited.
+        if let Some(target) = self.target.lock().await.clone()
+            && (if wake {
+                target.woken.is_some_and(|woken| woken > asked)
+            } else {
+                target.checked > asked
+            })
+        {
+            return Ok(target);
+        }
+        let deadline = Instant::now() + WAKE_DEADLINE;
+        // The live Sandbox can change while this waits (a handover commits):
+        // the base's tag is read again on every poll, and a wake follows it.
+        let (live, url, session, ends_at) = 'follow: loop {
+            let live = self.live_name(token, claims).await?;
+            let resume: &[(&str, &str)] = if wake { &[("resume", "true")] } else { &[] };
+            let found = self
+                .api(
+                    reqwest::Method::GET,
+                    &format!("/v2/sandboxes/{live}"),
+                    claims,
+                    token,
+                    resume,
+                    None,
+                )
+                .await?;
+            let url = found
+                .get("routes")
+                .and_then(|r| r.as_array())
+                .and_then(|routes| {
+                    routes
+                        .iter()
+                        .find(|r| r.get("port").and_then(|p| p.as_u64()) == Some(CORE_PORT))
+                })
+                .and_then(|r| r.get("url").and_then(|u| u.as_str()))
+                .map(|u| {
+                    if u.starts_with("http") {
+                        u.to_owned()
+                    } else {
+                        format!("https://{u}")
+                    }
+                })
+                .ok_or_else(|| format!("Sandbox {live} publishes no port {CORE_PORT}"))?;
+            let session = found
+                .pointer("/session/id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let ends_at = match (
+                found.pointer("/session/startedAt").and_then(|v| v.as_u64()),
+                found.pointer("/session/timeout").and_then(|v| v.as_u64()),
+            ) {
+                (Some(started), Some(timeout)) => Some(started + timeout),
+                _ => None,
+            };
+            if wake && !self.healthy(&url).await {
+                info!("forwarding: starting the core in {live}");
+                self.api(
+                    reqwest::Method::POST,
+                    &format!("/v2/sandboxes/sessions/{session}/cmd"),
+                    claims,
+                    token,
+                    &[],
+                    Some(
+                        serde_json::json!({ "command": "bash", "args": ["-c", START_COMMAND], "env": {} }),
+                    ),
+                )
+                .await?;
+                while !self.healthy(&url).await {
+                    if Instant::now() > deadline {
+                        return Err(format!(
+                            "the core in {live} did not answer in {}s",
+                            WAKE_DEADLINE.as_secs()
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    // A handover may have moved the core meanwhile (this
+                    // one's core may be a fenced source that never starts).
+                    if self.live_name(token, claims).await? != live {
+                        info!("forwarding: {live} handed the core over; following");
+                        continue 'follow;
+                    }
+                }
+            }
+            break 'follow (live, url, session, ends_at);
+        };
         let now = Instant::now();
         let target = Target {
             name: live,

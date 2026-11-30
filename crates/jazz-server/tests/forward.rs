@@ -146,6 +146,10 @@ struct Api {
     ends_in_ms: std::sync::atomic::AtomicU64,
     /// The API refuses every call (with a body the caller must never see).
     refuse: AtomicBool,
+    /// Starting base-g1's core does nothing (a fenced source refuses it).
+    g1_refuses_starts: AtomicBool,
+    /// A second live core, base-g2 (session s2), once a handover moves there.
+    g2: std::sync::Mutex<Option<(String, Arc<Live>)>>,
     live: Arc<Live>,
     calls: AtomicUsize,
 }
@@ -186,18 +190,31 @@ async fn vercel_api(api: Arc<Api>) -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+        let (session, url) = if name == "base-g2" {
+            ("s2", api.g2.lock().unwrap().as_ref().unwrap().0.clone())
+        } else {
+            ("s1", api.live_url.lock().unwrap().clone())
+        };
         Json(json!({
             "sandbox": { "name": name },
-            "session": { "id": "s1", "startedAt": now, "timeout": api.ends_in_ms.load(Ordering::SeqCst) },
-            "routes": [{ "port": 1625, "subdomain": "x", "url": api.live_url.lock().unwrap().clone() }],
+            "session": { "id": session, "startedAt": now, "timeout": api.ends_in_ms.load(Ordering::SeqCst) },
+            "routes": [{ "port": 1625, "subdomain": "x", "url": url }],
         }))
         .into_response()
     }
-    async fn command(State(api): State<Arc<Api>>, body: String) -> Response {
+    async fn command(
+        State(api): State<Arc<Api>>,
+        axum::extract::Path(session): axum::extract::Path<String>,
+        body: String,
+    ) -> Response {
         api.calls.fetch_add(1, Ordering::SeqCst);
         assert!(body.contains("/data/start.sh"), "{body}");
         api.starts.fetch_add(1, Ordering::SeqCst);
-        api.live.up.store(true, Ordering::SeqCst);
+        if session == "s2" {
+            api.g2.lock().unwrap().as_ref().unwrap().1.up.store(true, Ordering::SeqCst);
+        } else if !api.g1_refuses_starts.load(Ordering::SeqCst) {
+            api.live.up.store(true, Ordering::SeqCst);
+        }
         Json(json!({ "command": { "id": "c1" } })).into_response()
     }
     async fn extend(State(api): State<Arc<Api>>) -> Response {
@@ -208,7 +225,7 @@ async fn vercel_api(api: Arc<Api>) -> String {
     serve(
         Router::new()
             .route("/v2/sandboxes/{name}", get(sandbox))
-            .route("/v2/sandboxes/sessions/s1/cmd", post(command))
+            .route("/v2/sandboxes/sessions/{session}/cmd", post(command))
             .route("/v2/sandboxes/sessions/s1/extend-timeout", post(extend))
             .with_state(api),
     )
@@ -347,6 +364,28 @@ async fn wakes_a_live_core_that_stopped_then_forwards() {
     assert_eq!(response.text().await.unwrap(), "/apps/a/write:w1");
     assert_eq!(s.api.resumes.load(Ordering::SeqCst), 1);
     assert_eq!(s.api.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn follows_a_handover_while_waking_a_core_that_never_starts() {
+    // The live core is a source being fenced: its start is refused. Its
+    // handover commits 1.5 s later, to base-g2.
+    let s = setup(false, 3_600_000).await;
+    s.api.g1_refuses_starts.store(true, Ordering::SeqCst);
+    let g2 = Arc::new(Live::default());
+    g2.up.store(true, Ordering::SeqCst);
+    *s.api.g2.lock().unwrap() = Some((live_core(g2.clone()).await, g2.clone()));
+    let api = s.api.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        *api.live_name.lock().unwrap() = "base-g2".into();
+    });
+    let t0 = std::time::Instant::now();
+    let response = get_with(&s, &s.token()).await;
+    assert_eq!(response.status(), 201);
+    assert_eq!(g2.requests.load(Ordering::SeqCst), 1);
+    // About a second after the commit, not the wake's 60 s deadline.
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
 }
 
 #[tokio::test]
