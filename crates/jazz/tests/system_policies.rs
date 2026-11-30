@@ -221,6 +221,64 @@ fn an_unknown_system_policies_version_is_refused_as_unsupported() {
     );
 }
 
+/// System policies apply to Jazz's system tables, which only an app with
+/// encrypted tables has. On a plaintext app a version newer than this Jazz
+/// is refused as unsupported, as on any app, and any other version than
+/// the first is refused as invalid, by the deploy and the loader alike.
+#[test]
+fn a_plaintext_app_takes_no_system_policies_version() {
+    use jazz::tools::deployment::DeploymentError;
+    use jazz::tools::deployment::artifact::ArtifactErrorKind;
+    const PLAIN: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": { "notes": { "columns": { "title": "string" } } } }"#;
+    const OPEN: &[u8] = br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "notes": { "read": "true" } } }"#;
+    let plain = load(PLAIN.as_bytes(), OPEN).unwrap();
+    let newest = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+    let deploy = |version: u32| {
+        let mut encryption = plain.encryption().clone();
+        encryption.settings.system_policies = version;
+        prepare_encrypted_deployment(
+            &DeploymentCatalogue::default(),
+            plain.deployment_request(false),
+            &encryption,
+        )
+    };
+    assert!(matches!(
+        deploy(17),
+        Err(DeploymentError::UnsupportedSystemPolicies { version: 17, newest: n }) if n == newest
+    ));
+    assert!(matches!(
+        deploy(COMPACTION_SYSTEM_POLICIES),
+        Err(DeploymentError::InvalidSchema { .. })
+    ));
+    assert!(deploy(1).is_ok());
+
+    let with = |settings: &str| {
+        PLAIN.replacen(
+            r#""tables""#,
+            &format!(r#""encryption": {settings}, "tables""#),
+            1,
+        )
+    };
+    let kind = |settings: &str| {
+        load(with(settings).as_bytes(), OPEN)
+            .map(|_| ())
+            .map_err(|e| e.kind())
+    };
+    assert_eq!(
+        kind(r#"{ "systemPolicies": 17 }"#),
+        Err(ArtifactErrorKind::UnsupportedSystemPolicies)
+    );
+    assert_eq!(
+        kind(&format!(
+            r#"{{ "systemPolicies": {COMPACTION_SYSTEM_POLICIES} }}"#
+        )),
+        Err(ArtifactErrorKind::Refused)
+    );
+    assert_eq!(kind(r#"{ "systemPolicies": 1 }"#), Ok(()));
+}
+
 /// The settings decoders refuse a key they do not know, so a release before
 /// a new setting refuses it rather than deploying without it: this
 /// release's refuses a later one's, as the first release's refuses

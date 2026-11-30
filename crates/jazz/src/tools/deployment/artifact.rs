@@ -1193,6 +1193,23 @@ fn read_app(json: &[u8]) -> Result<app_file::AppFile, ArtifactError> {
             ))
         });
     }
+    // As the deploy refuses it: system policies apply to Jazz's system
+    // tables, which only an app with encrypted tables has.
+    if let Some(settings) = &file.settings
+        && settings.system_policies
+            != crate::tools::public_schema::EncryptionSettings::default().system_policies
+        && file.current_encryption.is_empty()
+        && file
+            .history_encryption
+            .iter()
+            .all(|entries| entries.is_empty())
+    {
+        return Err(ArtifactError::new(format!(
+            "encryption.systemPolicies: {} applies to Jazz's system tables, which an app \
+             without encrypted tables doesn't have: leave it out",
+            settings.system_policies
+        )));
+    }
     Ok(file)
 }
 

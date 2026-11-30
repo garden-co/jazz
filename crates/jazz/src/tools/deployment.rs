@@ -608,7 +608,9 @@ fn prepare(
 }
 
 /// The app's `encryption.systemPolicies`, before anything else: a version
-/// newer than this server derives is unsupported whatever the app declares.
+/// newer than this server derives is unsupported whatever the app declares,
+/// and one other than the first is refused for an app with no encrypted
+/// table, which has no system tables for it to apply to.
 fn check_system_policies_setting(
     encryption: &artifact::DeclaredEncryption,
     target: SchemaHash,
@@ -629,6 +631,14 @@ fn check_system_policies_setting(
             newest: unsupported.newest,
         }
     })?;
+    if version != crate::tools::public_schema::EncryptionSettings::default().system_policies
+        && encryption.versions.is_empty()
+    {
+        return Err(invalid(format!(
+            "systemPolicies {version} applies to Jazz's system tables, which an app without \
+             encrypted tables doesn't have: leave it out"
+        )));
+    }
     Ok(())
 }
 
