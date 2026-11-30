@@ -10,6 +10,77 @@ use crate::bindings::{self, Staleness};
 use crate::{App, Lang};
 use jazz::tools::deployment::artifact::{self, APP_FILE, PERMISSIONS_FILE};
 
+/// Why a command refused: its message, and for a refusal callers must tell
+/// apart without reading it, a JavaScript `error.code` for the bindings.
+/// Reads as the message (`&str`), so callers that only print it don't
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectError {
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl ProjectError {
+    /// The bindings' `error.code`, when the refusal has one: system
+    /// policies newer than this Jazz derives.
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+
+    fn from_artifact(error: artifact::ArtifactError) -> Self {
+        Self {
+            code: (error.kind() == artifact::ArtifactErrorKind::UnsupportedSystemPolicies)
+                .then_some(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE),
+            message: error.to_string(),
+        }
+    }
+
+    fn from_codegen(error: crate::CodegenError) -> Self {
+        Self {
+            code: error
+                .is_unsupported_system_policies()
+                .then_some(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<String> for ProjectError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+        }
+    }
+}
+
+impl std::ops::Deref for ProjectError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProjectError {}
+
+impl From<ProjectError> for String {
+    fn from(error: ProjectError) -> Self {
+        error.message
+    }
+}
+
+impl PartialEq<String> for ProjectError {
+    fn eq(&self, other: &String) -> bool {
+        self.message == *other
+    }
+}
+
 /// What a command did, for the caller to print.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -150,13 +221,13 @@ pub fn languages_or(
 /// bindings; otherwise regenerate them, unless `tables` changed without a
 /// migration (the bindings hold the only copy of the version to migrate
 /// from), which is refused before any file is written.
-pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, String> {
+pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, ProjectError> {
     let mut outcome = Outcome::default();
     let app_json = read(&dir.join(APP_FILE))?;
-    let app = App::load(&app_json).map_err(|error| error.to_string())?;
+    let app = App::load(&app_json).map_err(ProjectError::from_artifact)?;
     outcome.warnings.extend(app.warnings.iter().cloned());
     if let Some(permissions) = read_optional(&dir.join(PERMISSIONS_FILE))? {
-        artifact::load(&app_json, permissions.as_bytes()).map_err(|error| error.to_string())?;
+        artifact::load(&app_json, permissions.as_bytes()).map_err(ProjectError::from_artifact)?;
     }
     let mut stale = Vec::new();
     // Current by their source and format; plain `generate` still rewrites
@@ -185,7 +256,8 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
                     "{}: {}",
                     shown(&path),
                     Staleness::SchemaChanged.message(lang)
-                ));
+                )
+                .into());
             }
             Some(Staleness::Unreadable(why)) if !check => {
                 outcome.warnings.push(format!(
@@ -207,14 +279,15 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
                 skipped.push(format!("{}: {error}", shown(&path)));
                 continue;
             }
-            Err(error) => return Err(format!("{}: {error}", shown(&path))),
+            Err(error) => return Err(format!("{}: {error}", shown(&path)).into()),
         };
         if check {
             return Err(match staleness {
                 // "no <file>: …" names the file already.
                 Staleness::Missing => Staleness::Missing.message(selected.lang),
                 other => format!("{}: {}", shown(&path), other.message(selected.lang)),
-            });
+            }
+            .into());
         }
         generated.push((selected.lang, path, text));
     }
@@ -237,7 +310,7 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
     if !skipped.is_empty() {
         // Some other language must be the app's.
         if current == 0 && generated.is_empty() {
-            return Err(skipped.join("\n"));
+            return Err(skipped.join("\n").into());
         }
         outcome.warnings.extend(
             skipped
@@ -260,7 +333,11 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
 /// Write the migration from the version `dir`'s committed bindings were
 /// generated from to its edited `tables`, named `name`, and regenerate the
 /// bindings in each of `langs` once the migration has no TODOs left.
-pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<Outcome, String> {
+pub fn migrations_create(
+    dir: &Path,
+    langs: &[Selected],
+    name: &str,
+) -> Result<Outcome, ProjectError> {
     let mut outcome = Outcome::default();
     let app_path = dir.join(APP_FILE);
     let app_json = read(&app_path)?;
@@ -281,7 +358,7 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
         return Ok(outcome);
     };
     let created = crate::migrations::create(lang, &app_json, Some(&text), name)
-        .map_err(|error| error.to_string())?;
+        .map_err(ProjectError::from_codegen)?;
     // Unchanged `tables` may still move an encrypted app to the newest
     // system policies, which changes the file but adds no version.
     if !created.changed && created.app.as_bytes() == app_json.as_slice() {

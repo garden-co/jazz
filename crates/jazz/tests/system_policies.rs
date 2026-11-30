@@ -168,15 +168,24 @@ fn both_system_policies_versions_stay_live_on_one_store() {
     assert_eq!(pin(&server, b), Ok(()));
 }
 
-/// A version newer than this Jazz knows is refused by the loader and by the
-/// deploy, each naming what to upgrade; so is a value that is no version.
+/// A version newer than this Jazz knows is unsupported, not invalid: the
+/// loader and the deploy refuse it with their own typed refusal, which
+/// callers tell from a malformed file by its kind, not its prose. A value
+/// that is no version is refused as invalid.
 #[test]
-fn an_unknown_system_policies_version_is_refused() {
-    let unknown = jazz::tools::deployment::artifact::system_tables::latest_system_policies() + 1;
-    let error = app_at(serde_json::json!({ "systemPolicies": unknown })).unwrap_err();
-    assert!(
-        error.contains(&format!("unknown system policies version {unknown}"))
-            && error.contains("upgrade the loader"),
+fn an_unknown_system_policies_version_is_refused_as_unsupported() {
+    use jazz::tools::deployment::DeploymentError;
+    use jazz::tools::deployment::artifact::ArtifactErrorKind;
+    let newest = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+    let unknown = newest + 1;
+    let error = load(
+        app_file(serde_json::json!({ "systemPolicies": unknown })).as_bytes(),
+        PERMISSIONS,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        ArtifactErrorKind::UnsupportedSystemPolicies,
         "{error}"
     );
     for value in [
@@ -185,11 +194,12 @@ fn an_unknown_system_policies_version_is_refused() {
         serde_json::json!(1.5),
         serde_json::json!("2"),
     ] {
-        let error = app_at(serde_json::json!({ "systemPolicies": value })).unwrap_err();
-        assert!(
-            error.contains("expected a positive integer"),
-            "{value}: {error}"
-        );
+        let error = load(
+            app_file(serde_json::json!({ "systemPolicies": value })).as_bytes(),
+            PERMISSIONS,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ArtifactErrorKind::Refused, "{value}: {error}");
     }
 
     let app = app_at(serde_json::json!({})).unwrap();
@@ -200,12 +210,14 @@ fn an_unknown_system_policies_version_is_refused() {
         app.deployment_request(false),
         &encryption,
     )
-    .unwrap_err()
-    .to_string();
+    .unwrap_err();
     assert!(
-        error.contains(&format!("unknown system policies version {unknown}"))
-            && error.contains("upgrade the server"),
-        "{error}"
+        matches!(
+            error,
+            DeploymentError::UnsupportedSystemPolicies { version, newest: n }
+                if version == unknown && n == newest
+        ),
+        "{error:?}"
     );
 }
 

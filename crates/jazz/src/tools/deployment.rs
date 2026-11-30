@@ -124,6 +124,13 @@ pub enum DeploymentError {
         target: SchemaHash,
         tables: Vec<TableName>,
     },
+    /// The app asks for system policies newer than this server derives:
+    /// unsupported, not invalid. Refused whatever the app declares.
+    #[error(
+        "system policies version {version} is newer than this server supports (up to {newest}): \
+         upgrade the server"
+    )]
+    UnsupportedSystemPolicies { version: u32, newest: u32 },
 }
 
 fn display_tables(tables: &[TableName]) -> String {
@@ -437,6 +444,9 @@ fn prepare(
     mut request: DeploymentRequest,
     encryption: Option<&artifact::DeclaredEncryption>,
 ) -> Result<(PreparedDeployment, Vec<String>), DeploymentError> {
+    if let Some(encryption) = encryption {
+        check_system_policies_setting(encryption, request.target_schema_hash)?;
+    }
     let mut schemas = BTreeMap::new();
     for schema in &stored.schemas {
         schemas.insert(SchemaHash::compute(schema).0, structural(schema.clone()));
@@ -595,6 +605,31 @@ fn prepare(
         },
         warnings,
     ))
+}
+
+/// The app's `encryption.systemPolicies`, before anything else: a version
+/// newer than this server derives is unsupported whatever the app declares.
+fn check_system_policies_setting(
+    encryption: &artifact::DeclaredEncryption,
+    target: SchemaHash,
+) -> Result<(), DeploymentError> {
+    let version = encryption.settings.system_policies;
+    let invalid = |reason: String| DeploymentError::InvalidSchema {
+        schema: target,
+        reason: format!("encryption: {reason}"),
+    };
+    if version == 0 {
+        return Err(invalid(
+            "systemPolicies must be a positive integer".to_owned(),
+        ));
+    }
+    artifact::system_tables::supports_system_policies(version).map_err(|unsupported| {
+        DeploymentError::UnsupportedSystemPolicies {
+            version,
+            newest: unsupported.newest,
+        }
+    })?;
+    Ok(())
 }
 
 /// The encryption checks of [`prepare_encrypted_deployment`], on the

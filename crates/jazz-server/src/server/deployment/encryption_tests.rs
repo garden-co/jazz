@@ -99,6 +99,24 @@ async fn an_app_with_encryption_declarations_deploys() {
     assert_eq!(body["changed"], false);
 }
 
+/// A system policies version newer than this server derives is refused as
+/// unsupported, with its own code and the versions in its details: a
+/// backend tells it from an invalid schema without reading the message.
+#[tokio::test]
+async fn a_newer_system_policies_version_is_refused_with_its_own_code() {
+    let router = router().await;
+    let newest = artifact::system_tables::latest_system_policies();
+    let mut body = loaded("ownerId = session.user").deployment_body(false);
+    body["encryption"]["settings"]["systemPolicies"] = json!(newest + 1);
+    let (status, error) = publish(&router, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert_eq!(error["code"], "unsupported_system_policies", "{error}");
+    assert_eq!(
+        error["details"],
+        json!({ "version": newest + 1, "newest": newest })
+    );
+}
+
 /// The server warns of a broad space-table update rule it can see.
 #[tokio::test]
 async fn the_deploy_answers_with_its_warnings() {

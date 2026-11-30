@@ -81,6 +81,11 @@ pub enum ArtifactErrorKind {
     /// The input is fine, but the files can't express it (yet): the writer
     /// refuses rather than write something that reads back differently.
     Unsupported,
+    /// The file asks for system policies newer than this Jazz derives
+    /// (`encryption.systemPolicies`): upgrade Jazz. Bindings give it
+    /// `error.code`
+    /// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
+    UnsupportedSystemPolicies,
 }
 
 /// The JavaScript `error.code` bindings give an
@@ -1176,7 +1181,19 @@ fn declarations_for_versions(
 fn read_app(json: &[u8]) -> Result<app_file::AppFile, ArtifactError> {
     let root = read_version(APP_FILE, json)?;
     refuse_todos(&root)?;
-    app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))
+    let file = app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))?;
+    if let Some(settings) = &file.settings
+        && let Err(unsupported) = system_tables::supports_system_policies(settings.system_policies)
+    {
+        return Err(ArtifactError {
+            kind: ArtifactErrorKind::UnsupportedSystemPolicies,
+            ..ArtifactError::new(format!(
+                "encryption.systemPolicies: {}",
+                unsupported.message("loader")
+            ))
+        });
+    }
+    Ok(file)
 }
 
 /// A string value starting with this is a decision `jazz-tools migrations

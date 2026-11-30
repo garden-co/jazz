@@ -679,8 +679,8 @@ fn read_settings(value: &Json, path: &str) -> Result<EncryptionSettings, Refusal
                 _ => None,
             }
             .ok_or_else(|| refuse(&path, "expected a positive integer"))?;
-            super::system_tables::check_system_policies(version, "loader")
-                .map_err(|e| refuse(&path, e))?;
+            // A version newer than this loader's is refused as unsupported
+            // once the file is read (`read_app`), not as a malformed file.
             version
         }
     };

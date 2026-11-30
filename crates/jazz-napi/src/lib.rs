@@ -471,7 +471,7 @@ pub fn generate_for_dir(dir: String, options: Option<DirOptions>) -> js::Result<
     let check = options.as_ref().and_then(|o| o.check).unwrap_or(false);
     jazz_codegen::project::generate(dir, &langs, check)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
 }
 
 /// `jazz-tools migrations create --name <name>` in `dir`, as the
@@ -486,7 +486,19 @@ pub fn migrations_create_for_dir(
     let langs = dir_languages(dir, &options)?;
     jazz_codegen::project::migrations_create(dir, &langs, &name)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
+}
+
+/// A refusal of `generate` or `migrations create` on a directory, with its
+/// `error.code` when it has one.
+fn project_error(error: jazz_codegen::project::ProjectError) -> BindingError {
+    match error.code() {
+        Some(code) => BindingError(napi::Error::new(
+            JsErrorCode(code.to_owned()),
+            error.to_string(),
+        )),
+        None => napi::Error::from_reason(error.to_string()).into(),
+    }
 }
 
 /// A codegen refusal, coded as [`artifact_error`] codes the loaders'.
@@ -497,6 +509,11 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
             error.message().to_owned(),
         ))
+    } else if error.is_unsupported_system_policies() {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
+            error.message().to_owned(),
+        ))
     } else {
         napi::Error::from_reason(error.message().to_owned()).into()
     }
@@ -505,12 +522,19 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
 /// An app-file refusal: what the files can't express (yet) throws with
 /// `error.code` [`UNSUPPORTED_CODE`](jazz::tools::deployment::artifact::UNSUPPORTED_CODE)
 /// (`"JAZZ_APP_FILES_UNSUPPORTED"`); every other refusal keeps the default
-/// `GenericFailure`.
+/// `GenericFailure`, except system policies newer than this Jazz derives,
+/// which throw with `error.code`
+/// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](jazz::tools::deployment::artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
 fn artifact_error(error: jazz::tools::deployment::artifact::ArtifactError) -> BindingError {
     use jazz::tools::deployment::artifact;
     if error.is_unsupported() {
         BindingError(napi::Error::new(
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
+            error.to_string(),
+        ))
+    } else if error.kind() == artifact::ArtifactErrorKind::UnsupportedSystemPolicies {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
             error.to_string(),
         ))
     } else {

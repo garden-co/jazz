@@ -808,16 +808,55 @@ pub fn latest_system_policies() -> u32 {
     LATEST_RELEASED_SYSTEM_POLICIES
 }
 
+/// The code of an [`UnsupportedSystemPolicies`] refusal: the deploy's
+/// HTTP `code`. The loaders' JavaScript `error.code` is
+/// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`].
+pub const UNSUPPORTED_SYSTEM_POLICIES_CODE: &str = "unsupported_system_policies";
+
+/// The JavaScript `error.code` of an [`UnsupportedSystemPolicies`] refusal
+/// by the loaders.
+pub const UNSUPPORTED_SYSTEM_POLICIES_JS_CODE: &str = "JAZZ_UNSUPPORTED_SYSTEM_POLICIES";
+
+/// A system policies version newer than this build derives. The app is not
+/// wrong: this Jazz is older than it, and refuses it rather than derive
+/// another version's rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedSystemPolicies {
+    /// The version asked for.
+    pub version: u32,
+    /// The newest version this build derives.
+    pub newest: u32,
+}
+
+impl UnsupportedSystemPolicies {
+    /// The refusal, saying to upgrade `component` (the loader, the server).
+    pub fn message(&self, component: &str) -> String {
+        format!(
+            "system policies version {} is newer than this {component} supports (up to {}): \
+             upgrade the {component}",
+            self.version, self.newest
+        )
+    }
+}
+
+/// Whether this build derives system policies `version`: `Err` when it is
+/// newer than the newest one. Zero is no version at all; callers refuse it
+/// as invalid before asking.
+pub fn supports_system_policies(version: u32) -> Result<(), UnsupportedSystemPolicies> {
+    let newest = latest_system_policies();
+    if version > newest {
+        return Err(UnsupportedSystemPolicies { version, newest });
+    }
+    Ok(())
+}
+
 /// Refuses a system policies version this build does not derive, saying
 /// to upgrade `component` (the loader, the server).
 pub fn check_system_policies(version: u32, component: &str) -> Result<(), String> {
-    if (1..=latest_system_policies()).contains(&version) {
-        Ok(())
-    } else {
-        Err(format!(
-            "unknown system policies version {version}; upgrade the {component}"
-        ))
+    if version == 0 {
+        return Err("system policies version 0 is not a version".to_owned());
     }
+    supports_system_policies(version).map_err(|unsupported| unsupported.message(component))
 }
 
 /// The policies of every system table, derived from the app's encryption

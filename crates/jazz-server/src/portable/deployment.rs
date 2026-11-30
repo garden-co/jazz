@@ -313,6 +313,10 @@ impl From<DeploymentError> for DeployError {
                 "drops_history",
                 serde_json::json!({"target":target.to_string(),"tables":tables.iter().map(|t| t.as_str()).collect::<Vec<_>>()}),
             ),
+            UnsupportedSystemPolicies { version, newest } => (
+                jazz::tools::deployment::artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_CODE,
+                serde_json::json!({"version":version,"newest":newest}),
+            ),
         };
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
