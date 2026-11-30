@@ -40,8 +40,8 @@ pub use crate::compile::set_hoist_pinned_policies;
 pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
-    fail_rechecks_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
-    set_policy_pins_for_test,
+    fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
+    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
@@ -743,6 +743,10 @@ enum Decode {
 /// Large-value nodes one tick may reclaim.
 const RECLAIM_NODES_PER_TICK: usize = 256;
 
+/// The first and longest waits (ms) before a creator index step that did
+/// not complete is tried again ([`Store::claim_creator_step`]).
+const CREATOR_RETRY_MS: (i64, i64) = (1_000, 60_000);
+
 /// Leaves one tick may move to, or delete from, the chunk store.
 const CHUNK_STORE_NODES_PER_TICK: usize = 256;
 
@@ -1105,6 +1109,18 @@ pub(crate) fn plan_oracle() -> bool {
     {
         false
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_REFRESHES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Tests only: make the next `n` recomputations of the missing creator
+/// indexes on this thread fail, as a failed read of the catalogue would.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_refreshes_for_test(n: u32) {
+    FAIL_CREATOR_REFRESHES.with(|cell| cell.set(n));
 }
 
 /// Tests only: compare every kept statement (a relation's or a re-check's)
@@ -2175,6 +2191,11 @@ impl Db {
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
                 seq_uncovered: Cell::new(seq_uncovered),
+                creator_missing: RefCell::default(),
+                creator_armed: Cell::new(false),
+                creator_stale: Cell::new(true),
+                creator_failures: Cell::new(0),
+                creator_retry_at: Cell::new(None),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
@@ -2330,6 +2351,13 @@ impl Db {
             inner.load_shard().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
+            // An open does no creator index work, not even reading the
+            // catalogue for it: ticks after an existing store's first write
+            // find and build what is missing; a fresh store is being
+            // created, so its ticks may do that now.
+            if fresh {
+                inner.creator_armed.set(true);
+            }
         }
         Ok(db)
     }
@@ -2745,7 +2773,28 @@ impl Db {
         true
     }
 
+    /// Whether a tick has creator index work to do now (one table's index
+    /// to build, or which ones are missing to find): a host that ticks only
+    /// when there is work ticks for this too, or an idle store never builds
+    /// them.
+    pub fn creator_index_pending(&self) -> bool {
+        self.creator_index_due_in_ms() == Some(0)
+    }
+
+    /// When a tick next has creator index work to do: `None` when it has
+    /// none, `Some(0)` when it is due now, else the milliseconds until a
+    /// failed step's retry is due. A host that ticks only on demand ticks
+    /// then (a timer, a Durable Object's alarm), so an idle store retries
+    /// when the retry is due and never sooner.
+    pub fn creator_index_due_in_ms(&self) -> Option<u64> {
+        self.inner.creator_index_due_in_ms()
+    }
+
     pub async fn tick(&self) -> Result<(), Error> {
+        // A due creator step is claimed first: a tick that fails before it
+        // reaches the step backs it off as a failed step does, so a host
+        // that ticks while work is due does not retry the failure at once.
+        let claimed = self.inner.claim_creator_step();
         #[cfg(any(test, feature = "testing"))]
         if let Some(code) = {
             let _operation = self.write_operation().await;
@@ -2766,7 +2815,19 @@ impl Db {
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
         }
-        self.pump_chunk_store().await
+        let pumped = self.pump_chunk_store().await;
+        // Last, and never failing the tick: a creator index is an
+        // optimisation, so its failure is logged and retried later, and
+        // holds up no other work. A step that came due during this tick (a
+        // write it applied) runs too.
+        {
+            let _operation = self.write_operation().await;
+            let inner = self.inner.without_overlay();
+            if claimed || inner.claim_creator_step() {
+                inner.build_next_creator_index().await;
+            }
+        }
+        pumped
     }
 
     /// Fetch the offloaded nodes reads wait on, move settled leaves to the
@@ -4522,6 +4583,11 @@ impl Db {
                         ));
                     }
                 }
+                // A permissions revision or bundle may bring a creator
+                // policy without a new version: the ticks build its index.
+                let inner = self.inner.without_overlay();
+                inner.creator_stale.set(true);
+                inner.creator_armed.set(true);
                 Ok(())
             })
             .await;
@@ -4724,6 +4790,10 @@ impl Db {
             {
                 Rc::make_mut(&mut *inner.admitted.borrow_mut()).push((version, schema));
             }
+            // Admitting writes the file: the ticks build an index the
+            // version's policies call for.
+            inner.creator_stale.set(true);
+            inner.creator_armed.set(true);
         }
         let inner = self.inner.without_overlay();
         inner.reset_everything().await;
@@ -4871,6 +4941,11 @@ impl Store {
         }
         let owner = Rc::new(self.named(&self.owner().jazz));
         self.owner.replace(owner.clone());
+        // No creator index work: a mirrored version is structural (sync
+        // carries no policies or permissions), so it brings no creator
+        // check. This store's creator checks come from its own schema (an
+        // open) and from deploys applied to it (`apply_catalogue`), which
+        // mark the work.
         self.reset_everything().await;
         // This store's own sessions (a worker's tabs) are sent the versions
         // it just took.
@@ -5142,8 +5217,11 @@ impl Store {
     /// Neither an open nor a replica's sync tick calls it: a store that is
     /// opened, read and ticked but never written keeps its file. Missing a
     /// write path only costs a scan at the next open, never a wrong seq:
-    /// an uncovered table is always scanned.
+    /// an uncovered table is always scanned. Calling it also lets later
+    /// ticks build the creator indexes the store lacks
+    /// ([`Store::build_next_creator_index`]); the write itself builds none.
     pub(crate) async fn cover_commit_seq(&self) -> Result<(), Error> {
+        self.creator_armed.set(true);
         if !self.seq_uncovered.get() {
             return Ok(());
         }
@@ -5177,6 +5255,175 @@ impl Store {
         // open finds those tables uncovered and scans them again.
         self.seq_uncovered.set(false);
         Ok(())
+    }
+
+    /// Recompute which creator-code indexes the store lacks: a table gets
+    /// one when a policy checked on its rows compares the creator's account
+    /// (see [`crate::values::creator_checked`]), whether the policy comes
+    /// from the current schema, an admitted version, a permissions revision
+    /// or a published bundle. Only reads the file. A permissions revision or
+    /// bundle this build cannot decode is skipped: its tables keep scanning.
+    async fn refresh_creator_indexes(&self) -> Result<(), Error> {
+        #[cfg(any(test, feature = "testing"))]
+        if FAIL_CREATOR_REFRESHES.with(|cell| {
+            let left = cell.get();
+            cell.set(left.saturating_sub(1));
+            left > 0
+        }) {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                "creator index refresh failed (test)",
+            ));
+        }
+        let mut schemas = vec![(*self.owner()).clone()];
+        schemas.extend(
+            self.admitted()
+                .iter()
+                .map(|(_, admitted)| self.named(admitted)),
+        );
+        let mut wanted = BTreeSet::new();
+        for schema in &schemas {
+            wanted.extend(crate::values::creator_checked(
+                schema
+                    .tables
+                    .values()
+                    .map(|table| (table.name.as_str(), &table.policies)),
+            ));
+        }
+        for permissions in &crate::catalogue::granted_permissions(&self.conn).await? {
+            wanted.extend(crate::values::creator_checked(
+                permissions
+                    .iter()
+                    .map(|(name, policies)| (name.as_str(), policies)),
+            ));
+        }
+        let existing: BTreeSet<String> = {
+            let mut statement = self
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .map_err(storage)?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .await
+                .map_err(storage)?
+                .collect::<BTreeSet<String>>()
+                .await
+                .map_err(storage)?
+        };
+        let physical = self.physical();
+        let index = crate::values::CREATOR_INDEX.map(str::to_owned);
+        let mut missing = BTreeMap::new();
+        for name in &wanted {
+            for schema in &schemas {
+                let Ok(table) = schema.table(name) else {
+                    continue;
+                };
+                if physical.tables.contains_key(&table.stored)
+                    && !existing.contains(&table.index_name(&index))
+                {
+                    missing
+                        .entry(table.stored.clone())
+                        .or_insert_with(|| table.index_ddl(&index));
+                }
+            }
+        }
+        self.creator_missing.replace(missing);
+        Ok(())
+    }
+
+    /// When a tick next has creator index work: `None` when there is none
+    /// (the store was not written since it opened, or nothing is missing
+    /// and nothing is due a recomputation), `Some(0)` when it is due now,
+    /// else the milliseconds until a failed step's retry.
+    fn creator_index_due_in_ms(&self) -> Option<u64> {
+        if !self.creator_armed.get()
+            || (!self.creator_stale.get() && self.creator_missing.borrow().is_empty())
+        {
+            return None;
+        }
+        let Some(at) = self.creator_retry_at.get() else {
+            return Some(0);
+        };
+        let wait = at.saturating_sub(self.now_ms());
+        // A clock set back past the longest wait: due now, not stuck.
+        Some(if wait > CREATOR_RETRY_MS.1 {
+            0
+        } else {
+            wait.max(0) as u64
+        })
+    }
+
+    /// Claim this tick's creator step if one is due: its retry is pushed
+    /// back (doubling with each claim in a row, up to
+    /// [`CREATOR_RETRY_MS`]) until [`Self::build_next_creator_index`]
+    /// completes it. A tick that fails before the step, or a step that
+    /// fails, leaves the retry pushed back.
+    fn claim_creator_step(&self) -> bool {
+        if self.creator_index_due_in_ms() != Some(0) {
+            return false;
+        }
+        let failures = self.creator_failures.get();
+        let (first, longest) = CREATOR_RETRY_MS;
+        let wait = first.saturating_mul(1 << failures.min(20)).min(longest);
+        self.creator_failures.set(failures.saturating_add(1));
+        self.creator_retry_at
+            .set(Some(self.now_ms().saturating_add(wait)));
+        true
+    }
+
+    /// Build one missing creator-code index, in a scope of its own, once
+    /// the store has been written since it opened (by a write, its
+    /// creation, an admission or a deploy, which only mark the index
+    /// missing): each tick builds at most one table's, so the build stalls
+    /// no write, admission or deploy, and an index on a large table holds up
+    /// the writer for one table at a time. An open and a store that is
+    /// opened, read and ticked but never written keep the file. Until a
+    /// table has its index, its creator checks read the same rows and scan.
+    /// A build that fails is logged and given up until the store next opens,
+    /// admits a version or takes a deploy.
+    ///
+    /// It runs as a claimed step ([`Self::claim_creator_step`]): it first
+    /// recomputes the missing set if that is stale. A failed recomputation
+    /// is logged and leaves the claim's retry in place; once it succeeds
+    /// the retry is cleared.
+    async fn build_next_creator_index(&self) {
+        if self.creator_stale.get() {
+            if let Err(error) = self.refresh_creator_indexes().await {
+                tracing::warn!(
+                    failures = self.creator_failures.get(),
+                    "could not find which creator indexes are missing; retrying later: {error}"
+                );
+                return;
+            }
+            self.creator_stale.set(false);
+        }
+        self.creator_failures.set(0);
+        self.creator_retry_at.set(None);
+        let Some((table, ddl)) = self
+            .creator_missing
+            .borrow()
+            .first_key_value()
+            .map(|(table, ddl)| (table.clone(), ddl.clone()))
+        else {
+            return;
+        };
+        let conn = self.conn.clone();
+        let built = conn
+            .db_scope("jazz_creator_index", async || {
+                execute_script(&self.conn, &ddl).await
+            })
+            .await;
+        // Built or not, the table leaves the queue: a build that fails (a
+        // storage quota, a name in the way) is not retried on every tick
+        // nor holds up the tables behind it. Its creator checks keep
+        // scanning, and the next open, admission or deploy tries again.
+        self.creator_missing.borrow_mut().remove(&table);
+        if let Err(error) = built {
+            tracing::warn!(
+                table = %table,
+                "skipping the creator index of a table, which could not be built: {error}"
+            );
+        }
     }
 
     async fn write_admission_steps(
@@ -11560,6 +11807,22 @@ struct Store {
     /// scanned it, and the next write scope covers it
     /// ([`Store::cover_commit_seq`]).
     seq_uncovered: Cell<bool>,
+    /// The creator-code indexes the store's policies call for and its file
+    /// lacks, by stored table: each one's DDL ([`Store::build_next_creator_index`]).
+    creator_missing: RefCell<BTreeMap<String, String>>,
+    /// Whether the store has been written since it opened, so a tick may
+    /// build a missing creator index ([`Store::build_next_creator_index`]).
+    creator_armed: Cell<bool>,
+    /// Whether `creator_missing` must be recomputed before a tick builds
+    /// from it: the store opened, or admitted a version or deploy, since.
+    creator_stale: Cell<bool>,
+    /// Creator steps claimed in a row without completing (see
+    /// [`Store::claim_creator_step`]), and when the next one is due (Unix
+    /// ms; `None`: now). Each such step doubles the wait, up to
+    /// [`CREATOR_RETRY_MS`], so a host that ticks while work is due does
+    /// not spin, and one that ticks on demand wakes when it is due.
+    creator_failures: Cell<u32>,
+    creator_retry_at: Cell<Option<i64>>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests

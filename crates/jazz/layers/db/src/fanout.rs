@@ -410,6 +410,31 @@ pub fn fail_rechecks_for_test(n: u32) {
     FAIL_RECHECKS.with(|cell| cell.set(n));
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_LOOKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every lookup of a changed row's creator account on this thread
+/// fail, as a failed read of the author table would. For tests of the
+/// wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_lookups_for_test(on: bool) {
+    FAIL_CREATOR_LOOKUPS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_ROW_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every read of a changed row's stored images on this thread fail,
+/// as a failed read of the table would. For tests of the wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_row_images_for_test(on: bool) {
+    FAIL_ROW_IMAGES.with(|cell| cell.set(on));
+}
+
 fn policy_pins_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
     {
@@ -890,6 +915,11 @@ pub(super) struct Fanout {
     /// Rows the live results hold, readable from any thread.
     pub(super) held: Arc<HeldRows>,
 }
+
+/// The stored column a creator-account key watches. Its value is the
+/// creator's account, not the stored code: a reader may have no code when
+/// it subscribes, and an account has one code per login identity.
+const CREATOR_KEY: &str = "$createdBy";
 
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
@@ -1596,10 +1626,20 @@ impl Store {
                     root.policy(Operation::Select)
                         .and_then(|p| row_pin(governing, p, &session))
                 })
-                .and_then(|(column, value)| {
+                .and_then(|(column, value, user)| {
                     let governing = policies.by_stored(&root.stored)?;
+                    // The creator's account, or the whole creator record,
+                    // against `session.user` compares by account, and keys
+                    // by the account, which a changed row's stored creator
+                    // code is read as (see `Store::images`): a row's creator
+                    // never changes, so a row by another account is never
+                    // in the result. Against anything else (a claim) the
+                    // record compares by its text: no key.
+                    if column == "$createdBy.account" || column == "$createdBy" {
+                        return user.then(|| (CREATOR_KEY.to_owned(), value));
+                    }
                     // As for a query key: only an application column is in
-                    // a changed row's image (`$createdBy.account` is not).
+                    // a changed row's image.
                     if !governing.columns.iter().any(|c| c.name == column) {
                         return None;
                     }
@@ -1951,10 +1991,22 @@ impl Store {
             };
             for image in self.images(table, *row, key, &columns).await {
                 for (column, value) in image {
-                    if let Some(groups) =
-                        self.fan.borrow().keys.get(&(table.clone(), column, value))
-                    {
-                        wake(groups, table, *row, key);
+                    let fan = self.fan.borrow();
+                    match value {
+                        Some(value) => {
+                            if let Some(groups) = fan.keys.get(&(table.clone(), column, value)) {
+                                wake(groups, table, *row, key);
+                            }
+                        }
+                        // The creator's account is unknown: every live
+                        // query keyed by a creator of the table wakes.
+                        None => {
+                            for ((t, c, _), groups) in &fan.keys {
+                                if t == table && *c == column {
+                                    wake(groups, table, *row, key);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1965,18 +2017,24 @@ impl Store {
             if let Some(groups) = self.fan.borrow().tables.get(&image.table) {
                 wake(groups, &image.table, row, &image.key);
             }
-            let fan = self.fan.borrow();
-            let Some(columns) = fan.key_columns.get(&image.table) else {
+            let Some(columns) = self.fan.borrow().key_columns.get(&image.table).cloned() else {
                 continue;
             };
             for (column, cell) in &image.cells {
-                if columns.contains(column)
-                    && let Some(groups) = self.fan.borrow().keys.get(&(
-                        image.table.clone(),
-                        column.clone(),
-                        canon(&Sql::from(cell)),
-                    ))
-                {
+                // A dropped image carries its authors resolved: the creator
+                // key matches its account cell.
+                let column = match column.as_str() {
+                    "$createdBy.account" => CREATOR_KEY,
+                    column => column,
+                };
+                if !columns.contains(column) {
+                    continue;
+                }
+                if let Some(groups) = self.fan.borrow().keys.get(&(
+                    image.table.clone(),
+                    column.to_owned(),
+                    canon(&Sql::from(cell)),
+                )) {
                     wake(groups, &image.table, row, &image.key);
                 }
             }
@@ -2411,25 +2469,59 @@ impl Store {
     /// Old (pre-commit, from history) and new (current) values of the
     /// watched key columns of one changed row. "New" covers the row on every
     /// branch: a copy-on-write head row replaces, in a branch view, the base
-    /// row a subscription saw, so the base image must wake it too.
+    /// row a subscription saw, so the base image must wake it too. A value
+    /// is `None` when it could not be known (see [`Self::key_canon`]); when
+    /// the row could not be read at all, its creator is unknown.
     pub(super) async fn images(
         &self,
         table: &str,
         row: RowUuid,
         key: &[u8],
         columns: &BTreeSet<String>,
-    ) -> Vec<Vec<(String, String)>> {
-        self.stored_images(table, row, key, columns)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|image| {
-                image
-                    .into_iter()
-                    .map(|(column, cell)| (column, canon(&cell)))
-                    .collect()
-            })
-            .collect()
+    ) -> Vec<Vec<(String, Option<String>)>> {
+        let mut images = Vec::new();
+        #[cfg(any(test, feature = "testing"))]
+        let failed = FAIL_ROW_IMAGES.with(std::cell::Cell::get);
+        #[cfg(not(any(test, feature = "testing")))]
+        let failed = false;
+        let stored = if failed {
+            None
+        } else {
+            self.stored_images(table, row, key, columns).await
+        };
+        let Some(stored) = stored else {
+            if columns.contains(CREATOR_KEY) {
+                images.push(vec![(CREATOR_KEY.to_owned(), None)]);
+            }
+            return images;
+        };
+        for image in stored {
+            let mut canons = Vec::with_capacity(image.len());
+            for (column, cell) in image {
+                let value = self.key_canon(&column, &cell).await;
+                canons.push((column, value));
+            }
+            images.push(canons);
+        }
+        images
+    }
+
+    /// A stored cell's canonical form as a key on `column` matches it: the
+    /// creator code as its account ([`CREATOR_KEY`]), anything else as
+    /// stored. `None` when the code's account could not be read: no key
+    /// can be named, so the caller wakes every creator key of the table.
+    async fn key_canon(&self, column: &str, cell: &Sql) -> Option<String> {
+        if column == CREATOR_KEY
+            && let Sql::Integer(code) = cell
+        {
+            #[cfg(any(test, feature = "testing"))]
+            if FAIL_CREATOR_LOOKUPS.with(std::cell::Cell::get) {
+                return None;
+            }
+            let (account, _, _) = self.author_parts(*code).await.ok()?;
+            return Some(canon(&Sql::Blob(account.as_bytes().to_vec())));
+        }
+        Some(canon(cell))
     }
 
     /// [`Self::images`] as stored cells; `None` when they could not be read.
@@ -5098,7 +5190,12 @@ pub(super) fn stored_pins(
 
 /// `column = session value` required of the protected row itself: the
 /// policy is that comparison, or a conjunction containing it.
-fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(String, String)> {
+/// Also whether the value is `session.user` itself.
+fn row_pin(
+    table: &Table,
+    policy: &PolicyExpr,
+    session: &Session,
+) -> Option<(String, String, bool)> {
     use crate::tools::PolicyValue;
     match policy {
         PolicyExpr::Cmp {
@@ -5109,7 +5206,7 @@ fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(Str
             session_value_for(path, table.column_type(column), session)
                 .as_ref()
                 .and_then(canon_value)
-                .map(|value| (column.clone(), value))
+                .map(|value| (column.clone(), value, path.as_slice() == ["user"]))
         }
         PolicyExpr::And(list) => list.iter().find_map(|p| row_pin(table, p, session)),
         _ => None,

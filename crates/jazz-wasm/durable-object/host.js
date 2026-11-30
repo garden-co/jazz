@@ -332,14 +332,26 @@ export function jazzCoreClass(wasm, blobs) {
       this.core = null;
       this.sockets = new Map();
       this.flushTimer = undefined;
-      this.alarmSet = false;
+      this.alarmAt = undefined;
       this.handlers = new WeakMap();
       // Initialise the transport claim once the persisted app id is known.
       this.bucket = null;
       this.chunkIo = { out: false, failures: 0, retryAt: 0, logged: false };
       this.chunkFetches = { out: false, failures: 0, retryAt: 0, logged: false };
       this.bucketTimer = undefined;
-      for (const ws of ctx.getWebSockets()) {
+      // The alarm a previous load of this object stored outlives it: seed
+      // `alarmAt` from it before anything can schedule one, so
+      // `scheduleAlarm` never replaces an earlier stored alarm with a later
+      // one. No event is delivered until this completes.
+      ctx.blockConcurrencyWhile(async () => {
+        this.alarmAt = (await ctx.storage.getAlarm()) ?? undefined;
+        this.restoreSockets();
+      });
+    }
+
+    /** Resume the sockets that hibernated with this object. */
+    restoreSockets() {
+      for (const ws of this.ctx.getWebSockets()) {
         if (ws.readyState !== WebSocket.OPEN) continue;
         try {
           const saved = ws.deserializeAttachment();
@@ -750,6 +762,12 @@ export function jazzCoreClass(wasm, blobs) {
       try {
         this.guard(() => core.tick());
       } catch {
+        clearTimeout(this.flushTimer);
+        if (this.current() === core) {
+          // Use the core's back-off, or an idle interval if it is still due now.
+          const dueIn = this.guard(() => core.nextTickMs());
+          this.scheduleAlarm(dueIn || wasm.DurableObjectCore.idleTickMs());
+        }
         return;
       }
       let needsIdleTick = false;
@@ -783,20 +801,38 @@ export function jazzCoreClass(wasm, blobs) {
       }
       clearTimeout(this.flushTimer);
       if (this.current() === core) {
-        const delay = core.wantsTick() ? 0 : core.nextChunkPullTickMs();
+        const dueIn = this.guard(() => core.nextTickMs());
+        const delay = dueIn === 0 || core.wantsTick() ? 0 : core.nextChunkPullTickMs();
         if (delay !== undefined) this.flushTimer = setTimeout(() => this.flush(), delay);
+        // The flush timer covers work due now.
+        this.scheduleAlarm(dueIn === 0 ? undefined : dueIn, needsIdleTick);
+        this.pumpBucket(core);
       }
-      if (needsIdleTick && !this.alarmSet) {
-        this.alarmSet = true;
-        this.ctx.storage.setAlarm(Date.now() + wasm.DurableObjectCore.idleTickMs());
-      }
-      if (this.current() === core) this.pumpBucket(core);
     }
 
-    /** The core's idle tick: time-based engine work, while sockets are open. */
+    scheduleAlarm(dueIn, needsIdleTick = false) {
+      const delay = Math.min(
+        dueIn ?? Infinity,
+        needsIdleTick ? wasm.DurableObjectCore.idleTickMs() : Infinity,
+      );
+      // An earlier alarm will recheck the deadline when it fires.
+      const wakeAt = Date.now() + delay;
+      if (wakeAt >= (this.alarmAt ?? Infinity)) return;
+      this.alarmAt = wakeAt;
+      this.ctx.storage.setAlarm(wakeAt);
+    }
+
+    /**
+     * The core's alarm: its idle tick while sockets are open, or work it
+     * had due later (see `flush`).
+     */
     async alarm() {
-      this.alarmSet = false;
-      if (this.current() !== null && this.sockets.size > 0) this.flush();
+      this.alarmAt = undefined;
+      const core = this.current();
+      if (core === null) return;
+      const dueIn = this.guard(() => core.nextTickMs());
+      if (this.sockets.size > 0 || dueIn === 0 || this.guard(() => core.wantsTick())) this.flush();
+      else this.scheduleAlarm(dueIn);
     }
   };
 }
