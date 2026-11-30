@@ -633,9 +633,6 @@ pub struct ManagedStatement<'a> {
     bindings: Vec<Value>,
 }
 
-/// A cached statement (the same type: managed SQL has no cache).
-pub type CachedStatement<'a> = Statement<'a>;
-
 impl Statement<'_> {
     /// Run it with `params`; how many rows it changed.
     pub async fn execute<P: Params>(&mut self, params: P) -> SqlResult<usize> {
@@ -695,19 +692,7 @@ impl Statement<'_> {
         Ok(self.query(params).await?.next().await?.is_some())
     }
 
-    /// A SQLite VM counter (native only; 0 on managed SQL, which has none:
-    /// diagnostics only, never a correctness decision).
-    pub fn get_status(&self, _status: StatementStatus) -> i32 {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(statement) => statement.get_status(_status.into()),
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => statement.get_status(_status.into()),
-            Self::Managed(_) => 0,
-        }
-    }
-
-    /// A SQLite VM counter, reset (as [`Statement::get_status`]).
+    /// Read and reset a SQLite VM counter. Managed storage returns zero.
     pub fn reset_status(&self, _status: StatementStatus) -> i32 {
         match self {
             #[cfg(feature = "sqlite")]
@@ -715,17 +700,6 @@ impl Statement<'_> {
             #[cfg(feature = "sqlite")]
             Self::Uncached(statement) => statement.reset_status(_status.into()),
             Self::Managed(_) => 0,
-        }
-    }
-
-    /// Release it now rather than when dropped.
-    pub fn finalize(self) -> SqlResult<()> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => statement.finalize().map_err(Into::into),
-            #[cfg(feature = "sqlite")]
-            Self::Native(_) => Ok(()),
-            Self::Managed(_) => Ok(()),
         }
     }
 }

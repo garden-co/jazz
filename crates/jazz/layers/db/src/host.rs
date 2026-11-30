@@ -635,7 +635,7 @@ mod tests {
         }
         conn.prepare(sql, true)
             .unwrap()
-            .get_status(StatementStatus::RePrepare)
+            .reset_status(StatementStatus::RePrepare)
     }
 
     #[test]

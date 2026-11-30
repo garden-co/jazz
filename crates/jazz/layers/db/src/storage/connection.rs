@@ -52,7 +52,6 @@ pub(super) trait Provider: Send {
     fn max_parameters(&self) -> SqlResult<usize>;
     fn is_autocommit(&self) -> bool;
     fn busy_timeout(&self, timeout: std::time::Duration) -> SqlResult<()>;
-    fn set_prepared_statement_cache_capacity(&self, capacity: usize);
     fn commit_hook(&self, hook: Option<CommitHook>) -> SqlResult<()>;
     fn rollback_hook(&self, hook: Option<RollbackHook>) -> SqlResult<()>;
     fn shared_reader(&self) -> Option<Storage>;
@@ -128,12 +127,6 @@ impl Storage {
         self.provider.max_parameters()
     }
 
-    /// How many prepared statements the cache keeps (native only).
-    pub fn set_prepared_statement_cache_capacity(&self, capacity: usize) {
-        self.provider
-            .set_prepared_statement_cache_capacity(capacity)
-    }
-
     /// Run `hook` as each outermost transaction (or scope) commits; `true`
     /// turns the commit into a rollback.
     pub fn commit_hook(
@@ -190,6 +183,9 @@ impl Provider for rusqlite::Connection {
         None
     }
     fn configure_for_db(&self) -> SqlResult<()> {
+        // Statements are keyed per table and verb. The default 16 entries
+        // thrash as soon as a schema has a few tables.
+        self.set_prepared_statement_cache_capacity(512);
         // Rebinding LIMIT would otherwise expire the cached read and replan it.
         self.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
@@ -306,10 +302,6 @@ impl Provider for rusqlite::Connection {
         self.limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
             .map(|n| n as usize)
             .map_err(Into::into)
-    }
-
-    fn set_prepared_statement_cache_capacity(&self, capacity: usize) {
-        self.set_prepared_statement_cache_capacity(capacity);
     }
 
     fn commit_hook(&self, hook: Option<CommitHook>) -> SqlResult<()> {
@@ -436,8 +428,6 @@ impl<B: Backend> Provider for Managed<B> {
     fn max_parameters(&self) -> SqlResult<usize> {
         Ok(self.backend.current().max_parameters())
     }
-
-    fn set_prepared_statement_cache_capacity(&self, _capacity: usize) {}
 
     fn commit_hook(&self, hook: Option<CommitHook>) -> SqlResult<()> {
         self.hooks.lock().expect("hooks").commit = hook;

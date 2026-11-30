@@ -895,8 +895,6 @@ impl Stamp {
     }
 }
 
-const STATEMENT_CACHE_CAPACITY: usize = 512;
-
 /// Rows whose parent cells one batched statement reads
 /// ([`Store::relation_parents`]): their ids bind as one JSON array of
 /// about 35 bytes each, well under Durable Object SQLite's 2 MiB string.
@@ -2048,9 +2046,6 @@ impl Db {
             config.chunk_store.clone(),
             config.host_chunk_io,
         );
-        // Statements are keyed per table and verb; the default 16 entries
-        // thrash as soon as a schema has a few tables.
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         conn.execute_batch(crate::large::DDL)
             .await
             .map_err(storage)?;
