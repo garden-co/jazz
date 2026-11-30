@@ -1887,3 +1887,83 @@ fn the_authors_step_runs_once_per_version_not_at_every_pass() {
         );
     });
 }
+
+/// Contract: closing the client between two compaction transactions stops
+/// the call cleanly. Bob's `compact` clears four versions of a backlog, one
+/// transaction each; his host stops the runtime after the first: the call
+/// returns `closed`, and no later version's delivery is deleted.
+///
+/// ```text
+/// bob compact ──delete v0──► host stops the runtime ──► "closed: …"
+/// server: v0 gone; v1, v2, v3 kept
+/// ```
+#[test]
+fn closing_the_client_between_compaction_transactions_stops_it() {
+    use jazz_e2ee_client::host::{
+        bridge::JsStore,
+        runtime::{Built, Encryption},
+    };
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let backlog = new_project(&server, &alice);
+        add_member(&server, &alice, backlog, &bob.id());
+        alice.write(&server, backlog, SECRET);
+        assert_eq!(alice.pass(&server, backlog).unwrap(), 1);
+        for _ in 0..4 {
+            assert_eq!(alice.rotate(&server, backlog), 1);
+        }
+        assert!(live(&server, backlog)[..4].iter().all(|v| v.len() == 1));
+        let first = versions(&server, backlog)[0].clone();
+
+        let db = Rc::new(bob.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: Rc::new(bob.client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        // Bob's own copy of the first version's deliveries, which his
+        // transaction deletes at its commit.
+        let first_version = Query::from(SPACE_DELIVERIES)
+            .filter(eq(col("identifier"), lit(Value::Uuid(backlog))))
+            .filter(eq(col("keyEpochId"), lit(first)));
+        let prepared = db.prepare_query(&first_version).unwrap();
+        let _stream = block_on(db.subscribe(&prepared, Default::default())).unwrap();
+        pump(&server, &db);
+        assert_eq!(block_on(db.all(&prepared, local())).unwrap().len(), 1);
+        let args = serde_json::json!({ "table": "projects", "id": backlog.to_string() });
+        let mut compact = runtime.call("keysCompact".into(), args);
+        let mut stopped = false;
+        let result = drive(&server, &[&db], async {
+            loop {
+                if let std::task::Poll::Ready(result) = futures::poll!(&mut compact) {
+                    return result;
+                }
+                runtime.drive();
+                if !stopped && db.all(&prepared, local()).await.unwrap().is_empty() {
+                    runtime.stop();
+                    stopped = true;
+                }
+                futures::pending!();
+            }
+        });
+        assert!(
+            stopped,
+            "compact returned before its first delete: {result:?}"
+        );
+        let error = result.unwrap_err();
+        assert!(error.starts_with("closed:"), "{error}");
+        pump(&server, &db);
+        let versions = live(&server, backlog);
+        assert!(versions[0].is_empty(), "the first transaction's delete");
+        assert!(
+            versions[1..4].iter().all(|v| v.len() == 1),
+            "a delete after the client closed: {versions:?}"
+        );
+    });
+}
