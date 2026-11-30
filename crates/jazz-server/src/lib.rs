@@ -5,6 +5,11 @@
 //! Durable Object host (jazz-wasm) runs on wasm32.
 
 #[cfg(feature = "native")]
+mod http;
+#[cfg(feature = "native")]
+#[doc(hidden)]
+pub use http::{http_client, http_client_builder};
+#[cfg(feature = "native")]
 mod kv;
 #[cfg(feature = "native")]
 pub mod middleware;

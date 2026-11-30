@@ -2566,7 +2566,9 @@ async fn found_device_account(app: &App, seed: &[u8; 32], audience: Option<&str>
     if let Some(audience) = audience {
         body["audience"] = json!(audience);
     }
-    let response = reqwest::Client::new()
+    let response = jazz_native_transport::http_client_builder()
+        .build()
+        .unwrap()
         .post(format!(
             "{}/apps/{}/admin/accounts/found-local-first",
             app.server.base_url(),

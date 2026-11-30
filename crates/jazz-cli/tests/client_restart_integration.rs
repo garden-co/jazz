@@ -81,7 +81,7 @@ impl ServerProcess {
             process,
             port,
             bound_port_file,
-            client: reqwest::Client::new(),
+            client: jazz_server::http_client(),
         };
         server.wait_ready().await;
         server

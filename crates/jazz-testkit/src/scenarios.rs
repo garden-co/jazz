@@ -347,7 +347,7 @@ pub async fn enroll_test_context_with_admin_secret(
         issuer: session.issuer.clone(),
         subject: session.user_id.clone(),
     };
-    let response = reqwest::Client::builder()
+    let response = jazz_server::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| JazzError::Connection(error.to_string()))?
