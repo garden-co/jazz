@@ -26,12 +26,14 @@ function retryingHost(t) {
   let failuresLeft = 2;
   let indexed = false;
   const attempts = [];
+  const alarmWrites = [];
   const core = {
     authorize() {},
     http: () => ({ status: 204, contentType: "" }),
     wantsTick: () => deadline !== undefined && deadline <= now,
     nextTickMs: () => (deadline === undefined ? undefined : Math.max(0, deadline - now)),
     nextChunkPullTickMs() {},
+    output: () => ({ batches: [], ended: false }),
     tick() {
       if (!core.wantsTick()) return;
       attempts.push(now);
@@ -44,16 +46,16 @@ function retryingHost(t) {
       }
     },
   };
-  const Host = jazzCoreClass({ DurableObjectCore: { open: () => core } });
+  const Host = jazzCoreClass({
+    DurableObjectCore: { open: () => core, idleTickMs: () => 1_000 },
+  });
   const host = new Host(
     {
       getWebSockets: () => [],
       storage: {
         setAlarm(at) {
           alarmAt = at;
-        },
-        deleteAlarm() {
-          alarmAt = undefined;
+          alarmWrites.push(at);
         },
       },
     },
@@ -61,7 +63,12 @@ function retryingHost(t) {
   );
   return {
     host,
+    core,
     attempts,
+    alarmWrites,
+    setDeadline(at) {
+      deadline = at;
+    },
     indexed: () => indexed,
     alarmAt: () => alarmAt,
     async request(at) {
@@ -107,9 +114,49 @@ test("an old alarm preserves the creator retry deferred by a request", async (t)
   if (nextAlarm !== undefined) await fixture.fireAlarm(nextAlarm);
 
   assert.equal(fixture.indexed(), true, "the deferred alarm must build the index");
-  assert.equal(alarmAfterRequest, 13_000);
+  assert.equal(alarmAfterRequest, queuedAlarm);
   assert.equal(nextAlarm, 13_000);
   assert.deepEqual(fixture.attempts, [10_000, 11_000, 13_000]);
   assert.equal(fixture.host.sockets.size, 0);
   assert.equal(fixture.alarmAt(), undefined);
+});
+
+test("flushes with a plain socket keep an earlier or equal alarm", async (t) => {
+  const fixture = retryingHost(t);
+  await fixture.request(10_000);
+  await fixture.fireAlarm(11_000);
+  await fixture.fireAlarm(13_000);
+  fixture.host.sockets.set(1, {});
+  fixture.alarmWrites.length = 0;
+
+  for (let i = 0; i < 100; i += 1) {
+    await fixture.request(13_500 + Math.floor(i / 2));
+  }
+  assert.deepEqual(fixture.alarmWrites, [14_500]);
+
+  fixture.setDeadline(14_000);
+  await fixture.request(13_550);
+  assert.deepEqual(fixture.alarmWrites, [14_500, 14_000]);
+});
+
+test("a throwing tick waits for the core back-off or the idle interval", async (t) => {
+  const fixture = retryingHost(t);
+  const tick = fixture.core.tick;
+  fixture.core.tick = () => {
+    fixture.setDeadline(12_000);
+    throw new Error("tick failed after setting the retry deadline");
+  };
+  await fixture.request(10_000);
+  assert.deepEqual(fixture.alarmWrites, [12_000]);
+
+  fixture.core.tick = () => {
+    throw new Error("tick failed before setting the retry deadline");
+  };
+  await fixture.fireAlarm(12_000);
+  assert.deepEqual(fixture.alarmWrites, [12_000, 13_000]);
+
+  fixture.core.tick = tick;
+  await fixture.fireAlarm(13_000);
+  assert.deepEqual(fixture.attempts, [13_000]);
+  assert.equal(fixture.alarmAt(), 14_000);
 });

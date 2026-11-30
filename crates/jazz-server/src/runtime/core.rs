@@ -689,6 +689,30 @@ mod tests {
         core.close();
     }
 
+    /// Alice's creator index is built on the next tick when a clock set back
+    /// would otherwise leave a failed step waiting longer than the retry cap.
+    ///
+    /// ```
+    /// T0       tick: refresh fails ──► retry in 1 s
+    /// T0−60 s  clock set back ──tick──► Alice's index is built
+    /// ```
+    #[test]
+    fn the_creator_index_retry_is_due_after_the_clock_is_set_back() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        jazz::db::fail_creator_refreshes_for_test(1);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert_eq!(core.next_tick_in_ms(), Some(1_000));
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 - 60_000));
+        assert_eq!(core.next_tick_in_ms(), Some(0));
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
     /// A tick that fails before its creator step (here every tick, at its
     /// start) backs the step off as a failed step does: the core wants no
     /// tick again until the retry is due, so the failure is not retried in
