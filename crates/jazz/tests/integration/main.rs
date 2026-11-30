@@ -329,3 +329,6 @@ mod write_receipt_owner;
 
 #[path = "../transaction_read_prefix.rs"]
 mod transaction_read_prefix;
+
+#[path = "../listed_view_required_relations.rs"]
+mod listed_view_required_relations;
