@@ -13884,15 +13884,16 @@ impl Store {
     /// this store holds a stale version, so the watermarks that may count
     /// it as held are forgotten and none is stored (see `Client::whole`). `seq`: a version of the row
     /// an own commit produced, which this store must hold too (0 for none).
-    /// [`Self::ask_whole`] for each of `rows`, in one `ResendWhole`.
+    /// Ask for each of `rows` whole, in one `ResendWhole`: rows an answer
+    /// left out though this store's view of the read admits them
+    /// (`evict_unanswered`). Unlike [`Self::ask_whole`], no resume point is
+    /// forgotten (jazz#6459): the store still holds each row at a version
+    /// the server shipped, as the points that count it say. If the row
+    /// changed, the server ships its new version whole; if it is gone for
+    /// this reader, its eviction forgets the points that hold it, as any
+    /// eviction does. Results still settle no watermark while a row is
+    /// owed.
     async fn ask_whole_all(&self, rows: &[WholeRow]) -> Result<(), Error> {
-        let mut tables: BTreeMap<&str, Vec<[u8; 16]>> = BTreeMap::new();
-        for (table, id, _) in rows {
-            tables.entry(table.as_str()).or_default().push(*id);
-        }
-        for (table, ids) in tables {
-            self.forget_watermarks_holding(table, &ids).await?;
-        }
         let client = &mut *self.client_mut().expect("client");
         let asked: Vec<_> = rows
             .iter()

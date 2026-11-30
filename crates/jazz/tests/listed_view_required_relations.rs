@@ -746,3 +746,111 @@ fn a_windowed_read_reports_the_window_its_answer_lists() {
         assert_eq!(titles(&rows), expected, "pinned, offset {offset}");
     }
 }
+
+/// Records, for each read Alice sends, whether it resumes (carries a
+/// `since`).
+struct Resuming {
+    inner: Box<dyn jazz::db::Transport>,
+    resumes: std::rc::Rc<std::cell::RefCell<Vec<bool>>>,
+}
+
+impl jazz::db::Transport for Resuming {
+    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
+        if let jazz::db::SyncMessage::Read { since, .. } = &message {
+            self.resumes.borrow_mut().push(since.is_some());
+        }
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
+        self.inner.try_recv()
+    }
+}
+
+/// Asking for a row whole because a read through a required relation left
+/// it out says nothing about the row itself, so it costs no stored resume
+/// point: Alice's plain read of the tasks resumes after it (jazz#6459).
+/// When the row was in fact deleted, the resumed read leaves it out.
+#[test]
+fn asking_a_left_out_row_whole_keeps_stored_resume_points() {
+    for deleted in [false, true] {
+        asking_a_left_out_row_whole(deleted);
+    }
+}
+
+fn asking_a_left_out_row_whole(deleted: bool) {
+    let alice = open(1);
+    let bob = open(2);
+    block_on(bob.set_authority()).unwrap();
+    let resumes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (a, b) = duplex();
+    block_on(alice.connect_upstream(Box::new(Resuming {
+        inner: a,
+        resumes: resumes.clone(),
+    })));
+    bob.accept_subscriber(b, AuthorSubject::SYSTEM).unwrap();
+    block_on(alice.set_remote_link_hint(RemoteLinkHint::Live));
+    exchange(&alice, &bob);
+    let closing = project(&alice, "open");
+    let task = block_on(alice.insert(
+        "tasks",
+        BTreeMap::from([
+            ("title".into(), Value::from("t")),
+            ("project".into(), Value::Uuid(closing.0)),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid();
+    exchange(&alice, &bob);
+    let read = |query: &Query| {
+        let bytes = postcard::to_allocvec(query).unwrap();
+        match drive(
+            &[&alice, &bob],
+            alice.all_serialized_query(
+                &bytes,
+                ReadOpts::for_read_tier(ReadTier::Remote),
+                None,
+                None,
+                None,
+            ),
+        )
+        .unwrap()
+        {
+            jazz::db::SerializedReadResult::Rows(rows) => rows.len(),
+            jazz::db::SerializedReadResult::Relation(relation) => relation.root_count,
+        }
+    };
+    let tasks = Query::from("tasks");
+    assert_eq!(read(&tasks), 1);
+    assert_eq!(read(&tasks), 1);
+    assert_eq!(
+        resumes.borrow().last(),
+        Some(&true),
+        "a repeated read resumes"
+    );
+    if deleted {
+        block_on(bob.delete("tasks", task, Default::default())).unwrap();
+    } else {
+        block_on(bob.update(
+            "projects",
+            closing,
+            BTreeMap::from([("status".into(), Value::from("closed"))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+    exchange(&alice, &bob);
+    // Her replica holds the project open and the task: it is asked whole.
+    assert_eq!(read(&with_project(task, "open")), 0, "deleted: {deleted}");
+    if deleted {
+        assert_eq!(read(&tasks), 0, "a resumed read reported a deleted task");
+    } else {
+        assert_eq!(read(&tasks), 1);
+        assert_eq!(
+            resumes.borrow().last(),
+            Some(&true),
+            "asking a row whole forgot the tasks' resume point"
+        );
+    }
+}
