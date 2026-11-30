@@ -625,7 +625,12 @@ async fn forward_socket(
             }
             upstream.headers_mut().insert(name.clone(), value.clone());
         }
-        match tokio_tungstenite::connect_async(upstream).await {
+        // TLS as the server's HTTP clients do it, never with a process-wide
+        // default crypto provider (see http.rs).
+        let tls = tokio_tungstenite::Connector::Rustls(crate::http::tls_client_config());
+        match tokio_tungstenite::connect_async_tls_with_config(upstream, None, false, Some(tls))
+            .await
+        {
             Ok((socket, response)) => {
                 connected = Some((
                     socket,
@@ -752,7 +757,8 @@ pub fn router(config: ForwardConfig) -> Router {
         .map(crate::middleware::workload::WorkloadVerifier::new);
     let forwarder = Arc::new(Forwarder {
         config,
-        http: reqwest::Client::builder()
+        // The server's own TLS setup: no process-wide crypto provider (http.rs).
+        http: crate::http::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("an HTTP client"),

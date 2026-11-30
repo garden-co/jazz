@@ -194,6 +194,16 @@ impl Tls {
     }
 }
 
+/// A client's TLS configuration trusting only `roots`, with ring.
+pub fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 async fn proxy(plain: &str, cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> Proxy {
     // Named, as a test build may have more than one crypto provider.
     let provider = Arc::new(rustls::crypto::ring::default_provider());

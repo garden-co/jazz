@@ -4230,7 +4230,7 @@ mod tests {
         operation: &str,
         body: serde_json::Value,
     ) -> reqwest::Response {
-        reqwest::Client::new()
+        crate::http_client()
             .post(format!(
                 "{}/apps/{}/admin/accounts/{operation}",
                 core.base_url(),
@@ -5701,7 +5701,7 @@ mod tests {
             "title",
             vec!["identity".to_owned(), "subject".to_owned()],
         ));
-        let response = reqwest::Client::new()
+        let response = crate::http_client()
             .post(format!("http://{addr}/apps/{}/admin/bundles", state.app_id))
             .header("X-Jazz-Admin-Secret", "admin-secret")
             .header("Content-Type", "application/json")
@@ -6855,7 +6855,7 @@ mod tests {
         select: PolicyExpr,
     ) -> (reqwest::StatusCode, serde_json::Value) {
         let hash = jazz::tools::public_schema::SchemaHash::compute(schema).to_string();
-        let response = reqwest::Client::new()
+        let response = crate::http_client()
             .post(format!("http://{addr}/apps/{}/admin/bundles", state.app_id))
             .header("X-Jazz-Admin-Secret", "admin-secret")
             .header("Content-Type", "application/json")

@@ -627,17 +627,132 @@ fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
 
 type SortKey = Vec<(Sql, bool)>;
 
+/// Rows the store's live results hold, kept up to date as they change, for
+/// gauges and the memory warning: [`crate::db::Db::held_rows`].
+///
+/// Results are shared, so a row many subscriptions hold counts once. A
+/// result's rows count from when its edit ends ([`EditingGroup`]) until the
+/// store forgets it, at its next collection after its last subscription
+/// closed. Keeping it costs a few rows' sizes per edit, never a walk of the
+/// whole result: `bytes` estimates a result's size from at most
+/// [`HELD_BYTES_SAMPLE`] of its rows.
+#[derive(Debug, Default)]
+pub struct HeldRows {
+    rows: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl HeldRows {
+    /// Rows held by live results.
+    pub fn rows(&self) -> u64 {
+        self.rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An estimate of the memory those rows take: their cells' sizes, read
+    /// from a sample of each result's rows.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Move the totals from a result's last count to its new one.
+    fn recount(&self, from: (u64, u64), to: (u64, u64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Each result adds what it last counted and subtracts only that, so
+        // the totals never go below zero.
+        self.rows.fetch_add(to.0.wrapping_sub(from.0), Relaxed);
+        self.bytes.fetch_add(to.1.wrapping_sub(from.1), Relaxed);
+    }
+}
+
+/// Rows of a result whose sizes estimate its bytes.
+pub(super) const HELD_BYTES_SAMPLE: usize = 8;
+
+/// A result's held rows and their estimated bytes, from up to
+/// [`HELD_BYTES_SAMPLE`] rows spread over it.
+fn held_count(rows: &[CurrentRow]) -> (u64, u64) {
+    let len = rows.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let picks = len.min(HELD_BYTES_SAMPLE);
+    let sampled: u64 = (0..picks)
+        .map(|i| row_bytes(&rows[i * (len - 1) / picks.saturating_sub(1).max(1)]))
+        .sum();
+    (len as u64, sampled / picks as u64 * len as u64)
+}
+
+/// About the memory one held row takes: the row itself, its cells and what
+/// they own. Shared parts (types, the table name) count in full, so this
+/// errs high.
+fn row_bytes(row: &CurrentRow) -> u64 {
+    let cells: usize = row
+        .cells
+        .iter()
+        .map(|(name, value)| {
+            std::mem::size_of::<(String, Option<Value>)>()
+                + name.len()
+                + value.as_ref().map_or(0, value_heap_bytes)
+        })
+        .sum();
+    let joined = row.joined.len() * std::mem::size_of::<crate::values::JoinedRow>();
+    (std::mem::size_of::<CurrentRow>()
+        + cells
+        + joined
+        + row.writer.as_ref().map_or(0, |w| w.len())
+        + row.types.len() * std::mem::size_of::<ValueType>()) as u64
+}
+
+/// The heap bytes a value owns beyond its own size.
+fn value_heap_bytes(value: &Value) -> usize {
+    let values = |values: &[Value]| {
+        std::mem::size_of_val(values) + values.iter().map(value_heap_bytes).sum::<usize>()
+    };
+    match value {
+        Value::String(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::Large(large) => std::mem::size_of_val(large.as_ref()),
+        Value::Tuple(items) | Value::Array(items) => values(items),
+        Value::Nullable(Some(inner)) => std::mem::size_of::<Value>() + value_heap_bytes(inner),
+        Value::Record(record) => record.raw().len(),
+        Value::Enum(e) => e.record().raw().len(),
+        _ => 0,
+    }
+}
+
 /// The running refresh owns the group across SQL awaits. A stream polling its
 /// opening sees the published group again when that refresh finishes.
-pub(super) struct GroupSlot(RefCell<Option<Box<Group>>>);
+pub(super) struct GroupSlot {
+    group: RefCell<Option<Box<Group>>>,
+    /// The rows and bytes this result last added to `held`.
+    counted: std::cell::Cell<(u64, u64)>,
+    held: Arc<HeldRows>,
+}
 
 impl GroupSlot {
-    fn new(group: Group) -> Self {
-        Self(RefCell::new(Some(Box::new(group))))
+    fn new(group: Group, held: Arc<HeldRows>) -> Self {
+        let slot = Self {
+            group: RefCell::new(Some(Box::new(group))),
+            counted: std::cell::Cell::new((0, 0)),
+            held,
+        };
+        slot.recount();
+        slot
+    }
+
+    /// Bring `held` up to this result's rows.
+    fn recount(&self) {
+        let Ok(group) = self.group.try_borrow() else {
+            return;
+        };
+        let Some(group) = group.as_deref() else {
+            return;
+        };
+        let now = held_count(&group.rows);
+        self.held.recount(self.counted.replace(now), now);
     }
 
     pub(super) fn published(&self) -> Option<std::cell::Ref<'_, Group>> {
-        std::cell::Ref::filter_map(self.0.try_borrow().ok()?, |group| group.as_deref()).ok()
+        std::cell::Ref::filter_map(self.group.try_borrow().ok()?, |group| group.as_deref()).ok()
     }
 
     pub(super) fn borrow(&self) -> std::cell::Ref<'_, Group> {
@@ -645,7 +760,7 @@ impl GroupSlot {
     }
 
     fn edit(&self) -> EditingGroup<'_> {
-        let group = self.0.take().expect("the store owns group execution");
+        let group = self.group.take().expect("the store owns group execution");
         EditingGroup {
             slot: self,
             group: Some(group),
@@ -673,7 +788,15 @@ impl std::ops::DerefMut for EditingGroup<'_> {
 }
 impl Drop for EditingGroup<'_> {
     fn drop(&mut self) {
-        self.slot.0.replace(self.group.take());
+        self.slot.group.replace(self.group.take());
+        // Every change to a result's rows happens in an edit.
+        self.slot.recount();
+    }
+}
+
+impl Drop for GroupSlot {
+    fn drop(&mut self) {
+        self.held.recount(self.counted.replace((0, 0)), (0, 0));
     }
 }
 
@@ -764,6 +887,8 @@ pub(super) struct Fanout {
     pub(super) coalesced: Rc<std::cell::Cell<u64>>,
     /// A local reader's backlog limit when its read sets none.
     pub(super) backlog_limit: Rc<std::cell::Cell<Option<NonZeroUsize>>>,
+    /// Rows the live results hold, readable from any thread.
+    pub(super) held: Arc<HeldRows>,
 }
 
 /// The canonical form of a stored SQL value, for watch matching.
@@ -1136,44 +1261,48 @@ impl Store {
         self.fan.borrow_mut().index(gid, &watches);
         self.fan.borrow_mut().by_key.insert(key.clone(), gid);
         let unreadable = Arc::default();
-        let handle = Rc::new(GroupSlot::new(Group {
-            key,
-            prepared: prepared.clone(),
-            root,
-            identity,
-            read,
-            rows: Vec::new(),
-            members: Vec::new(),
-            told_unreadable: Arc::clone(&unreadable),
-            unreadable,
-            missing_read_keys: MissingReadKeys::new(),
-            watches,
-            evidence,
-            recheck,
-            projected,
-            keys: Vec::new(),
-            includes,
-            awaiting: false,
-            opened: false,
-            branches,
-            masks,
-            tables,
-            applied: None,
-            correlations,
-            held: Vec::new(),
-            by_root: HashMap::new(),
-            shares_stale: true,
-            deferred: None,
-            #[cfg(any(test, feature = "testing"))]
-            oracle_before: None,
-            #[cfg(any(test, feature = "testing"))]
-            oracle_pushed: Vec::new(),
-            #[cfg(any(test, feature = "testing"))]
-            renest_follows: false,
-            root_held: None,
-            plans: crate::db::RelationPlans::default(),
-            root_plans: RootPlans::default(),
-        }));
+        let held = self.fan.borrow().held.clone();
+        let handle = Rc::new(GroupSlot::new(
+            Group {
+                key,
+                prepared: prepared.clone(),
+                root,
+                identity,
+                read,
+                rows: Vec::new(),
+                members: Vec::new(),
+                told_unreadable: Arc::clone(&unreadable),
+                unreadable,
+                missing_read_keys: MissingReadKeys::new(),
+                watches,
+                evidence,
+                recheck,
+                projected,
+                keys: Vec::new(),
+                includes,
+                awaiting: false,
+                opened: false,
+                branches,
+                masks,
+                tables,
+                applied: None,
+                correlations,
+                held: Vec::new(),
+                by_root: HashMap::new(),
+                shares_stale: true,
+                deferred: None,
+                #[cfg(any(test, feature = "testing"))]
+                oracle_before: None,
+                #[cfg(any(test, feature = "testing"))]
+                oracle_pushed: Vec::new(),
+                #[cfg(any(test, feature = "testing"))]
+                renest_follows: false,
+                root_held: None,
+                plans: crate::db::RelationPlans::default(),
+                root_plans: RootPlans::default(),
+            },
+            held,
+        ));
         self.fan.borrow_mut().groups.insert(gid, handle.clone());
         Ok((gid, handle))
     }
@@ -2207,7 +2336,7 @@ impl Store {
             if reset
                 && let Some(pinned) = &group.prepared.schema
                 && let Some(policies) = &pinned.policies_from
-                && let Some(governed) = self.regoverned(pinned.jazz.version_id(), policies)
+                && let Some(governed) = self.regoverned(pinned.version, policies)
             {
                 group.prepared.schema = Some(governed);
             }

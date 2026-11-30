@@ -2488,6 +2488,22 @@ pub(crate) async fn reclaim_queued(conn: &Storage) -> Result<bool, Error> {
     .map_err(storage)
 }
 
+/// Whether a [`reclaim`] pass has anything to do: an epoch no cell names
+/// yet (it frees its root), or a root queued for reclaiming. One statement,
+/// outside any transaction, where the pass itself opens one and runs
+/// several: on a Durable Object every statement and transaction crosses
+/// into the host.
+pub(crate) async fn reclaim_pending(conn: &Storage) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_reclaim) \
+         OR EXISTS (SELECT 1 FROM _jazz_lv_epoch WHERE refs <= 0)",
+        [],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
 /// Delete up to `budget` unreferenced nodes. A root is reclaimed once no
 /// epoch references it and no parent branch holds it; deleting a branch
 /// releases its children, which are reclaimed in turn. Returns the number

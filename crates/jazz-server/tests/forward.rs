@@ -284,7 +284,7 @@ async fn setup(live_up: bool, ends_in_ms: u64) -> Setup {
 }
 
 async fn get_with(s: &Setup, token: &str) -> reqwest::Response {
-    reqwest::Client::new()
+    jazz_server::http_client()
         .get(format!("{}/apps/a", s.forwarder))
         .header("x-jazz-backend-credential", token)
         .send()
@@ -295,7 +295,7 @@ async fn get_with(s: &Setup, token: &str) -> reqwest::Response {
 #[tokio::test]
 async fn forwards_requests_to_the_core_the_base_names_live() {
     let s = setup(true, 3_600_000).await;
-    let response = reqwest::Client::new()
+    let response = jazz_server::http_client()
         .post(format!("{}/apps/a/sync?x=1", s.forwarder))
         .header("x-jazz-backend-credential", s.token())
         .body("hello")
@@ -360,7 +360,7 @@ async fn refuses_any_token_but_the_trusted_workloads_before_calling_vercel() {
 #[tokio::test]
 async fn wakes_a_live_core_that_stopped_then_forwards() {
     let s = setup(false, 3_600_000).await;
-    let response = reqwest::Client::new()
+    let response = jazz_server::http_client()
         .put(format!("{}/apps/a/write", s.forwarder))
         .header("x-jazz-backend-credential", s.token())
         .body("w1")
