@@ -72,8 +72,11 @@ const CHUNK = 8 * 1024 * 1024;
 const PARALLEL = 8;
 const STORE_FILE = "jazz.sqlite";
 // What a core's store directory may hold: the database, its WAL and shared
-// memory (rebuilt by SQLite, never copied), and the core's data-dir lock.
+// memory (rebuilt by SQLite, never copied), the core's data-dir lock, and
+// the identity mirrors the core rewrites from the database on every open
+// (jazz-server's identity.rs), copied as they are once the core stopped.
 const STORE_ENTRIES = new Set([STORE_FILE, STORE_FILE + "-wal", STORE_FILE + "-shm", "jazz.lock"]);
+const STORE_MIRRORS = new Set(["store-id", "blob-store", "app-id", "inspect-token-secret"]);
 
 function log(message) {
   process.stderr.write(new Date().toISOString() + " jazz handover " + role + ": " + message + "\n");
@@ -198,7 +201,8 @@ function receive(dataDir, port) {
   };
   // Paths a handover may write besides the store: the core's identity, the
   // workload it trusts, its version and that version's addon.
-  const allowedFile = (rel) => /^(app-id|trust|version|bin\/jazz-napi-[A-Za-z0-9.+_-]+\.node)$/.test(rel);
+  const allowedFile = (rel) =>
+    /^(app-id|trust|version|bin\/jazz-napi-[A-Za-z0-9.+_-]+\.node|store\/(store-id|blob-store|app-id|inspect-token-secret))$/.test(rel);
 
   function walAppend(off, generation, body) {
     if (off === 0) {
@@ -281,7 +285,8 @@ function receive(dataDir, port) {
         if (sha256(body) !== url.searchParams.get("sha")) return send(res, 400, { error: "file checksum mismatch" });
         const to = path.join(staging, "files", rel);
         fs.mkdirSync(path.dirname(to), { recursive: true });
-        fs.writeFileSync(to, body);
+        // The token secret is readable by its owner only, as the core keeps it.
+        fs.writeFileSync(to, body, rel.endsWith("inspect-token-secret") ? { mode: 0o600 } : undefined);
         fsyncPath(to);
         if (!st.files.includes(rel)) st.files.push(rel);
         save();
@@ -347,7 +352,9 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
   const beat = setInterval(save, 1000);
 
   for (const entry of fs.readdirSync(storeDir)) {
-    if (!STORE_ENTRIES.has(entry)) fail("the store holds " + entry + ", which a handover doesn't copy yet");
+    if (!STORE_ENTRIES.has(entry) && !STORE_MIRRORS.has(entry)) {
+      fail("the store holds " + entry + ", which a handover doesn't copy yet");
+    }
   }
 
   async function request(method, pathAndQuery, body, attempts = 4) {
@@ -492,6 +499,14 @@ async function sendStore(dataDir, target, statusFile, finalizeFile) {
   following = false;
   await follower;
   await followWal();
+  // The identity mirrors, as the stopped core left them.
+  for (const entry of fs.readdirSync(storeDir)) {
+    if (!STORE_MIRRORS.has(entry)) continue;
+    const rel = "store/" + entry;
+    const content = fs.readFileSync(path.join(storeDir, entry));
+    await must("PUT", "/handover/file?path=" + encodeURIComponent(rel) + "&sha=" + sha256(content), content);
+    files.push(rel);
+  }
   const manifest = {
     mainBytes: st.mainBytes,
     files,

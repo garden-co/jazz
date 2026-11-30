@@ -338,6 +338,34 @@ describe("vercel() handover agent", () => {
     expect(existsSync(join(successor, "store"))).toBe(false);
   }, 30_000);
 
+  it("carries the store's identity mirrors over, as the stopped core left them", async () => {
+    const source = sourceDataDir(10);
+    writeFileSync(join(source, "store", "store-id"), "store-1\n");
+    writeFileSync(join(source, "store", "blob-store"), "vercel-blob:abc\n");
+    const successor = tempDir();
+    const port = await freePort();
+    startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
+    await sleep(300);
+    const status = join(source, "status.json");
+    const finalize = join(source, "finalize");
+    const sender = startNode(HANDOVER_AGENT, [
+      "send",
+      source,
+      `http://127.0.0.1:${port}`,
+      status,
+      finalize,
+    ]);
+    await waitFor("the copy to follow the WAL", () =>
+      readJson(status)?.state === "following" ? true : undefined,
+    );
+    // Rewritten while the core runs: the successor gets what it left.
+    writeFileSync(join(source, "store", "blob-store"), "vercel-blob:def\n");
+    writeFileSync(finalize, "go");
+    expect(await sender.exited).toBe(0);
+    expect(readFileSync(join(successor, "store", "store-id"), "utf8")).toBe("store-1\n");
+    expect(readFileSync(join(successor, "store", "blob-store"), "utf8")).toBe("vercel-blob:def\n");
+  }, 60_000);
+
   it("refuses to hand over a store holding files it doesn't copy", async () => {
     const source = sourceDataDir(10);
     writeFileSync(join(source, "store", "extra.bin"), "x");

@@ -1730,7 +1730,15 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
   };
 
   let live:
-    | { sbx: SandboxHandle; base: string; appId: string; core: VercelCore; checkedAt: number }
+    | {
+        sbx: SandboxHandle;
+        /** The Sandbox `sbx` is: `name` when it was resolved. */
+        name: string;
+        base: string;
+        appId: string;
+        core: VercelCore;
+        checkedAt: number;
+      }
     | undefined;
   let pending: Promise<NonNullable<typeof live>> | undefined;
   let lastActivity = Date.now();
@@ -1784,7 +1792,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
           live.checkedAt = Date.now();
           return live;
         }
-        if (live && unreachable()) {
+        // Only the Sandbox that serves the core now is ever recycled: an
+        // earlier one a handover retired would be resumed by the command.
+        if (live && unreachable() && live.name === name) {
           // Its `/health` would pass again: start a fresh session instead,
           // unless another waiter already did, or its core doesn't listen
           // (then the wake below waits for it).
@@ -1806,12 +1816,14 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
         await refuseForeignPin(sbx);
         if (live?.base === base) {
           live.sbx = sbx;
+          live.name = name;
           live.checkedAt = Date.now();
           return live;
         }
         const replaced = live?.core;
         live = {
           sbx,
+          name,
           base,
           appId: coreAppId,
           core: openRemote({ appId: coreAppId, url: base, backendCredential }),
