@@ -866,3 +866,147 @@ fn a_blind_serializable_write_of_an_unreadable_row_is_denied_not_conflicting() {
     }
     assert_all(failures);
 }
+
+// ---- a base naming another node's commit ----
+
+struct Pipe {
+    out: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
+    inbound: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
+}
+
+impl jazz::db::Transport for Pipe {
+    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+}
+
+/// Connect `client` to `server` as `who`; the queue of what it sends up.
+fn connect_tapped(
+    server: &Db,
+    client: &Db,
+    who: AuthorSubject,
+) -> std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>> {
+    let up = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    let down = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    let upstream = block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up.clone(),
+            }),
+            who,
+        )
+        .unwrap();
+    std::mem::forget(upstream);
+    up
+}
+
+/// A writer's serializable write to a latest-only row names, as its base,
+/// the commit of another node that landed as the row's newest version (as
+/// a tab names another tab's write its worker carried). The authority
+/// resolves it where it landed, as it does for other tables, when the
+/// writer's identity writes as that node: ana's second device built on
+/// what her first wrote, so it commits. Mallory naming ana's commit names
+/// no version she could have seen, so her write conflicts, and whether
+/// ana's commit landed is never disclosed by an acceptance.
+///
+/// ```text
+/// ana (device 1) ──"one"──► authority (newest version)
+/// ana (device 2) ──serializable "two", base: device 1's commit──► accepted
+/// mallory ─────────serializable "two", base: device 1's commit──► conflict
+/// ```
+#[test]
+fn a_latest_only_base_on_another_nodes_commit_resolves_where_it_landed() {
+    let ana = AuthorSubject::for_test_bytes([0xa0; 16]);
+    let mallory = AuthorSubject::for_test_bytes([0xe0; 16]);
+    let mut failures = Vec::new();
+    for (writer, author, accepted) in [(0xa2, ana, true), (0xe1, mallory, false)] {
+        let core = open(0xc0, AuthorSubject::SYSTEM);
+        let place = Place::Table(LATEST_ONLY);
+        block_on(core.insert(
+            LATEST_ONLY,
+            Column::Plain.cells("Plan"),
+            InsertOptions {
+                row_id: Some(row()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let first = open(0xa1, ana);
+        let second = open(writer, author);
+        let _first_up = connect_tapped(&core, &first, ana);
+        let up = connect_tapped(&core, &second, author);
+        let pump = || {
+            for _ in 0..12 {
+                block_on(first.tick()).unwrap();
+                block_on(second.tick()).unwrap();
+                block_on(core.tick()).unwrap();
+            }
+            block_on(first.tick()).unwrap();
+            block_on(second.tick()).unwrap();
+        };
+        let query = second.prepare_query(&one(&place)).unwrap();
+        let _watching =
+            block_on(second.subscribe(&query, ReadOpts::for_read_tier(ReadTier::Remote))).unwrap();
+        pump();
+        let write = block_on(first.upsert(
+            LATEST_ONLY,
+            row(),
+            Column::Plain.cells("one"),
+            Default::default(),
+        ))
+        .unwrap();
+        pump();
+        block_on(first.wait_for_transaction(write.mergeable_tx_id(), DurabilityTier::Global))
+            .expect("device 1's write settles");
+        pump();
+        assert_eq!(
+            Net::value(&second, &place, Column::Plain).as_deref(),
+            Some("one"),
+            "the writer holds device 1's version"
+        );
+
+        let open_tx = OpenTransactionId::new();
+        block_on(second.begin_serializable(open_tx)).unwrap();
+        block_on(second.tx_ref(open_tx).update(
+            LATEST_ONLY,
+            row(),
+            Column::Plain.cells("two"),
+            Default::default(),
+        ))
+        .unwrap();
+        let receipt = block_on(second.commit_serializable_handle(open_tx)).unwrap();
+        block_on(second.tick()).unwrap();
+        let mut renamed = 0;
+        for message in up.borrow_mut().iter_mut() {
+            if let jazz::db::SyncMessage::Commit { ops, .. } = message {
+                for base in ops.iter_mut().flat_map(|op| op.bases.iter_mut()) {
+                    base.on = jazz::db::BuiltOn::Commit {
+                        node: [0xa1; 16],
+                        tx: write.mergeable_tx_id(),
+                    };
+                    renamed += 1;
+                }
+            }
+        }
+        assert_eq!(renamed, 1, "the write names one base");
+        pump();
+        let fate = block_on(second.wait_for_transaction(receipt.0, DurabilityTier::Global));
+        let case = format!("writer {writer:#x}");
+        match (accepted, fate) {
+            (true, Ok(_)) => {}
+            (false, Err(error)) if error.is_serialization_conflict() => {}
+            (_, fate) => failures.push(format!("{case}: {fate:?}")),
+        }
+    }
+    assert_all(failures);
+}

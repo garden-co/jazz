@@ -8984,6 +8984,10 @@ impl Store {
             let (row, target) = match &prepared.op {
                 StagedOp::Update(_, row, _, opts) => (*row, &opts.target),
                 StagedOp::Upsert(_, row, _, _, opts) => (*row, &opts.target),
+                // A delete names the copied version too: a serializable one
+                // is checked against it (INV-TX-20), so it is validated the
+                // same way.
+                StagedOp::Delete(_, row, opts) => (*row, &opts.target),
                 _ => continue,
             };
             let WriteTarget::BranchView {
@@ -9007,6 +9011,9 @@ impl Store {
                     opts.target == *target
                 }
                 StagedOp::Upsert(t, r, _, _, opts) if *r == row && *t == prepared.op.table() => {
+                    opts.target == *target
+                }
+                StagedOp::Delete(t, r, opts) if *r == row && *t == prepared.op.table() => {
                     opts.target == *target
                 }
                 other => other.row() != Some(row) || other.table() != prepared.op.table(),

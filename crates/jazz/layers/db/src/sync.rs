@@ -17743,7 +17743,7 @@ impl Db {
             match self
                 .inner
                 .without_overlay()
-                .latest_only_bases(id, &prepared, &bases)
+                .latest_only_bases(id, identity.as_ref(), &prepared, &bases)
                 .await
             {
                 Ok(latest) => latest,

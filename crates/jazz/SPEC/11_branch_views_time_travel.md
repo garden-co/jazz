@@ -414,8 +414,10 @@ when the head has a version by then, or (over a live base) the base row has
 a version the named copy predates, the commit is refused as
 `SerializationConflict`. A serializable copy that would merge here never
 reaches the merge. The two differ by design; neither is the other's bug.
-The writer names the copied version for a delete through the view too, so a
-serializable delete of an inherited row is checked the same way.
+The writer names the copied version for a delete through the view too, and
+the authority validates it as it validates an update's (same row, the key
+the view's base resolves to, held and readable), so a serializable delete of
+an inherited row is checked the same way.
 
 This descriptor is neither a version parent nor a transaction read set, CAS
 condition, history edge, or contribution-merge dependency of later versions.

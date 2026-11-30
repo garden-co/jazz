@@ -901,6 +901,7 @@ impl Store {
     pub(super) async fn latest_only_bases(
         &self,
         sender: ([u8; 16], u64),
+        identity: Option<&AuthorSubject>,
         ops: &[PreparedWrite],
         bases: &[(usize, WireBase)],
     ) -> Result<HashMap<RowKey, Built>, Error> {
@@ -910,17 +911,25 @@ impl Store {
             if !self.latest_only(table) {
                 continue;
             }
-            let own = match base.on {
+            let commit = match base.on {
                 BuiltOn::Seq(seq) => {
                     built.insert((table.to_owned(), row, base.key.clone()), Built::Seq(seq));
                     continue;
                 }
-                BuiltOn::Own { back } => sender.1.checked_sub(back),
-                BuiltOn::Commit { node, tx } if node == sender.0 => Some(tx),
-                BuiltOn::Commit { .. } => None,
+                BuiltOn::Own { back } => sender.1.checked_sub(back).map(|tx| (sender.0, tx)),
+                BuiltOn::Commit { node, tx } if node == sender.0 => Some((sender.0, tx)),
+                // Another node's commit (a tab building on another tab's
+                // write its worker holds) counts as `resolve_bases` counts
+                // it: over a trusted link, or for a node the link's identity
+                // writes as. Any other names no version, so a base cannot
+                // probe for another identity's commits.
+                BuiltOn::Commit { node, tx } => match identity {
+                    Some(identity) if !self.writes_as(node, identity).await? => None,
+                    _ => Some((node, tx)),
+                },
             };
-            if let Some(tx) = own
-                && let Some(Some(at)) = self.settled(sender.0, tx).await?
+            if let Some((node, tx)) = commit
+                && let Some(Some(at)) = self.settled(node, tx).await?
             {
                 built.insert((table.to_owned(), row, base.key.clone()), Built::On(at.seq));
             }
@@ -968,6 +977,11 @@ impl Store {
                         .map(Built::from_stored);
                     match next {
                         Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => at = next,
+                        // Deliberate: a link whose base cannot be read (a
+                        // blind write, a pruned or absent version, or one
+                        // newer than its write) ends the chain having seen
+                        // nothing before it, so any older version not in the
+                        // chain conflicts. Never assume more was seen.
                         _ => break 0,
                     }
                 }
