@@ -18,7 +18,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import { GENERATION_TAG, LIVE_TAG, MOVED_FILE, generationName } from "./vercel-handover.js";
+import {
+  GENERATION_TAG,
+  LIVE_TAG,
+  MOVED_FILE,
+  RETIRED_VERSION,
+  generationName,
+  movedFile,
+} from "./vercel-handover.js";
 import { createJazz, vercel } from "./index.js";
 import { app, permissions } from "./fixtures/vercel-store.js";
 import {
@@ -206,8 +213,11 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
 
         // The source: its core moved, and its writer's count of acknowledged commits.
         const old = await sdk.Sandbox.get({ name: base, resume: true, ...credentials });
-        expect((await old.readFileToBuffer({ path: MOVED_FILE }))?.toString().trim()).toBe(
-          successor,
+        expect((await old.readFileToBuffer({ path: MOVED_FILE }))?.toString()).toBe(
+          movedFile(successor),
+        );
+        expect((await old.readFileToBuffer({ path: "/data/version" }))?.toString().trim()).toBe(
+          RETIRED_VERSION,
         );
         const acked = Number(
           (await old.readFileToBuffer({ path: "/data/handover-e2e-acked" }))?.toString(),
