@@ -211,7 +211,14 @@ async fn vercel_api(api: Arc<Api>) -> String {
         assert!(body.contains("/data/start.sh"), "{body}");
         api.starts.fetch_add(1, Ordering::SeqCst);
         if session == "s2" {
-            api.g2.lock().unwrap().as_ref().unwrap().1.up.store(true, Ordering::SeqCst);
+            api.g2
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .1
+                .up
+                .store(true, Ordering::SeqCst);
         } else if !api.g1_refuses_starts.load(Ordering::SeqCst) {
             api.live.up.store(true, Ordering::SeqCst);
         }
@@ -383,9 +390,15 @@ async fn follows_a_handover_while_waking_a_core_that_never_starts() {
     let t0 = std::time::Instant::now();
     let response = get_with(&s, &s.token()).await;
     assert_eq!(response.status(), 201);
-    assert_eq!(g2.requests.load(Ordering::SeqCst), 1);
+    // Served by base-g2 (its health was checked too); base-g1 never answered.
+    assert!(g2.requests.load(Ordering::SeqCst) >= 1);
+    assert_eq!(s.live.requests.load(Ordering::SeqCst), 0);
     // About a second after the commit, not the wake's 60 s deadline.
-    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t0.elapsed()
+    );
 }
 
 #[tokio::test]
