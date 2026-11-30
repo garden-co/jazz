@@ -177,7 +177,9 @@ function sameJson(left: string, right: string): boolean {
 /**
  * An app without snapshots gets one of its current schema, as alpha.64's
  * `validate` wrote it: the baseline the first `migrations create` diffs
- * against, so a schema change can always be migrated.
+ * against, so a schema change can always be migrated. It records no system
+ * policies version: `generate` never moves an app (`migrations create` does),
+ * so the app file it just wrote stays current.
  */
 async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise<void> {
   const tooling = await migrationsTooling();
@@ -187,6 +189,7 @@ async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise
     migrationsDir,
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     loadModule: loadModule ?? (await import("../schema-loader.js")).loadModule,
+    baselineOnly: true,
   });
 }
 

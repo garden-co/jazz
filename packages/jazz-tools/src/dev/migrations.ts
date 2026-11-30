@@ -1302,6 +1302,12 @@ export async function createMigration(options: {
   name?: string;
   loadModule: ModuleLoader;
   now?: Date;
+  /**
+   * `generate`'s baseline for a project without snapshots: record no system
+   * policies version, so the app stays on the one it has. Only `migrations
+   * create` moves an app to the newest.
+   */
+  baselineOnly?: boolean;
 }): Promise<CreateMigrationResult> {
   const { migrationsDir } = options;
   const currentEntries = encryptionEntries<ReadableJson>(options.currentTables);
@@ -1339,7 +1345,10 @@ export async function createMigration(options: {
     if (Object.keys(currentEntries).length > 0)
       await writeFile(
         join(migrationsDir, "snapshots", entriesFile(snapshotFile)),
-        encryptionEntriesText(currentEntries, napi.latestSystemPolicies()),
+        encryptionEntriesText(
+          currentEntries,
+          options.baselineOnly ? undefined : napi.latestSystemPolicies(),
+        ),
       );
     return `snapshots/${snapshotFile}`;
   };

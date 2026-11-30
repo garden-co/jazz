@@ -102,6 +102,27 @@ export const permissions = schema.definePermissions({
     expect((await generated(root)).app).toBe(files.app);
   });
 
+  it("leaves a new app's system policies to migrations create, so generate writes the same files twice", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    const files = await generated(root);
+    expect(JSON.parse(files.app).encryption).toBeUndefined();
+    await generateApp({ cwd: root, check: true });
+    expect(await generated(root)).toEqual(files);
+
+    const moved = await createAppMigration({ cwd: root, name: "newest-policies" });
+    expect(moved.note).toMatch(/system policies version/);
+    const policies = JSON.parse((await generated(root)).app).encryption?.systemPolicies;
+    expect(policies).toBeGreaterThan(1);
+  });
+
   it("stores every type the example app encrypts as bytes, its plaintext type in the entry", async () => {
     const root = await project(`
 import { schema as s } from "jazz-tools";
