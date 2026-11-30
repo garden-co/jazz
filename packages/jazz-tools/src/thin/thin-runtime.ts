@@ -84,6 +84,7 @@ import {
 } from "../runtime/native-runtime/websocket.js";
 import {
   FEATURE_THIN_RESULTS,
+  FEATURE_THIN_VIEW_PARTIAL_UPDATES,
   decodeThinResponse,
   encodeAdmittedThinRequest,
   MAX_THIN_MESSAGE_BYTES,
@@ -261,9 +262,10 @@ type OpenTransaction = {
   lost: boolean;
   /** The rows its staged writes touched. */
   rows: WrittenRow[];
-  /** An operation in it touched an encrypted column and was refused: it
+  /** An operation in it was refused here (it touched an encrypted column,
+   * or is a branch-view partial-value edit the server does not serve): it
    * can only roll back, and its commit fails with this. */
-  refused?: EncryptionNeedsLocalFirstError;
+  refused?: Error;
 };
 
 type Write = {
@@ -490,7 +492,7 @@ export class ThinRuntime implements Runtime {
         this.authJson,
         this.author === undefined ? runtimeRandomBytes(16) : new TextEncoder().encode(this.author),
       ),
-      features: FEATURE_THIN_RESULTS,
+      features: FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES,
       authJson: this.authJson,
       WebSocket: this.WebSocketImpl,
       onFrame: (frame) => this.receive(carrier, frame),
@@ -826,7 +828,31 @@ export class ThinRuntime implements Runtime {
     return { answer, oneShot };
   }
 
+  /** `refusal`, noted on open transaction `id` (if it names one) as an
+   * encrypted refusal is: the transaction can then only roll back, even if
+   * the caller catches the refusal. */
+  private refuseInTransaction(id: string | undefined, refusal: Error): Error {
+    const transaction = id ? this.transactions.get(id as OpenTransactionId) : undefined;
+    if (transaction) transaction.refused ??= refusal;
+    return refusal;
+  }
+
+  /** Whether this connection's server serves branch-view partial-value
+   * updates (`FEATURE_THIN_VIEW_PARTIAL_UPDATES`). */
+  private servesViewPartialUpdates(): boolean {
+    return ((this.carrier?.features ?? 0) & FEATURE_THIN_VIEW_PARTIAL_UPDATES) !== 0;
+  }
+
   private transmit(id: number, oneShot: OneShot): void {
+    // A server without the op cannot decode it and would drop the link, so a
+    // branch-view partial-value edit is refused here instead, unsent.
+    if (oneShot.op.type === "updateLargeValuesWithOptions" && !this.servesViewPartialUpdates()) {
+      this.oneShots.delete(id);
+      oneShot.reject(
+        this.refuseInTransaction(transactionOf(oneShot.op), viewPartialUpdatesUnsupported()),
+      );
+      return;
+    }
     // Past its window, a resend could find its dedupe entry gone and be
     // written again: it ends with its fate unknown instead.
     if (oneShot.resending && resendWindowPassed(oneShot)) {
@@ -1188,13 +1214,13 @@ export class ThinRuntime implements Runtime {
     writeContext?: string | null,
   ): MutationResult {
     const context = this.writeTarget(writeContext, "Update");
-    // Branch views have no partial-value coordinate space yet (#2087).
-    if (context.branchView) {
-      throw new Error(
-        "Partial-value updates (applyDiffs, editedFrom) are not yet supported in branch views.",
-      );
-    }
     this.definition(table);
+    if (context.branchView && this.bound && !this.servesViewPartialUpdates()) {
+      throw this.refuseInTransaction(context.transaction, viewPartialUpdatesUnsupported());
+    }
+    // Through a branch view the edit travels with its view, as
+    // `updateLargeValuesWithOptions`, which only a server that negotiated
+    // it is sent (see `transmit`).
     return this.mutate(context, {
       type: "updateLargeValues",
       table,
@@ -1202,6 +1228,7 @@ export class ThinRuntime implements Runtime {
       values,
       descriptors,
       updatedAtMs: context.updatedAtMs,
+      ...(context.branchView ? { options: viewOptions(context) } : {}),
     });
   }
 
@@ -1411,7 +1438,7 @@ export class ThinRuntime implements Runtime {
     return transaction ? transaction.staged || transaction.refused !== undefined : undefined;
   }
 
-  transactionRefusal(id: OpenTransactionId): EncryptionNeedsLocalFirstError | undefined {
+  transactionRefusal(id: OpenTransactionId): Error | undefined {
     return this.transactions.get(id)?.refused;
   }
 
@@ -1877,6 +1904,14 @@ function writtenRow(context: WriteTarget, op: ThinOp): WrittenRow | undefined {
     return rowId ? { table: op.table, id: formatUuid(rowId) } : undefined;
   }
   return "row" in op && op.row ? { table: op.table, id: formatUuid(op.row) } : undefined;
+}
+
+/** The refusal of a branch-view partial-value update by a server that did
+ * not negotiate `FEATURE_THIN_VIEW_PARTIAL_UPDATES`. */
+function viewPartialUpdatesUnsupported(): Error {
+  return new Error(
+    "Partial-value updates (applyDiffs, editedFrom) in branch views are not supported by this Jazz server yet.",
+  );
 }
 
 /** Write options for a write through a branch view. */

@@ -1339,6 +1339,12 @@ export class JazzClient {
       backend_secret?: string;
       backend_session?: Session;
     } = { jwt_token: this.context.backendSecret ? null : (this.context.jwtToken ?? null) };
+    // The namespace a device account was founded under, stated beside its
+    // token for the app's backend to vouch for (see `localFirstFounding`).
+    if (payload.jwt_token !== null && this.context.localFirstFounding) {
+      (payload as { local_first_founding?: string }).local_first_founding =
+        this.context.localFirstFounding;
+    }
     // A backend open is a separate trusted-serving credential. Do not send an
     // incidental admin secret alongside it: server admission gives admin
     // precedence, which would turn this runtime's SYSTEM backend authority
@@ -2233,12 +2239,12 @@ export class JazzClient {
     openTransactionId?: OpenTransactionId,
     branch?: BranchView,
   ): MutationResult {
-    if (branch) {
-      throw new Error(
-        "Partial-value updates (applyDiffs, editedFrom) are not yet supported in branch views.",
-      );
-    }
-    const writeContext = this.writeContext(session, attribution, openTransactionId, { updatedAt });
+    // Through a branch view the runtime edits the value the view shows; a
+    // runtime that cannot (the thin runtime) refuses explicitly.
+    const writeContext = this.writeContext(session, attribution, openTransactionId, {
+      updatedAt,
+      branch,
+    });
     if (!this.runtime.updateLargeValues) {
       throw new Error("Native runtime does not support typed partial-value updates.");
     }

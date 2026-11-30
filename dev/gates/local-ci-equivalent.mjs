@@ -43,6 +43,7 @@ export const ciPartitionJobs = Object.freeze({
   "rust-differential": "test-storage-compat",
   "storage-compat": "test-storage-compat",
   "durable-object-limits": "test-durable-object-limits",
+  "wasm-durable-object": "test-wasm-durable-object",
   // One test-ts matrix job per TypeScript shard (see typescriptPartitions).
   "typescript-tools-node-1": "test-ts",
   "typescript-tools-node-2": "test-ts",
@@ -404,9 +405,9 @@ export const ciPartitions = Object.freeze({
       "--features",
       "jazz-core/testing",
     ]),
-    // jazz-ffi's C ABI from a C program linking its staticlib, and the Swift
-    // and Kotlin sources uniffi-bindgen generates (target/jazz-ffi-bindings).
-    command("jazz-ffi C ABI and UniFFI bindings", "bash", ["dev/gates/jazz-ffi.sh"]),
+    // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
+    // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
+    // starts with it: running it here as well only lengthened this job.
     // Runs after the workspace tests with the same feature selection, so its
     // `cargo nextest list` reuses the test binaries that were just built.
     command("ignored-test inventory", "node", ["dev/gates/ignored-tests.mjs"]),
@@ -482,15 +483,12 @@ export const ciPartitions = Object.freeze({
   // limits (100 bound parameters, 100 KB statements, expression depth 100,
   // ...), so SQL that would fail there fails here. See
   // dev/durable-objects/README.md.
-  // This is `cargo test --workspace` in three commands. Nextest builds the
+  // This is `cargo test --workspace` in two commands. Nextest builds the
   // same targets and runs the unit, integration, bin and example tests, but
   // runs test binaries in parallel where cargo test ran them one after
-  // another (~200s of a 260s step). The docs todo server's snippet tests
-  // keep cargo test's harness (one process, tests on threads): one of them
-  // depends on that timing under these limits and fails in a process of its
-  // own. Nextest skips doc tests, so the last command runs exactly those.
-  // All three use the same --workspace feature selection, so they share one
-  // build.
+  // another (~200s of a 260s step). Nextest skips doc tests, so the second
+  // command runs exactly those. Both use the same --workspace feature
+  // selection, so they share one build.
   "durable-object-limits": Object.freeze([
     command("Durable Object SQLite limits", "cargo", [
       "nextest",
@@ -500,16 +498,6 @@ export const ciPartitions = Object.freeze({
       "--workspace",
       "--features",
       "jazz-core/durable-object-limits",
-      "-E",
-      "not (package(todo-server-docs) and binary(snippets))",
-    ]),
-    command("Durable Object SQLite limits, docs todo server snippets", "cargo", [
-      "test",
-      "--workspace",
-      "--features",
-      "jazz-core/durable-object-limits",
-      "--test",
-      "snippets",
     ]),
     command("Durable Object SQLite limits doc tests", "cargo", [
       "test",
@@ -517,6 +505,18 @@ export const ciPartitions = Object.freeze({
       "--workspace",
       "--features",
       "jazz-core/durable-object-limits",
+    ]),
+  ]),
+  // jazz-wasm's own Durable Object suite in workerd, through Miniflare (the
+  // host, its smoke test and R2 large values; crates/jazz-wasm/tests/
+  // durable-objects). It needs dev builds with the test-only
+  // `durable-object-tests` feature (a panic route, held limits), so it can't
+  // reuse the -O1 host tools-other builds; its two builds share one compile.
+  "wasm-durable-object": Object.freeze([
+    command("jazz-wasm Durable Object suite", "pnpm", [
+      "--filter",
+      "jazz-wasm",
+      "test:durable-objects",
     ]),
   ]),
   // jazz-ffi's generated Kotlin and Swift, compiled with smoke programs and

@@ -409,6 +409,34 @@ impl ThinTransactions {
                     db.tx_ref(open).restore(table, row, cells, options).await,
                 )
             }
+            ThinOp::UpdateLargeValuesWithOptions {
+                table,
+                row,
+                patch,
+                mutations,
+                options,
+                transaction: Some(transaction),
+            } => {
+                let row = RowUuid::from_bytes(*row);
+                let patch = decode_cells(patch).map_err(host_error)?;
+                let mutations: Vec<LargeValueUpdate> =
+                    serde_json::from_slice(mutations).map_err(|error| {
+                        argument(format!("invalid partial-value update descriptor: {error}"))
+                    })?;
+                let json = staged_options(options)?;
+                let mut options = update_options(&json).map_err(host_error)?;
+                as_session(&mut options.identity, identity)?;
+                let open = self.transaction(transaction)?.0;
+                self.load_row(db, open, table, row).await?;
+                let state = self.open.get_mut(&open).expect("checked above");
+                staged(
+                    state,
+                    row,
+                    db.tx_ref(open)
+                        .update_with_large_value_mutations(table, row, patch, mutations, options)
+                        .await,
+                )
+            }
             ThinOp::UpdateLargeValues {
                 table,
                 row,
@@ -687,6 +715,7 @@ pub fn names_transaction(op: &ThinOp) -> bool {
         | ThinOp::Delete { transaction, .. }
         | ThinOp::Restore { transaction, .. }
         | ThinOp::UpdateLargeValues { transaction, .. }
+        | ThinOp::UpdateLargeValuesWithOptions { transaction, .. }
         | ThinOp::BeginStream { transaction, .. } => transaction.is_some(),
         ThinOp::StreamChunk { .. }
         | ThinOp::FinishStream { .. }

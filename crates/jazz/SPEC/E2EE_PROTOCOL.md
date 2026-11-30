@@ -218,7 +218,12 @@ The `application` field of every context is one of two domains:
 
 `appId` is the application's canonical lowercase UUID, taken from the
 application's configuration (its app files); `account` is the authenticated
-account. No URL or registry path is parsed.
+account. No URL or registry path is parsed. Every client of an app uses the
+same `appId`. A browser client configures none: it learns the id from its
+app's backend, keeps it, and builds its encryption runtime and private store
+with it, so it needs one contact with the backend before its first encrypted
+write. Its endpoint URL is never a domain; a domain no other client shares
+would share nothing with them, and say so nowhere.
 `env` is the configured environment label
 and defaults to `"dev"` (a client warns once when a production process leaves
 it unset). A configured empty label is refused, not read as unset. The server URL is not part of either domain, so data survives a move
@@ -554,8 +559,12 @@ Account and device tables (fixed policies):
   identity (Jazz's account registry); an account founded otherwise writes
   `app` roots.
   An encrypting app serves device accounts founded for its own app id
-  only. A device-account identity's account ID derives from the audience its
-  proof names (§2.3), which may be another than the app's, and the registry
+  only. A device-account identity's account ID derives from its founding
+  namespace (§2.3): the app id the app's backend states it was founded under
+  (`local_first_founding`, which a core honours only on the backend's
+  credential and only when it names the core's own app id), or else the
+  audience its proof names, which may be another than the app's (an older
+  browser's endpoint URL). The registry
   keeps no record of which one founded an account, so such an account could
   not be told from the app's own. The server therefore refuses to found one
   for an app that encrypts (`found-local-first`, and a guest's first
@@ -948,7 +957,12 @@ bootstrap is accepted (§0 item 5).
   **subject** `UUIDv5(namespace = UTF8("jazz-auth-key-v1"), name = pk)` (the
   16 ASCII bytes are the namespace), which Jazz's account registry turns into
   the account ID `UUIDv5(namespace = appId, name =
-  UTF8("jazz-account-founder-v1") ‖ 0x00 ‖ UTF8(subject))`. The root has
+  UTF8("jazz-account-founder-v1") ‖ 0x00 ‖ UTF8(subject))`. `appId` is the
+  app's id for every client. A browser signs its proofs for the endpoint it
+  syncs with, not the app id, so its backend states the namespace its
+  account was founded in (`local_first_founding`). The client keeps that
+  namespace with its secret and states it every time: an identity founded
+  in one namespace is never founded again in another (`AlreadyAssigned`). The root has
   `kind: "device-account"`, `deviceAccountPublicKey: pk`, and `deviceAccountSignature`,
   a `jazz.sodium.sign` v1 signature by that key over
 

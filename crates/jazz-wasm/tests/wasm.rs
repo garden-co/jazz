@@ -174,6 +174,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
         token.clone(),
         app_id.to_owned(),
         claimed_author.clone(),
+        None,
     )
     .expect("open with a verified device-account proof");
 
@@ -190,6 +191,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
             app_id.to_owned(),
             claimed_author.clone(),
             None,
+            None,
         )
         .expect("the exact verified proof admits the local worker follower"),
     )
@@ -200,6 +202,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
             token,
             "wrong-app".to_owned(),
             claimed_author,
+            None,
             None,
         )
         .is_err());

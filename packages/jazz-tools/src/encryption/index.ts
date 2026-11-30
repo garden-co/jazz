@@ -293,6 +293,8 @@ export class Encryption {
    */
   async ready(options: { timeoutMs?: number } = {}): Promise<AccountStatus> {
     this.assertOpen();
+    // The server refuses this account: nothing to wait for until it accepts it.
+    if (this.refusal) throw this.refusal;
     const timeoutMs = options.timeoutMs ?? 30_000;
     // Closing ends the wait (`closed`); the verification itself goes on.
     if (this.options.nativeReadiness) {
@@ -328,6 +330,29 @@ export class Encryption {
 
   /** Ends each {@link ready} still waiting, as the handle closes. */
   private readonly readyWaits = new Set<(error: EncryptionError) => void>();
+
+  /** Why the server refuses this account's credential, until it accepts one. */
+  private refusal: EncryptionError | undefined;
+
+  /**
+   * @internal The server refused this account's credential as it is (any
+   * refusal but an expired or missing one, see `endsVerificationWait`): each {@link ready} waiting ends at once with the
+   * server's reason, and so does every later one until {@link authRestored},
+   * rather than after its timeout.
+   */
+  authRefused(message: string): void {
+    if (this.closed) return;
+    this.refusal = new EncryptionError(
+      "auth-failed",
+      `The server refused this account's credential: ${message}`,
+    );
+    for (const leave of this.readyWaits) leave(this.refusal);
+  }
+
+  /** @internal The server accepts this account's credential again. */
+  authRestored(): void {
+    this.refusal = undefined;
+  }
 
   /**
    * Resolves once this client can open the encrypted rows its store holds:

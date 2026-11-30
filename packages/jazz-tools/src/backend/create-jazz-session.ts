@@ -17,10 +17,15 @@ import { prepareAccountManager, type AccountStore } from "../accounts/persistenc
 import type { AccountHandle } from "../accounts/state.js";
 import { authSecretSeedForMinting } from "../runtime/auth-secret-codec.js";
 import { resolveSchemaSource } from "../schema-source.js";
-import { declaredEntries } from "../encryption/plain-schema.js";
-import { Encryption } from "../encryption/index.js";
+import { declaredEntries, declaresEncryption } from "../encryption/plain-schema.js";
+import { Encryption, EncryptionStoreRequiredError } from "../encryption/index.js";
 import { buildNodeEncryption, type NodeEncryptionConfig } from "../encryption/node-host.js";
-import { deviceAccountSecretOf, deviceAccountSecretReader } from "../accounts/enrollment.js";
+import {
+  deviceAccountSecretOf,
+  deviceAccountSecretReader,
+  encryptionAppIdOf,
+} from "../accounts/enrollment.js";
+import { learnFounding, locateFounding } from "../accounts/account-manager-core.js";
 import {
   enginePermissions,
   isPermissionsFile,
@@ -71,6 +76,7 @@ export type JazzClientConfig = Omit<
   | "serverUrl"
   | "webSocket"
   | "appId"
+  | "localFirstFounding"
 > & {
   /** Leave out to act as a browser client, scoped by `serverUrl`. */
   appId?: string;
@@ -272,6 +278,9 @@ class NodeUserRuntimeSource extends RuntimeSource {
     return RuntimeClient.connectWithRuntime(runtime, context, { onAuthFailure });
   }
 }
+
+/** How long a Node client of an encrypting app waits on its first run for its backend to name the app id. */
+const NODE_FOUNDING_WAIT_MS = 30_000;
 
 /** What a trusted backend client states as its secret: its token, not this, states its access. */
 const BACKEND_CLIENT_STAND_IN_SECRET = "stated-by-backend-credential";
@@ -521,11 +530,39 @@ export async function openJazzSession(
   const registry = accountRegistryUrl(config.serverUrl, clientScope(config));
   // A memory backend handle's pooled node and, after a clean handoff, its clock.
   const memoryClocks = new WeakMap<AccountHandle, { node: Uint8Array; highWater?: bigint }>();
+  // A client that names no app id (as a browser names none) learns it from
+  // the app's backend, as a browser does: its device accounts found under
+  // it, and it encrypts under it, so it shares spaces with the app's
+  // browsers and its other clients. One that names `appId` (or `scope`)
+  // keeps that.
+  const learnsAppId = !config.appId?.trim() && !config.scope?.trim();
+  // What a device account of an encrypting app needs locally, before any
+  // wait for the backend: the same error it would hit once it opens.
+  if (
+    config.initial === "local-first" &&
+    declaresEncryption(config.app) &&
+    !config.encryption?.store
+  )
+    throw new EncryptionStoreRequiredError();
+  const foundingFetch = transport?.fetch ?? globalThis.fetch;
   const accounts = await prepareAccountManager({
     appId: clientScope(config),
     registry,
     store: config.store ?? memoryAccountStore(),
     fetch: transport?.fetch,
+    ...(learnsAppId
+      ? {
+          founding: {
+            learn: () => learnFounding(registry, foundingFetch),
+            locate: (proof: string) => locateFounding(registry, proof, foundingFetch),
+            required: declaresEncryption(config.app),
+            beforeSignIn: !!transport,
+            // A server or CLI can't wait for an `online` event: it fails
+            // after a while, naming its backend, rather than hang.
+            deadline: { ms: NODE_FOUNDING_WAIT_MS, backend: config.serverUrl },
+          },
+        }
+      : {}),
     mintToken: (secret, audience) =>
       mintLocalFirstTokenFromSeed(authSecretSeedForMinting(secret), audience, 3600),
     backend: {
@@ -568,7 +605,9 @@ export async function openJazzSession(
       if (!backend) {
         const encryption = await buildNodeEncryption({
           app: config.app,
-          appId: clientScope(config),
+          // The app id its account was founded under (or its backend named),
+          // else its scope: the domain the app's other clients share.
+          appId: encryptionAppIdOf(account) ?? clientScope(config),
           environment: config.env ?? "dev",
           accountId: account.id,
           deviceAccountSecret: deviceAccountSecretOf(account),
