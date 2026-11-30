@@ -291,7 +291,9 @@ async fn forwards_requests_to_the_core_the_base_names_live() {
 #[tokio::test]
 async fn answers_health_itself_and_says_it_forwards() {
     let s = setup(false, 3_600_000).await;
-    let response = reqwest::get(format!("{}/health", s.forwarder)).await.unwrap();
+    let response = reqwest::get(format!("{}/health", s.forwarder))
+        .await
+        .unwrap();
     assert_eq!(response.status(), 200);
     // Newer backends look the live core up instead of coming through here.
     assert_eq!(response.headers()["x-jazz-forwarding"], "1");
@@ -302,20 +304,30 @@ async fn answers_health_itself_and_says_it_forwards() {
 async fn refuses_any_token_but_the_trusted_workloads_before_calling_vercel() {
     let s = setup(true, 3_600_000).await;
     // Another environment's workload, correctly signed.
-    let other = token(&s.issuer, "owner:team:project:app:environment:preview", SIGNING_KEY);
+    let other = token(
+        &s.issuer,
+        "owner:team:project:app:environment:preview",
+        SIGNING_KEY,
+    );
     assert_eq!(get_with(&s, &other).await.status(), 401);
     // The trusted workload's subject, but forged: signed with another key.
     let forged = token(&s.issuer, SUBJECT, "not-the-issuers-key-0123456789abcdef");
     assert_eq!(get_with(&s, &forged).await.status(), 401);
     // Unsigned, or none at all.
-    let part = |v: serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let part = |v: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+    };
     let unsigned = format!(
         "{}.{}.",
         part(json!({ "alg": "none" })),
-        part(json!({ "sub": SUBJECT, "owner_id": "team_1", "project_id": "prj_1", "exp": 9_999_999_999u64 }))
+        part(
+            json!({ "sub": SUBJECT, "owner_id": "team_1", "project_id": "prj_1", "exp": 9_999_999_999u64 })
+        )
     );
     assert_eq!(get_with(&s, &unsigned).await.status(), 401);
-    let anonymous = reqwest::get(format!("{}/apps/a", s.forwarder)).await.unwrap();
+    let anonymous = reqwest::get(format!("{}/apps/a", s.forwarder))
+        .await
+        .unwrap();
     assert_eq!(anonymous.status(), 401);
     assert_eq!(s.api.calls.load(Ordering::SeqCst), 0);
     assert_eq!(s.live.requests.load(Ordering::SeqCst), 0);
@@ -386,10 +398,12 @@ async fn keeps_the_live_session_awake_while_traffic_flows() {
 async fn socket(
     s: &Setup,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
-        format!("{}/apps/a/ws", s.forwarder.replacen("http", "ws", 1)),
-    )
-    .unwrap();
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "{}/apps/a/ws",
+            s.forwarder.replacen("http", "ws", 1)
+        ))
+        .unwrap();
     request.headers_mut().insert(
         "x-jazz-backend-credential",
         jazz_server::forward::header_value(&s.token()),
@@ -402,7 +416,9 @@ async fn forwards_websockets_and_wakes_for_them() {
     let s = setup(false, 3_600_000).await;
     let mut socket = socket(&s).await;
     socket
-        .send(tokio_tungstenite::tungstenite::Message::binary(b"ping".to_vec()))
+        .send(tokio_tungstenite::tungstenite::Message::binary(
+            b"ping".to_vec(),
+        ))
         .await
         .unwrap();
     let reply = socket.next().await.unwrap().unwrap();
@@ -415,7 +431,9 @@ async fn passes_the_live_cores_close_code_on() {
     let s = setup(true, 3_600_000).await;
     let mut socket = socket(&s).await;
     socket
-        .send(tokio_tungstenite::tungstenite::Message::binary(b"bye".to_vec()))
+        .send(tokio_tungstenite::tungstenite::Message::binary(
+            b"bye".to_vec(),
+        ))
         .await
         .unwrap();
     match socket.next().await.unwrap().unwrap() {
@@ -441,7 +459,11 @@ fn reads_the_moved_file_of_a_handed_over_store() {
     assert_eq!(moved.successor, "base-g1");
     assert_eq!(moved.base.as_deref(), Some("base"));
     // Another format, or garbage, is refused: the store is never opened.
-    std::fs::write(dir.path().join("moved"), "{\"format\":2,\"successor\":\"x\"}").unwrap();
+    std::fs::write(
+        dir.path().join("moved"),
+        "{\"format\":2,\"successor\":\"x\"}",
+    )
+    .unwrap();
     assert!(read_moved(&store).unwrap_err().contains("format 2"));
     std::fs::write(dir.path().join("moved"), "jazz-prj-x-g1").unwrap();
     assert!(read_moved(&store).is_err());

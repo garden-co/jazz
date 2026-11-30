@@ -169,7 +169,6 @@ struct Forwarder {
 /// The claims of a verified Vercel OIDC token the forwarder needs.
 #[derive(Clone)]
 struct Claims {
-    subject: String,
     team: String,
     project: String,
 }
@@ -193,7 +192,9 @@ fn expiry(token: &str) -> u64 {
 fn sandbox_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// What a forwarder answers when the live core can't be reached; the cause
@@ -213,7 +214,6 @@ fn claims(token: &str) -> Option<Claims> {
         .ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     Some(Claims {
-        subject: value.get("sub")?.as_str()?.to_owned(),
         team: value.get("owner_id")?.as_str()?.to_owned(),
         project: value.get("project_id")?.as_str()?.to_owned(),
     })
@@ -261,7 +261,8 @@ impl Forwarder {
             info!("forwarding: refused a request: {error}");
             return Err(refuse("not this core's workload"));
         }
-        let claims = claims(&token).ok_or_else(|| refuse("the backend credential names no Vercel project"))?;
+        let claims = claims(&token)
+            .ok_or_else(|| refuse("the backend credential names no Vercel project"))?;
         let exp = expiry(&token);
         let mut latest = self.latest.lock().await;
         if latest.as_ref().is_none_or(|(_, _, held)| exp > *held) {
@@ -369,7 +370,9 @@ impl Forwarder {
             );
         }
         if !sandbox_name(&live) {
-            return Err(format!("the base Sandbox's {LIVE_TAG} tag is not a Sandbox name"));
+            return Err(format!(
+                "the base Sandbox's {LIVE_TAG} tag is not a Sandbox name"
+            ));
         }
         let resume: &[(&str, &str)] = if wake { &[("resume", "true")] } else { &[] };
         let found = self
@@ -550,7 +553,10 @@ async fn forward_http(forwarder: &Forwarder, request: Request) -> Response {
             Ok(response) if attempt == 0 => drop(response),
             Err(_) if attempt == 0 => {}
             Ok(response) => {
-                warn!("forwarding: the live core answered {} after a wake", response.status());
+                warn!(
+                    "forwarding: the live core answered {} after a wake",
+                    response.status()
+                );
                 return unreachable_live();
             }
             Err(error) => {

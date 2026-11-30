@@ -174,11 +174,8 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     if let Some(moved) = jazz_server::forward::read_moved(std::path::Path::new(&options.data_dir))
         .map_err(Error::from_reason)?
     {
-        let config = jazz_server::forward::ForwardConfig::new(
-            &moved,
-            trusted_workload.clone(),
-        )
-        .map_err(Error::from_reason)?;
+        let config = jazz_server::forward::ForwardConfig::new(&moved, trusted_workload.clone())
+            .map_err(Error::from_reason)?;
         let serving = ServingCore::claim()?;
         crate::init_server_logs("info");
         let (stop, stop_requested) = tokio::sync::watch::channel(false);
