@@ -124,3 +124,7 @@ required-features = ["test"]
 [[test]]
 name = "encrypted_testing_server"
 required-features = ["test"]
+
+[[test]]
+name = "purge_horizon_setting"
+required-features = ["test"]

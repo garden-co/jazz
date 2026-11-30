@@ -181,6 +181,7 @@ impl ServerBuilder {
     pub async fn build(self) -> Result<BuiltServer, String> {
         let mut auth_config = self.auth_config.clone();
         validate_server_config(&auth_config)?;
+        crate::runtime::purge_horizon_ms()?;
         // A trusted workload replaces shared secrets: the server holds random
         // ones only internally, and a verified token stands in for them.
         // Otherwise the admin secret doubles as a backend credential, so a
