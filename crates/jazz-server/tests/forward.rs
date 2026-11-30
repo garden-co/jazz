@@ -315,7 +315,9 @@ async fn forwards_requests_to_the_core_the_base_names_live() {
 #[tokio::test]
 async fn answers_health_itself_and_says_it_forwards() {
     let s = setup(false, 3_600_000).await;
-    let response = reqwest::get(format!("{}/health", s.forwarder))
+    let response = jazz_server::http_client()
+        .get(format!("{}/health", s.forwarder))
+        .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
@@ -349,7 +351,9 @@ async fn refuses_any_token_but_the_trusted_workloads_before_calling_vercel() {
         )
     );
     assert_eq!(get_with(&s, &unsigned).await.status(), 401);
-    let anonymous = reqwest::get(format!("{}/apps/a", s.forwarder))
+    let anonymous = jazz_server::http_client()
+        .get(format!("{}/apps/a", s.forwarder))
+        .send()
         .await
         .unwrap();
     assert_eq!(anonymous.status(), 401);
