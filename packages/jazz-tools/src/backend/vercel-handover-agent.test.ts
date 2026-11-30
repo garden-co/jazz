@@ -5,7 +5,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,20 +13,28 @@ import { HANDOVER_AGENT } from "./vercel-handover-agent.js";
 
 const TOKEN = "t".repeat(64);
 const children: ChildProcess[] = [];
+const running: { name: string; err: () => string }[] = [];
+const EXIT_WITHIN_MS = 30_000;
 const dirs: string[] = [];
 afterEach(() => {
   for (const child of children.splice(0)) child.kill("SIGKILL");
+  running.splice(0);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
+/**
+ * A receiver on a port of its own choosing: a port picked here and bound
+ * later could be taken in between by another test file's server.
+ */
+async function startReceiver(successor: string) {
+  const receiver = startNode(HANDOVER_AGENT, ["receive", successor, "0"]);
+  const port = await waitFor("the receiver", () => {
+    const m = /listening on (\d+)/.exec(receiver.err());
+    return m ? Number(m[1]) : undefined;
+  });
+  return { receiver, port };
 }
 
 function tempDir(): string {
@@ -101,8 +108,27 @@ function startNode(script: string, args: string[], env: Record<string, string> =
   let err = "";
   child.stdout!.on("data", (d) => (out += d));
   child.stderr!.on("data", (d) => (err += d));
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
-  return { child, exited, out: () => out, err: () => err };
+  const name = `${script === HANDOVER_AGENT ? args[0] : "the writer"} (pid ${child.pid})`;
+  const exit = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  const proc = {
+    child,
+    /** Its exit code; a process that doesn't exit in time fails the test with every process's log. */
+    get exited(): Promise<number | null> {
+      return Promise.race([
+        exit,
+        sleep(EXIT_WITHIN_MS).then(() => {
+          throw new Error(
+            `${name} did not exit within ${EXIT_WITHIN_MS} ms\n` +
+              running.map((p) => `--- ${p.name}:\n${p.err().slice(-4000)}`).join("\n"),
+          );
+        }),
+      ]);
+    },
+    out: () => out,
+    err: () => err,
+  };
+  running.push({ name, err: () => err });
+  return proc;
 }
 
 /** Everything a store holds, as a digest of its rows in order. */
@@ -167,13 +193,11 @@ async function handOverUnderLoad(
 ) {
   const source = sourceDataDir(rows);
   const successor = tempDir();
-  const port = await freePort();
   const startWriter = () =>
     startNode(WRITER, [join(source, "store", "jazz.sqlite"), String(autocheckpoint)]);
   let writer = writeAfterPin ? undefined : startWriter();
   await sleep(300);
-  const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-  await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+  const { receiver, port } = await startReceiver(successor);
   const status = join(source, "status.json");
   const finalize = join(source, "finalize");
   const sender = startNode(HANDOVER_AGENT, [
@@ -247,9 +271,7 @@ describe("vercel() handover agent", () => {
     db.exec("PRAGMA wal_checkpoint(PASSIVE)");
     db.exec("INSERT INTO burst VALUES (x'00')");
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const status = join(source, "status.json");
     startNode(HANDOVER_AGENT, [
       "send",
@@ -272,9 +294,7 @@ describe("vercel() handover agent", () => {
   it("sends the trust the core had before its fence", async () => {
     const source = sourceDataDir(10);
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     writeFileSync(join(source, "trust"), "handed-over: elsewhere moved-to-x\n");
     const status = join(source, "status.json");
     const finalize = join(source, "finalize");
@@ -290,9 +310,7 @@ describe("vercel() handover agent", () => {
 
   it("refuses requests without the handover's token", async () => {
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const anonymous = await fetch(`http://127.0.0.1:${port}/handover/status`);
     expect(anonymous.status).toBe(401);
     const wrong = await fetch(`http://127.0.0.1:${port}/handover/main?off=0&sha=x`, {
@@ -309,9 +327,7 @@ describe("vercel() handover agent", () => {
 
   it("refuses files outside what a handover copies", async () => {
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const body = Buffer.from("x");
     const sha = createHash("sha256").update(body).digest("hex");
     const escape = await fetch(
@@ -330,9 +346,7 @@ describe("vercel() handover agent", () => {
     const wal = readFileSync(join(dir, "w.sqlite-wal"));
     db.close();
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const auth = { authorization: `Bearer ${TOKEN}` };
     const generation = wal.subarray(16, 24).toString("hex");
     const sent = await fetch(
@@ -372,9 +386,7 @@ describe("vercel() handover agent", () => {
 
   it("refuses to verify a copy that misses the source's last frames", async () => {
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const finish = await fetch(`http://127.0.0.1:${port}/handover/finish`, {
       method: "POST",
       headers: { authorization: `Bearer ${TOKEN}` },
@@ -395,9 +407,7 @@ describe("vercel() handover agent", () => {
     writeFileSync(join(source, "store", "store-id"), "store-1\n");
     writeFileSync(join(source, "store", "blob-store"), "vercel-blob:abc\n");
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const status = join(source, "status.json");
     const finalize = join(source, "finalize");
     const sender = startNode(HANDOVER_AGENT, [
@@ -421,9 +431,7 @@ describe("vercel() handover agent", () => {
   it("releases the store when no cutover comes", async () => {
     const source = sourceDataDir(10);
     const successor = tempDir();
-    const port = await freePort();
-    const receiver = startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
-    await waitFor("the receiver", () => (receiver.err().includes("listening") ? true : undefined));
+    const { receiver, port } = await startReceiver(successor);
     const status = join(source, "status.json");
     const sender = startNode(
       HANDOVER_AGENT,
@@ -447,8 +455,7 @@ describe("vercel() handover agent", () => {
     const source = sourceDataDir(10);
     writeFileSync(join(source, "store", "extra.bin"), "x");
     const successor = tempDir();
-    const port = await freePort();
-    startNode(HANDOVER_AGENT, ["receive", successor, String(port)]);
+    const { port } = await startReceiver(successor);
     const status = join(source, "status.json");
     const sender = startNode(HANDOVER_AGENT, [
       "send",

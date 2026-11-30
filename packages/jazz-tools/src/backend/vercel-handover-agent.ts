@@ -336,7 +336,8 @@ function receive(dataDir, port) {
       if (!res.headersSent) send(res, 500, { error: String(error && error.message || error) });
     }
   });
-  server.listen(port, "0.0.0.0", () => log("listening on " + port));
+  // Port 0 takes any free one; the log names the port it got.
+  server.listen(port, "0.0.0.0", () => log("listening on " + server.address().port));
 }
 
 // ---- send -------------------------------------------------------------------
