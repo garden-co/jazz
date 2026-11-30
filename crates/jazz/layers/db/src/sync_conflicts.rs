@@ -23,6 +23,7 @@
 //! every column.
 
 use super::*;
+use crate::storage::SqlConnection;
 
 /// What the authority's accepted history says about one accepted write of a
 /// row. Derived on demand; nothing of it is stored.
@@ -171,7 +172,7 @@ fn predecessor(commit: Option<Option<Pos>>) -> Result<Pos, Error> {
 /// Which of a commit's ops write each (stored table, row), in op order.
 pub(super) type RowOps = HashMap<(String, RowUuid), Vec<usize>>;
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Where the predecessor commit `tx` of `node` landed; refused if the
     /// authority rejected it (naming why) or never received it.
     async fn predecessor_at(&self, node: [u8; 16], tx: u64) -> Result<Pos, Error> {
@@ -831,7 +832,7 @@ impl Store {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// First-committer-wins for a serializable upload (SPEC 3 §3.7,
     /// `INV-TX-20`), checked once its writes are applied at `seq` and
     /// before they are kept: every accepted version of a row it wrote that
@@ -1067,7 +1068,7 @@ fn live_view_base(
     Ok(None)
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether each accepted write of `table`'s row `row` (on `branch`,
     /// `None` unbranched) maybe conflicts, and its conflict analysis, in seq
     /// order (SPEC 4 §4.6, INV-HIST-21). Derived from this store's accepted

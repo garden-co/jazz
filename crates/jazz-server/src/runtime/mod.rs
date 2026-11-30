@@ -69,12 +69,10 @@ use tokio::sync::{oneshot, watch};
 /// Encoded frames exchanged with a host transport.
 pub type AbiBytes = Vec<u8>;
 
-/// Opens independent connections to one database, including during writer recovery.
-pub type ManagedConnections = Arc<dyn Fn() -> Result<jazz::storage::Storage, String> + Send + Sync>;
-
-/// Configuration for a host-provided Jazz SQL store.
+/// Opens a typed store owner for a configured host database.
 pub trait ManagedDatabase: Send + Sync + 'static {
-    fn open(self: Arc<Self>) -> Result<ManagedConnections, String>;
+    #[cfg(feature = "native")]
+    fn open_store(self: Arc<Self>, storage: &StorageConfig) -> Result<AppStore, String>;
 
     /// Check host-specific deployment constraints before opening the database.
     #[cfg(feature = "native")]
@@ -87,9 +85,14 @@ pub trait ManagedDatabase: Send + Sync + 'static {
     }
 }
 
-impl<F: Fn() -> jazz::storage::Storage + Send + Sync + 'static> ManagedDatabase for F {
-    fn open(self: Arc<Self>) -> Result<ManagedConnections, String> {
-        Ok(Arc::new(move || Ok(self())))
+impl<C, F> ManagedDatabase for F
+where
+    C: jazz::storage::SqlConnection + Send,
+    F: Fn() -> jazz::storage::Storage<C> + Send + Sync + 'static,
+{
+    #[cfg(feature = "native")]
+    fn open_store(self: Arc<Self>, storage: &StorageConfig) -> Result<AppStore, String> {
+        AppStore::open_provider(self, storage)
     }
 }
 
@@ -448,15 +451,18 @@ impl From<CatalogueApplyError> for String {
 
 // ---- owner thread -------------------------------------------------------------
 
-struct Owner {
-    db: Db,
+struct Owner<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    db: Db<C>,
     sessions: HashMap<ServerSession, OwnerSession>,
     /// The bounds on output held for clients (see [`EgressLimits`]).
     limits: EgressLimits,
     /// Sessions closed for falling behind, by reason.
     sheds: EgressSheds,
     /// Thin client connections (SPEC 8.14), which are not sync sessions.
-    thin: HashMap<ServerSession, thin::ThinSession>,
+    thin: HashMap<ServerSession, thin::ThinSession<C>>,
     /// The tick in progress's time slice, shared with every session's queues.
     slice: Rc<TickSlice>,
     catalogue: Catalogue,
@@ -1225,7 +1231,7 @@ fn with_permissions(
     JazzSchema::new(&source).map_err(|error| format!("invalid schema permissions: {error}"))
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// Tests: the core holds nothing open between the pieces of work it
     /// serves, so that it also runs where storage cannot keep a
     /// transaction open across calls (Durable Objects' `transactionSync`).
@@ -1256,10 +1262,11 @@ impl Owner {
 type InitialCatalogue = (CatalogueChange, crate::portable::deployment::KeptValues);
 
 /// Make the account registry's tables in `db`'s store, inside the scope the
-/// caller has open (`HostTables::host_sql` nests a savepoint in it).
-async fn open_registry_tables(db: &Db) -> Result<(), jazz::db::Error> {
-    use jazz::host::HostTables;
-    db.host_sql(&mut async |conn: &jazz::storage::Storage| {
+/// caller has open.
+async fn open_registry_tables(
+    db: &Db<impl jazz::storage::SqlConnection + Send>,
+) -> Result<(), jazz::db::Error> {
+    db.host_write("jazz_account_registry_open", async |conn| {
         crate::portable::accounts::open(conn)
             .await
             .map_err(|error| format!("open the account registry: {error}"))
@@ -1273,7 +1280,7 @@ fn schema_encrypts<'a>(mut table_names: impl Iterator<Item = &'a str>) -> bool {
     table_names.any(|name| name == jazz::tools::deployment::artifact::system_tables::MEMBERS)
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// Open the runtime on `file` with the native host's chunk store (see
     /// [`Self::open_on`]): a network one gets its I/O runner, which wakes
     /// the store thread through `wake`.
@@ -1281,7 +1288,7 @@ impl Owner {
     #[allow(clippy::too_many_arguments)]
     fn open(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         chunk_store: Option<ChunkStoreChoice>,
         wake: std_mpsc::Sender<Work>,
         any_stored_catalogue: bool,
@@ -1353,7 +1360,7 @@ impl Owner {
     /// commit together or not at all.
     fn open_on(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         initial: Option<InitialCatalogue>,

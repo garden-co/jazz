@@ -34,6 +34,7 @@
 //! `_jazz_rejected_cells` and `_jazz_rejected_deltas`, in the same layout.
 
 use super::*;
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
 
 // The columns of the op tables, which the retry store shares.
@@ -95,7 +96,9 @@ const PENDING_READ_VIEWS_DDL: &str = concat!(
 );
 
 /// Whether this store holds pending reads' views at all.
-async fn has_read_views(conn: &Storage) -> Result<bool, Error> {
+async fn has_read_views<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
     (async {
         let mut statement = conn.prepare(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_pending_read_views'", true)?;
@@ -281,8 +284,8 @@ fn sql_cell(ty: &str, nulls: i64, sql: SqlValue) -> Result<Value, Error> {
 }
 
 /// Store pending commit `tx`: `commit` and the local rows it wrote.
-pub(crate) async fn write(
-    conn: &Storage,
+pub(crate) async fn write<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     tx: u64,
     commit: &SyncMessage,
     rows: &[RowKey],
@@ -434,7 +437,12 @@ pub(crate) async fn write(
     Ok(())
 }
 
-async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Error> {
+async fn write_op<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: i64,
+    n: i64,
+    op: &WireOp,
+) -> Result<(), Error> {
     let none = || None::<&BTreeMap<String, Value>>;
     let (target, moved, at, cells, created) = match &op.write {
         WireWrite::Insert {
@@ -538,7 +546,9 @@ async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Er
 }
 
 /// The txs of the pending commits, oldest first.
-pub(crate) async fn txs(conn: &Storage) -> Result<Vec<u64>, Error> {
+pub(crate) async fn txs<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<u64>, Error> {
     let mut statement = conn
         .prepare("SELECT tx FROM _jazz_pending ORDER BY tx", true)
         .map_err(storage)?;
@@ -552,7 +562,10 @@ pub(crate) async fn txs(conn: &Storage) -> Result<Vec<u64>, Error> {
 }
 
 /// Pending commit `tx` as [`write`] stored it.
-pub(crate) async fn read(conn: &Storage, tx: u64) -> Result<SyncMessage, Error> {
+pub(crate) async fn read<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: u64,
+) -> Result<SyncMessage, Error> {
     type Header = (
         Vec<u8>,
         i64,
@@ -621,7 +634,11 @@ pub(crate) async fn read(conn: &Storage, tx: u64) -> Result<SyncMessage, Error> 
     })
 }
 
-async fn count(conn: &Storage, table: &str, tx: i64) -> Result<i64, Error> {
+async fn count<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+    tx: i64,
+) -> Result<i64, Error> {
     conn.cached_row(
         &format!("SELECT count(*) FROM {table} WHERE tx = ?1"),
         [tx],
@@ -631,7 +648,10 @@ async fn count(conn: &Storage, table: &str, tx: i64) -> Result<i64, Error> {
     .map_err(storage)
 }
 
-async fn reads(conn: &Storage, tx: i64) -> Result<Vec<WireRead>, Error> {
+async fn reads<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: i64,
+) -> Result<Vec<WireRead>, Error> {
     let mut statement = conn
         .prepare(
             "SELECT n, version, query, binding, include_deleted \
@@ -730,7 +750,11 @@ async fn reads(conn: &Storage, tx: i64) -> Result<Vec<WireRead>, Error> {
 
 /// The ops of commit `tx` in `{prefix}_ops` and its cell and delta tables:
 /// `_jazz_pending`'s or the retry store's `_jazz_rejected`.
-pub(crate) async fn ops(conn: &Storage, prefix: &str, tx: u64) -> Result<Vec<WireOp>, Error> {
+pub(crate) async fn ops<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    prefix: &str,
+    tx: u64,
+) -> Result<Vec<WireOp>, Error> {
     let tx = tx as i64;
     type Stored = (
         i64,
@@ -883,7 +907,12 @@ pub(crate) async fn ops(conn: &Storage, prefix: &str, tx: u64) -> Result<Vec<Wir
 
 type CellLists = (BTreeMap<String, Value>, BTreeMap<String, Value>);
 
-async fn cells(conn: &Storage, prefix: &str, tx: i64, n: i64) -> Result<CellLists, Error> {
+async fn cells<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    prefix: &str,
+    tx: i64,
+    n: i64,
+) -> Result<CellLists, Error> {
     let mut statement = conn
         .prepare(
             &format!(
@@ -917,7 +946,12 @@ async fn cells(conn: &Storage, prefix: &str, tx: i64, n: i64) -> Result<CellList
     Ok(lists)
 }
 
-async fn deltas(conn: &Storage, prefix: &str, tx: i64, n: i64) -> Result<Vec<CellDelta>, Error> {
+async fn deltas<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    prefix: &str,
+    tx: i64,
+    n: i64,
+) -> Result<Vec<CellDelta>, Error> {
     let mut statement = conn
         .prepare(
             &format!(

@@ -40,8 +40,11 @@
 use super::*;
 
 /// The runtime's engine without a host thread (see the module docs).
-pub struct ServerCore {
-    owner: Owner,
+pub struct ServerCore<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    owner: Owner<C>,
     next_session: u64,
     edges: HashMap<ServerSession, CoreEdge>,
     /// The server's budget for split thin requests being joined.
@@ -61,7 +64,7 @@ struct CoreEdge {
     egress: Arc<Egress>,
 }
 
-impl ServerCore {
+impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
     /// How often a host ticks an idle core while sessions are open (see
     /// the module docs).
     pub const IDLE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -72,7 +75,7 @@ impl ServerCore {
     /// whether the store already holds one. `app` names it in logs.
     pub fn open(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
     ) -> Result<Self, String> {
@@ -92,7 +95,7 @@ impl ServerCore {
     /// one.
     pub fn open_with_chunk_store(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
@@ -111,7 +114,7 @@ impl ServerCore {
     /// catalogue admission and the registry's tables commit, together.
     pub fn open_deployment(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
         change: CatalogueChange,
@@ -125,7 +128,7 @@ impl ServerCore {
 
     fn open_on(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
@@ -188,7 +191,7 @@ impl ServerCore {
     }
 
     /// The core's store.
-    pub fn db(&self) -> &Db {
+    pub fn db(&self) -> &Db<C> {
         &self.owner.db
     }
 
@@ -788,14 +791,14 @@ mod tests {
     fn first_deployment_on_managed_storage_rolls_back_and_retries() {
         use jazz::storage::{Storage, managed_emulation::EmulatedObjectSql};
         let backend = EmulatedObjectSql::open_in_memory().unwrap();
-        let observer = Storage::from_backend(backend.clone());
+        let observer = Storage::from_connection(backend.clone().connect());
         jazz::db::block_on(
             observer.execute_batch("CREATE TABLE tasks (v TEXT); INSERT INTO tasks VALUES ('bob')"),
         )
         .unwrap();
         let file = || {
-            jazz::db::block_on(StoreFile::from_storage(Storage::from_backend(
-                backend.clone(),
+            jazz::db::block_on(StoreFile::from_storage(Storage::from_connection(
+                backend.clone().connect(),
             )))
             .unwrap()
         };

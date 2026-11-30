@@ -1,16 +1,21 @@
 use super::*;
 use crate::host::{HostPair, HostTable};
 
-impl Storage {
+impl<C: SqlConnection> Storage<C> {
+    pub(crate) async fn host_table_exists(&self, table: HostTable) -> SqlResult<bool> {
+        table_exists(&self.provider, &table.sql_name()).await
+    }
+
     pub(crate) async fn read_host_prefix(
         &self,
         table: HostTable,
         prefix: &[u8],
     ) -> SqlResult<Vec<HostPair>> {
-        let sql = format!(
-            "SELECT k, v FROM {} WHERE k >= ?1 ORDER BY k",
-            table.sql_name()
-        );
+        let name = table.sql_name();
+        if !table_exists(&self.provider, &name).await? {
+            return Ok(Vec::new());
+        }
+        let sql = format!("SELECT k, v FROM {name} WHERE k >= ?1 ORDER BY k");
         let mut statement = self.prepare(&sql, true)?;
         let mut rows = statement.query([prefix]).await?;
         let mut pairs = Vec::new();
@@ -25,23 +30,10 @@ impl Storage {
     }
 }
 
-impl ManagedStatement<'_> {
-    pub(super) fn bind(&mut self, params: impl IntoIterator<Item: ToSql>) {
-        self.bindings.clear();
-        self.bindings
-            .extend(params.into_iter().map(|p| Value::from(p.as_cell())));
-    }
-
-    pub(super) async fn rows(&self) -> SqlResult<ManagedRows<'_>> {
-        let cursor = checked_command(
-            self.interrupted,
-            self.backend.query(&self.sql, &self.bindings),
-        )
-        .await?;
-        Ok(ManagedRows {
-            columns: cursor.columns().to_vec(),
-            cursor,
-            interrupted: self.interrupted,
-        })
-    }
+async fn table_exists(conn: &impl SqlConnection, name: &str) -> SqlResult<bool> {
+    let mut statement = conn.prepare(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        true,
+    )?;
+    statement.query_row([name], |row| row.get(0)).await
 }

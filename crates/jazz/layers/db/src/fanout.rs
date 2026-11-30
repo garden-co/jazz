@@ -39,6 +39,7 @@ use super::*;
 #[cfg(feature = "e2ee-client")]
 use crate::e2ee::{SpaceAddress, UnreadableCode};
 use crate::schema::history::{history_source_table, is_history_table};
+use crate::storage::SqlConnection;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -1130,7 +1131,7 @@ impl Fanout {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The key subscriptions share a group by (see [`GroupKey`]).
     fn group_key(
         &self,
@@ -4180,6 +4181,7 @@ fn root_hit(level: &Correlation, root: &CurrentRow, hit: &Hit) -> Option<bool> {
 #[cfg(any(test, feature = "testing"))]
 mod oracle {
     use super::{CurrentRow, Group, RowUuid, Store, SubscriptionEvent, Value};
+    use crate::storage::SqlConnection;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -4269,7 +4271,11 @@ mod oracle {
         );
     }
 
-    pub(super) async fn compare(fanout: &Store, group: &Group, label: &str) {
+    pub(super) async fn compare<Driver: SqlConnection + Send>(
+        fanout: &Store<Driver>,
+        group: &Group,
+        label: &str,
+    ) {
         // A re-nest follows this re-check: the rows are compared after it.
         if !on() || (group.renest_follows && label == "recheck") {
             return;

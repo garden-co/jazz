@@ -46,8 +46,8 @@ use serde::de::DeserializeOwned;
 use crate::ids::SchemaVersionId;
 use crate::options::{Error, ErrorCode};
 use crate::schema::JazzSchema;
-use crate::storage::Storage;
-use crate::values::{CachedRow, storage};
+use crate::storage::{SqlConnection, Storage};
+use crate::values::storage;
 use jazz_model::model::public_schema::{
     Schema as PublicSchema, SchemaHash, TableName, TablePolicies,
 };
@@ -327,7 +327,10 @@ pub(crate) fn now_millis() -> u64 {
 }
 
 /// Write `put` (the caller holds a savepoint or transaction).
-pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error> {
+pub(crate) async fn put(
+    conn: &Storage<impl SqlConnection>,
+    put: &CataloguePut,
+) -> Result<(), Error> {
     conn.execute_batch(DDL).await.map_err(storage)?;
     for (schema, published_at) in &put.schemas {
         let (hash, def) = structural_def(schema)?;
@@ -443,7 +446,7 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
     Ok(())
 }
 
-async fn has_bundles(conn: &Storage) -> Result<bool, Error> {
+async fn has_bundles(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
     conn.cached_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_bundles'",
         [],
@@ -455,7 +458,9 @@ async fn has_bundles(conn: &Storage) -> Result<bool, Error> {
 
 /// Whether this store has published any permissions bundle: its app is
 /// served through createJazz, which pins every session it opens.
-pub(crate) async fn serves_bundles(conn: &Storage) -> Result<bool, Error> {
+pub(crate) async fn serves_bundles<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
     if !has_bundles(conn).await? {
         return Ok(false);
     }
@@ -467,7 +472,9 @@ pub(crate) async fn serves_bundles(conn: &Storage) -> Result<bool, Error> {
 }
 
 /// Every published bundle's id.
-pub(crate) async fn bundle_ids(conn: &Storage) -> Result<Vec<BundleId>, Error> {
+pub(crate) async fn bundle_ids(
+    conn: &Storage<impl SqlConnection + Send>,
+) -> Result<Vec<BundleId>, Error> {
     if !has_bundles(conn).await? {
         return Ok(Vec::new());
     }
@@ -496,8 +503,8 @@ pub(crate) async fn bundle_ids(conn: &Storage) -> Result<Vec<BundleId>, Error> {
 }
 
 /// The published bundle `id`: its write schema and permissions.
-pub(crate) async fn bundle(
-    conn: &Storage,
+pub(crate) async fn bundle<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     id: &BundleId,
 ) -> Result<Option<(SchemaHash, Permissions)>, Error> {
     if !has_bundles(conn).await? {
@@ -522,7 +529,7 @@ pub(crate) async fn bundle(
         .transpose()
 }
 
-async fn exists(conn: &Storage) -> Result<bool, Error> {
+async fn exists(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
     conn.cached_row(
         "SELECT count(*) = 3 FROM sqlite_master WHERE type = 'table' \
          AND name IN ('_jazz_schemas', '_jazz_lenses', '_jazz_permissions')",
@@ -539,7 +546,9 @@ async fn exists(conn: &Storage) -> Result<bool, Error> {
 /// left out, and the rest are still returned. For
 /// derived structures that are only an optimisation, such as the creator
 /// indexes.
-pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permissions>, Error> {
+pub(crate) async fn granted_permissions(
+    conn: &Storage<impl SqlConnection + Send>,
+) -> Result<Vec<Permissions>, Error> {
     let mut granted = Vec::new();
     if !exists(conn).await? {
         return Ok(granted);
@@ -570,7 +579,7 @@ pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permission
 
 /// The whole catalogue. A file with none (a store no version was admitted
 /// to yet) reads empty.
-pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
+pub(crate) async fn read(conn: &Storage<impl SqlConnection>) -> Result<CatalogueRows, Error> {
     let mut rows = CatalogueRows::default();
     if !exists(conn).await? {
         return Ok(rows);
@@ -735,8 +744,8 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
 /// Record that admitted version `n` is `schema` (structural). A schema
 /// with no public source (an engine test's, built from compiled tables)
 /// has no definition to keep, so it is not recorded.
-pub(crate) async fn record_admitted(
-    conn: &Storage,
+pub(crate) async fn record_admitted<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     n: i64,
     schema: &JazzSchema,
 ) -> Result<(), Error> {
@@ -764,7 +773,10 @@ pub(crate) async fn record_admitted(
 /// the version): its definition is kept, so a bundle selecting it resolves
 /// on any later open, but `n` stays with the hash first admitted as that
 /// version. A definition already kept is left as it is.
-pub(crate) async fn record_equivalent(conn: &Storage, schema: &JazzSchema) -> Result<(), Error> {
+pub(crate) async fn record_equivalent<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    schema: &JazzSchema,
+) -> Result<(), Error> {
     if schema.public_schema().is_empty() && !schema.tables().is_empty() {
         return Ok(());
     }
@@ -786,8 +798,8 @@ pub(crate) async fn record_equivalent(conn: &Storage, schema: &JazzSchema) -> Re
 
 /// The structural schema the catalogue keeps as `hash`, if any, checked to
 /// hash to its key.
-pub(crate) async fn schema(
-    conn: &Storage,
+pub(crate) async fn schema<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     hash: &SchemaHash,
 ) -> Result<Option<PublicSchema>, Error> {
     if !exists(conn).await? {
@@ -816,8 +828,8 @@ pub(crate) async fn schema(
 }
 
 /// The targets of the forward migrations starting at this schema.
-pub(crate) async fn successors(
-    conn: &Storage,
+pub(crate) async fn successors<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     source: &SchemaHash,
 ) -> Result<HashSet<SchemaHash>, Error> {
     forward_targets(
@@ -829,8 +841,8 @@ pub(crate) async fn successors(
 }
 
 /// Every schema reachable from `source` by a forward migration.
-pub(crate) async fn descendants(
-    conn: &Storage,
+pub(crate) async fn descendants<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     source: &SchemaHash,
 ) -> Result<HashSet<SchemaHash>, Error> {
     forward_targets(
@@ -844,8 +856,8 @@ pub(crate) async fn descendants(
     .await
 }
 
-async fn forward_targets(
-    conn: &Storage,
+async fn forward_targets<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     source: &SchemaHash,
     sql: &str,
 ) -> Result<HashSet<SchemaHash>, Error> {
@@ -867,7 +879,9 @@ async fn forward_targets(
 
 /// The admitted versions' schemas, in admission order, each checked to
 /// compile to the version it was admitted as.
-pub(crate) async fn admitted(conn: &Storage) -> Result<Vec<(SchemaVersionId, JazzSchema)>, Error> {
+pub(crate) async fn admitted<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<(SchemaVersionId, JazzSchema)>, Error> {
     let mut statement = conn
         .prepare(
             "SELECT v.version, s.def FROM _jazz_schemas s JOIN _jazz_versions v ON v.n = s.n \
@@ -907,7 +921,9 @@ pub(crate) async fn admitted(conn: &Storage) -> Result<Vec<(SchemaVersionId, Jaz
 }
 
 /// The seq the current read policies took effect at.
-pub(crate) async fn activated_seq(conn: &Storage) -> Result<Option<u64>, Error> {
+pub(crate) async fn activated_seq<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Option<u64>, Error> {
     conn.cached_row(
         "SELECT activated_seq FROM _jazz_permissions WHERE activated_seq IS NOT NULL \
          ORDER BY revision DESC LIMIT 1",

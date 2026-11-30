@@ -1,5 +1,9 @@
 //! Jazz's managed SQLite interface over the actor's transaction-scoped SQL API.
-use jazz::storage::{Backend, Cursor, SqlError, SqlResult, TransactionBody, Value, backend_error};
+use jazz::storage::{Cursor, SqlError, SqlResult, TransactionBody, Value, backend_error};
+use jazz::{
+    db::Error,
+    storage::{SqlConnection, host::HostScopes},
+};
 use rivetkit::{BindParam, ColumnValue, SqliteDb, SqliteTransaction};
 use std::{
     future::Future,
@@ -11,7 +15,7 @@ use std::{
 use tokio::runtime::Handle;
 
 #[derive(Clone)]
-pub struct Connection {
+pub(crate) struct ActorSql {
     db: SqliteDb,
     runtime: Handle,
     transaction: Option<SqliteTransaction>,
@@ -31,7 +35,11 @@ fn error(cause: impl std::fmt::Display) -> SqlError {
     backend_error(1, cause.to_string())
 }
 
-impl Connection {
+pub(crate) struct Connection {
+    scopes: HostScopes<ActorSql>,
+}
+
+impl ActorSql {
     pub fn new(
         db: SqliteDb,
         runtime: Handle,
@@ -42,34 +50,43 @@ impl Connection {
             runtime,
             transaction: None,
             depth: 0,
-            failed: Arc::new(AtomicBool::new(false)),
+            failed: Arc::default(),
             stop: Arc::new(stop),
         }
     }
 
-    // Jazz polls on its store thread. Rivet schedules I/O on the actor runtime.
-    async fn run<T>(
-        &self,
-        future: impl Future<Output = rivetkit::prelude::Result<T>>,
-    ) -> SqlResult<T> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(error("Rivet transaction failed; reopen the actor database"));
+    pub fn connect(&self) -> Connection {
+        Connection {
+            scopes: HostScopes::new(self.clone()),
         }
-        // Keep Rivet I/O futures off the store thread stack during nested Jazz operations.
+    }
+
+    // Jazz polls on its store thread. Rivet schedules I/O on the actor runtime.
+    fn run<'a, T>(
+        &'a self,
+        future: impl Future<Output = rivetkit::prelude::Result<T>> + 'a,
+    ) -> impl Future<Output = SqlResult<T>> + 'a {
+        // Box before constructing the adapter future. Otherwise its initial state
+        // still embeds the Rivet future in every enclosing Jazz operation.
         let mut future = Box::pin(future);
-        std::future::poll_fn(|cx| {
-            let _entered = self.runtime.enter();
-            future.as_mut().poll(cx)
-        })
-        .await
-        .map_err(|cause| {
-            let cause = error(cause);
-            if self.transaction.is_some() {
-                self.transaction_error(cause)
-            } else {
-                cause
+        async move {
+            if self.failed.load(Ordering::Acquire) {
+                return Err(error("Rivet transaction failed; reopen the actor database"));
             }
-        })
+            std::future::poll_fn(|cx| {
+                let _entered = self.runtime.enter();
+                future.as_mut().poll(cx)
+            })
+            .await
+            .map_err(|cause| {
+                let cause = error(cause);
+                if self.transaction.is_some() {
+                    self.transaction_error(cause)
+                } else {
+                    cause
+                }
+            })
+        }
     }
 
     // Rivet does not expose SQLite autocommit state after a statement failure.
@@ -132,9 +149,69 @@ impl Cursor for Rows {
     }
 }
 
-impl Backend for Connection {
-    type Rows<'a> = Rows;
-    async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<Self::Rows<'_>> {
+impl SqlConnection for Connection {
+    jazz::storage::host_sql_handles!(scopes, ActorSql, Rows);
+    async fn query<'a>(stmt: &'a mut Self::Stmt<'_>) -> SqlResult<Self::Rows<'a>> {
+        stmt.query(ActorSql::query).await
+    }
+    async fn execute(stmt: &mut Self::Stmt<'_>) -> SqlResult<usize> {
+        stmt.execute(async |conn, sql, params| {
+            let params = bind(params)?;
+            let changes = match &conn.transaction {
+                Some(tx) => conn.run(tx.execute(sql, params)).await?.changes,
+                None => conn.run(conn.db.run(sql, params)).await?.changes,
+            };
+            usize::try_from(changes).map_err(error)
+        })
+        .await
+    }
+    async fn execute_batch(&self, sql: &str) -> SqlResult<()> {
+        self.scopes
+            .command(async |conn| {
+                match &conn.transaction {
+                    Some(tx) => conn.run(tx.exec(sql)).await?,
+                    None => conn.run(conn.db.exec(sql)).await?,
+                };
+                Ok(())
+            })
+            .await
+    }
+    async fn transaction(
+        &self,
+        name: &str,
+        bind_root: bool,
+        body: impl AsyncFnOnce(Option<Self>) -> bool,
+    ) -> Result<(), Error> {
+        self.scopes
+            .transaction(
+                name,
+                bind_root,
+                async |scopes| body(Some(Self { scopes })).await,
+                ActorSql::transaction,
+            )
+            .await
+    }
+    async fn last_insert_rowid(&self) -> SqlResult<i64> {
+        self.scopes
+            .command(async |conn| conn.scalar("SELECT last_insert_rowid()").await)
+            .await
+    }
+    async fn total_changes(&self) -> SqlResult<u64> {
+        self.scopes
+            .command(async |conn| {
+                conn.scalar("SELECT total_changes()")
+                    .await?
+                    .try_into()
+                    .map_err(error)
+            })
+            .await
+    }
+    fn max_parameters(&self) -> SqlResult<usize> {
+        Ok(999)
+    }
+}
+impl ActorSql {
+    async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<Rows> {
         let sql = sql.trim().trim_end_matches(';');
         let upper = sql
             .split_whitespace()
@@ -162,23 +239,6 @@ impl Backend for Connection {
             rows: result.rows.into_iter(),
             current: Vec::new(),
         })
-    }
-
-    async fn execute(&self, sql: &str, params: &[Value]) -> SqlResult<usize> {
-        let params = bind(params)?;
-        let changes = match &self.transaction {
-            Some(tx) => self.run(tx.execute(sql, params)).await?.changes,
-            None => self.run(self.db.run(sql, params)).await?.changes,
-        };
-        usize::try_from(changes).map_err(error)
-    }
-
-    async fn execute_script(&self, script: &str) -> SqlResult<()> {
-        match &self.transaction {
-            Some(tx) => self.run(tx.exec(script)).await?,
-            None => self.run(self.db.exec(script)).await?,
-        };
-        Ok(())
     }
 
     async fn transaction(&self, body: TransactionBody<'_, Self>) -> SqlResult<()> {
@@ -219,18 +279,6 @@ impl Backend for Connection {
         }
         guard.tx = None;
         Ok(())
-    }
-    async fn last_insert_rowid(&self) -> SqlResult<i64> {
-        self.scalar("SELECT last_insert_rowid()").await
-    }
-    async fn total_changes(&self) -> SqlResult<u64> {
-        self.scalar("SELECT total_changes()")
-            .await?
-            .try_into()
-            .map_err(error)
-    }
-    fn max_parameters(&self) -> usize {
-        999
     }
 }
 

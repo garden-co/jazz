@@ -16,7 +16,7 @@ use jazz::host::{HostTables, StoreFile};
 use jazz::ids::{AuthorSubject, RowUuid};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::storage::Storage;
+use jazz::storage::{SqlConnection, Storage, managed_emulation::EmulatedConnection};
 use jazz::tools::OpenTransactionId;
 use jazz::tools::deployment::artifact::{self, LoadedApp, encryption, system_tables};
 use serde_json::{Value as Json, json};
@@ -89,13 +89,13 @@ impl FileHost {
 
 /// Open a core for `app` on `store` with `change` and `kept` committed in the
 /// transaction that initializes it, as a host's [`CoreHost::open_deployment`].
-fn open_deployment(
-    store: StoreFile,
+fn open_deployment<C: SqlConnection + Send>(
+    store: StoreFile<C>,
     genesis: JazzSchema,
     app: &str,
     change: jazz::catalogue::CatalogueChange,
     kept: KeptValues,
-) -> Result<ServerCore, CatalogueApplyError> {
+) -> Result<ServerCore<C>, CatalogueApplyError> {
     ServerCore::open_deployment(genesis, store, Some(app.to_owned()), None, change, kept)
 }
 
@@ -116,7 +116,7 @@ impl CoreHost for FileHost {
     }
 
     fn install_registry(&self, core: &mut ServerCore) -> Result<(), String> {
-        block_on(self.store()?.host_sql(&mut async |conn: &Storage| {
+        block_on(self.store()?.host_write("host_write", async |conn| {
             accounts::open(conn).await.map_err(accounts::storage_error)
         }))
         .map_err(|error| error.to_string())?;
@@ -139,13 +139,13 @@ impl ObjectHost {
         }
     }
 
-    fn handle(&self) -> Storage {
-        Storage::from_backend(self.sql.clone())
+    fn handle(&self) -> Storage<EmulatedConnection> {
+        Storage::emulated(self.sql.clone())
     }
 }
 
-impl CoreHost for ObjectHost {
-    fn store(&self) -> Result<StoreFile, String> {
+impl CoreHost<EmulatedConnection> for ObjectHost {
+    fn store(&self) -> Result<StoreFile<EmulatedConnection>, String> {
         block_on(StoreFile::from_storage(self.handle())).map_err(|error| error.to_string())
     }
 
@@ -155,40 +155,31 @@ impl CoreHost for ObjectHost {
         app: &str,
         change: jazz::catalogue::CatalogueChange,
         kept: KeptValues,
-    ) -> Result<ServerCore, CatalogueApplyError> {
+    ) -> Result<ServerCore<EmulatedConnection>, CatalogueApplyError> {
         open_deployment(self.store()?, genesis, app, change, kept)
     }
 
-    fn install_registry(&self, core: &mut ServerCore) -> Result<(), String> {
+    fn install_registry(&self, core: &mut ServerCore<EmulatedConnection>) -> Result<(), String> {
         block_on(accounts::open(&self.handle())).map_err(|error| error.to_string())?;
         assert!(core.install_account_registry());
         Ok(())
     }
 }
 
-/// Both stores a core is deployed to: a native file, and a Durable Object's
-/// SQL.
-fn hosts() -> Vec<(&'static str, Box<dyn CoreHost>)> {
-    vec![
-        ("native file", Box::new(FileHost::new())),
-        ("durable object emulation", Box::new(ObjectHost::new())),
-    ]
+struct Host<C: SqlConnection + Send, H: CoreHost<C>> {
+    host: H,
+    core: Option<ServerCore<C>>,
 }
 
-struct Host {
-    host: Box<dyn CoreHost>,
-    core: Option<ServerCore>,
-}
-
-impl Host {
-    fn new(host: Box<dyn CoreHost>) -> Self {
+impl<C: SqlConnection + Send, H: CoreHost<C>> Host<C, H> {
+    fn new(host: H) -> Self {
         Self { host, core: None }
     }
 
     fn deploy(&mut self, body: &Json) -> Result<Json, (u16, Json)> {
         deploy(
             &mut self.core,
-            self.host.as_ref(),
+            &self.host,
             APP_NAME,
             body.to_string().as_bytes(),
             1,
@@ -215,7 +206,7 @@ impl Host {
 /// changes nothing.
 #[test]
 fn an_encrypted_app_deploys_and_keeps_its_declarations() {
-    for (name, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
         let mut host = Host::new(backing);
 
         let app = loaded(APP);
@@ -237,6 +228,8 @@ fn an_encrypted_app_deploys_and_keeps_its_declarations() {
         let again = host.deploy(&app.deployment_body(false)).unwrap();
         assert_eq!(again["changed"], false);
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// The declarations of a deployed version are kept from its first
@@ -245,7 +238,7 @@ fn an_encrypted_app_deploys_and_keeps_its_declarations() {
 /// kept.
 #[test]
 fn a_later_deploy_cannot_change_a_versions_declarations() {
-    for (_, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(_: &str, backing: H) {
         let mut host = Host::new(backing);
 
         let app = loaded(APP);
@@ -270,13 +263,15 @@ fn a_later_deploy_cannot_change_a_versions_declarations() {
         omitted.as_object_mut().unwrap().remove("encryption");
         host.deploy(&omitted).unwrap_err();
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// An app without encryption deploys as before: no declarations kept, and
 /// its body is read as a plain deploy request.
 #[test]
 fn an_app_without_encryption_deploys_as_before() {
-    for (_, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(_: &str, backing: H) {
         let mut host = Host::new(backing);
 
         let app = plain();
@@ -300,6 +295,8 @@ fn an_app_without_encryption_deploys_as_before() {
             false
         );
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// The account rules read the registry the store holds: an account the app
@@ -317,8 +314,8 @@ fn an_account_root_of_the_wrong_kind_is_refused() {
     // A Durable Object core accepts only finished transactions, which this
     // test cannot author on it (see the founders view test below, which
     // reads on the object's connection).
-    for (_, backing) in hosts().into_iter().take(1) {
-        let mut host = Host::new(backing);
+    {
+        let mut host = Host::new(FileHost::new());
         // A core whose own schema carries the app's policies, as a session
         // pinned to the deployed bundle is governed by them.
         let app = loaded(APP);
@@ -354,7 +351,7 @@ fn an_account_root_of_the_wrong_kind_is_refused() {
                 host.host
                     .store()
                     .unwrap()
-                    .host_sql(&mut async |conn: &Storage| {
+                    .host_write("host_write", async |conn| {
                         account = Some(
                             accounts::login_or_register(
                                 conn,
@@ -551,7 +548,7 @@ fn an_encrypting_app_is_not_served_without_the_account_registry() {
     // (a first deployment installs the registry with its transaction), and
     // the install left no registry.
     let reopened = |app: &LoadedApp| {
-        let mut host = Host::new(Box::new(NoRegistryHost(FileHost::new())));
+        let mut host = Host::new(NoRegistryHost(FileHost::new()));
         host.deploy(&app.deployment_body(false)).unwrap();
         assert!(host.core.take().unwrap().has_account_registry());
         let mut core = ServerCore::open(
@@ -561,7 +558,7 @@ fn an_encrypting_app_is_not_served_without_the_account_registry() {
             Some(APP_NAME.to_owned()),
         )
         .unwrap();
-        super::deployment::install_registry(host.host.as_ref(), &mut core).map(|()| core)
+        super::deployment::install_registry(&host.host, &mut core).map(|()| core)
     };
     let error = reopened(&loaded(APP)).err().expect("refused");
     assert!(error.contains("account registry"), "{error}");
@@ -610,17 +607,21 @@ fn an_encrypting_app_is_not_served_without_the_account_registry() {
 /// Make the account registry's tables fail to open on `host`'s store (or
 /// mend it): a `_jazz_host_account_links` without the column the registry
 /// indexes, which `CREATE TABLE IF NOT EXISTS` keeps and its index refuses.
-fn break_registry(host: &dyn CoreHost, broken: bool) {
+fn break_registry<C: SqlConnection + Send>(host: &dyn CoreHost<C>, broken: bool) {
     let sql = if broken {
         "CREATE TABLE _jazz_host_account_links (nonce BLOB PRIMARY KEY)"
     } else {
         "DROP TABLE _jazz_host_account_links"
     };
-    block_on(host.store().unwrap().host_sql(&mut async |conn: &Storage| {
-        conn.execute_batch(sql)
-            .await
-            .map_err(accounts::storage_error)
-    }))
+    block_on(
+        host.store()
+            .unwrap()
+            .host_write("test_registry", async |conn| {
+                conn.execute_batch(sql)
+                    .await
+                    .map_err(accounts::storage_error)
+            }),
+    )
     .unwrap();
 }
 
@@ -635,10 +636,10 @@ fn break_registry(host: &dyn CoreHost, broken: bool) {
 /// ```
 #[test]
 fn a_first_deploy_whose_registry_fails_to_open_commits_nothing() {
-    for (name, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
         let mut host = Host::new(backing);
         let app = loaded(APP);
-        break_registry(host.host.as_ref(), true);
+        break_registry(&host.host, true);
 
         let (status, error) = host
             .deploy(&app.deployment_body(false))
@@ -659,7 +660,7 @@ fn a_first_deploy_whose_registry_fails_to_open_commits_nothing() {
         );
         assert_eq!(host.kept(&app.current_hash()), None, "{name}: nothing kept");
 
-        break_registry(host.host.as_ref(), false);
+        break_registry(&host.host, false);
         let response = host
             .deploy(&app.deployment_body(false))
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
@@ -670,6 +671,8 @@ fn a_first_deploy_whose_registry_fails_to_open_commits_nothing() {
         );
         assert!(host.kept(&app.current_hash()).is_some(), "{name}");
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// The deployed body's v1 schema (as JSON), its hash, and a body for a second
@@ -703,11 +706,11 @@ fn follow_up(
 /// Neither deploy is applied or kept.
 #[test]
 fn the_system_table_rules_hold_on_the_durable_object_host() {
-    let first = loaded(APP).deployment_body(false);
-    let v1 = first["schemas"][0]["schema"].clone();
-    let is_system =
-        |name: &str| jazz::tools::deployment::artifact::system_tables::is_system_table(name);
-    for (name, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
+        let first = loaded(APP).deployment_body(false);
+        let v1 = first["schemas"][0]["schema"].clone();
+        let is_system =
+            |name: &str| jazz::tools::deployment::artifact::system_tables::is_system_table(name);
         let mut host = Host::new(backing);
         host.deploy(&first)
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
@@ -777,6 +780,8 @@ fn the_system_table_rules_hold_on_the_durable_object_host() {
             "{name}: nothing was applied"
         );
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// A registry that cannot be read refuses the check, never reads as "an
@@ -811,13 +816,13 @@ fn an_unreadable_registry_refuses_the_account_checks() {
 /// Nothing is kept for it.
 #[test]
 fn a_deploy_that_changes_nothing_cannot_declare_for_an_undeclared_version() {
-    for (name, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
         let mut host = Host::new(backing);
         let app = loaded(APP);
         host.deploy(&app.deployment_body(false)).unwrap();
         host.kept(&app.current_hash()).expect("kept on deploy");
 
-        let forget = |host: &Host| {
+        let forget = |host: &Host<C, H>| {
             block_on(
                 host.host
                     .store()
@@ -827,7 +832,7 @@ fn a_deploy_that_changes_nothing_cannot_declare_for_an_undeclared_version() {
             .unwrap();
             assert_eq!(host.kept(&app.current_hash()), None);
         };
-        let refused = |host: &mut Host, case: &str| {
+        let refused = |host: &mut Host<C, H>, case: &str| {
             let (status, body) = host.deploy(&app.deployment_body(false)).unwrap_err();
             assert_eq!(status, 422, "{name} ({case}): {body:?}");
             assert_eq!(body["code"], "invalid_schema", "{name} ({case}): {body:?}");
@@ -848,11 +853,15 @@ fn a_deploy_that_changes_nothing_cannot_declare_for_an_undeclared_version() {
         refused(&mut host, "no core open");
         assert!(host.core.is_none(), "{name}: nothing to open a core for");
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// Simulate an older store that published a successor with no encrypted
 /// columns before empty declaration records were written.
-fn legacy_undeclared_version(host: &mut Host) -> LoadedApp {
+fn legacy_undeclared_version<C: SqlConnection + Send, H: CoreHost<C>>(
+    host: &mut Host<C, H>,
+) -> LoadedApp {
     let file = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
         "tables": { "notes": { "columns": { "done": "boolean" } } },
         "history": { "v1": { "tables": { "notes": {
@@ -888,7 +897,7 @@ fn legacy_undeclared_version(host: &mut Host) -> LoadedApp {
 /// successor kept the system tables and declared no encryption.
 #[test]
 fn an_unchanged_deploy_backfills_empty_declarations_on_the_open_core() {
-    for (name, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
         let mut host = Host::new(backing);
         let app = legacy_undeclared_version(&mut host);
         assert!(host.core.is_some(), "{name}");
@@ -901,6 +910,8 @@ fn an_unchanged_deploy_backfills_empty_declarations_on_the_open_core() {
             "{name}"
         );
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }
 
 /// With the core closed, an unchanged redeploy records empty declarations
@@ -908,7 +919,7 @@ fn an_unchanged_deploy_backfills_empty_declarations_on_the_open_core() {
 /// runtime for one.
 #[test]
 fn an_unchanged_deploy_backfills_empty_declarations_without_a_core() {
-    for (name, backing) in hosts() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
         let mut host = Host::new(backing);
         let app = legacy_undeclared_version(&mut host);
         host.core.take().unwrap().close();
@@ -922,4 +933,6 @@ fn an_unchanged_deploy_backfills_empty_declarations_without_a_core() {
             "{name}"
         );
     }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }

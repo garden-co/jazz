@@ -9,6 +9,7 @@
 //! same columns again.
 
 use crate::storage::OptionalExtension;
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -285,7 +286,9 @@ fn schema_error(message: impl Into<String>) -> Error {
 }
 
 impl Names {
-    pub(crate) async fn load(conn: &Storage) -> Result<Self, Error> {
+    pub(crate) async fn load<Driver: SqlConnection + Send>(
+        conn: &Storage<Driver>,
+    ) -> Result<Self, Error> {
         conn.execute_batch(DDL).await.map_err(storage)?;
         conn.execute_batch(crate::catalogue::DDL)
             .await
@@ -480,9 +483,9 @@ impl Names {
     }
 
     /// Record lens cells (once each), in memory and in the file.
-    pub(crate) async fn record_lens_cells(
+    pub(crate) async fn record_lens_cells<Driver: SqlConnection + Send>(
         &mut self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         cells: Vec<LensCell>,
     ) -> Result<(), Error> {
         if cells.is_empty() {
@@ -595,9 +598,9 @@ impl Names {
     }
 
     /// Refuse collisions before minting metadata or issuing application DDL.
-    async fn check_schema_objects(
+    async fn check_schema_objects<Driver: SqlConnection + Send>(
         &self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         schema: &Schema,
     ) -> Result<(), Error> {
         let owned = self.stored_tables();
@@ -726,9 +729,9 @@ impl Names {
     /// stored columns. Another hash of a version admitted already (one that
     /// differs only in defaults or indexes) adds no names; its definition
     /// is kept, so a bundle selecting it resolves.
-    pub(crate) async fn admit(
+    pub(crate) async fn admit<Driver: SqlConnection + Send>(
         &mut self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         schema: &Schema,
     ) -> Result<(), Error> {
         let version = schema.jazz.version_id();
@@ -834,9 +837,9 @@ impl Names {
     /// tag for yet: each column's next tags, in declaration order. Every
     /// store does this as it admits a version; [`Self::align`] then puts
     /// the current schema's in its order.
-    pub(crate) async fn mint(
+    pub(crate) async fn mint<Driver: SqlConnection + Send>(
         &self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         schema: &Schema,
     ) -> Result<(), Error> {
         self.check_schema_objects(conn, schema).await?;
@@ -863,9 +866,9 @@ impl Names {
     /// `table` has no tag for the column's next tag, in the file and in
     /// memory. A name no admitted version declares (a removed variant a row
     /// still holds, say) gets one too: every enum cell is a tag.
-    pub(crate) async fn intern(
+    pub(crate) async fn intern<Driver: SqlConnection + Send>(
         &self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         table: &str,
         column: &str,
         names: &[&str],
@@ -917,9 +920,9 @@ impl Names {
     /// takes its rank in `declared`'s order, in the file and in memory.
     /// Returns each (old, new) tag that changed; the caller rewrites the
     /// cells.
-    pub(crate) async fn align(
+    pub(crate) async fn align<Driver: SqlConnection + Send>(
         &self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         table: &str,
         column: &str,
         declared: &[String],
@@ -1008,9 +1011,9 @@ impl Names {
     /// A new copy `copy` of stored column `source` of stored table `table`
     /// starts with its source's tags, removed variants' too, so its cells
     /// are its source's and it sorts like its source.
-    pub(crate) async fn copy_tags(
+    pub(crate) async fn copy_tags<Driver: SqlConnection + Send>(
         &self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         table: &str,
         source: &str,
         copy: &str,
@@ -1046,9 +1049,9 @@ impl Names {
 
     /// Record that the authority confirmed these (version, digest) pairs;
     /// whether any is new here.
-    pub(crate) async fn confirm(
+    pub(crate) async fn confirm<Driver: SqlConnection + Send>(
         &mut self,
-        conn: &crate::storage::Storage,
+        conn: &crate::storage::Storage<Driver>,
         confirmed: &[([u8; 16], [u8; 16])],
     ) -> Result<bool, Error> {
         // Only a version this store admitted is kept confirmed: the
@@ -1482,7 +1485,10 @@ impl Names {
 
 /// The tag stored column `column` of stored table `table` was added with
 /// (`ADD COLUMN ... DEFAULT`), if any.
-async fn table_exists(conn: &Storage, name: &str) -> Result<bool, Error> {
+async fn table_exists<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    name: &str,
+) -> Result<bool, Error> {
     conn.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE name = ?1",
         [name],
@@ -1492,7 +1498,11 @@ async fn table_exists(conn: &Storage, name: &str) -> Result<bool, Error> {
     .map_err(storage)
 }
 
-async fn ddl_default(conn: &Storage, table: &str, column: &str) -> Result<Option<i64>, Error> {
+async fn ddl_default<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+    column: &str,
+) -> Result<Option<i64>, Error> {
     let mut statement = conn
         .prepare(
             &format!("PRAGMA table_info({})", crate::values::quote(table)),
@@ -1514,7 +1524,11 @@ async fn ddl_default(conn: &Storage, table: &str, column: &str) -> Result<Option
     Ok(None)
 }
 
-async fn write_names(conn: &Storage, n: i64, names: &StoredNames) -> Result<(), Error> {
+async fn write_names<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    n: i64,
+    names: &StoredNames,
+) -> Result<(), Error> {
     let mut insert = conn
         .prepare(
             "INSERT INTO _jazz_names (n, tbl, col, stored_tbl, stored_col) \
@@ -1552,7 +1566,10 @@ struct NewStoredColumn {
     branch: Option<Option<Sql>>,
 }
 
-async fn write_stored_columns(conn: &Storage, columns: &[NewStoredColumn]) -> Result<(), Error> {
+async fn write_stored_columns<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    columns: &[NewStoredColumn],
+) -> Result<(), Error> {
     let mut insert = conn
         .prepare(
             "INSERT OR IGNORE INTO _jazz_stored_columns (tbl, col, ty, branch, has_dflt, dflt) \

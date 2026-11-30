@@ -34,6 +34,9 @@
 //! what it commits, so every call below except `served_through` is
 //! refused there.
 
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
+use crate::storage::SqlConnection;
 use std::collections::{BTreeMap, HashMap};
 use std::task::{Poll, Waker};
 
@@ -183,7 +186,9 @@ const HOLDS_DDL: &str = "\
 /// `_jazz_shard_holds` without its `part` column: it gains it, empty for
 /// the holds it had. Only a store driven as a shard directly (a sharding
 /// simulation) could have one: the gateway resends such a part.
-async fn create_holds(conn: &crate::storage::Storage) -> Result<(), Error> {
+async fn create_holds<Driver: SqlConnection + Send>(
+    conn: &crate::storage::Storage<Driver>,
+) -> Result<(), Error> {
     conn.execute_batch(HOLDS_DDL).await.map_err(storage)?;
     let has_part: bool = conn
         .query_row(
@@ -266,7 +271,7 @@ impl ShardState {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The position the next commit lands at: above every position handed
     /// out or observed, and on a shard no earlier than its clock (past the
     /// offset bound it waits out after a reopen, for a write that does not
@@ -664,19 +669,23 @@ impl Store {
 use crate::storage::OptionalExtension;
 
 /// The shard role of a store (see the module docs), from [`Db::shard`].
-pub struct ShardRole<'a> {
-    db: &'a Db,
+pub struct ShardRole<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    db: &'a Db<Driver>,
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// This store's shard role: the calls a sharded gateway makes of the
     /// store serving one shard.
-    pub fn shard(&self) -> ShardRole<'_> {
+    pub fn shard(&self) -> ShardRole<'_, Driver> {
         ShardRole { db: self }
     }
 }
 
-impl ShardRole<'_> {
+impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
     /// Whether the store takes the shard role: it is the last word on what
     /// it commits (an authority, not a replica of an upstream).
     pub fn is_shard(&self) -> bool {
@@ -684,7 +693,7 @@ impl ShardRole<'_> {
     }
 
     /// The store must be a shard (see [`Self::is_shard`]).
-    fn require(&self, inner: &Store) -> Result<(), Error> {
+    fn require(&self, inner: &Store<Driver>) -> Result<(), Error> {
         if inner.client().is_some() {
             return Err(Error::new(
                 ErrorCode::Protocol,
@@ -1042,7 +1051,10 @@ impl ShardRole<'_> {
 /// Note a position a peer named: nothing the store commits later lands at
 /// or below it. One further ahead of the clock than [`HLC_MAX_OFFSET_MS`]
 /// is refused, unless the store already numbered or held past it.
-async fn observe(inner: &Store, position: u64) -> Result<(), Error> {
+async fn observe<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    position: u64,
+) -> Result<(), Error> {
     if position > inner.seq.get()
         && position > hlc((inner.clock)().saturating_add(HLC_MAX_OFFSET_MS))
     {
@@ -1058,7 +1070,10 @@ async fn observe(inner: &Store, position: u64) -> Result<(), Error> {
 
 /// Raise the store's numbering to `position`, noting (durably, once) that
 /// it observed past what it numbered.
-async fn note_observed(inner: &Store, position: u64) -> Result<(), Error> {
+async fn note_observed<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    position: u64,
+) -> Result<(), Error> {
     if position > inner.seq.get() && !inner.shard.borrow().observed {
         inner.persist_meta(SHARD_OBSERVED, 1).await?;
         inner.shard.borrow_mut().observed = true;

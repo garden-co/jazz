@@ -19,7 +19,7 @@ use jazz::account_registry::{
     self, AccountCommand, AccountCommandResult, AccountError, AccountId, AccountState, Assignment,
     LinkIntent, Principal,
 };
-use jazz::storage::{OptionalExtension, SqlError, Storage, ToSql};
+use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -87,17 +87,24 @@ pub const REVOCATION_MARK_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Create the registry's tables in `storage` if they are missing. Reads
 /// nothing; run it once before the other operations.
-pub async fn open(storage: &Storage) -> Result<(), RegistryError> {
+pub async fn open(storage: &Storage<impl SqlConnection + Send>) -> Result<(), RegistryError> {
     storage
-        .scope("jazz_account_registry_open", async |storage| {
-            storage.execute_batch(CREATE).await.map_err(storage_error)
-        })
+        .scope("jazz_account_registry_open", create_tables)
         .await
         .map_err(unavailable)
 }
 
+pub(crate) async fn create_tables(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<(), jazz::db::Error> {
+    storage.execute_batch(CREATE).await.map_err(storage_error)
+}
+
 /// Resolve current admission from committed state.
-pub async fn login(storage: &Storage, principal: &Principal) -> Result<Assignment, RegistryError> {
+pub async fn login(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+) -> Result<Assignment, RegistryError> {
     account_registry::login(&mut Sql(storage), principal).await
 }
 
@@ -105,7 +112,7 @@ pub async fn login(storage: &Storage, principal: &Principal) -> Result<Assignmen
 /// assignment, as `new_account` (called only when one is created). Only an
 /// unassigned identity may register; revocation is never undone.
 pub async fn login_or_register(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     new_account: impl FnOnce() -> AccountId,
 ) -> Result<LoginOrRegisterResult, RegistryError> {
@@ -151,19 +158,27 @@ pub(crate) async fn login_or_register_by(
 /// Decide and write in one scope: the result is kept when it returns `Ok`,
 /// and a refused or failed command writes nothing.
 pub async fn execute(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     command: &AccountCommand,
 ) -> Result<AccountCommandResult, RegistryError> {
     storage
-        .scope(
-            "jazz_account_registry_command",
-            async |storage| match account_registry::apply(&mut Sql(storage), command).await {
-                Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
-                decided => Ok(decided),
-            },
-        )
+        .scope("jazz_account_registry_command", async |storage| {
+            apply_command(storage, command).await
+        })
         .await
         .map_err(unavailable)?
+}
+
+/// Apply inside the caller's transaction. Storage failures roll it back, while
+/// a registry decision is returned to the caller after the scope closes.
+pub(crate) async fn apply_command(
+    storage: &Storage<impl SqlConnection + Send>,
+    command: &AccountCommand,
+) -> Result<Result<AccountCommandResult, RegistryError>, jazz::db::Error> {
+    match account_registry::apply(&mut Sql(storage), command).await {
+        Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
+        decided => Ok(decided),
+    }
 }
 
 /// Record that `principal`'s sessions authenticated before `before_ms`
@@ -173,54 +188,63 @@ pub async fn execute(
 /// revocation never reads; recording a mark forgets those older than
 /// [`REVOCATION_MARK_RETENTION_MS`] before `now_ms` (this host's clock).
 pub async fn revoke_sessions(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     before_ms: u64,
     now_ms: u64,
 ) -> Result<u64, RegistryError> {
-    let forget_before = now_ms.saturating_sub(REVOCATION_MARK_RETENTION_MS);
     storage
         .scope("jazz_account_session_revocation", async |storage| {
-            async {
-                let mut statement = storage.prepare(
-                    "DELETE FROM _jazz_host_account_session_revocations \
-                     WHERE revoked_before_ms < ?1",
-                    true,
-                )?;
-                statement.execute([signed(forget_before)?]).await
-            }
-            .await
-            .map_err(storage_error)?;
-            // No `RETURNING`: a Durable Object's SQL can't read the rows of
-            // a data-modifying statement. The scope reads its own write.
-            let before = signed(before_ms).map_err(storage_error)?;
-            async {
-                let mut statement = storage.prepare(
-                    "INSERT INTO _jazz_host_account_session_revocations \
-                     (issuer, subject, revoked_before_ms) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT (issuer, subject) DO UPDATE SET revoked_before_ms = \
-                     max(revoked_before_ms, excluded.revoked_before_ms)",
-                    true,
-                )?;
-                statement
-                    .execute([&principal.issuer as &dyn ToSql, &principal.subject, &before])
-                    .await
-            }
-            .await
-            .map_err(storage_error)?;
-            stored_mark(storage, principal)
-                .await
-                .map_err(storage_error)?
-                .ok_or_else(|| storage_error("the recorded revocation mark is missing"))
+            record_revocation(storage, principal, before_ms, now_ms).await
         })
         .await
         .map_err(unavailable)
-        .and_then(unsigned)
+}
+
+pub(crate) async fn record_revocation(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    before_ms: u64,
+    now_ms: u64,
+) -> Result<u64, jazz::db::Error> {
+    let forget_before = now_ms.saturating_sub(REVOCATION_MARK_RETENTION_MS);
+    async {
+        let mut statement = storage.prepare(
+            "DELETE FROM _jazz_host_account_session_revocations \
+                     WHERE revoked_before_ms < ?1",
+            true,
+        )?;
+        statement.execute([signed(forget_before)?]).await
+    }
+    .await
+    .map_err(storage_error)?;
+    // No `RETURNING`: a Durable Object's SQL can't read the rows of
+    // a data-modifying statement. The scope reads its own write.
+    let before = signed(before_ms).map_err(storage_error)?;
+    async {
+        let mut statement = storage.prepare(
+            "INSERT INTO _jazz_host_account_session_revocations \
+                     (issuer, subject, revoked_before_ms) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (issuer, subject) DO UPDATE SET revoked_before_ms = \
+                     max(revoked_before_ms, excluded.revoked_before_ms)",
+            true,
+        )?;
+        statement
+            .execute([&principal.issuer as &dyn ToSql, &principal.subject, &before])
+            .await
+    }
+    .await
+    .map_err(storage_error)?;
+    let mark = stored_mark(storage, principal)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| storage_error("the recorded revocation mark is missing"))?;
+    unsigned(mark).map_err(storage_error)
 }
 
 /// The latest session revocation mark recorded for `principal`.
 pub async fn sessions_revoked_before(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
 ) -> Result<Option<u64>, RegistryError> {
     stored_mark(storage, principal)
@@ -237,7 +261,10 @@ pub fn session_revoked(mark: Option<u64>, authenticated_at_ms: u64) -> bool {
     mark.is_some_and(|before| before > authenticated_at_ms)
 }
 
-async fn stored_mark(storage: &Storage, principal: &Principal) -> Result<Option<i64>, SqlError> {
+async fn stored_mark(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+) -> Result<Option<i64>, SqlError> {
     async {
         let mut statement = storage.prepare(
             "SELECT revoked_before_ms FROM _jazz_host_account_session_revocations \
@@ -255,9 +282,9 @@ async fn stored_mark(storage: &Storage, principal: &Principal) -> Result<Option<
 }
 
 /// The registry state in the store, inside one read or write.
-struct Sql<'a>(&'a Storage);
+struct Sql<'a, C>(&'a Storage<C>);
 
-impl AccountState for Sql<'_> {
+impl<C: SqlConnection> AccountState for Sql<'_, C> {
     type Error = RegistryError;
 
     async fn assignment(
@@ -713,7 +740,7 @@ pub fn assignment_of(result: AccountCommandResult) -> Assignment {
 /// `resolve`: read-only administrative lookup; service authority can resolve
 /// an assignment but cannot create or link one.
 pub async fn resolve(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
 ) -> Result<AccountResponse, RouteFailure> {
     let assignment = login(storage, &request.identity)
@@ -729,7 +756,7 @@ pub async fn resolve(
 /// credential. Also answers whether the account was created, for a host
 /// that tells its live sessions.
 pub async fn login_or_register_route(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
     new_account: impl FnOnce() -> AccountId,
 ) -> Result<(AccountResponse, bool), RouteFailure> {
@@ -746,7 +773,7 @@ pub async fn login_or_register_route(
 /// `found-local-first`, in the app `app_id` unless the request names
 /// another audience.
 pub async fn found_device_account(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: FoundDeviceAccountRequest,
     app_id: Uuid,
 ) -> Result<AccountResponse, RouteFailure> {
@@ -772,7 +799,7 @@ pub async fn found_device_account(
 /// signed in, or a local-first guest founded from its own key proof):
 /// linking never creates it.
 pub async fn link(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: LinkRequest,
     now_seconds: u64,
     fresh_nonce: impl FnOnce() -> Uuid,
@@ -795,7 +822,10 @@ pub async fn link(
 /// account, and revokes `target`, another of its identities, as the
 /// approver's own credential would. The assignment stays: the target can no
 /// longer sign in, and is never reassigned.
-pub async fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), RouteFailure> {
+pub async fn revoke(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: RevokeRequest,
+) -> Result<(), RouteFailure> {
     execute(
         storage,
         &AccountCommand::Revoke {
@@ -814,7 +844,7 @@ pub async fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), Rou
 /// an older `authenticatedAt` ([`session_revoked`]). The assignment is
 /// untouched: the user signs in again as before.
 pub async fn revoke_sessions_route(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: RevokeSessionsRequest,
     now_ms: u64,
 ) -> Result<RevokeSessionsResponse, RouteFailure> {
@@ -903,7 +933,7 @@ pub struct RouteEffects {
 /// refused with 400, one that is not the route's request with 422 (as
 /// native's request extraction does; the message text is this module's).
 pub async fn serve(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     route: AccountRoute,
     body: &[u8],
     context: RouteContext<'_>,
@@ -1033,7 +1063,7 @@ pub struct RegistryFounders {
 /// The identities of `account` in the registry's tables on `conn`, or none
 /// for a store whose registry never opened.
 async fn identities_of(
-    conn: &Storage,
+    conn: &Storage<impl SqlConnection + Send>,
     account: AccountId,
 ) -> Result<Vec<(String, String)>, jazz::db::Error> {
     let mut statement = conn
@@ -1081,10 +1111,10 @@ impl RegistryFounders {
     }
 }
 
-impl jazz::db::AccountRegistryView for RegistryFounders {
+impl<C: jazz::storage::SqlConnection + Send> jazz::db::AccountRegistryView<C> for RegistryFounders {
     fn founded_by_device_account<'a>(
         &'a self,
-        store: &'a Storage,
+        store: &'a Storage<C>,
         account: AccountId,
     ) -> futures::future::LocalBoxFuture<'a, Result<Option<bool>, String>> {
         Box::pin(async move { self.founded(account, identities_of(store, account).await) })
@@ -1099,7 +1129,7 @@ impl jazz::db::AccountRegistryView for RegistryFounders {
     /// told apart from one the app founded, so it reads as the app's.
     fn founded_for_another_audience<'a>(
         &'a self,
-        store: &'a Storage,
+        store: &'a Storage<C>,
         account: AccountId,
     ) -> futures::future::LocalBoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
@@ -1154,20 +1184,11 @@ mod tests {
     }
 
     /// Each test runs on both store owners, its registry freshly opened.
-    fn stores() -> [(&'static str, Storage); 2] {
-        let stores = [
-            ("native", Storage::open_in_memory().unwrap()),
-            (
-                "durable object emulation",
-                Storage::managed_emulation_in_memory().unwrap(),
-            ),
-        ];
-        for (_, storage) in &stores {
-            jazz::db::block_on(open(storage)).unwrap();
-            // Opening again finds the tables and keeps them.
-            jazz::db::block_on(open(storage)).unwrap();
-        }
-        stores
+    fn open_registry<C: SqlConnection + Send>(storage: Storage<C>) -> Storage<C> {
+        jazz::db::block_on(open(&storage)).unwrap();
+        // Opening again finds the tables and keeps them.
+        jazz::db::block_on(open(&storage)).unwrap();
+        storage
     }
 
     fn ids() -> impl FnMut() -> Uuid {
@@ -1179,7 +1200,7 @@ mod tests {
     }
 
     fn post(
-        storage: &Storage,
+        storage: &Storage<impl SqlConnection + Send>,
         route: &str,
         body: serde_json::Value,
         fresh_id: &mut dyn FnMut() -> Uuid,
@@ -1199,7 +1220,7 @@ mod tests {
     }
 
     fn post_raw(
-        storage: &Storage,
+        storage: &Storage<impl SqlConnection + Send>,
         body: &[u8],
         fresh_id: &mut dyn FnMut() -> Uuid,
     ) -> (RouteReply, RouteEffects) {
@@ -1240,7 +1261,7 @@ mod tests {
     /// ```
     #[test]
     fn register_then_login_finds_the_same_account() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let alice = serde_json::json!({ "identity": principal("alice") });
             let (created, effects) = post(
@@ -1295,6 +1316,11 @@ mod tests {
             );
             assert_eq!(bob, text(404, "identity_not_assigned"), "{store}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// The backend links bob to alice's account with a nonce: bob resolves
@@ -1308,7 +1334,7 @@ mod tests {
     /// ```
     #[test]
     fn a_link_shares_one_account_and_its_nonce_is_single_use() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let (alice, _) = post(
                 &storage,
@@ -1356,6 +1382,11 @@ mod tests {
             );
             assert_eq!(merge, text(409, "identity_already_assigned"), "{store}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// alice revokes bob, another identity of her account: bob no longer
@@ -1364,7 +1395,7 @@ mod tests {
     /// app or the audience named.
     #[test]
     fn revoking_an_identity_is_permanent_and_founding_is_deterministic() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             post(
                 &storage,
@@ -1447,6 +1478,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// `jazz.revokeUser` for alice records a mark that refuses her sessions
@@ -1460,7 +1496,7 @@ mod tests {
     /// ```
     #[test]
     fn a_revocation_mark_refuses_an_older_admission() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let now = 10 * REVOCATION_MARK_RETENTION_MS;
             let (alice, bob) = (principal("alice"), principal("bob"));
@@ -1517,6 +1553,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A refused command writes nothing, also where the only transactions
@@ -1524,7 +1565,7 @@ mod tests {
     /// intent as it was, and the candidate unassigned.
     #[test]
     fn a_refused_command_writes_nothing() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let alice = principal("alice");
             jazz::db::block_on(login_or_register(&storage, &alice, || {
                 AccountId(Uuid::from_u128(1))
@@ -1560,6 +1601,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A body that isn't JSON is refused 400, one that isn't the route's
