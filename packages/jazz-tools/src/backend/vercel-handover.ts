@@ -1,7 +1,7 @@
 // Handover: a `vercel()` core moves to a fresh Sandbox (its *successor*)
 // instead of restarting in place, so a session that nears Vercel's maximum
 // session length is replaced by one that is already warm, and the store is
-// unavailable only for the cutover (about a second), not for a cold start.
+// unavailable only for the cutover (a few seconds), not for a cold start.
 //
 // # Generations and routing
 //
