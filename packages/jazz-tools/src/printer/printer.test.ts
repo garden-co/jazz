@@ -515,6 +515,89 @@ describe("the schema printer", () => {
     }
   });
 
+  it("records the app's system policies in the current version's sidecar, even without history", async () => {
+    const app = {
+      format: 1,
+      tables: {
+        rooms: {
+          columns: { name: "bytes" },
+          encryption: { space: "id", scope: "rooms", columns: { name: "string" } },
+        },
+      },
+      encryption: { systemPolicies: 2 },
+    } as unknown as AppJson;
+    const versions: number[] = [];
+    const out = await printMigrations(app, {
+      snapshot: (tables, systemTablesVersion) => {
+        versions.push(systemTablesVersion);
+        return { hash: "0".repeat(64), schema: { tables } };
+      },
+      start: new Date("2026-11-16T00:00:00Z"),
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(versions).toEqual([1]);
+    expect(
+      JSON.parse(out.files["migrations/snapshots/20261116T000000-000000000000.encryption.json"]!),
+    ).toEqual({
+      tables: { rooms: { space: "id", scope: "rooms", columns: { name: "string" } } },
+      systemPolicies: 2,
+    });
+    expect(printSchemaTs(app, { format: 1, tables: {} } as PermissionsJson).unsupported).toEqual(
+      [],
+    );
+  });
+
+  it("snapshots each version at its own system tables version", async () => {
+    const tables = (column: string) => ({
+      rooms: {
+        columns: { [column]: "bytes" },
+        encryption: { space: "id", scope: "rooms", columns: { [column]: "string" } },
+      },
+    });
+    const app = {
+      format: 1,
+      tables: tables("title"),
+      systemTablesVersion: 3,
+      history: {
+        first: { tables: tables("name") },
+        second: { tables: tables("name"), systemTablesVersion: 2 },
+      },
+    } as unknown as AppJson;
+    const versions: number[] = [];
+    let n = 0;
+    const out = await printMigrations(app, {
+      snapshot: (snapshotTables, systemTablesVersion) => {
+        versions.push(systemTablesVersion);
+        return { hash: `${++n}`.padStart(64, "0"), schema: { tables: snapshotTables } };
+      },
+    });
+    expect(out.unsupported).toEqual([]);
+    expect(versions).toEqual([1, 2, 3]);
+  });
+
+  it("refuses a system tables or system policies version that isn't a positive integer", async () => {
+    const app = {
+      format: 1,
+      tables: {
+        rooms: {
+          columns: { name: "bytes" },
+          encryption: { space: "id", scope: "rooms", columns: { name: "string" } },
+        },
+      },
+      systemTablesVersion: 0,
+      encryption: { systemPolicies: "2" },
+    } as unknown as AppJson;
+    const out = await printMigrations(app, {
+      snapshot: (tables) => ({ hash: "0".repeat(64), schema: { tables } }),
+    });
+    expect(out.unsupported.map((u) => u.path)).toEqual(["systemTablesVersion"]);
+    expect(
+      printSchemaTs(app, { format: 1, tables: {} } as PermissionsJson).unsupported.map(
+        (u) => u.path,
+      ),
+    ).toEqual(["encryption.systemPolicies"]);
+  });
+
   it("prints a migration stub per migration and a snapshot per version", async () => {
     const dir = join(REPO, "crates", "jazz", "fixtures", "app-artifact", "shared-todos");
     let n = 0;

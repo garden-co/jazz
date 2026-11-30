@@ -470,9 +470,18 @@ describe("later versions of an encrypted app", () => {
     expect(sidecars.map((file) => file.replace(".encryption.json", ".json"))).toEqual(
       snapshots.filter((file) => !file.endsWith(".encryption.json")),
     );
+    // The current version's sidecar also records the app's system policies.
+    const { systemPolicies } = JSON.parse(files.app).encryption;
+    expect(systemPolicies).toBeGreaterThan(1);
     for (const sidecar of sidecars)
       expect(await readFile(join(printed, "migrations", "snapshots", sidecar), "utf8")).toBe(
-        JSON.stringify({ tables: { messages: TEXT_ENTRY } }, null, 2) + "\n",
+        JSON.stringify(
+          sidecar === sidecars.at(-1)
+            ? { tables: { messages: TEXT_ENTRY }, systemPolicies }
+            : { tables: { messages: TEXT_ENTRY } },
+          null,
+          2,
+        ) + "\n",
       );
 
     // generate reads the printed migrations, history and declarations as the originals.

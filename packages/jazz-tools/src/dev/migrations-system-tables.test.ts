@@ -49,6 +49,7 @@ vi.mock("jazz-napi", async (importOriginal) => {
   };
 });
 
+import { printTs } from "../printer/cli.js";
 import { createAppMigration, generateApp } from "./project.js";
 import { loadTsApp } from "./ts-project.js";
 
@@ -172,4 +173,46 @@ export const permissions = definePermissions({
   const again = await createAppMigration({ cwd, name: "again" });
   expect(again.changed).toBe(false);
   expect(again.note).toBeUndefined();
+});
+
+it("prints a schema.ts app on newer system tables back with each version's own", async () => {
+  const newest = (
+    (await import("jazz-napi")) as { latestSystemTablesVersion(): number }
+  ).latestSystemTablesVersion();
+  const cwd = await tempDir();
+  await writeFile(join(cwd, "package.json"), '{"type":"module"}');
+  const writeSchema = (columns: string) =>
+    writeFile(
+      join(cwd, "schema.ts"),
+      `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted()${columns} }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+    );
+  await writeSchema("");
+  await createAppMigration({ cwd, name: "initial" });
+  await writeSchema(", rank: s.int().optional()");
+  await createAppMigration({ cwd, name: "add-rank" });
+  const { app, permissions } = await loadTsApp(cwd, { loadModule });
+  expect(app.systemTablesVersion).toBe(newest);
+
+  // Only the app files: printed back to schema.ts and migrations/.
+  const printed = await tempDir();
+  await writeFile(join(printed, "package.json"), '{"type":"module"}');
+  await writeFile(join(printed, "jazz.app.json"), JSON.stringify(app));
+  await writeFile(join(printed, "jazz.permissions.json"), JSON.stringify(permissions));
+  await printTs({ dir: printed });
+
+  const again = (await loadTsApp(printed, { loadModule })).app;
+  expect(again.systemTablesVersion).toBe(newest);
+  expect(
+    Object.values(again.history ?? {}).map(
+      (version) => (version as { systemTablesVersion?: number }).systemTablesVersion,
+    ),
+  ).toEqual([undefined]);
+  expect(again.tables).toEqual(app.tables);
 });
