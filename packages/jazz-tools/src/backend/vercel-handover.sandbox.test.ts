@@ -33,8 +33,8 @@ import {
   openVercelCore,
   type SandboxCommandResult,
   type SandboxSdk,
-  type VercelCore,
 } from "./vercel-store.js";
+import type { JazzCore } from "./core-provider.js";
 
 const env = process.env;
 const enabled = !!(
@@ -204,7 +204,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
           await drive?.delete?.().catch(() => {});
         }
       });
-      let opened: VercelCore | undefined;
+      let opened: JazzCore | undefined;
       try {
         opened = await openVercelCore({
           options: {
@@ -514,7 +514,7 @@ describe.skipIf(!enabled)("vercel() handover on real Vercel", () => {
         };
       console.info = capture(info);
       console.warn = capture(warn);
-      let current: VercelCore | undefined;
+      let current: JazzCore | undefined;
       const old = spawn(process.execPath, ["--input-type=module", "-e", OLD_DEPLOYMENT], {
         cwd: env.JAZZ_E2E_OLD_JAZZ_DIR,
         env: {
