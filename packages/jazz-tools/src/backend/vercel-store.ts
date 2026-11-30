@@ -301,6 +301,11 @@ export function formatDuration(ms: number): string {
  * (`rotateAfterMs`), before Vercel's 24-hour session limit.
  */
 export const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
+/**
+ * How long past `rotateAfterMs` a handover waits for a request to start it
+ * (under `waitUntil`) before the keepalive's timer starts it anyway.
+ */
+const TIMER_HANDOVER_GRACE_MS = 30 * 60_000;
 /** A wake's log names this step when it followed a handover to another Sandbox. */
 const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
@@ -2162,15 +2167,27 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
    * instance that has no request in flight, and a source fenced by a frozen
    * handover stays down until the fence goes stale): it starts only from a
    * request, under `waitUntil`, or from the keepalive while a socket's
-   * request is open.
+   * request is open; the keepalive starts one anyway once requests had
+   * their chance.
    */
   /** The session this instance last tried to hand over, and when. */
   let rotationTried: { session: number; at: number } | undefined;
-  const maybeRotate = (sbx: SandboxHandle, from: "request" | "socket") => {
+  const maybeRotate = (sbx: SandboxHandle, from: "request" | "timer") => {
     if (rotateAfterMs <= 0 || rotating) return;
     const session = sbx.currentSession().startedAt.getTime();
-    if (Date.now() - session < rotateAfterMs) return;
-    if (from === "socket" && sockets === 0) return;
+    const age = Date.now() - session;
+    if (age < rotateAfterMs) return;
+    // From the keepalive's timer only while a socket's request is open, or
+    // once requests had their chance (a backend whose only traffic is its
+    // own Jazz client makes none): a freeze then costs at most a stale
+    // fence's settling (FENCE_STALE_MS plus a check), never a lost write.
+    if (
+      from === "timer" &&
+      sockets === 0 &&
+      age < rotateAfterMs + Math.min(TIMER_HANDOVER_GRACE_MS, rotateAfterMs / 4)
+    ) {
+      return;
+    }
     // One try per session, then one every HANDOVER_RETRY_MS: an aborted
     // handover, or one another instance claimed, isn't retried per request.
     if (rotationTried?.session === session && Date.now() - rotationTried.at < HANDOVER_RETRY_MS) {
@@ -2198,7 +2215,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Ver
       .then((sbx) => {
         if (sbx.status !== "running") return;
         const session = sbx.currentSession();
-        maybeRotate(sbx, "socket");
+        maybeRotate(sbx, "timer");
         const left = session.startedAt.getTime() + session.timeout - Date.now();
         if (left < idleMs - KEEPALIVE_MS) return session.extendTimeout(idleMs - left);
       })
