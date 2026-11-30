@@ -2452,10 +2452,12 @@ moments:
   100 transactions per call, and returns `{deleted, complete}`; `complete` is
   false when it stopped at that bound. It covers spaces that existed before
   compaction and what an author that never returned left behind. A
-  non-member gets `not-a-member`. A transaction on a version that still has
-  deliveries reads the deliveries of every version of the run above it, so on
-  a space with a long uncompacted history, or with an old delivery that has to
-  stay, a call reads in proportion to the whole run.
+  non-member gets `not-a-member`. A transaction reads the deliveries of the
+  version it compacts and, when that version has any left, those of the next
+  version. A member the next version leaves waiting (one removed and added
+  back, or not yet served) is read further alone, in one indexed read of that
+  member's deliveries of the space. So a transaction reads two versions'
+  deliveries and those members' own, however many versions lie above.
 
 **After a refusal.** When the authority rejects a compaction transaction for
 any reason but a conflict (a policy denial, or an older server's refusal of
