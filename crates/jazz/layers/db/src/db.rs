@@ -5837,13 +5837,13 @@ impl Store {
     /// cut as never there; a history read of one would miss every purged
     /// row. Both are refused rather than answered with another state
     /// ([`purge`]). In a serializable transaction the cut is its snapshot,
-    /// and a retry reads a newer one. A replica purges nothing.
+    /// and a retry reads a newer one. Only a store marked as the authority
+    /// purges, so only it refuses history reads; a read below a purge is
+    /// refused wherever the store holds one, since those rows are gone.
     fn refuse_purged_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
-        if self.client().is_some() {
-            return Ok(());
-        }
         let tables = &compiled.tables;
         if compiled.versioned
+            && self.authority.get()
             && let Some(stored) = tables.iter().find(|table| self.is_purged_table(table))
         {
             let owner_schema = self.owner();

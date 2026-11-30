@@ -625,6 +625,50 @@ fn a_snapshot_or_history_read_past_a_purge_is_refused() {
     assert!(error.message.contains("purges"), "{error}");
 }
 
+/// Only a store marked as the authority purges. A local store with no
+/// upstream, a device that may connect one later, keeps a deleted
+/// delivery's tombstone and history whatever its horizon, and answers a
+/// history read of the deliveries; the same store marked as the authority
+/// purges both and refuses that read.
+#[test]
+fn only_a_store_marked_as_the_authority_purges() {
+    for marked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let clock = Clock::now();
+        let time = clock.0.clone();
+        let db = block_on(Db::open_at(
+            config(0)
+                .with_clock(move || time.get())
+                .with_purge_horizon_ms(0),
+            &path,
+            FileOptions::default(),
+        ))
+        .unwrap();
+        if marked {
+            block_on(db.set_authority()).unwrap();
+        }
+        deliver(&db, 1, [1, 2]);
+        supersede(&db, 1, [1]);
+        clock.advance(1_000);
+        block_on(db.tick()).unwrap();
+        let history = Query::from(format!("history.{SPACE_DELIVERIES}"))
+            .filter(eq(col("id"), lit(Value::Uuid(delivery_id(1, 1).0))));
+        let read = block_on(db.all(&db.prepare_query(&history).unwrap(), ReadOpts::default()));
+        if marked {
+            assert_eq!(
+                stored_rows(&path),
+                (1, 0),
+                "the authority kept the deleted row"
+            );
+            assert!(read.is_err(), "the authority answered a history read");
+        } else {
+            assert_eq!(stored_rows(&path), (2, 1), "a local store purged");
+            assert!(read.is_ok(), "{read:?}");
+        }
+    }
+}
+
 /// A subscription is refused exactly as a one-shot read is: a live history
 /// query of the deliveries would miss every purged row, and one at a cut
 /// below the purge would show a row deleted after it as never there.

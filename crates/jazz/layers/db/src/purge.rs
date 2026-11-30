@@ -144,11 +144,14 @@ impl Store {
     /// Purge deleted rows of [`PURGED_TABLES`] whose delete is past the
     /// horizon, walking at most about `budget` rows. `Db::tick` runs it
     /// after its sync tick fanned the deletes out.
-    /// Only an authority purges, and only outside an open transaction, so
-    /// what it removed is never rolled back under the readers that rely on
-    /// [`Store::purged_through`]. Returns how many rows it removed.
+    /// Only a store marked as the authority (`Db::set_authority`) purges,
+    /// never one that merely has no upstream now: a local store may connect
+    /// one later and must still hold its tombstones then. And only outside
+    /// an open transaction, so what it removed is never rolled back under
+    /// the readers that rely on [`Store::purged_through`]. Returns how many
+    /// rows it removed.
     pub(crate) async fn purge_deleted(&self, budget: usize) -> Result<usize, Error> {
-        if self.client().is_some() || !self.conn.is_autocommit() {
+        if !self.authority.get() || !self.conn.is_autocommit() {
             return Ok(0);
         }
         // The last position of the millisecond the horizon reaches back to.
