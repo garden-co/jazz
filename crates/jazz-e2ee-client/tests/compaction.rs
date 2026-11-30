@@ -1332,3 +1332,79 @@ fn compacted_prefix_needs_no_delivery_reads() {
         assert_eq!(alice.client.take_delivery_reads(), (0, 0, 0));
     });
 }
+
+/// Bob's read in a second space gets its key while his compact call is
+/// clearing several versions of Alice's first space.
+///
+/// first delete → host settles Bob's missing key → remaining deletes
+#[test]
+fn a_read_gets_its_key_between_compaction_batches() {
+    use jazz_e2ee_client::host::{
+        bridge::JsStore,
+        runtime::{Built, Encryption},
+    };
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let backlog = new_project(&server, &alice);
+        add_member(&server, &alice, backlog, &bob.id());
+        alice.write(&server, backlog, SECRET);
+        assert_eq!(alice.pass(&server, backlog).unwrap(), 1);
+        let reading = new_project(&server, &alice);
+        add_member(&server, &alice, reading, &bob.id());
+        alice.write(&server, reading, "waiting for a key");
+        assert_eq!(alice.pass(&server, reading).unwrap(), 1);
+        for _ in 0..4 {
+            assert_eq!(alice.rotate(&server, backlog), 1);
+        }
+
+        let db = Rc::new(bob.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: Rc::new(bob.client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        let query = Query::from("notes").filter(eq(col("projectId"), lit(Value::Uuid(reading))));
+        let prepared = db.prepare_query(&query).unwrap();
+        let _stream = block_on(db.subscribe(&prepared, Default::default())).unwrap();
+        pump(&server, &db);
+        assert!(block_on(db.all(&prepared, local())).unwrap().is_empty());
+        let args = serde_json::json!({ "table": "projects", "id": backlog.to_string() });
+        let mut compact = runtime.call("keysCompact".into(), args);
+        let mut served = false;
+        let result = drive(&server, &[&db], async {
+            loop {
+                let poll = futures::poll!(&mut compact);
+                if let std::task::Poll::Ready(result) = poll {
+                    return result.unwrap();
+                }
+                runtime.drive();
+                if !served {
+                    let rows = db.all(&prepared, local()).await.unwrap();
+                    if let Some(row) = rows.first() {
+                        assert_eq!(row.cell("body"), Some(text("waiting for a key")));
+                        let versions = live(&server, backlog);
+                        assert!(versions[0].is_empty());
+                        assert!(
+                            !versions[3].is_empty(),
+                            "the read waited until the last delete"
+                        );
+                        served = true;
+                    }
+                }
+                futures::pending!();
+            }
+        });
+        assert!(served, "the read was still waiting when compact returned");
+        assert_eq!(
+            result,
+            serde_json::json!({ "deleted": 4, "complete": true, "skipped": [] })
+        );
+        runtime.stop();
+    });
+}

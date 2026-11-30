@@ -1106,9 +1106,12 @@ impl Encryption {
         // A space's row is a local catalogue lookup: it never waits for the
         // loop's work.
         let _turn = match op {
-            "keysDeliver" | "retryWrite" | "prepareSpace" | "retryWithCurrentKey" | "spaceRow" => {
-                None
-            }
+            "keysDeliver"
+            | "keysCompact"
+            | "retryWrite"
+            | "prepareSpace"
+            | "retryWithCurrentKey"
+            | "spaceRow" => None,
             _ => Some(self.gate.enter().await),
         };
         let (client, db) = (&self.client, &*self.db);
@@ -1363,7 +1366,18 @@ impl Encryption {
             }
             "keysCompact" => {
                 let space = self.space_address(&text("table")?, &text("id")?).await?;
-                let done = client.compact(db, &space).await.map_err(describe)?;
+                let done = client
+                    .compact_in_turns(db, &space, async |batch| {
+                        if batch > 0 {
+                            // The previous transaction has ended. Let queued reads,
+                            // deliveries and rotations take the gate on this drive.
+                            (self.wake)();
+                            yield_now().await;
+                        }
+                        self.gate.enter().await
+                    })
+                    .await
+                    .map_err(describe)?;
                 let skipped: Vec<_> = done
                     .skipped
                     .into_iter()

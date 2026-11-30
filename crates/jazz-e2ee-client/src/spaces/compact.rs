@@ -187,6 +187,16 @@ impl E2eeClient {
         db: &Db,
         space: &DbSpaceAddress,
     ) -> Result<Compaction, ClientError> {
+        self.compact_in_turns(db, space, async |_| ()).await
+    }
+
+    /// The host supplies a new runtime turn for each serializable batch.
+    pub(crate) async fn compact_in_turns<G>(
+        &self,
+        db: &Db,
+        space: &DbSpaceAddress,
+        enter: impl AsyncFnMut(usize) -> G,
+    ) -> Result<Compaction, ClientError> {
         self.ensure_open()?;
         if !self.compaction_allowed() {
             return Err(ClientError::Unsupported(format!(
@@ -196,7 +206,7 @@ impl E2eeClient {
                 self.system_policies()
             )));
         }
-        self.compact_with(db, &protocol_address(space)?, Target::All)
+        self.compact_with(db, &protocol_address(space)?, Target::All, enter)
             .await
     }
 
@@ -220,7 +230,10 @@ impl E2eeClient {
         {
             return;
         }
-        if let Err(error) = self.compact_with(db, space, Target::Replaced).await {
+        if let Err(error) = self
+            .compact_with(db, space, Target::Replaced, async |_| ())
+            .await
+        {
             self.shared.flush(vec![Report::CompactionFailed {
                 space: db_address(space),
                 reason: error.to_string(),
@@ -238,7 +251,10 @@ impl E2eeClient {
         {
             return;
         }
-        if let Err(error) = self.compact_with(db, space, Target::Replaced).await {
+        if let Err(error) = self
+            .compact_with(db, space, Target::Replaced, async |_| ())
+            .await
+        {
             self.shared.flush(vec![Report::CompactionFailed {
                 space: db_address(space),
                 reason: error.to_string(),
@@ -246,17 +262,20 @@ impl E2eeClient {
         }
     }
 
-    async fn compact_with(
+    async fn compact_with<G>(
         &self,
         db: &Db,
         space: &SpaceAddress,
         target: Target,
+        mut enter: impl AsyncFnMut(usize) -> G,
     ) -> Result<Compaction, ClientError> {
-        if !self.shared.keys.borrow().online {
-            return Err(offline());
-        }
         let mut result = Compaction::default();
-        for _ in 0..MAX_COMPACTION_BATCHES {
+        for batch in 0..MAX_COMPACTION_BATCHES {
+            let _turn = enter(batch).await;
+            self.ensure_open()?;
+            if !self.shared.keys.borrow().online {
+                return Err(offline());
+            }
             let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
                 let mut recipients = BTreeSet::new();
                 let count = self
