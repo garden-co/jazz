@@ -22,6 +22,39 @@ struct ServeCoreOptions {
     shutdown_timeout_secs: Option<u64>,
     max_connections: Option<usize>,
     memory_limit_bytes: Option<u64>,
+    /// Warn when the core's memory runs low ([`jazz_server::memory_warning`]).
+    memory_warning: Option<ServeCoreMemoryWarning>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServeCoreMemoryWarning {
+    /// The core's name in its host (a Vercel Sandbox's), for the warning.
+    core: String,
+    /// Memory per vCPU when no memory limit is readable. Defaults to 2 GiB,
+    /// a Vercel Sandbox's.
+    per_vcpu_bytes: Option<u64>,
+    /// Percent of the core's memory past which it warns. Defaults to 70.
+    threshold_percent: Option<u64>,
+    /// The core logs the warning at most once per this many seconds.
+    /// Defaults to 600.
+    every_secs: Option<u64>,
+}
+
+impl ServeCoreMemoryWarning {
+    fn into_options(self) -> jazz_server::memory_warning::MemoryWarningOptions {
+        use jazz_server::memory_warning as warning;
+        warning::MemoryWarningOptions {
+            core: self.core,
+            per_vcpu_bytes: self.per_vcpu_bytes.unwrap_or(2 * 1024 * 1024 * 1024),
+            threshold_percent: self
+                .threshold_percent
+                .unwrap_or(warning::DEFAULT_THRESHOLD_PERCENT),
+            every: self
+                .every_secs
+                .map_or(warning::DEFAULT_EVERY, std::time::Duration::from_secs),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,7 +181,7 @@ impl ServedCore {
 /// budget, so a second call fails until the first core has stopped.
 #[napi(
     js_name = "serveCore",
-    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number }"
+    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number } }"
 )]
 pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     let options: ServeCoreOptions = serde_json::from_value(options)
@@ -215,6 +248,9 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
                 egress_stall_grace_secs: None,
                 slow_reader_min_bytes_per_sec: None,
             },
+            options
+                .memory_warning
+                .map(ServeCoreMemoryWarning::into_options),
             jazz_server::ShutdownSignal::External(stop_requested),
         )
         .await
