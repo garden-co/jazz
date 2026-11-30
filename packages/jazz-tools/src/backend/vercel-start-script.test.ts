@@ -484,13 +484,20 @@ describe("vercel() core launcher", () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  /** Run the launcher with an addon whose `serveCore` is `body`; resolves when it exits. */
-  function launch(body: string) {
+  /**
+   * Run the launcher with an addon whose `serveCore(options)` is `body`, and
+   * the core options `options`; resolves when it exits.
+   */
+  function launch(body: string, options: Record<string, unknown> = {}) {
     const addon = join(dir, "addon.cjs");
-    writeFileSync(addon, `exports.serveCore = () => {\n${body}\n};\n`);
-    const child = spawn(process.execPath, ["-e", CORE_LAUNCHER, addon, "app", "{}"], {
-      env: { ...process.env, MARK: join(dir, "opening") },
-    });
+    writeFileSync(addon, `exports.serveCore = (options) => {\n${body}\n};\n`);
+    const child = spawn(
+      process.execPath,
+      ["-e", CORE_LAUNCHER, addon, "app", JSON.stringify(options)],
+      {
+        env: { ...process.env, MARK: join(dir, "opening") },
+      },
+    );
     let stderr = "";
     child.stderr.on("data", (chunk) => (stderr += chunk));
     const exited = new Promise<{ code: number | null; signal: string | null; stderr: string }>(
@@ -507,6 +514,72 @@ describe("vercel() core launcher", () => {
     require("node:fs").writeFileSync(process.env.MARK, "");
     setTimeout(() => { open = true; if (stop) { console.error("stopped once open"); done(); } }, ${ms});
     return { stop() { stop = true; if (open) done(); }, closed: () => closed };`;
+
+  /**
+   * A core that parses its options strictly, as every core does
+   * (`deny_unknown_fields`), and knows only `fields`: it refuses any other
+   * with the error the addon throws. Once started, it writes the options it
+   * got to `started.json` and stops at once.
+   */
+  const strictCore = (fields: string[]) => `
+    const known = ${JSON.stringify(["appId", ...fields])};
+    const unknown = Object.keys(options).find((field) => !known.includes(field));
+    if (unknown) throw new Error("Invalid serveCore options: unknown field \`" + unknown + "\`, expected one of " + known.map((f) => "\`" + f + "\`").join(", "));
+    require("node:fs").writeFileSync(require("node:path").join(require("node:path").dirname(process.env.MARK), "started.json"), JSON.stringify(options));
+    return { stop() {}, closed: () => Promise.resolve() };`;
+  /** The options a core of {@link strictCore} started with. */
+  const startedWith = () => JSON.parse(readFileSync(join(dir, "started.json"), "utf8"));
+  /** What a backend from this version passes a core (trimmed). */
+  const options = {
+    port: 1625,
+    dataDir: "/data/store",
+    blobs: { kind: "sqlite" },
+    trustedWorkload: { issuer: "https://oidc.example", audience: "aud", subject: "sub" },
+    memoryWarning: { core: "jazz-prj-1-production" },
+  };
+  // The options beta.6's core knows, the last release before memoryWarning.
+  const beta6 = [
+    "port",
+    "dataDir",
+    "blobs",
+    "trustedWorkload",
+    "backendSecret",
+    "adminSecret",
+    "shutdownTimeoutSecs",
+    "maxConnections",
+    "memoryLimitBytes",
+  ];
+
+  it("starts an older core without the options it predates, and says so", async () => {
+    // `coreTarballUrl` pinned to beta.6: it refuses `memoryWarning`.
+    const { code, stderr } = await launch(strictCore(beta6), options).exited;
+    expect(code).toBe(0);
+    const { memoryWarning, ...rest } = options;
+    expect(startedWith()).toEqual({ ...rest, appId: "app" });
+    expect(memoryWarning).toBeDefined();
+    expect(stderr).toMatch(
+      /^\d{4}-\d\d-\d\dT\S+ jazz: this core predates the memoryWarning option; starting it without$/m,
+    );
+  });
+
+  it("passes a core every option it knows", async () => {
+    const { code, stderr } = await launch(strictCore([...beta6, "memoryWarning"]), options).exited;
+    expect(code).toBe(0);
+    expect(startedWith()).toEqual({ ...options, appId: "app" });
+    expect(stderr).not.toContain("predates");
+  });
+
+  it("never starts a core without an option it isn't safe to drop", async () => {
+    // A core that doesn't know `trustedWorkload` would admit the wrong
+    // callers without it: the start fails instead.
+    const { code, stderr } = await launch(
+      strictCore(beta6.filter((field) => field !== "trustedWorkload")),
+      options,
+    ).exited;
+    expect(code).not.toBe(0);
+    expect(stderr).toContain("unknown field `trustedWorkload`");
+    expect(existsSync(join(dir, "started.json"))).toBe(false);
+  });
 
   it("logs a stop that arrives while the core opens its store", async () => {
     const { child, exited } = launch(opensIn(1_000));

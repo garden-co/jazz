@@ -347,6 +347,17 @@ const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 const CORE_ADDON = "package/jazz-napi.linux-x64-gnu.node";
 
 /**
+ * Core options a core may not know: newer than some core it can run, and
+ * safe to start without. The launcher drops one an older core refuses as an
+ * unknown field (cores parse their options strictly), and says so. Any other
+ * refused option still fails the start: never start a core without what
+ * it's trusted with (`trustedWorkload`, `blobs`).
+ *
+ * @internal
+ */
+export const OPTIONAL_CORE_OPTIONS = ["memoryWarning"] as const;
+
+/**
  * Runs the core in the Sandbox's Node: `node -e` with the addon, the app id
  * and the core's options, in that order. Node owns the process's signals: a
  * SIGTERM asks the core to drain, and the process exits once it has. The
@@ -356,6 +367,10 @@ const CORE_ADDON = "package/jazz-napi.linux-x64-gnu.node";
  * addon's path stays in the process's command line, which is how a later
  * start recognises it.
  *
+ * The addon may be older than this backend (`coreTarballUrl` pinned to an
+ * earlier core): an option it doesn't know from {@link OPTIONAL_CORE_OPTIONS}
+ * is dropped and the core started without it, rather than not at all.
+ *
  * @internal
  */
 export const CORE_LAUNCHER =
@@ -364,7 +379,14 @@ export const CORE_LAUNCHER =
   " for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => {" +
   " console.error(new Date().toISOString() + ' jazz: ' + signal + ' ' + Math.round(process.uptime()) + ' s after the core launched; asking it to stop (a core still opening its store stops once it has opened)');" +
   " stopping = true; core?.stop(); });" +
-  " core = require(addon).serveCore({ ...JSON.parse(options), appId });" +
+  ` const optional = ${JSON.stringify(OPTIONAL_CORE_OPTIONS)};` +
+  " let opts = { ...JSON.parse(options), appId };" +
+  " const { serveCore } = require(addon);" +
+  " while (!core) { try { core = serveCore(opts); } catch (error) {" +
+  " const field = /unknown field `([^`]+)`/.exec(String(error?.message ?? error))?.[1];" +
+  " if (!field || !optional.includes(field) || !(field in opts)) throw error;" +
+  " console.error(new Date().toISOString() + ' jazz: this core predates the ' + field + ' option; starting it without');" +
+  " const { [field]: _, ...rest } = opts; opts = rest; } }" +
   " if (stopping) core.stop();" +
   " core.closed().then(() => process.exit(0), (error) => { console.error(error); process.exit(1); });";
 
