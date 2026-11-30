@@ -531,7 +531,10 @@ for one query's result:
 - `span: Live` keeps it current until `Unsubscribe` (§8.5).
 - `since` on `Read` resumes a live or current-state one-shot read (§8.11).
 - `span: Once { at }` answers it once, at the current state (`at` empty) or
-  as of position `at`.
+  as of position `at`. An answer as of `at` lists its result as of `at`, and
+  the replica judges by it the cached rows its view holds as of `at`: one the
+  listing leaves out is evicted as for a current answer, unless the replica
+  holds a version of it past `at`, which is not that answer's to judge.
 - `tier` says how far the read reaches past a relay: `LocalOnly` is served
   from the relay's store, `LocalFirst` from it too while the relay asks its
   upstream, `Remote` once its upstream answered. An authority's store is the
@@ -1168,8 +1171,16 @@ those bytes are refused with it at once until the fetch backoff ends.
   binding-codec subscription deltas, the same bytes the WASM and Node
   bindings hand to JavaScript, until `Unsubscribe` (answered `Closed` on the
   live query's id, then `Ok`) or an error that ends it.
-- `Insert`, `Update`, `Upsert`, `Delete`, `Restore` and `UpdateLargeValues`
-  outside a transaction commit on the authority and answer `Written` with the
+- `UpdateLargeValuesWithOptions` is `UpdateLargeValues` with JSON write
+  options `{ head, base?, updatedAtMs? }`: partial-value updates through a
+  branch view (ch. 19 §19.12). It is an appended op (postcard tag 18) behind
+  its own feature, `FEATURE_THIN_VIEW_PARTIAL_UPDATES`, which servers that
+  serve it advertise: a server without it cannot decode the op and would drop
+  the link, so a client sends it only over a link that negotiated the feature
+  and otherwise refuses the branch-view edit locally, unsent. An older client
+  never offers the feature and keeps every existing frame byte for byte.
+- `Insert`, `Update`, `Upsert`, `Delete`, `Restore`, `UpdateLargeValues` and
+  `UpdateLargeValuesWithOptions` outside a transaction commit on the authority and answer `Written` with the
   row and the server seq of the version they left; the write is globally
   durable when the answer arrives. A client-chosen row id is honored on
   insert.
@@ -1223,8 +1234,8 @@ those bytes are refused with it at once until the fetch backoff ends.
   whichever server of the authority it reaches, under the same credential.
   The TypeScript thin client does, with one node per runtime; a write left
   unanswered when the credential changes ends with its outcome unknown, as
-  the new one may name another user. `UpdateLargeValues` and streams take
-  no key: one their connection left unanswered ends with its outcome
+  the new one may name another user. `UpdateLargeValues`,
+  `UpdateLargeValuesWithOptions` and streams take no key: one their connection left unanswered ends with its outcome
   unknown.
 - `Begin` opens a mergeable or serializable transaction under a
   client-chosen open-transaction id, owned by that session. A write naming it

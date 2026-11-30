@@ -1294,7 +1294,7 @@ fn altered_private_evidence_gives_no_account_key() {
         &live,
         "__e2ee_account_identities",
         "envelope",
-        &[0x4a, 0x45, 0x32, 0x45, 1, 0],
+        [0x4a, 0x45, 0x32, 0x45, 1, 0],
     );
     // The same device after a restart: its floor passes (the public rows
     // are unchanged), its private evidence does not.

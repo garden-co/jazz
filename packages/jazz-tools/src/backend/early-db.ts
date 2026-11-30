@@ -32,6 +32,7 @@ const WAITS = new Set([
   "waitForSync",
   "refreshAccountAuth",
   "refreshOwnAccountAuth",
+  "renewFoundingProof",
   "stopOwnRuntime",
   "openInspectorControlPort",
   "disconnect",

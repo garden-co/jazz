@@ -110,6 +110,8 @@ export async function createInspectorAttachmentClient(
       jwtToken: host.jwtToken,
       accountId: host.accountId,
       accountRegistryAuthority: host.accountRegistryAuthority,
+      // The host's device account's founding: its proof claims that account.
+      ...(host.localFirstFounding ? { localFirstFounding: host.localFirstFounding } : {}),
       serverUrl: host.serverUrl,
       env: host.env,
       runtimeSources: {

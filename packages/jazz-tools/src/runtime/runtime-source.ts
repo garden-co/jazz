@@ -21,7 +21,7 @@ export interface RuntimeClientContext<RuntimeConfig extends DbConfig = DbConfig>
   schema: WasmSchema;
   /** The migrations the app defining `schema` ships (see {@link ClientMigrations}). */
   migrations?: ClientMigrations;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   /** The server admitted the client's link (again): an earlier refusal no longer holds. */
   onAuthRestored?: () => void;
   /**
@@ -120,7 +120,7 @@ export interface BrowserWorkerConnectionContext<RuntimeConfig extends DbConfig =
   config: RuntimeConfig;
   schema: WasmSchema;
   client: JazzClient;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   onAuthRestored: () => void;
   /** The worker namespace's explicit offline state changed. */
   onExplicitOfflineChange?: (offline: boolean) => void;
@@ -141,7 +141,7 @@ export interface BrowserFollowerConnectionContext<RuntimeConfig extends DbConfig
   config: RuntimeConfig;
   client: JazzClient;
   port: MessagePort;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   onAuthRestored: () => void;
   /** The worker namespace's explicit offline state changed. */
   onExplicitOfflineChange?: (offline: boolean) => void;

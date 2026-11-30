@@ -98,16 +98,26 @@ impl ServerCore {
             .map_err(String::from)
     }
 
-    /// Initialize and publish a first deployment in the real store's scope.
-    /// No core is returned until initialization and catalogue admission commit.
+    /// Initialize and publish a first deployment in the real store's scope,
+    /// keeping `kept` (the first-time encryption declarations, checked as
+    /// [`Self::apply_catalogue_keeping`] checks them) in the same
+    /// transaction. For a core opened for an app, the account registry's
+    /// tables are made in that transaction too (a host whose registry lives
+    /// in this store, as a Durable Object's does), and the registry is
+    /// installed on the core. No core is returned until initialization,
+    /// catalogue admission and the registry's tables commit, together.
     pub fn open_deployment(
         schema: JazzSchema,
         file: StoreFile,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
         change: CatalogueChange,
+        kept: crate::portable::deployment::KeptValues,
     ) -> Result<Self, CatalogueApplyError> {
-        Self::open_on(schema, file, true, app, chunk_store, Some(change))
+        let mut core = Self::open_on(schema, file, true, app, chunk_store, Some((change, kept)))?;
+        // Its tables committed with the deployment; false for no app.
+        core.install_account_registry();
+        Ok(core)
     }
 
     fn open_on(
@@ -116,15 +126,17 @@ impl ServerCore {
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
-        initial: Option<CatalogueChange>,
+        initial: Option<(CatalogueChange, crate::portable::deployment::KeptValues)>,
     ) -> Result<Self, CatalogueApplyError> {
+        let registry_tables = initial.is_some() && app.is_some();
         Ok(Self {
             owner: Owner::open_on(
                 schema,
                 file,
                 any_stored_catalogue,
                 app,
-                initial.map(|change| (change, Vec::new())),
+                initial,
+                registry_tables,
                 |config| match chunk_store {
                     Some(store) => config.with_chunk_store(store).with_host_chunk_io(),
                     None => config,
@@ -135,6 +147,41 @@ impl ServerCore {
             thin_ingress: Arc::new(tokio::sync::Semaphore::new(THIN_INGRESS_SERVER_BUDGET)),
             tick_wanted: false,
         })
+    }
+
+    /// Install the account registry the checks beside the E2EE account
+    /// tables' policies read (see
+    /// [`crate::portable::accounts::RegistryFounders`]), for a host whose
+    /// registry lives in its own store. Needs the core opened with an app
+    /// name; false, and nothing installed, without one.
+    pub fn install_account_registry(&mut self) -> bool {
+        self.owner.install_registry()
+    }
+
+    /// Whether the app's schema has Jazz's E2EE system tables; an error
+    /// when the schema cannot be read.
+    pub fn encrypts(&self) -> Result<bool, String> {
+        Ok(self.owner.encrypts())
+    }
+
+    /// Refuse a core that serves an encrypting app without the account
+    /// registry its checks read installed, as native refuses to open one
+    /// (`Owner::open`).
+    pub fn require_account_registry(&self) -> Result<(), String> {
+        if self.owner.registry_missing() {
+            return Err(
+                "this app encrypts columns, which needs the account registry of \
+                 an app's store; this core has none installed"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the account registry the checks beside the E2EE account
+    /// tables' policies read is installed.
+    pub fn has_account_registry(&self) -> bool {
+        self.owner.registry_installed
     }
 
     /// The core's store.
@@ -170,19 +217,33 @@ impl ServerCore {
     fn settle(
         &mut self,
         session: ServerSession,
-        opened: Result<(), jazz::db::Error>,
+        opened: Result<(), SessionOpenError>,
     ) -> Result<ServerSession, SessionOpenError> {
         match opened {
             Ok(()) => Ok(session),
             Err(error) => {
                 self.edges.remove(&session);
-                Err(SessionOpenError::Refused(error))
+                Err(error)
             }
         }
     }
 
     /// Open a sync session for an admitted connection.
     pub fn open_session(
+        &mut self,
+        identity: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+        bundle: Option<jazz::catalogue::BundleId>,
+        trust: CommitUnitTrust,
+    ) -> Result<ServerSession, SessionOpenError> {
+        self.owner.paced(trust != CommitUnitTrust::TrustedBackend)?;
+        self.reopen_session(identity, claims, bundle, trust)
+    }
+
+    /// [`Self::open_session`] for a socket the host restores (a hibernated
+    /// one it reopens on waking), which is not a new connection: never
+    /// paced.
+    pub fn reopen_session(
         &mut self,
         identity: AuthorSubject,
         claims: BTreeMap<String, Value>,
@@ -267,7 +328,7 @@ impl ServerCore {
         let opened = self
             .owner
             .open_thin_session(session, served_as, claims, bundle, output, egress);
-        self.settle(session, opened)
+        self.settle(session, opened.map_err(SessionOpenError::Refused))
     }
 
     /// Queue a batch of inbound frames (each `postcard(SyncMessage)`) read
@@ -418,6 +479,21 @@ impl ServerCore {
         change: CatalogueChange,
         supersedes: Option<jazz::catalogue::BundleId>,
     ) -> Result<(), CatalogueApplyError> {
+        self.apply_catalogue_keeping(expected, change, &[], supersedes)
+    }
+
+    /// [`Self::apply_catalogue`], writing `kept` (host table entries) in
+    /// the same transaction as the change. A key already holding the same
+    /// value is left as it is; a key holding a different value fails the
+    /// whole change, which then leaves nothing behind
+    /// ([`jazz::db::Db::apply_catalogue_checked`]).
+    pub fn apply_catalogue_keeping(
+        &mut self,
+        expected: &crate::portable::catalogue::CatalogueIndex,
+        change: CatalogueChange,
+        kept: &[(jazz::host::HostTable, Vec<u8>, Vec<u8>)],
+        supersedes: Option<jazz::catalogue::BundleId>,
+    ) -> Result<(), CatalogueApplyError> {
         let rows = jazz::db::block_on(self.db().catalogue())
             .map_err(|error| CatalogueApplyError::Failed(error.to_string()))?;
         if crate::portable::catalogue::CatalogueIndex::from_rows(&rows, None) != *expected {
@@ -426,7 +502,7 @@ impl ServerCore {
                     .to_owned(),
             ));
         }
-        let (ended, result) = self.owner.apply_catalogue(change, supersedes);
+        let (ended, result) = self.owner.apply_catalogue_keeping(change, supersedes, kept);
         // Sessions that ended are gone even when a later step failed: the
         // host takes their error frames and closes their sockets, and a
         // tick moves what the change made visible.
@@ -542,6 +618,7 @@ mod tests {
             None,
             None,
             change,
+            Vec::new(),
         );
         assert!(matches!(result, Err(CatalogueApplyError::Rejected(_))));
         assert_eq!(
@@ -571,7 +648,9 @@ mod tests {
             },
             admit: vec![(schema.clone(), vec![])],
         };
-        let core = ServerCore::open_deployment(schema.clone(), file(), None, None, change).unwrap();
+        let core =
+            ServerCore::open_deployment(schema.clone(), file(), None, None, change, Vec::new())
+                .unwrap();
         assert!(
             jazz::db::block_on(core.db().catalogue())
                 .unwrap()
@@ -1083,6 +1162,171 @@ mod tests {
         assert!(
             core.take_output(backend).iter().all(Result::is_ok),
             "the unpinned backend stays"
+        );
+    }
+
+    /// Deploying a new schema version ends every sync session, pinned or
+    /// not, told to reconnect later: its client resumes, and is sent only
+    /// what changed, where restating its subscriptions in place would send
+    /// every result again. A thin session, which holds no replica to resume
+    /// from, stays. Deploying new permissions alone admits no version.
+    ///
+    /// ```text
+    /// deploy v1 ──► alice (pinned), backend (unpinned), thin
+    /// deploy v2 (adds a table) ──► alice, backend: NotReady/Later "schema changed"; thin stays
+    /// ```
+    #[test]
+    fn deploying_a_new_schema_version_ends_every_sync_session() {
+        let mut core = core();
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let alice = core
+            .open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        let backend = core
+            .open_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        let thin = core
+            .open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        core.tick();
+        for session in [alice, backend, thin] {
+            core.take_output(session);
+        }
+
+        let v1 = deploy_request(&source());
+        let mut next = source();
+        let extra = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("extra")
+                    .column("body", ColumnType::Bytea)
+                    .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+            )
+            .build();
+        next.extend(extra);
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        assert!(deploy(&mut core, request).changed);
+
+        for session in [alice, backend] {
+            let ended = core.take_output(session);
+            let [.., Err(error)] = ended.as_slice() else {
+                panic!("expected the session's error, got {ended:?}");
+            };
+            assert_eq!(error.code, jazz::wire::WireErrorCode::NotReady);
+            assert_eq!(error.retry, jazz::wire::WireRetry::Later);
+            assert!(error.message.contains("schema changed"), "{error:?}");
+        }
+        assert!(
+            core.take_output(thin).iter().all(Result::is_ok),
+            "the thin session stays"
+        );
+    }
+
+    /// The sessions a schema change ended reopen a batch at a time: past
+    /// the batch, a sync session is told "not ready, later" (which a client
+    /// retries shortly); a thin session is not paced.
+    ///
+    /// ```text
+    /// 20 sessions ──► deploy v2 ──► all end
+    /// 20 reopen at once ──► 16 open, 4 Busy; a thin session opens
+    /// ```
+    #[test]
+    fn sessions_a_schema_change_ended_reopen_a_batch_at_a_time() {
+        let mut core = core();
+        let v1 = deploy_request(&source());
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let open = |core: &mut ServerCore| {
+            core.open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+        };
+        let sessions: Vec<_> = (0..20).map(|_| open(&mut core).unwrap()).collect();
+        core.tick();
+        for session in &sessions {
+            core.take_output(*session);
+        }
+
+        let mut next = source();
+        next.extend(
+            SchemaBuilder::new()
+                .table(
+                    TableSchema::builder("extra")
+                        .column("body", ColumnType::Bytea)
+                        .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+                )
+                .build(),
+        );
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        let second = bundle(&deploy(&mut core, request));
+
+        let reopened: Vec<_> = (0..20)
+            .map(|_| {
+                core.open_session(
+                    alice(),
+                    BTreeMap::new(),
+                    Some(second),
+                    CommitUnitTrust::Session,
+                )
+            })
+            .collect();
+        assert_eq!(reopened.iter().filter(|opened| opened.is_ok()).count(), 16);
+        for refused in reopened.iter().filter_map(|opened| opened.as_ref().err()) {
+            assert!(matches!(refused, SessionOpenError::Busy(_)), "{refused:?}");
+        }
+        assert!(
+            core.open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .is_ok(),
+            "a thin session is not paced"
         );
     }
 

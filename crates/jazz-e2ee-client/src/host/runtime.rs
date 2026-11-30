@@ -157,6 +157,11 @@ impl RuntimeBuilder {
         self.store.take_requests()
     }
 
+    /// Whether the runtime waits for the store to answer a request.
+    pub fn awaiting_store(&self) -> bool {
+        self.store.awaiting_answers()
+    }
+
     pub fn reply(&self, id: &str, ok: bool, payload: &str) -> bool {
         id.parse().is_ok_and(|id| self.store.reply(id, ok, payload))
     }
