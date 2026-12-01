@@ -84,9 +84,9 @@ LLMs are turning many assumptions about software upside-down:
 - The economics of maintenance, incident response, and data layer development have changed. Your own agents can easily compete with the "service" part previously offered by other companies – you get more control, faster response rates, and one less vendor dependency.
 - Security issues are increasingly common, and you should outsource vulnerability responses to bigger players. Your data is a big enough target itself, you don't want to be one tenant among many.
 
-This is why we redesigned Jazz from the ground up to thrive in this new reality as a self-hosted toolkit and be maximally useful and secure.
+This is why we redesigned Jazz from the ground up to thrive in this new reality as a self-hosted toolkit and be maximally useful and secure. Jazz’s redesign has two components.
 
-The first part of this is on the technical side, where we **heavily lean on SQLite as our low-level layer now,** with the obvious performance, correctness and cross-platform compatibility we inherit. And while we provide high-level agent-first tooling you can always directly profile, debug and inspect the SQLite DB file Jazz uses.
+The first part of Jazz’s redesign is technical: We **heavily lean on SQLite as our low-level layer now,** with the obvious performance, correctness and cross-platform compatibility we inherit. And while we provide high-level agent-first tooling you can always directly profile, debug and inspect Jazz’s SQLite DB file.
 
 On the security side, two things stand out:
 
@@ -114,9 +114,9 @@ And the pricing strategy ideally aligns and incentivizes us to help you get maxi
 - **Where Jazz proves the most valuable, its costs scale as a fraction of your infrastructure bill**
 - **If we make Jazz better, we shrink your infrastructure bill**
 
-The last part is particularly important. Making Jazz the best data layer _to self-host_ lets us focus on making it _the best data layer, period_. We're no longer in the business of re-selling compute (a harsh low-margin effort) and we don't have to defend a giant target of _every Jazz adopter's data_, we just have to make it as secure as possible for you to run.
+The last part is particularly important. Making Jazz the best data layer _to self-host_ lets us focus on making it _the best data layer, period_. We're no longer in the business of re-selling compute (a harsh, low-margin effort) and we don't have to defend a giant target of _every Jazz adopter's data_, we just have to make it as secure as possible for you to run.
 
-# Where we're at: self-hosted Jazz is here, used in prod and ready for you & your agent
+# Self-hosted Jazz is here, used in prod and ready for you & your agent
 
 During the beta phase so far, Jazz has proven stable and fast both for adopters and our new secret in-house project. We're using it to dogfood Jazz and it has quickly become our most challenging use-case, pushing the envelope on both features and scalability. More on that soon.
 
