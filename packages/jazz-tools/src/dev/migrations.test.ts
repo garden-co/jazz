@@ -461,6 +461,26 @@ export const permissions = definePermissions({
       code: "JAZZ_UNSUPPORTED_SYSTEM_POLICIES",
     });
   });
+
+  it("refuses a recorded version it doesn't know at migrations create, before writing anything", async () => {
+    const { cwd, writeSchema } = await encryptedApp();
+    const later = (await latest()) + 1;
+    await writeFile(join(cwd, "migrations", SYSTEM_POLICIES_FILE), systemPoliciesText(later));
+    const files = async () => [
+      ...(await readdir(join(cwd, "migrations"))),
+      ...(await readdir(join(cwd, "migrations", "snapshots"))),
+    ];
+    const before = await files();
+    await writeSchema(", rank: s.int().optional()");
+    await expect(createAppMigration({ cwd, name: "rank" })).rejects.toMatchObject({
+      code: "JAZZ_UNSUPPORTED_SYSTEM_POLICIES",
+      message: expect.stringContaining(`system policies version ${later}`),
+    });
+    expect(await files()).toEqual(before);
+    await expect(readFile(join(cwd, "migrations", SYSTEM_POLICIES_FILE), "utf8")).resolves.toBe(
+      systemPoliciesText(later),
+    );
+  });
 });
 
 const napiModule = async () => {

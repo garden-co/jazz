@@ -830,6 +830,12 @@ export function encryptionEntriesText(entries: Record<string, unknown>): string 
  */
 export const SYSTEM_POLICIES_FILE = "system-policies.ts";
 
+/**
+ * The `error.code` of a refusal of system policies newer than this Jazz
+ * derives, as the loaders and `generate` give it.
+ */
+const UNSUPPORTED_SYSTEM_POLICIES = "JAZZ_UNSUPPORTED_SYSTEM_POLICIES";
+
 /** `migrations/system-policies.ts`'s text for `version`. */
 export function systemPoliciesText(version: number): string {
   return [
@@ -1327,6 +1333,18 @@ export async function createMigration(options: {
   baselineOnly?: boolean;
 }): Promise<CreateMigrationResult> {
   const { migrationsDir } = options;
+  // A recorded system policies version newer than this Jazz derives is
+  // refused before anything else is read or written: the app was moved by a
+  // newer jazz-tools, and a snapshot written here would carry it on.
+  const napi = await jazzNapi();
+  const policiesBefore = await recordedSystemPolicies(migrationsDir, options.loadModule);
+  if (policiesBefore > napi.latestSystemPolicies())
+    throw Object.assign(
+      new Error(
+        `migrations/${SYSTEM_POLICIES_FILE}: system policies version ${policiesBefore} is newer than this jazz-tools supports (up to ${napi.latestSystemPolicies()}): upgrade jazz-tools`,
+      ),
+      { code: UNSUPPORTED_SYSTEM_POLICIES },
+    );
   const currentEntries = encryptionEntries<ReadableJson>(options.currentTables);
   const snapshots = await listSnapshots(migrationsDir);
   const timestamped = snapshots
@@ -1345,7 +1363,6 @@ export async function createMigration(options: {
   // The edited tables, at the system tables the latest snapshot has: the
   // first release's without one, as the loader reads a migrations directory
   // without snapshots. The app moves only with a migration, below.
-  const napi = await jazzNapi();
   const latestTables = napi.latestSystemTablesVersion();
   let current = await snapshotFromVersion(
     options.currentTables,
@@ -1370,7 +1387,6 @@ export async function createMigration(options: {
   // Every `migrations create` moves an encrypted app to the newest system
   // policies (generate's baseline moves nothing), writing
   // `migrations/system-policies.ts`, and says so.
-  const policiesBefore = await recordedSystemPolicies(migrationsDir, options.loadModule);
   const movesPolicies =
     !options.baselineOnly &&
     Object.keys(currentEntries).length > 0 &&
