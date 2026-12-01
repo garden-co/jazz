@@ -2542,10 +2542,12 @@ fn a_failed_watch_opening_is_retried_and_the_background_pass_runs() {
 /// failed acquisitions in a row before its batch), the members it left are
 /// not left to the next session: the runtime's background pass takes the
 /// space, after its first retry wait, and its step delivers the new
-/// version to them.
+/// version to them. The rotation's own batch is cut to two deliveries
+/// here, so three other members leave one for the rest, as 101 would at
+/// the release's batch of 100.
 ///
 /// ```text
-/// alice ──rotate: successor + 100──► authority          rest: 1 member
+/// alice ──rotate: successor + 2──► authority          rest: 1 member
 /// rest: acquire ✗ ×6 (2, 4, 8, 16, 32 s apart) ──► given up, nothing sent
 /// background step over the space (2 s later) ──1 delivery──► authority
 /// ```
@@ -2557,7 +2559,7 @@ fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
         let settings = EncryptionSettings::default();
         let alice = Returning::new(dir.path(), account(0xa1), 1);
         let mut members = vec![alice.id()];
-        for seed in 1..=101 {
+        for seed in 1..=3 {
             let who = account(seed);
             let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
             let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
@@ -2571,6 +2573,7 @@ fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
         session
             .client
             .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.limit_rotation_first_batch_for_test(2);
         assert_eq!(
             drive(
                 &server,
@@ -2578,7 +2581,7 @@ fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
                 session.client.rotate(&session.db, &address)
             )
             .unwrap(),
-            100
+            2
         );
         let [left] =
             <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
@@ -3640,13 +3643,14 @@ fn a_failed_rotation_rest_whose_turn_outlasts_its_wait_is_retried() {
 }
 
 /// Contract: the rest of a fresh rotation needs no unrelated wake. The app
-/// rotates a space with 101 other members through the runtime's own call;
-/// a host that ticks only when the runtime asks (a wake, or a deadline that
-/// comes due) still sees the member left for the rest served, with nothing
-/// else happening.
+/// rotates a space with three other members through the runtime's own
+/// call, its own batch cut to two deliveries (as 101 members would leave
+/// one at the release's batch of 100); a host that ticks only when the
+/// runtime asks (a wake, or a deadline that comes due) still sees the
+/// member left for the rest served, with nothing else happening.
 ///
 /// ```text
-/// app ──keysRotate (101 members)──► successor + 100 deliveries
+/// app ──keysRotate (3 members)──► successor + 2 deliveries
 /// host ticks only on the runtime's wakes ──► rest: 1 delivery
 /// ```
 #[test]
@@ -3657,7 +3661,7 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
         let settings = EncryptionSettings::default();
         let alice = Returning::new(dir.path(), account(0xa1), 1);
         let mut members = vec![alice.id()];
-        for seed in 1..=101 {
+        for seed in 1..=3 {
             let who = account(seed);
             let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
             let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
@@ -3683,6 +3687,7 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
                 }
             }
         })));
+        session.client.limit_rotation_first_batch_for_test(2);
         // The app's call, as a host makes it: driven to its end, then one
         // drive of the runtime.
         let mut call = session.runtime.call_driven(
@@ -3698,7 +3703,7 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
             }
         })
         .unwrap();
-        assert_eq!(delivered["delivered"], 100);
+        assert_eq!(delivered["delivered"], 2);
         let [left] =
             <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
                 .unwrap();
