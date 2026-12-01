@@ -33,13 +33,21 @@ test("the band's seeded pages, a shared song and a live edit reach a guest", asy
   await expect(title).toHaveValue("Harbour lights");
   await owner.getByRole("button", { name: "Add block" }).click();
   await owner.getByRole("menuitem", { name: "Text" }).click();
+  // The new block renders, and takes focus, only once the insert comes back
+  // through the page's query. Until then the menu hands focus back to "Add
+  // block", so keys typed early land there (a space reopens the menu) instead.
+  const bridge = owner.getByRole("textbox", { name: "Text" }).last();
+  await expect(bridge).toBeFocused();
   await owner.keyboard.type("Bridge: stay on the IV chord");
+  await expect(bridge).toHaveValue("Bridge: stay on the IV chord");
 
   await sidebarItem("Issues").click();
   await expect(owner.getByRole("table")).toBeVisible();
   await expect(owner.getByText("Confirm backline with Porto venue")).toBeVisible();
 
   await sidebarItem("Harbour lights").click();
+  // Share acts on the open page: wait until the song has replaced Issues.
+  await expect(title).toHaveValue("Harbour lights");
   await owner.getByRole("button", { name: "Share" }).click();
   await owner.getByRole("button", { name: "Create link" }).click();
   const linkInput = owner.getByRole("dialog").getByRole("textbox").last();
@@ -52,12 +60,10 @@ test("the band's seeded pages, a shared song and a live edit reach a guest", asy
   await guest.goto(inviteUrl);
   await guest.waitForURL(/p=/);
   await expect(guest.getByRole("textbox", { name: "Page title" })).toHaveValue("Harbour lights");
-  await expect(
-    guest
-      .getByText("Bridge: stay on the IV chord")
-      .or(guest.locator("textarea", { hasText: "Bridge" }))
-      .first(),
-  ).toBeVisible();
+  // Blocks are text areas: match their value, not their text content.
+  await expect(guest.getByRole("textbox", { name: "Text" }).last()).toHaveValue(
+    "Bridge: stay on the IV chord",
+  );
   const guestNav = guest.getByRole("navigation", { name: "Side navigation" });
   await expect(guestNav).toContainText("Harbour lights");
   await expect(guestNav).not.toContainText("Tour notes");
