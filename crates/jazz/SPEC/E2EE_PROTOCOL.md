@@ -3148,8 +3148,10 @@ fan-out. Reads stay proportionate to what they touch:
   looks for them: it names `Effective` refs by version (Terms).
 
 Replicas receive the mark and resolution rows with the target row, and the
-derived origin as a transient annotation (SPEC 8 §8.4), so they read no
-history of their own.
+derived origin as a transient annotation carried beside the image in a
+`MergeRows` message (SPEC 8 §8.4, §8.4.1), so they read no history of their
+own. Only the authority derives origins; a relay passes on the annotations
+it received and holds back a marked row it has none for (SPEC 8 §8.13).
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
 order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and

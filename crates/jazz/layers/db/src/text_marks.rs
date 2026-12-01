@@ -776,7 +776,12 @@ impl Store {
         );
         if own {
             // Boxed: a copy row is itself a write applied within this one.
-            return Box::pin(self.insert_copies(copy, seq, None)).await;
+            // Its origins are not cached: the commit may yet be undone and
+            // its seq reused.
+            let cached = self.origins_uncached.replace(true);
+            let inserted = Box::pin(self.insert_copies(copy, seq, None)).await;
+            self.origins_uncached.set(cached);
+            return inserted;
         }
         self.copies.borrow_mut().push(copy);
         Ok(())
@@ -812,9 +817,12 @@ impl Store {
         let origin = self.find_origin((stored, row, key), column, image).await?;
         // A pending mark's resolution may arrive later; every other answer
         // is final for its image.
-        // Not during an admission, which may yet be undone and its seq
-        // reused.
-        if !matches!(origin, CellOrigin::Pending(..)) && !self.merging.get() {
+        // Not during an admission, or the authority's own commit, which may
+        // yet be undone and its seq reused.
+        if !matches!(origin, CellOrigin::Pending(..))
+            && !self.merging.get()
+            && !self.origins_uncached.get()
+        {
             self.origins.borrow_mut().insert(cached, origin.clone());
         }
         Ok(origin)
@@ -1041,5 +1049,32 @@ mod tests {
         ] {
             assert_eq!(decode_chain(bad), None, "{bad:?}");
         }
+    }
+
+    /// The origin cache keeps at most [`ORIGIN_CACHE_ENTRIES`] answers,
+    /// dropping the oldest first; an answer stored again keeps its place.
+    #[test]
+    fn the_origin_cache_is_bounded_oldest_first() {
+        let key = |n: usize| {
+            (
+                (
+                    "t".to_owned(),
+                    RowUuid(Uuid::nil()),
+                    Vec::new(),
+                    "c".to_owned(),
+                ),
+                n as u64,
+            )
+        };
+        let mut cache = OriginCache::default();
+        for n in 0..ORIGIN_CACHE_ENTRIES + 10 {
+            cache.insert(key(n), CellOrigin::Unmarked);
+            // Stored again: no second place in the order.
+            cache.insert(key(n), CellOrigin::Unmarked);
+        }
+        assert_eq!(cache.len(), ORIGIN_CACHE_ENTRIES);
+        assert!(cache.get(&key(9)).is_none(), "the oldest went first");
+        assert!(cache.get(&key(10)).is_some());
+        assert!(cache.get(&key(ORIGIN_CACHE_ENTRIES + 9)).is_some());
     }
 }

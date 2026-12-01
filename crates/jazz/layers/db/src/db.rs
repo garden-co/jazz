@@ -2285,6 +2285,7 @@ impl Db {
                 #[cfg(feature = "testing")]
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
+                origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
@@ -11644,6 +11645,9 @@ struct Store {
     /// Cell origins by cell and image: found here ([`Store::cell_origin`])
     /// or, on a replica, received with the image (SPEC 8 §8.4.1). Bounded.
     origins: RefCell<text_marks::OriginCache>,
+    /// The authority's own commit is recording copy rows: origins found
+    /// meanwhile are not cached.
+    origins_uncached: Cell<bool>,
     /// The rows the upload being applied copied into branch heads
     /// ([`Store::note_copy`]).
     copies: RefCell<Vec<text_marks::PendingCopy>>,

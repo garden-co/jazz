@@ -158,7 +158,9 @@ Messages, with their postcard variant tags:
 | 18  | `Welcome`            | server → client | The answer to `Join`: admission and catalogue (§8.9, §8.10)                                                                 |
 | 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                 |
 | 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                           |
-| 21  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `Rows` |
+| 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                            |
+| 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `MergeRows` |
+| 23  | `MergeRows`          | server → client | `Rows` with merge annotations, and the fates they settle (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`          |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -249,7 +251,11 @@ directly (`sync::duplex`); a byte link frames them with postcard
 
 The frames and fields of encrypted text merges (E2EE §5.7; §8.3, §8.4) are
 behind a negotiated feature, `FEATURE_ENCRYPTED_TEXT_MERGE` (`1 << 17`). Both
-sides advertise it, and only a link that negotiated it carries them. A
+sides advertise it, and only a link that negotiated it carries them: rows of
+`__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22) and `MergeRows`
+(tag 23). Every other message keeps its bytes: `Rows` and `Image` are
+unchanged on every link, the annotations travel in `MergeRows` beside the
+images they describe, and a link without the feature sees no new tag. A
 client whose app declares an encrypted text column refuses to open on a link
 without it, rather than silently reading or writing that column as
 last-writer-wins. The authority enforces the same from its side: it refuses
@@ -453,7 +459,9 @@ only if all of these hold:
    and the row stays `as_written`. An `as_written` row does not ship, so
    the commit's mark rows (and the writer's eager merge inputs, §8.4)
    travel in the same message as the fate and are installed with it, whole
-   (`INV-SYNC-10`): the writer never shows or builds on the value as sent
+   (`INV-SYNC-10`): a `MergeRows` that carries the fate after its rows and
+   annotations, in the fate's place among the session's messages, applied
+   as its rows and then its fates: the writer never shows or builds on the value as sent
    of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
    `ResendWhole`.
 3. The version is still the row's current one when fan-out ships the
@@ -662,12 +670,13 @@ current connection's `Settled`. A node with no upstream settles locally
 `FEATURE_ENCRYPTED_TEXT_MERGE`):
 
 - **Marks and resolutions ship with their target row.** Whenever a row
-  ships with a cell whose origin has a mark, the server ships the cell's
-  mark and resolution rows of `__e2ee_merge_resolutions` in the same
-  message, installed atomically with the row (§8.4.2). The row's image
-  carries, per such cell, a transient annotation: the derived origin, its
-  mark and its refs. It is sync metadata only: never stored as history,
-  never part of the version digest. Rows with no marks carry nothing extra.
+  ships with a cell whose origin has a mark or a copy, the server ships the
+  origin's mark and resolution rows of `__e2ee_merge_resolutions` in the
+  same message, installed atomically with the row (§8.4.2), each as far as
+  the reader may read it (R19). The message is a `MergeRows`: the images,
+  and per such cell a transient annotation (§8.4.1), the derived origin. It
+  is sync metadata only: never stored as history, never part of the version
+  digest. Rows with no marks carry nothing extra and ship as `Rows`.
   Mark and resolution rows are watched, fanned out and resumed through
   their target row's watch, as supporting rows are: a read of the target
   table carries them though it does not name `__e2ee_merge_resolutions`.
@@ -681,10 +690,13 @@ current connection's `Settled`. A node with no upstream settles locally
   recursively, the inputs and resolution rows of those that are pending
   themselves, bounded by the cell's unresolved marks.
 - **Merge inputs, lazy for everyone else.** A replica that lacks an input
-  sends `FetchMergeInputs { table, branch, row, column, at }`. The server
-  answers in a `Rows` message with the referenced versions' cells and their
-  mark and resolution rows, recursively, under the same read policy as the row: a read of
-  history the replica could already ask for, scoped to what the merge needs.
+  sends `FetchMergeInputs { table, branch, row, column, at }` (stored names,
+  the target's branch key). The server answers in a `MergeRows` message with
+  the referenced versions and their annotations, and their mark and
+  resolution rows, recursively through unresolved marks, each version under
+  the row's read policy as of that version: a read of history the replica
+  could already ask for, scoped to what the merge needs. A resolved mark
+  needs nothing more, and a session that may read none of it gets nothing.
 - History is never changed, so no image is ever replaced at the same seq,
   and no same-seq replacement path is needed.
 
@@ -702,10 +714,18 @@ client reads a new server's rows through the same lenses the server would use.
 (seq, writer node, writer tx): a replica lists a history version only once it
 knows its `$transactionId`. It is empty for current rows.
 
-On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, an `Image` also carries,
-for each cell of an encrypted text column whose origin has a mark, the
-transient merge annotation of §8.4 (the derived origin, its mark and its
-refs). It is not stored as history and not part of the version digest.
+On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, a message whose images
+have cells of an encrypted text column whose origin has a mark or a copy is
+a `MergeRows { images, merges, tx_ids, fates }`: the `Rows` fields, then
+one `MergeAnnotation { table, id, key, at, column, origin }` per such cell,
+naming the image by (stored table, row, branch key, seq) and the cell by
+stored column, with its origin: `Pending(key, at)` or `Resolved(key, at)`,
+the mark the cell takes its value from, or `Stored(key, at)`, the stored
+value of that version (a later version wrote the cell after its newest
+mark). An annotation may name an image the writer installs from its fate
+instead (`as_written`). The replica keeps annotations in memory, bounded,
+never in its store and never in the version digest; `Image` itself is
+unchanged, and a message without annotations or fates is a `Rows`.
 
 The replica installs images into its own store and derives every result,
 include tree and count with its own compiled queries (`INV-SYNC-28`,
@@ -1159,6 +1179,21 @@ move on: a later settle of the upstream read, with no change to the result's
 rows here (they may have arrived through another read), goes out as a
 `Settled` without members, and a move of `served_through` as a
 `ConnectionSettled` to every session it has sent one before.
+
+With encrypted text merges (E2EE §5.7) a relay decides nothing and records
+no mark: it forwards its sessions' writes and resolutions upstream, and
+ships the authority's mark and resolution rows and annotations to its
+sessions as received, from its store and its bounded in-memory cache of
+annotations (a resolution that arrived since turns a pending origin
+resolved). A relay never derives an origin from its own history, which
+lacks versions. A row whose encrypted text cell has marks in the relay's
+store but no annotation there (the cache dropped it, or the relay
+restarted) is held back, never shipped bare, since a bare image would show
+a session a pending cell's value as sent: the relay asks its upstream for
+it whole (`ResendWhole`) and ships it once it arrives with its annotations.
+A `FetchMergeInputs` it cannot answer whole from its store goes upstream,
+and the relay answers its session once the inputs arrived, or after 5 s
+with what it holds.
 
 ### 8.14 Thin clients
 

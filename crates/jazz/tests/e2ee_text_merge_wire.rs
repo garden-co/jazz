@@ -64,6 +64,11 @@ fn unseal(bytes: &[u8]) -> String {
 /// `__e2ee_merge_resolutions` reads as its target row (R19). `sealed`:
 /// whether `body` is encrypted at all.
 fn schema(sealed: bool) -> JazzSchema {
+    schema_with(sealed, false)
+}
+
+/// [`schema`], with `docs` branched by `branch_id` when `branched`.
+fn schema_with(sealed: bool, branched: bool) -> JazzSchema {
     let body = if sealed {
         ColumnDescriptor::new("body", ColumnType::Bytea).merge_strategy(ColumnMergeStrategy::Text)
     } else {
@@ -72,15 +77,24 @@ fn schema(sealed: bool) -> JazzSchema {
     let mut schema = Schema::from([(
         TableName::new("docs"),
         TableSchema {
-            columns: RowDescriptor::new(vec![
-                body,
-                ColumnDescriptor::new("title", ColumnType::Text),
-                ColumnDescriptor::new("team", ColumnType::Text),
-            ]),
+            columns: RowDescriptor::new(
+                [
+                    body,
+                    ColumnDescriptor::new("title", ColumnType::Text),
+                    ColumnDescriptor::new("team", ColumnType::Text),
+                ]
+                .into_iter()
+                .chain(branched.then(|| ColumnDescriptor::new("branch_id", ColumnType::Uuid)))
+                .collect(),
+            ),
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: read_and_allow_all_writes(session_eq("team", &["claims", "team"])),
-            branch_by: Vec::new(),
+            branch_by: if branched {
+                vec!["branch_id".into()]
+            } else {
+                Vec::new()
+            },
             history: Default::default(),
         },
     )]);
@@ -148,6 +162,20 @@ fn link_with(
     team: &str,
     (server_end, client_end): (WireFeatures, WireFeatures),
 ) -> (Log, Log) {
+    let (sent, received, upstream) =
+        link_kept(server, client, author, team, (server_end, client_end));
+    std::mem::forget(upstream);
+    (sent, received)
+}
+
+/// [`link_with`], keeping the client's link to detach later.
+fn link_kept(
+    server: &Db,
+    client: &Db,
+    author: AuthorSubject,
+    team: &str,
+    (server_end, client_end): (WireFeatures, WireFeatures),
+) -> (Log, Log, jazz::db::Upstream) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let (sent, received) = (Rc::default(), Rc::default());
@@ -171,8 +199,7 @@ fn link_with(
         .unwrap();
     // Its reads are rechecked as fan-out runs, under the identity's claims.
     block_on(server.set_identity_claims(author, claims(team)));
-    std::mem::forget(upstream);
-    (sent, received)
+    (sent, received, upstream)
 }
 
 fn open(node: u8, sealed: bool) -> Db {
@@ -541,6 +568,92 @@ fn merge_rows_are_readable_exactly_by_the_target_row_s_readers() {
     );
 }
 
+/// R19 reads the target row on the merge row's own branch: a reader of
+/// the doc on main may not read the marks of the doc's draft, whose row it
+/// may not read, and the reverse.
+#[test]
+fn r19_reads_the_target_row_on_the_merge_row_s_branch() {
+    use jazz::db::{ExactWriteTarget, branch_key_for_test};
+    use jazz::protocol::BranchSelector;
+    let core = {
+        let core = block_on(Db::open(DbConfig::new(
+            schema_with(true, true),
+            DbIdentity {
+                node: NodeUuid::from_bytes([0xc0; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        block_on(core.set_authority()).unwrap();
+        core
+    };
+    let branch = |byte: u8| {
+        BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
+    };
+    // The doc is team red on main, team blue on the draft.
+    for (byte, team) in [(0x10, "red"), (0x20, "blue")] {
+        block_on(core.insert(
+            "docs",
+            BTreeMap::from([
+                ("body".to_owned(), Value::Bytes(seal("x"))),
+                ("title".to_owned(), Value::String("t".to_owned())),
+                ("team".to_owned(), Value::String(team.to_owned())),
+            ]),
+            InsertOptions {
+                row_id: Some(doc()),
+                target: ExactWriteTarget::Branch(branch(byte)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    // A merge row for each branch's row (as Core records marks).
+    let (table_id, column_id) = (
+        block_on(core.table_identity("docs")).unwrap().unwrap().0,
+        block_on(core.column_identity("docs", "body"))
+            .unwrap()
+            .unwrap()
+            .0,
+    );
+    for (byte, at) in [(0x10, 1_i64), (0x20, 2)] {
+        block_on(core.insert(
+            MERGE_RESOLUTIONS,
+            BTreeMap::from([
+                ("tableId".to_owned(), Value::Uuid(table_id)),
+                (
+                    "branch".to_owned(),
+                    Value::Bytes(branch_key_for_test(&branch(byte))),
+                ),
+                ("rowId".to_owned(), Value::Uuid(doc().0)),
+                ("columnId".to_owned(), Value::Uuid(column_id)),
+                ("at".to_owned(), Value::I64(at)),
+                ("role".to_owned(), Value::String("mark".to_owned())),
+                ("inputs".to_owned(), Value::Bytes(vec![0; 16])),
+            ]),
+            InsertOptions::default(),
+        ))
+        .unwrap();
+    }
+    let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
+    let sees = |node: u8, team: &str| -> Vec<i64> {
+        block_on(core.set_identity_claims(author(node), claims(team)));
+        let mut ats: Vec<i64> =
+            block_on(core.all_for_identity(&query, ReadOpts::default(), author(node)))
+                .unwrap()
+                .into_iter()
+                .map(|row| match row.cell("at") {
+                    Some(Value::I64(at)) => at,
+                    other => panic!("at: {other:?}"),
+                })
+                .collect();
+        ats.sort_unstable();
+        ats
+    };
+    assert_eq!(sees(0x53, "red"), vec![1], "main's mark only");
+    assert_eq!(sees(0x54, "blue"), vec![2], "the draft's mark only");
+    assert!(sees(0x55, "green").is_empty());
+}
+
 // ---- rows ship with their target ----
 
 /// SPEC 8 §8.4: the target row ships with its marks and the derived origin
@@ -849,21 +962,144 @@ fn fetch_merge_inputs_answers_under_the_row_s_read_policy() {
 
 // ---- resume ----
 
-/// SPEC 8 §8.4, §8.11: a mark made while a reader was away counts as a
-/// change to its target row on resume: the row ships again with it.
+/// SPEC 8 §8.4, §8.11: a merge row written while a reader was away (here
+/// a resolution, which adds no version of its row) counts as a change to its
+/// target row when the reader resumes: the row ships again, with the
+/// resolution and its annotation now resolved. Resuming with nothing new
+/// ships the row nothing.
 #[test]
-fn a_mark_after_since_ships_its_row_on_resume() {
+fn a_merge_row_after_since_ships_its_row_on_resume() {
     let mut net = Net::new();
     let a = net.join(0x51, "red");
     let b = net.join(0x52, "red");
     let at = net.concurrent_edit(a, b);
-    // A fresh client resumes nothing; reconnecting the same one resumes.
-    let reader = net.join(0x53, "red");
+    let all = current_wire_features();
+    let reader = open(0x53, true);
+    block_on(reader.set_identity_claims(author(0x53), claims("red")));
+    let (_, _, link) = link_kept(&net.core, &reader, author(0x53), "red", (all, all));
+    let _sub = subscribe_doc(&reader);
+    let pump = |net: &Net| {
+        for _ in 0..12 {
+            block_on(reader.tick()).unwrap();
+            net.sync();
+        }
+        block_on(reader.tick()).unwrap();
+    };
+    pump(&net);
     assert_eq!(
-        merge_rows(&net.peers[reader].db, ReadTier::LocalOnly),
-        vec![("mark".to_owned(), at)]
+        reader
+            .received_origin_for_test("docs", doc(), MAIN, "body", at)
+            .unwrap(),
+        Some(CellOrigin::Pending(MAIN.to_vec(), at))
     );
-    let _ = at;
+    let (docs, _) = stored_docs(&net.core);
+    let merges = stored_table(&net.core, MERGE_RESOLUTIONS);
+    // Away and back with nothing new: the row is not shipped again.
+    assert!(reader.detach_connection(&link));
+    let (_, received, link) = link_kept(&net.core, &reader, author(0x53), "red", (all, all));
+    pump(&net);
+    assert!(shipped(&received, &docs).is_empty(), "resumed, unchanged");
+    // Away while the mark is resolved (inserted here as Core would accept
+    // one, step 6's rule aside).
+    assert!(reader.detach_connection(&link));
+    let query = net
+        .core
+        .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+        .unwrap();
+    let mark = block_on(net.core.all(&query, ReadOpts::default()))
+        .unwrap()
+        .into_iter()
+        .find(|row| row.cell("role") == Some(Value::String("mark".to_owned())))
+        .unwrap();
+    let mut cells: BTreeMap<String, Value> =
+        ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
+            .into_iter()
+            .map(|name| (name.to_owned(), mark.cell(name).unwrap()))
+            .collect();
+    cells.insert("role".to_owned(), Value::String("resolution".to_owned()));
+    cells.insert(
+        "kind".to_owned(),
+        Value::Nullable(Some(Box::new(Value::String("merged".to_owned())))),
+    );
+    cells.insert(
+        "value".to_owned(),
+        Value::Nullable(Some(Box::new(Value::Bytes(seal("merged"))))),
+    );
+    block_on(
+        net.core
+            .insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()),
+    )
+    .unwrap();
+    let (_, received, _link) = link_kept(&net.core, &reader, author(0x53), "red", (all, all));
+    pump(&net);
+    assert!(
+        shipped(&received, &docs).iter().any(|(_, seq)| *seq >= at),
+        "the target row ships again: {:#?}",
+        received.borrow()
+    );
+    assert!(
+        !shipped(&received, &merges).is_empty(),
+        "with the resolution"
+    );
+    let head = latest_seq(&net.core);
+    assert_eq!(
+        reader
+            .received_origin_for_test("docs", doc(), MAIN, "body", head)
+            .unwrap(),
+        Some(CellOrigin::Resolved(MAIN.to_vec(), at))
+    );
+    assert_eq!(
+        {
+            let mut rows = merge_rows(&reader, ReadTier::LocalOnly);
+            rows.sort();
+            rows
+        },
+        vec![("mark".to_owned(), at), ("resolution".to_owned(), at)]
+    );
+}
+
+/// A resolution reaches every live read holding its target row as it is
+/// written, though the row itself does not change.
+#[test]
+fn a_later_resolution_reaches_the_row_s_live_readers() {
+    let mut net = Net::new();
+    let a = net.join(0x51, "red");
+    let b = net.join(0x52, "red");
+    let reader = net.join(0x53, "red");
+    let outsider = net.join(0x54, "blue");
+    let at = net.concurrent_edit(a, b);
+    let query = net
+        .core
+        .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+        .unwrap();
+    let mark = block_on(net.core.all(&query, ReadOpts::default()))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let mut cells: BTreeMap<String, Value> =
+        ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
+            .into_iter()
+            .map(|name| (name.to_owned(), mark.cell(name).unwrap()))
+            .collect();
+    cells.insert("role".to_owned(), Value::String("resolution".to_owned()));
+    cells.insert(
+        "kind".to_owned(),
+        Value::Nullable(Some(Box::new(Value::String("unreadable".to_owned())))),
+    );
+    block_on(
+        net.core
+            .insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()),
+    )
+    .unwrap();
+    net.sync();
+    let mut rows = merge_rows(&net.peers[reader].db, ReadTier::LocalOnly);
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![("mark".to_owned(), at), ("resolution".to_owned(), at)]
+    );
+    assert!(merge_rows(&net.peers[outsider].db, ReadTier::LocalOnly).is_empty());
 }
 
 // ---- relays ----
