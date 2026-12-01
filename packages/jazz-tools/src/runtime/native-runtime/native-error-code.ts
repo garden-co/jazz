@@ -83,7 +83,13 @@ export type NativeCoreErrorReason =
   | "space-pending"
   // A commit that authors an encrypted text column over a link that did not
   // negotiate encrypted text merges (E2EE §5.7).
-  | "encrypted-text-merge-unsupported";
+  | "encrypted-text-merge-unsupported"
+  // Encrypted text merges (builds with `e2ee-text-merge`): the authority
+  // refused a resolution row (E2EE protocol R20).
+  | "no-such-pending"
+  | "already-resolved"
+  | "stale-inputs"
+  | "malformed";
 
 /** Every reason this build knows; a test checks it against the engine's `Reason::ALL`. */
 export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCoreErrorReason>([
@@ -103,6 +109,10 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "key-pending",
   "space-pending",
   "encrypted-text-merge-unsupported",
+  "no-such-pending",
+  "already-resolved",
+  "stale-inputs",
+  "malformed",
 ]);
 
 /** The core `Reason` a thrown value carries, or `undefined` when it has none this build knows. */

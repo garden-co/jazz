@@ -106,7 +106,7 @@ fn writers() -> PolicyExpr {
 
 /// The app, with `with_check` as `docs`' update `WITH CHECK` (the writers,
 /// by default).
-fn schema(with_check: Option<PolicyExpr>) -> JazzSchema {
+fn schema(using: PolicyExpr, with_check: Option<PolicyExpr>) -> JazzSchema {
     let docs = TableSchema {
         columns: RowDescriptor::new(vec![
             ColumnDescriptor::new("owner", ColumnType::Uuid),
@@ -121,7 +121,7 @@ fn schema(with_check: Option<PolicyExpr>) -> JazzSchema {
         policies: TablePolicies::new()
             .with_select(readers())
             .with_insert(PolicyExpr::True)
-            .with_update(Some(writers()), with_check.unwrap_or_else(writers))
+            .with_update(Some(using), with_check.unwrap_or_else(writers))
             .with_delete(PolicyExpr::True),
         branch_by: Vec::new(),
         history: Default::default(),
@@ -215,9 +215,13 @@ impl Net {
     }
 
     fn with(with_check: Option<PolicyExpr>) -> Self {
+        Self::with_policies(writers(), with_check)
+    }
+
+    fn with_policies(using: PolicyExpr, with_check: Option<PolicyExpr>) -> Self {
         let open = |node: u8, author: AuthorSubject| {
             block_on(Db::open(DbConfig::new(
-                schema(with_check.clone()),
+                schema(using.clone(), with_check.clone()),
                 DbIdentity {
                     node: NodeUuid::from_bytes([node; 16]),
                     author,
@@ -698,10 +702,104 @@ fn a_failing_with_check_refuses_the_resolution() {
     assert!(net.rows("resolution").is_empty());
 }
 
+/// Check 1 is "whoever may update the row may resolve" (P1): for each
+/// update policy and row state below, and each of alice, bob, carol and
+/// mallory, R20's check 1 passes exactly when that session's no-op update
+/// authoring `body` passes, made right after on the same state. Policies
+/// read the row's owner, coeditor and title and its update stamp; the
+/// state moves between rounds (the title locked, bob removed). A
+/// differential, so that check 1 cannot drift from the update check.
+#[test]
+fn check_one_agrees_with_a_no_op_update() {
+    let not_locked = || {
+        PolicyExpr::Not(Box::new(PolicyExpr::eq_literal(
+            "title",
+            jazz::tools::Value::Text("locked".to_owned()),
+        )))
+    };
+    let owner = || session_eq("owner", &["user"]);
+    let policies = [
+        (writers(), None),
+        (
+            writers(),
+            Some(PolicyExpr::and(vec![writers(), not_locked()])),
+        ),
+        (PolicyExpr::and(vec![writers(), not_locked()]), None),
+        (writers(), Some(session_eq("$updatedBy.account", &["user"]))),
+        (writers(), Some(PolicyExpr::True)),
+        (
+            PolicyExpr::or(vec![
+                owner(),
+                PolicyExpr::and(vec![session_eq("coeditor", &["user"]), not_locked()]),
+            ]),
+            None,
+        ),
+    ];
+    let states: [(&str, Option<&str>, u8); 4] = [
+        ("t", None, BOB),
+        ("locked", None, BOB),
+        ("t", Some("removed"), MALLORY),
+        ("locked", Some("removed"), MALLORY),
+    ];
+    let (mut compared, mut passed) = (0, 0);
+    for (case, (using, with_check)) in policies.into_iter().enumerate() {
+        let net = Net::with_policies(using, with_check);
+        let mark = net.concurrent_edits("alpha owner omega", "alpha omega coeditor");
+        let body = |net: &Net| {
+            let docs = net.core.prepare_query(&Query::from("docs")).unwrap();
+            block_on(net.core.all(&docs, ReadOpts::default())).unwrap()[0]
+                .cell("body")
+                .unwrap()
+        };
+        for (title, _, coeditor) in states {
+            block_on(net.core.update(
+                "docs",
+                row(),
+                BTreeMap::from([
+                    ("title".to_owned(), Value::String(title.to_owned())),
+                    ("coeditor".to_owned(), account(coeditor)),
+                ]),
+                UpdateOptions::default(),
+            ))
+            .unwrap();
+            for who in [ALICE, BOB, CAROL, MALLORY] {
+                let resolved = net.resolve_as(session(who), resolution(&mark, "x"));
+                let check_one = match &resolved {
+                    Ok(()) => true,
+                    Err(error) => !error.is_authorization_denied(),
+                };
+                let updated = block_on(net.core.update(
+                    "docs",
+                    row(),
+                    BTreeMap::from([("body".to_owned(), body(&net))]),
+                    UpdateOptions {
+                        identity: session(who),
+                        ..Default::default()
+                    },
+                ));
+                assert_eq!(
+                    check_one,
+                    updated.is_ok(),
+                    "policy {case}, title {title}, coeditor {coeditor:#x}, session {who:#x}: \
+                     resolution {resolved:?}, update {updated:?}"
+                );
+                compared += 1;
+                passed += usize::from(check_one);
+            }
+        }
+    }
+    assert_eq!(compared, 6 * 4 * 4);
+    assert!(
+        0 < passed && passed < compared,
+        "both outcomes occur: {passed}"
+    );
+}
+
 // ---- who writes what ----
 
 /// Marks and copies are Core's alone: alice's, the system's and a trusted
-/// write attributed to alice are refused. And no writer ever updates or
+/// write attributed to alice are refused at the authority, and alice's
+/// replica refuses hers before upload. And no writer ever updates or
 /// deletes a row of the table.
 #[test]
 fn only_core_writes_marks_and_copies_and_no_one_changes_a_row() {
@@ -720,6 +818,14 @@ fn only_core_writes_marks_and_copies_and_no_one_changes_a_row() {
         ] {
             assert_denied(net.resolve_as(who, cells.clone()));
         }
+    }
+    // A replica refuses one at once, without waiting for the authority.
+    for role in ["mark", "copy"] {
+        let cells = with(mark.cells.clone(), "role", Value::String(role.to_owned()));
+        let error =
+            block_on(net.clients[0].insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()))
+                .expect_err("a replica stages no mark or copy");
+        assert!(error.is_authorization_denied(), "{error:?}");
     }
     // The system is no resolver either (the backend holds no keys).
     assert_denied(net.resolve_as(WriteIdentity::default(), resolution(&mark, "x")));
@@ -818,6 +924,135 @@ fn the_authority_decides_uploaded_resolutions() {
         vec![Err(Some("already-resolved".to_owned()))]
     );
     assert_eq!(net.rows("resolution").len(), 1);
+}
+
+/// A resolution is its commit's only write (R20): a client that batches
+/// two resolutions, or bundles one with an update of the doc, has the
+/// commit refused `malformed`, whichever comes first, and nothing of it
+/// lands. Alone, the same resolution is accepted.
+///
+/// ```text
+///   alice ──[resolution(A), resolution(B)]──► core ──✗ malformed
+///   alice ──[update doc, resolution(A)]─────► core ──✗ malformed
+///   alice ──[resolution(A)]─────────────────► core ──✓
+/// ```
+#[test]
+fn a_resolution_is_its_commits_only_write() {
+    let net = Net::new();
+    let first = net.concurrent_edits("alpha one omega", "alpha omega two");
+    let second = net.concurrent_edits("alpha three omega", "alpha omega four");
+    let alice = &net.clients[0];
+    let update = || {
+        (
+            "docs",
+            BTreeMap::from([("title".to_owned(), Value::String("bundled".to_owned()))]),
+        )
+    };
+    let commit = |writes: Vec<Result<BTreeMap<String, Value>, ()>>| {
+        let before = fates(&net.received[0]).len();
+        let tx = block_on(alice.mergeable_tx()).unwrap();
+        for write in writes {
+            match write {
+                Ok(cells) => {
+                    block_on(tx.insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()))
+                        .unwrap();
+                }
+                Err(()) => {
+                    let (table, cells) = update();
+                    block_on(tx.update(table, row(), cells, UpdateOptions::default())).unwrap();
+                }
+            }
+        }
+        block_on(tx.commit()).unwrap();
+        net.sync(&[0, 1, 2]);
+        fates(&net.received[0])[before..].to_vec()
+    };
+    let malformed = vec![Err(Some("malformed".to_owned()))];
+    assert_eq!(
+        commit(vec![
+            Ok(resolution(&first, "a")),
+            Ok(resolution(&second, "b"))
+        ]),
+        malformed
+    );
+    assert_eq!(
+        commit(vec![
+            Ok(resolution(&first, "a")),
+            Ok(resolution(&first, "a"))
+        ]),
+        malformed
+    );
+    assert_eq!(
+        commit(vec![Err(()), Ok(resolution(&first, "a"))]),
+        malformed
+    );
+    assert_eq!(
+        commit(vec![Ok(resolution(&first, "a")), Err(())]),
+        malformed
+    );
+    assert!(net.rows("resolution").is_empty(), "nothing of them landed");
+    let docs = net.core.prepare_query(&Query::from("docs")).unwrap();
+    assert_eq!(
+        block_on(net.core.all(&docs, ReadOpts::default())).unwrap()[0].cell("title"),
+        Some(Value::String("t".to_owned())),
+        "nor did the bundled update"
+    );
+    assert_eq!(commit(vec![Ok(resolution(&first, "a"))]), vec![Ok(())]);
+    assert_eq!(net.rows("resolution").len(), 1);
+}
+
+/// Alice and Bob resolve overlapping marks concurrently, one commit per
+/// mark: every mark ends up resolved exactly once. The overlapping mark's
+/// later commit is refused `already-resolved` (which then names exactly
+/// that mark), and no other resolution is lost with it.
+///
+/// ```text
+///   alice ──A──► ──B──►            core: A ✓  B ✓ (alice's)
+///   bob   ──B──► ──C──►            core: B ✗ already-resolved  C ✓
+/// ```
+#[test]
+fn concurrent_resolvers_resolve_each_mark_exactly_once() {
+    let net = Net::new();
+    let marks = [
+        net.concurrent_edits("alpha one omega", "alpha omega two"),
+        net.concurrent_edits("alpha three omega", "alpha omega four"),
+        net.concurrent_edits("alpha five omega", "alpha omega six"),
+    ];
+    let before: Vec<usize> = (0..2).map(|i| fates(&net.received[i]).len()).collect();
+    // Both stage their commits offline, then sync together.
+    for (i, owned) in [(0, [0, 1]), (1, [1, 2])] {
+        for m in owned {
+            block_on(net.clients[i].insert(
+                MERGE_RESOLUTIONS,
+                resolution(&marks[m], &format!("by {i}")),
+                InsertOptions::default(),
+            ))
+            .unwrap();
+        }
+    }
+    net.sync(&[0, 1, 2]);
+    let outcomes: Vec<_> = (0..2)
+        .map(|i| fates(&net.received[i])[before[i]..].to_vec())
+        .collect();
+    let refused: Vec<_> = outcomes.iter().flatten().filter(|f| f.is_err()).collect();
+    assert_eq!(
+        refused,
+        vec![&Err(Some("already-resolved".to_owned()))],
+        "{outcomes:?}"
+    );
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 3, "{outcomes:?}");
+    for mark in &marks {
+        assert_eq!(
+            resolutions
+                .iter()
+                .filter(|r| r["at"] == mark.cells["at"])
+                .count(),
+            1,
+            "mark at {} resolved exactly once",
+            mark.at()
+        );
+    }
 }
 
 // ---- placement ----

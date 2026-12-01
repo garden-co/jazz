@@ -484,7 +484,9 @@ holds two kinds of row:
   and at most one copy row per copied head cell. Schemas declare no unique
   constraints, so the key holds by construction: only Core inserts a mark
   or a copy row, once per merged write or copy in its commit scope, and
-  R20 refuses a second resolution in the scope it inserts in. An index on
+  R20 refuses a second resolution of a mark (`already-resolved` from a
+  later commit; `malformed` from the same one, which holds only one
+  resolution). An index on
   `(tableId, rowId, columnId, at)` finds a cell's newest mark in one lookup,
   filtering `branch` among one cell's rows: a `bytes` column cannot order
   a composite index. A later version of the table may add an ordered digest
@@ -857,14 +859,21 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
      whether a mark or a resolution exists, just as a serializable write
      fails as denied rather than as a conflict (SPEC 3 §3.7) and a base
      cannot probe for another identity's commits (SPEC 4 `INV-HIST-20`);
-  2. the mark row `(tableId, branch, rowId, columnId, at)` exists
+  2. the resolution is its commit's only write: no other resolution and no
+     other write of any table (`malformed`). So a refusal concerns exactly
+     this mark, and a write bundled with it cannot sway check 1;
+  3. the mark row `(tableId, branch, rowId, columnId, at)` exists
      (`no-such-pending`);
-  3. no resolution of it exists yet (`already-resolved`);
-  4. `inputs` equals the mark's (`stale-inputs`);
-  5. `value` is present exactly when `kind` is `merged`, and is a framed cell
-     record (length and envelope framing only, §4.1; `malformed`).
+  4. no resolution of it exists yet (`already-resolved`);
+  5. `inputs` equals the mark's (`stale-inputs`);
+  6. `value` is present exactly when `kind` is `merged`, and is a framed cell
+     record (length and envelope framing only, §4.1), and the row names no
+     `base`, `held`, `sent` or `chain` (`malformed`).
 
-  The backend holds no keys and never inserts resolutions (§1.4).
+  The backend holds no keys and never inserts resolutions (§1.4), and nor
+  does any other writer but a session: an authority with no upstream that
+  hosts its own app refuses its own API's resolutions too. Its sessions
+  resolve its marks, and until one does, its readers derive them (§5.7).
 
 ### 1.5 App-file declarations
 
@@ -3106,7 +3115,8 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
   `merge-pending`.
 - `INV-E2EE-MERGE-4`: Core MUST accept a resolution only as the authority,
   only from a session that passes the target row's update policy for an
-  update authoring that column, only when the pending mark exists and has
+  update authoring that column, only as the only write of its commit,
+  only when the pending mark exists and has
   no resolution, its inputs digest matches, and its `value` is present
   exactly when `kind` is `merged` and is a framed cell record. Each mark
   resolves on its own, whatever the state of the cell's other marks. Core
@@ -3215,8 +3225,10 @@ effective value anyway, and a mark nobody resolves costs each reader one
 merge. Core never refuses or delays other writes because of it, and pushes
 no request to merge.
 
-A client resolves by inserting one resolution row per mark, in a commit of
-its own. Each mark resolves on its own: to compute its value the resolver
+A client resolves by inserting one resolution row per mark, each in a
+commit of its own that holds nothing else (R20): a refusal then concerns
+exactly that mark, so `already-resolved` never hides another mark's
+resolution. Each mark resolves on its own: to compute its value the resolver
 derives any earlier pending inputs locally, but it need not wait for them to
 be resolved. A mark whose inputs nobody can derive (a key nobody holds)
 stays pending, its cell reported `key-pending` or `key-unavailable` like any

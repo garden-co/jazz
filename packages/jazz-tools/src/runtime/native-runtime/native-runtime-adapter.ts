@@ -6738,6 +6738,12 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A write of an encrypted text column over a link without encrypted text
   // merges: refused by the authority, a write's fate.
   "encrypted-text-merge-unsupported": "write_rejected",
+  // A resolution's fate (E2EE protocol R20): only the runtime's own
+  // resolution commits carry them.
+  "no-such-pending": "write_rejected",
+  "already-resolved": "write_rejected",
+  "stale-inputs": "write_rejected",
+  malformed: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

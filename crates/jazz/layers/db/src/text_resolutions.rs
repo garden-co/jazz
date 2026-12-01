@@ -7,10 +7,11 @@
 //!
 //! ```text
 //!   1. may the session update the target row, authoring the column?  authorization-denied
-//!   2. is there a mark at (tableId, branch, rowId, columnId, at)?     no-such-pending
-//!   3. does it have no resolution yet?                                already-resolved
-//!   4. does `inputs` equal the mark's?                                stale-inputs
-//!   5. is the row framed right (`value` exactly for `merged`)?        malformed
+//!   2. is the resolution its commit's only write?                     malformed
+//!   3. is there a mark at (tableId, branch, rowId, columnId, at)?     no-such-pending
+//!   4. does it have no resolution yet?                                already-resolved
+//!   5. does `inputs` equal the mark's?                                stale-inputs
+//!   6. is the row framed right (`value` exactly for `merged`)?        malformed
 //! ```
 //!
 //! The update-policy check comes first, so a session that may not update
@@ -98,6 +99,21 @@ fn may_not_resolve() -> Error {
     ))
 }
 
+/// The refusal of a commit holding a resolution and any other write.
+fn not_alone() -> Error {
+    refused(
+        Reason::Malformed,
+        "a resolution is the only write of its commit",
+    )
+}
+
+/// The refusal of a mark or copy row from anyone but Core.
+fn core_alone(role: &str) -> Error {
+    denied(format_args!(
+        "a {role} row of `{MERGE_RESOLUTIONS_TABLE}` is written by Core alone"
+    ))
+}
+
 /// The value a cell holds: `None` for NULL or a cell not given.
 fn given(value: Option<&Value>) -> Option<&Value> {
     match value? {
@@ -122,6 +138,15 @@ fn merge_cell<'a>(
 }
 
 impl Store {
+    /// At the end of a unit: a resolution it holds is its only write.
+    pub(super) fn resolution_alone(&self) -> Result<(), Error> {
+        let (writes, resolution) = self.unit_shape.replace((0, false));
+        if resolution && writes > 1 {
+            return Err(not_alone());
+        }
+        Ok(())
+    }
+
     /// Whether an insert into `table` is R20's to admit, and how
     /// ([`MergeInsert`]). Run before the row is inserted, so the checks see
     /// the table as the insert finds it. `stamp` is how the insert stamps
@@ -144,16 +169,23 @@ impl Store {
         if self.core_merge_write.get() {
             return Ok(MergeInsert::Core);
         }
-        // Only the authority decides (E2EE §5.7, "Relays and shards").
-        if self.client().is_some() {
-            return Ok(MergeInsert::Staged);
-        }
         let merges = self.merge_table()?;
         let cell = |name: &str| merge_cell(&merges, cells, name);
         let role = match cell("role") {
             Some(Value::String(role)) => role.as_str(),
             _ => "",
         };
+        // Mark and copy rows are Core's alone: a replica refuses one at
+        // once, rather than show it to its own reads until the upload is
+        // refused.
+        if matches!(role, "mark" | "copy") && self.client().is_some() {
+            return Err(core_alone(role));
+        }
+        // Only the authority decides a resolution (E2EE §5.7, "Relays and
+        // shards"): a replica stages it like any write.
+        if self.client().is_some() {
+            return Ok(MergeInsert::Staged);
+        }
         // Mark and copy rows are Core's alone, and resolutions a session's:
         // the backend holds no keys (§1.4), and the authority's own API is
         // no resolver. Refused before anything is looked up.
@@ -164,9 +196,7 @@ impl Store {
             )));
         };
         if matches!(role, "mark" | "copy") {
-            return Err(denied(format_args!(
-                "a {role} row of `{MERGE_RESOLUTIONS_TABLE}` is written by Core alone"
-            )));
+            return Err(core_alone(role));
         }
         let key = match (
             cell("tableId"),
@@ -191,7 +221,17 @@ impl Store {
         {
             return Err(may_not_resolve());
         }
-        // 2.–4. The mark, its resolution and its inputs.
+        // 2. A resolution is its commit's only write: no batch, no other
+        // write. So a refusal of it is about exactly this mark, and a write
+        // bundled with it cannot sway its checks.
+        if self.deferred.borrow().is_some() {
+            let (writes, resolution) = self.unit_shape.get();
+            if writes > 1 || resolution {
+                return Err(not_alone());
+            }
+            self.unit_shape.set((writes, true));
+        }
+        // 3.–5. The mark, its resolution and its inputs.
         let Some(inputs) = self.mark_inputs(&key).await? else {
             return Err(refused(
                 Reason::NoSuchPending,
@@ -210,7 +250,7 @@ impl Store {
                 "the inputs digest is not the mark's",
             ));
         }
-        // 5. Framing.
+        // 6. Framing.
         if role != "resolution" {
             return Err(refused(Reason::Malformed, "`role` is not `resolution`"));
         }

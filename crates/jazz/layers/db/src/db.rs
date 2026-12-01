@@ -2293,6 +2293,7 @@ impl Db {
                 deciding: Cell::new(false),
                 origin_lookups: Cell::new(0),
                 core_merge_write: Cell::new(false),
+                unit_shape: Cell::new((0, false)),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -7898,6 +7899,7 @@ impl Store {
     /// Start a unit: write checks wait for [`Store::finish_checks`].
     pub(crate) fn defer_checks(&self) {
         *self.deferred.borrow_mut() = Some(Vec::new());
+        self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
     }
@@ -7936,6 +7938,7 @@ impl Store {
     /// Drop a unit's pending checks (it rolled back).
     pub(crate) fn abandon_checks(&self) {
         *self.deferred.borrow_mut() = None;
+        self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
     }
@@ -7963,6 +7966,8 @@ impl Store {
         grounded: Arc<GroundedRows>,
         inserted: Arc<InsertedRows>,
     ) -> Result<(), Error> {
+        // A resolution is its commit's only write (E2EE R20).
+        self.resolution_alone()?;
         let pending = self.deferred.borrow_mut().take().unwrap_or_default();
         let trusted = std::mem::take(&mut *self.trusted_rows.borrow_mut());
         let mut inserted = inserted;
@@ -11673,6 +11678,10 @@ struct Store {
     /// Whether Core is inserting its own mark or copy row, which no other
     /// writer may (E2EE R20, [`text_resolutions`]).
     pub(crate) core_merge_write: Cell<bool>,
+    /// The unit being applied, as R20 sees it: how many writes it made
+    /// (Core's own merge rows aside) and whether one was a resolution,
+    /// which must be the unit's only write ([`text_resolutions`]).
+    pub(crate) unit_shape: Cell<(u32, bool)>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
@@ -12720,6 +12729,10 @@ impl Store {
         retention: Option<&BTreeSet<String>>,
     ) -> Result<WriteHandle, Error> {
         let op = &prepared.op;
+        if self.deferred.borrow().is_some() && !self.core_merge_write.get() {
+            let (writes, resolution) = self.unit_shape.get();
+            self.unit_shape.set((writes + 1, resolution));
+        }
         let author = match who {
             Who::Session(author) | Who::Attributed(author) => author,
             Who::Local => self.stamp_author(),
