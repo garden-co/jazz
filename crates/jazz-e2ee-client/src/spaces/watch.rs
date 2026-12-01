@@ -506,6 +506,37 @@ impl E2eeClient {
         ordered
     }
 
+    /// The rest of each rotation of this device whose retry is due, as the
+    /// sync serves it: the space's acquisition, then its batches. A failure
+    /// counts as a failed attempt and is told, as in the sync.
+    async fn serve_due_rotations(&self, db: &Db) {
+        if !self.shared.keys.borrow().online {
+            return;
+        }
+        let now = self.shared.now();
+        let due: Vec<SpaceAddress> = self
+            .shared
+            .member_watch
+            .borrow()
+            .pending_deliveries
+            .iter()
+            .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
+            .map(|(space, _)| space.clone())
+            .collect();
+        for space in due {
+            let served = match self.acquire_full(db, &space).await {
+                Ok(_) => self.finish_rotation(db, &space).await.map(|_| ()),
+                Err(error) => {
+                    self.rotation_attempt_failed(&space);
+                    Err(error)
+                }
+            };
+            if let Err(error) = served {
+                self.tell_delivery_failed(&space, &error);
+            }
+        }
+    }
+
     /// Acquires the keys of every space of interest (see
     /// [`E2eeClient::watch_spaces`]) when something the device watches
     /// changed, or a space joined the watch: a delivery or a new version
@@ -532,33 +563,47 @@ impl E2eeClient {
         self.ensure_open()?;
         let mut interest = self.shared.published.borrow().pending_spaces();
         interest.extend(watch.uses.keys().cloned());
-        self.refresh_shared(db, watch, &interest).await?;
-        #[cfg(any(test, feature = "testing"))]
-        if std::mem::take(&mut self.shared.member_watch.borrow_mut().fail_next_sync) {
-            return Err(crate::StoreError::Failed("sync failed for the test".into()).into());
-        }
-        // Member rows this client wrote that have committed: their spaces
-        // are served now, in use or not (protocol §3.4).
-        let committed = self.committed_member_changes(db).await?;
-        // Each stays due until a pass over it succeeds with its root
-        // accepted: one that runs before the authority accepted the root
-        // (a member added in the space's creation) or that fails is tried
-        // again with a backoff, with no other trigger (protocol §3.4).
-        {
-            let mut watch = self.shared.member_watch.borrow_mut();
-            for space in &committed {
-                watch
-                    .member_passes
-                    .insert(space.clone(), Default::default());
+        let early = async {
+            self.refresh_shared(db, watch, &interest).await?;
+            #[cfg(any(test, feature = "testing"))]
+            if std::mem::take(&mut self.shared.member_watch.borrow_mut().fail_next_sync) {
+                return Err(crate::StoreError::Failed("sync failed for the test".into()).into());
             }
+            // Member rows this client wrote that have committed: their
+            // spaces are served now, in use or not (protocol §3.4).
+            let committed = self.committed_member_changes(db).await?;
+            // Each stays due until a pass over it succeeds with its root
+            // accepted: one that runs before the authority accepted the
+            // root (a member added in the space's creation) or that fails is
+            // tried again with a backoff, with no other trigger (§3.4).
+            {
+                let mut watch = self.shared.member_watch.borrow_mut();
+                for space in &committed {
+                    watch
+                        .member_passes
+                        .insert(space.clone(), Default::default());
+                }
+            }
+            // Member rows this client deleted: their spaces' passes run now,
+            // so a removal marks its space for rotation (protocol §3.5).
+            self.serve_removals(db).await?;
+            Ok::<_, ClientError>(committed)
         }
+        .await;
+        // A sync that fails before it serves anything still runs the rest
+        // of each rotation of this device whose retry is due: nothing else
+        // would, and a retry already due publishes no wake (protocol §3.5).
+        let committed = match early {
+            Ok(committed) => committed,
+            Err(error) => {
+                self.serve_due_rotations(db).await;
+                return Err(error);
+            }
+        };
         // The spaces this sync owes such a pass: those just changed (also
         // offline, where the pass fails and waits) and those due again.
         let mut member_passes = self.due_member_passes();
         member_passes.extend(committed.iter().cloned());
-        // Member rows this client deleted: their spaces' passes run now, so
-        // a removal marks its space for rotation (protocol §3.5).
-        self.serve_removals(db).await?;
         self.shared.notice_member_changes();
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
@@ -603,11 +648,15 @@ impl E2eeClient {
             let validated = self.ensure_open().and_then(|()| {
                 SpaceAddress::new(&space.scope_id, &space.identifier).map_err(ClientError::from)
             });
+            let mut acquisition_failed = false;
             let mut state = match validated {
-                Ok(address) => self
-                    .acquire_full(db, &address)
-                    .await
-                    .map(|acquired| acquired.state),
+                Ok(address) => match self.acquire_full(db, &address).await {
+                    Ok(acquired) => Ok(acquired.state),
+                    Err(error) => {
+                        acquisition_failed = true;
+                        Err(error)
+                    }
+                },
                 Err(error) => Err(error),
             };
             // A subscriber waiting for its key still watches the members' roots.
@@ -689,7 +738,9 @@ impl E2eeClient {
                             .member_passes
                             .remove(&space);
                     }
-                    Some(PassOutcome::Premature) | None => self.member_pass_failed(&space),
+                    Some(PassOutcome::Premature | PassOutcome::NotMember) | None => {
+                        self.member_pass_failed(&space)
+                    }
                 }
             } else if let Some(PassOutcome::Partial { lacking }) = passed {
                 // A pass over a space another member changed that stopped at
@@ -703,10 +754,34 @@ impl E2eeClient {
                     .capped_passes
                     .insert(space.clone(), lacking);
             }
-            if (pass || pending_deliveries.contains(&space))
+            // An acquisition that failed before a pass this sync owed the
+            // space (it was not served only for its rotation's retry) is a
+            // failed pass: the pass never ran.
+            let pass_failed =
+                (pass && passed.is_none()) || (acquisition_failed && !retry_only.contains(&space));
+            if (pass || pass_failed || pending_deliveries.contains(&space))
                 && let Err(error) = &state
             {
                 self.tell_delivery_failed(&space, error);
+            }
+            // A pass that failed is the background pass's to retry, with a
+            // back-off and no give-up: nothing else runs it again until the
+            // space changes, a reconnect or the next session. A space whose
+            // members this client changed keeps its own retry while it has
+            // one.
+            if pass_failed
+                && !self
+                    .shared
+                    .member_watch
+                    .borrow()
+                    .member_passes
+                    .contains_key(&space)
+            {
+                self.shared
+                    .member_watch
+                    .borrow_mut()
+                    .background_requests
+                    .insert(space.clone());
             }
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).

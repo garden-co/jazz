@@ -7052,6 +7052,56 @@ fn a_member_nobody_can_evaluate_does_not_fail_a_rotation_batch() {
     );
 }
 
+/// Alice rotates for 101 other members, so the rest of her rotation, one
+/// member, is due. Her next sync fails before it serves anything (here, a
+/// failed read of her local store); it still delivers that rest, since
+/// nothing else would run it and a retry already due wakes nothing.
+///
+/// ```text
+/// alice ──rotate: successor + 100──► authority     rest: 1 member, due
+/// alice ──sync ✗ early──► the rest's batch still runs ──1 delivery──► authority
+/// ```
+#[test]
+fn a_sync_that_fails_early_still_runs_a_due_rotation_rest() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    for seed in 1..=101 {
+        let member = device(&server, account(seed), MemoryStore::new(), seed);
+        member.activate(&server);
+        server_member(&server, &alice, space, &member.id());
+    }
+    pump(&server, &alice.db);
+    let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+    alice.sync_spaces(&server, &mut watch).unwrap();
+    let address = space_address(&alice, space);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 100);
+    let [left] =
+        <[String; 1]>::try_from(alice.client.rotation_rest_for_test(&address).unwrap()).unwrap();
+    let delivered = || {
+        all(
+            &server,
+            Query::from("__e2ee_space_deliveries").filter(eq(
+                col("recipientAccountId"),
+                lit(Value::Uuid(uuid::Uuid::parse_str(&left).unwrap())),
+            )),
+        )
+        .unwrap()
+        .len()
+    };
+    let before = delivered();
+
+    alice.client.fail_next_sync_for_test();
+    assert!(alice.sync_spaces(&server, &mut watch).is_err());
+    assert_eq!(delivered(), before + 1);
+    assert_eq!(
+        alice.client.pending_rotation_for_test(&address).unwrap(),
+        None
+    );
+}
+
 /// Contract: a pass after this client's change of a space's members that
 /// stops at its most batches goes on at once only while passes make net
 /// progress. When a server (or read) keeps showing the same members

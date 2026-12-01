@@ -1466,6 +1466,10 @@ async fn main_loop(this: Rc<Encryption>) {
     // the host is told, failures in a row and when. Every pass of the
     // session, the background pass included, waits for the watch.
     let mut watch_retry: Option<(u32, web_time::Instant)> = None;
+    // A sync of the watched spaces that failed: the host is asked to wake
+    // the loop again after a wait, failures in a row and when, since no
+    // other deadline may stand for the work it did not reach.
+    let mut sync_retry: Option<(u32, web_time::Instant)> = None;
     let mut approval: Option<(String, _)> = None;
     let mut noticed = false;
     let mut retry_challenge_at = None;
@@ -1773,6 +1777,13 @@ async fn main_loop(this: Rc<Encryption>) {
                 let covered = synced.is_ok();
                 if let Err(error) = synced {
                     *this.last_error.borrow_mut() = Some(describe(error));
+                    let failures = sync_retry.map_or(1, |(failures, _)| failures + 1);
+                    sync_retry = Some((
+                        failures,
+                        client.shared.now() + crate::spaces::retry_delay(failures),
+                    ));
+                } else {
+                    sync_retry = None;
                 }
                 loop {
                     let next = this.commands.borrow_mut().pop_front();
@@ -1799,11 +1810,21 @@ async fn main_loop(this: Rc<Encryption>) {
                     }
                     background_due = true;
                 }
-                // Spaces whose pass outside the watch (a reconnect pass, or
-                // one the app called) stopped at its most batches with
-                // members left join the background pass: due again at once
-                // while each such pass finds fewer lacking than the one
-                // before, else after a back-off (protocol §3.4).
+                // Spaces a failed attempt left unserved join the background
+                // pass, which retries each with a back-off and never gives up.
+                let requested = client.take_background_requests();
+                if !requested.is_empty() {
+                    let now = client.shared.now();
+                    let online = client.shared.keys.borrow().online;
+                    background
+                        .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                        .retry(requested, now, online);
+                }
+                // So do spaces whose pass outside the watch (a reconnect
+                // pass, or one the app called) stopped at its most batches
+                // with members left: due again at once while each such pass
+                // finds fewer lacking than the one before, else after a
+                // back-off (protocol §3.4).
                 for (space, lacking) in client.take_capped_passes(None) {
                     let now = client.shared.now();
                     let online = client.shared.keys.borrow().online;
@@ -1818,12 +1839,27 @@ async fn main_loop(this: Rc<Encryption>) {
                         .await
                     {
                         Ok(results) => {
+                            // A space whose pass failed joins the background
+                            // pass, which retries it with a back-off.
+                            let mut failed = Vec::new();
                             for (space, result) in results {
                                 if let (Err(error), Ok(address)) =
                                     (result, crate::spaces::protocol_address(&space))
                                 {
                                     client.tell_delivery_failed(&address, &error);
+                                    failed.push(crate::spaces::BackgroundSpace {
+                                        space: address,
+                                        held: true,
+                                        newer: false,
+                                    });
                                 }
+                            }
+                            if !failed.is_empty() {
+                                let now = client.shared.now();
+                                let online = client.shared.keys.borrow().online;
+                                background
+                                    .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                                    .retry(failed, now, online);
                             }
                         }
                         Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
@@ -1870,7 +1906,7 @@ async fn main_loop(this: Rc<Encryption>) {
                     &client,
                     [retry_at, retry_challenge_at, recheck_at],
                     background.as_ref(),
-                    [background_retry, watch_retry],
+                    [background_retry, watch_retry, sync_retry],
                 ));
                 // Reads first, but not forever: once the pass has made no
                 // progress for its wait, its next step gets its share and
@@ -1932,7 +1968,7 @@ async fn main_loop(this: Rc<Encryption>) {
                                     &client,
                                     [retry_at, retry_challenge_at, recheck_at],
                                     Some(queue),
-                                    [background_retry, watch_retry],
+                                    [background_retry, watch_retry, sync_retry],
                                 )
                                 .map_or(own, |at| at.min(own)),
                             ));
@@ -1953,7 +1989,17 @@ async fn main_loop(this: Rc<Encryption>) {
                         // stays queued: due again at once while each finds
                         // fewer members lacking than the one before, else
                         // counted as a failure, with its back-off.
-                        StepOutcome::Done(Ok(_)) => {
+                        // One whose pass read this account's member row at
+                        // the authority but no accepted root served
+                        // nothing: it stays queued, retried with the
+                        // back-off and never given up (protocol §3.4). It is
+                        // no failure to tell. One whose read showed no
+                        // member row of this account is done.
+                        StepOutcome::Done(Ok(false)) => {
+                            let online = client.shared.keys.borrow().online;
+                            queue.failed(step, client.shared.now(), online);
+                        }
+                        StepOutcome::Done(Ok(true)) => {
                             if let Some((_, lacking)) =
                                 client.take_capped_passes(Some(&step.space.space)).pop()
                             {
@@ -2011,7 +2057,7 @@ async fn main_loop(this: Rc<Encryption>) {
             &client,
             [retry_at, retry_challenge_at, recheck_at],
             background.as_ref(),
-            [background_retry, watch_retry],
+            [background_retry, watch_retry, sync_retry],
         ));
         drop(turn);
         // A wake from queueing work may have been consumed while this
@@ -2020,9 +2066,9 @@ async fn main_loop(this: Rc<Encryption>) {
         // over a space whose members this client changed that served only
         // part of it is due now too: its deadline above is now, which a
         // host whose clock has not moved since this drive began drops. So
-        // is any capped pass's work for the background pass left untaken in
-        // this turn (a reconnect pass's runs after the take): only the next
-        // turn queues it.
+        // is any capped or failed pass's work for the background pass left
+        // untaken in this turn (a reconnect pass's runs after the take):
+        // only the next turn queues it.
         let pass_owed = client.take_member_pass_wake();
         if this.reconnected.get()
             || this.first_online.get()
@@ -2042,13 +2088,13 @@ async fn main_loop(this: Rc<Encryption>) {
 /// The earliest time any pending work is due: the loop's own retries, a
 /// rotation's rest, a pass over a space whose members this client changed,
 /// a read in back-off, a background step's retry, or a
-/// retry of the background listing or of the key watch's opening. No kind
-/// of work hides another's.
+/// retry of the background listing, of the key watch's opening or of a
+/// failed sync. No kind of work hides another's.
 fn pending_deadline(
     client: &E2eeClient,
     loop_retries: [Option<web_time::Instant>; 3],
     background: Option<&BackgroundQueue>,
-    session_retries: [Option<(u32, web_time::Instant)>; 2],
+    session_retries: [Option<(u32, web_time::Instant)>; 3],
 ) -> Option<web_time::Instant> {
     let now = client.shared.now();
     loop_retries
@@ -2098,7 +2144,8 @@ const BACKGROUND_SHARE: Duration = Duration::from_secs(2);
 
 /// How a background step's run ended.
 enum StepOutcome {
-    Done(Result<usize, ClientError>),
+    /// It ran to its end: whether it served its space, or its error.
+    Done(Result<bool, ClientError>),
     /// Stopped for a read, the app's work or a connection notice: put back.
     Interrupted,
     TimedOut,
@@ -2191,6 +2238,38 @@ impl BackgroundQueue {
             step.waits_online = true;
         }
         self.steps.push_back(step);
+    }
+
+    /// Queues `spaces` that a failed attempt elsewhere left unserved, each
+    /// as a step that failed once: offline it waits for the connection,
+    /// online for its first retry time. A space already queued keeps its
+    /// step.
+    fn retry(
+        &mut self,
+        spaces: Vec<crate::spaces::BackgroundSpace>,
+        now: web_time::Instant,
+        online: bool,
+    ) {
+        for space in spaces {
+            if self
+                .steps
+                .iter()
+                .any(|step| step.space.space == space.space)
+            {
+                continue;
+            }
+            let step = BackgroundStep {
+                space,
+                tried: false,
+                failures: 0,
+                retry_at: None,
+                waits_online: false,
+                told: None,
+                ran: Duration::ZERO,
+                lacking: None,
+            };
+            self.failed(step, now, online);
+        }
     }
 
     /// Settles a step whose pass stopped at its most batches with members

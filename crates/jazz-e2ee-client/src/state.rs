@@ -771,6 +771,13 @@ pub(crate) struct MemberWatch {
     /// tried again after [`crate::spaces::retry_delay`]; one that wrote its
     /// most batches with members left is tried again at once.
     pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
+    /// Spaces whose members a failed attempt left unserved, for the
+    /// runtime's background pass, which retries each with a back-off and
+    /// never gives up (protocol §3.4): the rest of a rotation of this
+    /// device that gave up, a pass a sync ran that failed, and the passes
+    /// over a space whose members this client changed that gave up. The
+    /// runtime takes them at each turn.
+    pub background_requests: BTreeSet<SpaceAddress>,
     /// Spaces whose last pass outside the watch (a reconnect pass, a
     /// background step or a pass the app called), or watch-driven pass over
     /// a space whose members this client did not change, wrote its most

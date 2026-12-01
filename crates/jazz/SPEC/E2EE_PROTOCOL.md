@@ -2130,7 +2130,8 @@ applications and users never handle deliveries.
   it succeeds with its root accepted: a pass that ran before the authority
   accepted the root (a member added in the transaction that creates the
   space) or that failed is tried again after 2 s, doubling to 32 s, and
-  the sixth in a row leaves the space to the other moments; a pass that
+  the sixth in a row hands the space to the session's background pass,
+  which retries it with a back-off and never gives up; a pass that
   stopped at its most batches with members still to serve is not a
   failure, and the next runs at once, as long as each such pass finds
   fewer members lacking than the one before; one that finds as many (a
@@ -2170,12 +2171,17 @@ applications and users never handle deliveries.
   2 s, doubling to 32 s (told `delivery-failed` once per space and
   reason), and neither holds back the other spaces; a listing of the
   spaces that failed, and an opening of the key watch that failed (every
-  pass waits for the watch), are tried again the same way. A background
-  step, a reconnect pass or a pass
+  pass waits for the watch), are tried again the same way. A pass the
+  sync of watched spaces or the reconnect pass ran that failed joins the
+  background pass as a step that failed once, and so does a space whose
+  rotation's rest gave up (§3.5); a space whose members this client changed
+  keeps its own retry first. A background step, a reconnect pass or a pass
   the app called that stopped at its most batches with members still to
   serve keeps (or puts) its space in the background pass, due again at once
   while each such pass finds fewer members lacking than the one before;
-  one that finds as many counts as a failed step, with its wait. The runtime
+  one that finds as many counts as a failed step, with its wait. A sync that fails before it serves anything
+  still runs the rest of each rotation whose retry is due, and is itself
+  tried again after 2 s, doubling to 32 s. The runtime
   asks its host to wake it at the earliest time any of this work is due. The first connection of a session that
   started offline is not a reconnect: the steps waiting for it run. A
   connection that comes back after the session was online is a reconnect,
@@ -2280,9 +2286,12 @@ member's delivery may not open). This per-sender delivery is guaranteed
 only within the rotator's session: the runtime keeps the remaining members
 in memory, retries a failed batch after a wait and stores nothing. A member
 of a batch this client cannot evaluate, or whose key cannot be sealed to, is
-skipped and reported, never a reason to fail the batch. Members
-it does not reach (without a sealing key, the rotator went offline or
-restarted, or its retries ran out) receive `K'` from any holder through the
+skipped and reported, never a reason to fail the batch. When its retries run
+out, the space joins the session's background pass, whose step over it
+resumes the rest from what it reads, as at a restart, retrying with a
+back-off and never giving up. Members
+it does not reach (without a sealing key, or the rotator went offline or
+restarted) receive `K'` from any holder through the
 pass (§3.4), the first holder to commit winning. When the rotator's device
 starts again, its pass over a held space whose current version's successor
 that device signed also delivers `K'`, in the same batches, to every other
