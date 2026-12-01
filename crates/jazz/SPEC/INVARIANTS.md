@@ -24,6 +24,13 @@ human-maintained pointers and are not mechanically validated because the
 existing corpus intentionally permits abbreviated files, multi-symbol anchors,
 and planned implementations; test citations are the validated contract.
 
+## Areas outside the numbered chapters
+
+`INV-E2EE-MERGE-1` to `INV-E2EE-MERGE-6` (text merges on encrypted columns)
+are stated in [E2EE protocol](E2EE_PROTOCOL.md) §5.7, the first invariants of
+the E2EE companions. They are `target` until encrypted text columns are
+built.
+
 ## Reserved ids
 
 Some ids and ranges were allocated during drafting but are not cited by any
