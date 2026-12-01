@@ -1128,6 +1128,14 @@ h6 {
 .blog-post-header {
   max-width: 52rem;
 }
+.blog-post-hero {
+  display: block;
+  width: 100%;
+  aspect-ratio: 5 / 2;
+  object-fit: cover;
+  margin-block: var(--spacing-10);
+  border-radius: var(--radius-container);
+}
 .blog-post-layout {
   display: grid;
   gap: var(--spacing-12);
