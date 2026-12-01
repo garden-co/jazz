@@ -914,7 +914,10 @@ impl Store {
         if whole != *bounded {
             let lowest_link = knew.also.first().copied().unwrap_or(before);
             assert!(
-                bounded.is_none() && knew.floor == 0 && !missed(lowest_link),
+                bounded.is_none()
+                    && knew.floor == 0
+                    && lowest_link < before
+                    && !missed(lowest_link),
                 "the bounded merge decision for {table} row {row:?} at {before} differs from the whole-row read",
             );
         }
