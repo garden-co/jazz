@@ -135,6 +135,27 @@ Fixtures: `{"column_type":{"type":"Text"},"nullable":false}` and
 `{"column_type":{"element":{"type":"Enum","variants":["x"]},"type":"Array"},"nullable":false}`,
 asserted by the `jazz-e2ee-client` tests.
 
+### Merge-input refs, version 1
+
+A text merge's inputs ([protocol](E2EE_PROTOCOL.md) §5.7) are named by
+refs, stored in the mark row's `base`, `held` and `sent` columns of
+`__e2ee_merge_resolutions` (protocol §1.3). Encoding
+`jazz-e2ee-merge-ref-v1`, integers unsigned big-endian:
+
+| Field      | Encoding                                         |
+| ---------- | ------------------------------------------------ |
+| Kind       | One byte: `01` for `Sent`, `02` for `Effective`  |
+| Branch key | Four-byte byte length, then the branch key bytes |
+| Seq        | Eight bytes                                      |
+
+Any other kind byte, or trailing bytes, makes the ref malformed.
+
+The inputs digest is the first 16 bytes of
+`SHA-256(4a 45 32 4d 01 ‖ base ‖ held ‖ sent)`: the prefix `JE2M`, version
+1, then the three refs in that order, each in the encoding above. Byte
+fixtures for refs and digests are pinned when encrypted text columns are
+built.
+
 ## Built-in key wrapping, version 1
 
 Mechanism `jazz.wrap.xchacha20poly1305`, version 1, wraps exactly one 32-byte key under a

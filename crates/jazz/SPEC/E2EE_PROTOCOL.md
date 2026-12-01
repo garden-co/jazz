@@ -2716,7 +2716,7 @@ each row. It is withdrawn when the key is obtained, and live queries then
 receive the space's rows as additions. A `merge-pending` row is left out
 until its effective value is derived (§5.7), and is then returned (as an
 addition to live queries) and the report withdrawn; a one-shot read first
-tries to fetch the missing inputs within the resolution delay of §5.7
+makes one fetch of the missing inputs, bounded by its own timeout (§4.6),
 before it reports the row. A `stale-space` row is returned (it decrypted)
 and reported. A row whose space coordinate is not a string is
 reported against the space column as `invalid-ciphertext`. Any other error fails the read. Reports are
@@ -2797,9 +2797,10 @@ episode, with the same reset on its end: the subscription emits once the
 missing merge inputs arrive and the effective value is derived, or on expiry
 emits without the row, reports it `merge-pending` and keeps watching, and the
 row arrives as an addition once derived. A one-shot read does not wait for
-the episode: it tries to fetch the missing inputs within the resolution
-delay of §5.7, and otherwise leaves the row out and reports it
-`merge-pending`.
+the episode: it makes one fetch of the missing inputs (SPEC 8 §8.4),
+bounded by the read's own timeout, and otherwise leaves the row out and
+reports it `merge-pending`. The resolution delay of §5.7 is only the
+fallback resolver's back-off and bounds no read.
 
 While it waits, the subscription delivers nothing, but core keeps computing
 deltas against its own baseline. The subscription wrapper therefore keeps a
@@ -3124,7 +3125,8 @@ established:
 - a key is missing: `key-pending` (§4.2, §4.6);
 - an input fails to decrypt: "Unreadable inputs" below;
 - an input is not held yet: the replica fetches it (SPEC 8 §8.4). Until it
-  arrives the row is left out and reported `merge-pending` (§4.3, §4.6).
+  arrives the row is left out and reported `merge-pending` (§4.3, §4.6); a
+  one-shot read makes one fetch, bounded by its own timeout, and no more.
 
 **Resolving.** Only a local-first client that holds the keys needed and
 whose session may update the target row resolves, on two triggers only:
@@ -3166,8 +3168,12 @@ key binds it to its mark instead. On a refusal (§7):
 - `authorization-denied`: it stops; this client may not resolve.
 
 **The inputs digest.** A mark's refs never change: they are derived from
-immutable history. `inputs` is BLAKE3-128 over the canonical encoding of the
-three refs (pinned with byte fixtures when it is built). It makes Core and
+immutable history. `inputs` is SHA-256 over the canonical encoding of the
+three refs, truncated to its first 16 bytes; the mark's `base`, `held` and
+`sent` columns hold each ref in the same encoding
+([merge-input refs](E2EE_CRYPTO_FORMAT.md#merge-input-refs-version-1)).
+It is a digest of public metadata, not a cryptographic operation, so Core
+computes it while staying keyless. It makes Core and
 the resolver agree on which values were merged, so a replica bug or stale
 cache is refused before a value computed from the wrong inputs is stored.
 It holds refs only, never values.
@@ -3190,12 +3196,20 @@ never count, and leave the mark pending.
   `invalid-ciphertext`, until the next write of the column; later marks use
   it as an absent `held`.
 
-A **wrong resolution** (a resolver with write access stores something other
-than the merged value) cannot be detected by Core; it is no more powerful
-than an ordinary overwrite by the same session (§8). The value as sent stays
-in history and the resolution in the side table, so any key holder can
-recompute and report `merge-mismatch`. That check is off by default in apps
-and always on in tests and the simulator. A `merged` value that does not
+**The stored resolution wins.** A **wrong resolution** (a resolver with
+write access stores something other than the merged value) cannot be
+detected by Core, and it is not an ordinary overwrite: it changes the
+effective value of an earlier version without adding a version. The change
+keeps the merged write's `updated_by` and `updated_at`, appears in no
+conflict analysis, and is attributed only by the resolution row's
+`$createdBy`. Because it adds no version, it never causes a
+`SerializationConflict` (SPEC 3 §3.7), whether the resolution is honest or
+not. This is accepted: it needs an actively malicious client that already
+has write access to the row, and it can be audited afterwards. The value as
+sent stays in history and the inputs stay in the mark row, so any key
+holder can recompute the merge and report `merge-mismatch`. That check is
+optional in apps (off by default) and always on in tests and the
+simulator. A `merged` value that does not
 decrypt is reported `invalid-ciphertext`, and the reader derives from the
 inputs instead.
 
@@ -3977,11 +3991,16 @@ Limits:
   boundary above: the server can already ship a malicious front-end. The
   sealed strategy and `MERGE_FN` (§1.5) and the inputs digest catch
   accidental divergence, not a malicious server.
-- **A member with write access can store a wrong merge.** It is attributed
-  to that member (`$createdBy`) and is equivalent to an ordinary overwrite,
-  which the member can already make; key holders can recompute it and report
-  `merge-mismatch` (§5.7). A member without write access cannot resolve;
-  it derives merges for display only.
+- **A member with write access can store a wrong merge.** The stored
+  resolution wins (§5.7): it changes an earlier version's effective value
+  without a new version, so the change carries the merged write's
+  authorship, not the resolver's, is attributed only by the resolution row's
+  `$createdBy`, and invalidates no serializable read. It needs an actively
+  malicious client that already has write access, and can be audited: the
+  value as sent and the inputs stay stored, so key holders can recompute it
+  and report `merge-mismatch` (on in tests and the simulator, optional in
+  apps). A member without write access cannot resolve; it derives merges for
+  display only.
 - Local private records are protected only by the platform store; scripts on
   the same origin can read them.
 - Integrity of encrypted cells is not checked by the server: Jazz stores any
