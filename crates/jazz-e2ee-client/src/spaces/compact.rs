@@ -120,7 +120,9 @@ fn replaced_by(chain: &SpaceChain, account_id: &str) -> bool {
 
 /// Find the oldest occupied depth at this transaction's cut. Probe bounded
 /// sets on the space/epoch index, fetching only a row ID. A whole empty
-/// prefix needs no deliveries, member histories or key comparisons.
+/// prefix needs no deliveries, member histories or key comparisons. The
+/// first probe covers `width` versions, each later one twice as many, up
+/// to [`COMPACTION_BATCH`].
 async fn first_live_depth(
     db: &Db,
     tx: OpenTransactionId,
@@ -128,6 +130,7 @@ async fn first_live_depth(
     chain: &SpaceChain,
     mut start: usize,
     end: usize,
+    mut width: usize,
 ) -> Result<Option<usize>, ClientError> {
     let occupied = async |from: usize, to: usize| -> Result<bool, ClientError> {
         let epochs = chain.versions[from..to]
@@ -145,7 +148,6 @@ async fn first_live_depth(
             .rows
             .is_empty())
     };
-    let mut width = 1;
     while start < end {
         let mut stop = (start + width).min(end);
         if occupied(start, stop).await? {
@@ -231,7 +233,8 @@ impl E2eeClient {
         // Once the step completed for the current version, later passes in
         // this run skip it until the next rotation. What it could delete
         // only later (a recipient it skipped, an older delivery sent again)
-        // waits for that rotation, the next start, or an explicit `compact`.
+        // waits for that rotation's step, which also looks at every older
+        // version, the next start, or an explicit `compact`.
         let current = verified.last().epoch_id.clone();
         {
             let keys = self.shared.keys.borrow();
@@ -431,20 +434,31 @@ impl E2eeClient {
         let current = chain.current_depth()?;
         let first_depth = if target == Target::Replaced {
             // The author's step reads nothing more unless this account wrote
-            // the current successor and the replaced version has deliveries
-            // left: one indexed read once it is done.
+            // the current successor and a superseded version has deliveries
+            // left. The versions before the replaced one are usually empty:
+            // one row-ID probe per 100 of them finds a delivery that reached
+            // the server again after their step, or a recipient's that a
+            // step kept while it waited. Then one indexed read of the
+            // replaced version's deliveries.
             if !replaced_by(&chain, &own) {
                 return Ok(0);
             }
-            let replaced = &chain.versions[chain.current_depth()? - 1].epoch_id;
-            let query = epoch_deliveries_query(address, replaced, None)?;
-            let (found, _) = self.read_rows(db, tx, &skipped, query).await?;
-            if found.is_empty() {
-                return Ok(0);
+            if let Some(depth) =
+                first_live_depth(db, tx, address, &chain, 0, current - 1, COMPACTION_BATCH).await?
+            {
+                depth
+            } else {
+                let replaced = &chain.versions[current - 1].epoch_id;
+                let query = epoch_deliveries_query(address, replaced, None)?;
+                let (found, _) = self.read_rows(db, tx, &skipped, query).await?;
+                if found.is_empty() {
+                    return Ok(0);
+                }
+                read.insert(replaced.clone(), found);
+                current - 1
             }
-            read.insert(replaced.clone(), found);
-            current - 1
-        } else if let Some(depth) = first_live_depth(db, tx, address, &chain, 0, current).await? {
+        } else if let Some(depth) = first_live_depth(db, tx, address, &chain, 0, current, 1).await?
+        {
             depth
         } else {
             return Ok(0);
@@ -496,7 +510,7 @@ impl E2eeClient {
             let depth = if start == first_depth {
                 first_depth
             } else if let Some(depth) =
-                first_live_depth(db, tx, address, &chain, start, current).await?
+                first_live_depth(db, tx, address, &chain, start, current, 1).await?
             {
                 depth
             } else {

@@ -2440,13 +2440,17 @@ moments:
 
 - **after a delivery pass** (§3.4) over the space ends with nothing left to
   deliver, on a device of the account that wrote the current version's
-  successor, when that is an ordinary rotation. It compacts only the version
-  that successor replaced; once nothing of it is left, this adds one indexed
-  read of that version's deliveries to reading the chain and member rows. Authorship comes
-  from the chain, so nothing is tracked and an author that went offline
-  finishes on a later pass. Only one account acts, so members do not race. A
-  member still waiting for the new version keeps its older delivery until a
-  later pass finds it served;
+  successor, when that is an ordinary rotation. It compacts the version that
+  successor replaced and any older version with deliveries left; once
+  nothing is left, this adds to reading the chain and member rows one
+  row-ID probe per 100 older versions and one indexed read of the replaced
+  version's deliveries. Authorship comes from the chain, so an author that
+  went offline finishes on a later pass. Only one account acts, so members
+  do not race. Once the step has run to completion for a version, later
+  passes in the same run skip it until the next rotation. So a member still
+  waiting for the new version keeps its older delivery, and an older
+  delivery that reaches the server again after the step stays, until the
+  author's next rotation, its next start or an explicit `compact`;
 - **`db.encryption.keys.compact(space)`**, by any member, for the versions
   its keys let it check. It takes superseded versions oldest first, at most
   100 transactions per call, and returns `{deleted, complete}`; `complete` is

@@ -502,16 +502,14 @@ fn two_devices_compacting_at_once_delete_each_delivery_once() {
 }
 
 /// Contract: versions an author never compacted are cleared by `compact`.
-/// Alice rotates the space five times with no pass, so versions 0 to 5 keep
-/// every delivery. She rotates to version 6 and her pass removes version
-/// 5's, the version that rotation replaced; bob's `compact` then clears
-/// versions 0 to 4, oldest first, and a new device of carol still reads
-/// rows written under versions 0 and 3.
+/// Alice rotates the space five times with no pass and never returns, so
+/// versions 0 to 5 keep every delivery. Bob's `compact` clears versions 0
+/// to 4, oldest first, and a new device of carol still reads rows written
+/// under versions 0 and 3.
 ///
 /// ```text
 /// alice ──rotate ×5 (no pass)──► v0..v5 all kept
-/// alice ──rotate──► v6; pass ──delete v5──► server
-/// bob ──compact──► delete v0..v4 ──► only v6's deliveries live
+/// bob ──compact──► delete v0..v4 ──► only v5's deliveries live
 /// ```
 #[test]
 fn compact_clears_versions_an_author_left_behind() {
@@ -535,12 +533,6 @@ fn compact_clears_versions_an_author_left_behind() {
         let both = ids(&[&bob, &carol]);
         assert_eq!(live(&server, space), vec![both.clone(); 6]);
 
-        assert_eq!(alice.rotate(&server, space), 2);
-        assert_eq!(alice.pass(&server, space).unwrap(), 0);
-        let mut stranded = vec![both.clone(); 5];
-        stranded.extend([BTreeSet::new(), both.clone()]);
-        assert_eq!(live(&server, space), stranded);
-
         assert_eq!(
             bob.compact(&server, space).unwrap(),
             Compaction {
@@ -549,7 +541,7 @@ fn compact_clears_versions_an_author_left_behind() {
                 skipped: Default::default(),
             }
         );
-        let mut compacted = vec![BTreeSet::new(); 6];
+        let mut compacted = vec![BTreeSet::new(); 5];
         compacted.push(both);
         assert_eq!(live(&server, space), compacted);
         // Oldest first: each version's deliveries go in a transaction of
@@ -1964,6 +1956,75 @@ fn closing_the_client_between_compaction_transactions_stops_it() {
         assert!(
             versions[1..4].iter().all(|v| v.len() == 1),
             "a delete after the client closed: {versions:?}"
+        );
+    });
+}
+
+/// Contract: the author's step after a rotation also removes a superseded
+/// delivery of an older version than the one the rotation replaced. Bob's
+/// version-0 delivery arrives again, delayed, after Alice's step for
+/// version 1 completed: her later passes leave it, and her next rotation's
+/// step deletes it with the version-1 deliveries.
+///
+/// ```text
+/// v0 → bob; alice rotates (v1 → bob); pass ──delete v0→bob──► server
+/// a delayed copy of v0→bob reaches the server; alice's pass skips the step
+/// alice rotates (v2 → bob); pass ──delete v0→bob, v1→bob──► server
+/// ```
+#[test]
+fn the_next_rotations_step_removes_an_older_delivery_that_arrived_again() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let bob = active(&server, account(0xb0), 2);
+        let space = new_project(&server, &alice);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let first = all(
+            &server,
+            Query::from(SPACE_DELIVERIES).filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+        )
+        .unwrap();
+        assert_eq!(first.len(), 1);
+        let copy: BTreeMap<String, Value> = first[0]
+            .cells()
+            .filter(|(name, _)| {
+                [
+                    "scopeId",
+                    "identifier",
+                    "keyEpochId",
+                    "senderAccountId",
+                    "recipientAccountId",
+                    "recipientAccountEpochId",
+                    "envelope",
+                ]
+                .contains(name)
+            })
+            .map(|(name, value)| (name.to_owned(), value.cloned().unwrap()))
+            .collect();
+        assert_eq!(copy.len(), 7);
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(live(&server, space), [BTreeSet::new(), ids(&[&bob])]);
+
+        block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(live(&server, space), [ids(&[&bob]), ids(&[&bob])]);
+
+        assert_eq!(alice.rotate(&server, space), 1);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), BTreeSet::new(), ids(&[&bob])],
+            "the next rotation's step left the older delivery"
+        );
+        assert_eq!(
+            bob.bodies(&server, space),
+            BTreeSet::from([SECRET.to_owned()])
         );
     });
 }
