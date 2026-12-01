@@ -1,5 +1,7 @@
 # jazz-rn-ios
 
+## 2.0.0-beta.7
+
 ## 2.0.0-beta.6
 
 ### Patch Changes
