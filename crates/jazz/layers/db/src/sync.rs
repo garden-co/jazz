@@ -16378,6 +16378,20 @@ impl Db {
                         }
                     }
                     images.retain(|image| !is_own(image));
+                    // The bases ship with their merge rows and annotations,
+                    // as any image does (SPEC 8 §8.4).
+                    if inner.merges_on_link(self.session_features(index)) && !bases.is_empty() {
+                        let (extras, unknown) =
+                            inner.merge_extras(&bases, (&*policies, policy)).await?;
+                        for i in unknown {
+                            let base = &bases[i];
+                            inner
+                                .ask_annotated((base.table.clone(), base.id, base.key.clone()))
+                                .await?;
+                        }
+                        merges.extend(extras.merges);
+                        bases.extend(extras.images);
+                    }
                     for base in bases {
                         if !images.iter().any(|image| {
                             image.table == base.table

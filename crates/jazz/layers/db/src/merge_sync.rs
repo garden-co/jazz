@@ -445,13 +445,17 @@ impl Store {
     }
 
     /// The cell's newest mark or copy row at or before `image` on the
-    /// image's own branch, if the reader may read it.
+    /// image's own branch. It is admitted with the image, by the read that
+    /// admitted the image (through a branch view, the view's), not by R19
+    /// on its own key: a replica holding the image always holds the
+    /// evidence that the cell is marked (`INV-E2EE-MERGE-7`), or it would
+    /// read the value as sent as the effective one.
     async fn entry_row(
         &self,
         cell: (&str, RowUuid, &[u8]),
         column: &str,
         image: u64,
-        (policies, policy): Reader<'_>,
+        _reader: Reader<'_>,
         extras: &mut MergeExtras,
     ) -> Result<(), Error> {
         let (merges, filter, params) = self.merge_cell(cell, column).await?;
@@ -470,18 +474,7 @@ impl Store {
             .images_where(&merges.stored, false, &filter, &bound)
             .await?
         {
-            if readable_existing(
-                self,
-                policies,
-                &merges.stored,
-                RowUuid::from_bytes(row.id),
-                &row.key,
-                policy,
-            )
-            .await?
-            {
-                extras.push_image(row);
-            }
+            extras.push_image(row);
         }
         Ok(())
     }

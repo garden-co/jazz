@@ -69,6 +69,11 @@ fn schema(sealed: bool) -> JazzSchema {
 
 /// [`schema`], with `docs` branched by `branch_id` when `branched`.
 fn schema_with(sealed: bool, branched: bool) -> JazzSchema {
+    compile_schema(&schema_source(sealed, branched))
+}
+
+/// [`schema_with`]'s source.
+fn schema_source(sealed: bool, branched: bool) -> Schema {
     let body = if sealed {
         ColumnDescriptor::new("body", ColumnType::Bytea).merge_strategy(ColumnMergeStrategy::Text)
     } else {
@@ -109,7 +114,7 @@ fn schema_with(sealed: bool, branched: bool) -> JazzSchema {
         });
         schema.insert(TableName::from(MERGE_RESOLUTIONS), merges);
     }
-    compile_schema(&schema)
+    schema
 }
 
 fn claims(team: &str) -> BTreeMap<String, Value> {
@@ -1560,4 +1565,165 @@ fn evicting_the_target_evicts_its_merge_rows_though_another_read_names_them() {
         "and its mark with it"
     );
     drop(direct);
+}
+
+/// `INV-E2EE-MERGE-7` through a branch view: a reader who may read the
+/// draft but not main sees the doc, not yet copied into the draft, through
+/// the draft view over main. Its image (main's version, with a pending mark)
+/// ships with the cell's mark row, admitted with the image, so the reader
+/// can never take the value as sent as the effective one: with the
+/// annotation it is pending, and without it (a restart) it is `Unknown`,
+/// never unmarked.
+#[test]
+fn an_inherited_row_through_a_view_ships_with_its_mark() {
+    use jazz::db::{ExactWriteTarget, WriteTarget, branch_key_for_test};
+    use jazz::protocol::{BranchSelector, BranchViewBase};
+    let branch = |byte: u8| {
+        BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
+    };
+    let (main, draft) = (branch(0x10), branch(0x20));
+    // Readable by whoever's claim names the row's branch.
+    let schema = || {
+        let mut source = schema_source(true, true);
+        source.get_mut(&TableName::new("docs")).unwrap().policies =
+            read_and_allow_all_writes(session_eq("branch_id", &["claims", "branch"]));
+        compile_schema(&source)
+    };
+    let open_with = |node: u8, author: AuthorSubject| {
+        block_on(Db::open(DbConfig::new(
+            schema(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )))
+        .unwrap()
+    };
+    let branch_claims = |byte: u8| {
+        BTreeMap::from([(
+            jazz::query::provider_claim_key("branch"),
+            Value::Uuid(uuid::Uuid::from_bytes([byte; 16])),
+        )])
+    };
+    let core = open_with(0xc0, AuthorSubject::SYSTEM);
+    block_on(core.set_authority()).unwrap();
+    block_on(core.insert(
+        "docs",
+        BTreeMap::from([
+            ("body".to_owned(), Value::Bytes(seal("seed"))),
+            ("title".to_owned(), Value::String("t".to_owned())),
+            ("team".to_owned(), Value::String("red".to_owned())),
+        ]),
+        InsertOptions {
+            row_id: Some(doc()),
+            target: ExactWriteTarget::Branch(main.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let all = current_wire_features();
+    let join = |node: u8, claim: u8, view: ReadOpts| {
+        let db = open_with(node, author(node));
+        block_on(db.set_identity_claims(author(node), branch_claims(claim)));
+        let up = Rc::new(RefCell::new(VecDeque::new()));
+        let down = Rc::new(RefCell::new(VecDeque::new()));
+        let received: Log = Rc::default();
+        std::mem::forget(block_on(db.connect_upstream(Box::new(Pipe {
+            out: up.clone(),
+            inbound: down.clone(),
+            log: Rc::default(),
+            features: all,
+        }))));
+        core.accept_subscriber_with_claims(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+                log: Rc::clone(&received),
+                features: all,
+            }),
+            author(node),
+            Some(branch_claims(claim)),
+        )
+        .unwrap();
+        block_on(core.set_identity_claims(author(node), branch_claims(claim)));
+        let query = db
+            .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+            .unwrap();
+        let sub = block_on(db.subscribe(
+            &query,
+            ReadOpts {
+                tier: ReadTier::Remote,
+                ..view
+            },
+        ))
+        .unwrap();
+        std::mem::forget(sub);
+        (db, received)
+    };
+    let on_main = ReadOpts::default().branch_view(main.clone(), None);
+    let draft_view =
+        ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone())));
+    let (a, _) = join(0x51, 0x10, on_main.clone());
+    let (b, _) = join(0x52, 0x10, on_main);
+    let (reader, received) = join(0x53, 0x20, draft_view);
+    let peers = [&a, &b, &reader];
+    let pump = |only: &[&Db]| {
+        for _ in 0..12 {
+            for db in only {
+                block_on(db.tick()).unwrap();
+            }
+            block_on(core.tick()).unwrap();
+        }
+        for db in only {
+            block_on(db.tick()).unwrap();
+        }
+    };
+    pump(&peers);
+    let main_target = || WriteTarget::BranchView {
+        head: main.clone(),
+        base: None,
+    };
+    for (db, text) in [(&a, "from a"), (&b, "from b")] {
+        block_on(db.update(
+            "docs",
+            doc(),
+            BTreeMap::from([("body".to_owned(), Value::Bytes(seal(text)))]),
+            UpdateOptions {
+                target: main_target(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    pump(&[&a]);
+    pump(&[&b]);
+    pump(&peers);
+    let marks: Vec<u64> = merge_rows(&core, ReadTier::LocalOnly)
+        .into_iter()
+        .filter(|(role, _)| role == "mark")
+        .map(|(_, at)| at)
+        .collect();
+    let at = *marks.last().expect("b's write is marked");
+    let (docs, _) = stored_docs(&core);
+    let main_key = branch_key_for_test(&main);
+    // The reader sees the doc through the view: main's version at `at`.
+    let shipped_docs: Vec<u64> = shipped(&received, &docs)
+        .into_iter()
+        .map(|(_, seq)| seq)
+        .collect();
+    assert!(
+        shipped_docs.contains(&at),
+        "the reader reads it through the view: {shipped_docs:?}"
+    );
+    // Its cell is pending, and the reader holds the mark it rests on.
+    assert_eq!(
+        reader
+            .received_origin_for_test("docs", doc(), &main_key, "body", at)
+            .unwrap(),
+        Some(CellOrigin::Pending(main_key.clone(), at))
+    );
+    assert_eq!(
+        merge_rows(&reader, ReadTier::LocalOnly),
+        vec![("mark".to_owned(), at)]
+    );
 }
