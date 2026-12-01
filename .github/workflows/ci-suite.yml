@@ -386,6 +386,75 @@ jobs:
   # correctness jobs and stays red whenever any dependency fails or is cancelled.
   # test-storage-compat also runs the bounded differential oracle partition.
   # test-durable-object-limits runs the workspace under DO SQLite's limits.
+  # The jazz-text merge must give the same bytes on every platform (E2EE
+  # §5.7, "Determinism"). Linux runs jazz-text and its frozen corpus in
+  # test-rust-workspace; macOS and Windows run them here, only when the
+  # merge group changes the merge, its corpus or what runs them
+  # (text-merge-changes, dev/gates/text-merge-changed.mjs), so an unrelated
+  # group pays for no macOS or Windows runner. If the detection fails, they
+  # run: a skip passes test-rust only when the detection said "unchanged".
+  text-merge-changes:
+    if: inputs.scope == 'full'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      merge: ${{ steps.changes.outputs.merge }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run CI-equivalent text merge change detection partition
+        id: changes
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition text-merge-changes
+
+  test-text-merge-corpus-macos:
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: "false"
+          setup-node: "false"
+      - name: Run CI-equivalent text merge corpus partition (macOS)
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition text-merge-corpus-macos
+
+  test-text-merge-corpus-windows:
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: "false"
+          setup-node: "false"
+      - name: Run CI-equivalent text merge corpus partition (Windows)
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition text-merge-corpus-windows
+
   test-rust:
     if: always() && inputs.scope == 'full'
     needs:
@@ -398,6 +467,9 @@ jobs:
         test-kotlin,
         test-kotlin-android,
         test-kotlin-android-emulator,
+        text-merge-changes,
+        test-text-merge-corpus-macos,
+        test-text-merge-corpus-windows,
       ]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 2
@@ -414,6 +486,10 @@ jobs:
           KOTLIN_RESULT: ${{ needs.test-kotlin.result }}
           KOTLIN_ANDROID_RESULT: ${{ needs.test-kotlin-android.result }}
           KOTLIN_ANDROID_EMULATOR_RESULT: ${{ needs.test-kotlin-android-emulator.result }}
+          TEXT_MERGE_CHANGES_RESULT: ${{ needs.text-merge-changes.result }}
+          TEXT_MERGE_CHANGED: ${{ needs.text-merge-changes.outputs.merge }}
+          TEXT_MERGE_CORPUS_MACOS_RESULT: ${{ needs.test-text-merge-corpus-macos.result }}
+          TEXT_MERGE_CORPUS_WINDOWS_RESULT: ${{ needs.test-text-merge-corpus-windows.result }}
         run: |
           test "${WORKSPACE_RESULT}" = success
           test "${STORAGE_COMPAT_RESULT}" = success
@@ -423,6 +499,12 @@ jobs:
           test "${KOTLIN_RESULT}" = success
           test "${KOTLIN_ANDROID_RESULT}" = success
           test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success
+          # The corpus jobs pass, or skip only on a detected "unchanged".
+          for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do
+            test "${corpus}" = success || {
+              test "${corpus}" = skipped && test "${TEXT_MERGE_CHANGES_RESULT}" = success && test "${TEXT_MERGE_CHANGED}" = false
+            }
+          done
 
   # The Go bindings (packages/jazz-go over crates/jazz-ffi's C ABI) and
   # the StagePlan Go example, on Linux: see dev/gates/go-bindings.sh.

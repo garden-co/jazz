@@ -138,7 +138,13 @@ function assertCiSuiteUsesOnlySharedCorrectnessPartitions(model) {
         'test "${CRATES_PACKAGE_RESULT}" = success\n' +
         'test "${KOTLIN_RESULT}" = success\n' +
         'test "${KOTLIN_ANDROID_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success',
+        'test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success\n' +
+        '# The corpus jobs pass, or skip only on a detected "unchanged".\n' +
+        'for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do\n' +
+        '  test "${corpus}" = success || {\n' +
+        '    test "${corpus}" = skipped && test "${TEXT_MERGE_CHANGES_RESULT}" = success && test "${TEXT_MERGE_CHANGED}" = false\n' +
+        "  }\n" +
+        "done",
     ],
     "the Rust aggregate may check partition statuses, but must not add a correctness command",
   );

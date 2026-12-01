@@ -95,7 +95,17 @@ const benchmarkSmokeMode = (mode) => {
   assert.notEqual(endIndex, -1, `unterminated --${mode} benchmark smoke mode`);
   return benchmarkSmokeGate.slice(startIndex + start.length, endIndex);
 };
+// The text merge corpus must pass natively on each OS a client runs on, so
+// these two run on Blacksmith's macOS and Windows runners.
+const nonLinuxRunners = {
+  "test-text-merge-corpus-macos": "blacksmith-6vcpu-macos-15",
+  "test-text-merge-corpus-windows": "blacksmith-8vcpu-windows-2025",
+};
 const assertUsesBlacksmithRunner = (jobName, jobSource) => {
+  if (Object.hasOwn(nonLinuxRunners, jobName)) {
+    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}\n`));
+    return;
+  }
   const cpu = [
     "lint",
     "test-rust-workspace",
@@ -848,7 +858,7 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   assert.match(aggregate, /if: always\(\)/);
   assert.match(
     aggregate,
-    /needs:\s*\[\s*test-rust-workspace,\s*test-storage-compat,\s*test-durable-object-limits,\s*test-jazz-ffi-bindings,\s*test-crates-package,\s*test-kotlin,\s*test-kotlin-android,\s*test-kotlin-android-emulator,?\s*\]/,
+    /needs:\s*\[\s*test-rust-workspace,\s*test-storage-compat,\s*test-durable-object-limits,\s*test-jazz-ffi-bindings,\s*test-crates-package,\s*test-kotlin,\s*test-kotlin-android,\s*test-kotlin-android-emulator,\s*text-merge-changes,\s*test-text-merge-corpus-macos,\s*test-text-merge-corpus-windows,?\s*\]/,
   );
   assert.match(aggregate, /test "\$\{WORKSPACE_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{STORAGE_COMPAT_RESULT\}" = success/);
@@ -858,6 +868,19 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   assert.match(aggregate, /test "\$\{KOTLIN_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_EMULATOR_RESULT\}" = success/);
+  // The macOS and Windows text merge corpus jobs pass, or skip only when
+  // the change detection succeeded and said the merge is unchanged: a
+  // failed detection runs them, never skips them into a pass.
+  assert.match(
+    aggregate,
+    /test "\$\{corpus\}" = skipped && test "\$\{TEXT_MERGE_CHANGES_RESULT\}" = success && test "\$\{TEXT_MERGE_CHANGED\}" = false/,
+  );
+  for (const corpus of ["test-text-merge-corpus-macos", "test-text-merge-corpus-windows"])
+    assert.equal(
+      parse(workflowSuite).jobs[corpus].if,
+      "${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}",
+      `${corpus} runs unless the detection succeeded and said "unchanged"`,
+    );
   assert.throws(
     () => assert.match(localCi.replace("--exact --ignored", "--ignored"), /--exact --ignored/),
     /exact/,
@@ -2229,6 +2252,7 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     "test-kotlin",
     "test-kotlin-android",
     "test-kotlin-android-emulator",
+    "text-merge-changes",
   ])
     assert.equal(
       suite.jobs[name].if,
@@ -2257,8 +2281,11 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
       "test-rust",
       "test-rust-workspace",
       "test-storage-compat",
+      "test-text-merge-corpus-macos",
+      "test-text-merge-corpus-windows",
       "test-ts",
       "test-wasm-durable-object",
+      "text-merge-changes",
       "warm-native-builds",
     ],
     "a new suite job must declare which scope runs it",
