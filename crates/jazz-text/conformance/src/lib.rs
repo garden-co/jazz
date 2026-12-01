@@ -14,6 +14,40 @@
 use jazz_text::{MERGE_FN, MERGE_WORK_BUDGET, TextFormat};
 use serde::{Deserialize, Serialize};
 
+/// Each version's committed corpus, by SHA-256 of the file's bytes. Written
+/// once, when the version's corpus is introduced, and never changed: a merge
+/// change plus a regenerated corpus fails [`check_frozen`], not only review
+/// of the fixture diff.
+pub const FROZEN: &[(u32, &str)] = &[(
+    1,
+    "825f265266f58c4029421869d569edcaa9a25304c47df2a64a189d2113264e74",
+)];
+
+/// Whether `text` is version `merge_fn`'s committed corpus, byte for byte.
+pub fn check_frozen(merge_fn: u32, text: &str) -> Result<(), String> {
+    let pinned = FROZEN
+        .iter()
+        .find(|(version, _)| *version == merge_fn)
+        .ok_or_else(|| format!("merge_fn {merge_fn} has no pinned corpus hash"))?;
+    let digest = sha256_hex(text.as_bytes());
+    if digest != pinned.1 {
+        return Err(format!(
+            "text_merge_vectors_v{merge_fn}.json changed (sha256 {digest}, pinned {}): \
+             a version's corpus is frozen; a change to its results is a new MERGE_FN",
+            pinned.1
+        ));
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// The corpus file's `format` tag.
 pub const CORPUS_FORMAT: &str = "jazz-text-merge-vectors-v1";
 

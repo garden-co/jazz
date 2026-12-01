@@ -5,12 +5,19 @@ name: Text merge determinism
 # merge group that touches the merge: the frozen conformance corpus natively
 # on Linux, macOS and Windows, and two minutes of native-versus-WASM
 # differential fuzz. nightly-tests.yml fuzzes for an hour.
+#
+# Advisory, like swift-mirror.yml: landing requires only the full suite,
+# where the corpus, its pinned hash and jazz-ffi's corpus test gate through
+# test-rust-workspace on Linux. Read this workflow's macOS and Windows
+# results before landing a change to the merge.
 
 on:
   pull_request:
     paths: &paths
       - "crates/jazz-text/**"
       - "rust-toolchain.toml"
+      - ".gitattributes"
+      - ".github/actions/setup-build/**"
       - ".github/workflows/text-merge-determinism.yml"
   push:
     branches: ["merge-group/**"]
