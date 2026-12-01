@@ -182,7 +182,12 @@ wrote the column the write takes the fast path, and if one did, the held
 value and the writer's chain links lie in that same range, as does the
 base: the newest chain link that authored the column, or else the cell of
 the version the chain was built on. It never reads the row's whole
-history.
+history. The decision is defined over that range: from the version at or
+just below the chain's floor (or its lowest link, for a chain that ends
+at a link with no base, which saw nothing before it) up to the write. A
+version below a chain's lowest blind link is therefore not missed; merging
+over it could only have left the write as sent, since the value held is
+then the newest link's own.
 The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other
