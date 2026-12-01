@@ -9120,6 +9120,15 @@ impl Store {
             };
             let merged = match column.merge {
                 MergeStrategy::Lww => continue,
+                // An encrypted text column's stored `bytes` (SPEC 4
+                // `INV-HIST-24`): Core cannot read its values, so it never
+                // merges them. Until Core decides and records its merges
+                // (E2EE §5.7), its writes stand as sent, as an LWW column's do.
+                MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html
+                    if matches!(column.ty, ValueType::Bytes) =>
+                {
+                    continue;
+                }
                 MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html => {
                     match self
                         .text_merged(table, row, held, at, column, value)
@@ -11291,7 +11300,9 @@ fn check_direct_lens(source: &JazzSchema, target: &JazzSchema) -> Result<(), Err
                 "schema view changes references on {name} without an explicit lens"
             )));
         }
-        if source_table.merge_strategies != target_table.merge_strategies {
+        if source_table.merge_strategies != target_table.merge_strategies
+            || source_table.merge_fns != target_table.merge_fns
+        {
             return Err(schema_error(format!(
                 "schema view changes merge strategies on {name} without an explicit lens"
             )));

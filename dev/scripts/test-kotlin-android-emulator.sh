@@ -207,6 +207,7 @@ declare -A phase_rules=(
   [memory]="android.memory"
   [write]="persist.reopen.bearer persist.reopen.device"
   [offline]="offline.device-open offline.bearer-open"
+  [text-merge]="text-merge.corpus"
   [restart]="persist.killed-process sync.offline-write store.second-open store.reopen store.second-open.process store.killed-holder store.reopen-after-failed-open store.delete-reopen"
 )
 # A bearer user's open waits for the backend's sign-in (2.0.0-beta.0 and
@@ -214,7 +215,7 @@ declare -A phase_rules=(
 observe_only=" offline.bearer-open "
 results=()
 # Every phase runs, so one failure doesn't hide the next.
-for phase in memory write offline restart; do
+for phase in memory write offline restart text-merge; do
   # SIGKILLs the last phase's process, which `write` leaves with its apps open.
   timeout 30 "$adb" shell am force-stop "$package"
   timeout 30 "$adb" logcat -c

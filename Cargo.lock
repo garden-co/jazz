@@ -2828,6 +2828,7 @@ dependencies = [
  "jazz-e2ee-client",
  "jazz-native-transport",
  "jazz-server",
+ "jazz-text",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
@@ -3078,6 +3079,16 @@ version = "2.0.0-beta.7"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "jazz-text-conformance"
+version = "0.0.0"
+dependencies = [
+ "jazz-text",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -3582,6 +3582,7 @@ fn a_retyped_encrypted_column_names_both_types_as_the_file_writes_them() {
             default: None,
         },
         sealed_type: None,
+        merge: None,
     };
     let refusal = |from: &EncryptedColumn, to: &EncryptedColumn| {
         encryption::check_stored_column_type("messages.text", from, to, false).unwrap_err()
