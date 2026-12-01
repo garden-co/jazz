@@ -261,7 +261,8 @@ fn check_system_table_lenses(
         {
             continue;
         }
-        if source > target && target.is_some() {
+        // A target that drops `__e2ee_merge_resolutions` is a downgrade too.
+        if target.is_some() && !artifact::system_tables::keeps(source, target) {
             return Err(invalid(
                 "a migration cannot downgrade Jazz's system tables".into(),
             ));
@@ -353,19 +354,47 @@ fn check_deployment_keeps_system_tables(
         .iter()
         .map(|s| SchemaHash::compute(s).0)
         .collect();
-    let stored_version = stored_hashes.iter().filter_map(|hash| versions[hash]).max();
+    let stored_versions: Vec<FragmentVersion> = stored_hashes
+        .iter()
+        .filter_map(|hash| versions[hash])
+        .collect();
+    let stored_version = stored_versions.first();
+    let stored_merges = stored_versions.iter().any(|version| version.merges());
+    // A new version keeps `__e2ee_merge_resolutions` once a stored one has
+    // it, as it keeps the fragment.
+    for hash in submitted
+        .iter()
+        .filter(|hash| !stored_hashes.contains(&hash.0))
+    {
+        if stored_merges && versions[&hash.0].is_some_and(|version| !version.merges()) {
+            return Err(DeploymentError::InvalidSchema {
+                schema: *hash,
+                reason: format!(
+                    "a stored version has {} and this one lacks it: once a version carries \
+                     Jazz's system tables, every later version does",
+                    artifact::system_tables::MERGE_RESOLUTIONS
+                ),
+            });
+        }
+    }
     // The target may already exist in the catalogue, including on rollback.
-    if versions[&target.0].is_some() && versions.values().any(|v| v > &versions[&target.0]) {
+    // A version is older when the target does not reach it: an older
+    // fragment, or one without a merge table another version has.
+    if versions[&target.0].is_some()
+        && versions
+            .values()
+            .any(|v| v.is_some() && !artifact::system_tables::keeps(*v, versions[&target.0]))
+    {
         return Err(DeploymentError::InvalidSchema {
             schema: target,
             reason: "cannot roll back to an older version of Jazz's system tables".into(),
         });
     }
     for hash in submitted {
-        if stored_version.is_none()
-            || stored_hashes.contains(&hash.0)
-            || versions[&hash.0].is_some()
-        {
+        if stored_hashes.contains(&hash.0) {
+            continue;
+        }
+        if stored_version.is_none() || versions[&hash.0].is_some() {
             continue;
         }
         return Err(DeploymentError::InvalidSchema {
@@ -644,6 +673,11 @@ fn check_encryption(
             .get(&hash.0)
             .ok_or(DeploymentError::MissingSchema { schema: *hash })?;
         let has_fragment = fragments[&hash.0].is_some();
+        let follows_merges = follows.get(&hash.0).is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|source| fragments[source].is_some_and(FragmentVersion::merges))
+        });
         artifact::check_declared_version(
             schema,
             *hash,
@@ -651,6 +685,7 @@ fn check_encryption(
             encryption,
             has_fragment,
             follows.contains_key(&hash.0),
+            follows_merges,
             || {
                 if has_fragment {
                     "the schema has Jazz's system tables but declares no encryption".to_owned()

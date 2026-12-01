@@ -505,6 +505,9 @@ const IDENTITY: CellIdentity<'static> = CellIdentity {
 };
 const TEXT_TYPE: &[u8] = br#"{"column_type":{"type":"Text"},"nullable":false}"#;
 const BYTES_TYPE: &[u8] = br#"{"column_type":{"type":"Bytea"},"nullable":false}"#;
+/// An encrypted text column's sealed type (crypto format, cell type):
+/// markdown, merge-function version 1, optional.
+const MERGE_TEXT_TYPE: &[u8] = br#"{"column_type":{"type":"Text"},"merge":{"function":1,"strategy":"markdown"},"nullable":true}"#;
 
 fn frames(mut value: &[u8]) -> Vec<Vec<u8>> {
     let mut parts = Vec::new();
@@ -1014,4 +1017,15 @@ fn equality_values_of_json_and_arrays() {
     assert_eq!(token(&nested_texts, a), Err(Error::InvalidInput));
     assert!(token(&nested_texts, nested).is_ok());
     assert!(token(&texts, E::Null).is_ok());
+}
+
+/// The cell context of an encrypted text column binds its sealed type,
+/// `merge` key and all, as the last field: pinned bytes (protocol §1.5).
+#[test]
+fn an_encrypted_text_columns_cell_context() {
+    let context = records::cell_context(&IDENTITY, MERGE_TEXT_TYPE).unwrap();
+    let parts = frames(&context);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1], MERGE_TEXT_TYPE);
+    assert_eq!(to_hex(&context), "PIN");
 }

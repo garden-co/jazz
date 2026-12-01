@@ -1586,3 +1586,57 @@ fn an_unresolved_read_forgets_absence_whatever_cut_was_claimed() {
         Ok(MissingKey::Unresolved(_))
     ));
 }
+
+/// An encrypted text column's sealed type carries its merge strategy and
+/// merge-function version (crypto format, cell type), so a cell sealed
+/// under one strategy or version does not open under another, nor as a
+/// plain text column: a server that showed a client another strategy or
+/// version would make the read fail visibly rather than let replicas
+/// diverge (protocol §1.5).
+#[test]
+fn a_text_cell_opens_only_under_its_own_strategy_and_merge_function() {
+    const TEXT_V1: &[u8] =
+        br#"{"column_type":{"type":"Text"},"merge":{"function":1,"strategy":"text"},"nullable":false}"#;
+    let world = world(5);
+    let held = held_of(&world, ALICE, ROW);
+    let domain = shared(&world);
+    let address = space(ROW);
+    let target = row(&domain, &address, ROW_1);
+    let merging = |cell_type: &'static [u8]| EncryptedColumn {
+        cell_type,
+        equality: None,
+        ..notes()
+    };
+    let suite = world.shared.registry.select(&Default::default()).unwrap();
+    let sealed = seal_cells(
+        &suite,
+        &write_key(&held, &address),
+        &target,
+        &[CellInput {
+            column: merging(TEXT_V1),
+            value: b"hello",
+            equality: None,
+        }],
+        &mut TestRandom(SEED.fetch_add(1, Ordering::SeqCst)),
+    )
+    .unwrap();
+    let stored = &sealed.cells[0].stored;
+    let registry = &world.shared.registry;
+    let open = |cell_type: &'static [u8]| {
+        open_cell(registry, &held, &target, &merging(cell_type), stored).unwrap()
+    };
+    assert_eq!(value(open(TEXT_V1)), b"hello");
+    let invalid = Opened::Unreadable(DataError::InvalidCiphertext);
+    for other in [
+        &br#"{"column_type":{"type":"Text"},"merge":{"function":1,"strategy":"markdown"},"nullable":false}"#[..],
+        br#"{"column_type":{"type":"Text"},"merge":{"function":2,"strategy":"text"},"nullable":false}"#,
+        br#"{"column_type":{"type":"Text"},"nullable":false}"#,
+    ] {
+        assert_eq!(
+            open(other),
+            invalid,
+            "{}",
+            String::from_utf8_lossy(other)
+        );
+    }
+}

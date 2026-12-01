@@ -2196,6 +2196,7 @@ fn encrypted_app() -> (
                         default: Some(jazz::tools::public_schema::Value::Text(String::new())),
                     },
                     sealed_type: None,
+                    merge: None,
                 },
             )]),
             equality: Vec::new(),

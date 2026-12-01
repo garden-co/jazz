@@ -159,6 +159,10 @@ pub struct LegacyEnumCase {
     pub fields: Vec<ColumnDescriptor>,
 }
 
+/// The merge-function version a text-merging column that names none merges
+/// with (SPEC 4 §4.3).
+pub const DEFAULT_MERGE_FN: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ColumnMergeStrategy {
     Counter,
@@ -302,6 +306,11 @@ pub struct ColumnDescriptor {
     /// Optional per-column merge strategy. Absence means MRCA-relative LWW.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_strategy: Option<ColumnMergeStrategy>,
+    /// The merge-function version (`MERGE_FN`) a text-merging column merges
+    /// with (SPEC 4 §4.3). Absent means version 1. Only a text strategy
+    /// takes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_fn: Option<u32>,
 }
 
 impl ColumnDescriptor {
@@ -313,6 +322,7 @@ impl ColumnDescriptor {
             references: None,
             default: None,
             merge_strategy: None,
+            merge_fn: None,
         }
     }
 
@@ -341,7 +351,50 @@ impl ColumnDescriptor {
         self
     }
 
+    /// Set the merge-function version a text-merging column merges with.
+    pub fn merge_fn(mut self, version: u32) -> Self {
+        self.merge_fn = Some(version);
+        self
+    }
+
+    /// The merge-function version this column merges with: its own, or
+    /// version 1 for a text strategy that names none; `None` for a column
+    /// that does not text-merge.
+    pub fn effective_merge_fn(&self) -> Option<u32> {
+        self.merge_strategy
+            .is_some_and(ColumnMergeStrategy::is_text)
+            .then(|| self.merge_fn.unwrap_or(DEFAULT_MERGE_FN))
+    }
+
+    /// Whether this is the stored column of an encrypted text column: a
+    /// required `bytes` column with a text strategy (SPEC 4 `INV-HIST-24`,
+    /// E2EE §1.5). The schema alone cannot tell it is encrypted; the
+    /// deploy checks that against the encryption entries.
+    pub fn is_sealed_text(&self) -> bool {
+        !self.nullable
+            && matches!(self.column_type, ColumnType::Bytea)
+            && self
+                .merge_strategy
+                .is_some_and(ColumnMergeStrategy::is_text)
+    }
+
     pub fn validate_merge_strategy(&self) -> Result<(), String> {
+        if self.merge_fn.is_some()
+            && !self
+                .merge_strategy
+                .is_some_and(ColumnMergeStrategy::is_text)
+        {
+            return Err(format!(
+                "a merge-function version is only taken by a text merge strategy, got {}",
+                self.name_str()
+            ));
+        }
+        if self.merge_fn == Some(0) {
+            return Err(format!(
+                "merge-function versions start at 1, got 0 on {}",
+                self.name_str()
+            ));
+        }
         match self.merge_strategy {
             None => Ok(()),
             Some(ColumnMergeStrategy::Counter) => {
@@ -361,7 +414,12 @@ impl ColumnDescriptor {
                 | ColumnMergeStrategy::Markdown
                 | ColumnMergeStrategy::Html),
             ) => {
-                if !matches!(self.column_type, ColumnType::Text) {
+                // The one exception (SPEC 4 `INV-HIST-24`): the stored
+                // `bytes` column of an encrypted text column, behind the
+                // `e2ee-text-merge` gate. Core never merges its values.
+                if cfg!(feature = "e2ee-text-merge") && self.is_sealed_text() {
+                    Ok(())
+                } else if !matches!(self.column_type, ColumnType::Text) {
                     Err(format!(
                         "{strategy:?} merge strategy is only supported on TEXT columns, got {} ({:?})",
                         self.name_str(),

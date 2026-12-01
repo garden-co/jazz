@@ -1115,6 +1115,7 @@ fn convert_table(
     let mut references = BTreeMap::new();
     let mut columns = Vec::with_capacity(table.columns.columns.len());
     let mut merge_strategies = BTreeMap::new();
+    let mut merge_fns = BTreeMap::new();
     let mut column_names = BTreeSet::new();
     for column in &table.columns.columns {
         if column.name.as_str() == "id" {
@@ -1146,6 +1147,9 @@ fn convert_table(
             ));
         }
         let converted = convert_column(name, column)?;
+        column
+            .validate_merge_strategy()
+            .map_err(|message| column_err(name, column.name.as_str(), message))?;
         let strategy = column
             .merge_strategy
             .map(|strategy| convert_merge_strategy(name, column, strategy))
@@ -1164,6 +1168,9 @@ fn convert_table(
         }
         if let Some(strategy) = strategy {
             merge_strategies.insert(column.name.as_str().to_owned(), strategy);
+        }
+        if let Some(version) = column.merge_fn {
+            merge_fns.insert(column.name.as_str().to_owned(), version);
         }
         columns.push(converted);
     }
@@ -1236,6 +1243,7 @@ fn convert_table(
         }
     }
     converted.merge_strategies = merge_strategies;
+    converted.merge_fns = merge_fns;
     converted.history = table.history;
     if table.history == HistoryRetention::Latest {
         validate_latest_only(name, table)?;
@@ -1495,10 +1503,8 @@ fn convert_merge_strategy(
     column: &ColumnDescriptor,
     strategy: ColumnMergeStrategy,
 ) -> Result<MergeStrategy, SchemaConversionError> {
-    column
-        .validate_merge_strategy()
-        .map_err(|message| column_err(table, column.name.as_str(), message))?;
-
+    // `convert_table` has validated the column's strategy.
+    let _ = (table, column);
     match strategy {
         ColumnMergeStrategy::Counter => Ok(MergeStrategy::Counter),
         ColumnMergeStrategy::GSet => Ok(MergeStrategy::GSet),
