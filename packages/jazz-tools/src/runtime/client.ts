@@ -174,12 +174,13 @@ export interface Runtime {
    */
   endUnsentReads?(): void;
   /**
-   * @internal The Db handed over to a successor: resolves once the writes
-   * made so far are answered and their rows read into the successor, or
-   * that can't be had soon (an outage, a timeout). The successor's writes
-   * wait for it (see `ThinRuntime.writesHandedOff`).
+   * @internal The Db handed over to a successor: resolves once the writes it
+   * was given before (standalone writes, commits, streams) are answered and
+   * their rows read into the successor, or that can't be had soon (the link
+   * isn't connected, a timeout). The successor's writes wait for it (see
+   * `Db.writeAfterHandOff` and `ThinRuntime.writesHandedOff`).
    */
-  writesHandedOff?(): Promise<void>;
+  writesHandedOff?(): Promise<unknown>;
   /**
    * Wait until every write committed so far reaches `tier`. `throughOutage`
    * keeps the wait pending through outages until a terminal failure.

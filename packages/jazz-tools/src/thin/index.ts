@@ -102,6 +102,10 @@ export async function upgradeToLocalFirst(thin: Db, open: () => Promise<Db>): Pr
     await next.shutdown();
     throw error;
   }
+  // The writes made on `next`, by any path, wait for the thin Db's last ones
+  // to reach it, so an edit relative to the current value applies to the
+  // value they made. Taken before the thin Db starts shutting down.
+  if (runtime) next.writeAfterHandOff(runtime.schema, runtime.writesHandedOff());
   // The thin Db's last writes upload in the background, then it closes: with
   // the server down, waiting for them would hold the upgrade until it is
   // back. Shutting `next` down ends the wait, and the thin runtime closes.
@@ -116,10 +120,6 @@ export async function upgradeToLocalFirst(thin: Db, open: () => Promise<Db>): Pr
     .shutdown({ waitForSync: true })
     .catch(() => thin.shutdown())
     .catch(() => {});
-  // The writes made on `next` wait for the thin Db's last ones to reach it,
-  // so an edit relative to the current value applies to the value they made.
-  const handedOff = runtime?.writesHandedOff();
-  if (handedOff) next.holdWritesBehind(handedOff);
   return next;
 }
 
