@@ -244,6 +244,15 @@ In-process links (a worker and its tab, tests) carry `SyncMessage` values
 directly (`sync::duplex`); a byte link frames them with postcard
 (`WireTransportAdapter`).
 
+##### Encrypted text merges
+
+The frames and fields of encrypted text merges (E2EE §5.7; §8.3, §8.4) are
+behind a negotiated feature, `FEATURE_ENCRYPTED_TEXT_MERGE` (`1 << 17`). Both
+sides advertise it, and only a link that negotiated it carries them. A
+client whose app declares an encrypted text column refuses to open on a link
+without it, rather than silently reading or writing that column as
+last-writer-wins.
+
 #### 8.1.2 WebSocket admission prelude
 
 Before the binary carrier begins, a client sends exactly one UTF-8 JSON object
@@ -433,7 +442,12 @@ only if all of these hold:
    upsert into a branch may copy a parent branch's version, create stamp
    included, which the writer may hold otherwise.)
 2. No text merge changed a value the commit sent (SPEC 4 §4.3), and no op of
-   the commit moves the row between branches.
+   the commit moves the row between branches. A pending mark on an
+   encrypted text column (E2EE §5.7) is not such a change: the version
+   holds exactly the ciphertext the writer sent, so its digest is unchanged
+   and the row stays `as_written`. The writer learns of the mark from the
+   mark row, which ships with its settled rows (§8.4), and needs no
+   `ResendWhole`.
 3. The version is still the row's current one when fan-out ships the
    session's rows.
    The writer checks the inference on every such row: each carries the
@@ -635,6 +649,31 @@ load, a `Remote` opening, a relay's settles to its own sessions) waits for the
 current connection's `Settled`. A node with no upstream settles locally
 (`INV-SYNC-30`). A `Remote` read never reports rows the answer no longer lists
 (`INV-SYNC-48`); `LocalFirst` and `LocalOnly` reads keep them.
+
+**Encrypted text merges** (E2EE §5.7, on a link with
+`FEATURE_ENCRYPTED_TEXT_MERGE`):
+
+- **Marks and resolutions ship with their target row.** Whenever a row
+  ships with a cell whose origin has a mark, the server ships the cell's
+  mark and resolution rows of `__e2ee_merge_resolutions` in the same
+  message, installed atomically with the row (§8.4.2). The row's image
+  carries, per such cell, a transient annotation: the derived origin, its
+  mark and its refs. It is sync metadata only: never stored as history,
+  never part of the version digest. Rows with no marks carry nothing extra.
+  Later marks and resolutions arrive as ordinary row inserts with their own
+  stream positions, so `since` resumption (§8.11) needs nothing new.
+- **Merge inputs, eager for the writer.** A writer's fate's settled rows
+  include, for each of its new marks, the ciphertexts of the `Effective`
+  inputs it cannot hold (typically `held`, the version it missed) and,
+  recursively, the inputs and resolution rows of those that are pending
+  themselves, bounded by the cell's unresolved marks.
+- **Merge inputs, lazy for everyone else.** A replica that lacks an input
+  sends `FetchMergeInputs { table, branch, row, column, at }`. The server
+  answers with the referenced versions' cells and their mark and resolution
+  rows, recursively, under the same read policy as the row: a read of
+  history the replica could already ask for, scoped to what the merge needs.
+- History is never changed, so no image is ever replaced at the same seq,
+  and no same-seq replacement path is needed.
 
 #### 8.4.1 Raw rows and local derivation
 

@@ -123,6 +123,14 @@ and `{"element":<column type>,"type":"Array"}`. Strings are written as
 ECMAScript `JSON.stringify` writes them. A JSON schema keeps its values,
 objects with sorted keys and integers in decimal; a schema with any other
 number cannot be encrypted. Other column types cannot be encrypted.
+An encrypted text column ([protocol](E2EE_PROTOCOL.md) §1.5, §5.7) adds
+its merge strategy and merge-function version as a `merge` key, which no
+other column has, so every other cell type is unchanged:
+`{"column_type":<column type>,"merge":{"function":<MERGE_FN>,"strategy":"<strategy>"},"nullable":<true|false>}`,
+where `<strategy>` is `text`, `markdown` or `html` and `<MERGE_FN>` is the
+unsigned decimal version. A cell sealed under one strategy or version
+therefore does not open under another. Its byte fixtures are pinned when
+encrypted text columns are built.
 Fixtures: `{"column_type":{"type":"Text"},"nullable":false}` and
 `{"column_type":{"element":{"type":"Enum","variants":["x"]},"type":"Array"},"nullable":false}`,
 asserted by the `jazz-e2ee-client` tests.

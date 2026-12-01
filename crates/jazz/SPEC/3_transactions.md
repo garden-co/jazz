@@ -406,6 +406,17 @@ recorded reads against current global state:
   latest-only table, on a branch and through live and frozen views, for a
   plain and a text-merging column.
 
+  On an encrypted text-merging column a merge is recorded as a mark and
+  completed later by a client's **resolution** row (E2EE §5.7). Marks and
+  resolutions are rows of the system table `__e2ee_merge_resolutions`, not
+  versions of the row they name: a row read records a version, and neither
+  adds one. So a resolution accepted between a transaction's read and its
+  commit never causes a `SerializationConflict`, as a plaintext merged value
+  is fixed when Core accepts the write. Since serializable writes never
+  reach the merge, they never create marks either. A resolution travels in
+  a commit of its own and never joins an application transaction, so it
+  never adds to a transaction's write set.
+
 _Further invariants._ `INV-TX-19` — predicate validation is sensitive to
 `binding_id`/`binding_values` and uses the inline shape without requiring a prior
 shape registration on the authority.
