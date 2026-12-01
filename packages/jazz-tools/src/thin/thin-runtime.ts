@@ -296,6 +296,14 @@ const OUTAGE_REPORT_MS = 7_500;
 /** Committed writes kept for later waits on them. */
 const RETAINED_WRITES = 1024;
 
+/**
+ * How long the local-first successor's writes wait for this runtime's last
+ * writes to be answered and handed off ({@link ThinRuntime.writesHandedOff}):
+ * a hand-off read gives up after 5 s, and the write's own answer may take a
+ * moment before it.
+ */
+const HAND_OFF_WAIT_MS = 10_000;
+
 export class ThinRuntime implements Runtime {
   readonly schema: WasmSchema;
   private readonly schemaBytes: Uint8Array;
@@ -1611,6 +1619,36 @@ export class ThinRuntime implements Runtime {
     if (this.stopped) return;
     this.stopped = true;
     this.notifySyncStatus();
+  }
+
+  /**
+   * @internal Its Db handed over to a successor: resolves once every write
+   * made so far is answered, a committed one's rows read into the successor
+   * by {@link handOffWrittenRows}'s reader, so the successor's store holds
+   * them. Writes made on the successor wait for this: an edit relative to
+   * the current value (an `applyDiffs` splice) must apply to the value
+   * these writes made, not to the older one the successor read before.
+   * It also resolves at once while the link isn't connected (the writes then
+   * wait for the server, which the successor must not, nor hide its own
+   * writes meanwhile), when it stops being so, or after `timeoutMs`.
+   */
+  writesHandedOff(timeoutMs = HAND_OFF_WAIT_MS): Promise<void> {
+    const pending = [...this.writes.values()].filter((write) => !write.answered);
+    if (pending.length === 0) return Promise.resolve();
+    const stop = new AbortController();
+    const settled = Promise.all(pending.map((write) => write.done.catch(() => undefined)));
+    const given = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      stop.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+      // Answers come only over a connected link: a lost or failing one
+      // (reconnecting, an outage, stopped) won't answer soon.
+      const check = () => {
+        if (this.upstreamLinkStatus().state !== "connected") resolve();
+      };
+      check();
+      this.onSyncStatusChange(check, stop.signal);
+    });
+    return Promise.race([settled.then(() => undefined), given]).finally(() => stop.abort());
   }
 
   /** @internal Stop handing rows to `read` (its upgrade failed), unless another reader took over. */

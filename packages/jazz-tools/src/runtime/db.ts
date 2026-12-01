@@ -3447,6 +3447,15 @@ export class Db {
     return open;
   }
 
+  /**
+   * @internal Hold the writes made from now on until `settled` settles,
+   * behind those already held: those of the thin Db this one took over
+   * from, still being handed off (`upgradeToLocalFirst`, `adoptSuccessor`).
+   */
+  holdWritesBehind(settled: Promise<unknown>): void {
+    this.chainHeldWrites((this.heldWrites ?? Promise.resolve()).then(() => settled));
+  }
+
   /** Run `operation` after the writes held so far, and hold later ones behind it. */
   private afterHeldWrites<T>(operation: () => T | Promise<T>): Promise<T> {
     const ran = this.heldWrites!.then(operation);
@@ -5224,6 +5233,13 @@ export class Db {
     // where the transaction's rerun, whose start opens them, will queue.
     const held = this.heldWrites;
     if (held) next.chainHeldWrites((next.heldWrites ?? Promise.resolve()).then(() => held));
+    // This Db's last writes may not be in `next`'s store yet (still on their
+    // way to the server, or being read in): the writes made on `next` wait
+    // for them, so one relative to the current value (an `applyDiffs`
+    // splice, a keystroke) applies to the value they made. Run on the older
+    // value it fails, or lands in the wrong place.
+    const handedOff = own?.writesHandedOff?.();
+    if (handedOff) next.holdWritesBehind(handedOff);
     this.successor = next;
     for (const waiter of Array.from(this.successorWaiters)) waiter(next.current());
     this.successorWaiters.clear();

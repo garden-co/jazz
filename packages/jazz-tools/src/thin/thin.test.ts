@@ -21,6 +21,7 @@ const createAccountManager = (config: AccountManagerConfig) =>
   createAccountManagerWithMinter(config, mintLocalFirstTokenInJs);
 import { decodeThinResponse, isThinResponse } from "./wire.js";
 import { WebSocketCarrier } from "../runtime/native-runtime/websocket.js";
+import { holdConnections } from "../runtime/testing/hold-connections.js";
 import { PostcardReader } from "../runtime/native-runtime/native-codec.js";
 import { JazzClient } from "../runtime/client.js";
 import type { Session } from "../runtime/context.js";
@@ -264,6 +265,57 @@ describe("thin client", () => {
     expect((await local.all(app.notes, { tier: "local-first" })).map((row) => row.id)).toContain(
       written.id,
     );
+  }, 60_000);
+
+  it("applies a splice made on the upgraded Db to the text the thin Db's unanswered writes made", async () => {
+    // beta.7 release gate: keystrokes typed during the upgrade were lost.
+    // The thin Db's last ones were still on their way to the server, so the
+    // local-first store held a shorter text, and the next keystroke's
+    // splice, at the end of the text the user sees, was past its end.
+    const connections = holdConnections();
+    const server = await startServer();
+    const secret = formatAuthSecret(new Uint8Array(32).fill(9));
+    const thin = await thinDb(server, secret);
+    const config = await localAccountConfig(server.appId, server.url, secret);
+    const type = (db: Db, id: string, typed: string, key: string) =>
+      db.update(
+        app.notes,
+        id,
+        {},
+        {
+          applyDiffs: {
+            text: {
+              within: { from: 0, to: typed.length },
+              splices: [{ at: typed.length, delete: 0, insert: key }],
+            },
+          },
+        },
+      );
+    const { id } = await thin.insert(app.notes, { text: "", done: false }).wait({ tier: "global" });
+    const unsubscribe = thin.subscribe(app.notes, () => undefined);
+    await type(thin, id, "", "B").wait({ tier: "global" });
+    // Still on their way to the server when the Db upgrades.
+    connections.hold();
+    type(thin, id, "B", "r");
+    type(thin, id, "Br", "i");
+
+    const local = await upgradeToLocalFirst(thin, () => createLocalFirstDb(config));
+    opened.push(local);
+    let after;
+    try {
+      after = [type(local, id, "Bri", "d"), type(local, id, "Brid", "g")];
+    } finally {
+      connections.release();
+    }
+    // The thin Db is draining: its writes are waited on through `local`'s,
+    // which run after them.
+    for (const write of after) await write.wait({ tier: "global" });
+    unsubscribe();
+
+    expect((await local.all(app.notes)).map((row) => row.text)).toEqual(["Bridg"]);
+    expect((await local.all(app.notes, { tier: "remote" })).map((row) => row.text)).toEqual([
+      "Bridg",
+    ]);
   }, 60_000);
 
   it("upgrades with the server down while a thin write waits for its answer", async () => {
