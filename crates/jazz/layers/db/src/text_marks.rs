@@ -410,7 +410,7 @@ impl Store {
             ("kind".to_owned(), Value::Nullable(None)),
             ("value".to_owned(), Value::Nullable(None)),
         ]);
-        let prepared = self.prepare_write(
+        let mut prepared = self.prepare_write(
             self.owner(),
             StagedOp::Insert(
                 MERGE_RESOLUTIONS_TABLE.to_owned(),
@@ -421,8 +421,16 @@ impl Store {
                 },
             ),
         )?;
-        self.apply_as(&prepared, Who::Local, decided.at, None, retention)
-            .await?;
+        // A chain of large values is chunked like any large cell, never
+        // kept inline in the mark row.
+        let edits = self.chunk_large_cells(&mut prepared).await?;
+        self.derived.borrow_mut().extend(edits.derived);
+        self.pending_nodes.borrow_mut().extend(edits.pending_nodes);
+        let applied = self
+            .apply_as(&prepared, Who::Local, decided.at, None, retention)
+            .await;
+        self.clear_derived();
+        applied?;
         Ok(())
     }
 

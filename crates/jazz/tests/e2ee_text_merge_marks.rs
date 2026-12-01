@@ -151,6 +151,31 @@ impl Transport for Pipe {
     }
 }
 
+/// Link `client` to `server`, which serves it as `author`; what each end
+/// sent.
+fn link(server: &Db, client: &Db, author: AuthorSubject) -> (Log, Log) {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let (sent, received) = (Rc::default(), Rc::default());
+    let upstream = block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        log: Rc::clone(&sent),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+                log: Rc::clone(&received),
+            }),
+            author,
+        )
+        .unwrap();
+    std::mem::forget(upstream);
+    (sent, received)
+}
+
 fn branch(byte: u8) -> BranchSelector {
     BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
 }
@@ -268,26 +293,7 @@ impl Net {
     }
 
     fn connect(&self, client: &Db, author: AuthorSubject) -> (Log, Log) {
-        let up = Rc::new(RefCell::new(VecDeque::new()));
-        let down = Rc::new(RefCell::new(VecDeque::new()));
-        let (sent, received) = (Rc::default(), Rc::default());
-        let upstream = block_on(client.connect_upstream(Box::new(Pipe {
-            out: up.clone(),
-            inbound: down.clone(),
-            log: Rc::clone(&sent),
-        })));
-        self.core
-            .accept_subscriber(
-                Box::new(Pipe {
-                    out: down,
-                    inbound: up,
-                    log: Rc::clone(&received),
-                }),
-                author,
-            )
-            .unwrap();
-        std::mem::forget(upstream);
-        (sent, received)
+        link(&self.core, client, author)
     }
 
     /// A client that is not connected and holds nothing.
@@ -1025,6 +1031,142 @@ fn a_chain_ending_at_a_blind_link_takes_the_fast_path() {
             "the whole-row read would have merged here"
         );
     });
+}
+
+/// Only the authority decides: a session's merging write through a relay
+/// gets its mark in the authority's store, and none in the relay's (E2EE
+/// §5.7, "Relays and shards"), on a branch too.
+#[test]
+fn a_relay_records_no_mark() {
+    let net = Net::new(Body::Sealed, 1, "alpha omega");
+    let relay_author = AuthorSubject::for_test_bytes([0x70; 16]);
+    let relay = net.bare_client(0x70);
+    net.connect(&relay, relay_author.clone());
+    let tab = net.bare_client(0x71);
+    block_on(tab.set_non_durable_client());
+    link(&relay, &tab, relay_author);
+    let both = |tab: &Db| {
+        for _ in 0..12 {
+            block_on(tab.tick()).unwrap();
+            block_on(relay.tick()).unwrap();
+            block_on(net.core.tick()).unwrap();
+        }
+    };
+    let frozen = WriteTarget::BranchView {
+        head: draft(),
+        base: Some(BranchViewBase::Snapshot {
+            branch: main_branch(),
+            snapshot: block_on(net.core.capture_snapshot()).unwrap(),
+        }),
+    };
+    for target in [on_main(), frozen.clone()] {
+        let query = tab
+            .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(row().0))))
+            .unwrap();
+        // The frozen view needs the authority's state at its cut first.
+        both(&tab);
+        std::mem::forget(
+            block_on(tab.subscribe(
+                &query,
+                ReadOpts {
+                    tier: ReadTier::Remote,
+                    ..view_of(&target)
+                },
+            ))
+            .unwrap(),
+        );
+    }
+    both(&tab);
+    // The tab edits main and copies into the draft over the cut, each
+    // concurrently with the client.
+    block_on(tab.update(
+        "docs",
+        row(),
+        net.cells(Some("alpha omega tab"), None),
+        UpdateOptions {
+            target: on_main(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    net.write(0, on_main(), Some("alpha client omega"), None);
+    net.write(0, frozen.clone(), Some("alpha draft omega"), None);
+    net.sync(&[0]);
+    block_on(tab.update(
+        "docs",
+        row(),
+        net.cells(Some("alpha omega draft tab"), None),
+        UpdateOptions {
+            target: frozen,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    // The relay hears of the client's writes before the tab's arrive, so
+    // the tab's copy lands on the relay over the client's head version:
+    // where the authority decides a merge.
+    for _ in 0..6 {
+        block_on(relay.tick()).unwrap();
+        block_on(net.core.tick()).unwrap();
+    }
+    both(&tab);
+    assert_eq!(net.marks().len(), 2, "the authority marks both");
+    assert_eq!(
+        relay.merge_decisions_for_test(),
+        [],
+        "the relay decides nothing"
+    );
+    let held = block_on(
+        relay.all(
+            &relay
+                .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+                .unwrap(),
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(held.len(), 0, "the relay's store has no mark");
+}
+
+/// A large document written twice in one commit: the mark's chain is
+/// chunked like any large cell, never kept inline in the row.
+#[test]
+fn a_chain_of_large_values_is_chunked() {
+    let large = |seed: char| -> String { (0..40_000).map(|i| format!("{seed}{i} ")).collect() };
+    let (first, second) = (large('a'), large('b'));
+    let first = format!("{first}end");
+    let second = format!("{first} {second}");
+    let decided = equivalent(2, "start", |net| {
+        net.write_twice(0, &first, &second);
+        net.write(1, on_main(), Some("start here"), None);
+        net.sync(&[1]);
+        net.sync(&[0, 1]);
+    });
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0].chain, [Some(first.clone())]);
+    let net = Net::new(Body::Sealed, 2, "start");
+    net.write_twice(0, &first, &second);
+    net.write(1, on_main(), Some("start here"), None);
+    net.sync(&[1]);
+    net.sync(&[0, 1]);
+    let marks = block_on(
+        net.core.all(
+            &net.core
+                .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+                .unwrap(),
+            ReadOpts::default(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(marks.len(), 1);
+    let inline = net
+        .core
+        .stored_bytes_for_test(MERGE_RESOLUTIONS, marks[0].row_uuid(), "chain")
+        .unwrap();
+    assert!(inline < 1024, "the chain is stored inline: {inline} bytes");
 }
 
 /// Rows without marks cost one lookup and no history read to tell; a cell

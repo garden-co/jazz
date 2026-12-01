@@ -18292,7 +18292,13 @@ impl Db {
                     }
                     // Encrypted text cells whose merge decision said
                     // "merge" get their marks with the writes (E2EE §5.7).
-                    inner.insert_marks(seq, Some(retention)).await?;
+                    // Only the authority decides: a relay forwards and
+                    // never records marks.
+                    if relay {
+                        inner.forget_decisions();
+                    } else {
+                        inner.insert_marks(seq, Some(retention)).await?;
+                    }
                     inner.finish_checks(seq).await?;
                     if serializable {
                         inner

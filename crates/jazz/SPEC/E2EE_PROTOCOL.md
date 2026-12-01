@@ -3061,7 +3061,8 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
   the same merge decision, and pick the same base, held and sent inputs, as
   for the same write to a plaintext text column. It does this from metadata
   alone, and MUST NOT read, compare or transform the ciphertext beyond
-  storing and shipping it.
+  storing and shipping it, and hashing a mark's `chain` into its inputs
+  digest.
 - `INV-E2EE-MERGE-2`: When the decision is "merge", Core MUST accept the
   write at its seq like any other write, store it exactly as a write that
   took the fast path (no hidden as-sent row: the version already holds the
@@ -3195,7 +3196,8 @@ It is a digest of public metadata, not a cryptographic operation, so Core
 computes it while staying keyless. It makes Core and
 the resolver agree on which values were merged, so a replica bug or stale
 cache is refused before a value computed from the wrong inputs is stored.
-It holds refs only, never values.
+It holds refs, and for a mark with a chain the chain's ciphertexts as
+stored: a hash of ciphertext Core already stores, never of a plaintext.
 
 **Unreadable inputs.** Storage stays agnostic, so a buggy or keyless client
 can write bytes that do not decrypt, and any writer can encrypt a value that
