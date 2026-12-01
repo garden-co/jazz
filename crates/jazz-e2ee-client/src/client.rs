@@ -806,6 +806,14 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Lowers the bound of the member-change queue to `bound` (the queue of
+    /// member removals has none), so that a test passes it with a few rows.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn bound_member_queue_for_test(&self, bound: usize) {
+        self.shared.member_watch.borrow_mut().member_queue_bound = Some(bound);
+    }
+
     /// Makes each rotation's own batch deliver to at most `recipients`
     /// members, leaving the others to its rest, so that a test reaches a
     /// later batch with a few members.
@@ -813,6 +821,14 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn limit_rotation_first_batch_for_test(&self, recipients: usize) {
         self.shared.member_watch.borrow_mut().rotation_first_batch = Some(recipients);
+    }
+
+    /// Makes the next rotation run past its deadline after staging its
+    /// rows, before it publishes them, as a slow one would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn expire_next_rotation_for_test(&self) {
+        self.shared.member_watch.borrow_mut().expire_next_rotation = true;
     }
 
     /// Makes every delivery pass drop its writes instead of publishing

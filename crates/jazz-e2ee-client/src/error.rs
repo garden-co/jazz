@@ -54,6 +54,11 @@ pub enum ClientError {
     /// its keys for spaces cannot be acquired or made without it.
     #[error("the account is not verified on this device: verify it first")]
     NoAccount,
+    /// A rotation made before a write ran past the write's deadline before
+    /// it was published: nothing was written, and the space still needs
+    /// rotation. Unlike a space with no key to rotate, which is no failure.
+    #[error("the rotation ran past the write's deadline before it was published")]
+    RotationTimedOut,
     /// The store was wiped: nothing more is read or written through this
     /// runtime, so a late operation never recreates it (§6.4).
     #[error("the encryption runtime was closed")]

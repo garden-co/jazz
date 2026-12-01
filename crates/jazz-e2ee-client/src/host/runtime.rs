@@ -2488,6 +2488,7 @@ fn describe(error: ClientError) -> String {
         ClientError::Store(_) => "store",
         ClientError::Closed => "closed",
         ClientError::NoAccount => "no-account",
+        ClientError::RotationTimedOut => "rotation-timed-out",
         ClientError::Unsupported(_) => "unsupported",
         ClientError::Database(_) => "database",
         // The protocol's own code when it has one (`recovery-root-mismatch`,

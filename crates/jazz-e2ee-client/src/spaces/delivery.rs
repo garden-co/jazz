@@ -1174,7 +1174,8 @@ impl E2eeClient {
 
     /// One rotation transaction: the successor and the first batch. Its
     /// first-batch size and the accounts left for the batches that follow,
-    /// or `None` when an ordinary rotation found no key to rotate.
+    /// or `None` when an ordinary rotation found no key to rotate. Past
+    /// `deadline` before it publishes, [`ClientError::RotationTimedOut`].
     async fn rotate_step(
         &self,
         db: &Db,
@@ -1283,8 +1284,14 @@ impl E2eeClient {
         for delivery in &records.deliveries {
             self.stage(db, tx, delivery).await?;
         }
-        if deadline.is_some_and(|end| web_time::Instant::now() >= end) {
-            return Ok(None);
+        let past = deadline.is_some_and(|end| web_time::Instant::now() >= end);
+        #[cfg(any(test, feature = "testing"))]
+        let past =
+            past || std::mem::take(&mut self.shared.member_watch.borrow_mut().expire_next_rotation);
+        // Cut off by the write's deadline: a failure the write is told of,
+        // not the "no key to rotate" of `Ok(None)` (protocol §3.5).
+        if past {
+            return Err(ClientError::RotationTimedOut);
         }
         self.publish(db, tx).await?;
         Ok(Some((records.deliveries.len(), recipients.rest)))

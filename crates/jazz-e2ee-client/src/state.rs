@@ -774,9 +774,10 @@ pub(crate) struct MemberWatch {
     /// Spaces whose members a failed attempt left unserved, for the
     /// runtime's background pass, which retries each with a back-off and
     /// never gives up (protocol §3.4): the rest of a rotation of this
-    /// device that gave up, a pass a sync ran that failed, and the passes
-    /// over a space whose members this client changed that gave up. The
-    /// runtime takes them at each turn.
+    /// device that gave up, a pass a sync ran that failed, a failed pass
+    /// after a member removal this client wrote, and the passes over a
+    /// space whose members this client changed that gave up. The runtime
+    /// takes them at each turn.
     pub background_requests: BTreeSet<SpaceAddress>,
     /// Spaces whose last pass outside the watch (a reconnect pass, a
     /// background step or a pass the app called), or watch-driven pass over
@@ -816,10 +817,18 @@ pub(crate) struct MemberWatch {
     /// deliveries in each, in place of the release's bounds.
     #[cfg(any(test, feature = "testing"))]
     pub pass_limits: Option<(usize, usize)>,
+    /// Tests: the bound of the member-change queue, in place of
+    /// [`MAX_REPORTS`].
+    #[cfg(any(test, feature = "testing"))]
+    pub member_queue_bound: Option<usize>,
     /// Tests: the most recipients a rotation's own batch delivers to; the
     /// others are left to its rest, in order.
     #[cfg(any(test, feature = "testing"))]
     pub rotation_first_batch: Option<usize>,
+    /// Tests: the next rotation is past its deadline once it has staged
+    /// its rows, before it publishes them.
+    #[cfg(any(test, feature = "testing"))]
+    pub expire_next_rotation: bool,
     /// Tests: a pass's deliveries are dropped instead of published, as a
     /// server that hides them would make them look.
     #[cfg(any(test, feature = "testing"))]
@@ -998,6 +1007,16 @@ impl Shared {
             member_watch: Default::default(),
             written: Default::default(),
         }
+    }
+
+    /// The most entries the member-change queue keeps: [`MAX_REPORTS`], or
+    /// fewer in a test. The queue of member removals has no bound.
+    pub(crate) fn member_queue_bound(&self) -> usize {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(bound) = self.member_watch.borrow().member_queue_bound {
+            return bound;
+        }
+        MAX_REPORTS
     }
 
     pub(crate) fn recent_writes(&self) -> BTreeSet<SpaceAddress> {

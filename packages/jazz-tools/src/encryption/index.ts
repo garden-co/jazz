@@ -70,6 +70,8 @@ export class EncryptionError extends Error {
     | "device-account-secret-required"
     | "no-account"
     | "secret-format-mismatch"
+    /** A rotation before a write ran past the write's deadline before it was published. */
+    | "rotation-timed-out"
     | (string & Record<never, never>);
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";

@@ -4298,6 +4298,63 @@ fn a_refused_rotation_never_blocks_the_write() {
     });
 }
 
+/// Contract: a write never seals under a rotation's key before the
+/// authority accepts the rotation. Bob's rotation before his write is
+/// refused (he may not update the space row): his note is sealed under the
+/// last accepted version, the root's, and stays readable to the members,
+/// Bob and Alice. No content exists under a key that never entered the
+/// space's history (protocol §3.5).
+///
+/// ```text
+/// alice removes carol ──► bob: needs rotation
+/// bob ──write──► rotation refused ──► note under the root's version ──► alice and bob read it
+/// ```
+#[test]
+fn a_write_while_a_rotation_is_refused_seals_under_the_accepted_version() {
+    within(|| {
+        let (server, alice, bob, carol, space) = rotation_refusal_members();
+        alice.follow_notes(&server);
+        bob.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        deliver(&server, &alice, &[&bob, &carol], space);
+        pump(&server, &bob.db);
+        bob.acquire(&server, &space_address(&bob, space)).unwrap();
+        let root = all(&server, Query::from(SPACES)).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+
+        block_on(alice.db.delete(
+            MEMBERS,
+            member_row(&server, &carol.id()),
+            Default::default(),
+        ))
+        .unwrap();
+        pump(&server, &alice.db);
+        pump(&server, &bob.db);
+        deliver(&server, &bob, &[&alice], space);
+        assert!(
+            bob.client
+                .needs_rotation(&space_address(&bob, space))
+                .unwrap()
+        );
+        let note = write_note(&server, &bob, space, "from bob").unwrap();
+        pump(&server, &bob.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0, "refused");
+        assert_eq!(note_epoch(&server, &note), root);
+        pump(&server, &alice.db);
+        for reader in [&alice, &bob] {
+            let bodies: Vec<_> = read_notes(&server, reader, space)
+                .unwrap()
+                .iter()
+                .filter_map(|row| row.cell("body"))
+                .collect();
+            assert!(bodies.contains(&text("from bob")), "{bodies:?}");
+        }
+    });
+}
+
 /// Contract: a rotation that fails before a write is reported with its
 /// reason, and the write goes on under the current version as before
 /// (protocol §3.5): the app learns that a removed member may still read it.
@@ -7100,6 +7157,245 @@ fn a_sync_that_fails_early_still_runs_a_due_rotation_rest() {
         alice.client.pending_rotation_for_test(&address).unwrap(),
         None
     );
+}
+
+/// Alice and Bob share a space, delivered to Bob; Alice removes Bob, and her
+/// next pass is made to fail as a failed read of the space would. Returns
+/// Alice, the space, the root epoch and the reports she makes from then on.
+fn removal_whose_pass_fails(server: &Db) -> (Device, uuid::Uuid, Value, Rc<RefCell<Vec<Report>>>) {
+    let (alice, bob, space) = shared_space(server);
+    assert_eq!(deliver(server, &alice, &[&bob], space), 1);
+    let root = all(server, Query::from(SPACES)).unwrap()[0]
+        .cell("epochId")
+        .unwrap();
+    block_on(
+        alice
+            .db
+            .delete(MEMBERS, member_row(server, &bob.id()), Default::default()),
+    )
+    .unwrap();
+    pump(server, &alice.db);
+    let seen = reports_of(&alice);
+    alice.client.fail_passes_for_test(1);
+    (alice, space, root, seen)
+}
+
+/// Contract: a member removal marks its space for rotation whatever its
+/// pass's outcome, as a device removal does: when the pass that follows
+/// Alice's removal of Bob fails, the space is marked anyway, the failure is
+/// told (`delivery-failed`), and her next write rotates first, so the
+/// removal is followed by a rotation (protocol §3.5).
+///
+/// ```text
+/// alice removes bob ──write──► pass ✗ (told, marked) ──► rotate ──► note under K'
+/// ```
+#[test]
+fn a_failed_pass_after_a_removal_still_rotates_before_the_write() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, space, root, seen) = removal_whose_pass_fails(&server);
+        let at = space_address(&alice, space);
+        let note = write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert_ne!(note_epoch(&server, &note), root, "no rotation came first");
+        assert!(
+            seen.borrow().iter().any(|report| matches!(
+                report,
+                Report::DeliveryFailed { space, .. } if *space == at
+            )),
+            "{:?}",
+            seen.borrow()
+        );
+        assert_eq!(alice.client.pending_member_removals(), 0);
+    });
+}
+
+/// Alice's device on `store`, as `device` makes one.
+fn device_on(
+    server: &Db,
+    who: AuthorSubject,
+    store: Rc<dyn jazz_e2ee_client::PrivateStore>,
+    node: u8,
+) -> Device {
+    let settings = EncryptionSettings::default();
+    let client = open_account(store, who, settings.clone(), None);
+    let (db, link) = session(&client, server, who, &settings, node, None);
+    Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    }
+}
+
+/// Contract: a restart after a removal does not lose its rotation. Alice
+/// removes Bob and her runtime restarts before any pass: the queued
+/// removal and any mark lived only in memory. Her first write's check of
+/// the space fails (her store fails once), which marks the space for
+/// rotation all the same, and the write rotates first (protocol §3.5).
+///
+/// ```text
+/// alice removes bob    (restart)
+/// alice ──write──► check ✗ (marked) ──► rotate ──► note under K'
+/// ```
+#[test]
+fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = FaultyStore::default();
+        let alice = device_on(&server, account(0xa1), store.store(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let root = all(&server, Query::from(SPACES)).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device_on(&server, account(0xa1), store.store(), 3);
+        alice.activate(&server);
+        let checks = Rc::new(RefCell::new(0));
+        alice.client.on_report({
+            let checks = checks.clone();
+            let failing = store.failing.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                    failing.set(false);
+                }
+            }
+        });
+        store.failing.set(true);
+        let note = write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(*checks.borrow(), 1, "the check failed once");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert_ne!(note_epoch(&server, &note), root, "no rotation came first");
+    });
+}
+
+/// Contract: a rotation before a write that is cut off by the write's
+/// deadline, after staging its rows and before publishing them, is a
+/// failure the app is told of (`rotation-failed`, timed out), not "no key
+/// to rotate". The write goes on under the current version, as after any
+/// rotation that failed (protocol §3.5), and the space still needs
+/// rotation.
+///
+/// ```text
+/// alice removes bob ──write (deadline)──► rotation staged, deadline passes
+///   ──► rotation-failed (timed out); the write is granted the current key
+/// ```
+#[test]
+fn a_rotation_cut_off_by_its_deadline_is_a_timed_out_failure() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        let seen = reports_of(&alice);
+        let address = space_address(&alice, space);
+        alice.client.expire_next_rotation_for_test();
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(60);
+        let ready = drive(
+            &server,
+            &[&alice.db],
+            alice
+                .client
+                .prepare_host_write(&alice.db, &address, Some(deadline)),
+        )
+        .unwrap();
+        assert!(
+            ready,
+            "out of time, the write goes on under the current key"
+        );
+        let timed_out = ClientError::RotationTimedOut.to_string();
+        assert!(
+            seen.borrow().iter().any(|report| matches!(
+                report,
+                Report::RotationFailed { space, reason } if *space == address && *reason == timed_out
+            )),
+            "{:?}",
+            seen.borrow()
+        );
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: the queue of member removals this client wrote drops none of
+/// them, however many wait (here one more than the member queues' bound,
+/// lowered to 10 for the test): the first, Bob's, is still served, so the
+/// space is marked and Alice's next write rotates first.
+///
+/// ```text
+/// alice removes bob, then 10 other member rows ──► 11 queued
+/// alice ──write──► bob's removal served: rotate first, then the note
+/// ```
+#[test]
+fn no_member_removal_is_dropped_from_its_queue() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let bound = 10;
+        alice.client.bound_member_queue_for_test(bound);
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        let scope = block_on(alice.db.table_identity("projects"))
+            .unwrap()
+            .unwrap()
+            .0;
+        let elsewhere = uuid::Uuid::new_v4();
+        for _ in 0..bound {
+            let row = block_on(alice.db.insert(
+                MEMBERS,
+                BTreeMap::from([
+                    ("scopeId".to_owned(), Value::Uuid(scope)),
+                    ("identifier".to_owned(), Value::Uuid(elsewhere)),
+                    ("accountId".to_owned(), Value::Uuid(uuid::Uuid::new_v4())),
+                ]),
+                Default::default(),
+            ))
+            .unwrap();
+            block_on(alice.db.delete(MEMBERS, row.row_uuid(), Default::default())).unwrap();
+        }
+        assert_eq!(alice.client.pending_member_removals(), bound + 1);
+
+        write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(
+            !alice
+                .client
+                .needs_rotation(&space_address(&alice, space))
+                .unwrap()
+        );
+    });
 }
 
 /// Contract: a pass after this client's change of a space's members that

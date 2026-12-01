@@ -2806,6 +2806,54 @@ fn a_failed_sync_publishes_its_retry_deadline() {
         session.close();
     });
 }
+
+/// Contract: a member removal whose pass fails, served by the runtime's own
+/// sync, marks its space anyway, is told `delivery-failed`, and joins the
+/// background pass, which runs the pass again: nothing waits for a later
+/// write to find it.
+///
+/// ```text
+/// alice removes bob ──sync: pass ✗──► marked, told ──► background step over the space
+/// ```
+#[test]
+fn a_failed_pass_after_a_removal_is_marked_told_and_retried_in_the_session() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let session = alice.open(&server);
+        let heard = observe_reports(&session.client);
+        let address = session.address(spaces[0]);
+        session.work();
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_passes_for_test(1);
+        block_on(session.db.delete(
+            MEMBERS,
+            member_row(&server, spaces[0], &bob.id()),
+            Default::default(),
+        ))
+        .unwrap();
+        pump(&server, &session.db);
+        session.drive_until(&server, |work| {
+            work.iter().any(|entry| *entry == ("pass", address.clone()))
+        });
+        session.turn(&server, 50);
+        assert!(session.client.needs_rotation(&address).unwrap());
+        assert_eq!(session.client.pending_member_removals(), 0);
+        assert_eq!(delivery_failures(&heard, &address).len(), 1);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.drive_until(&server, |work| {
+            work.iter()
+                .any(|entry| *entry == ("background", address.clone()))
+        });
+        session.close();
+    });
+}
+
 /// Runs `session` as an idle host does until `done`: it serves its network
 /// traffic as it arrives, and runs the runtime only at a wake, or when the
 /// last deadline it was told comes due; a deadline already due when told
@@ -3405,6 +3453,92 @@ fn an_idle_host_is_woken_to_retry_a_failed_member_pass() {
         }
         let waited = clock.get();
         assert!(waited >= std::time::Duration::from_secs(2), "{waited:?}");
+        session.close();
+    });
+}
+
+/// Contract: the rest of a fresh rotation needs no unrelated wake. The app
+/// rotates a space with 101 other members through the runtime's own call;
+/// a host that ticks only when the runtime asks (a wake, or a deadline that
+/// comes due) still sees the member left for the rest served, with nothing
+/// else happening.
+///
+/// ```text
+/// app ──keysRotate (101 members)──► successor + 100 deliveries
+/// host ticks only on the runtime's wakes ──► rest: 1 delivery
+/// ```
+#[test]
+fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let mut members = vec![alice.id()];
+        for seed in 1..=101 {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            members.push(account_id(who));
+        }
+        let session = alice.open(&server);
+        let space = session.space_of(&server, &members);
+        session.settle(&server);
+        let address = session.address(space);
+
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        // The app's call, as a host makes it: driven to its end, then one
+        // drive of the runtime.
+        let mut call = session.runtime.call_driven(
+            "keysRotate".into(),
+            serde_json::json!({ "table": "projects", "id": space.to_string() }),
+        );
+        let delivered = drive(&server, &[&session.db], async {
+            loop {
+                if let std::task::Poll::Ready(result) = futures::poll!(call.as_mut()) {
+                    break result;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        assert_eq!(delivered["delivered"], 100);
+        let [left] =
+            <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
+                .unwrap();
+
+        // A host that ticks only when asked.
+        let mut ticks = 0;
+        while !session
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+        {
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "the rest was not served");
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            block_on(session.db.tick()).unwrap();
+            session.runtime.drive();
+        }
+        assert_eq!(deliveries_to(&server, space, &left), 2);
         session.close();
     });
 }

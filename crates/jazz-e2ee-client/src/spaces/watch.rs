@@ -427,11 +427,14 @@ impl E2eeClient {
     /// Serves the member removals this client wrote (protocol §3.4, §3.5):
     /// finds each deleted row's space in the local store and runs the pass
     /// over it, which sets the needs-rotation mark when the removed account
-    /// held the current version, so the next write rotates first. A removal
-    /// is taken off the queue once its space's pass ran, or when the wait
-    /// passed without the row or a pass that succeeded. Offline nothing is
-    /// served: the queue waits for the client to be online. The spaces
-    /// served.
+    /// held the current version, so the next write rotates first. A pass
+    /// that fails marks the space anyway, as after a device removal, so the
+    /// rotation still happens; it is told as `delivery-failed` and is the
+    /// background pass's to retry, and a pass that succeeds later clears a
+    /// mark the space does not need. A removal is taken off the queue once
+    /// its space was served or marked, or when the wait passed without the
+    /// row. Offline nothing is served: the queue waits for the client to be
+    /// online. The spaces served.
     pub(crate) async fn serve_removals(
         &self,
         db: &Db,
@@ -450,6 +453,7 @@ impl E2eeClient {
         let mut opts = ReadOpts::for_read_tier(ReadTier::LocalOnly);
         opts.read_view.include_deleted = true;
         let mut done = Vec::new();
+        let mut marked = BTreeSet::new();
         for (row, staged) in pending {
             let query = Query::from(rows::SPACE_MEMBERS)
                 .filter(eq(col("id"), lit(jazz::records::Value::Uuid(row.0))));
@@ -459,9 +463,28 @@ impl E2eeClient {
                 .find(|found| found.row_uuid() == row)
                 .and_then(row_space);
             let passed = match &space {
-                Some(space) if served.contains(space) => true,
+                Some(space) if served.contains(space) || marked.contains(space) => true,
                 Some(space) => match SpaceAddress::new(&space.scope_id, &space.identifier) {
-                    Ok(address) => self.deliver_pass(db, &address).await.is_ok(),
+                    Ok(address) => match self.deliver_pass(db, &address).await {
+                        Ok(_) => true,
+                        Err(error) => {
+                            {
+                                let mut keys = self.shared.keys.borrow_mut();
+                                if !keys.rotation_refused.contains(&address) {
+                                    keys.rotation_pending.insert(address.clone());
+                                }
+                            }
+                            self.tell_delivery_failed(&address, &error);
+                            self.shared
+                                .member_watch
+                                .borrow_mut()
+                                .background_requests
+                                .insert(address.clone());
+                            marked.insert(address);
+                            done.push(row);
+                            continue;
+                        }
+                    },
                     Err(_) => false,
                 },
                 None => false,
