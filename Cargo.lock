@@ -2829,6 +2829,7 @@ dependencies = [
  "jazz-e2ee-client",
  "jazz-native-transport",
  "jazz-server",
+ "jazz-text",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",

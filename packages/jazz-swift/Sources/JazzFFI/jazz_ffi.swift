@@ -471,6 +471,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -4688,6 +4704,30 @@ public func generateDeviceKey()throws  -> String  {
     )
 })
 }
+/**
+ * **Internal conformance hook, not API, with no API-stability promise: it
+ * may change or go without notice, and isn't in the public docs.** One
+ * text-merge conformance vector
+ * (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
+ * this library's `jazz-text`, so the platform conformance tests (Swift on
+ * the iOS simulator, Kotlin on the Android emulator) check the shipped
+ * binary rather than a test build: the result, or none past `budget`. An
+ * unknown `format` is refused; a merge-function version this build doesn't
+ * implement is `NotSupported`. Apps never need it: Core merges.
+ */
+public func internalTextMergeConformanceVector(mergeFn: UInt32, format: String, base: String, held: String, sent: String, budget: UInt64)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_func_internal_text_merge_conformance_vector(
+        FfiConverterUInt32.lower(mergeFn),
+        FfiConverterString.lower(format),
+        FfiConverterString.lower(base),
+        FfiConverterString.lower(held),
+        FfiConverterString.lower(sent),
+        FfiConverterUInt64.lower(budget),uniffiCallStatus
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -4705,6 +4745,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.contractVersionMismatch
     }
     if (uniffi_jazz_ffi_checksum_func_generate_device_key() != 27994) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_func_internal_text_merge_conformance_vector() != 58362) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_callcontrol_cancel() != 40454) {

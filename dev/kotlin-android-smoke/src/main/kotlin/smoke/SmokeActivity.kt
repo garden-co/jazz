@@ -71,6 +71,9 @@ class SmokeActivity : Activity() {
                         "write" -> smoke.write()
                         "offline" -> smoke.offline()
                         "restart" -> smoke.restart(hold = { startService(holder) }, letGo = { stopService(holder) })
+                        "text-merge" -> smoke.textMerge(
+                            assets.open("text_merge_vectors_v1.json").bufferedReader().use { it.readText() },
+                        )
                         else -> error("no phase $phase")
                     }
                 }
@@ -79,6 +82,40 @@ class SmokeActivity : Activity() {
             }
             Log.i(TAG, "$run $phase DONE")
         }
+    }
+}
+
+/**
+ * The text merge must give the same bytes on every platform (E2EE §5.7,
+ * "Determinism"): this device's jazz-ffi reproduces merge-function version 1's
+ * frozen corpus (crates/jazz-text/fixtures/text_merge_vectors_v1.json), vector
+ * for vector, and refuses a version it doesn't implement.
+ */
+internal suspend fun Smoke.textMerge(corpusJson: String) {
+    rules.rule("text-merge.corpus") {
+        val corpus = org.json.JSONObject(corpusJson)
+        check(corpus.getString("format") == "jazz-text-merge-vectors-v1") { "corpus format" }
+        val mergeFn = corpus.getInt("merge_fn").toUInt()
+        val defaultBudget = corpus.getLong("default_budget").toULong()
+        val vectors = corpus.getJSONArray("vectors")
+        check(vectors.length() > 1000) { "only ${vectors.length()} vectors" }
+        val mismatches = (0 until vectors.length()).map { vectors.getJSONObject(it) }.filter { vector ->
+            val got = uniffi.jazz_ffi.internalTextMergeConformanceVector(
+                mergeFn,
+                vector.getString("format"),
+                vector.getString("base"),
+                vector.getString("held"),
+                vector.getString("sent"),
+                if (vector.has("budget")) vector.getLong("budget").toULong() else defaultBudget,
+            )
+            val expected = if (vector.isNull("result")) null else vector.getString("result")
+            got != expected
+        }.map { it.getString("name") }
+        check(mismatches.isEmpty()) { "${mismatches.size} vectors differ: ${mismatches.take(5)}" }
+        val refused = runCatching {
+            uniffi.jazz_ffi.internalTextMergeConformanceVector(2u, "plain", "a", "b", "c", 100uL)
+        }
+        check(refused.isFailure) { "merge-function version 2 was not refused" }
     }
 }
 
@@ -104,7 +141,7 @@ internal class Smoke(
     private val files: File,
     private val endpoint: String,
     private val appId: String,
-    private val rules: Rules,
+    internal val rules: Rules,
 ) {
     private val store = File(files, "jazz")
     private val deviceStore = File(files, "device")

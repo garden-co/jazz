@@ -161,6 +161,51 @@ pub enum TextFormat {
     Html,
 }
 
+impl TextFormat {
+    /// The format's name in the conformance corpus and host bindings:
+    /// `plain`, `markdown` or `html`.
+    pub fn name(self) -> &'static str {
+        match self {
+            TextFormat::Plain => "plain",
+            TextFormat::Markdown => "markdown",
+            TextFormat::Html => "html",
+        }
+    }
+
+    /// The format named `name` ([`TextFormat::name`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "plain" => Some(TextFormat::Plain),
+            "markdown" => Some(TextFormat::Markdown),
+            "html" => Some(TextFormat::Html),
+            _ => None,
+        }
+    }
+}
+
+/// One conformance-corpus vector's merge as a host binding runs it, with
+/// the format by name and the budget as a decimal string (it is a `u64`,
+/// wider than a JavaScript number): `Ok(None)` past the budget, `Err` for an
+/// unknown format, version or malformed budget. The bindings' test-only
+/// corpus hooks call this, so every artifact runs the corpus through the
+/// same entry point as Core.
+#[doc(hidden)]
+pub fn merge_for_corpus(
+    version: u32,
+    format: &str,
+    base: &str,
+    held: &str,
+    sent: &str,
+    budget: &str,
+) -> Result<Option<String>, String> {
+    let format =
+        TextFormat::from_name(format).ok_or_else(|| format!("unknown text format {format:?}"))?;
+    let budget: u64 = budget
+        .parse()
+        .map_err(|_| format!("budget {budget:?} is not a u64 decimal"))?;
+    merge(version, format, base, held, sent, budget).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
