@@ -2134,8 +2134,15 @@ async fn main_loop(this: Rc<Encryption>) {
         // host whose clock has not moved since this drive began drops. So
         // is any capped or failed pass's work for the background pass left
         // untaken in this turn (a reconnect pass's runs after the take):
-        // only the next turn queues it.
-        let pass_owed = client.take_member_pass_wake();
+        // only the next turn queues it. So is a member pass's or a
+        // rotation's retry whose wait passed while this turn ran: its
+        // deadline, already past, was not published above. A member pass
+        // waits for the sync's own retry while the sync fails before it,
+        // so a failing sync does not keep the runtime busy.
+        let pass_owed = client.take_member_pass_wake()
+            || (this.status.get() == Some(AccountStatus::Active)
+                && spaces.is_some()
+                && client.failed_retry_due(sync_retry.is_none()));
         if this.reconnected.get()
             || this.first_online.get()
             || background_now

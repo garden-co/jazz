@@ -927,6 +927,9 @@ impl E2eeClient {
         } else {
             pending.retry_at = Some(now + retry_delay(pending.failures));
         }
+        drop(watch);
+        #[cfg(any(test, feature = "testing"))]
+        self.outlast_retry_wait(now);
     }
 
     /// The spaces whose last pass outside the watch stopped at its most
@@ -994,6 +997,26 @@ impl E2eeClient {
             watch.background_requests.insert(space.clone());
         } else {
             pending.retry_at = Some(now + retry_delay(pending.failures));
+        }
+        drop(watch);
+        #[cfg(any(test, feature = "testing"))]
+        self.outlast_retry_wait(now);
+    }
+
+    /// Tests: the turn that set a retry's wait runs on past it (see
+    /// [`E2eeClient::outlast_next_retry_wait_for_test`]).
+    #[cfg(any(test, feature = "testing"))]
+    fn outlast_retry_wait(&self, now: web_time::Instant) {
+        let by = self
+            .shared
+            .member_watch
+            .borrow_mut()
+            .outlast_retry_wait
+            .take();
+        if let Some(by) = by
+            && self.shared.held_clock.get().is_some()
+        {
+            self.shared.held_clock.set(Some(now + by));
         }
     }
 
@@ -1151,6 +1174,30 @@ impl E2eeClient {
             .filter_map(|pending| pending.retry_at)
             .filter(|at| *at > now)
             .min()
+    }
+
+    /// Whether a retry wait that a failure set has already passed, online:
+    /// of the rest of a rotation, or (with `passes`) of a pass over a space
+    /// whose members this client changed. Such a retry is never published
+    /// as a deadline (see [`E2eeClient::next_member_pass_retry`]), so when
+    /// the turn that set it outlasts its wait, only a wake at the end of
+    /// that turn runs it: an idle host would never tick for it again.
+    pub(crate) fn failed_retry_due(&self, passes: bool) -> bool {
+        if !self.shared.keys.borrow().online {
+            return false;
+        }
+        let now = self.shared.now();
+        let due = |at: Option<web_time::Instant>| at.is_some_and(|at| at <= now);
+        let watch = self.shared.member_watch.borrow();
+        watch
+            .pending_deliveries
+            .values()
+            .any(|pending| due(pending.retry_at))
+            || (passes
+                && watch
+                    .member_passes
+                    .values()
+                    .any(|pending| due(pending.retry_at)))
     }
 
     /// Whether a pass over a space whose members this client changed
