@@ -410,15 +410,31 @@ func (e *Encryption) RemoveDevice(ctx context.Context, deviceID string) error {
 	return e.Call(ctx, "remove", map[string]any{"deviceId": deviceID}, nil)
 }
 
+// DeliverySpace is a space a delivery pass failed over: its scope (table
+// identity) and row.
+type DeliverySpace struct {
+	ScopeID string `json:"scopeId"`
+	ID      string `json:"id"`
+}
+
+// DeliveryFailure is a space whose delivery pass failed, and why, as
+// "<code>: <message>".
+type DeliveryFailure struct {
+	Space  DeliverySpace `json:"space"`
+	Reason string        `json:"reason"`
+}
+
 // KeyDeliveryResult counts the deliveries written and the spaces whose
-// delivery failed in one pass.
+// delivery failed in one pass, each failed space in Failures with its reason.
 type KeyDeliveryResult struct {
-	Delivered uint64 `json:"delivered"`
-	Failed    uint64 `json:"failed"`
+	Delivered uint64            `json:"delivered"`
+	Failed    uint64            `json:"failed"`
+	Failures  []DeliveryFailure `json:"failures"`
 }
 
 // KeysDeliver runs a delivery pass for new members, newly approved devices
-// and rotated spaces. Check result.Failed for failures within the pass.
+// and rotated spaces. Check result.Failed for failures within the pass, and
+// result.Failures for each failed space and its reason.
 func (e *Encryption) KeysDeliver(ctx context.Context) (KeyDeliveryResult, error) {
 	var result KeyDeliveryResult
 	err := e.Call(ctx, "keysDeliver", map[string]any{}, &result)

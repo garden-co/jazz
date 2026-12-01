@@ -394,3 +394,14 @@ func TestDeviceListKeepsRemovalRequests(t *testing.T) {
 		t.Fatalf("unexpected removal requests: %+v", devices)
 	}
 }
+
+func TestKeyDeliveryNamesEachFailedSpaceAndItsReason(t *testing.T) {
+	var result KeyDeliveryResult
+	if err := json.Unmarshal([]byte(`{"delivered":2,"failed":1,"failures":[{"space":{"scopeId":"s","id":"p"},"reason":"database: refused"}]}`), &result); err != nil {
+		t.Fatal(err)
+	}
+	want := KeyDeliveryResult{Delivered: 2, Failed: 1, Failures: []DeliveryFailure{{Space: DeliverySpace{ScopeID: "s", ID: "p"}, Reason: "database: refused"}}}
+	if fmt.Sprint(result) != fmt.Sprint(want) {
+		t.Fatalf("decoded %+v, want %+v", result, want)
+	}
+}
