@@ -46,8 +46,11 @@ struct Parked {
 }
 
 /// A large value a thin session is uploading in chunks.
-struct ThinStream {
-    upload: StreamingValueUpload,
+struct ThinStream<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    upload: StreamingValueUpload<C>,
     mutation: StreamingMutationKind,
     table: String,
     row: RowUuid,
@@ -69,7 +72,10 @@ pub enum ThinRegistration<'a> {
     Remove(u64),
 }
 
-pub(super) struct ThinSession {
+pub(super) struct ThinSession<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
     pub(super) observer: Option<ThinRegistrationObserver>,
     identity: AuthorSubject,
     /// The identity's claims, bound to every read; `None` for SYSTEM.
@@ -80,11 +86,11 @@ pub(super) struct ThinSession {
     /// The schema version the client declared.
     version: Option<SchemaVersionId>,
     /// Live queries, by the id of the request that opened them.
-    subscriptions: BTreeMap<u64, SubscriptionStream>,
+    subscriptions: BTreeMap<u64, SubscriptionStream<C>>,
     /// Open transactions; they end with the session.
     transactions: BTreeMap<OpenTransactionId, ThinTransaction>,
     /// Large-value uploads, by the id of the request that began them.
-    streams: BTreeMap<u64, ThinStream>,
+    streams: BTreeMap<u64, ThinStream<C>>,
     /// Answers produced while the session's egress budget is spent.
     held: Vec<ThinResponse>,
     /// Requests that wait, in order, behind the first, which waits for
@@ -99,7 +105,7 @@ pub(super) struct ThinSession {
     clock: super::ReadClock,
 }
 
-impl ThinSession {
+impl<C: jazz::storage::SqlConnection + Send> ThinSession<C> {
     pub(super) fn new(
         identity: AuthorSubject,
         claims: Option<BTreeMap<String, Value>>,
@@ -191,7 +197,7 @@ impl ThinSession {
 
     /// End what the session left open: its transactions roll back, its
     /// uploads are dropped.
-    fn release(self, db: &Db) {
+    fn release(self, db: &Db<C>) {
         for id in self.transactions.into_keys() {
             let _ = db.abandon_transaction_handle(id);
         }
@@ -310,13 +316,13 @@ fn hex_node(hex: &str) -> Option<[u8; 16]> {
 /// A standalone write, as the client's own commit `key` when it names one:
 /// a resend of a write the server already made is answered as written
 /// without writing again, with `seq` 0 (SPEC 8 §8.14).
-fn written_once(
-    db: &Db,
+fn written_once<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
     key: Option<jazz::tx::TxId>,
     author: AuthorSubject,
     row: RowUuid,
     noted: &mut impl FnMut(Result<WriteHandle, Error>) -> Result<WriteHandle, Error>,
-    write: impl AsyncFnOnce(&Db) -> Result<WriteHandle, Error>,
+    write: impl AsyncFnOnce(&Db<C>) -> Result<WriteHandle, Error>,
 ) -> ThinBody {
     let Some(key) = key else {
         return written(noted(block_on(write(db))));
@@ -407,7 +413,7 @@ fn stream_options(options: &serde_json::Value) -> Result<StreamOptions, ThinBody
     Ok((updated_at_ms, head, base))
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     pub(super) fn open_thin_session(
         &mut self,
         session: ServerSession,
@@ -687,7 +693,9 @@ impl Owner {
 /// [`ThinSession::next_subscription`], encoded until the batch fills the
 /// session's egress budget. Answers that do not fit stay held. `None` once
 /// the session was closed over a response it could not encode.
-fn drain_thin(thin: &mut ThinSession) -> Option<Vec<Vec<u8>>> {
+fn drain_thin<C: jazz::storage::SqlConnection + Send>(
+    thin: &mut ThinSession<C>,
+) -> Option<Vec<Vec<u8>>> {
     let room = SESSION_QUEUE_BUDGET.saturating_sub(thin.egress.load(Ordering::Acquire));
     let mut frames = Vec::new();
     let mut bytes = 0;
@@ -845,8 +853,8 @@ fn event_body(event: SubscriptionEvent) -> (ThinBody, bool) {
 }
 
 /// The open transaction `transaction` names, if this session began it.
-fn session_transaction<'a>(
-    thin: &'a mut ThinSession,
+fn session_transaction<'a, C: jazz::storage::SqlConnection + Send>(
+    thin: &'a mut ThinSession<C>,
     transaction: &str,
 ) -> Result<(OpenTransactionId, &'a mut ThinTransaction), ThinBody> {
     let id = open_transaction(transaction).map_err(host_error)?;
@@ -858,9 +866,9 @@ fn session_transaction<'a>(
     }
 }
 
-fn open_subscription(
-    db: &Db,
-    thin: &mut ThinSession,
+fn open_subscription<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    thin: &mut ThinSession<C>,
     id: u64,
     query: &[u8],
     options: &[u8],
@@ -886,7 +894,7 @@ fn open_subscription(
     Ok(())
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     pub(super) fn restore_thin(
         &mut self,
         session: ServerSession,
@@ -918,9 +926,9 @@ impl Owner {
 
 /// One request against the session's governed view; `Ok(None)` when a live
 /// query answers later.
-fn serve_thin_op(
-    db: &Db,
-    thin: &mut ThinSession,
+fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    thin: &mut ThinSession<C>,
     id: u64,
     op: &ThinOp,
     missing: &mut bool,

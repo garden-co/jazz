@@ -1,6 +1,7 @@
 //! Sealing writes with the client's encryption hooks ([`crate::e2ee`])
 //! before anything stores, chunks or uploads them.
 
+use crate::storage::SqlConnection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -18,11 +19,11 @@ use crate::options::{Error, ErrorCode, WriteIdentity};
 use crate::records::Value;
 use crate::tools::OpenTransactionId;
 use crate::values::Schema;
-use crate::values::{CachedRow, Sql};
+use crate::values::Sql;
 #[cfg(feature = "e2ee-client")]
 use jazz_protocol::protocol::PermissionAdviceAction;
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Counts retained staging state that a row read cannot observe.
     #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
     #[doc(hidden)]
@@ -199,7 +200,7 @@ impl From<StreamingMutationKind> for WriteKind {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     pub(super) async fn creator_member(
         &self,
         schema: &Schema,
@@ -593,7 +594,7 @@ impl Store {
     pub(super) async fn prepare_stream(
         &self,
         schema: &Rc<Schema>,
-        upload: &mut StreamingValueUpload,
+        upload: &mut StreamingValueUpload<Driver>,
         mutation: StreamingMutationKind,
         row: RowUuid,
         cells: &mut BTreeMap<String, Value>,
@@ -747,7 +748,7 @@ fn member_address<'a>(
 }
 
 #[cfg(feature = "e2ee-client")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// `action` as the authority will see the write it previews: an insert's
     /// or update's cells sealed by the encryption hooks, as the write itself
     /// seals them, so the dry run judges the cells the write would carry and
