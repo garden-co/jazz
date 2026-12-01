@@ -1217,6 +1217,17 @@ fn merge_fn_versions_change_hashes_only_when_pinned() {
         .into();
     assert_eq!(versions[0].version_id(), versions[1].version_id());
     assert_ne!(versions[1].version_id(), versions[2].version_id());
+    // A pinned version's identities, pinned too: the public hash's
+    // `[1, version LE]` after the strategy, and the runtime id's
+    // `jazz-schema-merge-fn-versions` section before the rest.
+    assert_eq!(
+        SchemaHash::compute(&docs(Some(2))).to_hex(),
+        "f3761508ad8f38f66abdb728ff743b785090727e23d10a31bd73633432897f0e"
+    );
+    assert_eq!(
+        versions[2].version_id().0.to_string(),
+        "f64b0ca4-f159-549b-83b6-ce1899043881"
+    );
     assert_eq!(
         versions[0].compatibility_id(),
         versions[2].compatibility_id()

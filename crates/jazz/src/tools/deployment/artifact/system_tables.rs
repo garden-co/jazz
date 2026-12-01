@@ -486,6 +486,15 @@ pub fn merge_resolutions_table() -> TableSchema {
 pub const MERGE_RESOLUTIONS_KEY: [&str; 6] =
     ["tableId", "branch", "rowId", "columnId", "at", "role"];
 
+// The versions of `__e2ee_merge_resolutions`, append-only like
+// [`FRAGMENTS`]: each successor may add optional columns or indexes to its
+// predecessor (an ordered branch digest, say), and position + 1 is its
+// version. A version that carries the table keeps it at its version or a
+// later one. The loaders add version 1; a later version will need its
+// number recorded in the app file, as `systemTablesVersion` records the
+// fragment's.
+static MERGE_TABLES: LazyLock<Vec<TableSchema>> = LazyLock::new(|| vec![merge_resolutions_table()]);
+
 /// Whether this build knows encrypted text columns and their system table:
 /// the `e2ee-text-merge` gate, until they ship.
 const TEXT_MERGES: bool = super::encryption::TEXT_MERGES_ON_ENCRYPTED_COLUMNS;
@@ -512,16 +521,17 @@ pub fn has_merge_resolutions(schema: &Schema) -> bool {
 }
 
 /// The system tables a version carries: a fragment of [`FRAGMENTS`] and,
-/// once the app has declared an encrypted text column,
-/// `__e2ee_merge_resolutions`. Ordered as a product: a version is at least
-/// another when it has at least its fragment and keeps its merge table, so
-/// a step that drops the merge table is a downgrade like one that goes to
-/// an older fragment, and the rule that the system tables stay once added
+/// once the app has declared an encrypted text column, a version of
+/// `__e2ee_merge_resolutions` ([`MERGE_TABLES`]; 0 for none). Ordered as a
+/// product: a version is at least another when it has at least its
+/// fragment and at least its merge table, so a step that drops the merge
+/// table, or goes to an older one, is a downgrade like one that goes to an
+/// older fragment, and the rule that the system tables stay once added
 /// covers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tools::deployment) struct FragmentVersion {
     number: usize,
-    merges: bool,
+    merges: usize,
 }
 
 impl PartialOrd for FragmentVersion {
@@ -555,35 +565,37 @@ pub(in crate::tools::deployment) fn keeps(
 impl FragmentVersion {
     pub(super) const V1: Self = Self {
         number: 1,
-        merges: false,
+        merges: 0,
     };
 
     pub(super) fn latest() -> Self {
         Self {
             number: FRAGMENTS.len(),
-            merges: false,
+            merges: 0,
         }
     }
 
-    /// This fragment, with `__e2ee_merge_resolutions` when `merges`.
+    /// This fragment, with version 1 of `__e2ee_merge_resolutions` when
+    /// `merges` and the fragment has none yet; a version it has stays.
     pub(super) fn with_merges(self, merges: bool) -> Self {
         Self {
-            merges: TEXT_MERGES && merges,
+            merges: match (TEXT_MERGES && merges, self.merges) {
+                (false, _) => 0,
+                (true, 0) => 1,
+                (true, version) => version,
+            },
             ..self
         }
     }
 
     /// Whether this version carries `__e2ee_merge_resolutions`.
     pub(in crate::tools::deployment) fn merges(self) -> bool {
-        self.merges
+        self.merges > 0
     }
 
     pub(super) fn known(number: usize) -> Result<Self, String> {
         if (1..=FRAGMENTS.len()).contains(&number) {
-            Ok(Self {
-                number,
-                merges: false,
-            })
+            Ok(Self { number, merges: 0 })
         } else {
             Err(format!(
                 "unknown system tables version {number}; upgrade the loader"
@@ -598,10 +610,10 @@ impl FragmentVersion {
     /// The system tables of this version.
     fn tables(self) -> Schema {
         let mut tables = FRAGMENTS[self.number - 1].clone();
-        if self.merges {
+        if self.merges > 0 {
             tables.insert(
                 TableName::from(MERGE_RESOLUTIONS),
-                merge_resolutions_table(),
+                MERGE_TABLES[self.merges - 1].clone(),
             );
         }
         tables
@@ -661,15 +673,17 @@ pub(in crate::tools::deployment) fn fragment_version(
     // `__e2ee_merge_resolutions` rides on any fragment, in a build that
     // knows it; a build without the gate refuses it as an unknown table.
     let mut system = system;
-    let mut merges = false;
+    let mut merges = 0;
     if TEXT_MERGES && let Some(table) = system.remove(&TableName::from(MERGE_RESOLUTIONS)) {
-        if table != merge_resolutions_table() {
-            return Err(format!(
-                "table {MERGE_RESOLUTIONS} is not the definition of Jazz's system table; \
-                 unknown system table fragment: upgrade the server"
-            ));
-        }
-        merges = true;
+        merges = 1 + MERGE_TABLES
+            .iter()
+            .position(|known| *known == table)
+            .ok_or_else(|| {
+                format!(
+                    "table {MERGE_RESOLUTIONS} is not a definition of Jazz's system table; \
+                     unknown system table fragment: upgrade the server"
+                )
+            })?;
     }
     if let Some(index) = FRAGMENTS.iter().position(|tables| *tables == system) {
         return Ok(Some(FragmentVersion {
