@@ -688,7 +688,7 @@ fn check_system_policies_setting(
         }
     })?;
     if version != crate::tools::public_schema::EncryptionSettings::default().system_policies
-        && encryption.versions.is_empty()
+        && !encryption.declares_encrypted_tables()
     {
         return Err(invalid(format!(
             "systemPolicies {version} applies to Jazz's system tables, which an app without \

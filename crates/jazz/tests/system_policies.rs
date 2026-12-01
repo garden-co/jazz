@@ -350,6 +350,38 @@ fn a_plaintext_app_takes_no_system_policies_version() {
     assert_eq!(kind(r#"{ "systemPolicies": 1 }"#), Ok(()));
 }
 
+/// A declarations map that names the plaintext app's own schema with no
+/// entries declares no encryption, as an absent one does: the deploy
+/// still refuses version 2 for the app, and still takes version 1.
+#[test]
+fn an_empty_declaration_does_not_make_a_plaintext_app_encrypted() {
+    use jazz::tools::deployment::DeploymentError;
+    const PLAIN: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": { "notes": { "columns": { "title": "string" } } } }"#;
+    const OPEN: &[u8] = br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "notes": { "read": "true" } } }"#;
+    let plain = load(PLAIN.as_bytes(), OPEN).unwrap();
+    let deploy = |version: u32| {
+        let request = plain.deployment_request(false);
+        let mut encryption = plain.encryption().clone();
+        encryption.settings.system_policies = version;
+        encryption
+            .versions
+            .insert(request.target_schema_hash.to_string(), BTreeMap::new());
+        prepare_encrypted_deployment(&DeploymentCatalogue::default(), request, &encryption)
+    };
+    let refused = deploy(COMPACTION_SYSTEM_POLICIES);
+    assert!(
+        matches!(
+            &refused,
+            Err(DeploymentError::InvalidSchema { reason, .. })
+                if reason.contains("without encrypted tables")
+        ),
+        "{refused:?}"
+    );
+    assert!(deploy(1).is_ok());
+}
+
 /// The settings decoders refuse a key they do not know, so a release before
 /// a new setting refuses it rather than deploying without it: this
 /// release's refuses a later one's, as the first release's refuses
