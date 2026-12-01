@@ -110,7 +110,12 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
             </time>
           </Text>
         </header>
-        <Divider className="my-10" />
+        {page.data.image ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={page.data.image} alt="" className="blog-post-hero" />
+        ) : (
+          <Divider className="my-10" />
+        )}
         <div className="blog-post-layout">
           <div className="docs-body blog-post-body">
             <MDX
@@ -164,5 +169,6 @@ export async function generateMetadata(props: {
   return {
     title: page.data.title,
     description: page.data.description,
+    ...(page.data.image ? { openGraph: { images: page.data.image } } : {}),
   };
 }
