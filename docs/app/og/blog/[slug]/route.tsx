@@ -2,8 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { notFound } from "next/navigation";
 import { ImageResponse } from "next/og";
-import { renderToStaticMarkup } from "react-dom/server";
-import { JazzLogo } from "@/components/brand/jazz-logo";
+import { jazzLogoSvg } from "@/components/brand/jazz-logo";
 import { blogSource } from "@/lib/source";
 
 export const revalidate = false;
@@ -24,9 +23,7 @@ async function loadFonts() {
 }
 
 // The nav's logo, white with the blue mark, as an SVG data URL.
-const logoDataUrl = `data:image/svg+xml,${encodeURIComponent(
-  renderToStaticMarkup(<JazzLogo color="#fff" />),
-)}`;
+const logoDataUrl = `data:image/svg+xml,${encodeURIComponent(jazzLogoSvg({ color: "#fff" }))}`;
 
 const WIDTH = 1200;
 const HEIGHT = 630;
