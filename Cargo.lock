@@ -3081,6 +3081,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jazz-text-conformance"
+version = "0.0.0"
+dependencies = [
+ "jazz-text",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "jazz-tools"
 version = "2.0.0-beta.7"
 dependencies = [

@@ -35,7 +35,7 @@
 //! the very end stays last, and an HTML merge drops tags it left unmatched.
 
 use crate::TextFormat;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Past this many edit steps, one search of a diff stops looking for the
 /// shortest edit and splits where it got furthest instead: the diff stays
@@ -126,7 +126,7 @@ pub fn try_merge3_within(
     });
     // A block one side moved carries the other side's edits inside it to
     // where it went, instead of leaving them where it was.
-    let mut changes = Vec::with_capacity(ours.len() + theirs.len());
+    let mut changes = Vec::with_capacity(ours.len().saturating_add(theirs.len()));
     let (Ok(held_moves), Ok(incoming_moves)) = (
         moves(&base_tokens, &held_tokens, &ours, &mut work),
         moves(&base_tokens, &incoming_tokens, &theirs, &mut work),
@@ -182,7 +182,7 @@ pub fn try_merge3_within(
     let end_whitespace = |change: &Change| {
         change.old.0 == base_tokens.len()
             && change.inserts_only()
-            && change.insert.chars().all(char::is_whitespace)
+            && change.insert.chars().all(white_space)
     };
     changes.sort_by_key(|change| {
         (
@@ -322,7 +322,7 @@ fn split_typed_words<'a>(
                     && typed_into(base[hunk.old.0], &new[hunk.new.0..hunk.new.1].concat())
             })
             .map(|hunk| (hunk.old.0, hunk.new.0..hunk.new.1))
-            .collect::<HashMap<_, _>>()
+            .collect::<BTreeMap<_, _>>()
     };
     let (in_held, in_incoming) = (typed(ours, held), typed(theirs, incoming));
     let mut cuts = (Vec::new(), Vec::new(), Vec::new());
@@ -340,7 +340,7 @@ fn split_typed_words<'a>(
         list.sort_unstable();
     }
     let cut = |tokens: &[&'a str], at: &[usize]| {
-        let mut out = Vec::with_capacity(tokens.len() + at.len() * 8);
+        let mut out = Vec::with_capacity(tokens.len().saturating_add(at.len().saturating_mul(8)));
         for (index, token) in tokens.iter().enumerate() {
             if at.binary_search(&index).is_ok() {
                 out.extend(graphemes(token));
@@ -479,12 +479,12 @@ fn moves(
 /// The most tokens [`longest_common_run`] compares, as the product of the
 /// two lengths; past it a move is only found when the whole deleted run
 /// reappears.
-const MOVE_SEARCH_CELLS: usize = 4_000_000;
+const MOVE_SEARCH_CELLS: u64 = 4_000_000;
 
 /// The longest run of tokens in both `a` and `b`, as (start in a, start in
 /// b, length).
 fn longest_common_run(a: &[&str], b: &[&str]) -> Option<(usize, usize, usize)> {
-    if a.len().saturating_mul(b.len()) > MOVE_SEARCH_CELLS {
+    if (a.len() as u64).saturating_mul(b.len() as u64) > MOVE_SEARCH_CELLS {
         return b
             .windows(a.len())
             .position(|window| window == a)
@@ -527,9 +527,9 @@ fn balance_tags(html: &str, inputs: &[&[&str]]) -> String {
         return html.to_owned();
     }
     // Per (name, closing): how many unmatched tags the inputs already had.
-    let mut allowed: HashMap<(String, bool), usize> = HashMap::new();
+    let mut allowed: BTreeMap<(String, bool), usize> = BTreeMap::new();
     for input in inputs {
-        let mut counts: HashMap<(String, bool), usize> = HashMap::new();
+        let mut counts: BTreeMap<(String, bool), usize> = BTreeMap::new();
         for (_, kind) in unmatched_tags(input) {
             *counts.entry(kind).or_default() += 1;
         }
@@ -703,20 +703,22 @@ pub(crate) struct OverBudget;
 /// The hunks that turn `old` into `new` (Myers, linear space), coalesced.
 fn diff(old: &[&str], new: &[&str], work: &mut Work) -> Result<Vec<Hunk>, OverBudget> {
     // Tokens as small ids, so comparisons are integer compares.
+    // An anchoring token weighs its length; others cannot anchor.
     let mut ids: HashMap<&str, u32> = HashMap::new();
+    let mut weights: Vec<u64> = Vec::new();
     let mut a = Vec::with_capacity(old.len());
     let mut b = Vec::with_capacity(new.len());
     for (tokens, out) in [(old, &mut a), (new, &mut b)] {
         for token in tokens {
-            let next = ids.len() as u32;
-            out.push(*ids.entry(token).or_insert(next));
-        }
-    }
-    // An anchoring token weighs its length; others cannot anchor.
-    let mut weights = vec![0u64; ids.len()];
-    for (token, &id) in &ids {
-        if anchors(token) {
-            weights[id as usize] = token.chars().count() as u64;
+            let id = *ids.entry(token).or_insert_with(|| {
+                weights.push(if anchors(token) {
+                    token.chars().count() as u64
+                } else {
+                    0
+                });
+                (weights.len() - 1) as u32
+            });
+            out.push(id);
         }
     }
     let mut hunks = Vec::new();
@@ -781,7 +783,7 @@ fn diff_anchored(
     if a0 == a1 || b0 == b1 || depth >= MAX_ANCHOR_DEPTH {
         return diff_range(a, b, a0, a1, b0, b1, out, work);
     }
-    work.spend((a1 - a0 + b1 - b0) as u64)?;
+    work.spend((a1 - a0) as u64 + (b1 - b0) as u64)?;
     // Per anchoring token: (count in a, position in a, count in b, position in b).
     let mut seen: HashMap<u32, (u32, usize, u32, usize)> = HashMap::new();
     for (at, &id) in a.iter().enumerate().take(a1).skip(a0) {
@@ -797,10 +799,13 @@ fn diff_anchored(
             entry.3 = at;
         }
     }
-    let mut pairs: Vec<(usize, usize)> = seen
-        .values()
-        .filter(|&&(in_a, _, in_b, _)| in_a == 1 && in_b == 1)
-        .map(|&(_, at_a, _, at_b)| (at_b, at_a))
+    // In `a`'s order, not the map's: no hash order reaches the result.
+    let mut pairs: Vec<(usize, usize)> = a[a0..a1]
+        .iter()
+        .filter_map(|id| match seen.get(id) {
+            Some(&(1, at_a, 1, at_b)) => Some((at_b, at_a)),
+            _ => None,
+        })
         .collect();
     if pairs.is_empty() {
         return diff_range(a, b, a0, a1, b0, b1, out, work);
@@ -886,43 +891,58 @@ fn heaviest_increasing(
     run
 }
 
+/// The diff of `a[a0..a1]` into `b[b0..b1]` by Myers' linear-space
+/// search: each range splits at a point on an optimal edit path (see
+/// [`middle_snake`]) and both halves are diffed, the first half first.
+///
+/// The ranges wait on an explicit stack, not the call stack: past
+/// [`MAX_EDIT_DISTANCE`] a split can be near one end, so a long heavily
+/// edited value splits thousands of times in a row, and recursing that deep
+/// overflows a small stack (a WASM module's, an iOS secondary thread's)
+/// where a larger one succeeds: one platform would crash on a merge another
+/// completes (see "Determinism" in the crate docs). The order of the
+/// hunks and of the work spent is that of the recursion.
 #[allow(clippy::too_many_arguments)]
 fn diff_range(
     a: &[u32],
     b: &[u32],
-    mut a0: usize,
-    mut a1: usize,
-    mut b0: usize,
-    mut b1: usize,
+    a0: usize,
+    a1: usize,
+    b0: usize,
+    b1: usize,
     out: &mut Vec<Hunk>,
     work: &mut Work,
 ) -> Result<(), OverBudget> {
-    while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
-        a0 += 1;
-        b0 += 1;
-    }
-    while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] {
-        a1 -= 1;
-        b1 -= 1;
-    }
-    if a0 == a1 || b0 == b1 {
-        if a0 != a1 || b0 != b1 {
-            out.push(Hunk {
+    let mut pending = vec![(a0, a1, b0, b1)];
+    while let Some((mut a0, mut a1, mut b0, mut b1)) = pending.pop() {
+        while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
+            a0 += 1;
+            b0 += 1;
+        }
+        while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] {
+            a1 -= 1;
+            b1 -= 1;
+        }
+        if a0 == a1 || b0 == b1 {
+            if a0 != a1 || b0 != b1 {
+                out.push(Hunk {
+                    old: (a0, a1),
+                    new: (b0, b1),
+                });
+            }
+            continue;
+        }
+        match middle_snake(&a[a0..a1], &b[b0..b1], work)? {
+            Some((x, y)) => {
+                // The second half waits beneath the first.
+                pending.push((a0 + x, a1, b0 + y, b1));
+                pending.push((a0, a0 + x, b0, b0 + y));
+            }
+            None => out.push(Hunk {
                 old: (a0, a1),
                 new: (b0, b1),
-            });
+            }),
         }
-        return Ok(());
-    }
-    match middle_snake(&a[a0..a1], &b[b0..b1], work)? {
-        Some((x, y)) => {
-            diff_range(a, b, a0, a0 + x, b0, b0 + y, out, work)?;
-            diff_range(a, b, a0 + x, a1, b0 + y, b1, out, work)?;
-        }
-        None => out.push(Hunk {
-            old: (a0, a1),
-            new: (b0, b1),
-        }),
     }
     Ok(())
 }
@@ -936,14 +956,16 @@ fn middle_snake(
     b: &[u32],
     work: &mut Work,
 ) -> Result<Option<(usize, usize)>, OverBudget> {
-    let (n, m) = (a.len() as isize, b.len() as isize);
-    let max = ((n + m + 1) / 2).min(MAX_EDIT_DISTANCE as isize);
+    // Diagonals, offsets and the edit bound combine both values' lengths:
+    // `i64` on every target, never `isize` (32-bit on wasm32).
+    let (n, m) = (a.len() as i64, b.len() as i64);
+    let max = ((n + m + 1) / 2).min(MAX_EDIT_DISTANCE as i64);
     let delta = n - m;
     let odd = delta % 2 != 0;
     let offset = max + 1;
     let size = (2 * max + 3) as usize;
-    let mut forward = vec![0isize; size];
-    let mut reverse = vec![0isize; size];
+    let mut forward = vec![0i64; size];
+    let mut reverse = vec![0i64; size];
     for d in 0..=max {
         // Each diagonal visited both ways, and each token slid over.
         let mut steps = 2 * (d as u64 + 1);
@@ -1005,7 +1027,7 @@ fn middle_snake(
     // Too costly to find the shortest edit: split where the forward search
     // got furthest. The part before it costs at most `max` edits; the rest
     // is diffed on its own.
-    let mut best: Option<(isize, isize)> = None;
+    let mut best: Option<(i64, i64)> = None;
     let mut k = -max;
     while k <= max {
         let x = forward[(k + offset) as usize];
@@ -1021,8 +1043,8 @@ fn middle_snake(
 
 /// A split strictly inside the problem: the snake's start, or its end when
 /// the start is a corner. The recursion then always shrinks.
-fn split(x0: isize, y0: isize, x1: isize, y1: isize, n: isize, m: isize) -> Option<(usize, usize)> {
-    let inside = |x: isize, y: isize| (x, y) != (0, 0) && (x, y) != (n, m);
+fn split(x0: i64, y0: i64, x1: i64, y1: i64, n: i64, m: i64) -> Option<(usize, usize)> {
+    let inside = |x: i64, y: i64| (x, y) != (0, 0) && (x, y) != (n, m);
     if inside(x0, y0) {
         Some((x0 as usize, y0 as usize))
     } else if inside(x1, y1) {
@@ -1195,6 +1217,26 @@ fn word(c: char) -> bool {
         (0x20000, 0x3FFFF), // CJK extensions B on
     ];
     !not_word.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
+/// Whether `c` is white space: Unicode's `White_Space` property, fixed here
+/// as of Unicode 6.3 (unchanged through 16.0) rather than taken from the
+/// toolchain's `char::is_whitespace`, so every build decides alike.
+fn white_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'..='\u{d}'
+            | ' '
+            | '\u{85}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
 }
 
 /// Whether `c` completes the character before it rather than starting one:
@@ -1692,5 +1734,46 @@ mod tests {
             checked > 1000,
             "only {checked} cases kept their tokens whole"
         );
+    }
+
+    /// A long, heavily edited value with no anchoring words (digits only)
+    /// splits its diff thousands of times in a row. Those splits wait on an
+    /// explicit stack, so the merge runs to the same end (here, past the
+    /// budget) on a 64 KiB thread, an unoptimised build included, as on a
+    /// large native stack: a WASM module or iOS secondary thread cannot
+    /// crash on a merge another platform completes. White-box (a small
+    /// thread stack) because stack use is not visible through the API.
+    #[test]
+    fn deep_diffs_fit_a_small_stack() {
+        let digits = |seed: u64| {
+            let mut state = seed;
+            (0..200_000)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    format!("{} ", state % 10)
+                })
+                .collect::<String>()
+        };
+        let (base, held, incoming) = (digits(1), digits(2), digits(3));
+        let merged = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || try_merge3(TextFormat::Plain, &base, &held, &incoming))
+            .expect("spawn")
+            .join()
+            .expect("no stack overflow");
+        assert_eq!(merged, None, "past the budget, the write stands as sent");
+    }
+
+    /// The merge's white space is Unicode's `White_Space`, fixed in this
+    /// crate. This toolchain agrees with it on every char; a later Rust
+    /// whose Unicode tables differ fails here, and the fixed table (which
+    /// merge-function version 1 is pinned to) stays as it is.
+    #[test]
+    fn white_space_is_fixed_and_matches_this_toolchain() {
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            assert_eq!(white_space(c), c.is_whitespace(), "U+{:04X}", c as u32);
+        }
     }
 }
