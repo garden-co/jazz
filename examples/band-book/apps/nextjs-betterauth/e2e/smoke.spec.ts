@@ -68,6 +68,16 @@ test("the band's seeded pages, a shared song and a live edit reach a guest", asy
   await expect(guestNav).toContainText("Harbour lights");
   await expect(guestNav).not.toContainText("Tour notes");
 
+  // The guest's edit to the same block reaches the owner without a reload.
+  const guestBridge = guest.getByRole("textbox", { name: "Text" }).last();
+  await guestBridge.click();
+  await guest.keyboard.press("End");
+  await guest.keyboard.type(", softly");
+  await expect(owner.getByRole("textbox", { name: "Text" }).last()).toHaveValue(
+    "Bridge: stay on the IV chord, softly",
+    { timeout: TIMEOUT },
+  );
+
   // The owner's edit reaches the guest without a reload.
   await title.fill("Harbour lights (final)");
   await expect(guest.getByRole("textbox", { name: "Page title" })).toHaveValue(
