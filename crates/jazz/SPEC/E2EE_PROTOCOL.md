@@ -3318,8 +3318,9 @@ plaintext) resolve `unreadable`; and Core offers no splices.
 natively, in WASM and through `jazz-ffi`; none reimplements it. The merge
 path has no platform-dependent input: Jazz's own Unicode and word tables,
 no normalisation (values merge as their stored UTF-8 bytes), no floating
-point, no hash-map iteration order on the result path, work counts and
-indices in 64-bit integers (never `usize`), and no fallback that depends on
+point, no hash-map iteration order on the result path, work counts, and
+any arithmetic combining several values' lengths, in `u64`; indices bounded
+by a single value's length may be `usize`; and no fallback that depends on
 stack depth, allocation failure or time. Each `MERGE_FN` has a frozen
 conformance corpus, `fixtures/text_merge_vectors_v<MERGE_FN>.json`, that
 every shipped artifact reproduces in CI, as the sync wire corpus is checked
