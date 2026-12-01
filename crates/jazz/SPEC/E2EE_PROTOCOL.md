@@ -3168,7 +3168,7 @@ key binds it to its mark instead. On a refusal (§7):
 - `authorization-denied`: it stops; this client may not resolve.
 
 **The inputs digest.** A mark's refs never change: they are derived from
-immutable history. `inputs` is SHA-256 over the canonical encoding of the
+immutable history. `inputs` is SHA-256 over the prefixed encoding of the
 three refs, truncated to its first 16 bytes; the mark's `base`, `held` and
 `sent` columns hold each ref in the same encoding
 ([merge-input refs](E2EE_CRYPTO_FORMAT.md#merge-input-refs-version-1)).
@@ -3250,8 +3250,7 @@ inputs instead.
 
 - Reads in a serializable transaction are strict (§4.4): a cell whose
   effective value cannot be established within the operation timeout
-  (§4.6)
-  fails the read with `merge-pending`.
+  (§4.6) fails the read with `merge-pending`.
 - A resolution adds no version, so one accepted between a transaction's
   read and its commit never causes a `SerializationConflict` (SPEC 3 §3.7),
   as a plaintext merged value is fixed at accept time. Predicate and

@@ -179,9 +179,10 @@ The decision reads only the row's versions between the write's base and
 the write's seq, one range read per history table keyed by branch, row and
 seq, like the check of a write that arrives late (§4.6): if none of them
 wrote the column the write takes the fast path, and if one did, the held
-value and the writer's chain links lie in that same range, and the base is
-the cell of the version the chain was built on. It never reads the row's
-whole history.
+value and the writer's chain links lie in that same range, as does the
+base: the newest chain link that authored the column, or else the cell of
+the version the chain was built on. It never reads the row's whole
+history.
 The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other

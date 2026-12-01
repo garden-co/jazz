@@ -416,8 +416,8 @@ recorded reads against current global state:
   resolution, honest or not: the stored resolution wins, so a wrong one by
   an updater changes the value the transaction read without a version and
   without a conflict, attributed only by the resolution row's `$createdBy`.
-  That limit is accepted and auditable (E2EE §5.7, §8). Since serializable writes never
-  reach the merge, they never create marks either. A resolution travels in
+  That limit is accepted and auditable (E2EE §5.7, §8). Since serializable
+  writes never reach the merge, they never create marks either. A resolution travels in
   a commit of its own and never joins an application transaction, so it
   never adds to a transaction's write set.
 
