@@ -540,12 +540,26 @@ impl E2eeClient {
         // Member rows this client wrote that have committed: their spaces
         // are served now, in use or not (protocol §3.4).
         let committed = self.committed_member_changes(db).await?;
+        // Each stays due until a pass over it succeeds with its root
+        // accepted: one that runs before the authority accepted the root
+        // (a member added in the space's creation) or that fails is tried
+        // again with a backoff, with no other trigger (protocol §3.4).
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            for space in &committed {
+                watch
+                    .member_passes
+                    .insert(space.clone(), Default::default());
+            }
+        }
+        let member_passes = self.due_member_passes();
         // Member rows this client deleted: their spaces' passes run now, so
         // a removal marks its space for rotation (protocol §3.5).
         self.serve_removals(db).await?;
         self.shared.notice_member_changes();
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
+        served.extend(member_passes.iter().cloned());
         for (table, stream) in &mut watch.own {
             let (changed, _) = stream.changes(row_space);
             if *table == rows::SPACE_DELIVERIES {
@@ -635,11 +649,29 @@ impl E2eeClient {
             }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
-            if pass
-                && let Err(error) = self.deliver_pass(db, &space).await
-                && state.is_ok()
-            {
-                state = Err(error);
+            let mut passed = false;
+            if pass {
+                match self.deliver_pass_served(db, &space).await {
+                    Ok((_, served)) => passed = served,
+                    Err(error) => {
+                        if state.is_ok() {
+                            state = Err(error);
+                        }
+                    }
+                }
+            }
+            // A space whose members this client changed is done once a pass
+            // served it, or when this device holds no key to deliver.
+            if member_passes.contains(&space) {
+                if passed || (state.is_ok() && !needs_pass) {
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .member_passes
+                        .remove(&space);
+                } else {
+                    self.member_pass_failed(&space);
+                }
             }
             if (pass || pending_deliveries.contains(&space))
                 && let Err(error) = &state

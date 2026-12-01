@@ -3841,6 +3841,152 @@ fn a_member_this_client_adds_to_a_space_not_in_use_is_served() {
     });
 }
 
+/// A member row of `space` for `account`, inserted by `by` locally, not
+/// pumped to the authority.
+fn local_member(by: &Device, space: uuid::Uuid, account: &str) {
+    let scope = jazz::db::block_on(by.db.table_identity("projects"))
+        .unwrap()
+        .unwrap()
+        .0;
+    let cells = BTreeMap::from([
+        ("scopeId".to_owned(), Value::Uuid(scope)),
+        ("identifier".to_owned(), Value::Uuid(space)),
+        (
+            "accountId".to_owned(),
+            Value::Uuid(uuid::Uuid::parse_str(account).unwrap()),
+        ),
+    ]);
+    block_on(by.db.insert(MEMBERS, cells, Default::default())).unwrap();
+}
+
+/// Contract: a member this client adds in the transaction that creates the
+/// space is served even though the pass that follows the change runs
+/// before the authority accepted the space's root: the space stays due,
+/// and the pass is tried again 2 s later with no other trigger, which
+/// delivers (protocol §3.4). The runtime is woken for it.
+///
+/// ```text
+/// alice: project + members alice, carol ──sync──► pass, no root yet: due in 2 s
+/// alice: first write, root accepted
+///   +1 s ──sync──► not yet       +1 s ──sync──► delivery written to carol
+/// ```
+#[test]
+fn a_member_added_with_the_space_is_served_after_the_root_is_accepted() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        // The project and both member rows, before any root exists.
+        let space = project(&alice.db, "plans");
+        local_member(&alice, space, &alice.id());
+        local_member(&alice, space, &carol.id());
+        let address = space_address(&alice, space);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait))),
+            "a pass before the root is accepted leaves the space due"
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), Some(wait));
+
+        // The first write stages the root; the authority accepts it.
+        pump(&server, &alice.db);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let second = std::time::Duration::from_secs(1);
+        alice.client.advance_settle_clock(wait - second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            0,
+            "retried before its wait"
+        );
+        alice.client.advance_settle_clock(second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
+/// Contract: when the pass that follows this client's change of a space's
+/// members fails, the space stays due and the pass is tried again 2 s
+/// later with no other trigger, which delivers; the failure is told
+/// `delivery-failed` (protocol §3.4).
+///
+/// ```text
+/// alice: adds carol ──sync──► pass fails: due in 2 s, delivery-failed
+///   +1 s ──sync──► not yet       +1 s ──sync──► delivery written to carol
+/// ```
+#[test]
+fn a_failed_pass_after_a_member_change_is_tried_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        let seen = reports_of(&alice);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        alice.client.fail_passes_for_test(1);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait)))
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), Some(wait));
+        assert_eq!(
+            seen.borrow()
+                .iter()
+                .filter(|report| matches!(
+                    report,
+                    Report::DeliveryFailed { space, .. } if *space == address
+                ))
+                .count(),
+            1
+        );
+
+        let second = std::time::Duration::from_secs(1);
+        alice.client.advance_settle_clock(wait - second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            0,
+            "retried before its wait"
+        );
+        alice.client.advance_settle_clock(second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
 /// Contract: a member row this client staged that never commits (its
 /// transaction was abandoned or rejected) is waited for only a while, then
 /// dropped from the queue, so it costs no query on later turns; while it is

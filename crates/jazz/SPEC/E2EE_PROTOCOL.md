@@ -2112,11 +2112,15 @@ applications and users never handle deliveries.
   its members' accounts from the authority, so a member the device's store
   had not seen is seen; it compares the members with the deliveries and the
   members' account generations (new members, and reset accounts whose
-  delivery is now stale). It runs at natural moments, never on a timer:
-  once per session in the background (below); when the app reconnects, once
-  its subscriptions have caught up; right after this device changes a
-  space's members itself (so whoever adds a member normally delivers at
-  once); when a watched space changes (§3.8), for the spaces in use; and
+  delivery is now stale). It runs at natural moments, never on a periodic
+  timer: once per session in the background (below); when the app
+  reconnects, once its subscriptions have caught up; right after this
+  device changes a space's members itself (so whoever adds a member
+  normally delivers at once), and that space stays due until a pass over
+  it succeeds with its root accepted: a pass that ran before the authority
+  accepted the root (a member added in the transaction that creates the
+  space) or that failed is tried again after 2 s, doubling to 32 s, and
+  the sixth in a row leaves the space to the other moments; when a watched space changes (§3.8), for the spaces in use; and
   whenever the app calls the public method that runs it, for every space or
   for one. Applications should call it after adding members. A new member
   of a space no holder is looking at gets its key at the next session or

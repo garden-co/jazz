@@ -753,6 +753,11 @@ pub(crate) struct MemberWatch {
     /// Rotations this device made with deliveries still to send, including
     /// in unwatched spaces (protocol §3.5).
     pub pending_deliveries: BTreeMap<SpaceAddress, PendingRotation>,
+    /// Spaces whose members this client changed, kept until a pass over
+    /// the space succeeds with its root accepted (protocol §3.4): a pass
+    /// that ran before the authority accepted the root, or that failed, is
+    /// tried again after [`crate::spaces::retry_delay`].
+    pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
     /// Spaces told `delivery-failed` in the current round: one sync and the
     /// startup or reconnect sweep that follows it.
     pub delivery_failures_told: BTreeSet<SpaceAddress>,
@@ -775,6 +780,9 @@ pub(crate) struct MemberWatch {
     /// Tests: the background pass's step of this space waits forever.
     #[cfg(any(test, feature = "testing"))]
     pub hold_background_space: Option<SpaceAddress>,
+    /// Tests: how many of the next delivery passes fail before they read.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_passes: u32,
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
@@ -795,6 +803,16 @@ pub(crate) struct PendingRotation {
     /// Failed attempts in a row, offline attempts not counted.
     pub failures: u32,
     /// No attempt before this, after a failure.
+    pub retry_at: Option<web_time::Instant>,
+}
+
+/// A space whose members this client changed, waiting for a pass over it
+/// that succeeds with its root accepted (protocol §3.4).
+#[derive(Debug, Default)]
+pub(crate) struct PendingPass {
+    /// Failed or premature passes in a row, offline attempts not counted.
+    pub failures: u32,
+    /// No attempt before this, after a failed or premature pass.
     pub retry_at: Option<web_time::Instant>,
 }
 
