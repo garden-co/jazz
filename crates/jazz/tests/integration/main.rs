@@ -75,6 +75,9 @@ mod e2ee_system_tables;
 #[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_marks.rs"]
 mod e2ee_text_merge_marks;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_resolutions.rs"]
+mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
 #[cfg(feature = "e2ee-text-merge")]

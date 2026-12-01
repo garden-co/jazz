@@ -55,6 +55,8 @@ pub use large_ops::{
 pub(crate) mod sync;
 #[path = "text_marks.rs"]
 mod text_marks;
+#[path = "text_resolutions.rs"]
+mod text_resolutions;
 pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
@@ -2290,6 +2292,7 @@ impl Db {
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
                 origin_lookups: Cell::new(0),
+                core_merge_write: Cell::new(false),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -9960,6 +9963,11 @@ impl Store {
         let table = &write.table;
         let table_name = &write.source.name;
         self.validate_write_cells(write, &cells)?;
+        // `__e2ee_merge_resolutions` takes Core's rows and sessions'
+        // resolutions under R20, never under an application policy.
+        let merge = self
+            .admit_merge_insert(write, &cells, stamp, who, seq)
+            .await?;
         if let Target::Exact(selector) | Target::View { head: selector, .. } = target
             && !table.branch_by.is_empty()
         {
@@ -10112,7 +10120,10 @@ impl Store {
         // The row had no version, the unit's own writes included: a fresh
         // insert.
         self.note_unit_insert(table, row, &key);
-        if let Some(author) = self.checked(who) {
+        if merge == text_resolutions::MergeInsert::Resolution {
+            #[cfg(debug_assertions)]
+            self.assert_one_resolution(&cells).await?;
+        } else if let Some(author) = self.checked(who) {
             self.write_check(
                 &write.policies,
                 &write.source,
@@ -11659,6 +11670,9 @@ struct Store {
     /// How many mark lookups cell origins have made.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) origin_lookups: Cell<u64>,
+    /// Whether Core is inserting its own mark or copy row, which no other
+    /// writer may (E2EE R20, [`text_resolutions`]).
+    pub(crate) core_merge_write: Cell<bool>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,

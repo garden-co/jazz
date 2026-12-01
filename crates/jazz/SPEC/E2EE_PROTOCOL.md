@@ -844,9 +844,12 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
   the first that fails:
   1. the session passes the target table's update policy for the target
      row's current committed image on `branch`, as a no-op update that
-     authors the target column: `USING` over the committed image, and
-     `WITH CHECK` over the same image with the column authored
-     ([authorization](7_authorization.md)) (`authorization-denied`). A
+     authors the target column: the read policy and `USING` over the
+     committed image, and `WITH CHECK` (or `USING` without one) over the
+     same image as that update would leave it, with the column authored
+     and `$updatedBy` and `$updatedAt` stamped by the resolving session at
+     the authority's time ([authorization](7_authorization.md))
+     (`authorization-denied`). A
      target row that is deleted, or that the session may not read, is
      refused `authorization-denied` in the same way as a row that does not
      exist, so a resolution cannot probe whether a row exists. This check
@@ -3363,10 +3366,16 @@ marks and decides resolution inserts, as only the authority merges today.
 Relays forward resolutions upstream and fan out the authority's mark and
 resolution rows like any rows, and a relay's own replica shows pending cells
 as any replica does. A replica with no upstream is the authority for its
-sessions and applies these rules. Mark and resolution rows are sharded on
-the **target** row's key, not their own, so they live with the target row
-and its shard's authority decides them; when the target row's ownership key
-changes, its marks and resolutions move with it (SPEC 15 `INV-SHARD-7`). A
+sessions and applies these rules. Mark, copy and resolution rows are
+placed by the **target** row's key, not their own: the engine names a
+merge row's placement as the target row (`(tableId, rowId)`, by its stored
+table; `ShardRole::placement`), so a cross-shard part that inserts one
+holds the target row and waits behind a part holding it, and a gateway
+routes it to the shard owning the target row, whose authority decides it.
+Placement and moving with the ownership key follow from that key: when the
+target row's ownership key changes, its marks, copies and resolutions move
+with it (SPEC 15 `INV-SHARD-7`). The move itself belongs to the gateway,
+outside this repository (SPEC 15 §15.3). A
 branch mark whose refs name the base branch may need inputs held by another
 shard, which `FetchMergeInputs` reaches as other cross-shard evidence is
 reached (SPEC 15 `INV-SHARD-13`).

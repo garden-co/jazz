@@ -512,7 +512,11 @@ impl Store {
     }
 
     /// The whole bytes a value holds, as stored: inline or chunked.
-    async fn logical_bytes(&self, column: &str, value: &Value) -> Result<Vec<u8>, Error> {
+    pub(super) async fn logical_bytes(
+        &self,
+        column: &str,
+        value: &Value,
+    ) -> Result<Vec<u8>, Error> {
         match value {
             Value::Bytes(bytes) => Ok(bytes.clone()),
             Value::String(text) => Ok(text.clone().into_bytes()),
@@ -722,9 +726,11 @@ impl Store {
         let edits = self.chunk_large_cells(&mut prepared).await?;
         self.derived.borrow_mut().extend(edits.derived);
         self.pending_nodes.borrow_mut().extend(edits.pending_nodes);
+        let core = self.core_merge_write.replace(true);
         let applied = self
             .apply_as(&prepared, Who::Local, at, None, retention)
             .await;
+        self.core_merge_write.set(core);
         self.clear_derived();
         applied?;
         Ok(())

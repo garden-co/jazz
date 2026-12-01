@@ -106,7 +106,9 @@ pub struct HeldRow {
 }
 
 impl HeldRow {
-    /// The rows a part's ops write, each once.
+    /// The rows a part's ops write, each once, by their own keys. A row of
+    /// `__e2ee_merge_resolutions` is placed with its target row instead:
+    /// [`ShardRole::placement`] names that.
     pub fn of(ops: &[super::WireOp]) -> Vec<HeldRow> {
         let mut rows: Vec<HeldRow> = ops
             .iter()
@@ -315,9 +317,11 @@ impl Store {
         ops: &[super::WireOp],
     ) -> Result<bool, Error> {
         // Most stores hold nothing: they skip naming the rows.
-        if !self.shard.borrow().rows.is_empty() && self.shard.borrow().blocks(by, &HeldRow::of(ops))
-        {
-            return Ok(true);
+        if !self.shard.borrow().rows.is_empty() {
+            let rows = self.placement_rows(ops).await?;
+            if self.shard.borrow().blocks(by, &rows) {
+                return Ok(true);
+            }
         }
         // A held part lands only at the position fixed for its commit: until
         // it is fixed (or released), it waits (INV-SHARD-27).
@@ -677,6 +681,18 @@ impl ShardRole<'_> {
     /// it commits (an authority, not a replica of an upstream).
     pub fn is_shard(&self) -> bool {
         !self.db.is_client()
+    }
+
+    /// The rows a part's ops write, each once, as they are placed: a mark,
+    /// copy or resolution row of `__e2ee_merge_resolutions` by its
+    /// **target** row (E2EE §5.7, "Relays and shards"), every other row by
+    /// its own. A gateway holds a part by these rows, so a resolution waits
+    /// behind a part that holds its target row, and routes a merge row to
+    /// the shard owning its target row, moving it with that row when the
+    /// row's ownership key changes (SPEC 15 `INV-SHARD-7`).
+    pub async fn placement(&self, ops: &[super::WireOp]) -> Result<Vec<HeldRow>, Error> {
+        let inner = self.db.inner.without_overlay();
+        inner.placement_rows(ops).await
     }
 
     /// The store must be a shard (see [`Self::is_shard`]).

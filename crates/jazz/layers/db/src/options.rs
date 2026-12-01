@@ -584,11 +584,28 @@ pub enum Reason {
     /// as sent and drop other writers' edits.
     #[serde(rename = "encrypted-text-merge-unsupported")]
     EncryptedTextMergeUnsupported,
+    /// A resolution names no mark at its cell and seq (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "no-such-pending")]
+    NoSuchPending,
+    /// A resolution of a mark that has one already: the first stands (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "already-resolved")]
+    AlreadyResolved,
+    /// A resolution whose inputs digest is not its mark's (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "stale-inputs")]
+    StaleInputs,
+    /// A resolution framed wrong: its `kind` and `value` disagree, or its
+    /// value is no cell record (code `WriteRejected`, E2EE protocol R20,
+    /// §7).
+    #[serde(rename = "malformed")]
+    Malformed,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 16] = [
+    pub const ALL: [Reason; 20] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -605,6 +622,10 @@ impl Reason {
         Reason::KeyPending,
         Reason::SpacePending,
         Reason::EncryptedTextMergeUnsupported,
+        Reason::NoSuchPending,
+        Reason::AlreadyResolved,
+        Reason::StaleInputs,
+        Reason::Malformed,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -633,6 +654,10 @@ impl Reason {
             Reason::KeyPending => "key-pending",
             Reason::SpacePending => "space-pending",
             Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+            Reason::NoSuchPending => "no-such-pending",
+            Reason::AlreadyResolved => "already-resolved",
+            Reason::StaleInputs => "stale-inputs",
+            Reason::Malformed => "malformed",
         }
     }
 
