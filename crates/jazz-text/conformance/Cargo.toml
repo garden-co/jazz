@@ -1,0 +1,13 @@
+[package]
+name = "jazz-text-conformance"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The jazz-text merge conformance corpus (fixtures/text_merge_vectors_v<MERGE_FN>.json), its generator, and the native-versus-WASM differential fuzz driver."
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jazz-text = { path = ".." }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"

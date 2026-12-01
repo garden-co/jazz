@@ -386,6 +386,42 @@ jobs:
   # correctness jobs and stays red whenever any dependency fails or is cancelled.
   # test-storage-compat also runs the bounded differential oracle partition.
   # test-durable-object-limits runs the workspace under DO SQLite's limits.
+  # The jazz-text merge must give the same bytes on every platform
+  # (crates/jazz-text/src/lib.rs, "Determinism"): the frozen conformance
+  # corpus natively on Linux, macOS and Windows, and on Linux a short
+  # native-versus-WASM differential fuzz (nightly-tests.yml runs an hour).
+  # The NAPI, WASM and jazz-ffi artifacts run the corpus in their own jobs.
+  test-text-merge-determinism:
+    if: inputs.scope == 'full'
+    name: Text merge determinism (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [blacksmith-4vcpu-ubuntu-2404, blacksmith-6vcpu-macos-15, blacksmith-8vcpu-windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: ${{ inputs.trusted-cache }}
+          setup-node: "false"
+          rust-targets: wasm32-wasip1
+      - name: Run jazz-text and its conformance corpus
+        run: cargo test --release -p jazz-text -p jazz-text-conformance
+      - name: Check the corpus is frozen
+        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen
+      - name: Differential fuzz, native against WASM (2 minutes)
+        if: runner.os == 'Linux'
+        run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 120 "${GITHUB_RUN_ID}"
+
   test-rust:
     if: always() && inputs.scope == 'full'
     needs:
@@ -398,6 +434,7 @@ jobs:
         test-kotlin,
         test-kotlin-android,
         test-kotlin-android-emulator,
+        test-text-merge-determinism,
       ]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 2
@@ -414,6 +451,7 @@ jobs:
           KOTLIN_RESULT: ${{ needs.test-kotlin.result }}
           KOTLIN_ANDROID_RESULT: ${{ needs.test-kotlin-android.result }}
           KOTLIN_ANDROID_EMULATOR_RESULT: ${{ needs.test-kotlin-android-emulator.result }}
+          TEXT_MERGE_DETERMINISM_RESULT: ${{ needs.test-text-merge-determinism.result }}
         run: |
           test "${WORKSPACE_RESULT}" = success
           test "${STORAGE_COMPAT_RESULT}" = success
@@ -423,6 +461,7 @@ jobs:
           test "${KOTLIN_RESULT}" = success
           test "${KOTLIN_ANDROID_RESULT}" = success
           test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success
+          test "${TEXT_MERGE_DETERMINISM_RESULT}" = success
 
   # The Go bindings (packages/jazz-go over crates/jazz-ffi's C ABI) and
   # the StagePlan Go example, on Linux: see dev/gates/go-bindings.sh.
