@@ -126,7 +126,7 @@ pub fn try_merge3_within(
     });
     // A block one side moved carries the other side's edits inside it to
     // where it went, instead of leaving them where it was.
-    let mut changes = Vec::with_capacity(ours.len() + theirs.len());
+    let mut changes = Vec::with_capacity(ours.len().saturating_add(theirs.len()));
     let (Ok(held_moves), Ok(incoming_moves)) = (
         moves(&base_tokens, &held_tokens, &ours, &mut work),
         moves(&base_tokens, &incoming_tokens, &theirs, &mut work),
@@ -340,7 +340,7 @@ fn split_typed_words<'a>(
         list.sort_unstable();
     }
     let cut = |tokens: &[&'a str], at: &[usize]| {
-        let mut out = Vec::with_capacity(tokens.len() + at.len() * 8);
+        let mut out = Vec::with_capacity(tokens.len().saturating_add(at.len().saturating_mul(8)));
         for (index, token) in tokens.iter().enumerate() {
             if at.binary_search(&index).is_ok() {
                 out.extend(graphemes(token));
@@ -956,14 +956,16 @@ fn middle_snake(
     b: &[u32],
     work: &mut Work,
 ) -> Result<Option<(usize, usize)>, OverBudget> {
-    let (n, m) = (a.len() as isize, b.len() as isize);
-    let max = ((n + m + 1) / 2).min(MAX_EDIT_DISTANCE as isize);
+    // Diagonals, offsets and the edit bound combine both values' lengths:
+    // `i64` on every target, never `isize` (32-bit on wasm32).
+    let (n, m) = (a.len() as i64, b.len() as i64);
+    let max = ((n + m + 1) / 2).min(MAX_EDIT_DISTANCE as i64);
     let delta = n - m;
     let odd = delta % 2 != 0;
     let offset = max + 1;
     let size = (2 * max + 3) as usize;
-    let mut forward = vec![0isize; size];
-    let mut reverse = vec![0isize; size];
+    let mut forward = vec![0i64; size];
+    let mut reverse = vec![0i64; size];
     for d in 0..=max {
         // Each diagonal visited both ways, and each token slid over.
         let mut steps = 2 * (d as u64 + 1);
@@ -1025,7 +1027,7 @@ fn middle_snake(
     // Too costly to find the shortest edit: split where the forward search
     // got furthest. The part before it costs at most `max` edits; the rest
     // is diffed on its own.
-    let mut best: Option<(isize, isize)> = None;
+    let mut best: Option<(i64, i64)> = None;
     let mut k = -max;
     while k <= max {
         let x = forward[(k + offset) as usize];
@@ -1041,8 +1043,8 @@ fn middle_snake(
 
 /// A split strictly inside the problem: the snake's start, or its end when
 /// the start is a corner. The recursion then always shrinks.
-fn split(x0: isize, y0: isize, x1: isize, y1: isize, n: isize, m: isize) -> Option<(usize, usize)> {
-    let inside = |x: isize, y: isize| (x, y) != (0, 0) && (x, y) != (n, m);
+fn split(x0: i64, y0: i64, x1: i64, y1: i64, n: i64, m: i64) -> Option<(usize, usize)> {
+    let inside = |x: i64, y: i64| (x, y) != (0, 0) && (x, y) != (n, m);
     if inside(x0, y0) {
         Some((x0 as usize, y0 as usize))
     } else if inside(x1, y1) {

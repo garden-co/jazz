@@ -34,8 +34,10 @@
 //! - values merge as their UTF-8 bytes, with no normalisation;
 //! - no floating point, and no `HashMap`/`HashSet` iteration order reaches a
 //!   result (maps are looked up, or their contents sorted);
-//! - work is counted in `u64`, the same on wasm32 as on 64-bit targets;
-//!   indices are `usize` but only ever bounded by a value's length;
+//! - work counts, and any arithmetic combining several values' lengths
+//!   (sums, products, Myers diagonals), are in `u64`/`i64`, the same on
+//!   wasm32 as on 64-bit targets; indices bounded by a single value's
+//!   length may be `usize`;
 //! - no fallback depends on stack depth, allocation or time: diffs run on
 //!   explicit stacks, and the one depth bound (`MAX_ANCHOR_DEPTH`) counts
 //!   recursion levels, not bytes of stack.
