@@ -3151,7 +3151,17 @@ Replicas receive the mark and resolution rows with the target row, and the
 derived origin as a transient annotation carried beside the image in a
 `MergeRows` message (SPEC 8 §8.4, §8.4.1), so they read no history of their
 own. Only the authority derives origins; a relay passes on the annotations
-it received and holds back a marked row it has none for (SPEC 8 §8.13).
+it received, and ships a cell it has none for as `Unknown` (SPEC 8 §8.13),
+which a reader treats as a missing input (`merge-pending`) until the row
+arrives annotated.
+
+Known limit (plan step 9): an inherited cell's origin is on the base
+branch, and R19 checks the base row on the base branch's key. A reader who
+may read the head row through a branch view but not the base row itself
+receives the origin without its mark or inputs, so the cell stays
+`merge-pending` where a plaintext app shows the merge. Step 9 makes R19 for
+a head cell's inherited origin check the head row through the view (SPEC
+11, the read policy over the effective branch view).
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
 order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and

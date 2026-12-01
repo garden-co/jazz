@@ -541,7 +541,10 @@ fn a_build_without_text_merges_refuses_an_encrypted_text_column() {
     )]);
     assert!(JazzSchema::new(&source).is_err(), "the schema is refused");
     let json = serde_json::to_string(&source).unwrap();
-    assert!(json.contains("Bytea") && json.to_lowercase().contains("text"), "{json}");
+    assert!(
+        json.contains("Bytea") && json.to_lowercase().contains("text"),
+        "{json}"
+    );
     assert!(
         decode_message(&catalogue_bytes(newer(), &json)).is_err(),
         "a catalogue holding it fails, so the version is never admitted"

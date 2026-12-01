@@ -740,6 +740,7 @@ impl Net {
                 );
                 stored
             }
+            CellOrigin::Unknown => unreachable!("the authority knows every origin"),
         }
     }
 

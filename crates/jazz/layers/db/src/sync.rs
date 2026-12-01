@@ -3469,10 +3469,10 @@ pub(crate) struct Session {
     first_load: BTreeMap<u64, FirstLoadWait>,
     /// The last [`SyncMessage::ConnectionSettled`] position it was sent.
     connection_settled: Option<u64>,
-    /// On a relay, rows held back because an encrypted text cell of theirs
-    /// has marks here but no annotation from upstream yet: each was asked
-    /// for whole upstream and ships once it arrives with its annotations
-    /// (SPEC 8 §8.13), never bare.
+    /// On a relay, rows shipped with an encrypted text cell of unknown
+    /// origin (no annotation from upstream here): each was asked for whole
+    /// upstream and ships again once it arrives with its annotations (SPEC
+    /// 8 §8.13).
     merge_held: BTreeSet<(String, RowUuid, Vec<u8>)>,
     /// On a relay, `FetchMergeInputs` requests this store could not answer
     /// whole yet: asked upstream, answered from the store once complete.
@@ -12125,6 +12125,11 @@ impl Db {
                             .into_iter()
                             .filter_map(|image| inner.stored_image(image))
                             .collect();
+                        // Over a link with encrypted text merges, a cell
+                        // that came without an annotation is unmarked.
+                        if inner.merges_on_link(inner.upstream_features()) {
+                            inner.note_unmarked(&images);
+                        }
                         inner
                             .begin_current_batch(images.iter().map(|image| {
                                 (
@@ -16054,6 +16059,21 @@ impl Db {
             // merge rows with the rows, and with each accepted fate its
             // commit's marks and eager inputs. A relay holds back a marked
             // row it cannot annotate.
+            // A row the reader lost takes its merge rows with it (R19): they
+            // read as their target row.
+            if inner.merges_on_link(self.session_features(index)) {
+                let mut lost = Vec::new();
+                for eviction in &evictions {
+                    if let SyncMessage::AccessLost { table, id, key, .. } = eviction {
+                        lost.extend(
+                            inner
+                                .merge_rows_of_target(table, RowUuid::from_bytes(*id), key)
+                                .await?,
+                        );
+                    }
+                }
+                evictions.extend(lost);
+            }
             let mut merges = Vec::new();
             let mut fate_extras: HashMap<TxId, MergeExtras> = HashMap::new();
             if !inner.sessions.borrow()[index].merge_fetches.is_empty() {
@@ -16061,23 +16081,30 @@ impl Db {
             }
             if inner.merges_on_link(self.session_features(index)) {
                 let reader = (&*policies, policy);
-                let held_back = std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_held);
-                for (table, row, key) in held_back {
-                    if let Some(image) = inner.current_image(&table, row, &key).await?
-                        && readable(inner, &policies, &table, row, &key, policy).await?
-                    {
+                // Rows shipped with a cell of unknown origin ship again once
+                // their annotations arrived.
+                let awaited = std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_held);
+                for (table, row, key) in awaited {
+                    let Some(image) = inner.current_image(&table, row, &key).await? else {
+                        continue;
+                    };
+                    if !inner.merge_known(&image).await? {
+                        inner.sessions.borrow_mut()[index]
+                            .merge_held
+                            .insert((table, row, key));
+                    } else if readable(inner, &policies, &table, row, &key, policy).await? {
                         images.push(image);
                     }
                 }
-                let (extras, held) = inner.merge_extras(&images, reader).await?;
-                for i in held.into_iter().rev() {
-                    let image = images.remove(i);
+                let (extras, unknown) = inner.merge_extras(&images, reader).await?;
+                for i in unknown {
+                    let image = &images[i];
                     let named = (image.table.clone(), image.id, image.key.clone());
                     inner.ask_annotated(named).await?;
                     inner.sessions.borrow_mut()[index].merge_held.insert((
-                        image.table,
+                        image.table.clone(),
                         RowUuid::from_bytes(image.id),
-                        image.key,
+                        image.key.clone(),
                     ));
                 }
                 history_seqs.extend(extras.history.iter().copied());
@@ -17503,11 +17530,14 @@ impl Db {
                 // annotate and asks for it whole (SPEC 8 §8.4, §8.13).
                 let mut merges = Vec::new();
                 if inner.merges_on_link(self.session_features(index)) {
-                    let (extras, held) = inner.merge_extras(&images, (&*policies, policy)).await?;
-                    for i in held.into_iter().rev() {
-                        let image = images.remove(i);
+                    let (extras, unknown) =
+                        inner.merge_extras(&images, (&*policies, policy)).await?;
+                    // Shipped flagged `Unknown`: the replica treats the
+                    // cells as pending inputs and asks again (SPEC 8 §8.13).
+                    for i in unknown {
+                        let image = &images[i];
                         inner
-                            .ask_annotated((image.table, image.id, image.key))
+                            .ask_annotated((image.table.clone(), image.id, image.key.clone()))
                             .await?;
                     }
                     seqs.extend(extras.history.iter().copied());

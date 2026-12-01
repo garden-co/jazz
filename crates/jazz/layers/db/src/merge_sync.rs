@@ -90,24 +90,46 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this store can tell the origin of every encrypted text cell
+    /// of `image`.
+    pub(crate) async fn merge_known(&self, image: &Image) -> Result<bool, Error> {
+        let row = RowUuid::from_bytes(image.id);
+        for column in self.sealed_columns(&image.table) {
+            if self
+                .shipped_origin((&image.table, row, &image.key), &column, image.at.seq)
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The optional wire features of this store's upstream link.
+    pub(crate) fn upstream_features(&self) -> crate::wire::WireFeatures {
+        self.client()
+            .and_then(|client| {
+                client
+                    .port
+                    .transport
+                    .borrow()
+                    .as_ref()
+                    .map(|transport| transport.borrow().features())
+            })
+            .unwrap_or(crate::wire::FEATURE_NONE)
+    }
+
     /// Ask the upstream for a cell's merge inputs (SPEC 8 §8.4), over a link
     /// that negotiated encrypted text merges. `false` when there is no
     /// such link.
     pub(crate) fn fetch_merge_upstream(&self, fetch: &MergeFetch) -> bool {
+        if !self.merges_on_link(self.upstream_features()) {
+            return false;
+        }
         let Some(client) = self.client() else {
             return false;
         };
-        let features = client
-            .port
-            .transport
-            .borrow()
-            .as_ref()
-            .map_or(crate::wire::FEATURE_NONE, |transport| {
-                transport.borrow().features()
-            });
-        if !self.merges_on_link(features) {
-            return false;
-        }
         let message = SyncMessage::FetchMergeInputs {
             table: fetch.table.clone(),
             branch: fetch.branch.clone(),
@@ -209,34 +231,6 @@ impl Store {
             .await
     }
 
-    /// Whether the cell has a mark or a copy at or before `image` here.
-    async fn has_merge_rows(
-        &self,
-        cell: (&str, RowUuid, &[u8]),
-        column: &str,
-        image: u64,
-    ) -> Result<bool, Error> {
-        let (merges, filter, params) = self.merge_cell(cell, column).await?;
-        let sql = format!(
-            "SELECT 1 FROM {} WHERE {filter} AND {role} IN ('mark', 'copy') AND {at} <= ?5 LIMIT 1",
-            quote(&merges.stored),
-            role = quote(merges.stored_name("role")),
-            at = quote(merges.stored_name("at")),
-        );
-        let [t, r, c, b] = <[Option<Sql>; 4]>::try_from(params).expect("four");
-        Ok(self
-            .conn
-            .cached_row(
-                &sql,
-                crate::storage::params![t, r, c, b, image as i64],
-                |r| r.get::<_, i64>(0),
-            )
-            .await
-            .optional()
-            .map_err(storage)?
-            .is_some())
-    }
-
     /// Where an encrypted text cell of the image at `image` gets its
     /// value, to tell a replica: on the authority, derived
     /// ([`Store::cell_origin`]); elsewhere, as its upstream told this
@@ -276,12 +270,13 @@ impl Store {
                     CellOrigin::Pending(key, at)
                 })
             }
+            // Only what its upstream said counts: an annotation, or
+            // `Unmarked` for a cell that came with none over a link that
+            // negotiated the feature ([`Self::note_unmarked`]). Nothing
+            // else is evidence: mark rows may be gone from this store, or
+            // the row may predate the feature.
+            Some(CellOrigin::Unknown) | None => None,
             Some(origin) => Some(origin),
-            // A store with no upstream ships what it holds.
-            None if self.client().is_some() && self.has_merge_rows(cell, column, image).await? => {
-                None
-            }
-            None => Some(CellOrigin::Unmarked),
         })
     }
 
@@ -307,6 +302,47 @@ impl Store {
                 merge.origin.clone(),
             );
         }
+    }
+
+    /// Evictions of every merge row of `stored`'s row on branch `key`, for
+    /// a reader that lost the row: they read as it does (R19). None for a
+    /// table without encrypted text columns.
+    pub(crate) async fn merge_rows_of_target(
+        &self,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<Vec<SyncMessage>, Error> {
+        if self.sealed_columns(stored).is_empty() {
+            return Ok(Vec::new());
+        }
+        let merges = self.merge_table()?;
+        let (table_id, _) = self
+            .cell_identities(stored, &self.sealed_columns(stored)[0])
+            .await?;
+        let filter = format!(
+            "{} = ?1 AND {} = ?2 AND {} = ?3",
+            quote(merges.stored_name("tableId")),
+            quote(merges.stored_name("rowId")),
+            quote(merges.stored_name("branch")),
+        );
+        let bind = |value: Value| crate::values::to_sql(&value);
+        let (t, r, b) = (
+            bind(Value::Uuid(table_id))?,
+            bind(Value::Uuid(row.0))?,
+            bind(Value::Bytes(key.to_vec()))?,
+        );
+        Ok(self
+            .images_where(&merges.stored, false, &filter, &[&t, &r, &b])
+            .await?
+            .into_iter()
+            .map(|image| SyncMessage::AccessLost {
+                table: image.table,
+                id: image.id,
+                key: image.key,
+                hidden: false,
+            })
+            .collect())
     }
 
     /// The cell's newest mark or copy row at or before `image` on the
@@ -351,6 +387,33 @@ impl Store {
         Ok(())
     }
 
+    /// Note, for each encrypted text cell of the accepted `images` an
+    /// upstream that negotiated the feature sent, that it is unmarked,
+    /// unless an annotation said otherwise: the upstream annotates every
+    /// cell whose origin has a mark or copy (SPEC 8 §8.4.1).
+    pub(crate) fn note_unmarked(&self, images: &[Image]) {
+        if self.authority.get() {
+            return;
+        }
+        let mut origins = self.origins.borrow_mut();
+        for image in images.iter().filter(|image| image.at.accepted()) {
+            for column in self.sealed_columns(&image.table) {
+                origins.insert_absent(
+                    (
+                        (
+                            image.table.clone(),
+                            RowUuid::from_bytes(image.id),
+                            image.key.clone(),
+                            column,
+                        ),
+                        image.at.seq,
+                    ),
+                    CellOrigin::Unmarked,
+                );
+            }
+        }
+    }
+
     /// The origin's mark and resolution rows the reader may read.
     async fn origin_rows(
         &self,
@@ -388,8 +451,9 @@ impl Store {
     }
 
     /// The annotations and merge rows `image` ships with (SPEC 8 §8.4).
-    /// `Ok(false)`: the image may not ship yet, since this store cannot
-    /// tell a marked cell's origin (a relay: hold it back).
+    /// `Ok(false)`: this store cannot tell some cell's origin (a relay
+    /// without the annotation): the cell ships annotated `Unknown`, and the
+    /// row must be asked for again upstream and shipped once it is known.
     pub(crate) async fn image_extras(
         &self,
         image: &Image,
@@ -400,10 +464,20 @@ impl Store {
             return Ok(true);
         }
         let row = RowUuid::from_bytes(image.id);
+        let mut known = true;
         for column in self.sealed_columns(&image.table) {
             let cell = (image.table.as_str(), row, image.key.as_slice());
             let Some(origin) = self.shipped_origin(cell, &column, image.at.seq).await? else {
-                return Ok(false);
+                extras.push_merge(MergeAnnotation {
+                    table: image.table.clone(),
+                    id: image.id,
+                    key: image.key.clone(),
+                    at: image.at.seq,
+                    column,
+                    origin: CellOrigin::Unknown,
+                });
+                known = false;
+                continue;
             };
             if origin == CellOrigin::Unmarked {
                 continue;
@@ -425,11 +499,11 @@ impl Store {
                 origin,
             });
         }
-        Ok(true)
+        Ok(known)
     }
 
     /// [`Self::image_extras`] for each of `images`: what they ship with,
-    /// and the positions of those that may not ship yet.
+    /// and the positions of those with a cell of unknown origin.
     pub(crate) async fn merge_extras(
         &self,
         images: &[Image],

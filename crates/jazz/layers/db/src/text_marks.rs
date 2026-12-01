@@ -89,6 +89,12 @@ pub enum CellOrigin {
     Pending(Vec<u8>, u64),
     /// The mark at (branch key, seq), resolved.
     Resolved(Vec<u8>, u64),
+    /// On the wire only: a relay cannot tell where the cell gets its value
+    /// (it holds no annotation for it: dropped from its cache, or from
+    /// before a restart) and asked its upstream for the row again (SPEC 8
+    /// §8.13). A reader treats it as a missing merge input: the row is
+    /// `merge-pending` until it arrives annotated (E2EE §5.7).
+    Unknown,
 }
 
 impl CellOrigin {
@@ -127,6 +133,13 @@ impl OriginCache {
                     self.map.remove(&old);
                 }
             }
+        }
+    }
+
+    /// Store `origin` unless the cache already holds one for `key`.
+    pub(crate) fn insert_absent(&mut self, key: (CellKey, u64), origin: CellOrigin) {
+        if !self.map.contains_key(&key) {
+            self.insert(key, origin);
         }
     }
 

@@ -256,6 +256,16 @@ sides advertise it, and only a link that negotiated it carries them: rows of
 (tag 23). Every other message keeps its bytes: `Rows` and `Image` are
 unchanged on every link, the annotations travel in `MergeRows` beside the
 images they describe, and a link without the feature sees no new tag. A
+build without encrypted text merges (the gate off, as every build before
+them) never admits a schema version with an encrypted text column: its
+loaders refuse the app, and a catalogue holding such a version fails to
+decode. So an old client cannot open such an app and never reads those
+columns as sent. Every link kind of a gated build negotiates the feature
+over the network (servers, native transports, the Durable Object host); a
+native relay serves its foregrounds, and a browser worker its tabs, in
+process with this build's own features. The bindings' other host links
+(a tab's link to its worker, a NAPI upstream) carry the feature once the
+bindings build with the gate (plan step 10). A
 client whose app declares an encrypted text column refuses to open on a link
 without it, rather than silently reading or writing that column as
 last-writer-wins. The authority enforces the same from its side: it refuses
@@ -722,10 +732,18 @@ naming the image by (stored table, row, branch key, seq) and the cell by
 stored column, with its origin: `Pending(key, at)` or `Resolved(key, at)`,
 the mark the cell takes its value from, or `Stored(key, at)`, the stored
 value of that version (a later version wrote the cell after its newest
-mark). An annotation may name an image the writer installs from its fate
+mark), or `Unknown`: a relay that cannot tell (§8.13). A reader treats an
+`Unknown` cell as a missing merge input (E2EE §5.7): a lenient read leaves
+the row out and reports `merge-pending`, a strict one fails, until the row
+arrives again annotated. An annotation may name an image the writer installs from its fate
 instead (`as_written`). The replica keeps annotations in memory, bounded,
 never in its store and never in the version digest; `Image` itself is
-unchanged, and a message without annotations or fates is a `Rows`.
+unchanged, and a message without annotations or fates is a `Rows`. A
+replica takes a cell as unmarked only on evidence: an accepted image that
+came over a link with the feature and no annotation for the cell (the
+upstream annotates every marked cell); it keeps that in memory too. Mark
+rows in its store are not evidence either way: they may have been evicted,
+or the row may predate the feature.
 
 The replica installs images into its own store and derives every result,
 include tree and count with its own compiled queries (`INV-SYNC-28`,
@@ -1186,11 +1204,13 @@ ships the authority's mark and resolution rows and annotations to its
 sessions as received, from its store and its bounded in-memory cache of
 annotations (a resolution that arrived since turns a pending origin
 resolved). A relay never derives an origin from its own history, which
-lacks versions. A row whose encrypted text cell has marks in the relay's
-store but no annotation there (the cache dropped it, or the relay
-restarted) is held back, never shipped bare, since a bare image would show
-a session a pending cell's value as sent: the relay asks its upstream for
-it whole (`ResendWhole`) and ships it once it arrives with its annotations.
+lacks versions. A row with an encrypted text cell
+for which it holds no annotation and no evidence that the cell is unmarked
+(the cache dropped it, or the relay restarted) never ships bare, since a
+bare image would show a session a pending cell's value as sent: it ships
+with the cell's origin `Unknown`, so the read's `Settled` and `members`
+stay true, and the relay asks its upstream for the row whole (`ResendWhole`)
+and ships it again once it arrives with its annotations.
 A `FetchMergeInputs` it cannot answer whole from its store goes upstream,
 and the relay answers its session once the inputs arrived, or after 5 s
 with what it holds.
