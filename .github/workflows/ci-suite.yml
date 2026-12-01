@@ -501,9 +501,10 @@ jobs:
           test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success
           # The corpus jobs pass, or skip only on a detected "unchanged".
           for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do
-            test "${corpus}" = success || {
-              test "${corpus}" = skipped && test "${TEXT_MERGE_CHANGES_RESULT}" = success && test "${TEXT_MERGE_CHANGED}" = false
-            }
+            if [ "${corpus}" = success ]; then continue; fi
+            if [ "${corpus}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${TEXT_MERGE_CHANGED}" = false ]; then continue; fi
+            echo "text merge corpus: ${corpus}" >&2
+            exit 1
           done
 
   # The Go bindings (packages/jazz-go over crates/jazz-ffi's C ABI) and

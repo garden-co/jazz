@@ -10,6 +10,8 @@ test("the text merge corpus runs for changes to the merge, its corpus or what ru
     "crates/jazz-text/conformance/src/lib.rs",
     "rust-toolchain.toml",
     "Cargo.lock",
+    "Cargo.toml",
+    ".cargo/config.toml",
     ".gitattributes",
     ".github/actions/setup-build/action.yml",
     ".github/workflows/ci-suite.yml",

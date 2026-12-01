@@ -18,6 +18,9 @@ export const TEXT_MERGE_PATHS = Object.freeze([
   /^crates\/jazz-text\//,
   /^rust-toolchain\.toml$/,
   /^Cargo\.lock$/,
+  // Profiles and rustflags change the code the corpus checks.
+  /^Cargo\.toml$/,
+  /^\.cargo\/config\.toml$/,
   /^\.gitattributes$/,
   /^\.github\/actions\/setup-build\//,
   /^\.github\/workflows\/ci-suite\.yml$/,
