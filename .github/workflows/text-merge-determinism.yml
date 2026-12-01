@@ -1,27 +1,14 @@
-name: Text merge determinism
+name: Text merge differential fuzz
 
-# The jazz-text merge must give the same bytes on every platform
-# (crates/jazz-text/src/lib.rs, "Determinism"; E2EE §5.7): the frozen
-# conformance corpus natively on Linux, macOS and Windows, and two minutes
-# of native-versus-WASM differential fuzz. nightly-tests.yml fuzzes for an
-# hour. The NAPI, WASM (Node and browser) and jazz-ffi (Swift on the iOS
-# simulator, Kotlin on the Android emulator) artifacts run the same corpus
-# in their own jobs: the text-merge-artifact-corpus tests (ci-suite.yml
-# test-ts), jazz-ffi's text_merge_corpus (test-rust-workspace),
-# TextMergeCorpusTests (swift-mirror.yml) and the Android smoke app's
-# text-merge phase (test-kotlin-android-emulator).
-#
-# The three Corpus jobs are required status checks on main (the Main
-# ruleset), so the workflow runs on every ready PR: `changes` decides whether
-# the merge is touched, and the Corpus jobs skip (which satisfies a required
-# check) when it isn't. If `changes` itself fails they run anyway, so a
-# broken diff never passes them by skipping. The fuzz job is advisory.
+# Two minutes of native-versus-WASM differential fuzz of the jazz-text merge
+# (crates/jazz-text/conformance) on every ready PR that changes it. Advisory:
+# the frozen corpus gates landing through ci-suite.yml's full suite (Linux in
+# test-rust-workspace; macOS and Windows in the test-text-merge-corpus jobs),
+# and nightly-tests.yml fuzzes for an hour.
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: ["merge-group/**"]
   workflow_dispatch:
 
 permissions:
@@ -37,7 +24,7 @@ env:
 jobs:
   changes:
     name: Changes to the merge
-    # Drafts run nothing (the Corpus jobs skip); marking one ready runs it.
+    # Drafts run nothing; marking one ready runs it.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
@@ -66,68 +53,8 @@ jobs:
             echo "merge=false" >> "$GITHUB_OUTPUT"
           fi
 
-  corpus-linux:
-    name: Corpus (Linux)
-    needs: changes
-    if: always() && (needs.changes.result == 'failure' || needs.changes.result == 'cancelled' || needs.changes.outputs.merge == 'true')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-build
-        with:
-          restore-caches: "false"
-          setup-node: "false"
-      - name: Run jazz-text and its conformance corpus
-        run: cargo test --release -p jazz-text -p jazz-text-conformance
-      - name: Check the corpus is frozen
-        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen
-
-  corpus-macos:
-    name: Corpus (macOS)
-    needs: changes
-    if: always() && (needs.changes.result == 'failure' || needs.changes.result == 'cancelled' || needs.changes.outputs.merge == 'true')
-    runs-on: blacksmith-6vcpu-macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-build
-        with:
-          restore-caches: "false"
-          setup-node: "false"
-      - name: Run jazz-text and its conformance corpus
-        run: cargo test --release -p jazz-text -p jazz-text-conformance
-      - name: Check the corpus is frozen
-        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen
-
-  corpus-windows:
-    name: Corpus (Windows)
-    needs: changes
-    if: always() && (needs.changes.result == 'failure' || needs.changes.result == 'cancelled' || needs.changes.outputs.merge == 'true')
-    runs-on: blacksmith-8vcpu-windows-2025
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-build
-        with:
-          restore-caches: "false"
-          setup-node: "false"
-      - name: Run jazz-text and its conformance corpus
-        run: cargo test --release -p jazz-text -p jazz-text-conformance
-      - name: Check the corpus is frozen
-        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen
-
   fuzz:
-    name: Differential fuzz, native against WASM (advisory)
+    name: Differential fuzz, native against WASM
     needs: changes
     if: needs.changes.outputs.merge == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
