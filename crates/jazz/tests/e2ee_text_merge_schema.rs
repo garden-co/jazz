@@ -142,17 +142,12 @@ mod gate_on {
             r#"{ "type": "bytes", "merge": "markdown", "mergeFn": 2 }"#,
             r#""columns": { "body": "string", "title": "string" }"#,
         );
-        let loaded = load(pinned.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
-        let entries = loaded
-            .encryption()
-            .entries(&loaded.current_hash().to_string())
-            .unwrap();
-        assert_eq!(
-            entries["notes"].columns["body"].merge,
-            Some(TextMerge {
-                strategy: ColumnMergeStrategy::Markdown,
-                function: 2
-            })
+        // Core merges with version 1 only until it merges each column with
+        // its own version: a pin it would ignore is refused.
+        let error = refusal(load(pinned.as_bytes(), PERMISSIONS.as_bytes()));
+        assert!(
+            error.contains("merge-function version 2 is not supported"),
+            "{error}"
         );
     }
 
@@ -244,7 +239,7 @@ mod gate_on {
     #[test]
     fn the_files_rewrite_to_the_same_app() {
         let app = notes_app(
-            r#"{ "type": "bytes", "merge": "html", "mergeFn": 3 }"#,
+            r#"{ "type": "bytes", "merge": "html" }"#,
             r#""columns": { "body": "string", "title": "string" }"#,
         );
         let loaded = load(app.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
@@ -254,7 +249,6 @@ mod gate_on {
             "{}",
             written.app
         );
-        assert!(written.app.contains(r#""mergeFn": 3"#), "{}", written.app);
         assert!(!written.app.contains(MERGE_RESOLUTIONS));
         let again = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
         assert_eq!(again.current_hash(), loaded.current_hash());
@@ -385,14 +379,10 @@ mod gate_on {
 
     /// An encrypted text column's strategy and merge-function version are
     /// part of its sealed type, so a later version may change neither: it
-    /// declares a new column instead (E2EE_SCHEMA_CHANGES.md §3.1).
+    /// declares a new column instead (E2EE_SCHEMA_CHANGES.md §3.2).
     #[test]
     fn a_later_version_may_not_change_the_strategy_or_merge_function() {
-        for current in [
-            r#"{ "type": "bytes", "merge": "markdown" }"#,
-            r#"{ "type": "bytes", "merge": "text", "mergeFn": 2 }"#,
-            r#""bytes""#,
-        ] {
+        for current in [r#"{ "type": "bytes", "merge": "markdown" }"#, r#""bytes""#] {
             let app = format!(
                 r#"{{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
                 "tables": {{ "notes": {{ "columns": {{ "body": {current} }},
@@ -568,6 +558,55 @@ mod gate_on {
         )
         .expect_err("no rollback past the table");
         assert!(format!("{error:?}").contains("roll back"), "{error:?}");
+    }
+
+    /// Versions of the system tables are ordered as a product: a step to a
+    /// newer fragment that drops the merge table reaches neither further
+    /// nor back, and is refused as a downgrade all the same, before its
+    /// lens is even compared with Jazz's upgrade steps.
+    ///
+    /// ```text
+    /// (fragment 1, merge table) ──lens──► (fragment 2, no merge table)   ✗ downgrade
+    /// ```
+    #[test]
+    fn a_newer_fragment_without_the_merge_table_is_a_downgrade() {
+        let (with, declared) = versions(&text_app("text"));
+        let (with_hash, with_schema) = with[0].clone();
+        let newer: serde_json::Value = {
+            let mut app: serde_json::Value = serde_json::from_str(&notes_app(
+                r#""bytes""#,
+                r#""columns": { "body": "string", "title": "string" }"#,
+            ))
+            .unwrap();
+            app["systemTablesVersion"] = serde_json::json!(2);
+            app
+        };
+        let (without, declared_without) = versions(&newer.to_string());
+        let (without_hash, without_schema) = without[0].clone();
+        let mut both = declared.clone();
+        both.versions.extend(declared_without.versions);
+        let lens = Lens::new(
+            with_hash,
+            without_hash,
+            LensTransform {
+                ops: Vec::new(),
+                draft_ops: Vec::new(),
+            },
+        );
+        let error = prepare_encrypted_deployment(
+            &DeploymentCatalogue::default(),
+            request(
+                without_hash,
+                vec![(with_hash, with_schema), (without_hash, without_schema)],
+                vec![lens],
+            ),
+            &both,
+        )
+        .expect_err("dropping the merge table is a downgrade");
+        assert!(
+            matches!(&error, DeploymentError::InvalidMigration { reason, .. } if reason.contains("downgrade")),
+            "{error:?}"
+        );
     }
 
     /// The deploy refuses a merge table nothing explains, and one that is

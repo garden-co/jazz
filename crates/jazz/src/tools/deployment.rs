@@ -358,7 +358,7 @@ fn check_deployment_keeps_system_tables(
         .iter()
         .filter_map(|hash| versions[hash])
         .collect();
-    let stored_version = stored_versions.first();
+    let any_stored = !stored_versions.is_empty();
     let stored_merges = stored_versions.iter().any(|version| version.merges());
     // A new version keeps `__e2ee_merge_resolutions` once a stored one has
     // it, as it keeps the fragment.
@@ -394,7 +394,7 @@ fn check_deployment_keeps_system_tables(
         if stored_hashes.contains(&hash.0) {
             continue;
         }
-        if stored_version.is_none() || versions[&hash.0].is_some() {
+        if !any_stored || versions[&hash.0].is_some() {
             continue;
         }
         return Err(DeploymentError::InvalidSchema {
@@ -405,7 +405,7 @@ fn check_deployment_keeps_system_tables(
                 .to_owned(),
         });
     }
-    if stored_version.is_some() && versions[&target.0].is_none() {
+    if any_stored && versions[&target.0].is_none() {
         return Err(DeploymentError::InvalidSchema {
             schema: target,
             reason: "cannot roll back to a version without Jazz's E2EE system tables: \
@@ -477,6 +477,20 @@ fn prepare(
             return Err(DeploymentError::SchemaHashMismatch { claimed, actual });
         }
         schemas.insert(actual.0, structural(schema));
+    }
+    // A column pinned to a merge-function version this build doesn't merge
+    // with is refused, wherever the schema came from.
+    for (hash, schema) in &schemas {
+        for table in schema.values() {
+            for column in &table.columns.columns {
+                crate::tools::public_schema::check_supported_merge_fn(column).map_err(
+                    |reason| DeploymentError::InvalidSchema {
+                        schema: SchemaHash(*hash),
+                        reason,
+                    },
+                )?;
+            }
+        }
     }
     if !schemas.contains_key(&request.target_schema_hash.0) {
         return Err(DeploymentError::MissingSchema {

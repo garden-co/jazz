@@ -169,6 +169,22 @@ pub fn normalized_merge_fn(version: Option<u32>) -> Option<u32> {
     version.filter(|version| *version != DEFAULT_MERGE_FN)
 }
 
+/// Refuse a column pinned to a merge-function version this build does not
+/// merge with. Until Core merges each column with its own version it
+/// merges with version 1 only, so a pin it would ignore is refused rather
+/// than accepted. The app-file reader and the deploy call it; the schema
+/// conversion does not, so Core's own tests can build pinned schemas.
+pub fn check_supported_merge_fn(column: &ColumnDescriptor) -> Result<(), String> {
+    match normalized_merge_fn(column.merge_fn) {
+        Some(version) if version > DEFAULT_MERGE_FN => Err(format!(
+            "{}: merge-function version {version} is not supported by this version of Jazz \
+             (it merges with version {DEFAULT_MERGE_FN})",
+            column.name_str()
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn deserialize_merge_fn<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u32>, D::Error> {
@@ -322,7 +338,10 @@ pub struct ColumnDescriptor {
     /// with (SPEC 4 §4.3). Absent means version 1, and version 1 is always
     /// absent: a column that names it serializes, hashes and compiles as
     /// one that names none, so only another version appears anywhere. Only
-    /// a text strategy takes one.
+    /// a text strategy takes one. Readers and the builder normalise it;
+    /// code that sets the field directly should go through
+    /// [`normalized_merge_fn`], or `Some(1)` compares and serializes apart
+    /// from `None` (it still hashes and compiles as `None`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
