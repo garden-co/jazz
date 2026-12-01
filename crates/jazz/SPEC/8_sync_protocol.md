@@ -68,7 +68,7 @@ source of truth and names each invariant's tests):
 - `INV-SYNC-50`: A non-durable client's local versions MUST NOT collide with its relay's: each is stored at the position of the node that numbered it.
 - `INV-SYNC-51`: A store that committed writes before it became a replica MUST keep them and refuse every upstream, saying why.
 - `INV-SYNC-52`: A replica MUST upload each commit's ops by stored names, as the schema view that wrote them stores them, keeping it pending while offline; a server MUST refuse a commit naming a stored table or column of a version it has not deployed, at once, with reason `schema_version_not_deployed`.
-- `INV-SYNC-53`: The authority MUST NOT name a writer's own row as written (instead of shipping it) unless the commit applied unmerged over the very version the writer built on and that version is still current (§8.3); every other row ships, and a writer whose image differs from the digest asks for the row whole.
+- `INV-SYNC-53`: The authority MUST NOT name a writer's own row as written (instead of shipping it) unless the commit applied unmerged over the very version the writer built on and that version is still current (§8.3); every other row ships, and a writer whose image differs from the digest asks for the row whole. A pending mark on an encrypted text column (E2EE §5.7) leaves the commit unmerged; its mark rows MUST travel in the same message as the fate.
 - `INV-SYNC-54`: An authority MUST mint its namespace when it is opened as the authority and keep it in its store. A replica that keeps another namespace than its upstream's MUST refuse that link with `AuthorityChanged`, upload nothing to it, fail its remote reads and its `Global` waits on writes still pending with that error, and keep its local rows and pending writes; only a new link tries again (§8.10).
 - `INV-SYNC-55`: A store whose file writes complete after its commits return MUST NOT tell a session a commit is in the store (`Stored`, or its own acceptance) until a persist covering that commit succeeded.
 - `INV-TX-2`, `INV-TX-11`, `INV-TX-23`: commit, seq and relay rules (ch. 3).
@@ -445,8 +445,11 @@ only if all of these hold:
    the commit moves the row between branches. A pending mark on an
    encrypted text column (E2EE §5.7) is not such a change: the version
    holds exactly the ciphertext the writer sent, so its digest is unchanged
-   and the row stays `as_written`. The writer learns of the mark from the
-   mark row, which ships with its settled rows (§8.4), and needs no
+   and the row stays `as_written`. An `as_written` row does not ship, so
+   the commit's mark rows (and the writer's eager merge inputs, §8.4)
+   travel in the same message as the fate and are installed with it, whole
+   (`INV-SYNC-10`): the writer never shows or builds on the value as sent
+   of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
    `ResendWhole`.
 3. The version is still the row's current one when fan-out ships the
    session's rows.
@@ -660,8 +663,13 @@ current connection's `Settled`. A node with no upstream settles locally
   carries, per such cell, a transient annotation: the derived origin, its
   mark and its refs. It is sync metadata only: never stored as history,
   never part of the version digest. Rows with no marks carry nothing extra.
-  Later marks and resolutions arrive as ordinary row inserts with their own
-  stream positions, so `since` resumption (§8.11) needs nothing new.
+  Mark and resolution rows are watched, fanned out and resumed through
+  their target row's watch, as supporting rows are: a read of the target
+  table carries them though it does not name `__e2ee_merge_resolutions`.
+  Later marks and resolutions ship as inserts with their own stream
+  positions to every live read that holds the target row, and for `since`
+  resumption (§8.11) a mark or resolution after `since` counts as a change
+  to its target row, which then ships with it.
 - **Merge inputs, eager for the writer.** A writer's fate's settled rows
   include, for each of its new marks, the ciphertexts of the `Effective`
   inputs it cannot hold (typically `held`, the version it missed) and,

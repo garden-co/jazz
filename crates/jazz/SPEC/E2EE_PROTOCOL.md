@@ -817,9 +817,15 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
   it belongs to (§5.7, "Core at accept time"). A resolution row only under
   `INV-E2EE-MERGE-4`, checked by the authority in this order, refusing with
   the first that fails:
-  1. the session passes the target table's update policy over the target
-     row's current image on `branch`, as an update that authors the target
-     column (`authorization-denied`). This check comes first, so a refusal
+  1. the session passes the target table's update policy for the target
+     row's current committed image on `branch`, as a no-op update that
+     authors the target column: `USING` over the committed image, and
+     `WITH CHECK` over the same image with the column authored
+     ([authorization](7_authorization.md)) (`authorization-denied`). A
+     target row that is deleted, or that the session may not read, is
+     refused `authorization-denied` in the same way as a row that does not
+     exist, so a resolution cannot probe whether a row exists. This check
+     comes first, so a refusal
      never tells a session without write access whether a mark or a
      resolution exists, as a serializable write fails as denied rather than
      as a conflict (SPEC 3 §3.7) and a base cannot probe for another
@@ -2992,8 +2998,10 @@ permission are enough to write (§5.1).
     `Effective(origin of c at B)` when it ends at the accepted version `B`
     the chain was built on. For a branch write built on its base branch,
     `B` is on the base branch (at the cut, for a frozen base);
-  - `held`: `Effective(origin of c in the image just before S)`, which for
-    a branch row's first version is an origin on the base branch;
+  - `held`: `Effective(origin of c in the image just before S)`, which is
+    an origin on the base branch when the branch has no version of the row
+    before `S` (a concurrent second first copy finds the first copier's
+    version on the branch);
   - `sent`: `Sent(S)`.
 
   The mark row stores them. For a branch-view copy it is the only record of
@@ -3079,7 +3087,7 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
 
 Nothing else changes: the same seq, authored columns, `updated_by` and
 `updated_at`, conflict analysis, late-write and predecessor rules, and
-fan-out. Reads stay bounded:
+fan-out. Reads stay proportionate to what they touch:
 
 - **Deciding a write** reads only the versions between its base and its seq
   (SPEC 4 §4.3).
@@ -3089,8 +3097,9 @@ fan-out. Reads stay bounded:
   versions after `M` up to the image are read, stopping at the first that
   wrote the column. If one did, the cell's origin is that later version and
   it is not pending; otherwise the origin is `M`, pending unless a
-  resolution exists. The result for a given image never changes, so Core may
-  cache it in memory.
+  resolution exists. This walk is linear in the versions written since the
+  cell's newest mark, and only rows with a mark pay it. The result for a
+  given image never changes, so Core caches it in memory.
 - **Effective inputs that are pending themselves** resolve through their own
   marks, recursing only through unresolved marks.
 
@@ -3262,7 +3271,11 @@ resolution rows like any rows, and a relay's own replica shows pending cells
 as any replica does. A replica with no upstream is the authority for its
 sessions and applies these rules. Mark and resolution rows are sharded on
 the **target** row's key, not their own, so they live with the target row
-and its shard's authority decides them.
+and its shard's authority decides them; when the target row's ownership key
+changes, its marks and resolutions move with it (SPEC 15 `INV-SHARD-7`). A
+branch mark whose refs name the base branch may need inputs held by another
+shard, which `FetchMergeInputs` reaches as other cross-shard evidence is
+reached (SPEC 15 `INV-SHARD-13`).
 
 **Equivalence with plaintext.** Core's decision and input selection are the
 same code over the same metadata; the merge function is pure, pinned and
