@@ -3,15 +3,16 @@
 //! - `generate` writes this build's corpus for `MERGE_FN`, only when that
 //!   version has none yet: a version's corpus is frozen once committed, and
 //!   a change to its results is a new `MERGE_FN`, never a regenerated file;
-//! - `check` runs every vector of the file on this build (native, or
-//!   `wasm32-wasip1` under a WASI runtime) and fails on any difference;
+//! - `check` holds the file to its pinned SHA-256, then runs every vector
+//!   on this build (native, or `wasm32-wasip1` under a WASI runtime) and
+//!   fails on any difference;
 //! - `frozen` also requires the file to be exactly what the generator
 //!   writes, so the generator and the committed file cannot drift.
 //!
 //! PATH defaults to the corpus of the current `MERGE_FN`, relative to the
 //! `jazz-text` crate.
 
-use jazz_text_conformance::{Corpus, check, corpus_path, generate, to_json};
+use jazz_text_conformance::{Corpus, check, check_frozen, corpus_path, generate, to_json};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -35,6 +36,11 @@ fn main() -> ExitCode {
         Some(mode @ ("check" | "frozen")) => {
             let text = std::fs::read_to_string(&path).expect("read corpus");
             let corpus: Corpus = serde_json::from_str(&text).expect("parse corpus");
+            // Both modes hold the file to its pinned hash first.
+            if let Err(error) = check_frozen(corpus.merge_fn, &text) {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
             let failures = check(&corpus);
             for failure in &failures {
                 eprintln!(
