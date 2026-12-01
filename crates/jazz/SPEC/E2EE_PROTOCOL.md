@@ -473,6 +473,7 @@ holds two kinds of row:
 | `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                          | same                                                      |
 | `role`                     | string, `mark` or `resolution`             | `mark`                                                                           | `resolution`                                              |
 | `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)` | null                                                      |
+| `chain`                    | `bytes`, nullable                          | What the commit sent for the cell before its last write, when it wrote it more than once (§5.7); null otherwise | null                                       |
 | `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                  | The digest the resolver merged                            |
 | `kind`                     | string, `merged` or `unreadable`, nullable | null                                                                             | set                                                       |
 | `value`                    | `bytes`, nullable                          | null                                                                             | Cell record of the merged value (§4.1), for `merged` only |
@@ -3015,6 +3016,15 @@ permission are enough to write (§5.1).
   The mark row stores them. For a branch-view copy it is the only record of
   the base-branch version the write was built on: history keeps same-branch
   bases only.
+- **Chain.** A commit can write one cell more than once (two updates of
+  the row in one transaction). Its version stores only the last value, and
+  plaintext Core folds the merge over each write in turn: the cell's first
+  write decides as above, and each later one merges over the one before it
+  as sent. The mark keeps what the commit sent for the cell before its
+  last write, oldest first, exactly as received, in `chain`; `sent` is
+  `Sent(S)`, the last. Core holds these values during the admission and
+  only stores them: it decrypts and computes nothing. A commit that wrote
+  the cell once has no chain.
 
 - **Inherited cells.** A branch row not yet copied into the branch reads the
   base branch's image; a copied row carries the base version's unauthored
@@ -3029,7 +3039,10 @@ permission are enough to write (§5.1).
   - `O` has a `merged` resolution: its value;
   - `O` has an `unreadable` resolution: `Sent(O)`, which reads
     `invalid-ciphertext` as any undecryptable cell does;
-  - otherwise (pending): derived locally as `merge(base, held, sent)`.
+  - otherwise (pending): derived locally as `merge(base, held, sent)`;
+    for a mark with a chain `c1, …, cn`, as plaintext Core's fold:
+    `m1 = merge(base, held, c1)`, then `m(i+1) = merge(ci, mi, c(i+1))`,
+    and the value is `merge(cn, mn, sent)`.
 
 **The merge function.** `merge(base, held, sent)` is exactly plaintext
 Core's rule (SPEC 4 §4.3, `INV-HIST-24`), applied to the decrypted values:
@@ -3174,7 +3187,8 @@ key binds it to its mark instead. On a refusal (§7):
 
 **The inputs digest.** A mark's refs never change: they are derived from
 immutable history. `inputs` is SHA-256 over the prefixed encoding of the
-three refs, truncated to its first 16 bytes; the mark's `base`, `held` and
+three refs (and of the chain, for a mark that has one), truncated to its
+first 16 bytes; the mark's `base`, `held` and
 `sent` columns hold each ref in the same encoding
 ([merge-input refs](E2EE_CRYPTO_FORMAT.md#merge-input-refs-version-1)).
 It is a digest of public metadata, not a cryptographic operation, so Core
@@ -3330,7 +3344,12 @@ stack depth, allocation failure or time. Each `MERGE_FN` has a frozen
 conformance corpus, `fixtures/text_merge_vectors_v<MERGE_FN>.json`, that
 every shipped artifact reproduces in CI, as the sync wire corpus is checked
 (`jazz::sync_wire_corpus`). A change that alters any vector's result is a
-new `MERGE_FN`. A version stays implemented while any deployed app pins it.
+new `MERGE_FN`. Every `MERGE_FN` also gives back the write as sent when
+the held value is the base, `merge(x, x, y) = y` byte for byte, within the
+budget: Core's decision takes the fast path there (SPEC 4 §4.3), so a
+version that broke it would change what a merge yields. A property test
+checks it over each version's corpus and a fuzzer, and fails on any merge
+that reaches the budget instead. A version stays implemented while any deployed app pins it.
 
 ## 6. Private local state
 

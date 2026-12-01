@@ -95,6 +95,8 @@ jsonschema = { version = "0.42", default-features = false }
 divan.workspace = true
 jazz-benchmark-guard = { path = "../benchmark-guard" }
 hdrhistogram = "7.5.4"
+# The reference merge, for tests that derive encrypted text merges.
+jazz-text.workspace = true
 tempfile = "3.27.0"
 tar = "0.4"
 libc = "0.2"

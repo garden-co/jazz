@@ -82,6 +82,7 @@ mod conflicts;
 mod pending;
 pub use crate::wire::TransportError;
 pub(crate) use conflicts::Built;
+pub use conflicts::CellRef;
 pub use conflicts::WriteConflict;
 pub use large_delta::{CellDelta, WireDelta};
 pub(crate) use pending::PENDING_DDL;
@@ -18280,6 +18281,7 @@ impl Db {
                 inner.possession.replace(Some(Rc::new(possession)));
                 inner.merge_bases.replace(std::mem::take(&mut built));
                 inner.as_sent.borrow_mut().clear();
+                inner.forget_decisions();
                 let applied = (async {
                     inner.note_inherited_merge_bases(&prepared).await?;
                     inner
@@ -18288,6 +18290,9 @@ impl Db {
                     for op in &prepared {
                         inner.apply_as(op, who, seq, None, Some(retention)).await?;
                     }
+                    // Encrypted text cells whose merge decision said
+                    // "merge" get their marks with the writes (E2EE §5.7).
+                    inner.insert_marks(seq, Some(retention)).await?;
                     inner.finish_checks(seq).await?;
                     if serializable {
                         inner
@@ -18301,6 +18306,7 @@ impl Db {
                 inner.merging.set(false);
                 built = inner.merge_bases.take();
                 inner.inherited_merge_bases.take();
+                inner.forget_decisions();
                 // Rows a text merge changed are not as their writer sent them
                 // (an unmerged text write notes no value as sent).
                 merged = inner

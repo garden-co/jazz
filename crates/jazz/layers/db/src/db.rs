@@ -53,12 +53,18 @@ pub use large_ops::{
 };
 #[path = "sync.rs"]
 pub(crate) mod sync;
+#[path = "text_marks.rs"]
+mod text_marks;
+pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
     FollowMemoStats, FollowReadHook, follow_memo_stats_for_test, set_follow_memo_oracle_for_test,
     set_follow_read_hook_for_test,
 };
 pub use sync::{ORIGIN_ENTRY_RETENTION_MS, origin_node};
+pub use text_marks::{CellOrigin, decode_chain, encode_chain, inputs_digest};
+#[cfg(feature = "testing")]
+pub use text_marks::{DecisionRecord, branch_key_for_test};
 
 #[cfg(feature = "e2ee-client")]
 #[path = "e2ee_ledger.rs"]
@@ -2271,6 +2277,13 @@ impl Db {
                 merge_bases: RefCell::new(HashMap::new()),
                 inherited_merge_bases: RefCell::new(HashMap::new()),
                 decision_reads: Cell::new(0),
+                #[cfg(feature = "testing")]
+                blind_link_fast_paths: Cell::new(0),
+                decisions: RefCell::default(),
+                #[cfg(feature = "testing")]
+                decision_log: RefCell::default(),
+                origins: RefCell::default(),
+                origin_lookups: Cell::new(0),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -9123,10 +9136,12 @@ impl Store {
                 MergeStrategy::Lww => continue,
                 // An encrypted text column's stored `bytes` (SPEC 4
                 // `INV-HIST-24`): Core cannot read its values, so it never
-                // merges them. Until Core decides and records its merges
-                // (E2EE §5.7), its writes stand as sent, as an LWW column's do.
+                // merges them. Without the `e2ee-text-merge` gate its writes
+                // stand as sent, as an LWW column's do; with it, Core decides
+                // and records its merges as marks (E2EE §5.7, `text_merged`).
                 MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html
-                    if matches!(column.ty, ValueType::Bytes) =>
+                    if matches!(column.ty, ValueType::Bytes)
+                        && !text_marks::sealed_text(column) =>
                 {
                     continue;
                 }
@@ -9254,8 +9269,17 @@ impl Store {
                 None => return Ok(None),
             },
         };
+        // Decide first, from metadata alone, for every text column.
+        self.decide_text(table, row, held, (key, seq), &source, column, value)
+            .await?;
+        // An encrypted column's write stands as sent: the decision is its
+        // mark (E2EE §5.7), and the version is the value as sent, so it
+        // keeps no as-sent version and stays as written (SPEC 8 §8.3).
+        if text_marks::sealed_text(column) {
+            return Ok(None);
+        }
         let merged = self
-            .text_merge(table, row, held, (key, seq), source, column, value)
+            .text_merge(table, row, held, key, column, value)
             .await?;
         let (merged, sent) = match merged {
             Some((merged, cell)) => (Some(merged), Some((value.clone(), cell))),
@@ -9368,8 +9392,7 @@ impl Store {
         table: &Table,
         row: RowUuid,
         held: Option<&[u8]>,
-        (key, seq): (&[u8], u64),
-        source: MergeSource,
+        key: &[u8],
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<Option<(String, Sql)>, Error> {
@@ -9405,31 +9428,19 @@ impl Store {
                 }
             }
             None => {
-                let base = match source {
-                    MergeSource::Chain(built) => {
-                        self.merge_base((&table.stored, row, key), built, seq, &column.stored)
+                // The decision's base, read as plaintext Core reads it.
+                let cell = (
+                    table.stored.clone(),
+                    row,
+                    key.to_vec(),
+                    column.stored.clone(),
+                );
+                let base = match self.decided_base(&cell) {
+                    Some(base) => {
+                        self.read_ref((&table.stored, row), &base, &column.stored)
                             .await?
                     }
-                    // The copy lands as the head's first version over a
-                    // frozen base: the authority copies the base as of the
-                    // cut, which is the version the writer edited, so there
-                    // is nothing to merge with. Merging over the held base
-                    // row would pull in its edits after the cut.
-                    MergeSource::Inherited {
-                        from, frozen: true, ..
-                    } if held == from.as_slice() => {
-                        return Ok(None);
-                    }
-                    // The head's first version, built on the base's: its
-                    // value is the merge base, whatever the head holds now.
-                    MergeSource::Inherited { from, built, .. } => {
-                        self.inherited_merge_base(
-                            (&table.stored, row, &from),
-                            built,
-                            &column.stored,
-                        )
-                        .await?
-                    }
+                    None => return Ok(None),
                 };
                 let Some(base) = base else {
                     return Ok(None);
@@ -11606,6 +11617,23 @@ struct Store {
     /// How many history versions merge decisions have read (SPEC 4 §4.3):
     /// what their cost is measured by.
     pub(crate) decision_reads: Cell<u64>,
+    /// How many decisions the bounded read took the fast path on where the
+    /// whole-row read merged (a chain ending at a blind link, SPEC 4 §4.3).
+    #[cfg(feature = "testing")]
+    pub(crate) blind_link_fast_paths: Cell<u64>,
+    /// On the authority, the text merge decisions of the upload being
+    /// applied, by cell ([`text_marks`]). Empty otherwise.
+    decisions: RefCell<text_marks::Decisions>,
+    /// Every merge decision that said "merge", for tests to compare
+    /// plaintext and encrypted Core by.
+    #[cfg(feature = "testing")]
+    decision_log: RefCell<Vec<text_marks::DecisionRecord>>,
+    /// Cell origins found, by cell and image ([`Store::cell_origin`]).
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    origins: RefCell<HashMap<(text_marks::CellKey, u64), text_marks::CellOrigin>>,
+    /// How many mark lookups cell origins have made.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) origin_lookups: Cell<u64>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
