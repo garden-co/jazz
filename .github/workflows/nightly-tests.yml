@@ -193,7 +193,14 @@ jobs:
     name: Report nightly failures
     if: ${{ always() && github.event_name == 'schedule' }}
     needs:
-      [oracle-300, browser-soak, benchmark-api, durable-object-release-host, commit-seq-older-core, text-merge-differential-fuzz]
+      [
+        oracle-300,
+        browser-soak,
+        benchmark-api,
+        durable-object-release-host,
+        commit-seq-older-core,
+        text-merge-differential-fuzz,
+      ]
     runs-on: ubuntu-latest
     permissions:
       contents: read
