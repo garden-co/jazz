@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
-import { ownEchoes } from "@/src/lib/own-echoes";
+import { textFieldSync, type TextFieldSync } from "jazz-tools/text-field";
 
 export type InlineTextVariant = "title" | "heading" | "body";
 
@@ -10,11 +10,12 @@ export type InlineTextVariant = "title" | "heading" | "body";
  * block text. Astryx has no inline-editing primitive, so this is the one local
  * control (see globals.css and the PR's design-system gaps).
  *
- * It keeps a local copy while you type, reports each change together with the
- * value it was based on (so callers can send a minimal splice), and adopts a
- * collaborator's change as soon as the synced value moves away from that base.
- * A synced value that is only an older echo of its own typing (a thin client
- * shows a write once the server applied it) is not a change: see own-echoes.
+ * `textFieldSync` from jazz-tools keeps it and the row in step: each change is
+ * reported with the value it was based on (so callers can send a minimal
+ * splice), a synced value that is only a late echo of its own typing (a thin
+ * client shows a write once the server applied it) is skipped, and any other
+ * synced value is applied as a change, keeping the cursor with its text. The
+ * field is uncontrolled, so only the sync sets its text.
  */
 export function InlineText({
   value,
@@ -39,24 +40,35 @@ export function InlineText({
   onChange?: (next: string, base: string) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
 }) {
-  const [text, setText] = useState(value);
-  const base = useRef(value);
-  const [echoes] = useState(ownEchoes);
   const element = useRef<HTMLTextAreaElement | null>(null);
-
-  useEffect(() => {
-    if (echoes.isOwnEcho(value) || value === base.current) return;
-    base.current = value;
-    setText(value);
-  }, [value]);
+  const sync = useRef<TextFieldSync | null>(null);
+  // The field's first text, given once: React writes a changed `defaultValue`
+  // into a field nobody typed in yet, bypassing the sync.
+  const [initial] = useState(value);
+  // The latest callback, so the sync is set up once per field.
+  const changed = useRef(onChange);
+  changed.current = onChange;
 
   // Browsers without `field-sizing: content` grow the area by hand.
-  useLayoutEffect(() => {
+  const resize = () => {
     const area = element.current;
     if (!area || CSS.supports("field-sizing", "content")) return;
     area.style.height = "auto";
     area.style.height = `${area.scrollHeight}px`;
-  }, [text]);
+  };
+
+  useEffect(() => {
+    const synced = textFieldSync(element.current!, {
+      onChange: (next, { editedFrom }) => changed.current?.(next, editedFrom),
+    });
+    sync.current = synced;
+    return () => synced.destroy();
+  }, []);
+
+  useLayoutEffect(() => {
+    sync.current?.apply(value);
+    resize();
+  }, [value]);
 
   return (
     <textarea
@@ -70,19 +82,12 @@ export function InlineText({
       data-checked={isChecked ? "true" : undefined}
       aria-label={label}
       rows={1}
-      value={text}
+      defaultValue={initial}
       placeholder={isReadOnly ? undefined : placeholder}
       readOnly={isReadOnly}
       autoFocus={hasAutoFocus}
       spellCheck
-      onChange={(event) => {
-        const next = event.target.value;
-        const previous = base.current;
-        base.current = next;
-        echoes.wrote(next);
-        setText(next);
-        onChange?.(next, previous);
-      }}
+      onInput={resize}
       onKeyDown={onKeyDown}
     />
   );
