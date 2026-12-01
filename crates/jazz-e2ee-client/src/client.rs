@@ -966,6 +966,22 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().pass_limits = Some((batches, deliveries));
     }
 
+    /// Makes delivery passes wait after their last read, before they settle
+    /// the queue of member changes, until called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_passes_after_read_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
+    }
+
+    /// Whether a delivery pass is waiting after its last read (see
+    /// [`E2eeClient::hold_passes_after_read_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pass_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().pass_held
+    }
+
     /// The pass over `space` this client still owes after changing its
     /// members, if any: its failed or premature passes in a row, and how
     /// long until the next may run (`None`: no wait).

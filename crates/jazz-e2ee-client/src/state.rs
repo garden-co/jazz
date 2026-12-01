@@ -815,6 +815,13 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Tests: a delivery pass waits after its last read, before it settles
+    /// the queue, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_passes_after_read: bool,
+    /// Tests: a pass is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub pass_held: bool,
     /// Tests: the most batches one delivery pass writes, and the most
     /// deliveries in each, in place of the release's bounds.
     #[cfg(any(test, feature = "testing"))]

@@ -436,6 +436,17 @@ impl E2eeClient {
             .get(space)
             .map(|pending| pending.queued);
         let outcome = self.deliver_pass_batches(db, space, resume).await?;
+        #[cfg(any(test, feature = "testing"))]
+        std::future::poll_fn(|_| {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.pass_held = watch.hold_passes_after_read;
+            if watch.pass_held {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
         if outcome.1 == PassOutcome::Served && queued.is_some() {
             let mut watch = self.shared.member_watch.borrow_mut();
             if watch.member_passes.get(space).map(|pending| pending.queued) == queued {
