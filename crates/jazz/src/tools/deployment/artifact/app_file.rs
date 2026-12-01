@@ -916,7 +916,8 @@ fn read_column(name: &str, spec: &Json, path: &str) -> Result<ColumnDescriptor, 
                      (\"text\", \"markdown\" or \"html\")",
                 ));
             }
-            descriptor.merge_fn = Some(version);
+            // Version 1 is the default: naming it changes nothing.
+            descriptor.merge_fn = crate::tools::public_schema::normalized_merge_fn(Some(version));
         }
         if let Some(target) = spec.get("references") {
             descriptor.references = Some(TableName::from(string(

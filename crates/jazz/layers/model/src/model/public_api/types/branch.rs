@@ -192,7 +192,7 @@ fn hash_column_descriptor(hasher: &mut jazz_types::sha256::Hasher, col: &ColumnD
 
     // Like a default, an absent merge-function version hashes as schemas
     // from before it did, so existing hashes stay put.
-    if let Some(version) = col.merge_fn {
+    if let Some(version) = super::normalized_merge_fn(col.merge_fn) {
         hasher.update(&[1]);
         hasher.update(&version.to_le_bytes());
     }

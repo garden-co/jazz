@@ -9,7 +9,9 @@ pub use crate::model::public_api::types::{
     Schema, SchemaBuilder, SchemaHash, TableName, TablePolicies, TableSchema, TableSchemaBuilder,
     Value, permissions, policy_expr,
 };
-pub use crate::model::public_api::types::{DEFAULT_MERGE_FN, PlainType, TextMerge};
+pub use crate::model::public_api::types::{
+    DEFAULT_MERGE_FN, PlainType, TextMerge, normalized_merge_fn,
+};
 pub use crate::model::transaction::{OpenTransactionId, TransactionId};
 /// Relation-backed policies (`PolicyExpr::ExistsRel`) use the query relation IR.
 pub use crate::query::{

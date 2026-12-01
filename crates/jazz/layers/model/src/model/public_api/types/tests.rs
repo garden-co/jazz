@@ -1151,11 +1151,11 @@ fn legacy_payload_enum_columns_hash_as_alpha_64_did() {
 }
 
 /// A text-merging column's merge-function version (SPEC 4 §4.3) is part of
-/// both schema identities only when a column pins one: a schema that pins
-/// none keeps the hashes it had before versions existed (pinned below from
-/// `main`), and pinning version 1 explicitly, or another version, makes a
-/// schema of its own. The compatibility id ignores it, as it does merge
-/// strategies. A model-level test because schema identity is a byte
+/// both schema identities only when a column pins one other than 1: a
+/// schema that pins none keeps the hashes it had before versions existed
+/// (pinned below from `main`), naming version 1 is the same schema as
+/// naming none, and another version makes a schema of its own. The
+/// compatibility id ignores it, as it does merge strategies. A model-level test because schema identity is a byte
 /// encoding: every node must compute the same one.
 #[test]
 fn merge_fn_versions_change_hashes_only_when_pinned() {
@@ -1170,6 +1170,9 @@ fn merge_fn_versions_change_hashes_only_when_pinned() {
             .columns[0];
         column.merge_strategy = Some(ColumnMergeStrategy::Markdown);
         column.merge_fn = merge_fn;
+        if let Some(version) = merge_fn {
+            *column = column.clone().merge_fn(version);
+        }
         schema
     };
     let runtime = |schema: &Schema| {
@@ -1186,12 +1189,33 @@ fn merge_fn_versions_change_hashes_only_when_pinned() {
     let public: Vec<_> = [None, Some(1), Some(2)]
         .map(|version| SchemaHash::compute(&docs(version)))
         .into();
-    assert_ne!(public[0], public[1]);
+    assert_eq!(public[0], public[1], "version 1 is the default");
     assert_ne!(public[1], public[2]);
+    // Even set on the field directly, version 1 hashes as none.
+    let mut direct = docs(None);
+    direct
+        .get_mut(&TableName::new("docs"))
+        .unwrap()
+        .columns
+        .columns[0]
+        .merge_fn = Some(1);
+    assert_eq!(SchemaHash::compute(&direct), public[0]);
+    assert_eq!(
+        runtime(&direct).version_id(),
+        runtime(&docs(None)).version_id()
+    );
+    let json = serde_json::to_value(&docs(Some(1))).unwrap();
+    assert_eq!(json, serde_json::to_value(&docs(None)).unwrap());
+    let read: ColumnDescriptor = serde_json::from_value(serde_json::json!({
+        "name": "title", "column_type": { "type": "Text" }, "nullable": false,
+        "merge_strategy": "Markdown", "merge_fn": 1
+    }))
+    .unwrap();
+    assert_eq!(read.merge_fn, None, "a stated version 1 reads as none");
     let versions: Vec<_> = [None, Some(1), Some(2)]
         .map(|version| runtime(&docs(version)))
         .into();
-    assert_ne!(versions[0].version_id(), versions[1].version_id());
+    assert_eq!(versions[0].version_id(), versions[1].version_id());
     assert_ne!(versions[1].version_id(), versions[2].version_id());
     assert_eq!(
         versions[0].compatibility_id(),
@@ -1225,10 +1249,12 @@ fn merge_fn_versions_need_a_text_strategy() {
     assert!(column(Some(ColumnMergeStrategy::Text), 1).is_ok());
     assert!(column(Some(ColumnMergeStrategy::Html), 7).is_ok());
     assert!(
-        column(None, 1)
+        column(None, 2)
             .unwrap_err()
             .contains("only taken by a text")
     );
+    // Version 1 is the default, kept as none: naming it is always fine.
+    assert!(column(None, 1).is_ok());
     assert!(
         column(Some(ColumnMergeStrategy::Text), 0)
             .unwrap_err()
