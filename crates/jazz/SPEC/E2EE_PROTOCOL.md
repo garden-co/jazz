@@ -3016,6 +3016,7 @@ permission are enough to write (§5.1).
   The mark row stores them. For a branch-view copy it is the only record of
   the base-branch version the write was built on: history keeps same-branch
   bases only.
+
 - **Chain.** A commit can write one cell more than once (two updates of
   the row in one transaction). Its version stores only the last value, and
   plaintext Core folds the merge over each write in turn: the cell's first
