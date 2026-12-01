@@ -163,6 +163,18 @@ pub struct LegacyEnumCase {
 /// with (SPEC 4 §4.3).
 pub const DEFAULT_MERGE_FN: u32 = 1;
 
+/// A column's merge-function version as the schema keeps it: version 1 is
+/// the default and is kept as none, so naming it changes nothing.
+pub fn normalized_merge_fn(version: Option<u32>) -> Option<u32> {
+    version.filter(|version| *version != DEFAULT_MERGE_FN)
+}
+
+fn deserialize_merge_fn<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    Option::<u32>::deserialize(deserializer).map(normalized_merge_fn)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ColumnMergeStrategy {
     Counter,
@@ -307,9 +319,15 @@ pub struct ColumnDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_strategy: Option<ColumnMergeStrategy>,
     /// The merge-function version (`MERGE_FN`) a text-merging column merges
-    /// with (SPEC 4 §4.3). Absent means version 1. Only a text strategy
-    /// takes one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// with (SPEC 4 §4.3). Absent means version 1, and version 1 is always
+    /// absent: a column that names it serializes, hashes and compiles as
+    /// one that names none, so only another version appears anywhere. Only
+    /// a text strategy takes one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_merge_fn"
+    )]
     pub merge_fn: Option<u32>,
 }
 
@@ -353,7 +371,7 @@ impl ColumnDescriptor {
 
     /// Set the merge-function version a text-merging column merges with.
     pub fn merge_fn(mut self, version: u32) -> Self {
-        self.merge_fn = Some(version);
+        self.merge_fn = normalized_merge_fn(Some(version));
         self
     }
 

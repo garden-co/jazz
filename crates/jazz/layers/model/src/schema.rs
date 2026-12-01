@@ -518,8 +518,9 @@ impl RuntimeSchema {
                 }
             }
             for (column_name, version) in &table.merge_fns {
+                // Version 1 is the default, kept as none.
                 assert!(
-                    *version >= 1 && table.merge_strategy(column_name).text_format().is_some(),
+                    *version > 1 && table.merge_strategy(column_name).text_format().is_some(),
                     "a merge-function version needs a text-merging column: {}.{}",
                     table.name,
                     column_name

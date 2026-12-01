@@ -262,6 +262,26 @@ mod gate_on {
         assert_eq!(again.encryption(), loaded.encryption());
         let twice = rewrite(written.app.as_bytes(), written.permissions.as_bytes(), None).unwrap();
         assert_eq!(twice, written, "rewriting is idempotent");
+
+        // Version 1 is the default: naming it is the same app, and the
+        // writer leaves it out.
+        let named = notes_app(
+            r#"{ "type": "bytes", "merge": "text", "mergeFn": 1 }"#,
+            r#""columns": { "body": "string", "title": "string" }"#,
+        );
+        let unnamed = notes_app(
+            r#"{ "type": "bytes", "merge": "text" }"#,
+            r#""columns": { "body": "string", "title": "string" }"#,
+        );
+        let named_loaded = load(named.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
+        assert_eq!(
+            named_loaded.current_hash(),
+            load(unnamed.as_bytes(), PERMISSIONS.as_bytes())
+                .unwrap()
+                .current_hash()
+        );
+        let written = rewrite(named.as_bytes(), PERMISSIONS.as_bytes(), None).unwrap();
+        assert!(!written.app.contains("mergeFn"), "{}", written.app);
     }
 
     /// The table comes with the first version that declares an encrypted

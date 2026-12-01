@@ -19,8 +19,8 @@ use jazz_e2ee::protocol::content::cells::{
     CellInput, Opened, begin_stream, min_cell_record_len, open_cell, seal_cells,
 };
 use jazz_e2ee::protocol::content::{
-    ContentError, CreationFate, DataError, HeldKeys, HeldSpace, KeyMark, MissingKey, RowTarget,
-    WriteChoice, WriteKey,
+    ContentError, CreationFate, DataError, EncryptedColumn, HeldKeys, HeldSpace, KeyMark,
+    MissingKey, RowTarget, WriteChoice, WriteKey,
 };
 use jazz_e2ee::protocol::domain::{AppDomain, SharedDomain};
 use jazz_e2ee::protocol::records::space::SpaceAddress;

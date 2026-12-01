@@ -1169,7 +1169,8 @@ fn convert_table(
         if let Some(strategy) = strategy {
             merge_strategies.insert(column.name.as_str().to_owned(), strategy);
         }
-        if let Some(version) = column.merge_fn {
+        if let Some(version) = crate::model::public_api::types::normalized_merge_fn(column.merge_fn)
+        {
             merge_fns.insert(column.name.as_str().to_owned(), version);
         }
         columns.push(converted);
