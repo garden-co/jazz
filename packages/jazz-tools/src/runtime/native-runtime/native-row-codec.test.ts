@@ -383,7 +383,8 @@ describe("native row codec", () => {
         encodeNativeRowValues(columns, [{ type: "BigInt", value: at }]),
       );
       expect(decoded).toEqual([{ type: "BigInt", value: at }]);
-      expect(typeof decoded[0]!.value).toBe("bigint");
+      const [value] = decoded;
+      expect(value?.type === "BigInt" ? typeof value.value : value?.type).toBe("bigint");
     }
   });
 
