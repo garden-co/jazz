@@ -904,7 +904,7 @@ pub fn check_stored_column_type(
     }
     // An encrypted text column's strategy and merge-function version are
     // in its sealed type: cells sealed under one don't open under another
-    // (E2EE_SCHEMA_CHANGES.md §3.1).
+    // (E2EE_SCHEMA_CHANGES.md §3.2).
     if declared.merge != previous.merge {
         return Err(format!(
             "{path}: the encrypted column's merge strategy or merge-function version changes, \

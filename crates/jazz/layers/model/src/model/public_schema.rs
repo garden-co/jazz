@@ -10,7 +10,7 @@ pub use crate::model::public_api::types::{
     Value, permissions, policy_expr,
 };
 pub use crate::model::public_api::types::{
-    DEFAULT_MERGE_FN, PlainType, TextMerge, normalized_merge_fn,
+    DEFAULT_MERGE_FN, PlainType, TextMerge, check_supported_merge_fn, normalized_merge_fn,
 };
 pub use crate::model::transaction::{OpenTransactionId, TransactionId};
 /// Relation-backed policies (`PolicyExpr::ExistsRel`) use the query relation IR.

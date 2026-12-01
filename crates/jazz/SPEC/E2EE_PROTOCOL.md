@@ -480,9 +480,14 @@ holds two kinds of row:
 
 - **Key and index.** `(tableId, branch, rowId, columnId, at, role)` is
   unique, so there is one mark and at most one resolution per merged write.
-  An index on `(tableId, branch, rowId, columnId, at)` finds a cell's newest
-  mark in one lookup. A ref may name the base branch of `branch` (§5.7,
-  "Branches").
+  Schemas declare no unique constraints, so the key holds by construction:
+  only Core inserts a mark, once per merged write in its commit scope, and
+  R20 refuses a second resolution in the scope it inserts in. An index on
+  `(tableId, rowId, columnId, at)` finds a cell's newest mark in one lookup,
+  filtering `branch` among one cell's rows: a `bytes` column cannot order
+  a composite index. A later version of the table may add an ordered digest
+  of `branch` to it (the table is versioned like the fragment). A ref may
+  name the base branch of `branch` (§5.7, "Branches").
 - **Insert only.** No update or delete by any writer (R1), the backend and
   trusted writes included. Text-merging columns are refused on latest-only
   tables (SPEC 4 `INV-HIST-25`), so the version a row belongs to is never
