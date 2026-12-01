@@ -913,6 +913,16 @@ export class MemberWrite implements PromiseLike<MemberRow> {
   }
 }
 
+/** What an explicit delivery pass did (see {@link Keys.deliver}). */
+export type DeliveryOutcome = {
+  /** Deliveries written. */
+  delivered: number;
+  /** Spaces whose pass failed. */
+  failed: number;
+  /** Each failed space, with why its pass failed. */
+  failures: Array<{ space: { scopeId: string; id: string }; reason: string }>;
+};
+
 export class Keys {
   constructor(private readonly call: Call) {}
 
@@ -921,8 +931,12 @@ export class Keys {
    * new members, newly approved devices and rotated spaces get their keys.
    * It also runs by itself at start, on reconnect and when a member
    * changes in a space in use.
+   *
+   * Answers how many deliveries it wrote and, for each space whose pass
+   * failed, the space and the reason (also reported as `delivery-failed`).
+   * A failed pass is tried again at the runtime's next moments.
    */
-  deliver(): Promise<{ delivered: number; failed: number }> {
+  deliver(): Promise<DeliveryOutcome> {
     return this.call("keysDeliver");
   }
 

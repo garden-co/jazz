@@ -880,6 +880,88 @@ fn start_runtime(server: &Db, client: E2eeClient, db: &Rc<Db>) {
     runtime.stop();
 }
 
+/// Contract: the app's explicit delivery pass (`keysDeliver`) answers,
+/// for each held space whose pass failed, the space and the reason, and
+/// tells it `delivery-failed` as a pass the runtime runs itself does. A
+/// failure is not only a count the app cannot explain.
+///
+/// ```text
+/// alice holds "plans" ──keysDeliver, its pass fails──► { failed: 1,
+///   failures: [{ space: plans, reason }] } + delivery-failed(plans)
+/// ```
+#[test]
+fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let seen = reports_of(&alice);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+        let before = seen.borrow().len();
+
+        client.fail_passes_for_test(1);
+        let call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let answer = drive(&server, &[&db], async {
+            let mut call = call;
+            loop {
+                runtime.drive();
+                let waker = futures::task::noop_waker();
+                let mut context = std::task::Context::from_waker(&waker);
+                if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                    break answer;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{answer}");
+        assert_eq!(failures[0]["space"]["scopeId"], address.scope_id.as_str());
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("pass failed for the test"), "{reason}");
+        let told: Vec<_> = seen.borrow()[before..]
+            .iter()
+            .filter_map(|report| match report {
+                Report::DeliveryFailed { space, reason } => Some((space.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, address);
+        assert!(told[0].1.contains("pass failed for the test"), "{told:?}");
+    });
+}
+
 /// Alice rotates for eight other members. Selection reads everyone's
 /// public history in one batch, and acquiring the new key reads hers.
 #[test]

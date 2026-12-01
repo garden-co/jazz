@@ -1781,12 +1781,31 @@ async fn main_loop(this: Rc<Encryption>) {
                     };
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
-                            let failed = results.iter().filter(|(_, done)| done.is_err()).count();
-                            let delivered: usize = results
-                                .iter()
-                                .filter_map(|(_, done)| done.as_ref().ok())
-                                .sum();
-                            Ok(json!({ "delivered": delivered, "failed": failed }))
+                            // Each failure is answered with its space and
+                            // reason, and told `delivery-failed` like a
+                            // failure of the passes the runtime runs itself.
+                            let mut delivered = 0;
+                            let mut failures = Vec::new();
+                            for (space, done) in results {
+                                match done {
+                                    Ok(written) => delivered += written,
+                                    Err(error) => {
+                                        if let Ok(address) = crate::spaces::protocol_address(&space)
+                                        {
+                                            client.tell_delivery_failed(&address, &error);
+                                        }
+                                        failures.push(json!({
+                                            "space": { "scopeId": space.scope_id, "id": space.identifier },
+                                            "reason": describe(error),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(json!({
+                                "delivered": delivered,
+                                "failed": failures.len(),
+                                "failures": failures,
+                            }))
                         }
                         Err(error) => Err(describe(error)),
                     };
@@ -3122,7 +3141,7 @@ mod tests {
             .poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(
             result,
-            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0 })))
+            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0, "failures": [] })))
         );
         runtime.drive();
         assert_eq!(wakes.get(), 1, "the drained loop schedules no idle wakes");
