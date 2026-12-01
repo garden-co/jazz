@@ -6735,6 +6735,9 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // never a write's fate once it is accepted.
   "key-pending": "write_rejected",
   "space-pending": "write_rejected",
+  // A write of an encrypted text column over a link without encrypted text
+  // merges: refused by the authority, a write's fate.
+  "encrypted-text-merge-unsupported": "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */
