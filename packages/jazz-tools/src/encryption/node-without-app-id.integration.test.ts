@@ -56,7 +56,8 @@ it("a Node client with no appId founds under the app id and shares an encrypted 
   await named.db.insert(app.tasks, { projectId: project, title: "from named" }).wait({
     tier: "global",
   });
-  await named.db.encryption.keys.deliver();
+  // A failed pass fails here, not later as a timeout of the read.
+  expect(await named.db.encryption.keys.deliver()).toMatchObject({ failed: 0 });
   const titles = async (db: typeof named.db) =>
     (await db.all(app.tasks.where({ projectId: project }), { tier: "remote" }))
       .map((row) => row.title)
@@ -68,7 +69,8 @@ it("a Node client with no appId founds under the app id and shares an encrypted 
   await unnamed.db.insert(app.tasks, { projectId: project, title: "from unnamed" }).wait({
     tier: "global",
   });
-  await unnamed.db.encryption.keys.deliver();
+  // A failed pass fails here, not later as a timeout of the read.
+  expect(await unnamed.db.encryption.keys.deliver()).toMatchObject({ failed: 0 });
   await until(
     async () => ((await titles(named.db)).includes("from unnamed") ? true : undefined),
     "the client with appId to read the other's task",
