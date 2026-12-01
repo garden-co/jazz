@@ -683,7 +683,8 @@ current connection's `Settled`. A node with no upstream settles locally
   ships with a cell whose origin has a mark or a copy, the server ships the
   origin's mark and resolution rows of `__e2ee_merge_resolutions` in the
   same message, installed atomically with the row (§8.4.2), each as far as
-  the reader may read it (R19). The message is a `MergeRows`: the images,
+  the reader may read it (R19), and the cell's own newest mark or copy row
+  on the image's key always (admitted with the image, E2EE R19). The message is a `MergeRows`: the images,
   and per such cell a transient annotation (§8.4.1), the derived origin. It
   is sync metadata only: never stored as history, never part of the version
   digest. Rows with no marks carry nothing extra and ship as `Rows`.

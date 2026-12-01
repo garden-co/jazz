@@ -830,7 +830,14 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
 
 - R19. **Read.** A mark or resolution row is readable iff the session may
   read the target row: its table's read (`select`) policy passes for the
-  target row's image on `branch`, as a direct read of it would.
+  target row's image on `branch`, as a direct read of it would. One
+  exception, for what ships with a row (SPEC 8 §8.4): a cell's own newest
+  mark or copy row, on the key of an image the session receives, ships
+  with that image, admitted by the read that admitted the image (through a
+  branch view, the view's read). It holds only refs and a digest, of a row
+  the session already holds, and without it the replica could take the
+  value as sent as the effective one (`INV-E2EE-MERGE-7`). Resolutions,
+  other marks and every merge row asked for on its own stay under R19.
 - R20. **Insert.** A mark row only by Core, in the commit scope of the write
   it belongs to (§5.7, "Core at accept time"). A resolution row only under
   `INV-E2EE-MERGE-4`, checked by the authority in this order, refusing with
