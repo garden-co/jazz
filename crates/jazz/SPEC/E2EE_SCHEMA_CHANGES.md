@@ -180,12 +180,15 @@ app encrypts data it already stores. References: the
   Jazz's system tables. The space column and `id` stay plaintext: the server
   routes rows by them.
 - An encrypted column is stored as required `bytes`, and its stored default
-  is the empty value. It takes no `counter` or `g-set` merge strategy (the
-  server cannot merge ciphertext). An encrypted `string` column may take the
-  `text`, `markdown` or `html` strategy, which key holders merge
-  ([protocol](E2EE_PROTOCOL.md) §5.7); the strategy and the column's
-  merge-function version are part of its sealed type, and it takes no
-  equality index ([protocol](E2EE_PROTOCOL.md) §1.5). Names starting with
+  is the empty value. It has no merge strategy (the server cannot merge
+  ciphertext), except a text strategy on an encrypted text column: an
+  encrypted `string` column may declare `text`, `markdown` or `html`, and
+  its stored `bytes` column then carries that strategy and the column's
+  merge-function version (`MERGE_FN`) in the schema, where Core decides
+  merges by them and key holders compute them
+  ([protocol](E2EE_PROTOCOL.md) §5.7). Both are also part of its sealed
+  type, and the column takes no equality index
+  ([protocol](E2EE_PROTOCOL.md) §1.5). `counter` and `g-set` stay refused. Names starting with
   `__e2ee_` are Jazz's own.
 - A required encrypted column that rows may predate declares its plaintext
   default in the entry, where it is public; otherwise it is optional.

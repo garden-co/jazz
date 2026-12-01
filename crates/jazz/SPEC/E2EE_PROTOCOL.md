@@ -930,9 +930,20 @@ added by an updater.
     column ([schema changes](E2EE_SCHEMA_CHANGES.md) §3.2). A client that
     does not implement a column's `MERGE_FN` reports its cells
     `unsupported-format` and never resolves them.
-  - **Core must still see the strategy.** Core never opens the sealed type,
-    so it MUST know that a column is an encrypted text column, and its
-    `MERGE_FN`, from schema metadata it can read. 🔶 [#5506](https://github.com/garden-co/jazz/issues/5506) — which metadata carries them (the stored `bytes` column, against SPEC 4 `INV-HIST-24` and [schema changes](E2EE_SCHEMA_CHANGES.md) §3.1, or the encryption declarations, [core hooks](E2EE_CORE_HOOKS.md) H1) is open.
+  - **The strategy is declared on the stored column.** Core never opens
+    the sealed type, so an encrypted text column is stored as `bytes`
+    (§1.3) carrying its strategy and `MERGE_FN` in the schema, as a
+    plaintext text column does: they are in the schema hash, so every node
+    agrees on them, and Core decides by them as for plaintext. This is the
+    one merge strategy a stored `bytes` column may carry (SPEC 4
+    `INV-HIST-24`; [schema changes](E2EE_SCHEMA_CHANGES.md) §3.1), and on it
+    Core never merges: it only decides and records marks (§5.7).
+  - **The server cannot check that the column holds text.** Any writer Jazz
+    permits could encrypt a value that is not a string of the column's
+    type. Storage stays agnostic, as for any encrypted column: a reader
+    reports a plaintext that does not decode as the column's type
+    `invalid-ciphertext`, and a merge treats it as an unreadable input
+    (§5.7).
   - **No equality index.** The deploy and code generation refuse an
     equality index on an encrypted text column: a token computed before a
     merge would not match the merged value.
@@ -3144,8 +3155,12 @@ the resolver agree on which values were merged, so a replica bug or stale
 cache is refused before a value computed from the wrong inputs is stored.
 It holds refs only, never values.
 
-**Unreadable inputs.** Here an input is unreadable when it is
-`invalid-ciphertext` under a key the client holds; `key-pending`,
+**Unreadable inputs.** Storage stays agnostic, so a buggy or keyless client
+can write bytes that do not decrypt, and any writer can encrypt a value that
+is not a string of the column's type (§1.5). Here an input is unreadable
+when it is `invalid-ciphertext` under a key the client holds: authentication
+failed, the record is malformed, or the plaintext does not decode as the
+column's type. `key-pending`,
 `key-unavailable` and `unsupported-format` never count, and leave the mark
 pending.
 
