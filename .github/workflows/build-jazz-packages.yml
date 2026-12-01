@@ -914,13 +914,23 @@ jobs:
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         timeout-minutes: 5
         with:
-          name: jazz-wasm-plain-pkg
-          path: crates/jazz-wasm/plain/pkg
-
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
           name: jazz-wasm-durable-object-pkg
           path: crates/jazz-wasm/durable-object/pkg
+
+      # Cut off and retried if stalled (8.7 min for 61 MB once, run 45312273989).
+      - id: stall-plain
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: jazz-wasm-plain-pkg
+          path: crates/jazz-wasm/plain/pkg
+      - if: steps.stall-plain.outcome == 'failure'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        timeout-minutes: 5
+        with:
+          name: jazz-wasm-plain-pkg
+          path: crates/jazz-wasm/plain/pkg
 
       # Cut off and retried if stalled (8.7 min for 61 MB once, run 45312273989).
       - id: stall3
