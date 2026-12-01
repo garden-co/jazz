@@ -16,7 +16,9 @@ use jazz::host::{HostTables, StoreFile};
 use jazz::ids::{AuthorSubject, RowUuid};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::storage::{SqlConnection, Storage, managed_emulation::EmulatedConnection};
+use jazz::storage::{
+    DefaultConnection, SqlConnection, Storage, managed_emulation::EmulatedConnection,
+};
 use jazz::tools::OpenTransactionId;
 use jazz::tools::deployment::artifact::{self, LoadedApp, encryption, system_tables};
 use serde_json::{Value as Json, json};
@@ -99,7 +101,7 @@ fn open_deployment<C: SqlConnection + Send>(
     ServerCore::open_deployment(genesis, store, Some(app.to_owned()), None, change, kept)
 }
 
-impl CoreHost for FileHost {
+impl CoreHost<DefaultConnection> for FileHost {
     fn store(&self) -> Result<StoreFile, String> {
         block_on(StoreFile::open(&self.path(), FileOptions::default()))
             .map_err(|error| error.to_string())
@@ -111,11 +113,11 @@ impl CoreHost for FileHost {
         app: &str,
         change: jazz::catalogue::CatalogueChange,
         kept: KeptValues,
-    ) -> Result<ServerCore, CatalogueApplyError> {
+    ) -> Result<ServerCore<DefaultConnection>, CatalogueApplyError> {
         open_deployment(self.store()?, genesis, app, change, kept)
     }
 
-    fn install_registry(&self, core: &mut ServerCore) -> Result<(), String> {
+    fn install_registry(&self, core: &mut ServerCore<DefaultConnection>) -> Result<(), String> {
         block_on(self.store()?.host_write("host_write", async |conn| {
             accounts::open(conn).await.map_err(accounts::storage_error)
         }))
@@ -517,7 +519,7 @@ fn the_founders_view_reads_on_the_objects_connection_inside_a_scope() {
 /// A host whose registry install leaves the core without one.
 struct NoRegistryHost(FileHost);
 
-impl CoreHost for NoRegistryHost {
+impl CoreHost<DefaultConnection> for NoRegistryHost {
     fn store(&self) -> Result<StoreFile, String> {
         self.0.store()
     }
@@ -528,11 +530,11 @@ impl CoreHost for NoRegistryHost {
         app: &str,
         change: jazz::catalogue::CatalogueChange,
         kept: KeptValues,
-    ) -> Result<ServerCore, CatalogueApplyError> {
+    ) -> Result<ServerCore<DefaultConnection>, CatalogueApplyError> {
         self.0.open_deployment(genesis, app, change, kept)
     }
 
-    fn install_registry(&self, _: &mut ServerCore) -> Result<(), String> {
+    fn install_registry(&self, _: &mut ServerCore<DefaultConnection>) -> Result<(), String> {
         Ok(())
     }
 }
