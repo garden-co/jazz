@@ -464,20 +464,20 @@ nothing. Unlike the space tables it names no space. Each row names a
 **target**: one cell of one version of an encrypted application row. It
 holds two kinds of row:
 
-| Column                     | Type                                       | Mark row                                                                         | Resolution row                                            |
-| -------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `tableId`                  | `uuid`                                     | The target table's catalogue identity                                            | same                                                      |
-| `branch`                   | `bytes`                                    | The target branch key                                                            | same                                                      |
-| `rowId`                    | `uuid`                                     | The target row                                                                   | same                                                      |
-| `columnId`                 | `uuid`                                     | The target column's catalogue identity                                           | same                                                      |
-| `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                          | same                                                      |
-| `role`                     | string, `mark` or `resolution`             | `mark`                                                                           | `resolution`                                              |
-| `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)` | null                                                      |
-| `chain`                    | `bytes`, nullable                          | What the commit sent for the cell before its last write, when it wrote it more than once (§5.7); null otherwise | null                                       |
-| `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                  | The digest the resolver merged                            |
-| `kind`                     | string, `merged` or `unreadable`, nullable | null                                                                             | set                                                       |
-| `value`                    | `bytes`, nullable                          | null                                                                             | Cell record of the merged value (§4.1), for `merged` only |
-| `$createdBy`, `$createdAt` |                                            | Core (a system write)                                                            | The resolving session and when: attribution, not a gate   |
+| Column                     | Type                                       | Mark row                                                                                                        | Resolution row                                            |
+| -------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `tableId`                  | `uuid`                                     | The target table's catalogue identity                                                                           | same                                                      |
+| `branch`                   | `bytes`                                    | The target branch key                                                                                           | same                                                      |
+| `rowId`                    | `uuid`                                     | The target row                                                                                                  | same                                                      |
+| `columnId`                 | `uuid`                                     | The target column's catalogue identity                                                                          | same                                                      |
+| `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                                                         | same                                                      |
+| `role`                     | string, `mark` or `resolution`             | `mark`                                                                                                          | `resolution`                                              |
+| `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)`                                | null                                                      |
+| `chain`                    | `bytes`, nullable                          | What the commit sent for the cell before its last write, when it wrote it more than once (§5.7); null otherwise | null                                                      |
+| `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                                                 | The digest the resolver merged                            |
+| `kind`                     | string, `merged` or `unreadable`, nullable | null                                                                                                            | set                                                       |
+| `value`                    | `bytes`, nullable                          | null                                                                                                            | Cell record of the merged value (§4.1), for `merged` only |
+| `$createdBy`, `$createdAt` |                                            | Core (a system write)                                                                                           | The resolving session and when: attribution, not a gate   |
 
 - **Key and index.** `(tableId, branch, rowId, columnId, at, role)` is
   unique, so there is one mark and at most one resolution per merged write.
