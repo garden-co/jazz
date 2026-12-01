@@ -15267,7 +15267,14 @@ impl Db {
             for ((table, row, key), keys) in &written_keys {
                 // Merge rows travel only over a link that takes part in
                 // encrypted text merges.
-                if !merges_here && merges_table.as_ref() == Some(table) {
+                if merges_table.as_ref() == Some(table)
+                    && (!merges_here
+                        || !(keys.iter().any(|k| watch.contains(k))
+                            && readable(inner, &policies, table, *row, key, policy).await?))
+                {
+                    // A merge row this reader may not read (R19) ships
+                    // nothing, not even an eviction: it would tell of a
+                    // merge on a row the reader no longer sees.
                     continue;
                 }
                 if keys.iter().any(|k| watch.contains(k)) {

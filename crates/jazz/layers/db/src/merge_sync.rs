@@ -309,6 +309,48 @@ impl Store {
         }
     }
 
+    /// The cell's newest mark or copy row at or before `image` on the
+    /// image's own branch, if the reader may read it.
+    async fn entry_row(
+        &self,
+        cell: (&str, RowUuid, &[u8]),
+        column: &str,
+        image: u64,
+        (policies, policy): Reader<'_>,
+        extras: &mut MergeExtras,
+    ) -> Result<(), Error> {
+        let (merges, filter, params) = self.merge_cell(cell, column).await?;
+        let filter = format!(
+            "{filter} AND {role} IN ('mark', 'copy') AND {at} <= ?5 ORDER BY {at} DESC LIMIT 1",
+            role = quote(merges.stored_name("role")),
+            at = quote(merges.stored_name("at")),
+        );
+        let image = image as i64;
+        let mut bound: Vec<&dyn crate::storage::ToSql> = params
+            .iter()
+            .map(|p| p as &dyn crate::storage::ToSql)
+            .collect();
+        bound.push(&image);
+        for row in self
+            .images_where(&merges.stored, false, &filter, &bound)
+            .await?
+        {
+            if readable_existing(
+                self,
+                policies,
+                &merges.stored,
+                RowUuid::from_bytes(row.id),
+                &row.key,
+                policy,
+            )
+            .await?
+            {
+                extras.push_image(row);
+            }
+        }
+        Ok(())
+    }
+
     /// The origin's mark and resolution rows the reader may read.
     async fn origin_rows(
         &self,
@@ -366,6 +408,12 @@ impl Store {
             if origin == CellOrigin::Unmarked {
                 continue;
             }
+            // The cell's own newest mark or copy on the image's branch,
+            // besides the origin's: a relay that loses the annotation then
+            // still holds the evidence that the cell is marked, and holds
+            // the row back (an inherited cell's origin is on the base).
+            self.entry_row(cell, &column, image.at.seq, reader, extras)
+                .await?;
             self.origin_rows((&image.table, row), &column, &origin, reader, extras)
                 .await?;
             extras.push_merge(MergeAnnotation {
