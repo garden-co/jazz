@@ -948,7 +948,11 @@ fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
         assert_eq!(failures[0]["space"]["scopeId"], address.scope_id.as_str());
         assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
         let reason = failures[0]["reason"].as_str().unwrap();
-        assert!(reason.contains("pass failed for the test"), "{reason}");
+        // `"<code>: <message>"`, in the answer and the report alike.
+        assert!(
+            reason.starts_with("store: ") && reason.contains("pass failed for the test"),
+            "{reason}"
+        );
         let told: Vec<_> = seen.borrow()[before..]
             .iter()
             .filter_map(|report| match report {
@@ -958,7 +962,7 @@ fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
             .collect();
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(told[0].0, address);
-        assert!(told[0].1.contains("pass failed for the test"), "{told:?}");
+        assert_eq!(told[0].1, reason, "the report's reason is the answer's");
     });
 }
 

@@ -2288,45 +2288,7 @@ fn status_name(status: AccountStatus) -> &'static str {
 
 /// A runtime error as JS sees it: a stable code, then the message.
 fn describe(error: ClientError) -> String {
-    if let ClientError::AccountResetPublication {
-        record_ids,
-        refused,
-        source,
-    } = &error
-    {
-        let code = match source.as_ref() {
-            ClientError::Database(error) => error
-                .reason
-                .map_or(error.code.as_str(), |reason| reason.as_str()),
-            ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-            _ => "error",
-        };
-        return format!(
-            "publication: {}",
-            json!({
-                "stage": "account-reset",
-                "outcome": if *refused { "refused" } else { "unknown" },
-                "code": code,
-                "recordIds": record_ids.as_ref(),
-                "message": source.to_string(),
-            }),
-        );
-    }
-    let code = match &error {
-        ClientError::ApprovalAnswered => "approval-answered",
-        ClientError::NoChallenge => "no-challenge",
-        ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
-        ClientError::Store(_) => "store",
-        ClientError::Closed => "closed",
-        ClientError::NoAccount => "no-account",
-        ClientError::Unsupported(_) => "unsupported",
-        ClientError::Database(_) => "database",
-        // The protocol's own code when it has one (`recovery-root-mismatch`,
-        // `stale-state`, ...): what a caller tells expected refusals by.
-        ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-        _ => "error",
-    };
-    format!("{code}: {error}")
+    error.describe()
 }
 
 /// Move the JSON string's allocation into a zeroizing buffer and parse it

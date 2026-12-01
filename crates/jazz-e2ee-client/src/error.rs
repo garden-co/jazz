@@ -60,6 +60,57 @@ pub enum ClientError {
     Closed,
 }
 
+impl ClientError {
+    /// The error as the app is told it, in an operation's error, a
+    /// `keysDeliver` failure's `reason` and a `delivery-failed` report's:
+    /// `"<code>: <message>"`, where `<code>` is the protocol's own code when
+    /// it has one (`stale-state`, ...), else the error's kind (`database`,
+    /// `store`, `no-account`, ...). A failed account-reset publication is
+    /// `"publication: <JSON>"` with its stage, outcome, code, record ids and
+    /// message.
+    pub fn describe(&self) -> String {
+        if let ClientError::AccountResetPublication {
+            record_ids,
+            refused,
+            source,
+        } = self
+        {
+            let code = match source.as_ref() {
+                ClientError::Database(error) => error
+                    .reason
+                    .map_or(error.code.as_str(), |reason| reason.as_str()),
+                ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
+                _ => "error",
+            };
+            return format!(
+                "publication: {}",
+                serde_json::json!({
+                    "stage": "account-reset",
+                    "outcome": if *refused { "refused" } else { "unknown" },
+                    "code": code,
+                    "recordIds": record_ids.as_ref(),
+                    "message": source.to_string(),
+                }),
+            );
+        }
+        let code = match self {
+            ClientError::ApprovalAnswered => "approval-answered",
+            ClientError::NoChallenge => "no-challenge",
+            ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
+            ClientError::Store(_) => "store",
+            ClientError::Closed => "closed",
+            ClientError::NoAccount => "no-account",
+            ClientError::Unsupported(_) => "unsupported",
+            ClientError::Database(_) => "database",
+            // The protocol's own code when it has one (`recovery-root-mismatch`,
+            // `stale-state`, ...): what a caller tells expected refusals by.
+            ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
+            _ => "error",
+        };
+        format!("{code}: {self}")
+    }
+}
+
 impl From<jazz_e2ee::Error> for ClientError {
     fn from(error: jazz_e2ee::Error) -> Self {
         Self::Protocol(error.into())

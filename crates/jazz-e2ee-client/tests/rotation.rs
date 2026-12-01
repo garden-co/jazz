@@ -317,7 +317,7 @@ fn rotation_dispatches_the_remaining_deliveries_after_the_successor_commits() {
         panic!("expected a background delivery failure, got {failed:?}");
     };
     assert_eq!(failed_space, &address);
-    assert_eq!(*reports.borrow(), [(address.clone(), error.to_string())]);
+    assert_eq!(*reports.borrow(), [(address.clone(), error.describe())]);
     // Not tried again before its retry wait, so not reported again.
     assert!(sync().is_empty());
     assert_eq!(reports.borrow().len(), 1);
