@@ -4705,8 +4705,9 @@ public func generateDeviceKey()throws  -> String  {
 })
 }
 /**
- * **Internal conformance hook, not API: it may change or go without
- * notice.** One text-merge conformance vector
+ * **Internal conformance hook, not API, with no API-stability promise: it
+ * may change or go without notice, and isn't in the public docs.** One
+ * text-merge conformance vector
  * (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
  * this library's `jazz-text`, so the platform conformance tests (Swift on
  * the iOS simulator, Kotlin on the Android emulator) check the shipped
@@ -4746,7 +4747,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_func_generate_device_key() != 27994) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_jazz_ffi_checksum_func_internal_text_merge_conformance_vector() != 60930) {
+    if (uniffi_jazz_ffi_checksum_func_internal_text_merge_conformance_vector() != 58362) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_callcontrol_cancel() != 40454) {

@@ -1056,8 +1056,9 @@ pub fn generate_device_key() -> Result<String> {
     core::generate_device_key().map_err(JazzError::from)
 }
 
-/// **Internal conformance hook, not API: it may change or go without
-/// notice.** One text-merge conformance vector
+/// **Internal conformance hook, not API, with no API-stability promise: it
+/// may change or go without notice, and isn't in the public docs.** One
+/// text-merge conformance vector
 /// (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
 /// this library's `jazz-text`, so the platform conformance tests (Swift on
 /// the iOS simulator, Kotlin on the Android emulator) check the shipped
