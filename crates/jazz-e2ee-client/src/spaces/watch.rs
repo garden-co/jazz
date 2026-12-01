@@ -552,7 +552,10 @@ impl E2eeClient {
                     .insert(space.clone(), Default::default());
             }
         }
-        let member_passes = self.due_member_passes();
+        // The spaces this sync owes such a pass: those just changed (also
+        // offline, where the pass fails and waits) and those due again.
+        let mut member_passes = self.due_member_passes();
+        member_passes.extend(committed.iter().cloned());
         // Member rows this client deleted: their spaces' passes run now, so
         // a removal marks its space for rotation (protocol §3.5).
         self.serve_removals(db).await?;

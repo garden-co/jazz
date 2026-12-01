@@ -463,6 +463,11 @@ fn a_rotation_retry_reads_only_the_accounts_its_batch_uses() {
         server_member(&server, &alice, space, &member.id());
     }
     pump(&server, &alice.db);
+    // The pass Alice owes for adding herself in the setup is served first,
+    // so that only the rotation's rest is owed below.
+    let mut setup = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+    alice.sync_spaces(&server, &mut setup).unwrap();
+    drop(setup);
 
     let address = space_address(&alice, space);
     assert_eq!(alice.rotate(&server, &address).unwrap(), 100);
@@ -3984,6 +3989,62 @@ fn a_failed_pass_after_a_member_change_is_tried_again() {
             None
         );
         assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
+/// Contract: the pass that follows this client's change of a space's
+/// members, run offline, fails without counting as a failure in a row: back
+/// online, it is tried again after 2 s, as after a first failure, and
+/// delivers (protocol §3.4).
+///
+/// ```text
+/// alice, offline: adds carol ──sync──► pass fails offline: due in 2 s, 0 failures
+/// alice, online: +1 s ──sync──► not yet       +1 s ──sync──► delivery written to carol
+/// ```
+#[test]
+fn a_member_change_pass_run_offline_is_tried_again_online() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        alice.client.set_online(false);
+        add_member(&server, &alice, space, &carol.id());
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((0, Some(wait))),
+            "an offline pass is not counted, and waits as a first failure"
+        );
+
+        alice.client.set_online(true);
+        let second = std::time::Duration::from_secs(1);
+        alice.client.advance_settle_clock(wait - second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            0,
+            "retried before its wait"
+        );
+        alice.client.advance_settle_clock(second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
     });
 }
 
