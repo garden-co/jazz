@@ -73,3 +73,20 @@ pub fn resolve_text_range(
     let range: Range = from_json(range)?;
     to_json(&range.resolve(&text, version.map(|v| v as u64)))
 }
+
+/// Test-only: one text-merge conformance vector
+/// (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
+/// this artifact's `jazz-text`: the result, `null` past the budget, or an
+/// error for an unknown version or format. Not a host API.
+#[napi(js_name = "__testTextMergeVector", skip_typescript)]
+pub fn test_text_merge_vector(
+    merge_fn: u32,
+    format: String,
+    base: String,
+    held: String,
+    sent: String,
+    budget: String,
+) -> napi::Result<Option<String>> {
+    jazz_text::merge_for_corpus(merge_fn, &format, &base, &held, &sent, &budget)
+        .map_err(napi::Error::from_reason)
+}

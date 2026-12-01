@@ -962,6 +962,11 @@ RustBuffer uniffi_jazz_ffi_fn_func_generate_device_key(RustCallStatus *_Nonnull 
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_FUNC_TEXT_MERGE_CONFORMANCE_VECTOR
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_FUNC_TEXT_MERGE_CONFORMANCE_VECTOR
+RustBuffer uniffi_jazz_ffi_fn_func_text_merge_conformance_vector(uint32_t merge_fn, RustBuffer format, RustBuffer base, RustBuffer held, RustBuffer sent, uint64_t budget, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_FFI_JAZZ_FFI_RUSTBUFFER_ALLOC
 #define UNIFFI_FFIDEF_FFI_JAZZ_FFI_RUSTBUFFER_ALLOC
 RustBuffer ffi_jazz_ffi_rustbuffer_alloc(uint64_t size, RustCallStatus *_Nonnull out_status
@@ -1225,6 +1230,12 @@ void ffi_jazz_ffi_rust_future_complete_void(uint64_t handle, RustCallStatus *_No
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_FUNC_GENERATE_DEVICE_KEY
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_FUNC_GENERATE_DEVICE_KEY
 uint16_t uniffi_jazz_ffi_checksum_func_generate_device_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_FUNC_TEXT_MERGE_CONFORMANCE_VECTOR
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_FUNC_TEXT_MERGE_CONFORMANCE_VECTOR
+uint16_t uniffi_jazz_ffi_checksum_func_text_merge_conformance_vector(void
     
 );
 #endif
