@@ -1149,7 +1149,7 @@ h6 {
   flex-direction: column;
   justify-content: flex-end;
   gap: var(--spacing-4);
-  padding: clamp(1.5rem, 5vw, 4rem);
+  padding: clamp(1.25rem, 3vw, 2.5rem);
   /* The hero sits on a dark image in both themes. */
   color: #fff;
   text-shadow: 0 1px 12px rgb(0 0 0 / 0.6);
