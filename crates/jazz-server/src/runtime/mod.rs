@@ -3757,6 +3757,7 @@ mod tests {
                             default: None,
                         },
                         sealed_type: None,
+                        merge: None,
                     },
                 )]),
                 equality: Vec::new(),

@@ -505,6 +505,9 @@ const IDENTITY: CellIdentity<'static> = CellIdentity {
 };
 const TEXT_TYPE: &[u8] = br#"{"column_type":{"type":"Text"},"nullable":false}"#;
 const BYTES_TYPE: &[u8] = br#"{"column_type":{"type":"Bytea"},"nullable":false}"#;
+/// An encrypted text column's sealed type (crypto format, cell type):
+/// markdown, merge-function version 1, optional.
+const MERGE_TEXT_TYPE: &[u8] = br#"{"column_type":{"type":"Text"},"merge":{"function":1,"strategy":"markdown"},"nullable":true}"#;
 
 fn frames(mut value: &[u8]) -> Vec<Vec<u8>> {
     let mut parts = Vec::new();
@@ -1014,4 +1017,18 @@ fn equality_values_of_json_and_arrays() {
     assert_eq!(token(&nested_texts, a), Err(Error::InvalidInput));
     assert!(token(&nested_texts, nested).is_ok());
     assert!(token(&texts, E::Null).is_ok());
+}
+
+/// The cell context of an encrypted text column binds its sealed type,
+/// `merge` key and all, as the last field: pinned bytes (protocol §1.5).
+#[test]
+fn an_encrypted_text_columns_cell_context() {
+    let context = records::cell_context(&IDENTITY, MERGE_TEXT_TYPE).unwrap();
+    let parts = frames(&context);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1], MERGE_TEXT_TYPE);
+    assert_eq!(
+        to_hex(&context),
+        "000001214a4532430100000008746573742d617070000000186a617a7a2e653265652e63656c6c2d7265636f72642e76310000002430303030303030302d303030302d303030302d303030302d3030303030303030303030310000002430303030303030302d303030302d303030302d303030302d3030303030303030303030320000002430303030303030302d303030302d303030302d303030302d3030303030303030303030330000002430303030303030302d303030302d373030302d383030302d3030303030303030303030340000002430303030303030302d303030302d303030302d303030302d3030303030303030303030350000002430303030303030302d303030302d343030302d383030302d303030303030303030303036000000000000005c7b22636f6c756d6e5f74797065223a7b2274797065223a2254657874227d2c226d65726765223a7b2266756e6374696f6e223a312c227374726174656779223a226d61726b646f776e227d2c226e756c6c61626c65223a747275657d"
+    );
 }
