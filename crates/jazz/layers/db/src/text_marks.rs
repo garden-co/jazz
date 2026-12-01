@@ -118,6 +118,10 @@ pub fn encode_chain(values: &[Vec<u8>]) -> Vec<u8> {
 /// The `chain` column's values; `None` when malformed.
 pub fn decode_chain(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let count = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    // A mark with no chain stores null, never an empty one.
+    if count == 0 {
+        return None;
+    }
     let mut rest = &bytes[4..];
     let mut values = Vec::new();
     for _ in 0..count {
@@ -276,7 +280,7 @@ impl Store {
                 chain
             };
             #[cfg(feature = "testing")]
-            self.decision_log.borrow_mut().push(DecisionRecord {
+            self.decision_log_pending.borrow_mut().push(DecisionRecord {
                 table: stored.clone(),
                 row,
                 branch: key.clone(),
@@ -296,9 +300,26 @@ impl Store {
         Ok(())
     }
 
-    /// Forget the decisions of an upload that did not land.
+    /// Forget the decisions of the upload being applied: before it, and
+    /// once its marks are inserted or it did not land.
     pub(crate) fn forget_decisions(&self) {
         self.decisions.borrow_mut().clear();
+    }
+
+    /// Start a test log of the upload about to apply's decisions: kept by
+    /// [`Self::log_landed_decisions`] only once the upload lands.
+    pub(crate) fn start_decision_log(&self) {
+        #[cfg(feature = "testing")]
+        self.decision_log_pending.borrow_mut().clear();
+    }
+
+    /// The upload landed: its decisions join the test log.
+    pub(crate) fn log_landed_decisions(&self) {
+        #[cfg(feature = "testing")]
+        {
+            let landed = std::mem::take(&mut *self.decision_log_pending.borrow_mut());
+            self.decision_log.borrow_mut().extend(landed);
+        }
     }
 
     /// The whole bytes a value holds, as stored: inline or chunked.
@@ -441,6 +462,13 @@ impl Store {
     /// `M`, the versions after `M` up to the image are read, stopping at the
     /// first that wrote the column. The answer for an image never changes,
     /// so it is cached.
+    ///
+    /// Only the head branch `key` is looked at. A cell a branch version
+    /// copied from its base branch without authoring it has its origin on
+    /// the base branch (E2EE §5.7, "Inherited cells"); following it there
+    /// is step 5's, with the base version the copy was made from. Until
+    /// then such a cell reads as its head's (`Unmarked` when the head has
+    /// no mark of its own). The cache is unbounded: only tests ask yet.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Step 5 serves it.
     pub(crate) async fn cell_origin(
         &self,
@@ -474,50 +502,64 @@ impl Store {
         let merges = self.merge_table()?;
         let (table_id, column_id) = self.cell_identities(stored, column).await?;
         let col = |name: &str| quote(merges.stored_name(name));
-        let sql = format!(
-            "SELECT {at}, {role} FROM {table} WHERE {table_id} = ?1 AND {row_id} = ?2 AND {column_id} = ?3 \
-             AND {at} <= ?4 AND {branch} = ?5 AND _branch = ?6 ORDER BY {at} DESC, {role} DESC LIMIT 2",
-            at = col("at"),
-            role = col("role"),
-            table = quote(&merges.stored),
+        let cell = format!(
+            "{table_id} = ?1 AND {row_id} = ?2 AND {column_id} = ?3 AND {branch} = ?4 AND _branch = ?5",
             table_id = col("tableId"),
             row_id = col("rowId"),
             column_id = col("columnId"),
             branch = col("branch"),
         );
         let bind = |value: Value| crate::values::to_sql(&value);
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
-        let found: Vec<(i64, String)> = statement
-            .query_map(
-                crate::storage::params![
-                    bind(Value::Uuid(table_id))?,
-                    bind(Value::Uuid(row.0))?,
-                    bind(Value::Uuid(column_id))?,
-                    image as i64,
-                    bind(Value::Bytes(key.to_vec()))?,
-                    Vec::<u8>::new()
-                ],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        let key_params = || -> Result<_, Error> {
+            Ok((
+                bind(Value::Uuid(table_id))?,
+                bind(Value::Uuid(row.0))?,
+                bind(Value::Uuid(column_id))?,
+                bind(Value::Bytes(key.to_vec()))?,
+            ))
+        };
+        // The cell's newest mark at or before the image: one indexed lookup.
+        let (t, r, c, b) = key_params()?;
+        let mark = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT max({at}) FROM {table} WHERE {cell} AND {role} = 'mark' AND {at} <= ?6",
+                    at = col("at"),
+                    role = col("role"),
+                    table = quote(&merges.stored),
+                ),
+                crate::storage::params![t, r, c, b, Vec::<u8>::new(), image as i64],
+                |r| r.get::<_, Option<i64>>(0),
             )
-            .await
-            .map_err(storage)?
-            .collect::<Vec<_>>()
             .await
             .map_err(storage)?;
         self.origin_lookups.set(self.origin_lookups.get() + 1);
-        let Some(&(mark, _)) = found.iter().find(|(_, role)| role == "mark") else {
+        let Some(mark) = mark.map(|mark| mark as u64) else {
             return Ok(CellOrigin::Unmarked);
         };
-        let mark = mark as u64;
         if let Some(written) = self
             .first_writer_after((stored, row, key), column, mark, image)
             .await?
         {
             return Ok(CellOrigin::Written(written));
         }
-        let resolved = found
-            .iter()
-            .any(|(at, role)| *at as u64 == mark && role == "resolution");
+        let (t, r, c, b) = key_params()?;
+        let resolved = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT count(*) FROM {table} WHERE {cell} AND {role} = 'resolution' AND {at} = ?6",
+                    at = col("at"),
+                    role = col("role"),
+                    table = quote(&merges.stored),
+                ),
+                crate::storage::params![t, r, c, b, Vec::<u8>::new(), mark as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .map_err(storage)?
+            > 0;
         Ok(if resolved {
             CellOrigin::Resolved(mark)
         } else {

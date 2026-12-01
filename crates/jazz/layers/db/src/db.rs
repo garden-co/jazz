@@ -2282,6 +2282,8 @@ impl Db {
                 decisions: RefCell::default(),
                 #[cfg(feature = "testing")]
                 decision_log: RefCell::default(),
+                #[cfg(feature = "testing")]
+                decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
                 origin_lookups: Cell::new(0),
                 possession: RefCell::new(None),
@@ -11628,6 +11630,9 @@ struct Store {
     /// plaintext and encrypted Core by.
     #[cfg(feature = "testing")]
     decision_log: RefCell<Vec<text_marks::DecisionRecord>>,
+    /// The decisions of the upload being applied, logged once it lands.
+    #[cfg(feature = "testing")]
+    decision_log_pending: RefCell<Vec<text_marks::DecisionRecord>>,
     /// Cell origins found, by cell and image ([`Store::cell_origin`]).
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     origins: RefCell<HashMap<(text_marks::CellKey, u64), text_marks::CellOrigin>>,

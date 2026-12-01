@@ -14,7 +14,8 @@
 //!   read (and, for a cell written more than once in one commit, what the
 //!   commit sent before its last write).
 //! - **Derived equivalence.** Folding the merge over the marks' inputs, as a
-//!   key holder will, gives every version the value plaintext Core stored.
+//!   key holder will, gives the row's current value on main and through the
+//!   draft view the value plaintext Core stored there.
 //! - **History is untouched.** Every encrypted version stores exactly what
 //!   its writer sent.
 //!
@@ -1167,6 +1168,25 @@ fn a_chain_of_large_values_is_chunked() {
         .stored_bytes_for_test(MERGE_RESOLUTIONS, marks[0].row_uuid(), "chain")
         .unwrap();
     assert!(inline < 1024, "the chain is stored inline: {inline} bytes");
+}
+
+/// A write of another column through a live view copies a body whose
+/// base-branch version is pending: the copy's cell has its origin on main
+/// (E2EE §5.7, "Inherited cells"). Following an origin into the base branch
+/// is step 5's; until then `cell_origin` answers for the head branch only,
+/// and this schedule derives the value as sent.
+#[test]
+#[ignore = "step 5: origins of inherited cells follow the base branch"]
+fn a_copy_of_an_unauthored_pending_cell_derives_from_the_base_branch() {
+    equivalent(2, "the cat sat", |net| {
+        net.write(0, on_main(), Some("the black cat sat"), None);
+        net.write(1, on_main(), Some("the cat sat down"), None);
+        net.sync(&[0]);
+        net.sync(&[1]);
+        net.sync(&[0, 1]);
+        net.write(0, live_draft(), None, Some("x"));
+        net.sync(&[0, 1]);
+    });
 }
 
 /// Rows without marks cost one lookup and no history read to tell; a cell
