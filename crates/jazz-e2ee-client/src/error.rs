@@ -35,6 +35,17 @@ pub enum ClientError {
         #[source]
         source: Box<ClientError>,
     },
+    /// A failure of the account that ended
+    /// [`E2eeClient::complete_removal_requests`](crate::E2eeClient::complete_removal_requests)
+    /// after it had tried some requests: the outcomes of those, in the order
+    /// tried, so that a refusal among them is not lost, and the failure,
+    /// whose message it shows.
+    #[error("{source}")]
+    RemovalsIncomplete {
+        outcomes: Vec<(String, Result<(), ClientError>)>,
+        #[source]
+        source: Box<ClientError>,
+    },
     /// This device already answered a challenge (its approval nonce is
     /// spent), or the server shows a proof of its own that it did not make
     /// in this run: it answers no other challenge (protocol §2.5). It

@@ -817,6 +817,18 @@ pub(crate) struct MemberWatch {
     /// deliveries in each, in place of the release's bounds.
     #[cfg(any(test, feature = "testing"))]
     pub pass_limits: Option<(usize, usize)>,
+    /// Tests: how many of the next completions of another device's removal
+    /// request are refused before they read, and how many were attempted.
+    #[cfg(any(test, feature = "testing"))]
+    pub refuse_removal_completions: (u32, u32),
+    /// Tests: the devices whose removal requests completions were
+    /// attempted for, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub removal_completion_devices: Vec<String>,
+    /// Tests: a call completing removal requests fails its next account
+    /// read, once, when it has this many outcomes.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_removal_read_after: Option<usize>,
     /// Tests: the bound of the member-change queue, in place of
     /// [`MAX_REPORTS`].
     #[cfg(any(test, feature = "testing"))]

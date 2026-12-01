@@ -76,6 +76,12 @@ export class EncryptionError extends Error {
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";
   declare readonly recordIds?: readonly [string, string, string];
+  /**
+   * For `devices.completeRemovals()` ended by a failure after it had tried
+   * some requests: their outcomes, in the order tried (a refusal among them
+   * included). `code` and `message` are the failure's, as without them.
+   */
+  declare readonly outcomes?: readonly RemovalOutcome[];
   constructor(code: string, message: string) {
     super(message);
     this.name = "EncryptionError";
@@ -206,6 +212,10 @@ function failure(error: unknown, operation?: string): EncryptionError {
   if (operation === "resetAccount" && code === "publication") {
     const { code, message, stage, outcome, recordIds } = JSON.parse(detail!);
     return Object.assign(new EncryptionError(code, message), { stage, outcome, recordIds });
+  }
+  if (operation === "completeRemovals" && code === "removals") {
+    const { error, outcomes } = JSON.parse(detail!);
+    return Object.assign(failure(error, operation), { outcomes });
   }
   // For a protocol refusal, the runtime gives its reason in the code.
   return new EncryptionError(code!, detail === "E2EE operation refused" ? message : detail!);
@@ -691,7 +701,11 @@ export class Devices {
     await this.call("requestRemoval");
   }
 
-  /** Completes pending removal requests. */
+  /**
+   * Completes pending removal requests, one outcome per request tried. A
+   * failure of the account rejects; one that came after some requests were
+   * tried carries their outcomes in `EncryptionError.outcomes`.
+   */
   completeRemovals(): Promise<RemovalOutcome[]> {
     return this.call("completeRemovals");
   }

@@ -9,7 +9,7 @@
 //! further futures settled as promises.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ use jazz::db::{Db, ErrorCode};
 use jazz::e2ee::SpaceAddress;
 use jazz::tools::public_schema::E2eeDeclarations;
 use jazz_e2ee::OsRandom;
+use jazz_e2ee::protocol::account::AccountState;
 use jazz_e2ee::protocol::derive::RecoverySecret;
 
 use super::bridge::{JsStore, StoreWake};
@@ -1231,14 +1232,7 @@ impl Encryption {
                     .complete_removal_requests(db)
                     .await
                     .map_err(describe)?;
-                json!(
-                    done.into_iter()
-                        .map(|(device, outcome)| json!({
-                            "deviceId": device,
-                            "error": outcome.err().map(describe),
-                        }))
-                        .collect::<Vec<_>>()
-                )
+                removal_outcomes(done)
             }
             // A new recovery secret as its 24-word phrase, to keep; nothing is
             // registered.
@@ -1452,6 +1446,13 @@ async fn main_loop(this: Rc<Encryption>) {
     // protocol refusal is reported and waits for the account to change.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
+    // A completion of another device's removal request that failed is tried
+    // again with the verification that follows, after a wait of its own:
+    // each successful verification resets `backoff`, so it would not grow.
+    let mut removal_backoff = RETRY_FIRST;
+    // The devices whose removal completion was refused, with the account
+    // state it was refused in: not tried again while that state stands.
+    let mut refused_removals: Option<(AccountState, BTreeSet<String>)> = None;
     let mut start = true;
     let mut reconnect = false;
     // The session's background pass (protocol §3.4): due at start and at
@@ -1568,9 +1569,74 @@ async fn main_loop(this: Rc<Encryption>) {
                     if status == AccountStatus::Active
                         && (account.is_none() || client.may_have_other_removal_requests())
                     {
-                        match Box::pin(client.complete_removal_requests(&db)).await {
-                            Ok(_) => {}
-                            Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
+                        // A failure, of the call or of one device's
+                        // completion, is reported. One that may pass is
+                        // tried again after a wait: nothing else would
+                        // until the account changes, and the device asking
+                        // to leave keeps receiving keys meanwhile; only the
+                        // devices whose completion failed so are tried
+                        // again. A refusal is definite: told once, and that
+                        // device is left out until the account changes.
+                        let state = client.with_account(|account| account.state.clone());
+                        if refused_removals
+                            .as_ref()
+                            .is_some_and(|(at, _)| Some(at) != state.as_ref())
+                        {
+                            refused_removals = None;
+                        }
+                        let skipped = refused_removals
+                            .as_ref()
+                            .map(|(_, devices)| devices.clone())
+                            .unwrap_or_default();
+                        // The outcomes a call collected before a later
+                        // failure ended it are handled as any others.
+                        let mut refused = Vec::new();
+                        let mut retried = Vec::new();
+                        let (outcomes, ended) =
+                            Box::pin(client.complete_removal_requests_except(&db, &skipped)).await;
+                        for (device, outcome) in outcomes {
+                            match outcome {
+                                Err(error) if completion_refused(&error) => {
+                                    refused.push(format!(
+                                        "removal of device {device}: {}",
+                                        describe(error)
+                                    ));
+                                    if let Some(state) = &state {
+                                        refused_removals
+                                            .get_or_insert_with(|| (state.clone(), BTreeSet::new()))
+                                            .1
+                                            .insert(device);
+                                    }
+                                }
+                                Err(error) => retried.push(format!(
+                                    "removal of device {device}: {}",
+                                    describe(error)
+                                )),
+                                Ok(()) => {}
+                            }
+                        }
+                        match ended {
+                            Ok(()) => {}
+                            Err(error) if completion_refused(&error) => {
+                                refused.push(describe(error));
+                            }
+                            Err(error) => retried.push(describe(error)),
+                        }
+                        if !refused.is_empty() || !retried.is_empty() {
+                            *this.last_error.borrow_mut() = Some(
+                                refused
+                                    .into_iter()
+                                    .chain(retried.iter().cloned())
+                                    .collect::<Vec<_>>()
+                                    .join("; "),
+                            );
+                        }
+                        if retried.is_empty() {
+                            removal_backoff = RETRY_FIRST;
+                        } else {
+                            let at = web_time::Instant::now() + removal_backoff;
+                            retry_at = Some(retry_at.map_or(at, |due| due.min(at)));
+                            removal_backoff = (removal_backoff * 2).min(RETRY_LAST);
                         }
                     }
                 }
@@ -2419,6 +2485,17 @@ async fn within_at<F: Future + Unpin>(
 /// Whether a failed verification may pass when tried again: a failure of the
 /// database or the store (the server out of reach, a disk), not a refusal by
 /// the protocol or a closed runtime.
+/// Whether completing another device's removal request was refused for
+/// good: by the protocol, or by the authority. Any other failure may pass
+/// and is tried again.
+fn completion_refused(error: &ClientError) -> bool {
+    match error {
+        ClientError::Protocol(jazz_e2ee::protocol::ProtocolError::Refused(_)) => true,
+        ClientError::Database(error) => error.reason == Some(jazz::db::Reason::AuthorizationDenied),
+        _ => false,
+    }
+}
+
 fn may_pass_later(error: &ClientError) -> bool {
     matches!(error, ClientError::Database(_) | ClientError::Store(_))
 }
@@ -2455,8 +2532,32 @@ fn status_name(status: AccountStatus) -> &'static str {
     }
 }
 
+/// Removal outcomes as JS sees them: each device, and its error or null.
+fn removal_outcomes(outcomes: Vec<(String, Result<(), ClientError>)>) -> Value {
+    json!(
+        outcomes
+            .into_iter()
+            .map(|(device, outcome)| json!({
+                "deviceId": device,
+                "error": outcome.err().map(describe),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
 /// A runtime error as JS sees it: a stable code, then the message.
 fn describe(error: ClientError) -> String {
+    // The failure that ended the call as it would be told alone, with the
+    // outcomes of the requests tried before it.
+    if let ClientError::RemovalsIncomplete { outcomes, source } = error {
+        return format!(
+            "removals: {}",
+            json!({
+                "error": describe(*source),
+                "outcomes": removal_outcomes(outcomes),
+            }),
+        );
+    }
     if let ClientError::AccountResetPublication {
         record_ids,
         refused,

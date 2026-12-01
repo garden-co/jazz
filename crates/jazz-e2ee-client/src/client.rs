@@ -806,6 +806,54 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Makes the next `count` completions of another device's removal
+    /// request refused (`device-not-active`) before they read.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn refuse_removal_completions_for_test(&self, count: u32) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .refuse_removal_completions
+            .0 = count;
+    }
+
+    /// How many completions of another device's removal request were
+    /// attempted.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn removal_completions_for_test(&self) -> u32 {
+        self.shared
+            .member_watch
+            .borrow()
+            .refuse_removal_completions
+            .1
+    }
+
+    /// Makes the next call completing removal requests fail its account
+    /// read, once, after it has `outcomes` outcomes, as a database that
+    /// fails between two completions would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_removal_read_after_for_test(&self, outcomes: usize) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .fail_removal_read_after = Some(outcomes);
+    }
+
+    /// The devices whose removal requests completions were attempted for,
+    /// in order.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn removal_completion_devices_for_test(&self) -> Vec<String> {
+        self.shared
+            .member_watch
+            .borrow()
+            .removal_completion_devices
+            .clone()
+    }
+
     /// Lowers the bound of the member-change queue to `bound` (the queue of
     /// member removals has none), so that a test passes it with a few rows.
     #[doc(hidden)]
