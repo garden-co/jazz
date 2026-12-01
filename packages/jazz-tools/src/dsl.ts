@@ -221,7 +221,10 @@ export type TypedColumnBuilder<
    * cannot read, filter or sort by the value; code reads and writes the
    * plaintext type. With `equality: true`, rows can also be found by an
    * exact value, through tokens that reveal which rows share a value.
-   * An encrypted column takes no merge strategy and no transform.
+   * An encrypted column takes no transform, and no merge strategy except
+   * that a string column may take `text`, `markdown` or `html` (an
+   * encrypted text column: key holders merge it), where this build of Jazz
+   * accepts them; it then takes no `equality`.
    */
   encrypted(options?: {
     equality?: boolean;

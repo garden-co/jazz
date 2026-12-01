@@ -136,6 +136,7 @@ fn encrypted(column_type: ColumnType, nullable: bool) -> EncryptedColumn {
             default: None,
         },
         sealed_type: None,
+        merge: None,
     }
 }
 
