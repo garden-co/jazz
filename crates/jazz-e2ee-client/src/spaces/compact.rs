@@ -118,21 +118,16 @@ fn replaced_by(chain: &SpaceChain, account_id: &str) -> bool {
         && successor.row.history_epoch_id == chain.versions[current - 1].epoch_id
 }
 
-/// Find the oldest occupied depth at this transaction's cut. Probe bounded
-/// sets on the space/epoch index, fetching only a row ID. A whole empty
-/// prefix needs no deliveries, member histories or key comparisons. The
-/// first probe covers `width` versions, each later one twice as many, up
-/// to [`COMPACTION_BATCH`].
-async fn first_live_depth(
-    db: &Db,
+/// Whether any of `chain`'s versions in `from..to` has a delivery at this
+/// transaction's cut: one probe of the space/epoch index, fetching only a
+/// row ID.
+fn ledger_probe<'a>(
+    db: &'a Db,
     tx: OpenTransactionId,
-    space: &SpaceAddress,
-    chain: &SpaceChain,
-    mut start: usize,
-    end: usize,
-    mut width: usize,
-) -> Result<Option<usize>, ClientError> {
-    let occupied = async |from: usize, to: usize| -> Result<bool, ClientError> {
+    space: &'a SpaceAddress,
+    chain: &'a SpaceChain,
+) -> impl AsyncFn(usize, usize) -> Result<bool, ClientError> + 'a {
+    async move |from: usize, to: usize| -> Result<bool, ClientError> {
         let epochs = chain.versions[from..to]
             .iter()
             .map(|v| v.epoch_id.clone())
@@ -147,7 +142,20 @@ async fn first_live_depth(
             .await?
             .rows
             .is_empty())
-    };
+    }
+}
+
+/// Find the oldest occupied depth in `start..end`, asking `occupied`
+/// about bounded sets of versions. A whole empty prefix needs no
+/// deliveries, member histories or key comparisons. The first probe
+/// covers `width` versions, each later one twice as many, up to
+/// [`COMPACTION_BATCH`].
+async fn first_live_depth(
+    occupied: impl AsyncFn(usize, usize) -> Result<bool, ClientError>,
+    mut start: usize,
+    end: usize,
+    mut width: usize,
+) -> Result<Option<usize>, ClientError> {
     while start < end {
         let mut stop = (start + width).min(end);
         if occupied(start, stop).await? {
@@ -165,6 +173,16 @@ async fn first_live_depth(
         width = (width * 2).min(COMPACTION_BATCH);
     }
     Ok(None)
+}
+
+/// The author's step: the oldest occupied depth before `replaced`, the
+/// version its rotation replaced. Those versions are usually empty, so it
+/// probes [`COMPACTION_BATCH`] of them at a time.
+async fn first_live_depth_before(
+    occupied: impl AsyncFn(usize, usize) -> Result<bool, ClientError>,
+    replaced: usize,
+) -> Result<Option<usize>, ClientError> {
+    first_live_depth(occupied, 0, replaced, COMPACTION_BATCH).await
 }
 
 impl E2eeClient {
@@ -444,7 +462,7 @@ impl E2eeClient {
                 return Ok(0);
             }
             if let Some(depth) =
-                first_live_depth(db, tx, address, &chain, 0, current - 1, COMPACTION_BATCH).await?
+                first_live_depth_before(ledger_probe(db, tx, address, &chain), current - 1).await?
             {
                 depth
             } else {
@@ -457,7 +475,8 @@ impl E2eeClient {
                 read.insert(replaced.clone(), found);
                 current - 1
             }
-        } else if let Some(depth) = first_live_depth(db, tx, address, &chain, 0, current, 1).await?
+        } else if let Some(depth) =
+            first_live_depth(ledger_probe(db, tx, address, &chain), 0, current, 1).await?
         {
             depth
         } else {
@@ -510,7 +529,7 @@ impl E2eeClient {
             let depth = if start == first_depth {
                 first_depth
             } else if let Some(depth) =
-                first_live_depth(db, tx, address, &chain, start, current, 1).await?
+                first_live_depth(ledger_probe(db, tx, address, &chain), start, current, 1).await?
             {
                 depth
             } else {
@@ -603,5 +622,50 @@ impl E2eeClient {
             return Ok(batch.len());
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use jazz::db::block_on;
+
+    use super::*;
+
+    /// The author's step over 200 empty versions before the one it
+    /// replaced makes one probe per 100 versions, not one per version; a
+    /// delivery left at version 150 costs only a binary search more.
+    ///
+    /// A unit test because the probes are raw ledger queries no public
+    /// counter sees, and building 200 versions through Alice's rotations
+    /// takes minutes.
+    ///
+    /// ```text
+    /// v0 … v199 empty │ v200 replaced
+    /// probes: [v0, v100) [v100, v200) → none
+    /// ```
+    #[test]
+    fn the_authors_step_probes_an_empty_prefix_once_per_hundred_versions() {
+        let probes = Cell::new(0);
+        let occupied_at = |depth: Option<usize>| {
+            let probes = &probes;
+            async move |from: usize, to: usize| {
+                probes.set(probes.get() + 1);
+                Ok(depth.is_some_and(|depth| (from..to).contains(&depth)))
+            }
+        };
+
+        assert_eq!(
+            block_on(first_live_depth_before(occupied_at(None), 200)).unwrap(),
+            None
+        );
+        assert_eq!(probes.replace(0), 2);
+
+        assert_eq!(
+            block_on(first_live_depth_before(occupied_at(Some(150)), 200)).unwrap(),
+            Some(150)
+        );
+        assert!(probes.get() <= 2 + 7, "{} probes", probes.get());
     }
 }
