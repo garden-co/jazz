@@ -35,7 +35,7 @@ Invariant digest:
 - `INV-TX-17`: Serializable authority validation MUST reject when an absent row read has become globally present.
 - `INV-TX-18`: Serializable authority validation MUST reject predicate phantoms against the rows the transaction proved it read: every row the predicate returns now, evaluated as the transaction's permission subject, MUST carry a current row proof in the commit, and a proved row the predicate returned at `base_snapshot.global_base` but no longer returns MUST conflict. An aggregate predicate read MUST carry the canonical `jazz.aggregate-read-result.v1` result it observed and no row proofs for the rows it consumed; the authority MUST re-run the aggregate as the transaction's permission subject and conflict iff the result's bytes differ, and MUST reject an aggregate read with a missing or non-canonical result, or a result on a non-aggregate read, as `MalformedCommit`. A serializable aggregate read after the transaction's first write MUST fail with `UnsupportedSerializableRead`, because the authority's re-run does not include the transaction's own writes. Every non-root source a query reads (joined, included or correlated table) MUST be recorded as a predicate read with a proof for each row the reader can see there: its narrowed read (the source under its own filters, restricted by a reverse join chain to rows correlating with parent rows that pass their own filters up to the root) when the source correlates back to the root through key equalities, otherwise its whole table; tables consulted only by read policies are not recorded.
 - `INV-TX-19`: Serializable predicate validation MUST be sensitive to `binding_id`/`binding_values` and MUST use the inline query shape without requiring prior shape registration.
-- `INV-TX-20`: Serializable write validation MUST be first-committer-wins: each written version's current global winner in that version's own content/deletion layer MUST equal the single recorded parent, or absence when no parent is recorded. Row and predicate read validation remains against the observed visible content/deletion state (`INV-TX-16/17/18`); a version parent is not that read precondition.
+- `INV-TX-20`: Serializable write validation MUST be first-committer-wins against each written row's base (ch. 4 §4.6): Core MUST refuse the commit as `SerializationConflict` when a row it writes has, on the branch key it writes, an accepted version its writer never saw (the write maybe conflicts, `INV-HIST-21`), whatever columns either side authored and whether either is a deletion or restore; a write with no base saw no version. A branch-view write whose writer held no head version also saw, over a live base, only what its base on the base's key names, and over a frozen base the version at the cut. On a latest-only table the newest accepted version MUST be the writer's base or a commit of its own it built on. The check MUST NOT change how a write its writer may not make fails. Such a write MUST NOT reach the text merge. Row and predicate read validation remains against the observed visible content/deletion state (`INV-TX-16/17/18`); a base is not that read precondition.
 - `INV-TX-21`: Accepted global transactions MUST maintain per-layer global-current tables/change stream.
 - `INV-TX-22`: Downstream incomplete serializable bundles MUST be stored but remain invisible for subscription views whose required serializable payload is incomplete; they MAY become visible for a maintained subscription view once that view's required serializable versions are present, even before all `n_total_writes` versions are known.
 - `INV-TX-24`: A caller-generated `OpenTransactionId` MUST name mutable work unchanged across local and worker runtimes, MUST be terminal after commit or rollback, and MUST never be accepted by an API requiring the post-commit `TransactionId`; only successful commit transitions `OpenTransactionId` to `TransactionId`.
@@ -361,26 +361,50 @@ recorded reads against current global state:
   authorization boundary, since a writer that under-reports reads is
   validated against what it reported. Invariants every writer must respect
   belong in permission policies.
-- each **write** is first-committer-wins in its **written history layer**: a
-  content version compares its parent to the row's current global content
-  `TxId`, while a deletion or restore version compares its parent to the
-  current global deletion-register `TxId` (or absence when no parent is
-  recorded) (`INV-TX-20`). This is deliberately separate from row and
-  predicate read validation above: those protect the observed visible
-  content/deletion state, whereas a version parent is only a same-coordinate
-  history edge. For example, after content version `C`, a first delete `D` has
-  no parent because the deletion register is empty; authority accepts it when
-  that register is still empty even though content `C` is globally current. A
-  later restore must parent `D` and is checked against the deletion register.
-  Deletion visibility does not erase `C`: an atomic content replacement plus
-  restore from that deleted snapshot parents content `C` and deletion `D`
-  independently.
-  `serializable_delete_compares_the_deletion_register_not_content` proves this
-  first-delete path,
-  `serializable_replacement_and_restore_parent_their_own_registers` proves the
-  two-register atomic restore path, while
-  `known_parent_must_match_exact_row_coordinate_and_layer` proves cross-row
-  and cross-layer parent encodings are rejected.
+- each **write** is first-committer-wins against the row image it was made
+  over, its base (ch. 4 §4.6) (`INV-TX-20`). Core checks each row the commit
+  writes, on the branch key it writes: every version accepted there before
+  the commit must be one the writer saw (the base's version and every one
+  before it, down its chain of the writer's own unsettled commits). One it
+  never saw makes the write maybe conflicting (`INV-HIST-21`), and the
+  commit is refused as `SerializationConflict`, rather than written over the
+  version it missed (a plain column) or merged with it (a text-merging
+  column): serializable writes never reach the text merge. Content and
+  deletion are one history: a delete over an image older than an edit
+  conflicts, and so does an update over an image older than a delete. A
+  write with no base (an insert, or an upsert or delete of a row the writer
+  held no image of) saw no version, so any accepted version of the row
+  conflicts; the rejection sends the writer the row, so a retry builds on
+  it. A branch-view write whose writer held no head version copied the
+  base's row: the head must still have no version, and over a live base
+  every version of the base's row must be one its base on the base's key
+  names (none without one). A frozen base shows its version at the cut,
+  which no later write moves, so only the head is checked. A latest-only
+  table keeps only each row's newest version (ch. 4 §4.9), and its history
+  is linear, so the check is whole there too: the newest accepted version
+  must be the writer's base, or a commit of its own it built on. Having
+  built on the newest version means having seen the pruned ones. These
+  serializable conflicts are where mergeable writes merge instead (ch. 11
+  §11.4): the two differ by design.
+
+  The check runs after the commit's write-policy checks, so a write its
+  writer may not make (for example a blind upsert of a row it may not read)
+  fails as denied, as before, never as a conflict that would disclose that
+  the row exists.
+
+  This is checked in addition to, and separately from, the snapshot check
+  (a written row's newest version must be in the snapshot) and the read
+  validation above: a replica can hold an image of a row it no longer
+  watches while its snapshot, its connection position, moves past another
+  writer's edit of the row. For example, bob holds a note "The cat sat."
+  and stops watching it, alice changes it to "The black cat sat.", and bob's
+  snapshot moves past her edit through an unrelated write. Bob's
+  serializable update to "The cat slept." over his image passes the
+  snapshot check, but missed alice's version: it is refused, and the note
+  stays "The black cat sat.". `serializable_stale_base` covers each write
+  (insert, update, upsert in both cases, delete, restore) on the root, on a
+  latest-only table, on a branch and through live and frozen views, for a
+  plain and a text-merging column.
 
 _Further invariants._ `INV-TX-19` — predicate validation is sensitive to
 `binding_id`/`binding_values` and uses the inline shape without requiring a prior
