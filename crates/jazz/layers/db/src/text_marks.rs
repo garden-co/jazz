@@ -76,7 +76,7 @@ pub struct DecisionRecord {
 /// Where a cell of an image gets its value (E2EE §5.7, "Origin"), as far as
 /// marks go: the cell's newest mark at or before the image, unless a later
 /// version wrote the column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CellOrigin {
     /// No mark or copy at or before the image: the stored value is the
     /// effective one. Almost every cell.
@@ -96,6 +96,42 @@ impl CellOrigin {
     /// cell into a branch then needs a copy row to find it.
     fn marked(&self) -> bool {
         matches!(self, CellOrigin::Pending(..) | CellOrigin::Resolved(..))
+    }
+}
+
+/// How many cell origins a store keeps in memory ([`OriginCache`]).
+pub(crate) const ORIGIN_CACHE_ENTRIES: usize = 16_384;
+
+/// Cell origins by (cell, image seq), at most [`ORIGIN_CACHE_ENTRIES`] of
+/// them: the oldest entry goes first. An origin for an image never
+/// changes (a pending one only gains a resolution, which is looked up
+/// apart), so a dropped entry costs only finding it again: on the
+/// authority, the mark lookup and the walk after it; on a relay, asking
+/// its upstream for the row again.
+#[derive(Default)]
+pub(crate) struct OriginCache {
+    map: HashMap<(CellKey, u64), CellOrigin>,
+    order: std::collections::VecDeque<(CellKey, u64)>,
+}
+
+impl OriginCache {
+    pub(crate) fn get(&self, key: &(CellKey, u64)) -> Option<&CellOrigin> {
+        self.map.get(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: (CellKey, u64), origin: CellOrigin) {
+        if self.map.insert(key.clone(), origin).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > ORIGIN_CACHE_ENTRIES {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -475,7 +511,7 @@ impl Store {
     }
 
     /// The merge table, as the owner's schema declares it.
-    fn merge_table(&self) -> Result<Table, Error> {
+    pub(crate) fn merge_table(&self) -> Result<Table, Error> {
         self.owner()
             .table(MERGE_RESOLUTIONS_TABLE)
             .cloned()
@@ -489,7 +525,11 @@ impl Store {
 
     /// The catalogue identities of a stored table and column (E2EE §1.3,
     /// `tableId` and `columnId`).
-    async fn cell_identities(&self, stored: &str, column: &str) -> Result<(Uuid, Uuid), Error> {
+    pub(crate) async fn cell_identities(
+        &self,
+        stored: &str,
+        column: &str,
+    ) -> Result<(Uuid, Uuid), Error> {
         let namespace = self.namespace().await?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotObserved,
@@ -500,6 +540,24 @@ impl Store {
             crate::names::identity(namespace, stored, None),
             crate::names::identity(namespace, stored, Some(column)),
         ))
+    }
+
+    /// The table a merge row's `tableId` names (E2EE §1.3): the table with
+    /// encrypted text columns whose catalogue identity it is. `None` for any
+    /// other identity, or before this store knows its namespace.
+    pub(crate) async fn merge_target(&self, table_id: Uuid) -> Result<Option<Table>, Error> {
+        let Some(namespace) = self.namespace().await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .stored_view()
+            .tables
+            .values()
+            .find(|table| {
+                table.columns.iter().any(sealed_text)
+                    && crate::names::identity(namespace, &table.stored, None) == table_id
+            })
+            .cloned())
     }
 
     /// A Core row's id: a name-based UUID of its key and role, so each is
@@ -737,8 +795,7 @@ impl Store {
     /// the base branch (E2EE §5.7, "Inherited cells"); following it there
     /// is step 5's, with the base version the copy was made from. Until
     /// then such a cell reads as its head's (`Unmarked` when the head has
-    /// no mark of its own). The cache is unbounded: only tests ask yet.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Step 5 serves it.
+    /// no mark of its own). The cache is bounded ([`OriginCache`]).
     pub(crate) async fn cell_origin(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),

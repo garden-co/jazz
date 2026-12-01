@@ -71,6 +71,9 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+#[path = "merge_sync.rs"]
+mod merge_sync;
+
 #[path = "large_delta.rs"]
 mod large_delta;
 pub use crate::options::{FirstLoad, RemoteLinkHint};
@@ -1772,6 +1775,51 @@ pub enum SyncMessage {
         id: u64,
         rows: Vec<(String, [u8; 16])>,
     },
+    /// Client → server (tag 22), only over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE`]: the merge inputs of
+    /// the mark at `at` of cell `column` (stored names) of `table`'s row
+    /// `row` on branch key `branch`, which this replica lacks (SPEC 8 §8.4,
+    /// E2EE §5.7). The server answers with a
+    /// [`SyncMessage::MergeRows`] holding the versions the mark's refs name
+    /// and their mark and resolution rows, recursively through unresolved
+    /// marks, each under the row's read policy; nothing it may not read.
+    FetchMergeInputs {
+        table: String,
+        branch: Vec<u8>,
+        row: [u8; 16],
+        column: String,
+        at: u64,
+    },
+    /// Server → client (tag 23), only over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE`]: a [`SyncMessage::Rows`]
+    /// with the merge annotations of encrypted text cells whose origin has
+    /// a mark or copy ([`MergeAnnotation`]: transient, never stored as
+    /// history nor part of a version's digest), and the fates these rows
+    /// settle: a writer's marks and eager merge inputs travel in the same
+    /// message as its fate (SPEC 8 §8.3, `INV-SYNC-53`). Applied whole, as
+    /// its rows, then its fates, in order (`INV-SYNC-10`). A message
+    /// without annotations or fates is sent as plain `Rows`.
+    MergeRows {
+        images: Vec<Image>,
+        merges: Vec<MergeAnnotation>,
+        tx_ids: Vec<TxName>,
+        fates: Vec<(TxId, Outcome, bool)>,
+    },
+}
+
+/// The transient merge annotation of one encrypted text cell of an image
+/// (SPEC 8 §8.4.1, E2EE §5.7 "Is a cell pending?"): the image's (stored
+/// table, row, branch key, seq) and stored column, and where the cell gets
+/// its value. Only cells whose origin has a mark or a copy get one; the
+/// origin is never [`CellOrigin::Unmarked`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeAnnotation {
+    pub table: String,
+    pub id: [u8; 16],
+    pub key: Vec<u8>,
+    pub at: u64,
+    pub column: String,
+    pub origin: CellOrigin,
 }
 
 /// The catalogue entries a [`SyncMessage::Catalogue`] or
@@ -1975,6 +2023,8 @@ impl SyncMessage {
             Self::Catalogue(_) => "Catalogue",
             Self::Welcome { .. } => "Welcome",
             Self::ConnectionSettled { .. } => "ConnectionSettled",
+            Self::FetchMergeInputs { .. } => "FetchMergeInputs",
+            Self::MergeRows { .. } => "MergeRows",
         }
     }
 }
