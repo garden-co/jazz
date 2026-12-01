@@ -600,11 +600,17 @@ impl E2eeClient {
             // root (a member added in the space's creation) or that fails is
             // tried again with a backoff, with no other trigger (§3.4).
             {
-                let mut watch = self.shared.member_watch.borrow_mut();
+                let watch = &mut *self.shared.member_watch.borrow_mut();
                 for space in &committed {
-                    watch
-                        .member_passes
-                        .insert(space.clone(), Default::default());
+                    watch.member_pass_seq += 1;
+                    let queued = watch.member_pass_seq;
+                    watch.member_passes.insert(
+                        space.clone(),
+                        crate::state::PendingPass {
+                            queued,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             // Member rows this client deleted: their spaces' passes run now,
@@ -747,13 +753,8 @@ impl E2eeClient {
                     Some(PassOutcome::Partial { lacking }) => {
                         self.member_pass_partial(&space, lacking)
                     }
-                    Some(PassOutcome::Served) => {
-                        self.shared
-                            .member_watch
-                            .borrow_mut()
-                            .member_passes
-                            .remove(&space);
-                    }
+                    // The pass took the space off the queue itself.
+                    Some(PassOutcome::Served) => {}
                     None if state.is_ok() && !needs_pass => {
                         self.shared
                             .member_watch

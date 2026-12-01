@@ -771,6 +771,8 @@ pub(crate) struct MemberWatch {
     /// tried again after [`crate::spaces::retry_delay`]; one that wrote its
     /// most batches with members left is tried again at once.
     pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
+    /// The last [`PendingPass::queued`] given out.
+    pub member_pass_seq: u64,
     /// Spaces whose members a failed attempt left unserved, for the
     /// runtime's background pass, which retries each with a back-off and
     /// never gives up (protocol §3.4): the rest of a rotation of this
@@ -872,6 +874,10 @@ pub(crate) struct PendingRotation {
 /// that succeeds with its root accepted (protocol §3.4).
 #[derive(Debug, Default)]
 pub(crate) struct PendingPass {
+    /// When the change was queued, in the order of
+    /// [`MemberWatch::member_pass_seq`]: only a pass that began after it
+    /// can serve it.
+    pub queued: u64,
     /// Failed or premature passes in a row, offline attempts not counted.
     pub failures: u32,
     /// No attempt before this, after a failed or premature pass.

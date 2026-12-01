@@ -4114,6 +4114,65 @@ fn a_member_change_pass_at_its_batch_limit_is_continued_at_once() {
     });
 }
 
+/// Contract: a pass that serves a space whose members this client changed
+/// takes it off the queue whichever moment ran it: after a failed pass,
+/// the app's call delivers, and no retry is left to run (protocol §3.4).
+///
+/// ```text
+/// alice: adds carol ──sync──► pass fails: due in 2 s
+/// alice: deliver() ──► delivery written to carol, nothing due
+///   +2 s ──sync──► no pass
+/// ```
+#[test]
+fn a_member_change_served_by_another_pass_is_not_passed_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        alice.client.fail_passes_for_test(1);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait)))
+        );
+
+        drive(&server, &[&alice.db], alice.client.deliver_keys(&alice.db)).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None,
+            "the app's pass served the space"
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+
+        alice.client.take_work_for_test();
+        alice.client.advance_settle_clock(wait);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert!(
+            !alice
+                .client
+                .take_work_for_test()
+                .iter()
+                .any(|(kind, at)| *kind == "pass" && *at == address),
+            "no pass is left to run"
+        );
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+    });
+}
+
 /// Contract: a member row this client staged that never commits (its
 /// transaction was abandoned or rejected) is waited for only a while, then
 /// dropped from the queue, so it costs no query on later turns; while it is

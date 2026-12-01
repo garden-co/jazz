@@ -55,6 +55,18 @@ pub(crate) fn retry_delay(failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(1u64 << failures.clamp(1, ROTATION_ATTEMPTS - 1))
 }
 
+/// Counts one more failed attempt after `failures` in a row: the wait
+/// before the next, or `None` at the [`ROTATION_ATTEMPTS`]th, which gives
+/// up. An attempt that failed offline is not counted, and waits as long as
+/// a first failure, however many online failures came before it.
+fn attempt_failed(failures: &mut u32, online: bool) -> Option<std::time::Duration> {
+    if !online {
+        return Some(retry_delay(1));
+    }
+    *failures += 1;
+    (*failures < ROTATION_ATTEMPTS).then(|| retry_delay(*failures))
+}
+
 /// A space of the session's background pass (see
 /// [`E2eeClient::background_spaces`]).
 pub(crate) struct BackgroundSpace {
@@ -402,8 +414,40 @@ impl E2eeClient {
     }
 
     /// The pass over `space`: how many deliveries it wrote, and what it
-    /// served (see [`E2eeClient::deliver_pass_served`]).
+    /// served (see [`E2eeClient::deliver_pass_served`]). A pass that serves
+    /// the space, whichever moment ran it (the app's call, a reconnect, the
+    /// background pass, a watched space's change), also takes the member
+    /// change this client queued for it off the queue, so no further pass
+    /// runs for it (protocol §3.4).
     async fn deliver_pass_outcome(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        resume: bool,
+    ) -> Result<(usize, PassOutcome), ClientError> {
+        // Only a change queued before this pass's reads is served by it.
+        // One queued later (its commit seen after a read began) waits for a
+        // pass of its own.
+        let queued = self
+            .shared
+            .member_watch
+            .borrow()
+            .member_passes
+            .get(space)
+            .map(|pending| pending.queued);
+        let outcome = self.deliver_pass_batches(db, space, resume).await?;
+        if outcome.1 == PassOutcome::Served && queued.is_some() {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.member_passes.get(space).map(|pending| pending.queued) == queued {
+                watch.member_passes.remove(space);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The batches of the pass over `space` (see
+    /// [`E2eeClient::deliver_pass_outcome`]).
+    async fn deliver_pass_batches(
         &self,
         db: &Db,
         space: &SpaceAddress,
@@ -915,17 +959,15 @@ impl E2eeClient {
         let Some(pending) = watch.pending_deliveries.get_mut(space) else {
             return;
         };
-        if online {
-            pending.failures += 1;
-        }
-        if pending.failures >= ROTATION_ATTEMPTS {
-            // Given up here, the members left are the background pass's:
-            // its step over the space resumes this rotation's rest from
-            // what it reads, retrying with a back-off and never giving up.
-            watch.pending_deliveries.remove(space);
-            watch.background_requests.insert(space.clone());
-        } else {
-            pending.retry_at = Some(now + retry_delay(pending.failures));
+        match attempt_failed(&mut pending.failures, online) {
+            Some(wait) => pending.retry_at = Some(now + wait),
+            None => {
+                // Given up here, the members left are the background pass's:
+                // its step over the space resumes this rotation's rest from
+                // what it reads, retrying with a back-off and never giving up.
+                watch.pending_deliveries.remove(space);
+                watch.background_requests.insert(space.clone());
+            }
         }
     }
 
@@ -986,14 +1028,12 @@ impl E2eeClient {
         let Some(pending) = watch.member_passes.get_mut(space) else {
             return;
         };
-        if online {
-            pending.failures += 1;
-        }
-        if pending.failures >= ROTATION_ATTEMPTS {
-            watch.member_passes.remove(space);
-            watch.background_requests.insert(space.clone());
-        } else {
-            pending.retry_at = Some(now + retry_delay(pending.failures));
+        match attempt_failed(&mut pending.failures, online) {
+            Some(wait) => pending.retry_at = Some(now + wait),
+            None => {
+                watch.member_passes.remove(space);
+                watch.background_requests.insert(space.clone());
+            }
         }
     }
 
@@ -1410,5 +1450,24 @@ mod tests {
         assert_eq!(waits, [2, 4, 8, 16, 32]);
         assert_eq!(ROTATION_ATTEMPTS, 6);
         assert_eq!(retry_delay(0), retry_delay(1));
+    }
+
+    /// An attempt that failed offline is not counted and waits 2 s, as a
+    /// first failure does, even after online failures in a row; an online
+    /// failure counts, waits its backoff, and the sixth gives up.
+    #[test]
+    fn an_offline_failure_waits_as_a_first_failure_after_online_ones() {
+        let seconds = |wait: Option<std::time::Duration>| wait.map(|wait| wait.as_secs());
+        let mut failures = 0;
+        assert_eq!(seconds(attempt_failed(&mut failures, true)), Some(2));
+        assert_eq!(seconds(attempt_failed(&mut failures, true)), Some(4));
+        assert_eq!(seconds(attempt_failed(&mut failures, true)), Some(8));
+        assert_eq!(seconds(attempt_failed(&mut failures, false)), Some(2));
+        assert_eq!(failures, 3, "an offline failure is not counted");
+        assert_eq!(seconds(attempt_failed(&mut failures, true)), Some(16));
+        assert_eq!(seconds(attempt_failed(&mut failures, true)), Some(32));
+        assert_eq!(seconds(attempt_failed(&mut failures, false)), Some(2));
+        assert_eq!(attempt_failed(&mut failures, true), None);
+        assert_eq!(failures, ROTATION_ATTEMPTS);
     }
 }
