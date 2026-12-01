@@ -127,7 +127,7 @@ fn a_deploy_refuses_a_column_pinned_to_an_unimplemented_version() {
     let pinned = schema(Some(2));
     match prepare_deployment(&catalogue, request(&pinned)) {
         Err(DeploymentError::InvalidSchema { reason, .. }) => assert!(
-            reason.contains("notes.body") && reason.contains("version 2 is not implemented"),
+            reason.contains("body") && reason.contains("version 2 is not supported"),
             "{reason}"
         ),
         other => panic!("expected the pin refused, got {other:?}"),

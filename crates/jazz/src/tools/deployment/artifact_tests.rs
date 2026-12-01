@@ -3650,13 +3650,24 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
     };
     let notes = |columns: Vec<ColumnDescriptor>| Schema::from([table("notes", columns)]);
     // `kept` is in the oldest version only; `pinned` in the newest; `draft`
-    // is renamed `body` by the migration into the current version, and the
-    // table `memos` becomes `jots`.
-    let oldest = notes(vec![text("kept"), text("draft").merge_fn(5)]);
+    // (pinned 6, then 5: the newest wins) is renamed `body` by the migration
+    // into the current version, though the oldest version had a `body` of
+    // its own (the rename's source wins); `plain` gains a text strategy only
+    // now; and the table `memos` becomes `jots`.
+    let oldest = notes(vec![
+        text("kept"),
+        text("draft").merge_fn(6),
+        text("body"),
+        ColumnDescriptor::new("plain", ColumnType::Text),
+    ]);
     let newest = Schema::from([
         table(
             "notes",
-            vec![text("pinned").merge_fn(3), text("draft").merge_fn(5)],
+            vec![
+                text("pinned").merge_fn(3),
+                text("draft").merge_fn(5),
+                ColumnDescriptor::new("plain", ColumnType::Text),
+            ],
         ),
         table("memos", vec![text("line")]),
     ]);
@@ -3688,6 +3699,7 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
                     text("introduced"),
                     text("own").merge_fn(4),
                     ColumnDescriptor::new("title", ColumnType::Text),
+                    text("plain"),
                 ],
             ),
             table("jots", vec![text("line")]),
@@ -3718,16 +3730,14 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
             ("introduced".to_owned(), Some(2)),
             ("own".to_owned(), Some(4)),
             ("title".to_owned(), None),
+            ("plain".to_owned(), Some(2)),
         ]
     );
     assert_eq!(merge_fns(&pinned, "jots"), [("line".to_owned(), None)]);
-    // Without the migration, the renamed column reads as introduced.
+    // Without the migration, `body` is the oldest version's own column again.
     let mut unlinked = current();
     app_file::pin_introduced_text_columns(&mut unlinked, [&oldest, &newest], &[], Some(2));
-    assert_eq!(
-        merge_fns(&unlinked, "notes")[2],
-        ("body".to_owned(), Some(2))
-    );
+    assert_eq!(merge_fns(&unlinked, "notes")[2], ("body".to_owned(), None));
     // The default of 1 (or none) pins nothing: hashes stay as before.
     for default in [None, Some(1)] {
         let mut unchanged = current();

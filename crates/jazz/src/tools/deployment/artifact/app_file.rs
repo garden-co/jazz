@@ -367,8 +367,12 @@ fn read_default_merge_fn(value: &Json, path: &str) -> Result<Option<u32>, Refusa
 /// (`into_current`), under the table and column names it was renamed from:
 /// it keeps the newest such version's pin (none: version 1), so raising the
 /// default never re-pins it, and a rename never changes its version (which
-/// on an encrypted column would change its sealed type). A column naming
-/// its own version keeps it. With the default at 1 nothing changes: 1 is
+/// on an encrypted column would change its sealed type). A rename's source
+/// wins over an older column that had the new name. "Newest" is `history`'s
+/// order, oldest first. A column re-added after a version that dropped it
+/// counts as existing too, and keeps its old pin; one that gains a text
+/// strategy only now is introduced. A column naming its own version keeps
+/// it. With the default at 1 nothing changes: 1 is
 /// never stored, so schemas and hashes stay as before.
 ///
 /// TODO(MERGE_FN 2): with no `history` (an app whose first version was
@@ -430,9 +434,11 @@ pub(crate) fn pin_introduced_text_columns<'a>(
                 continue;
             }
             let key = (table.as_str().to_owned(), column.name_str().to_owned());
-            let existing = earlier.get(&key).copied().or_else(|| {
-                renamed_from(&key.0, &key.1).and_then(|old| earlier.get(&old).copied())
-            });
+            // A rename's source first: the column holds its data, even when
+            // an older version had another column of the new name.
+            let existing = renamed_from(&key.0, &key.1)
+                .and_then(|old| earlier.get(&old).copied())
+                .or_else(|| earlier.get(&key).copied());
             column.merge_fn = match existing {
                 Some(pin) => pin,
                 None => Some(default),
