@@ -71,6 +71,7 @@ pub const TOP_KEYS: &[&str] = &[
     "transforms",
     "slices",
     "encryption",
+    "defaultMergeFn",
 ];
 pub const TABLE_KEYS: &[&str] = &[
     "columns",
@@ -214,8 +215,13 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         .get("tables")
         .ok_or_else(|| refuse("(top)", "no `tables`"))?;
     let mut codegen = Codegen::default();
-    let (current, current_encryption) =
+    let (mut current, current_encryption) =
         read_tables(tables_json, "tables", Some((&mut codegen, &mut warnings)))?;
+    codegen.default_merge_fn = root
+        .get("defaultMergeFn")
+        .map(|value| read_default_merge_fn(value, "defaultMergeFn"))
+        .transpose()?
+        .flatten();
     let settings = root
         .get("encryption")
         .map(|value| read_settings(value, "encryption"))
@@ -286,6 +292,12 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         }
     }
 
+    pin_introduced_text_columns(
+        &mut current,
+        history.last().map(|(_, schema)| schema),
+        codegen.default_merge_fn,
+    );
+
     let mut migrations = Vec::new();
     if let Some(list) = root.get("migrations") {
         let Json::Array(items) = list else {
@@ -316,6 +328,70 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         codegen,
         warnings,
     })
+}
+
+/// The file's `defaultMergeFn`: a merge-function version this build
+/// implements. 1 is the default already, so it reads as `None`.
+fn read_default_merge_fn(value: &Json, path: &str) -> Result<Option<u32>, Refusal> {
+    let version = match value {
+        Json::Number(number) => number.parse::<u32>().ok(),
+        _ => None,
+    }
+    .filter(|version| *version >= 1)
+    .ok_or_else(|| refuse(path, "must be a merge-function version: an integer from 1"))?;
+    if !jazz_text::supports_merge_fn(version) {
+        return Err(refuse(
+            path,
+            format!(
+                "text merge function version {version} is not implemented by this build \
+                 (it implements {:?})",
+                jazz_text::SUPPORTED_MERGE_FNS
+            ),
+        ));
+    }
+    Ok((version != 1).then_some(version))
+}
+
+/// Pin the text columns `current` introduces to the app's default
+/// merge-function version (SPEC 4 §4.3: a column's `MERGE_FN` is "set from
+/// the app's default when the deploy introduces the column"). A column the
+/// previous version already has keeps that version's pin (none: version 1),
+/// so raising the default never re-pins an existing column; a column that
+/// names its own version keeps it. With the default at 1 nothing changes:
+/// 1 is never stored, so schemas and hashes stay as before.
+pub(crate) fn pin_introduced_text_columns(
+    current: &mut Schema,
+    previous: Option<&Schema>,
+    default: Option<u32>,
+) {
+    let Some(default) = default.filter(|version| *version != 1) else {
+        return;
+    };
+    let text = |column: &ColumnDescriptor| {
+        column
+            .merge_strategy
+            .is_some_and(ColumnMergeStrategy::is_text)
+    };
+    for (table, definition) in current.iter_mut() {
+        for column in definition.columns.columns.iter_mut() {
+            if column.merge_fn.is_some() || !text(column) {
+                continue;
+            }
+            let existing = previous
+                .and_then(|previous| previous.get(table))
+                .and_then(|previous| {
+                    previous
+                        .columns
+                        .columns
+                        .iter()
+                        .find(|old| old.name_str() == column.name_str() && text(old))
+                });
+            column.merge_fn = match existing {
+                Some(old) => old.merge_fn,
+                None => Some(default),
+            };
+        }
+    }
 }
 
 /// Whether JavaScript treats `key` as an array index (a canonical integer
@@ -1315,6 +1391,9 @@ pub fn write(
             fields.push(("mechanisms".to_string(), from_serde(mechanisms)));
         }
         top.push(("encryption".into(), Json::Object(fields)));
+    }
+    if let Some(version) = codegen.default_merge_fn.filter(|version| *version != 1) {
+        top.push(("defaultMergeFn".into(), Json::Number(version.to_string())));
     }
     Ok(Json::Object(top))
 }

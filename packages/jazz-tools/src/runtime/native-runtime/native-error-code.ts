@@ -76,6 +76,9 @@ export type NativeCoreErrorReason =
   | "schema_version_not_deployed"
   | "identity_mismatch"
   | "schema_version_unsupported"
+  // The write needs a text merge by a merge-function version this server's
+  // build doesn't implement (its column is pinned to a newer one).
+  | "unsupported_merge_function"
   // End-to-end encryption (builds with the feature): a write, query or strict
   // read needs the key of an encrypted space this device does not hold yet, or
   // writes to a space that has no valid root.
@@ -97,6 +100,7 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "schema_version_not_deployed",
   "identity_mismatch",
   "schema_version_unsupported",
+  "unsupported_merge_function",
   "key-pending",
   "space-pending",
 ]);

@@ -476,6 +476,10 @@ fn prepare(
         if actual != claimed {
             return Err(DeploymentError::SchemaHashMismatch { claimed, actual });
         }
+        check_merge_fns(&schema).map_err(|reason| DeploymentError::InvalidSchema {
+            schema: actual,
+            reason,
+        })?;
         schemas.insert(actual.0, structural(schema));
     }
     if !schemas.contains_key(&request.target_schema_hash.0) {
@@ -1089,6 +1093,27 @@ fn validate_parallel_paths(
                 } else {
                     projections.insert(*to, (next, next_path));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every text-merging column of a submitted schema merges with a
+/// merge-function version this build implements (SPEC 4 `INV-HIST-24`):
+/// a deploy may not pin one its Core cannot run.
+fn check_merge_fns(schema: &Schema) -> Result<(), String> {
+    for (table, definition) in schema.iter() {
+        for column in &definition.columns.columns {
+            if let Some(version) = column.effective_merge_fn()
+                && !jazz_text::supports_merge_fn(version)
+            {
+                return Err(format!(
+                    "{table}.{}: text merge function version {version} is not implemented \
+                     by this server (it implements {:?})",
+                    column.name_str(),
+                    jazz_text::SUPPORTED_MERGE_FNS
+                ));
             }
         }
     }

@@ -2265,13 +2265,20 @@ impl Store {
                     let value = if current == edited_from {
                         text
                     } else {
-                        jazz_text::merge3_within(
+                        // The column's pinned merge-function version; past
+                        // the budget the edit stands as sent.
+                        jazz_text::merge(
+                            col.merge_fn,
                             format,
                             &edited_from,
                             &current,
                             &text,
                             self.merge_budget.get(),
                         )
+                        .map_err(|unsupported| {
+                            crate::db::unsupported_merge_fn(table, &column, unsupported)
+                        })?
+                        .unwrap_or(text)
                     };
                     Value::String(value)
                 }

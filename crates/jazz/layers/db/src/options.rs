@@ -578,11 +578,16 @@ pub enum Reason {
     /// §7). [`Error::space`] names the space.
     #[serde(rename = "space-pending")]
     SpacePending,
+    /// The write needs a text merge by a merge-function version (`MERGE_FN`)
+    /// this build does not implement: its column is pinned to a newer one
+    /// than the server runs. The merge is refused, never run by another
+    /// version (code `WriteRejected`, E2EE §5.7, SPEC 4 `INV-HIST-24`).
+    UnsupportedMergeFunction,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 15] = [
+    pub const ALL: [Reason; 16] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -598,6 +603,7 @@ impl Reason {
         Reason::SchemaVersionUnsupported,
         Reason::KeyPending,
         Reason::SpacePending,
+        Reason::UnsupportedMergeFunction,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -625,6 +631,7 @@ impl Reason {
             Reason::SchemaVersionUnsupported => "schema_version_unsupported",
             Reason::KeyPending => "key-pending",
             Reason::SpacePending => "space-pending",
+            Reason::UnsupportedMergeFunction => "unsupported_merge_function",
         }
     }
 

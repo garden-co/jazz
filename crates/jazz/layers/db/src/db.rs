@@ -9454,13 +9454,18 @@ impl Store {
             .await?;
         let incoming = self.logical_text(&column.name, value).await?;
         let format = column.merge.text_format().expect("a text strategy");
-        let Some(merged) = jazz_text::try_merge3_within(
+        // The column's pinned merge-function version (SPEC 4 INV-HIST-24),
+        // never this build's newest: every Core merges a column alike.
+        let Some(merged) = jazz_text::merge(
+            column.merge_fn,
             format,
             &base,
             &current,
             &incoming,
             self.merge_budget.get(),
-        ) else {
+        )
+        .map_err(|unsupported| unsupported_merge_fn(&table.name, &column.name, unsupported))?
+        else {
             // Past the work budget the write stands as sent: the held
             // value's concurrent edits leave the current text (history
             // keeps them). The host is told, so it can say so.
@@ -15272,4 +15277,18 @@ mod independent_state_tests {
         assert!(db.take_closed_subscribers().is_empty());
         assert_eq!(db.chunk_fetches_answered(), execution.chunks.answered());
     }
+}
+
+/// A text-merging column pinned to a merge-function version this build does
+/// not implement: refused, never merged by another version (E2EE §5.7).
+pub(crate) fn unsupported_merge_fn(
+    table: &str,
+    column: &str,
+    unsupported: jazz_text::Unsupported,
+) -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        crate::options::Reason::UnsupportedMergeFunction,
+        format!("{table}.{column}: {unsupported}"),
+    )
 }

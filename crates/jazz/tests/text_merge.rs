@@ -39,16 +39,26 @@ use common::{allow_all_policies, compile_schema};
 const MAX_TURNS: usize = 400;
 const CORE: u8 = 0xc0;
 
+thread_local! {
+    /// The merge-function version `docs.body` pins, if any, for this test's
+    /// nodes (each test runs on its own thread).
+    static BODY_MERGE_FN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 fn schema() -> JazzSchema {
     let column = |name: &str| {
         ColumnDescriptor::new(name, ColumnType::Text).default(PublicValue::Text(String::new()))
     };
     let merging = |name: &str, strategy| column(name).merge_strategy(strategy);
+    let body = match BODY_MERGE_FN.get() {
+        Some(version) => merging("body", ColumnMergeStrategy::Text).merge_fn(version),
+        None => merging("body", ColumnMergeStrategy::Text),
+    };
     compile_schema(&Schema::from([(
         TableName::new("docs"),
         TableSchema {
             columns: RowDescriptor::new(vec![
-                merging("body", ColumnMergeStrategy::Text),
+                body,
                 merging("notes", ColumnMergeStrategy::Markdown),
                 merging("page", ColumnMergeStrategy::Html),
                 column("title"),
@@ -896,4 +906,63 @@ fn a_merge_past_its_budget_is_reported_to_the_host() {
         (Vec::new(), 0),
         "taken once"
     );
+}
+
+/// A column pinned to merge-function version 1 merges exactly as one that
+/// names no version (SPEC 4 `INV-HIST-24`): existing apps, unpinned, merge
+/// with version 1.
+///
+/// ```text
+/// alice ──"The black cat sat."──┐
+///                               ├─► core merges by version 1 ─► "The black cat slept."
+/// bob   ──"The cat slept."──────┘
+/// ```
+#[test]
+fn a_column_pinned_to_version_1_merges_as_an_unpinned_one() {
+    BODY_MERGE_FN.set(Some(1));
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "The cat sat.")]);
+    net.offline(0);
+    net.offline(1);
+    let alice = net.edit(0, row, &[("body", "The black cat sat.")]);
+    let bob = net.edit(1, row, &[("body", "The cat slept.")]);
+    net.online(0);
+    net.settle(0, alice);
+    net.online(1);
+    net.settle(1, bob);
+    net.assert_everywhere(row, "body", "The black cat slept.");
+}
+
+/// A column pinned to a merge-function version this build doesn't
+/// implement (as an older server would see a newer deploy's pin) is never
+/// merged by another version: the write that needs the merge is refused
+/// (`write_rejected`, reason `unsupported_merge_function`), and the column keeps the value it had.
+///
+/// ```text
+/// alice ──edit──► core (accepts: nothing to merge)
+/// bob   ──edit──► core ──needs a merge by version 2 ──✗── refused
+/// ```
+#[test]
+fn a_merge_by_an_unimplemented_version_is_refused_not_run() {
+    BODY_MERGE_FN.set(Some(2));
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "The cat sat.")]);
+    net.offline(0);
+    net.offline(1);
+    let alice = net.edit(0, row, &[("body", "The black cat sat.")]);
+    let bob = net.edit(1, row, &[("body", "The cat slept.")]);
+    net.online(0);
+    net.settle(0, alice);
+    net.online(1);
+    let refused = net
+        .drive(net.db(1).wait_for_transaction(bob, DurabilityTier::Global))
+        .expect_err("the merge is refused");
+    assert_eq!(refused.code.as_str(), "write_rejected", "{refused:?}");
+    assert_eq!(
+        refused.reason.map(|reason| reason.as_str()),
+        Some("unsupported_merge_function"),
+        "{refused:?}"
+    );
+    net.pump();
+    net.assert_everywhere(row, "body", "The black cat sat.");
 }
