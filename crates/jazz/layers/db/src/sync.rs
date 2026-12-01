@@ -9866,6 +9866,21 @@ impl Client {
 
 // ---- client ---------------------------------------------------------------
 
+/// The refusal of a commit that authors encrypted text column `column`
+/// over a link without `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
+fn encrypted_text_merge_unsupported(column: &str) -> Error {
+    Error {
+        reason: Some(Reason::EncryptedTextMergeUnsupported),
+        ..Error::new(
+            ErrorCode::WriteRejected,
+            format!(
+                "the commit writes encrypted text column {column} over a link that does not \
+                 support encrypted text merges: upgrade the client"
+            ),
+        )
+    }
+}
+
 /// The refusal of a commit written under a schema version the server has
 /// not deployed (INV-SYNC-52).
 fn schema_version_not_deployed() -> Error {
@@ -12736,6 +12751,14 @@ impl Db {
         let had_batch = inner
             .client()
             .is_some_and(|client| client.port.queues.owes());
+        // An app with an encrypted text column opens only on a link that
+        // takes part in its merges: it would otherwise read and write the
+        // column last-writer-wins (SPEC 8 §8.1.1). Hosts name a link's
+        // features as they attach it, before its first send.
+        if let Some(error) = inner.lacks_text_merges() {
+            inner.refuse_upstream(error);
+            return Ok(());
+        }
         let demand = inner.chunks.take_demand();
         let (mut out, mut reads, wanted) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -13207,6 +13230,40 @@ impl Store {
     /// The upstream sent what this store cannot follow (a catalogue it
     /// cannot mirror): drop the link, and fail every remote read with
     /// `error` until the next connection answers it afresh.
+    /// Why this store may not use its upstream link: its app declares an
+    /// encrypted text column and the link did not negotiate
+    /// `FEATURE_ENCRYPTED_TEXT_MERGE`. `None` when it may, or when no link
+    /// is up.
+    fn lacks_text_merges(&self) -> Option<Error> {
+        let features = {
+            let client = self.client()?;
+            if !client.port.connected() {
+                return None;
+            }
+            let transport = client.port.transport.borrow();
+            let transport = transport.as_ref()?;
+            transport.borrow().features()
+        };
+        if features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0 {
+            return None;
+        }
+        let owner = self.owner();
+        let column = owner.tables.values().find_map(|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| super::text_marks::sealed_text(column))
+                .map(|column| format!("{}.{}", table.name, column.name))
+        })?;
+        Some(Error::new(
+            ErrorCode::Protocol,
+            format!(
+                "this app's encrypted text column {column} needs a server that supports \
+                 encrypted text merges; this one does not: upgrade the server"
+            ),
+        ))
+    }
+
     fn refuse_upstream(&self, error: Error) {
         self.detach_upstream();
         if let Some(mut client) = self.client_mut() {
@@ -16332,6 +16389,25 @@ impl Db {
         }
     }
 
+    /// The optional wire features session `index`'s link negotiated.
+    fn session_features(&self, index: usize) -> crate::wire::WireFeatures {
+        let subscriber = {
+            let inner = self.inner.without_overlay();
+            let sessions = inner.sessions.borrow();
+            SubscriberId {
+                slot: index,
+                generation: sessions[index].generation,
+            }
+        };
+        self.inner
+            .transports
+            .borrow()
+            .get(&subscriber)
+            .map_or(crate::wire::FEATURE_NONE, |port| {
+                port.transport.borrow().features()
+            })
+    }
+
     async fn serve(&self, index: usize, message: SyncMessage) -> Result<(), Error> {
         let (identity, claims) = {
             let inner = self.inner.without_overlay();
@@ -17259,6 +17335,20 @@ impl Db {
                             (result, rows, Vec::new())
                         }
                         None => match (async {
+                            // A writer that does not take part in encrypted
+                            // text merges would build on values as sent and
+                            // drop other writers' edits (E2EE §5.7).
+                            if let Some(column) =
+                                self.inner.without_overlay().authored_sealed_text(&ops)
+                                && self.session_features(index)
+                                    & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE
+                                    == 0
+                            {
+                                return Err((
+                                    encrypted_text_merge_unsupported(&column),
+                                    Vec::new(),
+                                ));
+                            }
                             let who =
                                 commit_who(policy, &acting).map_err(|error| (error, Vec::new()))?;
                             {

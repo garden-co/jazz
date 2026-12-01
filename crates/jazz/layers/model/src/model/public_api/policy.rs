@@ -175,11 +175,19 @@ pub enum PolicyExpr {
     /// the same row image, `USING` and (`WITH CHECK`, or `USING` when there
     /// is none): a save of the row that changes nothing. A row naming any
     /// other table, or a missing or deleted row, passes nothing.
+    ///
+    /// With `branch_column`, the candidate row must also be on the branch
+    /// that column names: it holds a branch key, matched against the
+    /// candidate's own (E2EE §1.3 R19, a merge row's `branch`). Without
+    /// it, the row of that id on any branch counts. Absent from the JSON
+    /// when unset, so a node without it encodes as it always did.
     InheritsFrom {
         operation: Operation,
         table_column: String,
         id_column: String,
         tables: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_column: Option<String>,
     },
 
     /// Inside an `Exists`, true iff the unit being checked inserts that

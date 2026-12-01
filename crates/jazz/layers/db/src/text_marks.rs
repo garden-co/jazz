@@ -188,6 +188,36 @@ pub fn inputs_digest(
 }
 
 impl Store {
+    /// The encrypted text column (`table.column`, by stored names) the
+    /// first of `ops` to author one writes, if any: such a commit needs a
+    /// link that negotiated `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
+    pub(crate) fn authored_sealed_text(&self, ops: &[super::sync::WireOp]) -> Option<String> {
+        use super::sync::WireWrite;
+        if !cfg!(feature = "e2ee-text-merge") {
+            return None;
+        }
+        let view = self.stored_view();
+        ops.iter().find_map(|op| {
+            let table = view.table(op.table()).ok()?;
+            let written: Vec<&String> = match &op.write {
+                WireWrite::Insert { cells, .. }
+                | WireWrite::Update { cells, .. }
+                | WireWrite::Restore {
+                    cells: Some(cells), ..
+                } => cells.keys().collect(),
+                WireWrite::Upsert { cells, created, .. } => {
+                    cells.keys().chain(created.keys()).collect()
+                }
+                _ => Vec::new(),
+            };
+            written
+                .into_iter()
+                .chain(op.deltas.iter().map(|delta| &delta.column))
+                .find(|name| table.column(name).is_some_and(sealed_text))
+                .map(|name| format!("{}.{name}", table.name))
+        })
+    }
+
     /// The base a text write landing at `seq` over branch `held`'s image
     /// merges over, as a ref (SPEC 4 §4.3): `None` takes the fast path.
     /// Metadata only; the same for a plaintext and an encrypted column.
