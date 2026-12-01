@@ -4258,9 +4258,11 @@ impl Db {
             let _operation = self.write_operation().await;
             self.prepare_write(op)?
         };
-        self.fetching_with(row.as_slice(), op, async |op| {
+        // Boxed, as a sealed write is: a write's state is large, and every
+        // caller's future (and `block_on`) would otherwise carry and move it.
+        Box::pin(self.fetching_with(row.as_slice(), op, async |op| {
             self.write_prepared(op, who).await
-        })
+        }))
         .await
     }
 
@@ -4272,21 +4274,32 @@ impl Db {
     }
 
     async fn write_prepared(&self, mut op: PreparedWrite, who: Who) -> Result<WriteHandle, Error> {
-        self.commit_prepared(op.op.row(), async |inner, seq, origin| {
-            let handle = inner.apply_authored(&mut op, who, seq, origin).await?;
-            Ok((handle, [op]))
-        })
+        let row = op.op.row();
+        self.commit_prepared(
+            row,
+            std::slice::from_mut(&mut op),
+            async |inner, seq, origin, ops| {
+                inner.apply_authored(&mut ops[0], who, seq, origin).await
+            },
+        )
         .await
     }
 
-    async fn commit_prepared<Ops: AsRef<[PreparedWrite]>>(
+    /// Commit the writes `apply` makes into `ops` (and records its upload).
+    /// The caller owns `ops` and the commit only borrows them: a
+    /// `PreparedWrite` is large, and moving it out through each scope the
+    /// commit runs in costs every local write (jazz#6407 did, about 17% of
+    /// `stage_plan_update_under_policy`).
+    async fn commit_prepared<Ops: AsRef<[PreparedWrite]> + ?Sized>(
         &self,
         row: Option<RowUuid>,
+        ops: &mut Ops,
         apply: impl AsyncFnOnce(
             &Store,
             u64,
             Option<([u8; 16], u64)>,
-        ) -> Result<(WriteHandle, Ops), Error>,
+            &mut Ops,
+        ) -> Result<WriteHandle, Error>,
     ) -> Result<WriteHandle, Error> {
         self.inner.without_overlay().require_mutation_admission()?;
         if let Some(row) = row {
@@ -4297,7 +4310,7 @@ impl Db {
                 let inner = self.inner.without_overlay();
                 (inner.seq.get(), inner.changed.borrow().len())
             };
-            let (notify, handle, ops) = self.write_unnotified(apply).await?;
+            let (notify, handle) = self.write_unnotified(&mut *ops, apply).await?;
             // A no-op handle names an existing version, so only record an
             // upload for a new commit. Its upload joins the transaction.
             if notify
@@ -4337,8 +4350,9 @@ impl Db {
         );
         let schema = self.operation_schema();
         let mut companions = Vec::new();
+        let mut ops = Vec::new();
         let written = self
-            .commit_prepared(op.row(), async |inner, seq, origin| {
+            .commit_prepared(op.row(), &mut ops, async |inner, seq, origin, ops| {
                 let staged = inner.seal_op(&schema, &mut op, streamed).await?;
                 companions = e2ee_write::companion_names(&staged);
                 let member = match &op {
@@ -4347,7 +4361,7 @@ impl Db {
                     }
                     _ => None,
                 };
-                let mut ops = Vec::with_capacity(staged.len() + 1);
+                ops.reserve(staged.len() + 1);
                 // Each apply clears its derived values and nodes. Save the
                 // caller's edits while applying the companions.
                 let given = (inner.derived.take(), inner.pending_nodes.take());
@@ -4368,7 +4382,7 @@ impl Db {
                     inner.apply_authored(&mut member, who, seq, origin).await?;
                     ops.push(member);
                 }
-                Ok((handle, ops))
+                Ok(handle)
             })
             .await;
         if written.is_err()
@@ -4396,14 +4410,16 @@ impl Db {
 
     /// Run one write atomically. Returns whether it committed a change;
     /// the caller notifies subscribers once its upload record is in.
-    async fn write_unnotified<Ops>(
+    async fn write_unnotified<Ops: ?Sized>(
         &self,
+        ops: &mut Ops,
         apply: impl AsyncFnOnce(
             &Store,
             u64,
             Option<([u8; 16], u64)>,
-        ) -> Result<(WriteHandle, Ops), Error>,
-    ) -> Result<(bool, WriteHandle, Ops), Error> {
+            &mut Ops,
+        ) -> Result<WriteHandle, Error>,
+    ) -> Result<(bool, WriteHandle), Error> {
         let standalone = {
             let inner = self.inner.without_overlay();
             let seq = inner.fresh_seq();
@@ -4429,7 +4445,9 @@ impl Db {
             inner.cover_commit_seq().await?;
             let applied = conn
                 .db_scope("w", async || {
-                    let (handle, ops) = apply(inner, seq, origin).await?;
+                    // Boxed: applying a write is a large future, and every
+                    // scope above would otherwise carry and move its state.
+                    let handle = Box::pin(apply(inner, seq, origin, ops)).await?;
                     // The authority records the fate of a commit made under a
                     // client's id in the commit itself.
                     {
@@ -4452,12 +4470,12 @@ impl Db {
                             };
                             inner.note_origin_entry(node, tx, prunable).await?;
                         }
-                        Ok((wrote, handle, ops))
+                        Ok((wrote, handle))
                     }
                 })
                 .await;
             match applied {
-                Ok((wrote, handle, ops)) => {
+                Ok((wrote, handle)) => {
                     if !wrote {
                         restore(inner);
                     } else if let Some(origin) = &self.origin {
@@ -4468,7 +4486,7 @@ impl Db {
                     if wrote {
                         inner.seq.set(inner.seq.get().max(seq));
                     }
-                    (wrote, handle, ops)
+                    (wrote, handle)
                 }
                 Err(error) => {
                     inner.changed.borrow_mut().truncate(mark);
@@ -14974,17 +14992,26 @@ mod check_plan_tests {
     }
 
     /// Rolling back Alice's first read of an already committed namespace preserves her grant.
-    /// The store-level test seeds the metadata independently and controls the read's savepoint.
+    /// The store-level test commits the namespace in its own scope and controls the read's
+    /// savepoint.
     #[test]
     fn rolling_back_a_read_keeps_the_committed_namespace() {
         block_on(async {
             let (db, row, alice) = namespace_replica().await;
             let store = db.inner.as_ref();
             store
-                .exec(
-                    "INSERT INTO _jazz_meta (k, v) VALUES (?1, ?2)",
-                    crate::storage::params![sync::NAMESPACE_META, vec![7u8; 16]],
-                )
+                .conn
+                .db_scope_then("seed", async || {
+                    store.persist_namespace([7; 16]).await.unwrap();
+                    crate::storage::Scoped::Keep(())
+                })
+                .await
+                .unwrap();
+            // An empty rolled-back scope forgets what the store knows, so
+            // the read below goes to the stored metadata.
+            store
+                .conn
+                .db_scope_then("forget", async || crate::storage::Scoped::Undo(()))
                 .await
                 .unwrap();
             store
