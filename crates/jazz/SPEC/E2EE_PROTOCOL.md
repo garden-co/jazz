@@ -467,15 +467,15 @@ holds two kinds of row:
 | Column                     | Type                                       | Mark row                                                                         | Resolution row                                            |
 | -------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `tableId`                  | `uuid`                                     | The target table's catalogue identity                                            | same                                                      |
-| `branch`                   | bytes                                      | The target branch key                                                            | same                                                      |
+| `branch`                   | `bytes`                                    | The target branch key                                                            | same                                                      |
 | `rowId`                    | `uuid`                                     | The target row                                                                   | same                                                      |
 | `columnId`                 | `uuid`                                     | The target column's catalogue identity                                           | same                                                      |
 | `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                          | same                                                      |
 | `role`                     | string, `mark` or `resolution`             | `mark`                                                                           | `resolution`                                              |
-| `base`, `held`, `sent`     | bytes, nullable                            | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)` | null                                                      |
-| `inputs`                   | bytes (16)                                 | Digest of the three refs (§5.7)                                                  | The digest the resolver merged                            |
+| `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)` | null                                                      |
+| `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                  | The digest the resolver merged                            |
 | `kind`                     | string, `merged` or `unreadable`, nullable | null                                                                             | set                                                       |
-| `value`                    | bytes, nullable                            | null                                                                             | Cell record of the merged value (§4.1), for `merged` only |
+| `value`                    | `bytes`, nullable                          | null                                                                             | Cell record of the merged value (§4.1), for `merged` only |
 | `$createdBy`, `$createdAt` |                                            | Core (a system write)                                                            | The resolving session and when: attribution, not a gate   |
 
 - **Key and index.** `(tableId, branch, rowId, columnId, at, role)` is
@@ -825,18 +825,15 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
      target row that is deleted, or that the session may not read, is
      refused `authorization-denied` in the same way as a row that does not
      exist, so a resolution cannot probe whether a row exists. This check
-     comes first, so a refusal
-     never tells a session without write access whether a mark or a
-     resolution exists, as a serializable write fails as denied rather than
-     as a conflict (SPEC 3 §3.7) and a base cannot probe for another
-     identity's commits (SPEC 4 `INV-HIST-20`);
+     comes first, so a refusal never tells a session without write access
+     whether a mark or a resolution exists, just as a serializable write
+     fails as denied rather than as a conflict (SPEC 3 §3.7) and a base
+     cannot probe for another identity's commits (SPEC 4 `INV-HIST-20`);
   2. the mark row `(tableId, branch, rowId, columnId, at)` exists
      (`no-such-pending`);
   3. no resolution of it exists yet (`already-resolved`);
-  4. every earlier mark of the same cell is resolved, by stored rows or by
-     earlier rows of the same commit (`out-of-order`);
-  5. `inputs` equals the mark's (`stale-inputs`);
-  6. `value` is present exactly when `kind` is `merged`, and is a framed cell
+  4. `inputs` equals the mark's (`stale-inputs`);
+  5. `value` is present exactly when `kind` is `merged`, and is a framed cell
      record (length and envelope framing only, §4.1; `malformed`).
 
   The backend holds no keys and never inserts resolutions (§1.4).
@@ -957,7 +954,8 @@ added by an updater.
     refused on encrypted text columns (§5.1, §5.5).
   - **System table.** The system-table fragment gains
     `__e2ee_merge_resolutions` (§1.3) once any version declares an encrypted
-    text column, and keeps it under the rule above (the system tables stay once added).
+    text column, and keeps it under the rule above (the system tables stay
+    once added).
 - The deploy and code generation refuse a `scope` that is not a table with an
   `id`, and a `space` column that is not `id` (with `scope` the table itself)
   or a `uuid` column referencing `scope`.
@@ -2719,9 +2717,8 @@ receive the space's rows as additions. A `merge-pending` row is left out
 until its effective value is derived (§5.7), and is then returned (as an
 addition to live queries) and the report withdrawn; a one-shot read first
 tries to fetch the missing inputs within the resolution delay of §5.7
-before it reports the row. A
-`stale-space` row is returned (it
-decrypted) and reported. A row whose space coordinate is not a string is
+before it reports the row. A `stale-space` row is returned (it decrypted)
+and reported. A row whose space coordinate is not a string is
 reported against the space column as `invalid-ciphertext`. Any other error fails the read. Reports are
 deduplicated per account by `(table, id, column, code)` in a bounded
 least-recently-used set of 10,000 entries; a listener registered later first
@@ -2743,7 +2740,8 @@ Reads inside a transaction, mutation pre-image reads and authority reads are
 strict: any outcome that would leave a row out fails the read, so a write
 never rests on skipped rows. Rows returned with a report (`empty-cell`,
 `stale-space`) are returned as in any read. A cell whose effective value
-(§5.7) cannot be established within the operation's deadline fails a strict
+(§5.7) cannot be established within the operation timeout (§4.6, 10 s by
+default) fails a strict
 read with `merge-pending`: it never returns the cell's value as sent and
 never skips the row.
 
@@ -2792,7 +2790,7 @@ extend the deadline. On expiry it emits the rows its held keys decrypt,
 reports the space `key-pending`, and keeps watching; the rows arrive as
 additions once the key is obtained. The members who can deliver may be
 offline for much longer than one episode, so the wait is reported, not
-treated as an error. One-shot reads do not wait.
+treated as an error. One-shot reads do not wait for keys.
 
 A row left out as `merge-pending` (§5.7) is waited for in the same bounded
 episode, with the same reset on its end: the subscription emits once the
@@ -2989,19 +2987,23 @@ permission are enough to write (§5.1).
 - **Cell refs.** Names of values Core picks from metadata alone:
   `Sent(branch, seq)`, the ciphertext that version stores for the column,
   exactly as its writer sent it; and `Effective(branch, seq)`, the effective
-  value of the column at the version that authored it. Every node picks the
+  value of the column in that version's image. Core names an `Effective` ref
+  by the version alone; its origin (the version that authored the column at
+  or before it) is found when the value is needed, by readers and by
+  `FetchMergeInputs`, never by the decision. Every node picks the
   same refs whatever the values are. Two refs may hold equal plaintexts:
   Core cannot compare values and does not try.
 - **Merge inputs** of a mark at `S` for `c`:
   - `base`: `Sent(P)` when the chain walk (SPEC 4 §4.3) ends at an unsettled
     commit `P` of the writer's chain that authored `c`, or
-    `Effective(origin of c at B)` when it ends at the accepted version `B`
-    the chain was built on. For a branch write built on its base branch,
+    `Effective(B)` when it ends at the accepted version `B`
+    the chain was built on, exactly the cell plaintext Core reads at `B`.
+    For a branch write built on its base branch,
     `B` is on the base branch (at the cut, for a frozen base);
-  - `held`: `Effective(origin of c in the image just before S)`, which is
-    an origin on the base branch when the branch has no version of the row
-    before `S` (a concurrent second first copy finds the first copier's
-    version on the branch);
+  - `held`: `Effective(V)`, where `V` is the row's version just before `S`,
+    which is a version of the base branch when the branch has no version of
+    the row before `S` (a concurrent second first copy finds the first
+    copier's version on the branch);
   - `sent`: `Sent(S)`.
 
   The mark row stores them. For a branch-view copy it is the only record of
@@ -3052,14 +3054,16 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
 - `INV-E2EE-MERGE-3`: A client holding the keys MUST present, and build
   every write, text edit (`editedFrom`) and transaction read on, a cell's
   effective value, never a pending cell's value as sent. When it cannot
-  establish the effective value yet, a non-strict read MUST leave the row
+  establish the effective value yet, an ordinary read MUST leave the row
   out and report `merge-pending`, and a strict read MUST fail with
   `merge-pending`.
 - `INV-E2EE-MERGE-4`: Core MUST accept a resolution only as the authority,
   only from a session that passes the target row's update policy for an
-  update authoring that column, only when the pending mark exists, the
-  earlier marks of the same cell are resolved, and its inputs digest
-  matches. Core MUST check the update policy before any other check. The
+  update authoring that column, only when the pending mark exists and has
+  no resolution, its inputs digest matches, and its `value` is present
+  exactly when `kind` is `merged` and is a framed cell record. Each mark
+  resolves on its own, whatever the state of the cell's other marks. Core
+  MUST check the update policy before any other check. The
   first accepted resolution of a mark is final; a later one is refused
   `already-resolved`.
 - `INV-E2EE-MERGE-5`: Versions, images and history MUST NOT change when a
@@ -3101,14 +3105,15 @@ fan-out. Reads stay proportionate to what they touch:
   cell's newest mark, and only rows with a mark pay it. The result for a
   given image never changes, so Core caches it in memory.
 - **Effective inputs that are pending themselves** resolve through their own
-  marks, recursing only through unresolved marks.
+  marks, recursing only through unresolved marks. The decision itself never
+  looks for them: it names `Effective` refs by version (Terms).
 
 Replicas receive the mark and resolution rows with the target row, and the
 derived origin as a transient annotation (SPEC 8 §8.4), so they read no
 history of their own.
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
-order per `(row, branch, column)`, a replica establishes `base`, `held` and
+order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and
 `sent` (`Sent` refs are stored ciphertexts; `Effective` refs follow the
 terms above, recursively), computes `merge(base, held, sent)`, keeps the
 plaintext only in its private local state (§6), and presents the effective
@@ -3140,8 +3145,12 @@ effective value anyway, and a mark nobody resolves costs each reader one
 merge. Core never refuses or delays other writes because of it, and pushes
 no request to merge.
 
-A client resolves by inserting one resolution row per mark, in seq order per
-cell, in a commit of its own. Such a commit never joins an application
+A client resolves by inserting one resolution row per mark, in a commit of
+its own. Each mark resolves on its own: to compute its value the resolver
+derives any earlier pending inputs locally, but it need not wait for them to
+be resolved. A mark whose inputs nobody can derive (a key nobody holds)
+stays pending, its cell reported `key-pending` or `key-unavailable` like any
+undecryptable cell, and blocks no later mark that someone can derive. Such a commit never joins an application
 transaction, has no base and builds on nothing, so a refusal affects that
 commit alone and makes no later write of its writer
 `predecessor_rejected`. A `merged` value is always fresh ciphertext, even
@@ -3153,8 +3162,7 @@ so the value decrypts exactly as a write of that cell. The resolution row's
 key binds it to its mark instead. On a refusal (§7):
 
 - `already-resolved`: success; the client adopts the stored resolution;
-- `out-of-order` or `stale-inputs`: it fetches the inputs again and retries
-  once;
+- `stale-inputs`: it fetches the inputs again and retries once;
 - `authorization-denied`: it stops; this client may not resolve.
 
 **The inputs digest.** A mark's refs never change: they are derived from
@@ -3169,9 +3177,8 @@ can write bytes that do not decrypt, and any writer can encrypt a value that
 is not a string of the column's type (§1.5). Here an input is unreadable
 when it is `invalid-ciphertext` under a key the client holds: authentication
 failed, the record is malformed, or the plaintext does not decode as the
-column's type. `key-pending`,
-`key-unavailable` and `unsupported-format` never count, and leave the mark
-pending.
+column's type. `key-pending`, `key-unavailable` and `unsupported-format`
+never count, and leave the mark pending.
 
 - An unreadable `held` or `base` is treated as absent: an absent `held`
   makes the write stand as sent (the held-NULL rule), and an absent `base`
@@ -3179,8 +3186,7 @@ pending.
   reports `invalid-ciphertext` against the input's version.
 - An unreadable `sent` cannot give a value. The resolver inserts a
   resolution of kind `unreadable`, with no value. The mark then counts as
-  resolved: it costs readers nothing and no longer holds back later marks of
-  the cell. The effective value is the stored, undecryptable bytes, reported
+  resolved and costs readers nothing. The effective value is the stored, undecryptable bytes, reported
   `invalid-ciphertext`, until the next write of the column; later marks use
   it as an absent `held`.
 
@@ -3207,6 +3213,10 @@ inputs instead.
   does.
 - Thin clients and the backend never see plaintext and never resolve
   (§1.4).
+- A client that does not implement these rules would build on values as
+  sent. The authority therefore refuses a commit that writes an encrypted
+  text column from a link that did not negotiate
+  `FEATURE_ENCRYPTED_TEXT_MERGE`, with a typed rejection (SPEC 8 §8.1.1).
 
 **History, conflicts and subscriptions.**
 
@@ -3225,7 +3235,8 @@ inputs instead.
 **Serializable transactions.**
 
 - Reads in a serializable transaction are strict (§4.4): a cell whose
-  effective value cannot be established within the operation's deadline
+  effective value cannot be established within the operation timeout
+  (§4.6)
   fails the read with `merge-pending`.
 - A resolution adds no version, so one accepted between a transaction's
   read and its commit never causes a `SerializationConflict` (SPEC 3 §3.7),
@@ -3243,7 +3254,7 @@ inputs instead.
 **Branches.**
 
 - Marks, refs and resolutions are per branch,
-  `(table, branch, row, column, seq)`. A resolution is authorised against
+  `(tableId, branch, rowId, columnId, at)`. A resolution is authorised against
   the target row on the mark's branch.
 - An inherited cell's effective value is the base branch's. A client that
   may update the branch row but not the base row derives it but cannot
@@ -3261,8 +3272,11 @@ inputs instead.
 - A frozen base copies as of its cut. A mark at or before the cut has one
   effective value whenever its resolution arrives, so reads at the cut are
   stable.
-- Branch views keep refusing text edits (SPEC 4 §4.3); plain writes of the
-  column work as above.
+- A text edit (`editedFrom`) through a branch view applies to the value the
+  view shows (SPEC 19 §19.12), which is the effective value and may be a
+  pending base-branch cell: the writer's store merges the edit locally over
+  that effective value, then encrypts it, and Core decides the write as any
+  other write of the column above.
 
 **Relays and shards.** Relays decide nothing: only the authority records
 marks and decides resolution inserts, as only the authority merges today.
@@ -3656,10 +3670,9 @@ Refusal codes:
 | `no-account`                       | The device has no verified account, including a device awaiting approval that asks to rotate a space (§3.5).                                                   |
 | `not-a-member`                     | The account asking to rotate the space has no current member row (§3.5).                                                                                       |
 | `device-account-identity-mismatch` | A device-account root written with an identity whose key does not derive the account ID (§2.3).                                                                |
-| `authorization-denied`             | A resolution from a session that fails the target row's update policy for the column (§1.4 R20, §5.7). Checked first.                                          |
+| `authorization-denied`             | Jazz's permission refusal. For a resolution: the session fails the target row's update policy for the column (§1.4 R20, §5.7), checked first.                  |
 | `no-such-pending`                  | A resolution of a mark that does not exist (§5.7).                                                                                                             |
 | `already-resolved`                 | A resolution of a mark that already has one; the resolver adopts the stored one (§5.7).                                                                        |
-| `out-of-order`                     | A resolution while an earlier mark of the same cell is unresolved (§5.7).                                                                                      |
 | `stale-inputs`                     | A resolution whose inputs digest differs from the mark's (§5.7).                                                                                               |
 | `malformed`                        | A resolution whose value is missing for `merged`, present for `unreadable`, or not a framed cell record (§5.7).                                                |
 

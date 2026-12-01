@@ -161,9 +161,9 @@ store keeps no memory of earlier edits to guess from, so an edit named from
 a value that lags the editor's own keystrokes (a subscription a render
 behind) applies those keystrokes again. The store decides only the value it sends: Core sequences it
 like any write, so replicas cannot diverge. A text edit of a column that
-does not merge text is refused with a schema error. Branch views refuse
-text edits explicitly as not supported yet, as they do `applyDiffs`
-(ch. 19).
+does not merge text is refused with a schema error. Through a branch view
+a text edit applies to the value the view shows, the head's or else the
+base's, as `applyDiffs` does (ch. 19 §19.12).
 
 Core reads what the write was built on from its base (§4.6). When no
 version before the write that its writer never saw authored the column
@@ -177,9 +177,11 @@ was built on: a commit that left the column alone holds Core's value,
 which its writer never saw); the value Core holds; and the write's value.
 The decision reads only the row's versions between the write's base and
 the write's seq, one range read per history table keyed by branch, row and
-seq, like the check of a write that arrives late (§4.6): if none of them wrote the column the
-write takes the fast path, and if one did, the held value and the writer's
-chain links lie in that same range. It never reads the row's whole history.
+seq, like the check of a write that arrives late (§4.6): if none of them
+wrote the column the write takes the fast path, and if one did, the held
+value and the writer's chain links lie in that same range, and the base is
+the cell of the version the chain was built on. It never reads the row's
+whole history.
 The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other
@@ -258,8 +260,8 @@ text-merging column are reported as overlapping even when they merged
 cleanly.
 
 Each text-merging column records the version of the merge function it
-merges with (`MERGE_FN`), set when the column is introduced from the app's
-default, which the deploy sets. Core merges a column with its own version,
+merges with (`MERGE_FN`), set from the app's default when the deploy
+introduces the column. Core merges a column with its own version,
 and a change to the merge that alters any result is a new version, so a
 value merges alike on every Core and every platform (E2EE §5.7,
 "Determinism"). On a plaintext column a schema version may change it, since
@@ -268,8 +270,9 @@ sealed type and changing it needs a new column (E2EE §1.5).
 
 On an encrypted text column (E2EE §5.7) the column is stored as `bytes`
 and carries its strategy and `MERGE_FN` in the schema, so Core sees them as
-for plaintext. Core cannot read the values, so it makes the same decision, from the same metadata, and picks the same three
-inputs, but does not merge. Where it would merge, it accepts the write at
+for plaintext. Core cannot read the values, so it makes the same decision,
+from the same metadata, and picks the same three inputs, but does not
+merge. Where it would merge, it accepts the write at
 its seq as sent, exactly like a write that took the fast path (no as-sent
 row: the version already holds the value as sent), and inserts a **mark**
 row into the system table `__e2ee_merge_resolutions` in the same commit

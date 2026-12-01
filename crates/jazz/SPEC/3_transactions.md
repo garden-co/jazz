@@ -411,7 +411,7 @@ recorded reads against current global state:
   resolutions are rows of the system table `__e2ee_merge_resolutions`, not
   versions of the row they name: a row read records a version, and neither
   adds one. So a resolution accepted between a transaction's read and its
-  commit never causes a `SerializationConflict`, as a plaintext merged value
+  commit never causes a `SerializationConflict`, just as a plaintext merged value
   is fixed when Core accepts the write. Since serializable writes never
   reach the merge, they never create marks either. A resolution travels in
   a commit of its own and never joins an application transaction, so it

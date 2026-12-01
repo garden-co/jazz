@@ -188,8 +188,8 @@ app encrypts data it already stores. References: the
   merges by them and key holders compute them
   ([protocol](E2EE_PROTOCOL.md) §5.7). Both are also part of its sealed
   type, and the column takes no equality index
-  ([protocol](E2EE_PROTOCOL.md) §1.5). `counter` and `g-set` stay refused. Names starting with
-  `__e2ee_` are Jazz's own.
+  ([protocol](E2EE_PROTOCOL.md) §1.5). `counter` and `g-set` stay refused.
+  Names starting with `__e2ee_` are Jazz's own.
 - A required encrypted column that rows may predate declares its plaintext
   default in the entry, where it is public; otherwise it is optional.
 - A declared `default` is a value of the column's declared type: `null` only
