@@ -1128,6 +1128,38 @@ h6 {
 .blog-post-header {
   max-width: 52rem;
 }
+.blog-post-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-container);
+  background-color: #000;
+}
+.blog-post-hero-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.blog-post-hero-text {
+  position: relative;
+  display: flex;
+  min-height: clamp(16rem, 36vw, 30rem);
+  max-width: 56rem;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: var(--spacing-4);
+  padding: clamp(1.25rem, 3vw, 2.5rem);
+  /* The hero sits on a dark image in both themes. */
+  color: #fff;
+  text-shadow: 0 1px 12px rgb(0 0 0 / 0.6);
+}
+.blog-post-hero-description {
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.5;
+  color: rgb(255 255 255 / 0.85);
+}
 .blog-post-layout {
   display: grid;
   gap: var(--spacing-12);
