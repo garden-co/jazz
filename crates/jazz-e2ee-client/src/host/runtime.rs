@@ -2542,6 +2542,13 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
         }
+        Report::UndeliverableMember {
+            space: at,
+            account,
+            reason,
+        } => json!({
+            "type": "undeliverable-member", "space": space(at), "account": account, "reason": reason,
+        }),
         Report::Withdrawn {
             table,
             id,

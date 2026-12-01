@@ -806,6 +806,15 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Makes each rotation's own batch deliver to at most `recipients`
+    /// members, leaving the others to its rest, so that a test reaches a
+    /// later batch with a few members.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_rotation_first_batch_for_test(&self, recipients: usize) {
+        self.shared.member_watch.borrow_mut().rotation_first_batch = Some(recipients);
+    }
+
     /// Makes every delivery pass drop its writes instead of publishing
     /// them, as a server that hides them would make them look.
     #[doc(hidden)]
@@ -845,6 +854,25 @@ impl E2eeClient {
                     pending.retry_at.map(|at| at.saturating_duration_since(now)),
                 )
             }))
+    }
+
+    /// The members the rest of this device's last rotation of `space` still
+    /// delivers to, in its order (empty: nothing pending).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_rest_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Vec<String>, ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .pending_deliveries
+            .get(&space)
+            .map(|pending| pending.accounts.clone())
+            .unwrap_or_default())
     }
 
     /// When the runtime is next woken to retry the rest of a rotation:

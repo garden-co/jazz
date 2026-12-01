@@ -34,6 +34,10 @@ use crate::state::{PendingRotation, Report, db_address};
 /// design (protocol §3.8): reported once per space, and the runtime goes on.
 pub const MEMBER_LIMIT: usize = 1_000;
 
+/// Why a member is skipped whose published sealing key can never be sealed
+/// to.
+const UNSEALABLE: &str = "its sealing key cannot be sealed to";
+
 /// Batches of deliveries one pass writes at most, a bound that stops a
 /// misbehaving server from keeping a pass busy forever.
 const MAX_BATCHES: usize = 100;
@@ -211,6 +215,7 @@ impl E2eeClient {
             self.shared.keys.borrow_mut().rotation_pending.remove(space);
         }
         let lacking = lacking_held(&chain, &read.ledger, &directory, &acquisition.keys)?;
+        self.tell_unevaluable(space, &lacking.unsupported, &lacking.broken);
         let due = lacking
             .lacking
             .iter()
@@ -241,6 +246,12 @@ impl E2eeClient {
             let Some(recipient) =
                 directory.recipient(&member.account_id, suite.key_seal.mechanism())?
             else {
+                self.tell_if_unsealable(
+                    space,
+                    &directory,
+                    &member.account_id,
+                    suite.key_seal.mechanism(),
+                )?;
                 deps.waiting.insert(member.account_id.clone());
                 continue;
             };
@@ -252,13 +263,21 @@ impl E2eeClient {
                 if written == batch {
                     break 'members;
                 }
-                let delivery = deliver(
+                let delivery = match deliver(
                     &writer,
                     &chain,
                     &version,
                     &recipient,
                     &mut SharedRandom(&self.shared.random),
-                )?;
+                ) {
+                    Ok(delivery) => delivery,
+                    Err(error) if error.is_recipient_key_failure() => {
+                        self.tell_undeliverable(space, &member.account_id, &error.to_string());
+                        deps.waiting.insert(member.account_id.clone());
+                        continue 'members;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 self.stage(db, tx, &delivery).await?;
                 written += 1;
             }
@@ -983,6 +1002,60 @@ impl E2eeClient {
             .collect()
     }
 
+    /// Tells the app `undeliverable-member` for `account` in `space` when
+    /// the account has no key to seal to because the key it published can
+    /// never be sealed to (protocol §2.12); a member that has published no
+    /// key yet just waits, untold.
+    fn tell_if_unsealable(
+        &self,
+        space: &SpaceAddress,
+        directory: &jazz_e2ee::protocol::space::AccountDirectory<'_>,
+        account: &str,
+        mechanism: jazz_e2ee::envelope::Mechanism<'_>,
+    ) -> Result<(), ClientError> {
+        if directory.unsealable(account, mechanism)?.is_some() {
+            self.tell_undeliverable(space, account, UNSEALABLE);
+        }
+        Ok(())
+    }
+
+    /// Tells the app `undeliverable-member` for each member a pass or a
+    /// rotation's own batch skipped because this client cannot evaluate its
+    /// account history (a capability it lacks, or a contradiction), with the
+    /// reason, as the rest of a rotation tells one it skips (protocol §3.4).
+    fn tell_unevaluable(
+        &self,
+        space: &SpaceAddress,
+        unsupported: &[jazz_e2ee::protocol::space::UnsupportedMember],
+        broken: &[jazz_e2ee::protocol::space::BrokenMember],
+    ) {
+        for member in unsupported {
+            let reason = ProtocolError::Unsupported(member.capability).to_string();
+            self.tell_undeliverable(space, &member.account_id, &reason);
+        }
+        for member in broken {
+            let reason = ProtocolError::Intrinsic(member.contradiction).to_string();
+            self.tell_undeliverable(space, &member.account_id, &reason);
+        }
+    }
+
+    /// Tells the app `undeliverable-member`: `account`, a member of
+    /// `space`, was skipped because no delivery to it can be sealed, for
+    /// `reason`. Once per space, account and reason.
+    fn tell_undeliverable(&self, space: &SpaceAddress, account: &str, reason: &str) {
+        self.shared.event(
+            format!(
+                "undeliverable:{}/{}:{account}:{reason}",
+                space.scope_id, space.identifier
+            ),
+            Report::UndeliverableMember {
+                space: db_address(space),
+                account: account.to_owned(),
+                reason: reason.to_owned(),
+            },
+        );
+    }
+
     /// Tells the app `delivery-failed` for `space`, at most once per round:
     /// a sync of the watched spaces and the startup or reconnect sweep that
     /// follows it.
@@ -1120,6 +1193,24 @@ impl E2eeClient {
             suite.key_seal.mechanism(),
             &mut SharedRandom(&self.shared.random),
         )?;
+        #[cfg(any(test, feature = "testing"))]
+        let recipients = {
+            let mut recipients = recipients;
+            let limit = self.shared.member_watch.borrow().rotation_first_batch;
+            if let Some(limit) = limit
+                && recipients.first.len() > limit
+            {
+                let mut rest: Vec<String> = recipients
+                    .first
+                    .split_off(limit)
+                    .iter()
+                    .map(|recipient| recipient.account_id().to_owned())
+                    .collect();
+                rest.append(&mut recipients.rest);
+                recipients.rest = rest;
+            }
+            recipients
+        };
         let writer = self.space_writer(suite);
         let records = {
             let account = self.account.borrow();
@@ -1139,6 +1230,13 @@ impl E2eeClient {
                 &mut SharedRandom(&self.shared.random),
             )?
         };
+        for account in &recipients.waiting {
+            self.tell_if_unsealable(address, &directory, account, suite.key_seal.mechanism())?;
+        }
+        self.tell_unevaluable(address, &recipients.unsupported, &recipients.broken);
+        for account in &records.skipped {
+            self.tell_undeliverable(address, account, UNSEALABLE);
+        }
         self.stage(db, tx, &records.successor).await?;
         for delivery in &records.deliveries {
             self.stage(db, tx, delivery).await?;
@@ -1202,16 +1300,41 @@ impl E2eeClient {
             if !members.contains(account) {
                 continue;
             }
-            let Some(recipient) = directory.recipient(account, suite.key_seal.mechanism())? else {
-                continue;
+            // A member whose history this client cannot evaluate (a newer
+            // mechanism, or a contradiction) is skipped and reported, as the
+            // pass and the rotation's own batch skip it: one such member
+            // never fails the batch for the others (§3.4).
+            let recipient = match directory.recipient(account, suite.key_seal.mechanism()) {
+                Ok(Some(recipient)) => recipient,
+                Ok(None) => {
+                    self.tell_if_unsealable(
+                        address,
+                        &directory,
+                        account,
+                        suite.key_seal.mechanism(),
+                    )?;
+                    continue;
+                }
+                Err(error @ (ProtocolError::Unsupported(_) | ProtocolError::Intrinsic(_))) => {
+                    self.tell_undeliverable(address, account, &error.to_string());
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
-            let delivery = deliver(
+            let delivery = match deliver(
                 &writer,
                 &chain,
                 &version,
                 &recipient,
                 &mut SharedRandom(&self.shared.random),
-            )?;
+            ) {
+                Ok(delivery) => delivery,
+                Err(error) if error.is_recipient_key_failure() => {
+                    self.tell_undeliverable(address, account, &error.to_string());
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             self.stage(db, tx, &delivery).await?;
             written += 1;
         }

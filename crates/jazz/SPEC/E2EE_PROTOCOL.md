@@ -1789,7 +1789,14 @@ is one of two kinds:
   before). This is the case of a mechanism migration (§0).
 
 A record for an epoch that is not in the account's chain, or accepted before
-its epoch's creation, is not valid. A sender seals to the first valid record (position, then ID) of
+its epoch's creation, is not valid. Nor is a correctly signed record whose
+`publicKey` its mechanism can never seal to: the wrong length for the
+mechanism (32 bytes for `jazz.wrap.hpke-x25519`), or a point the mechanism
+refuses (an X25519 small-order point, whose shared secret is all zero).
+Sealing to it would fail every delivery to the account, so one member's bad
+key would stop every delivery and rotation of its spaces. A record of a
+mechanism this client does not have cannot be checked and stays valid; a
+sender only selects a record of the mechanism it seals with. A sender seals to the first valid record (position, then ID) of
 the account's current epoch and the selected mechanism; with none, sealing
 fails with "recipient unsupported" and the sender waits. A record that does
 not derive from `K` is reported as `conflicting-account-key` (§7); this does
@@ -2091,7 +2098,10 @@ applications and users never handle deliveries.
   held-key document (§6.2) only. It then reads the member's public account
   history (R10), finds its current account epoch and that epoch's valid
   sealing key (§2.12) (without one it waits, watching the member's
-  `__e2ee_account_keys` rows until one appears, §3.8), and inserts the delivery
+  `__e2ee_account_keys` rows until one appears, §3.8; when the record it
+  would select has a key that can never be sealed to, it reports
+  `undeliverable-member` `{space, account, reason}` once per space, account
+  and reason), and inserts the delivery
   `{scopeId, identifier, keyEpochId, senderAccountId, recipientAccountId,
   recipientAccountEpochId, envelope}`, with a random ID, sealed to that
   key, in a ledger transaction whose read set includes the member's public
@@ -2207,7 +2217,8 @@ applications and users never handle deliveries.
 - **A member this client cannot evaluate.** When a member's account history
   needs a capability this client lacks, the client skips that member,
   delivers to the others, and reports it as unsupported, never as invalid
-  (§7). It does not count such a member towards the needs-rotation mark
+  (§7): `undeliverable-member` `{space, account, reason}`, once per space,
+  account and reason, in a pass, a rotation's own batch and its rest alike. It does not count such a member towards the needs-rotation mark
   (§3.5): clients that can evaluate the member still do, and counting it
   would make an older client rotate on every write. One such member never
   stops deliveries or rotations for the rest of the space. A member whose
@@ -2229,7 +2240,12 @@ receives the current version again; a delivery whose recipient's account
 rotates between the holder's read and its commit is refused and redone
 against the new epoch; a member that receives a garbage delivery reports
 `invalid-delivery` naming the sender, writes nothing, and receives a working
-key after the next rotation; a delivery that fails with a provider error is
+key after the next rotation; a member whose sealing key record is signed
+correctly but is 31 bytes, or a small-order point, is skipped and reported
+`undeliverable-member`, and the other members' deliveries and a rotation
+after a removal still succeed; a sealer that cannot check a recipient's key
+in advance and fails to seal to it skips that member the same way, in a
+pass and in a rotation's own batch; a delivery that fails with a provider error is
 not reported; after a rotation, a member that already has a garbage
 delivery of the new version also receives the rotator's delivery; in an
 otherwise idle space, a member that resets after it was delivered the
@@ -2262,7 +2278,9 @@ rotation is accepted, the rotator's runtime delivers
 deliveries, whether or not a delivery to it already exists (another
 member's delivery may not open). This per-sender delivery is guaranteed
 only within the rotator's session: the runtime keeps the remaining members
-in memory, retries a failed batch after a wait and stores nothing. Members
+in memory, retries a failed batch after a wait and stores nothing. A member
+of a batch this client cannot evaluate, or whose key cannot be sealed to, is
+skipped and reported, never a reason to fail the batch. Members
 it does not reach (without a sealing key, the rotator went offline or
 restarted, or its retries ran out) receive `K'` from any holder through the
 pass (§3.4), the first holder to commit winning. When the rotator's device
@@ -3086,7 +3104,7 @@ flattened into a bare `refused`. The data-error codes are exactly
 `invalid-ciphertext`, `empty-cell`, `stale-space` and
 `encryption-failed`. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
-`conflicting-account-key` and `unsupported-account-key` (§2.12) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
+`conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
 `root-malformed`, `root-foreign-account`, `root-key-mismatch`,
 `root-device-keys-missing`, `root-signature-invalid`, `root-kind-mismatch`
 or `root-unchained` (§2.4 step 1); they never fail replay.

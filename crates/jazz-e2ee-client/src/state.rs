@@ -145,6 +145,18 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// A member of `space` the runtime skipped when delivering the space's
+    /// key, for `reason`: its sealing key can never be sealed to (protocol
+    /// §2.12), or its account history needs a capability this client lacks
+    /// or contradicts itself (§3.4, "A member this client cannot
+    /// evaluate"). The others are served; the member gets the key from a
+    /// later delivery once that changes, or from a holder that can read it.
+    /// Once per space, account and reason.
+    UndeliverableMember {
+        space: DbSpaceAddress,
+        account: String,
+        reason: String,
+    },
     /// A rotation the runtime tried before a write to `space`, which failed
     /// or was refused, with its reason. The write is sealed under the
     /// space's current version all the same (protocol §3.5), which a
@@ -797,6 +809,10 @@ pub(crate) struct MemberWatch {
     /// deliveries in each, in place of the release's bounds.
     #[cfg(any(test, feature = "testing"))]
     pub pass_limits: Option<(usize, usize)>,
+    /// Tests: the most recipients a rotation's own batch delivers to; the
+    /// others are left to its rest, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_first_batch: Option<usize>,
     /// Tests: a pass's deliveries are dropped instead of published, as a
     /// server that hides them would make them look.
     #[cfg(any(test, feature = "testing"))]

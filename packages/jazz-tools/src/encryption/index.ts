@@ -122,6 +122,17 @@ export type EncryptionReport =
    * per failed attempt; the next write tries again.
    */
   | { type: "rotation-failed"; space: ReportSpace; reason: string }
+  /**
+   * Jazz skipped `account`, a member of `space`, when delivering the space's
+   * key, for `reason`: its published sealing key can never be sealed to, or
+   * this client's sealer does not support it; its account history needs a
+   * capability this client lacks; or its account history contradicts
+   * itself. The other members are served; this one gets the key from a later
+   * delivery once that changes (its account publishes a usable key, or this
+   * client is updated), or from a member whose client can deliver to it.
+   * Told once per space, account and reason.
+   */
+  | { type: "undeliverable-member"; space: ReportSpace; account: string; reason: string }
   /** A background pass could not deliver keys to members of the space. */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
