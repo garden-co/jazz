@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MEMORY_WARNING_HEADER, takeMemoryWarning } from "./vercel-store.js";
+import { MEMORY_WARNING_HEADER, probeMemoryWarning, takeMemoryWarning } from "./vercel-store.js";
 
 // A vercel() core sets MEMORY_WARNING_HEADER on its responses while its
 // memory runs low; the backend in front of it logs that, and never passes
@@ -33,5 +33,30 @@ describe("vercel() core memory warning", () => {
 
     takeMemoryWarning(headers, start + 10 * 60_000, warn);
     expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks the core for its warning with a backend request, so it reaches the log without app traffic", async () => {
+    // An app that only syncs over sockets sends the core no HTTP request
+    // whose answer could carry the warning: the keepalive asks instead.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const handle = vi.fn(async () => ({
+      status: 204,
+      headers: [[MEMORY_WARNING_HEADER, warning]],
+      body: new Uint8Array(0),
+    }));
+    try {
+      const appId = "0D9E4A4B-0000-4000-8000-000000000001";
+      await probeMemoryWarning({ handle, backendSecret: "secret" }, appId);
+      expect(handle).toHaveBeenCalledWith(
+        "GET",
+        `/apps/${appId.toLowerCase()}/backend/features`,
+        [["x-jazz-backend-secret", "secret"]],
+        new Uint8Array(0),
+        "backend",
+      );
+      expect(warn).toHaveBeenCalledWith(`jazz: ${warning}`);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
