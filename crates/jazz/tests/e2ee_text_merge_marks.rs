@@ -150,6 +150,11 @@ impl Transport for Pipe {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    /// Both ends run this build, encrypted text merges included.
+    fn features(&self) -> jazz::wire::WireFeatures {
+        jazz::wire::current_wire_features()
+    }
 }
 
 /// Link `client` to `server`, which serves it as `author`; what each end
@@ -321,6 +326,13 @@ impl Net {
                     outcome: Outcome::Accepted { as_written, .. },
                     ..
                 } => Some(as_written.len()),
+                // A fate that settles marks travels with them (SPEC 8 §8.3).
+                SyncMessage::MergeRows { fates, .. } => {
+                    fates.iter().find_map(|(_, outcome, _)| match outcome {
+                        Outcome::Accepted { as_written, .. } => Some(as_written.len()),
+                        _ => None,
+                    })
+                }
                 _ => None,
             })
             .collect();

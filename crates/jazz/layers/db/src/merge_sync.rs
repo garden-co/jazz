@@ -35,6 +35,8 @@ pub(crate) struct MergeExtras {
     pub(crate) merges: Vec<MergeAnnotation>,
     /// Seqs of the history versions among `images`, for their tx ids.
     pub(crate) history: BTreeSet<u64>,
+    /// Their tx ids, once looked up ([`Store::with_tx_ids`]).
+    pub(crate) tx_ids: Vec<TxName>,
     /// An origin or input this store could not establish (a relay without
     /// the annotation or the row): what ships is incomplete.
     pub(crate) incomplete: bool,
@@ -68,6 +70,63 @@ impl MergeExtras {
 pub(crate) type Reader<'a> = (&'a Schema, Option<AuthorSubject>);
 
 impl Store {
+    /// `extras` with the tx ids of its history versions.
+    pub(crate) async fn with_tx_ids(&self, mut extras: MergeExtras) -> Result<MergeExtras, Error> {
+        if !extras.history.is_empty() {
+            extras.tx_ids = self.tx_ids(&extras.history).await?;
+        }
+        Ok(extras)
+    }
+
+    /// On a relay, ask its upstream for a row whole once (until it
+    /// arrives): a marked row it holds no annotation for.
+    pub(crate) async fn ask_annotated(&self, row: WholeRow) -> Result<(), Error> {
+        let asked = self
+            .client()
+            .is_none_or(|client| client.whole.contains_key(&row));
+        if !asked {
+            self.ask_whole(row, 0).await?;
+        }
+        Ok(())
+    }
+
+    /// Ask the upstream for a cell's merge inputs (SPEC 8 §8.4), over a link
+    /// that negotiated encrypted text merges. `false` when there is no
+    /// such link.
+    pub(crate) fn fetch_merge_upstream(&self, fetch: &MergeFetch) -> bool {
+        let Some(client) = self.client() else {
+            return false;
+        };
+        let features = client
+            .port
+            .transport
+            .borrow()
+            .as_ref()
+            .map_or(crate::wire::FEATURE_NONE, |transport| {
+                transport.borrow().features()
+            });
+        if !self.merges_on_link(features) {
+            return false;
+        }
+        let message = SyncMessage::FetchMergeInputs {
+            table: fetch.table.clone(),
+            branch: fetch.branch.clone(),
+            row: fetch.row,
+            column: fetch.column.clone(),
+            at: fetch.at,
+        };
+        let mut outbox = client.port.queues.outbox.borrow_mut();
+        if !outbox.iter().any(|queued| {
+            matches!((queued, &message), (
+                SyncMessage::FetchMergeInputs { table, branch, row, column, at },
+                SyncMessage::FetchMergeInputs { table: t, branch: b, row: r, column: c, at: a },
+            ) if table == t && branch == b && row == r && column == c && at == a)
+        }) {
+            outbox.push(message);
+        }
+        true
+    }
+
     /// Whether this build and session `index`'s link take part in
     /// encrypted text merges.
     pub(crate) fn merges_on_link(&self, features: crate::wire::WireFeatures) -> bool {
@@ -218,7 +277,10 @@ impl Store {
                 })
             }
             Some(origin) => Some(origin),
-            None if self.has_merge_rows(cell, column, image).await? => None,
+            // A store with no upstream ships what it holds.
+            None if self.client().is_some() && self.has_merge_rows(cell, column, image).await? => {
+                None
+            }
             None => Some(CellOrigin::Unmarked),
         })
     }
@@ -226,6 +288,10 @@ impl Store {
     /// Note the annotations an upstream sent (SPEC 8 §8.4.1): this store
     /// shows and passes on those cells by them.
     pub(crate) fn note_received_origins(&self, merges: &[MergeAnnotation]) {
+        // The authority derives its own.
+        if self.authority.get() {
+            return;
+        }
         let mut origins = self.origins.borrow_mut();
         for merge in merges {
             origins.insert(
@@ -537,6 +603,84 @@ impl Store {
         Ok(extras)
     }
 
+    /// The target rows (stored table, row) of the merge rows written
+    /// after `since`: each is a change to its target row for a read
+    /// resumed from `since` (SPEC 8 §8.4, §8.11). Nothing without the
+    /// table.
+    pub(crate) async fn merged_since(&self, since: u64) -> Result<Vec<(String, RowUuid)>, Error> {
+        if !cfg!(feature = "e2ee-text-merge") {
+            return Ok(Vec::new());
+        }
+        let Ok(merges) = self.merge_table() else {
+            return Ok(Vec::new());
+        };
+        let newer = self
+            .images_where(&merges.stored, false, "_clock > ?1", &[&(since as i64)])
+            .await?;
+        let mut out = Vec::new();
+        for image in newer {
+            let cell = |name: &str| {
+                image
+                    .cells
+                    .iter()
+                    .find(|(cell, _)| cell == merges.stored_name(name))
+                    .map(|(_, cell)| Sql::from(cell))
+            };
+            let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) =
+                (cell("tableId"), cell("rowId"))
+            else {
+                continue;
+            };
+            let (Ok(table_id), Ok(row)) = (
+                uuid::Uuid::from_slice(&table_id),
+                uuid::Uuid::from_slice(&row),
+            ) else {
+                continue;
+            };
+            if let Some(target) = self.merge_target(table_id).await? {
+                out.push((target.stored, RowUuid(row)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The watch key of the target row of `image`, when it is a row of
+    /// `__e2ee_merge_resolutions`: the target's id watch, which every read
+    /// holding the target row holds (SPEC 8 §8.4).
+    pub(crate) async fn merge_row_target(&self, image: &Image) -> Result<Option<u64>, Error> {
+        if !cfg!(feature = "e2ee-text-merge") {
+            return Ok(None);
+        }
+        let Ok(merges) = self.merge_table() else {
+            return Ok(None);
+        };
+        if image.table != merges.stored {
+            return Ok(None);
+        }
+        let cell = |name: &str| {
+            image
+                .cells
+                .iter()
+                .find(|(cell, _)| cell == merges.stored_name(name))
+                .map(|(_, cell)| Sql::from(cell))
+        };
+        let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) = (cell("tableId"), cell("rowId"))
+        else {
+            return Ok(None);
+        };
+        let Ok(table_id) = uuid::Uuid::from_slice(&table_id) else {
+            return Ok(None);
+        };
+        let Some(target) = self.merge_target(table_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(wk((
+            target.stored,
+            "id".to_owned(),
+            watch_key(&Sql::Blob(row)),
+        ))))
+    }
+
     /// The stored table and column a merge row's `tableId` and `columnId`
     /// name, among the encrypted text columns.
     pub(crate) async fn merge_target_cell(
@@ -553,5 +697,189 @@ impl Store {
             }
         }
         Ok(None)
+    }
+}
+
+/// A `FetchMergeInputs` a relay could not answer whole from its store yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MergeFetch {
+    pub(crate) table: String,
+    pub(crate) branch: Vec<u8>,
+    pub(crate) row: [u8; 16],
+    pub(crate) column: String,
+    pub(crate) at: u64,
+}
+
+/// Each `Rows` of `messages` as a `MergeRows` with the annotations of its
+/// images among `merges`, where it has any (SPEC 8 §8.4.1). A message
+/// without them stays `Rows`, byte for byte.
+pub(crate) fn with_merges(
+    messages: Vec<SyncMessage>,
+    merges: Vec<MergeAnnotation>,
+) -> Vec<SyncMessage> {
+    if merges.is_empty() {
+        return messages;
+    }
+    messages
+        .into_iter()
+        .map(|message| match message {
+            SyncMessage::Rows { images, tx_ids } => {
+                let mine: Vec<MergeAnnotation> = merges
+                    .iter()
+                    .filter(|merge| {
+                        images.iter().any(|image| {
+                            image.table == merge.table
+                                && image.id == merge.id
+                                && image.key == merge.key
+                                && image.at == Pos::at(merge.at)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if mine.is_empty() {
+                    SyncMessage::Rows { images, tx_ids }
+                } else {
+                    SyncMessage::MergeRows {
+                        images,
+                        merges: mine,
+                        tx_ids,
+                        fates: Vec::new(),
+                    }
+                }
+            }
+            other => other,
+        })
+        .collect()
+}
+
+/// Each accepted fate with extras joined with the `Rows` just ahead of it
+/// (its merge rows and inputs) and their annotations into one
+/// `MergeRows` (SPEC 8 §8.3, `INV-SYNC-53`); every other message as it is.
+pub(crate) fn with_fate_extras(
+    messages: Vec<SyncMessage>,
+    mut extras: HashMap<TxId, MergeExtras>,
+) -> Vec<SyncMessage> {
+    if extras.is_empty() {
+        return messages;
+    }
+    let mut out: Vec<SyncMessage> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let SyncMessage::Fate {
+            id,
+            outcome,
+            global,
+        } = message
+        else {
+            out.push(message);
+            continue;
+        };
+        let Some(found) = extras.remove(&id) else {
+            out.push(SyncMessage::Fate {
+                id,
+                outcome,
+                global,
+            });
+            continue;
+        };
+        // Its rows, if still just ahead (the relay drops an emptied one).
+        let (images, tx_ids, mut merges) = match out.pop() {
+            Some(SyncMessage::Rows { images, tx_ids }) => (images, tx_ids, Vec::new()),
+            Some(SyncMessage::MergeRows {
+                images,
+                merges,
+                tx_ids,
+                fates,
+            }) if fates.is_empty() => (images, tx_ids, merges),
+            other => {
+                out.extend(other);
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
+        for merge in found.merges {
+            if !merges.contains(&merge) {
+                merges.push(merge);
+            }
+        }
+        out.push(SyncMessage::MergeRows {
+            images,
+            merges,
+            tx_ids,
+            fates: vec![(id, outcome, global)],
+        });
+    }
+    out
+}
+
+impl Db {
+    /// Ask the upstream for the merge inputs of the mark at `at` of
+    /// `column` of `table`'s row `row` on branch key `key` (SPEC 8 §8.4,
+    /// `FetchMergeInputs`); they arrive as rows. `false` when there is no
+    /// upstream link that negotiated encrypted text merges.
+    pub fn fetch_merge_inputs(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        column: &str,
+        at: u64,
+    ) -> Result<bool, Error> {
+        let schema = self.operation_schema();
+        let table = schema.table(table)?;
+        let column = table
+            .column(column)
+            .ok_or_else(|| Error::new(ErrorCode::Schema, format!("no column {column}")))?;
+        let inner = self.inner.without_overlay();
+        let fetch = MergeFetch {
+            table: table.stored.clone(),
+            branch: key.to_vec(),
+            row: *row.0.as_bytes(),
+            column: column.stored.clone(),
+            at,
+        };
+        let sent = inner.fetch_merge_upstream(&fetch);
+        Ok(sent)
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Db {
+    /// The merge annotation this replica received for `column` of
+    /// `table`'s row on branch key `key` in its image at seq `image`, if
+    /// it still holds one.
+    pub fn received_origin_for_test(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        column: &str,
+        image: u64,
+    ) -> Result<Option<CellOrigin>, Error> {
+        let schema = self.operation_schema();
+        let table = schema.table(table)?;
+        let inner = self.inner.without_overlay();
+        Ok(inner
+            .origins
+            .borrow()
+            .get(&(
+                (
+                    table.stored.clone(),
+                    row,
+                    key.to_vec(),
+                    table.stored_name(column).to_owned(),
+                ),
+                image,
+            ))
+            .cloned())
+    }
+
+    /// Drop every cell origin this store keeps in memory (an evicted
+    /// cache, a restarted relay).
+    pub fn forget_origins_for_test(&self) {
+        *self.inner.without_overlay().origins.borrow_mut() = Default::default();
+    }
+
+    /// How many cell origins this store keeps in memory.
+    pub fn origin_cache_len_for_test(&self) -> usize {
+        self.inner.without_overlay().origins.borrow().len()
     }
 }
