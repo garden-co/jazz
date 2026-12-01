@@ -33,7 +33,7 @@ use std::rc::Rc;
 use jazz::db::{
     CellOrigin, CellRef, Db, DbConfig, DbIdentity, ExactWriteTarget, InsertOptions,
     LargeValueUpdate, Outcome, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
-    UpdateOptions, WriteTarget, block_on, decode_chain, inputs_digest,
+    UpdateOptions, WriteTarget, block_on, copy_digest, decode_chain, inputs_digest,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{BranchSelector, BranchViewBase};
@@ -482,6 +482,7 @@ impl Net {
         let mut marks: Vec<Decision> = block_on(self.core.all(&query, ReadOpts::default()))
             .unwrap()
             .into_iter()
+            .filter(|row| row.cell("role") == Some(Value::String("mark".to_owned())))
             .map(|mark| {
                 let bytes = |name: &str| match mark.cell(name) {
                     Some(Value::Bytes(bytes)) => Some(bytes),
@@ -560,6 +561,120 @@ impl Net {
             .collect()
     }
 
+    /// The encrypted authority's copy rows: (head key, seq, the base
+    /// version whose cell the copy carries).
+    fn copies(&self) -> Vec<(Vec<u8>, u64, CellRef)> {
+        let query = self
+            .core
+            .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+            .unwrap();
+        block_on(self.core.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.cell("role") == Some(Value::String("copy".to_owned())))
+            .map(|copy| {
+                let bytes = |name: &str| match copy.cell(name) {
+                    Some(Value::Bytes(bytes)) => bytes,
+                    Some(Value::Nullable(Some(inner))) => match *inner {
+                        Value::Bytes(bytes) => bytes,
+                        other => panic!("`{name}` is {other:?}"),
+                    },
+                    other => panic!("`{name}` is {other:?}"),
+                };
+                let base = CellRef::decode(&bytes("base")).unwrap();
+                assert_eq!(bytes("inputs"), copy_digest(&base).to_vec());
+                for empty in ["held", "sent", "chain", "kind", "value"] {
+                    assert_eq!(copy.cell(empty), Some(Value::Nullable(None)), "{empty}");
+                }
+                let Some(Value::I64(at)) = copy.cell("at") else {
+                    panic!("at")
+                };
+                (bytes("branch"), at as u64, base)
+            })
+            .collect()
+    }
+
+    /// Resolve the mark at `at` on main as a key holder would, with the
+    /// merged value; a system write stands in for step 6's insert rule.
+    fn resolve(&self, at: u64) {
+        let main = branch_key(&main_branch());
+        let merged = self.derive(&main, at);
+        let mark = self
+            .marks()
+            .into_iter()
+            .find(|mark| mark.branch == main && mark.at == at)
+            .unwrap();
+        let some = |bytes: Vec<u8>| Value::Nullable(Some(Box::new(Value::Bytes(bytes))));
+        let Some(Value::Uuid(table_id)) = self.mark_cell(at, "tableId") else {
+            panic!("tableId")
+        };
+        let Some(Value::Uuid(column_id)) = self.mark_cell(at, "columnId") else {
+            panic!("columnId")
+        };
+        block_on(self.core.insert(
+            MERGE_RESOLUTIONS,
+            BTreeMap::from([
+                ("tableId".to_owned(), Value::Uuid(table_id)),
+                ("branch".to_owned(), Value::Bytes(main)),
+                ("rowId".to_owned(), Value::Uuid(row().0)),
+                ("columnId".to_owned(), Value::Uuid(column_id)),
+                ("at".to_owned(), Value::I64(at as i64)),
+                ("role".to_owned(), Value::String("resolution".to_owned())),
+                ("base".to_owned(), Value::Nullable(None)),
+                ("held".to_owned(), Value::Nullable(None)),
+                ("sent".to_owned(), Value::Nullable(None)),
+                ("chain".to_owned(), Value::Nullable(None)),
+                (
+                    "inputs".to_owned(),
+                    Value::Bytes(inputs_digest(&mark.base, &mark.held, &mark.sent, &[]).to_vec()),
+                ),
+                (
+                    "kind".to_owned(),
+                    Value::Nullable(Some(Box::new(Value::String("merged".to_owned())))),
+                ),
+                ("value".to_owned(), some(seal(merged.as_deref()))),
+            ]),
+            InsertOptions::default(),
+        ))
+        .unwrap();
+    }
+
+    fn mark_cell(&self, at: u64, name: &str) -> Option<Value> {
+        let query = self
+            .core
+            .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+            .unwrap();
+        block_on(self.core.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.cell("at") == Some(Value::I64(at as i64)))
+            .and_then(|row| row.cell(name))
+    }
+
+    /// A resolved mark's stored merged value.
+    fn resolution(&self, key: &[u8], at: u64) -> Option<String> {
+        let query = self
+            .core
+            .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+            .unwrap();
+        let row = block_on(self.core.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("role") == Some(Value::String("resolution".to_owned()))
+                    && row.cell("at") == Some(Value::I64(at as i64))
+                    && row.cell("branch") == Some(Value::Bytes(key.to_vec()))
+            })
+            .expect("the resolution");
+        match row.cell("value") {
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::Bytes(bytes) => unseal(&bytes),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
     // ---- what a key holder derives (E2EE §5.7, "Effective value") ----
 
     /// The value a ref names, effective for an `Effective` ref.
@@ -574,8 +689,18 @@ impl Net {
         )
         .unwrap()
         {
-            CellOrigin::Unmarked | CellOrigin::Written(_) => self.sent(key, seq),
-            CellOrigin::Pending(mark) | CellOrigin::Resolved(mark) => self.derive(key, mark),
+            CellOrigin::Unmarked => self.sent(key, seq),
+            CellOrigin::Stored(key, version) => self.sent(&key, version),
+            CellOrigin::Pending(key, mark) => self.derive(&key, mark),
+            CellOrigin::Resolved(key, mark) => {
+                let stored = self.resolution(&key, mark);
+                assert_eq!(
+                    stored,
+                    self.derive(&key, mark),
+                    "the resolution is the merge"
+                );
+                stored
+            }
         }
     }
 
@@ -677,6 +802,11 @@ struct Decision {
     chain: Vec<Option<String>>,
 }
 
+thread_local! {
+    /// The marks and copy rows equivalence runs on this thread checked.
+    static SEEN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Run `schedule` against both apps and check the three properties above.
 /// Returns the decisions, for the schedule's own expectations.
 fn equivalent(clients: usize, seed: &str, schedule: impl Fn(&Net)) -> Vec<Decision> {
@@ -700,6 +830,10 @@ fn equivalent_in(
     // history instead.
     let decided = plain.ranked(plain.decisions());
     let marks = sealed.ranked(sealed.marks());
+    SEEN.with(|seen| {
+        let (m, c) = seen.get();
+        seen.set((m + marks.len(), c + sealed.copies().len()));
+    });
     assert_eq!(
         marks, decided,
         "a mark exactly where plaintext Core decided to merge, naming what it read"
@@ -1170,23 +1304,97 @@ fn a_chain_of_large_values_is_chunked() {
     assert!(inline < 1024, "the chain is stored inline: {inline} bytes");
 }
 
-/// A write of another column through a live view copies a body whose
-/// base-branch version is pending: the copy's cell has its origin on main
-/// (E2EE §5.7, "Inherited cells"). Following an origin into the base branch
-/// is step 5's; until then `cell_origin` answers for the head branch only,
-/// and this schedule derives the value as sent.
+/// A write of another column through a branch view copies a body whose
+/// base-branch version has a mark: the copy carries the base's cell as
+/// stored, so Core records a copy row naming that version, and the cell's
+/// effective value is the base's (E2EE §5.7, "Inherited cells"). Through a
+/// live and a frozen view, with the mark pending and resolved.
 #[test]
-#[ignore = "step 5: origins of inherited cells follow the base branch"]
-fn a_copy_of_an_unauthored_pending_cell_derives_from_the_base_branch() {
+fn a_copy_of_an_unauthored_marked_cell_derives_from_the_base_branch() {
+    for (frozen, resolved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let copied = std::cell::Cell::new(0);
+        equivalent(2, "the cat sat", |net| {
+            net.write(0, on_main(), Some("the black cat sat"), None);
+            net.write(1, on_main(), Some("the cat sat down"), None);
+            net.sync(&[0]);
+            net.sync(&[1]);
+            net.sync(&[0, 1]);
+            if resolved && net.body == Body::Sealed {
+                net.resolve(net.marks()[0].at);
+            }
+            let view = if frozen {
+                let cut = block_on(net.core.capture_snapshot()).unwrap();
+                // Main moves past the cut: the frozen copy still carries
+                // the marked version.
+                net.write(1, on_main(), Some("the cat sat down here"), Some("later"));
+                net.sync(&[0, 1]);
+                WriteTarget::BranchView {
+                    head: draft(),
+                    base: Some(BranchViewBase::Snapshot {
+                        branch: main_branch(),
+                        snapshot: cut,
+                    }),
+                }
+            } else {
+                live_draft()
+            };
+            net.write(0, view, None, Some("x"));
+            net.sync(&[0, 1]);
+            if net.body == Body::Sealed {
+                let copies = net.copies();
+                copied.set(copies.len());
+                let marked = net.marks()[0].at;
+                assert!(
+                    matches!(&copies[..], [(key, _, CellRef::Effective(from, at))]
+                        if *key == branch_key(&draft())
+                            && *from == branch_key(&main_branch())
+                            && *at == marked),
+                    "{copies:?}"
+                );
+            }
+        });
+        assert_eq!(copied.get(), 1, "frozen: {frozen}, resolved: {resolved}");
+    }
+}
+
+/// The authority's own write through a view (a trusted backend's) copies
+/// too, and records its copy row in its own commit.
+#[test]
+fn the_authority_s_own_copy_records_a_copy_row() {
+    let copied = std::cell::Cell::new(0);
     equivalent(2, "the cat sat", |net| {
         net.write(0, on_main(), Some("the black cat sat"), None);
         net.write(1, on_main(), Some("the cat sat down"), None);
         net.sync(&[0]);
         net.sync(&[1]);
+        block_on(net.core.update(
+            "docs",
+            row(),
+            net.cells(None, Some("backend")),
+            UpdateOptions {
+                target: live_draft(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
         net.sync(&[0, 1]);
-        net.write(0, live_draft(), None, Some("x"));
-        net.sync(&[0, 1]);
+        if net.body == Body::Sealed {
+            copied.set(net.copies().len());
+        }
     });
+    assert_eq!(copied.get(), 1);
+}
+
+/// A copy of a cell whose origin has no mark needs nothing: no copy row.
+#[test]
+fn a_copy_of_an_unmarked_cell_records_nothing() {
+    let net = Net::new(Body::Sealed, 2, "the cat sat");
+    net.write(0, on_main(), Some("the black cat sat"), None);
+    net.sync(&[0, 1]);
+    net.write(1, live_draft(), None, Some("x"));
+    net.sync(&[0, 1]);
+    assert_eq!(net.copies(), []);
+    assert_eq!(net.marks(), []);
 }
 
 /// Rows without marks cost one lookup and no history read to tell; a cell
@@ -1224,7 +1432,7 @@ fn an_unmarked_cell_costs_one_lookup_and_no_history_read() {
                 .cell_origin_for_test("docs", row(), &main, "body", image)
         )
         .unwrap(),
-        CellOrigin::Pending(marked)
+        CellOrigin::Pending(main.clone(), marked)
     );
     let after = net.core.origin_costs_for_test();
     assert_eq!(
@@ -1242,7 +1450,7 @@ fn an_unmarked_cell_costs_one_lookup_and_no_history_read() {
                 .cell_origin_for_test("docs", row(), &main, "body", written)
         )
         .unwrap(),
-        CellOrigin::Written(written)
+        CellOrigin::Stored(main.clone(), written)
     );
 }
 
@@ -1277,4 +1485,106 @@ fn a_null_sent_over_a_concurrent_edit_marks_and_derives_as_sent() {
     let marks = net.marks();
     assert_eq!(marks.len(), 2);
     assert_eq!(net.derive(&main, marks[1].at).as_deref(), Some("fresh"));
+}
+
+/// Randomized schedules of three clients on main, through a live view and
+/// through a frozen one (cut after the seed): body, title and both, a cell
+/// written twice in one commit, and partial syncs, on each strategy. Each
+/// must be equivalent (above). `MARKS_RANDOM_N` / `MARKS_RANDOM_START` run
+/// more seeds.
+#[test]
+fn randomized_schedules_are_equivalent() {
+    fn schedule(seed: u64) -> impl Fn(&Net) {
+        move |net: &Net| {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |n: u64| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s % n
+            };
+            const WORDS: &[&str] = &[
+                "the", "cat", "sat", "on", "a", "mat", "and", "slept", "dog", "ran",
+            ];
+            let text = |next: &mut dyn FnMut(u64) -> u64| -> String {
+                let len = 2 + next(6);
+                (0..len)
+                    .map(|_| WORDS[next(WORDS.len() as u64) as usize])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let frozen = WriteTarget::BranchView {
+                head: draft(),
+                base: Some(BranchViewBase::Snapshot {
+                    branch: main_branch(),
+                    snapshot: block_on(net.core.capture_snapshot()).unwrap(),
+                }),
+            };
+            let clients = net.clients.len();
+            for step in 0..14 {
+                let i = next(clients as u64) as usize;
+                // Main alone first, so a view's first write (a copy) often
+                // finds a mark on main.
+                let (target, view) = match next(4) {
+                    _ if step < 7 => (on_main(), false),
+                    0 => (live_draft(), true),
+                    1 => (frozen.clone(), true),
+                    _ => (on_main(), false),
+                };
+                // Through a view, a title-only write half the time: a copy
+                // of the body it carries unauthored.
+                let op = match next(10) {
+                    _ if view && next(2) == 0 => 5,
+                    op => op,
+                };
+                match op {
+                    0..=4 => net.write(i, target, Some(&text(&mut next)), None),
+                    5 => net.write(i, target, None, Some(&next(100).to_string())),
+                    6 => {
+                        let body = text(&mut next);
+                        net.write(i, target, Some(&body), Some(&next(100).to_string()));
+                    }
+                    7 => {
+                        let (first, second) = (text(&mut next), text(&mut next));
+                        net.write_twice(i, &first, &second);
+                    }
+                    _ => {
+                        let online: Vec<usize> = (0..clients).filter(|_| next(2) == 0).collect();
+                        net.sync(&online);
+                    }
+                }
+            }
+            let all: Vec<usize> = (0..clients).collect();
+            net.sync(&all);
+            net.sync(&all);
+        }
+    }
+    let var = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let (n, start) = (var("MARKS_RANDOM_N", 24), var("MARKS_RANDOM_START", 1));
+    SEEN.with(|seen| seen.set((0, 0)));
+    for seed in start..start + n {
+        let strategy = match seed % 3 {
+            0 => ColumnMergeStrategy::Markdown,
+            1 => ColumnMergeStrategy::Text,
+            _ => ColumnMergeStrategy::Html,
+        };
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            equivalent_in(strategy, 3, "the cat sat", schedule(seed));
+        }));
+        if let Err(panic) = run {
+            eprintln!("seed {seed} ({strategy:?}) diverged");
+            std::panic::resume_unwind(panic);
+        }
+    }
+    let (marks, copies) = SEEN.with(|seen| seen.get());
+    eprintln!("{n} schedules: {marks} marks, {copies} copy rows");
+    assert!(
+        marks > 0 && copies > 0,
+        "the schedules exercise marks and copies"
+    );
 }

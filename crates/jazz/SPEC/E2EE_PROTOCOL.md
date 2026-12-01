@@ -471,7 +471,7 @@ holds two kinds of row:
 | `rowId`                    | `uuid`                                     | The target row                                                                                                  | same                                                      |
 | `columnId`                 | `uuid`                                     | The target column's catalogue identity                                                                          | same                                                      |
 | `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                                                         | same                                                      |
-| `role`                     | string, `mark` or `resolution`             | `mark`                                                                                                          | `resolution`                                              |
+| `role`                     | string, `mark`, `copy` or `resolution`     | `mark`                                                                                                          | `resolution`                                              |
 | `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)`                                | null                                                      |
 | `chain`                    | `bytes`, nullable                          | What the commit sent for the cell before its last write, when it wrote it more than once (§5.7); null otherwise | null                                                      |
 | `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                                                 | The digest the resolver merged                            |
@@ -496,12 +496,23 @@ holds two kinds of row:
 - **Mark rows** are inserted only by Core, as a system write in the commit
   scope of the write they belong to, when the authority accepts that write
   (R20). Core refuses a mark row from any session.
+- **Copy rows** (`role` = `copy`) are inserted only by Core, like marks:
+  when a write copies a row into a branch (§5.7, "Inherited cells") and an
+  encrypted text cell it carries unauthored has its origin, on the base
+  branch, at a mark (pending or resolved). `at` is the copying version's
+  seq; `base` is `Effective(base branch, v)`, the base version `v` the copy
+  carries the cell of; `held`, `sent`, `chain`, `kind` and `value` are
+  null; `inputs` is the copy's digest
+  ([merge-input refs](E2EE_CRYPTO_FORMAT.md#merge-input-refs-version-1)).
+  A copy authors nothing, so a cell never has a mark and a copy at one
+  seq. No copy row is written for a cell whose origin has no mark.
 - **Resolution rows** are inserted by clients with write access, under
   Core's insert rule (R20), never under an application policy.
 - **Read rule.** A session may read a row of either kind iff it may read the
   target row (R19).
-- **Growth.** At most two rows per merged write, never per later version.
-  An app whose writes never merge concurrently has none.
+- **Growth.** At most two rows per merged write, and one per copy of a
+  marked cell into a branch, never per later version. An app whose writes
+  never merge concurrently has none.
 
 **Filling the space address.** `scopeId` is minted by the authority, so the
 application never writes it: the generated members API takes the space
@@ -3032,7 +3043,11 @@ permission are enough to write (§5.1).
   cells as stored. Either way the cell's origin is on the base branch, and
   its effective value comes from the base branch's mark and resolution. A
   branch gets a mark only from a write that authors the column on the
-  branch.
+  branch. History keeps same-branch bases only, so the base version a copy
+  carried is known only during its admission (for a frozen base, the
+  version as of the cut). When that version's cell has its origin at a
+  mark, Core records it in a **copy row** (§1.3) in the copy's commit
+  scope; a copy of a cell with no mark records nothing.
 - **Resolution.** A row of `__e2ee_merge_resolutions` for one mark, of kind
   `merged` (fresh ciphertext of the merged value) or `unreadable`.
 - **Effective value** of `c` at a version whose origin is `O`:
@@ -3088,9 +3103,9 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
   first accepted resolution of a mark is final; a later one is refused
   `already-resolved`.
 - `INV-E2EE-MERGE-5`: Versions, images and history MUST NOT change when a
-  mark or a resolution is recorded. Both are only rows of
-  `__e2ee_merge_resolutions`: one mark per merged write, at most one
-  resolution per mark.
+  mark, a copy or a resolution is recorded. All are only rows of
+  `__e2ee_merge_resolutions`: one mark per merged write, one copy per copy
+  of a marked cell into a branch, at most one resolution per mark.
 - `INV-E2EE-MERGE-6`: Every node that runs a merge for a column MUST run the
   column's pinned `MERGE_FN` on the reference `jazz-text` implementation,
   and MUST get the same bytes on every platform.
@@ -3117,12 +3132,14 @@ fan-out. Reads stay proportionate to what they touch:
 - **Deciding a write** reads only the versions between its base and its seq
   (SPEC 4 §4.3).
 - **Is a cell pending?** (shipping an image, answering `FetchMergeInputs`,
-  checking a resolution): one indexed lookup of the cell's newest mark. No
-  mark: nothing else is read, which is almost every row. A mark at `M`: the
-  versions after `M` up to the image are read, stopping at the first that
-  wrote the column. If one did, the cell's origin is that later version and
-  it is not pending; otherwise the origin is `M`, pending unless a
-  resolution exists. This walk is linear in the versions written since the
+  checking a resolution): one indexed lookup of the cell's newest mark or
+  copy row. Neither: nothing else is read, which is almost every row. One
+  at `M`: the versions after `M` up to the image are read, stopping at the
+  first that wrote the column. If one did, the cell's origin is that later
+  version and it is not pending; otherwise, for a mark, the origin is `M`,
+  pending unless a resolution exists, and for a copy, it is the origin of
+  the base version the copy row names, found the same way on the base
+  branch. This walk is linear in the versions written since the
   cell's newest mark, and only rows with a mark pay it. The result for a
   given image never changes, so Core caches it in memory.
 - **Effective inputs that are pending themselves** resolve through their own

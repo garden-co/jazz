@@ -76,18 +76,34 @@ pub struct DecisionRecord {
 /// Where a cell of an image gets its value (E2EE §5.7, "Origin"), as far as
 /// marks go: the cell's newest mark at or before the image, unless a later
 /// version wrote the column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CellOrigin {
-    /// No mark at or before the image: the stored value is the effective
-    /// one. Almost every cell.
+    /// No mark or copy at or before the image: the stored value is the
+    /// effective one. Almost every cell.
     Unmarked,
-    /// The version at this seq wrote the column after its newest mark.
-    Written(u64),
-    /// The mark at this seq, which has no resolution yet.
-    Pending(u64),
-    /// The mark at this seq, resolved.
-    Resolved(u64),
+    /// A version after the newest mark or copy, up to the image, wrote the
+    /// column: the stored value of the version at (branch key, seq), the
+    /// image on that branch, is the effective one.
+    Stored(Vec<u8>, u64),
+    /// The mark at (branch key, seq), which has no resolution yet.
+    Pending(Vec<u8>, u64),
+    /// The mark at (branch key, seq), resolved.
+    Resolved(Vec<u8>, u64),
 }
+
+impl CellOrigin {
+    /// Whether the origin is a mark, pending or resolved: a copy of the
+    /// cell into a branch then needs a copy row to find it.
+    fn marked(&self) -> bool {
+        matches!(self, CellOrigin::Pending(..) | CellOrigin::Resolved(..))
+    }
+}
+
+/// A row a branch-view write of the upload being applied copied into its
+/// head from the base branch, without authoring these encrypted text
+/// columns: (stored table, row, base key, head key, the base version
+/// copied, stored columns).
+pub(crate) type PendingCopy = (String, RowUuid, Vec<u8>, Vec<u8>, u64, Vec<String>);
 
 /// An encrypted text column: its stored `bytes` with a text strategy
 /// (SPEC 4 `INV-HIST-24`). Core never reads its values.
@@ -101,6 +117,21 @@ pub(crate) fn sealed_text(column: &crate::values::Column) -> bool {
 
 /// The prefix of the inputs digest: `JE2M`, version 1.
 const DIGEST_PREFIX: [u8; 5] = [0x4a, 0x45, 0x32, 0x4d, 0x01];
+
+/// A copy row's inputs digest: the first 16 bytes of SHA-256 over the
+/// prefix, the kind byte `03` and the base ref (E2EE_CRYPTO_FORMAT,
+/// "Merge-input refs").
+pub fn copy_digest(base: &CellRef) -> [u8; 16] {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    hash.update(DIGEST_PREFIX);
+    hash.update([3]);
+    hash.update(base.encode());
+    let digest = hash.finalize();
+    let mut out = [0; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
 
 /// The `chain` column's encoding (E2EE_CRYPTO_FORMAT, "Merge-input refs"):
 /// a four-byte count, then each value with its four-byte length, unsigned
@@ -297,6 +328,36 @@ impl Store {
             self.insert_mark((&stored, row, &key, &column), &decided, &chain, retention)
                 .await?;
         }
+        // Then the copies, whose base origins may be this upload's marks.
+        let copies = std::mem::take(&mut *self.copies.borrow_mut());
+        for copy in copies {
+            self.insert_copies(copy, seq, retention).await?;
+        }
+        Ok(())
+    }
+
+    /// The copy rows of one copy at `seq`: one per cell it carries whose
+    /// origin on the base branch is a mark.
+    async fn insert_copies(
+        &self,
+        (stored, row, from, to, copied, columns): PendingCopy,
+        seq: u64,
+        retention: Option<&BTreeSet<String>>,
+    ) -> Result<(), Error> {
+        for column in columns {
+            let origin = self
+                .cell_origin((&stored, row, &from), &column, copied)
+                .await?;
+            if origin.marked() {
+                self.insert_copy(
+                    (&stored, row, &to, &column),
+                    (&from, copied),
+                    seq,
+                    retention,
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -304,6 +365,7 @@ impl Store {
     /// once its marks are inserted or it did not land.
     pub(crate) fn forget_decisions(&self) {
         self.decisions.borrow_mut().clear();
+        self.copies.borrow_mut().clear();
     }
 
     /// Start a test log of the upload about to apply's decisions: kept by
@@ -362,10 +424,18 @@ impl Store {
         ))
     }
 
-    /// A mark's row id: a name-based UUID of its key, so a mark is one row
-    /// per merged write whoever derives it.
-    fn mark_row(table_id: Uuid, key: &[u8], row: RowUuid, column_id: Uuid, at: u64) -> RowUuid {
-        let mut name = b"jazz-e2ee-merge-mark".to_vec();
+    /// A Core row's id: a name-based UUID of its key and role, so each is
+    /// one row whoever derives it.
+    fn merge_row(
+        role: &str,
+        table_id: Uuid,
+        key: &[u8],
+        row: RowUuid,
+        column_id: Uuid,
+        at: u64,
+    ) -> RowUuid {
+        let mut name = b"jazz-e2ee-merge-".to_vec();
+        name.extend_from_slice(role.as_bytes());
         name.extend_from_slice(table_id.as_bytes());
         name.extend_from_slice(&(key.len() as u32).to_be_bytes());
         name.extend_from_slice(key);
@@ -382,10 +452,77 @@ impl Store {
         chain: &[Vec<u8>],
         retention: Option<&BTreeSet<String>>,
     ) -> Result<(), Error> {
+        let some = |bytes: Vec<u8>| Value::Nullable(Some(Box::new(Value::Bytes(bytes))));
+        let cells = [
+            ("base", some(decided.base.encode())),
+            ("held", some(decided.held.encode())),
+            ("sent", some(decided.sent.encode())),
+            (
+                "chain",
+                if chain.is_empty() {
+                    Value::Nullable(None)
+                } else {
+                    some(encode_chain(chain))
+                },
+            ),
+            (
+                "inputs",
+                Value::Bytes(
+                    inputs_digest(&decided.base, &decided.held, &decided.sent, chain).to_vec(),
+                ),
+            ),
+        ];
+        self.insert_core_row(
+            "mark",
+            (stored, row, key, column),
+            decided.at,
+            cells,
+            retention,
+        )
+        .await
+    }
+
+    /// The copy row of an encrypted text cell a branch-view write at `at`
+    /// copied into head `key` from base version `copied` of `from` without
+    /// authoring it, whose origin there is a mark (E2EE §5.7, "Inherited
+    /// cells"): the cell's origin is the base version's.
+    async fn insert_copy(
+        &self,
+        (stored, row, key, column): (&str, RowUuid, &[u8], &str),
+        (from, copied): (&[u8], u64),
+        at: u64,
+        retention: Option<&BTreeSet<String>>,
+    ) -> Result<(), Error> {
+        let base = CellRef::Effective(from.to_vec(), copied);
+        let cells = [
+            (
+                "base",
+                Value::Nullable(Some(Box::new(Value::Bytes(base.encode())))),
+            ),
+            ("held", Value::Nullable(None)),
+            ("sent", Value::Nullable(None)),
+            ("chain", Value::Nullable(None)),
+            ("inputs", Value::Bytes(copy_digest(&base).to_vec())),
+        ];
+        self.insert_core_row("copy", (stored, row, key, column), at, cells, retention)
+            .await
+    }
+
+    /// Insert a row Core writes into `__e2ee_merge_resolutions` (a mark or
+    /// a copy), as a system write at `at` in the upload's scope.
+    async fn insert_core_row(
+        &self,
+        role: &str,
+        (stored, row, key, column): (&str, RowUuid, &[u8], &str),
+        at: u64,
+        cells: [(&str, Value); 5],
+        retention: Option<&BTreeSet<String>>,
+    ) -> Result<(), Error> {
         let (table_id, column_id) = self.cell_identities(stored, column).await?;
-        let id = Self::mark_row(table_id, key, row, column_id, decided.at);
-        // One mark per merged write (E2EE §1.3, the table's key): Core is
-        // its only writer and decides each (cell, seq) once.
+        let id = Self::merge_row(role, table_id, key, row, column_id, at);
+        // One mark per merged write and one copy per copied cell (E2EE
+        // §1.3, the table's key): Core is their only writer and decides each
+        // (cell, seq) once.
         #[cfg(debug_assertions)]
         {
             let merges = self.merge_table()?;
@@ -401,33 +538,22 @@ impl Store {
                 )
                 .await
                 .map_err(storage)?;
-            debug_assert_eq!(held, 0, "a second mark for one merged write (E2EE §1.3)");
+            debug_assert_eq!(
+                held, 0,
+                "a second {role} row for one cell and seq (E2EE §1.3)"
+            );
         }
-        let some = |bytes: Vec<u8>| Value::Nullable(Some(Box::new(Value::Bytes(bytes))));
-        let cells = BTreeMap::from([
+        let mut cells: BTreeMap<String, Value> = cells
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        cells.extend([
             ("tableId".to_owned(), Value::Uuid(table_id)),
             ("branch".to_owned(), Value::Bytes(key.to_vec())),
             ("rowId".to_owned(), Value::Uuid(row.0)),
             ("columnId".to_owned(), Value::Uuid(column_id)),
-            ("at".to_owned(), Value::I64(decided.at as i64)),
-            ("role".to_owned(), Value::String("mark".to_owned())),
-            ("base".to_owned(), some(decided.base.encode())),
-            ("held".to_owned(), some(decided.held.encode())),
-            ("sent".to_owned(), some(decided.sent.encode())),
-            (
-                "chain".to_owned(),
-                if chain.is_empty() {
-                    Value::Nullable(None)
-                } else {
-                    some(encode_chain(chain))
-                },
-            ),
-            (
-                "inputs".to_owned(),
-                Value::Bytes(
-                    inputs_digest(&decided.base, &decided.held, &decided.sent, chain).to_vec(),
-                ),
-            ),
+            ("at".to_owned(), Value::I64(at as i64)),
+            ("role".to_owned(), Value::String(role.to_owned())),
             ("kind".to_owned(), Value::Nullable(None)),
             ("value".to_owned(), Value::Nullable(None)),
         ]);
@@ -443,15 +569,77 @@ impl Store {
             ),
         )?;
         // A chain of large values is chunked like any large cell, never
-        // kept inline in the mark row.
+        // kept inline in the row.
         let edits = self.chunk_large_cells(&mut prepared).await?;
         self.derived.borrow_mut().extend(edits.derived);
         self.pending_nodes.borrow_mut().extend(edits.pending_nodes);
         let applied = self
-            .apply_as(&prepared, Who::Local, decided.at, None, retention)
+            .apply_as(&prepared, Who::Local, at, None, retention)
             .await;
         self.clear_derived();
         applied?;
+        Ok(())
+    }
+
+    /// Note a branch-view write that copied `table`'s row into head `to`
+    /// from base `from` (as of `cut`, for a frozen base), authoring only
+    /// `authored`: its encrypted text cells it carries unauthored may need
+    /// copy rows, decided once the upload's marks are in.
+    pub(super) async fn note_copy(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        (from, to): (&[u8], &[u8]),
+        cut: Option<&Cut>,
+        authored: &BTreeMap<String, Value>,
+        seq: u64,
+    ) -> Result<(), Error> {
+        // The authority's own write (a trusted backend's, say) records its
+        // copies at once, in its own commit; an upload's wait for its marks.
+        let own = !self.deciding.get() && self.authority.get() && !self.merging.get();
+        if !self.deciding.get() && !own {
+            return Ok(());
+        }
+        let columns: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| sealed_text(c) && !authored.contains_key(&c.name))
+            .map(|c| c.stored.clone())
+            .collect();
+        if columns.is_empty() {
+            return Ok(());
+        }
+        // The base version copied: the base's current one, or for a frozen
+        // base the one its cut sees (as `copy_on_write` reads it).
+        let copied = match (self.existing(&table.stored, row, from).await?, cut) {
+            (Some((current, _)), None) => Some(current),
+            (Some((current, _)), Some(cut))
+                if cut.sees(self.current_rank(&table.stored, row, from, current).await?) =>
+            {
+                Some(current)
+            }
+            (_, Some(cut)) => self
+                .version_at(&table.stored, row, from, cut)
+                .await?
+                .map(|(version, _)| version),
+            (None, None) => None,
+        };
+        let Some(copied) = copied.filter(|at| at.accepted()) else {
+            return Ok(());
+        };
+        let copy = (
+            table.stored.clone(),
+            row,
+            from.to_vec(),
+            to.to_vec(),
+            copied.seq,
+            columns,
+        );
+        if own {
+            // Boxed: a copy row is itself a write applied within this one.
+            return Box::pin(self.insert_copies(copy, seq, None)).await;
+        }
+        self.copies.borrow_mut().push(copy);
         Ok(())
     }
 
@@ -481,18 +669,17 @@ impl Store {
             image,
         );
         if let Some(origin) = self.origins.borrow().get(&cached) {
-            return Ok(*origin);
+            return Ok(origin.clone());
         }
         let origin = self.find_origin((stored, row, key), column, image).await?;
         // A pending mark's resolution may arrive later; every other answer
         // is final for its image.
-        if !matches!(origin, CellOrigin::Pending(_)) {
-            self.origins.borrow_mut().insert(cached, origin);
+        if !matches!(origin, CellOrigin::Pending(..)) {
+            self.origins.borrow_mut().insert(cached, origin.clone());
         }
         Ok(origin)
     }
 
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     async fn find_origin(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
@@ -518,31 +705,56 @@ impl Store {
                 bind(Value::Bytes(key.to_vec()))?,
             ))
         };
-        // The cell's newest mark at or before the image: one indexed lookup.
+        // The cell's newest mark or copy at or before the image: one
+        // indexed lookup. A cell can have both only at different seqs (a
+        // copy authors nothing; a mark is a write of the column).
         let (t, r, c, b) = key_params()?;
-        let mark = self
+        let newest = self
             .conn
             .cached_row(
                 &format!(
-                    "SELECT max({at}) FROM {table} WHERE {cell} AND {role} = 'mark' AND {at} <= ?6",
+                    "SELECT {at}, {role}, {base} FROM {table} WHERE {cell} AND {role} IN ('mark', 'copy') \
+                     AND {at} <= ?6 ORDER BY {at} DESC LIMIT 1",
                     at = col("at"),
                     role = col("role"),
+                    base = col("base"),
                     table = quote(&merges.stored),
                 ),
                 crate::storage::params![t, r, c, b, Vec::<u8>::new(), image as i64],
-                |r| r.get::<_, Option<i64>>(0),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
             )
             .await
+            .optional()
             .map_err(storage)?;
         self.origin_lookups.set(self.origin_lookups.get() + 1);
-        let Some(mark) = mark.map(|mark| mark as u64) else {
+        let Some((at, role, base)) = newest else {
             return Ok(CellOrigin::Unmarked);
         };
-        if let Some(written) = self
-            .first_writer_after((stored, row, key), column, mark, image)
+        let at = at as u64;
+        if self
+            .first_writer_after((stored, row, key), column, at, image)
             .await?
+            .is_some()
         {
-            return Ok(CellOrigin::Written(written));
+            return Ok(CellOrigin::Stored(key.to_vec(), image));
+        }
+        if role == "copy" {
+            // The copy carries the base version's cell as stored: its
+            // origin is that version's, on the base branch.
+            let Some(CellRef::Effective(from, copied)) = base.as_deref().and_then(CellRef::decode)
+            else {
+                return Err(Error::new(
+                    ErrorCode::Schema,
+                    "a copy row of `__e2ee_merge_resolutions` names no base version",
+                ));
+            };
+            return Box::pin(self.cell_origin((stored, row, &from), column, copied)).await;
         }
         let (t, r, c, b) = key_params()?;
         let resolved = self
@@ -554,16 +766,16 @@ impl Store {
                     role = col("role"),
                     table = quote(&merges.stored),
                 ),
-                crate::storage::params![t, r, c, b, Vec::<u8>::new(), mark as i64],
+                crate::storage::params![t, r, c, b, Vec::<u8>::new(), at as i64],
                 |r| r.get::<_, i64>(0),
             )
             .await
             .map_err(storage)?
             > 0;
         Ok(if resolved {
-            CellOrigin::Resolved(mark)
+            CellOrigin::Resolved(key.to_vec(), at)
         } else {
-            CellOrigin::Pending(mark)
+            CellOrigin::Pending(key.to_vec(), at)
         })
     }
 }
@@ -654,6 +866,7 @@ mod tests {
             hex(&inputs_digest(&base, &held, &sent, &[])),
             "37b1ca0bb887e7aaec816dc1852e03c9"
         );
+        assert_eq!(hex(&copy_digest(&base)), "a12005f64c6106837327be69fd584df6");
         let chain = vec![b"a".to_vec()];
         assert_eq!(hex(&encode_chain(&chain)), "000000010000000161");
         assert_eq!(

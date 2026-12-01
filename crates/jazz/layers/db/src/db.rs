@@ -62,7 +62,7 @@ pub use sync::{
     set_follow_read_hook_for_test,
 };
 pub use sync::{ORIGIN_ENTRY_RETENTION_MS, origin_node};
-pub use text_marks::{CellOrigin, decode_chain, encode_chain, inputs_digest};
+pub use text_marks::{CellOrigin, copy_digest, decode_chain, encode_chain, inputs_digest};
 #[cfg(feature = "testing")]
 pub use text_marks::{DecisionRecord, branch_key_for_test};
 
@@ -2285,6 +2285,8 @@ impl Db {
                 #[cfg(feature = "testing")]
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
+                copies: RefCell::default(),
+                deciding: Cell::new(false),
                 origin_lookups: Cell::new(0),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
@@ -10405,6 +10407,8 @@ impl Store {
                 let cells = self
                     .merged_cells(table, row, Some(&from), Some((&to, seq)), cells)
                     .await?;
+                self.note_copy(table, row, (&from, &to), at.as_ref(), &cells, seq)
+                    .await?;
                 self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
                     .await?;
                 self.set_cells(
@@ -11636,6 +11640,12 @@ struct Store {
     /// Cell origins found, by cell and image ([`Store::cell_origin`]).
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     origins: RefCell<HashMap<(text_marks::CellKey, u64), text_marks::CellOrigin>>,
+    /// The rows the upload being applied copied into branch heads
+    /// ([`Store::note_copy`]).
+    copies: RefCell<Vec<text_marks::PendingCopy>>,
+    /// Whether this store is admitting an upload as the authority, which
+    /// alone records marks and copies (E2EE §5.7).
+    pub(crate) deciding: Cell<bool>,
     /// How many mark lookups cell origins have made.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) origin_lookups: Cell<u64>,
