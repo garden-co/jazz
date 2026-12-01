@@ -122,7 +122,11 @@ export type EncryptionReport =
    * per failed attempt; the next write tries again.
    */
   | { type: "rotation-failed"; space: ReportSpace; reason: string }
-  /** A background pass could not deliver keys to members of the space. */
+  /**
+   * A pass could not deliver keys to members of the space: one the runtime
+   * runs itself, or {@link Keys.deliver}. `reason` is `"<code>: <message>"`.
+   * Told at most once per space in a round of the runtime's passes.
+   */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
    * Reports Jazz kept for the app while nothing took them, past its limit:
@@ -919,7 +923,7 @@ export type DeliveryOutcome = {
   delivered: number;
   /** Spaces whose pass failed. */
   failed: number;
-  /** Each failed space, with why its pass failed. */
+  /** Each failed space, with why its pass failed: `"<code>: <message>"`. */
   failures: Array<{ space: { scopeId: string; id: string }; reason: string }>;
 };
 
@@ -933,8 +937,11 @@ export class Keys {
    * changes in a space in use.
    *
    * Answers how many deliveries it wrote and, for each space whose pass
-   * failed, the space and the reason (also reported as `delivery-failed`).
-   * A failed pass is tried again at the runtime's next moments.
+   * failed, the space and the reason, `"<code>: <message>"` (for example
+   * `"database: …"`). Each failure is also reported as `delivery-failed`
+   * with the same reason, unless that space's failure was already reported
+   * in this round of the runtime's passes. A failed pass is tried again at
+   * the runtime's next moments.
    */
   deliver(): Promise<DeliveryOutcome> {
     return this.call("keysDeliver");
