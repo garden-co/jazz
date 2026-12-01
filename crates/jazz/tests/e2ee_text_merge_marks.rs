@@ -1041,7 +1041,7 @@ fn a_relay_records_no_mark() {
     let net = Net::new(Body::Sealed, 1, "alpha omega");
     let relay_author = AuthorSubject::for_test_bytes([0x70; 16]);
     let relay = net.bare_client(0x70);
-    net.connect(&relay, relay_author.clone());
+    net.connect(&relay, relay_author);
     let tab = net.bare_client(0x71);
     block_on(tab.set_non_durable_client());
     link(&relay, &tab, relay_author);
