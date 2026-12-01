@@ -2296,7 +2296,9 @@ applications and users never handle deliveries.
   one that finds as many counts as a failed step, with its wait. A sync that fails before it serves anything
   still runs the rest of each rotation whose retry is due, and is itself
   tried again after 2 s, doubling to 32 s. The runtime
-  asks its host to wake it at the earliest time any of this work is due. The first connection of a session that
+  asks its host to wake it at the earliest time any of this work is due,
+  or at once when a wait set during a turn has already passed by the end
+  of it. The first connection of a session that
   started offline is not a reconnect: the steps waiting for it run. A
   connection that comes back after the session was online is a reconnect,
   and so is the first notice that the app is online when the session

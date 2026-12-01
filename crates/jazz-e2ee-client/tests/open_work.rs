@@ -2542,10 +2542,12 @@ fn a_failed_watch_opening_is_retried_and_the_background_pass_runs() {
 /// failed acquisitions in a row before its batch), the members it left are
 /// not left to the next session: the runtime's background pass takes the
 /// space, after its first retry wait, and its step delivers the new
-/// version to them.
+/// version to them. The rotation's own batch is cut to two deliveries
+/// here, so three other members leave one for the rest, as 101 would at
+/// the release's batch of 100.
 ///
 /// ```text
-/// alice ──rotate: successor + 100──► authority          rest: 1 member
+/// alice ──rotate: successor + 2──► authority          rest: 1 member
 /// rest: acquire ✗ ×6 (2, 4, 8, 16, 32 s apart) ──► given up, nothing sent
 /// background step over the space (2 s later) ──1 delivery──► authority
 /// ```
@@ -2557,7 +2559,7 @@ fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
         let settings = EncryptionSettings::default();
         let alice = Returning::new(dir.path(), account(0xa1), 1);
         let mut members = vec![alice.id()];
-        for seed in 1..=101 {
+        for seed in 1..=3 {
             let who = account(seed);
             let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
             let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
@@ -2571,6 +2573,7 @@ fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
         session
             .client
             .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.limit_rotation_first_batch_for_test(2);
         assert_eq!(
             drive(
                 &server,
@@ -2578,7 +2581,7 @@ fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
                 session.client.rotate(&session.db, &address)
             )
             .unwrap(),
-            100
+            2
         );
         let [left] =
             <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
@@ -3420,11 +3423,15 @@ fn an_idle_host_is_woken_to_retry_a_failed_member_pass() {
                 }
             }
         })));
-        session
-            .client
-            .advance_settle_clock(std::time::Duration::ZERO);
         session.client.fail_passes_for_test(1);
         session.add_member(&server, spaces[0], &carol.id());
+        // The runtime's clock is held from here, after the setup, and a
+        // minute ahead of the real clock the bridge measures deadlines on:
+        // however long a loaded machine takes to reach the failing pass,
+        // its retry is still ahead when the host is told it.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
         session.runtime.drive();
 
         // A host that runs the runtime only when asked: at a wake, or when
@@ -3457,14 +3464,193 @@ fn an_idle_host_is_woken_to_retry_a_failed_member_pass() {
     });
 }
 
-/// Contract: the rest of a fresh rotation needs no unrelated wake. The app
-/// rotates a space with 101 other members through the runtime's own call;
-/// a host that ticks only when the runtime asks (a wake, or a deadline that
-/// comes due) still sees the member left for the rest served, with nothing
-/// else happening.
+/// Contract: a failed pass over a space whose members this client changed
+/// whose turn runs on past the retry's wait is still retried, with nothing
+/// else waking the runtime. Its retry, already due when the turn ends, is
+/// no deadline the host could be told: the runtime asks for the next tick
+/// itself, and a host that ticks only when asked, with no time passing,
+/// serves the member added.
 ///
 /// ```text
-/// app ──keysRotate (101 members)──► successor + 100 deliveries
+/// alice adds carol ──pass ✗ (retry in 2 s)──► turn runs on 3 s ──► wake ──► pass ──► carol served
+/// ```
+#[test]
+fn a_failed_member_pass_whose_turn_outlasts_its_wait_is_retried() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        session.client.fail_passes_for_test(1);
+        session
+            .client
+            .outlast_next_retry_wait_for_test(std::time::Duration::from_secs(3));
+        session.add_member(&server, spaces[0], &carol.id());
+        // Held a minute ahead of the bridge's real clock: no deadline comes
+        // due on its own while the test runs.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        session.runtime.drive();
+
+        // A host that ticks only when asked, and never lets time pass.
+        let address = session.address(spaces[0]);
+        let mut failed = false;
+        let mut ticks = 0;
+        loop {
+            pump(&server, &session.db);
+            let pending = session
+                .client
+                .pending_member_pass_for_test(&address)
+                .unwrap();
+            failed |= matches!(pending, Some((1, _)));
+            if pending.is_none() && deliveries_to(&server, spaces[0], &carol.id()) == 1 {
+                break;
+            }
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "carol was not served");
+            session.runtime.drive();
+        }
+        assert!(failed, "the first pass did not fail");
+        session.close();
+    });
+}
+
+/// Contract: a failed attempt at the rest of a rotation whose turn runs on
+/// past the retry's wait is still retried, with nothing else waking the
+/// runtime, as for a member pass: a host that ticks only when asked, with
+/// no time passing, sees the member left for the rest served.
+///
+/// ```text
+/// alice ──rotate: successor + 2──► authority          rest: 1 member
+/// rest: acquire ✗ ──► 3 s later: acquire ✗ (retry in 4 s) ──► turn runs on 5 s
+///     ──► wake ──► rest: 1 delivery
+/// ```
+#[test]
+fn a_failed_rotation_rest_whose_turn_outlasts_its_wait_is_retried() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let mut members = vec![alice.id()];
+        for seed in 1..=3 {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            members.push(account_id(who));
+        }
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        let space = session.space_of(&server, &members);
+        session.settle(&server);
+        let address = session.address(space);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        // Held a minute ahead of the bridge's real clock: no deadline comes
+        // due on its own while the test runs.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        session.client.limit_rotation_first_batch_for_test(2);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            2
+        );
+        let [left] =
+            <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
+                .unwrap();
+        // A first attempt fails, and the rotation's own traffic settles
+        // while the rest waits out its retry.
+        session.client.fail_acquisitions_for_test(1);
+        session.turn(&server, 100);
+        assert!(
+            matches!(
+                session.client.pending_rotation_for_test(&address).unwrap(),
+                Some((1, Some(wait))) if wait > std::time::Duration::ZERO
+            ),
+            "the rest's first attempt did not fail"
+        );
+        // Its retry fails too, in a turn that runs on past the next wait.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.client.fail_acquisitions_for_test(1);
+        session
+            .client
+            .outlast_next_retry_wait_for_test(std::time::Duration::from_secs(5));
+        wakes.set(0);
+        session.runtime.drive();
+
+        // A host that ticks only when asked, and never lets time pass.
+        let mut failed = false;
+        let mut ticks = 0;
+        loop {
+            pump(&server, &session.db);
+            let pending = session.client.pending_rotation_for_test(&address).unwrap();
+            failed |= matches!(pending, Some((2, _)));
+            if pending.is_none() {
+                break;
+            }
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "the rest was not served");
+            session.runtime.drive();
+        }
+        assert!(failed, "the rest's retry did not fail");
+        assert_eq!(deliveries_to(&server, space, &left), 2);
+        session.close();
+    });
+}
+
+/// Contract: the rest of a fresh rotation needs no unrelated wake. The app
+/// rotates a space with three other members through the runtime's own
+/// call, its own batch cut to two deliveries (as 101 members would leave
+/// one at the release's batch of 100); a host that ticks only when the
+/// runtime asks (a wake, or a deadline that comes due) still sees the
+/// member left for the rest served, with nothing else happening.
+///
+/// ```text
+/// app ──keysRotate (3 members)──► successor + 2 deliveries
 /// host ticks only on the runtime's wakes ──► rest: 1 delivery
 /// ```
 #[test]
@@ -3475,7 +3661,7 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
         let settings = EncryptionSettings::default();
         let alice = Returning::new(dir.path(), account(0xa1), 1);
         let mut members = vec![alice.id()];
-        for seed in 1..=101 {
+        for seed in 1..=3 {
             let who = account(seed);
             let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
             let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
@@ -3501,6 +3687,7 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
                 }
             }
         })));
+        session.client.limit_rotation_first_batch_for_test(2);
         // The app's call, as a host makes it: driven to its end, then one
         // drive of the runtime.
         let mut call = session.runtime.call_driven(
@@ -3516,7 +3703,7 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
             }
         })
         .unwrap();
-        assert_eq!(delivered["delivered"], 100);
+        assert_eq!(delivered["delivered"], 2);
         let [left] =
             <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
                 .unwrap();

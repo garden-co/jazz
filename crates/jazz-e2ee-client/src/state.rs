@@ -822,6 +822,12 @@ pub(crate) struct MemberWatch {
     /// Tests: a pass is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub pass_held: bool,
+    /// Tests: the held clock moves on by this right after the next failed
+    /// pass over a space whose members this client changed, or failed
+    /// attempt at the rest of a rotation, as when the rest of its turn
+    /// outlasts the retry's wait.
+    #[cfg(any(test, feature = "testing"))]
+    pub outlast_retry_wait: Option<std::time::Duration>,
     /// Tests: the most batches one delivery pass writes, and the most
     /// deliveries in each, in place of the release's bounds.
     #[cfg(any(test, feature = "testing"))]

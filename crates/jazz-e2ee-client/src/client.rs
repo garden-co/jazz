@@ -957,6 +957,16 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().fail_passes = count;
     }
 
+    /// Moves the held clock ([`E2eeClient::advance_settle_clock`]) on by
+    /// `by` right after the next failed pass over a space whose members
+    /// this client changed, or failed attempt at the rest of a rotation,
+    /// once: the turn that ran it outlasts the retry's wait.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn outlast_next_retry_wait_for_test(&self, by: std::time::Duration) {
+        self.shared.member_watch.borrow_mut().outlast_retry_wait = Some(by);
+    }
+
     /// Makes each delivery pass write at most `batches` batches of at most
     /// `deliveries` deliveries, so that a test reaches the bounds with a
     /// few members.
