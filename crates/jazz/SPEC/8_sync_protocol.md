@@ -739,11 +739,14 @@ arrives again annotated. An annotation may name an image the writer installs fro
 instead (`as_written`). The replica keeps annotations in memory, bounded,
 never in its store and never in the version digest; `Image` itself is
 unchanged, and a message without annotations or fates is a `Rows`. A
-replica takes a cell as unmarked only on evidence: an accepted image that
-came over a link with the feature and no annotation for the cell (the
-upstream annotates every marked cell); it keeps that in memory too. Mark
-rows in its store are not evidence either way: they may have been evicted,
-or the row may predate the feature.
+replica tells a cell without an annotation by its own store: a marked
+cell's image always ships with the cell's newest mark or copy row, which
+the replica keeps as long as it holds the row (E2EE `INV-E2EE-MERGE-7`), so
+a cell with no mark or copy row there is unmarked. One with such a row and
+no annotation (the cache dropped it, or the replica restarted) cannot be
+told until the row arrives again annotated. No store from before the
+feature holds a row of such a table: those builds refuse its schema
+(§8.1.1).
 
 The replica installs images into its own store and derives every result,
 include tree and count with its own compiled queries (`INV-SYNC-28`,
@@ -1204,9 +1207,10 @@ ships the authority's mark and resolution rows and annotations to its
 sessions as received, from its store and its bounded in-memory cache of
 annotations (a resolution that arrived since turns a pending origin
 resolved). A relay never derives an origin from its own history, which
-lacks versions. A row with an encrypted text cell
-for which it holds no annotation and no evidence that the cell is unmarked
-(the cache dropped it, or the relay restarted) never ships bare, since a
+lacks versions. A cell with no mark or copy row in the relay's store is
+unmarked (§8.4.1). A row with an encrypted text cell that has one there but
+no annotation (the cache dropped it, or the relay restarted) never ships
+bare, since a
 bare image would show a session a pending cell's value as sent: it ships
 with the cell's origin `Unknown`, so the read's `Settled` and `members`
 stay true, and the relay asks its upstream for the row whole (`ResendWhole`)

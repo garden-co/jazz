@@ -1096,14 +1096,23 @@ fn merge_messages() -> [SyncMessage; 2] {
                 ],
                 written: None,
             }],
-            merges: vec![MergeAnnotation {
+            // Every origin a replica is told, one cell each.
+            merges: [
+                ("body", CellOrigin::Pending(Vec::new(), 7)),
+                ("notes", CellOrigin::Resolved(vec![0x2a], 5)),
+                ("summary", CellOrigin::Stored(Vec::new(), 7)),
+                ("draft", CellOrigin::Unknown),
+            ]
+            .into_iter()
+            .map(|(column, origin)| MergeAnnotation {
                 table: "docs".to_owned(),
                 id,
                 key: Vec::new(),
                 at: 7,
-                column: "body".to_owned(),
-                origin: CellOrigin::Pending(Vec::new(), 7),
-            }],
+                column: column.to_owned(),
+                origin,
+            })
+            .collect(),
             tx_ids: Vec::new(),
             fates: vec![(
                 jazz::tx::TxId::new(jazz::time::TxTime(3), NodeUuid::from_bytes([0x51; 16])),
@@ -1130,6 +1139,17 @@ fn merge_message_tags_follow_replace_holds() {
         [b"\x16\x04docs\x00".as_slice(), &[0xd0; 16], b"\x04body\x07"].concat()
     );
     assert_eq!(encode_frames(rows).unwrap().remove(0)[0], 0x17);
+    // The origins' tags (`CellOrigin`, append-only).
+    use jazz::db::CellOrigin;
+    for (origin, bytes) in [
+        (CellOrigin::Unmarked, vec![0]),
+        (CellOrigin::Stored(vec![9], 7), vec![1, 1, 9, 7]),
+        (CellOrigin::Pending(Vec::new(), 7), vec![2, 0, 7]),
+        (CellOrigin::Resolved(Vec::new(), 7), vec![3, 0, 7]),
+        (CellOrigin::Unknown, vec![4]),
+    ] {
+        assert_eq!(postcard::to_allocvec(&origin).unwrap(), bytes, "{origin:?}");
+    }
     assert!(matches!(
         jazz::db::decode_message(&fetch),
         Ok(SyncMessage::FetchMergeInputs { at: 7, .. })

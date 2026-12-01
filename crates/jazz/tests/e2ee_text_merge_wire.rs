@@ -1446,3 +1446,118 @@ fn a_writer_behind_a_relay_gets_its_mark_with_its_fate() {
         Some(CellOrigin::Pending(MAIN.to_vec(), at))
     );
 }
+
+/// SPEC 8 §8.1.1: a link that did not negotiate the feature carries none of
+/// it: no merge row (not even through the target row's watch), no
+/// `MergeRows`. Its rows ship as plain `Rows`, as on `main`.
+#[test]
+fn a_link_without_the_feature_gets_no_merge_rows() {
+    let mut net = Net::new();
+    let a = net.join(0x51, "red");
+    let b = net.join(0x52, "red");
+    let all = current_wire_features();
+    let plain = net.join_with(0x53, "red", (all & !FEATURE_ENCRYPTED_TEXT_MERGE, all));
+    let at = net.concurrent_edit(a, b);
+    resolve(&net.core, at);
+    net.sync();
+    let merges = stored_table(&net.core, MERGE_RESOLUTIONS);
+    let (docs, _) = stored_docs(&net.core);
+    let received = net.peers[plain].received.borrow();
+    assert!(shipped(&net.peers[plain].received, &merges).is_empty());
+    assert!(
+        received
+            .iter()
+            .all(|m| !matches!(m, SyncMessage::MergeRows { .. }))
+    );
+    assert!(
+        !shipped(&net.peers[plain].received, &docs).is_empty(),
+        "its rows still ship"
+    );
+    assert!(
+        received
+            .iter()
+            .all(|m| !matches!(m, SyncMessage::AccessLost { table, .. } if *table == merges)),
+        "nor evictions of them"
+    );
+}
+
+/// `INV-E2EE-MERGE-7`: a replica keeps a cell's mark rows as long as it
+/// holds the target row. A second read holding the doc keeps them when the
+/// first ends.
+#[test]
+fn merge_rows_stay_while_another_read_holds_their_target() {
+    let mut net = Net::new();
+    let a = net.join(0x51, "red");
+    let b = net.join(0x52, "red");
+    let reader = net.join(0x53, "red");
+    let second = subscribe_doc(&net.peers[reader].db);
+    let at = net.concurrent_edit(a, b);
+    net.sync();
+    // The first read ends (it was the peer's own), the second holds on.
+    let Peer { _subs, .. } = &mut net.peers[reader];
+    _subs.clear();
+    net.sync();
+    assert_eq!(
+        merge_rows(&net.peers[reader].db, ReadTier::LocalOnly),
+        vec![("mark".to_owned(), at)]
+    );
+    drop(second);
+    net.sync();
+    // Ended reads leave their rows cold, target and marks alike.
+    assert_eq!(
+        merge_rows(&net.peers[reader].db, ReadTier::LocalOnly),
+        vec![("mark".to_owned(), at)]
+    );
+}
+
+/// `INV-E2EE-MERGE-7`: evicting the target evicts its merge rows in the same
+/// step, though another read (here one of the table itself) still names
+/// them.
+#[test]
+fn evicting_the_target_evicts_its_merge_rows_though_another_read_names_them() {
+    let mut net = Net::new();
+    let a = net.join(0x51, "red");
+    let b = net.join(0x52, "red");
+    let reader = net.join(0x53, "red");
+    let direct = {
+        let db = &net.peers[reader].db;
+        let query = db.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
+        block_on(db.subscribe(
+            &query,
+            ReadOpts {
+                tier: ReadTier::Remote,
+                ..Default::default()
+            },
+        ))
+        .unwrap()
+    };
+    let at = net.concurrent_edit(a, b);
+    net.sync();
+    assert_eq!(
+        merge_rows(&net.peers[reader].db, ReadTier::LocalOnly),
+        vec![("mark".to_owned(), at)]
+    );
+    net.write(a, &[("team", Value::String("blue".to_owned()))]);
+    net.sync();
+    let query = net.peers[reader]
+        .db
+        .prepare_query(&Query::from("docs"))
+        .unwrap();
+    assert!(
+        block_on(net.peers[reader].db.all(
+            &query,
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..Default::default()
+            }
+        ))
+        .unwrap()
+        .is_empty(),
+        "the doc left"
+    );
+    assert!(
+        merge_rows(&net.peers[reader].db, ReadTier::LocalOnly).is_empty(),
+        "and its mark with it"
+    );
+    drop(direct);
+}

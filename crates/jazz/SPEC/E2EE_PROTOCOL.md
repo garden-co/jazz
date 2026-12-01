@@ -3110,6 +3110,14 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
 - `INV-E2EE-MERGE-6`: Every node that runs a merge for a column MUST run the
   column's pinned `MERGE_FN` on the reference `jazz-text` implementation,
   and MUST get the same bytes on every platform.
+- `INV-E2EE-MERGE-7`: A replica MUST NOT drop a mark or copy row while it
+  holds an image of the row it targets, and dropping the target row MUST
+  drop its mark, copy and resolution rows in the same step. Since every
+  shipped image of a marked cell carries the cell's newest mark or copy
+  row (SPEC 8 §8.4), a replica with no mark or copy row for a cell it holds
+  knows the cell is unmarked. No store from before encrypted text merges
+  holds such a row at all: those builds refuse a schema version with an
+  encrypted text column (SPEC 8 §8.1.1).
 
 **Core at accept time.** Core runs its text-merge decision for the column
 (SPEC 4 §4.3):

@@ -3473,7 +3473,7 @@ pub(crate) struct Session {
     /// origin (no annotation from upstream here): each was asked for whole
     /// upstream and ships again once it arrives with its annotations (SPEC
     /// 8 §8.13).
-    merge_held: BTreeSet<(String, RowUuid, Vec<u8>)>,
+    merge_awaited: BTreeSet<(String, RowUuid, Vec<u8>)>,
     /// On a relay, `FetchMergeInputs` requests this store could not answer
     /// whole yet: asked upstream, answered from the store once complete.
     merge_fetches: Vec<(MergeFetch, Instant)>,
@@ -3552,7 +3552,7 @@ impl Session {
             first_load: BTreeMap::new(),
             connection_settled: None,
             settles: BTreeMap::new(),
-            merge_held: BTreeSet::new(),
+            merge_awaited: BTreeSet::new(),
             merge_fetches: Vec::new(),
         }
     }
@@ -3583,7 +3583,7 @@ impl Session {
 
     fn idle(&self) -> bool {
         self.touched.is_empty()
-            && self.merge_held.is_empty()
+            && self.merge_awaited.is_empty()
             && self.merge_fetches.is_empty()
             && self.refused.is_empty()
             && self.outbox.is_empty()
@@ -7145,6 +7145,13 @@ impl Store {
         key: &[u8],
         from: Pos,
     ) -> Result<(), Error> {
+        // A whole row leaving (an eviction): a mark or copy row stays while
+        // its target row's image does, and goes with it (E2EE §5.7,
+        // `INV-E2EE-MERGE-7`).
+        let whole = from == Pos::default();
+        if whole && self.merge_target_held(table, row).await? {
+            return Ok(());
+        }
         if let Some(image) = self.current_image(table, row, key).await? {
             self.gone.borrow_mut().push(image);
         }
@@ -7179,6 +7186,12 @@ impl Store {
         self.changed
             .borrow_mut()
             .push((table.to_owned(), row, key.to_vec()));
+        if whole && !self.authority.get() {
+            for merge in self.merge_row_ids_of_target(table, row, key).await? {
+                let merges = self.merge_table()?.stored;
+                Box::pin(self.drop_row(&merges, merge, &[], Pos::default())).await?;
+            }
+        }
         Ok(())
     }
 
@@ -16057,8 +16070,8 @@ impl Db {
             }
             // Encrypted text merges (SPEC 8 §8.3, §8.4): annotations and
             // merge rows with the rows, and with each accepted fate its
-            // commit's marks and eager inputs. A relay holds back a marked
-            // row it cannot annotate.
+            // commit's marks and eager inputs. A relay ships a cell it
+            // cannot annotate `Unknown`, and the row again once it can.
             // A row the reader lost takes its merge rows with it (R19): they
             // read as their target row.
             if inner.merges_on_link(self.session_features(index)) {
@@ -16083,14 +16096,14 @@ impl Db {
                 let reader = (&*policies, policy);
                 // Rows shipped with a cell of unknown origin ship again once
                 // their annotations arrived.
-                let awaited = std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_held);
+                let awaited = std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_awaited);
                 for (table, row, key) in awaited {
                     let Some(image) = inner.current_image(&table, row, &key).await? else {
                         continue;
                     };
                     if !inner.merge_known(&image).await? {
                         inner.sessions.borrow_mut()[index]
-                            .merge_held
+                            .merge_awaited
                             .insert((table, row, key));
                     } else if readable(inner, &policies, &table, row, &key, policy).await? {
                         images.push(image);
@@ -16101,7 +16114,7 @@ impl Db {
                     let image = &images[i];
                     let named = (image.table.clone(), image.id, image.key.clone());
                     inner.ask_annotated(named).await?;
-                    inner.sessions.borrow_mut()[index].merge_held.insert((
+                    inner.sessions.borrow_mut()[index].merge_awaited.insert((
                         image.table.clone(),
                         RowUuid::from_bytes(image.id),
                         image.key.clone(),
@@ -17526,8 +17539,8 @@ impl Db {
                     }
                 }
                 // Encrypted text merges: annotations and merge rows with the
-                // answer's rows; a relay holds back a marked row it cannot
-                // annotate and asks for it whole (SPEC 8 §8.4, §8.13).
+                // answer's rows; a relay ships a cell it cannot annotate
+                // `Unknown` and asks for the row whole (SPEC 8 §8.4, §8.13).
                 let mut merges = Vec::new();
                 if inner.merges_on_link(self.session_features(index)) {
                     let (extras, unknown) =

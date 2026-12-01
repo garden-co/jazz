@@ -106,7 +106,7 @@ impl CellOrigin {
 }
 
 /// How many cell origins a store keeps in memory ([`OriginCache`]).
-pub(crate) const ORIGIN_CACHE_ENTRIES: usize = 16_384;
+pub(crate) const ORIGIN_CACHE_ENTRIES: usize = 262_144;
 
 /// Cell origins by (cell, image seq), at most [`ORIGIN_CACHE_ENTRIES`] of
 /// them: the oldest entry goes first. An origin for an image never

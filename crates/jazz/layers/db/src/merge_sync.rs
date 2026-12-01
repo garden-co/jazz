@@ -19,9 +19,10 @@
 //! ```
 //!
 //! Only the authority derives origins. A relay ships the annotations its
-//! upstream gave it, from the same bounded cache; a marked row it holds no
-//! annotation for is held back, never shipped bare (its replica would show
-//! a pending cell's value as sent), and asked for whole upstream.
+//! upstream gave it, from the same bounded cache; a cell it cannot tell the
+//! origin of ships `Unknown`, never bare (its replica would show a pending
+//! cell's value as sent), and the row is asked for whole upstream and
+//! shipped again once annotated.
 
 use super::*;
 use crate::db::text_marks::{CellOrigin, sealed_text};
@@ -231,6 +232,34 @@ impl Store {
             .await
     }
 
+    /// Whether the cell has a mark or a copy at or before `image` here.
+    async fn has_merge_rows(
+        &self,
+        cell: (&str, RowUuid, &[u8]),
+        column: &str,
+        image: u64,
+    ) -> Result<bool, Error> {
+        let (merges, filter, params) = self.merge_cell(cell, column).await?;
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE {filter} AND {role} IN ('mark', 'copy') AND {at} <= ?5 LIMIT 1",
+            quote(&merges.stored),
+            role = quote(merges.stored_name("role")),
+            at = quote(merges.stored_name("at")),
+        );
+        let [t, r, c, b] = <[Option<Sql>; 4]>::try_from(params).expect("four");
+        Ok(self
+            .conn
+            .cached_row(
+                &sql,
+                crate::storage::params![t, r, c, b, image as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .optional()
+            .map_err(storage)?
+            .is_some())
+    }
+
     /// Where an encrypted text cell of the image at `image` gets its
     /// value, to tell a replica: on the authority, derived
     /// ([`Store::cell_origin`]); elsewhere, as its upstream told this
@@ -270,13 +299,16 @@ impl Store {
                     CellOrigin::Pending(key, at)
                 })
             }
-            // Only what its upstream said counts: an annotation, or
-            // `Unmarked` for a cell that came with none over a link that
-            // negotiated the feature ([`Self::note_unmarked`]). Nothing
-            // else is evidence: mark rows may be gone from this store, or
-            // the row may predate the feature.
-            Some(CellOrigin::Unknown) | None => None,
+            Some(CellOrigin::Unknown) => None,
             Some(origin) => Some(origin),
+            // No annotation: the cell's own mark or copy rows here decide.
+            // Every marked cell ships with its newest one, which stays as
+            // long as the row does (`INV-E2EE-MERGE-7`), and no store from
+            // before the feature holds such a row at all (it refuses the
+            // schema). So none here is unmarked; one here without an
+            // annotation cannot be told.
+            None if self.has_merge_rows(cell, column, image).await? => None,
+            None => Some(CellOrigin::Unmarked),
         })
     }
 
@@ -313,7 +345,79 @@ impl Store {
         row: RowUuid,
         key: &[u8],
     ) -> Result<Vec<SyncMessage>, Error> {
-        if self.sealed_columns(stored).is_empty() {
+        let merges = self.merge_table().map(|t| t.stored).unwrap_or_default();
+        Ok(self
+            .merge_row_ids_of_target(stored, row, key)
+            .await?
+            .into_iter()
+            .map(|id| SyncMessage::AccessLost {
+                table: merges.clone(),
+                id: *id.0.as_bytes(),
+                key: Vec::new(),
+                hidden: false,
+            })
+            .collect())
+    }
+
+    /// Whether `table`'s row `row` is a mark or copy row whose target row
+    /// this store holds an image of: it may not be dropped while the
+    /// target stays (`INV-E2EE-MERGE-7`). A resolution row may.
+    pub(crate) async fn merge_target_held(&self, table: &str, row: RowUuid) -> Result<bool, Error> {
+        if !cfg!(feature = "e2ee-text-merge") || self.authority.get() {
+            return Ok(false);
+        }
+        let Ok(merges) = self.merge_table() else {
+            return Ok(false);
+        };
+        if table != merges.stored {
+            return Ok(false);
+        }
+        let Some(image) = self.current_image(table, row, &[]).await? else {
+            return Ok(false);
+        };
+        let cell = |name: &str| {
+            image
+                .cells
+                .iter()
+                .find(|(cell, _)| cell == merges.stored_name(name))
+                .map(|(_, cell)| Sql::from(cell))
+        };
+        let (
+            Some(Sql::Blob(table_id)),
+            Some(Sql::Blob(target)),
+            Some(Sql::Blob(key)),
+            Some(Sql::Text(role)),
+        ) = (cell("tableId"), cell("rowId"), cell("branch"), cell("role"))
+        else {
+            return Ok(false);
+        };
+        if role == b"resolution" {
+            return Ok(false);
+        }
+        let (Ok(table_id), Ok(target)) = (
+            uuid::Uuid::from_slice(&table_id),
+            uuid::Uuid::from_slice(&target),
+        ) else {
+            return Ok(false);
+        };
+        let Some(target_table) = self.merge_target(table_id).await? else {
+            return Ok(false);
+        };
+        Ok(self
+            .current_image(&target_table.stored, RowUuid(target), &key)
+            .await?
+            .is_some())
+    }
+
+    /// The ids of every merge row of `stored`'s row on branch `key`: none
+    /// for a table without encrypted text columns.
+    pub(crate) async fn merge_row_ids_of_target(
+        &self,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<Vec<RowUuid>, Error> {
+        if !cfg!(feature = "e2ee-text-merge") || self.sealed_columns(stored).is_empty() {
             return Ok(Vec::new());
         }
         let merges = self.merge_table()?;
@@ -336,12 +440,7 @@ impl Store {
             .images_where(&merges.stored, false, &filter, &[&t, &r, &b])
             .await?
             .into_iter()
-            .map(|image| SyncMessage::AccessLost {
-                table: image.table,
-                id: image.id,
-                key: image.key,
-                hidden: false,
-            })
+            .map(|image| RowUuid::from_bytes(image.id))
             .collect())
     }
 
@@ -484,8 +583,8 @@ impl Store {
             }
             // The cell's own newest mark or copy on the image's branch,
             // besides the origin's: a relay that loses the annotation then
-            // still holds the evidence that the cell is marked, and holds
-            // the row back (an inherited cell's origin is on the base).
+            // still holds the evidence that the cell is marked (an
+            // inherited cell's origin is on the base).
             self.entry_row(cell, &column, image.at.seq, reader, extras)
                 .await?;
             self.origin_rows((&image.table, row), &column, &origin, reader, extras)
