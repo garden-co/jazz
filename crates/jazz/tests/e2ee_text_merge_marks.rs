@@ -374,6 +374,25 @@ impl Net {
         .unwrap();
     }
 
+    /// Client `i` makes two writes in one transaction through `target`:
+    /// (body, title) each.
+    fn write_pair(&self, i: usize, target: WriteTarget, writes: [(Option<&str>, Option<&str>); 2]) {
+        let tx = block_on(self.clients[i].mergeable_tx()).unwrap();
+        for (body, title) in writes {
+            block_on(tx.update(
+                "docs",
+                row(),
+                self.cells(body, title),
+                UpdateOptions {
+                    target: target.clone(),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        block_on(tx.commit()).unwrap();
+    }
+
     /// Client `i` writes `body` twice in one transaction.
     fn write_twice(&self, i: usize, first: &str, second: &str) {
         let tx = block_on(self.clients[i].mergeable_tx()).unwrap();
@@ -1357,6 +1376,114 @@ fn a_copy_of_an_unauthored_marked_cell_derives_from_the_base_branch() {
     }
 }
 
+/// The base mark resolves only after the copy: the copy's cell follows it
+/// (the resolution lands on the base, where the copy row points), through
+/// a live and a frozen view. Then the head writes the cell itself: its
+/// origin is the head's own version, and the copy row is no longer
+/// followed.
+#[test]
+fn a_copy_follows_a_later_resolution_until_the_head_writes_the_cell() {
+    for frozen in [false, true] {
+        equivalent(2, "the cat sat", |net| {
+            net.write(0, on_main(), Some("the black cat sat"), None);
+            net.write(1, on_main(), Some("the cat sat down"), None);
+            net.sync(&[0]);
+            net.sync(&[1]);
+            net.sync(&[0, 1]);
+            let view = if frozen {
+                WriteTarget::BranchView {
+                    head: draft(),
+                    base: Some(BranchViewBase::Snapshot {
+                        branch: main_branch(),
+                        snapshot: block_on(net.core.capture_snapshot()).unwrap(),
+                    }),
+                }
+            } else {
+                live_draft()
+            };
+            net.write(0, view.clone(), None, Some("x"));
+            net.sync(&[0, 1]);
+            let then_write = |net: &Net| {
+                net.write(
+                    0,
+                    view.clone(),
+                    Some("the black cat sat down, in the draft"),
+                    None,
+                );
+                net.sync(&[0, 1]);
+            };
+            if net.body != Body::Sealed {
+                then_write(net);
+                return;
+            }
+            let draft_key = branch_key(&draft());
+            let main = branch_key(&main_branch());
+            let mark = net.marks()[0].at;
+            let copy = current_seq(&net.core, &live_draft()).unwrap();
+            let origin = |image| {
+                block_on(
+                    net.core
+                        .cell_origin_for_test("docs", row(), &draft_key, "body", image),
+                )
+                .unwrap()
+            };
+            assert_eq!(origin(copy), CellOrigin::Pending(main.clone(), mark));
+            net.resolve(mark);
+            assert_eq!(origin(copy), CellOrigin::Resolved(main.clone(), mark));
+            assert_eq!(
+                net.effective_at(&live_draft()),
+                net.derive(&main, mark),
+                "frozen: {frozen}"
+            );
+            // The head writes the cell: its own version is the origin.
+            then_write(net);
+            let written = current_seq(&net.core, &live_draft()).unwrap();
+            assert_eq!(
+                origin(written),
+                CellOrigin::Stored(draft_key.clone(), written)
+            );
+        });
+    }
+}
+
+/// One commit copies the row into the draft (writing its title) and then
+/// writes its body there: the body write holds the copied cell, so it
+/// merges with main's pending mark as plaintext Core merges with main's
+/// value, and the copy row is not recorded for a cell the commit authors.
+#[test]
+fn a_commit_that_copies_then_writes_the_cell_merges_over_the_copy() {
+    let decided = equivalent(3, "the cat sat", |net| {
+        net.write(1, on_main(), Some("the black cat sat"), None);
+        net.write(2, on_main(), Some("the cat sat down"), None);
+        net.sync(&[1]);
+        net.sync(&[2]);
+        net.sync(&[1, 2]);
+        let tx = block_on(net.clients[0].mergeable_tx()).unwrap();
+        for (body, title) in [(None, Some("x")), (Some("the cat sat on a mat"), None)] {
+            block_on(tx.update(
+                "docs",
+                row(),
+                net.cells(body, title),
+                UpdateOptions {
+                    target: live_draft(),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        block_on(tx.commit()).unwrap();
+        net.sync(&[0, 1, 2]);
+        if net.body == Body::Sealed {
+            assert_eq!(net.copies(), [], "the commit authors the cell");
+        }
+    });
+    assert_eq!(
+        decided.len(),
+        2,
+        "main's merge and the draft's: {decided:#?}"
+    );
+}
+
 /// The authority's own write through a view (a trusted backend's) copies
 /// too, and records its copy row in its own commit.
 #[test]
@@ -1543,6 +1670,13 @@ fn randomized_schedules_are_equivalent() {
                     6 => {
                         let body = text(&mut next);
                         net.write(i, target, Some(&body), Some(&next(100).to_string()));
+                    }
+                    7 if view => {
+                        // One commit through the view: the title (a copy,
+                        // when the draft has no version yet), then the body.
+                        let body = text(&mut next);
+                        let title = next(100).to_string();
+                        net.write_pair(i, target, [(None, Some(&title)), (Some(&body), None)]);
                     }
                     7 => {
                         let (first, second) = (text(&mut next), text(&mut next));

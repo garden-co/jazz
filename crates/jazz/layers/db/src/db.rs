@@ -2286,6 +2286,7 @@ impl Db {
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
                 copies: RefCell::default(),
+                authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
                 origin_lookups: Cell::new(0),
                 possession: RefCell::new(None),
@@ -9260,6 +9261,9 @@ impl Store {
         let Some((key, seq)) = at else {
             return Ok(None);
         };
+        if text_marks::sealed_text(column) {
+            self.note_authored(table, row, key, &column.stored);
+        }
         let version = (table.stored.clone(), row, key.to_vec());
         let built = self.merge_bases.borrow().get(&version).copied();
         let source = match built {
@@ -11643,6 +11647,8 @@ struct Store {
     /// The rows the upload being applied copied into branch heads
     /// ([`Store::note_copy`]).
     copies: RefCell<Vec<text_marks::PendingCopy>>,
+    /// The encrypted text cells the upload being applied writes.
+    authored_in_upload: RefCell<BTreeSet<text_marks::CellKey>>,
     /// Whether this store is admitting an upload as the authority, which
     /// alone records marks and copies (E2EE §5.7).
     pub(crate) deciding: Cell<bool>,

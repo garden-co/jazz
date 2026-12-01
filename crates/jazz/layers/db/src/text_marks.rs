@@ -258,9 +258,8 @@ impl Store {
             {
                 None => None,
                 Some(base) => self
-                    .held_seq((&table.stored, row, held), seq)
+                    .held_ref((&table.stored, row, held), seq)
                     .await?
-                    .map(|version| CellRef::Effective(held.to_vec(), version))
                     // The write was built on the very value held (a first
                     // copy through a live view whose base has not moved):
                     // a merge over it gives the write as sent, so it is the
@@ -279,6 +278,31 @@ impl Store {
         };
         self.decisions.borrow_mut().insert(cell, decided);
         Ok(())
+    }
+
+    /// The cell a write landing at `seq` over branch `held`'s image holds,
+    /// as a ref: the version before it there, or, when an earlier write of
+    /// the same upload created the head row by copying it from its base,
+    /// the base version that copy carries (the head's own version at `seq`
+    /// holds that cell as copied).
+    async fn held_ref(
+        &self,
+        (stored, row, held): (&str, RowUuid, &[u8]),
+        seq: u64,
+    ) -> Result<Option<CellRef>, Error> {
+        let copied = self
+            .copies
+            .borrow()
+            .iter()
+            .find(|(t, r, _, to, ..)| t == stored && *r == row && to.as_slice() == held)
+            .map(|(_, _, from, _, copied, _)| CellRef::Effective(from.clone(), *copied));
+        if copied.is_some() {
+            return Ok(copied);
+        }
+        Ok(self
+            .held_seq((stored, row, held), seq)
+            .await?
+            .map(|version| CellRef::Effective(held.to_vec(), version)))
     }
 
     /// The base ref of the decision for a cell's first text write in the
@@ -345,6 +369,16 @@ impl Store {
         retention: Option<&BTreeSet<String>>,
     ) -> Result<(), Error> {
         for column in columns {
+            // A later write of the same upload authored the cell on the head
+            // row: the head's version holds its own value, not the copy.
+            if self.authored_in_upload.borrow().contains(&(
+                stored.clone(),
+                row,
+                to.clone(),
+                column.clone(),
+            )) {
+                continue;
+            }
             let origin = self
                 .cell_origin((&stored, row, &from), &column, copied)
                 .await?;
@@ -366,6 +400,20 @@ impl Store {
     pub(crate) fn forget_decisions(&self) {
         self.decisions.borrow_mut().clear();
         self.copies.borrow_mut().clear();
+        self.authored_in_upload.borrow_mut().clear();
+    }
+
+    /// Note that the upload being applied writes encrypted text column
+    /// `column` of a row on branch `key`.
+    pub(super) fn note_authored(&self, table: &Table, row: RowUuid, key: &[u8], column: &str) {
+        if self.deciding.get() {
+            self.authored_in_upload.borrow_mut().insert((
+                table.stored.clone(),
+                row,
+                key.to_vec(),
+                column.to_owned(),
+            ));
+        }
     }
 
     /// Start a test log of the upload about to apply's decisions: kept by
@@ -606,7 +654,10 @@ impl Store {
             .filter(|c| sealed_text(c) && !authored.contains_key(&c.name))
             .map(|c| c.stored.clone())
             .collect();
-        if columns.is_empty() {
+        // An upload notes every copy, whatever its columns: a later write of
+        // the copied row in the same upload holds the copied cells
+        // ([`Self::held_ref`]).
+        if columns.is_empty() && own {
             return Ok(());
         }
         // The base version copied: the base's current one, or for a frozen
@@ -674,7 +725,9 @@ impl Store {
         let origin = self.find_origin((stored, row, key), column, image).await?;
         // A pending mark's resolution may arrive later; every other answer
         // is final for its image.
-        if !matches!(origin, CellOrigin::Pending(..)) {
+        // Not during an admission, which may yet be undone and its seq
+        // reused.
+        if !matches!(origin, CellOrigin::Pending(..)) && !self.merging.get() {
             self.origins.borrow_mut().insert(cached, origin.clone());
         }
         Ok(origin)
@@ -737,6 +790,9 @@ impl Store {
             return Ok(CellOrigin::Unmarked);
         };
         let at = at as u64;
+        // A copy row is never written for a cell its own version authors
+        // (the upload's later writes of it are excluded), so the versions
+        // after it are the ones to look at.
         if self
             .first_writer_after((stored, row, key), column, at, image)
             .await?

@@ -480,9 +480,10 @@ holds two kinds of row:
 | `$createdBy`, `$createdAt` |                                            | Core (a system write)                                                                                           | The resolving session and when: attribution, not a gate   |
 
 - **Key and index.** `(tableId, branch, rowId, columnId, at, role)` is
-  unique, so there is one mark and at most one resolution per merged write.
-  Schemas declare no unique constraints, so the key holds by construction:
-  only Core inserts a mark, once per merged write in its commit scope, and
+  unique, so there is one mark and at most one resolution per merged write,
+  and at most one copy row per copied head cell. Schemas declare no unique
+  constraints, so the key holds by construction: only Core inserts a mark
+  or a copy row, once per merged write or copy in its commit scope, and
   R20 refuses a second resolution in the scope it inserts in. An index on
   `(tableId, rowId, columnId, at)` finds a cell's newest mark in one lookup,
   filtering `branch` among one cell's rows: a `bytes` column cannot order
@@ -508,7 +509,7 @@ holds two kinds of row:
   seq. No copy row is written for a cell whose origin has no mark.
 - **Resolution rows** are inserted by clients with write access, under
   Core's insert rule (R20), never under an application policy.
-- **Read rule.** A session may read a row of either kind iff it may read the
+- **Read rule.** A session may read a row of any kind iff it may read the
   target row (R19).
 - **Growth.** At most two rows per merged write, and one per copy of a
   marked cell into a branch, never per later version. An app whose writes
