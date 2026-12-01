@@ -214,7 +214,7 @@ The host supplies durable private storage and a random source to the client runt
 
 ### H12. Text merges on encrypted columns
 
-Spec §5.7. Core decides and records; the client derives and resolves. Core stays crypto-free: it never opens a cell, runs a merge or holds a key. Nothing here is built yet.
+Spec §5.7. Core decides and records; the client derives and resolves. Core stays crypto-free: it never opens a cell, runs a merge or holds a key. Built so far, behind the `e2ee-text-merge` cargo feature: the schema and deploy rules, the `merge` key of the sealed type, and `__e2ee_merge_resolutions` with its write guard. Until the read-side `InheritsFrom` below lands, R19 is enforced as deny-all: no session reads, inserts, updates or deletes a row of the table, and Core's system writes and reads are unaffected.
 
 - **Core side (no hook, not gated by `e2ee-client`: the server needs it).**
   - The text-merge decision (`text_merged` / `text_merge` in `db.rs`, the chain walk in `sync_conflicts.rs`) runs unchanged for an encrypted text column and stops before it reads values. Where it would merge, Core inserts the mark row (spec §1.3) as a system write in the same commit scope, with the refs from the same walk; for a branch-view copy, from `inherited_merge_bases`, which exists only during that admission.

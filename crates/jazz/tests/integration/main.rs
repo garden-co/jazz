@@ -72,6 +72,8 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
+#[path = "../e2ee_text_merge_schema.rs"]
+mod e2ee_text_merge_schema;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]

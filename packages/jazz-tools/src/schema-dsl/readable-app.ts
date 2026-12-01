@@ -13,6 +13,9 @@ import {
 import type { Column, SqlType } from "../schema.js";
 import type { DefinedTable } from "./table.js";
 
+/** The merge strategies an encrypted string column may take (E2EE §1.5). */
+const TEXT_STRATEGIES: ReadonlySet<string> = new Set(["text", "markdown", "html"]);
+
 export type ReadableJson =
   | string
   | number
@@ -174,7 +177,16 @@ export function readableApp(tables: Record<string, DefinedTable>): ReadableApp {
           "JSON schema properties cannot be encrypted individually; encrypt the whole JSON column.",
         );
       if (builder._encryption) {
-        if (column.mergeStrategy)
+        // A text strategy on an encrypted string column makes an encrypted
+        // text column (E2EE §1.5): the strategy goes on the stored `bytes`
+        // column, where Core decides merges by it. Whether this build of
+        // Jazz takes one (the `e2ee-text-merge` gate) is for the loaders
+        // and the deploy to say.
+        const textMerge =
+          column.mergeStrategy !== undefined &&
+          TEXT_STRATEGIES.has(column.mergeStrategy) &&
+          column.sqlType === "TEXT";
+        if (column.mergeStrategy && !textMerge)
           refuse(
             "an encrypted column takes no merge strategy: the server can't merge ciphertext, " +
               "so its writes are last-writer-wins.",
@@ -189,8 +201,9 @@ export function readableApp(tables: Record<string, DefinedTable>): ReadableApp {
           refuse("an encrypted column can't reference a table or carry a relation.");
         // The device sees the declared type and default; the server stores
         // required `bytes` (the ciphertext) and, for equality, its tokens.
-        encrypted[name] = readableColumn(column);
-        columns[name] = "bytes";
+        const { mergeStrategy, ...plain } = column;
+        encrypted[name] = readableColumn(plain);
+        columns[name] = textMerge ? { type: "bytes", merge: mergeStrategy! } : "bytes";
         if (builder._encryption.equality) {
           equality.push(name);
           columns[`${EQUALITY_PREFIX}${name}`] = "bytes";

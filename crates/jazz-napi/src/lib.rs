@@ -550,6 +550,14 @@ pub fn test_wire_frame_corpus_features() -> String {
     jazz::wire::current_wire_features().to_string()
 }
 
+/// Test-only: whether this build takes encrypted text columns (the
+/// `e2ee-text-merge` gate), so the TypeScript tests know which of `main`'s
+/// refusal or the accepted column to expect.
+#[napi(js_name = "__testE2eeTextMerge", skip_typescript)]
+pub fn test_e2ee_text_merge() -> bool {
+    cfg!(feature = "e2ee-text-merge")
+}
+
 /// One row of the Inspector's `explain`: whether each read-policy clause holds.
 #[napi(object)]
 pub struct ExplainedReadRow {
