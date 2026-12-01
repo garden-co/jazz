@@ -3617,15 +3617,17 @@ fn a_retyped_encrypted_column_names_both_types_as_the_file_writes_them() {
 }
 
 /// A deploy pins the text columns it introduces to the app's
-/// `defaultMergeFn`, and only those: a column the previous version has keeps
-/// that version's pin (none: version 1), so raising the default never
-/// re-pins an existing column; a column naming its own version keeps it; a
-/// non-text column takes none; and a default of 1 changes nothing.
-/// White-box: no build implements a version other than 1 yet, so the file
-/// reader refuses such a default before it could pin (see
+/// `defaultMergeFn`, and only those: a column any earlier version has (or
+/// had under the name a migration renamed it from) keeps that version's pin
+/// (none: version 1), so raising the default never re-pins an existing
+/// column and a rename never changes its version; a column naming its own
+/// version keeps it; a non-text column takes none; and a default of 1
+/// changes nothing. White-box: no build implements a version other than 1
+/// yet, so the file reader refuses such a default before it could pin (see
 /// `text_merge_fn_pinning.rs`); this checks the rule it will apply.
 #[test]
 fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
+    use crate::tools::deployment::published::{PublishLensOp, PublishTableLens};
     use crate::tools::public_schema::{
         ColumnDescriptor, ColumnMergeStrategy, ColumnType, RowDescriptor, Schema, TableName,
         TableSchema,
@@ -3633,9 +3635,9 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
     let text = |name: &str| {
         ColumnDescriptor::new(name, ColumnType::Text).merge_strategy(ColumnMergeStrategy::Text)
     };
-    let notes = |columns: Vec<ColumnDescriptor>| {
-        Schema::from([(
-            TableName::new("notes"),
+    let table = |name: &str, columns: Vec<ColumnDescriptor>| {
+        (
+            TableName::new(name),
             TableSchema {
                 columns: RowDescriptor::new(columns),
                 indexed_columns: None,
@@ -3644,20 +3646,55 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
                 branch_by: Vec::new(),
                 history: Default::default(),
             },
-        )])
+        )
     };
-    let previous = notes(vec![text("kept"), text("pinned").merge_fn(3)]);
+    let notes = |columns: Vec<ColumnDescriptor>| Schema::from([table("notes", columns)]);
+    // `kept` is in the oldest version only; `pinned` in the newest; `draft`
+    // is renamed `body` by the migration into the current version, and the
+    // table `memos` becomes `jots`.
+    let oldest = notes(vec![text("kept"), text("draft").merge_fn(5)]);
+    let newest = Schema::from([
+        table(
+            "notes",
+            vec![text("pinned").merge_fn(3), text("draft").merge_fn(5)],
+        ),
+        table("memos", vec![text("line")]),
+    ]);
+    let rename = PublishTableLens {
+        table: "notes".into(),
+        added: false,
+        removed: false,
+        renamed_from: None,
+        operations: vec![PublishLensOp::Rename {
+            column: "draft".into(),
+            value: "body".into(),
+        }],
+    };
+    let retable = PublishTableLens {
+        table: "jots".into(),
+        added: false,
+        removed: false,
+        renamed_from: Some("memos".into()),
+        operations: Vec::new(),
+    };
     let current = || {
-        notes(vec![
-            text("kept"),
-            text("pinned"),
-            text("introduced"),
-            text("own").merge_fn(4),
-            ColumnDescriptor::new("title", ColumnType::Text),
+        Schema::from([
+            table(
+                "notes",
+                vec![
+                    text("kept"),
+                    text("pinned"),
+                    text("body"),
+                    text("introduced"),
+                    text("own").merge_fn(4),
+                    ColumnDescriptor::new("title", ColumnType::Text),
+                ],
+            ),
+            table("jots", vec![text("line")]),
         ])
     };
-    let merge_fns = |schema: &Schema| -> Vec<(String, Option<u32>)> {
-        schema[&TableName::new("notes")]
+    let merge_fns = |schema: &Schema, name: &str| -> Vec<(String, Option<u32>)> {
+        schema[&TableName::new(name)]
             .columns
             .columns
             .iter()
@@ -3666,25 +3703,40 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
     };
 
     let mut pinned = current();
-    app_file::pin_introduced_text_columns(&mut pinned, Some(&previous), Some(2));
+    app_file::pin_introduced_text_columns(
+        &mut pinned,
+        [&oldest, &newest],
+        &[&rename, &retable],
+        Some(2),
+    );
     assert_eq!(
-        merge_fns(&pinned),
+        merge_fns(&pinned, "notes"),
         [
             ("kept".to_owned(), None),
             ("pinned".to_owned(), Some(3)),
+            ("body".to_owned(), Some(5)),
             ("introduced".to_owned(), Some(2)),
             ("own".to_owned(), Some(4)),
             ("title".to_owned(), None),
         ]
     );
-    // With no earlier version, every text column is introduced.
-    let mut first = current();
-    app_file::pin_introduced_text_columns(&mut first, None, Some(2));
-    assert_eq!(merge_fns(&first)[0], ("kept".to_owned(), Some(2)));
+    assert_eq!(merge_fns(&pinned, "jots"), [("line".to_owned(), None)]);
+    // Without the migration, the renamed column reads as introduced.
+    let mut unlinked = current();
+    app_file::pin_introduced_text_columns(&mut unlinked, [&oldest, &newest], &[], Some(2));
+    assert_eq!(
+        merge_fns(&unlinked, "notes")[2],
+        ("body".to_owned(), Some(2))
+    );
     // The default of 1 (or none) pins nothing: hashes stay as before.
     for default in [None, Some(1)] {
         let mut unchanged = current();
-        app_file::pin_introduced_text_columns(&mut unchanged, Some(&previous), default);
+        app_file::pin_introduced_text_columns(
+            &mut unchanged,
+            [&oldest, &newest],
+            &[&rename],
+            default,
+        );
         assert_eq!(unchanged, current());
     }
 }

@@ -292,12 +292,6 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         }
     }
 
-    pin_introduced_text_columns(
-        &mut current,
-        history.last().map(|(_, schema)| schema),
-        codegen.default_merge_fn,
-    );
-
     let mut migrations = Vec::new();
     if let Some(list) = root.get("migrations") {
         let Json::Array(items) = list else {
@@ -308,6 +302,18 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
             migrations.push(read_migration(item, &path, &history, &current)?);
         }
     }
+
+    let into_current: Vec<&PublishTableLens> = migrations
+        .iter()
+        .filter(|(_, to, _)| to.is_none())
+        .flat_map(|(_, _, lenses)| lenses)
+        .collect();
+    pin_introduced_text_columns(
+        &mut current,
+        history.iter().map(|(_, schema)| schema),
+        &into_current,
+        codegen.default_merge_fn,
+    );
 
     if root.get("slices").is_some() {
         warnings.push(
@@ -354,14 +360,25 @@ fn read_default_merge_fn(value: &Json, path: &str) -> Result<Option<u32>, Refusa
 
 /// Pin the text columns `current` introduces to the app's default
 /// merge-function version (SPEC 4 §4.3: a column's `MERGE_FN` is "set from
-/// the app's default when the deploy introduces the column"). A column the
-/// previous version already has keeps that version's pin (none: version 1),
-/// so raising the default never re-pins an existing column; a column that
-/// names its own version keeps it. With the default at 1 nothing changes:
-/// 1 is never stored, so schemas and hashes stay as before.
-pub(crate) fn pin_introduced_text_columns(
+/// the app's default when the deploy introduces the column").
+///
+/// A column is not introduced when any earlier version in `history` has it
+/// as a text column, under its name or, through a migration into `current`
+/// (`into_current`), under the table and column names it was renamed from:
+/// it keeps the newest such version's pin (none: version 1), so raising the
+/// default never re-pins it, and a rename never changes its version (which
+/// on an encrypted column would change its sealed type). A column naming
+/// its own version keeps it. With the default at 1 nothing changes: 1 is
+/// never stored, so schemas and hashes stay as before.
+///
+/// TODO(MERGE_FN 2): with no `history` (an app whose first version was
+/// deployed without `migrations create` recording it), every column reads
+/// as introduced. Before a version other than 1 is accepted, judge
+/// "introduced" against the deployed catalogue too.
+pub(crate) fn pin_introduced_text_columns<'a>(
     current: &mut Schema,
-    previous: Option<&Schema>,
+    history: impl IntoIterator<Item = &'a Schema>,
+    into_current: &[&PublishTableLens],
     default: Option<u32>,
 ) {
     let Some(default) = default.filter(|version| *version != 1) else {
@@ -372,22 +389,52 @@ pub(crate) fn pin_introduced_text_columns(
             .merge_strategy
             .is_some_and(ColumnMergeStrategy::is_text)
     };
+    // (table, column) → the newest earlier version's pin of that text column.
+    let mut earlier: BTreeMap<(String, String), Option<u32>> = BTreeMap::new();
+    for schema in history {
+        for (table, definition) in schema.iter() {
+            for column in definition.columns.columns.iter().filter(|c| text(c)) {
+                earlier.insert(
+                    (table.as_str().to_owned(), column.name_str().to_owned()),
+                    column.merge_fn,
+                );
+            }
+        }
+    }
+    // The (table, column) a current column was renamed from.
+    let renamed_from = |table: &str, column: &str| -> Option<(String, String)> {
+        into_current
+            .iter()
+            .filter(|lens| lens.table == table)
+            .find_map(|lens| {
+                let old_table = lens
+                    .renamed_from
+                    .clone()
+                    .unwrap_or_else(|| table.to_owned());
+                let old_column = lens.operations.iter().find_map(|op| match op {
+                    PublishLensOp::Rename { column: was, value } if value == column => {
+                        Some(was.clone())
+                    }
+                    _ => None,
+                });
+                match (old_column, lens.renamed_from.is_some()) {
+                    (Some(old_column), _) => Some((old_table, old_column)),
+                    (None, true) => Some((old_table, column.to_owned())),
+                    (None, false) => None,
+                }
+            })
+    };
     for (table, definition) in current.iter_mut() {
         for column in definition.columns.columns.iter_mut() {
             if column.merge_fn.is_some() || !text(column) {
                 continue;
             }
-            let existing = previous
-                .and_then(|previous| previous.get(table))
-                .and_then(|previous| {
-                    previous
-                        .columns
-                        .columns
-                        .iter()
-                        .find(|old| old.name_str() == column.name_str() && text(old))
-                });
+            let key = (table.as_str().to_owned(), column.name_str().to_owned());
+            let existing = earlier.get(&key).copied().or_else(|| {
+                renamed_from(&key.0, &key.1).and_then(|old| earlier.get(&old).copied())
+            });
             column.merge_fn = match existing {
-                Some(old) => old.merge_fn,
+                Some(pin) => pin,
                 None => Some(default),
             };
         }

@@ -262,8 +262,11 @@ cleanly.
 
 Each text-merging column records the version of the merge function it
 merges with (`MERGE_FN`), set from the app's default when the deploy
-introduces the column. Core merges a column with its own version,
-and a change to the merge that alters any result is a new version, so a
+introduces the column. Core merges a column with its own version; a Core
+that does not implement it refuses the write that needs the merge
+(`WriteRejected`, reason `unsupported_merge_function`) rather than merge
+by another version, and a deploy refuses a schema that pins one. A change
+to the merge that alters any result is a new version, so a
 value merges alike on every Core and every platform (E2EE §5.7,
 "Determinism"). On a plaintext column a schema version may change it, since
 only Core merges there. On an encrypted column it is part of the column's

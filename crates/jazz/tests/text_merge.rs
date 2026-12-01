@@ -41,8 +41,25 @@ const CORE: u8 = 0xc0;
 
 thread_local! {
     /// The merge-function version `docs.body` pins, if any, for this test's
-    /// nodes (each test runs on its own thread).
+    /// nodes: set through [`BodyMergeFn`], which unsets it when the test ends.
     static BODY_MERGE_FN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pins `docs.body` to `version` on this thread until dropped, so a pin
+/// never outlives its test, even where tests share a thread.
+struct BodyMergeFn;
+
+impl BodyMergeFn {
+    fn pin(version: u32) -> Self {
+        BODY_MERGE_FN.set(Some(version));
+        BodyMergeFn
+    }
+}
+
+impl Drop for BodyMergeFn {
+    fn drop(&mut self) {
+        BODY_MERGE_FN.set(None);
+    }
 }
 
 fn schema() -> JazzSchema {
@@ -919,7 +936,7 @@ fn a_merge_past_its_budget_is_reported_to_the_host() {
 /// ```
 #[test]
 fn a_column_pinned_to_version_1_merges_as_an_unpinned_one() {
-    BODY_MERGE_FN.set(Some(1));
+    let _pin = BodyMergeFn::pin(1);
     let mut net = Net::new(2);
     let row = net.seed(0, &[("body", "The cat sat.")]);
     net.offline(0);
@@ -944,7 +961,7 @@ fn a_column_pinned_to_version_1_merges_as_an_unpinned_one() {
 /// ```
 #[test]
 fn a_merge_by_an_unimplemented_version_is_refused_not_run() {
-    BODY_MERGE_FN.set(Some(2));
+    let _pin = BodyMergeFn::pin(2);
     let mut net = Net::new(2);
     let row = net.seed(0, &[("body", "The cat sat.")]);
     net.offline(0);
