@@ -2,10 +2,31 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { notFound } from "next/navigation";
 import { ImageResponse } from "next/og";
-import { jazzLogoDataUrl, loadOgFonts } from "@/lib/og";
+import { renderToStaticMarkup } from "react-dom/server";
+import { JazzLogo } from "@/components/brand/jazz-logo";
 import { blogSource } from "@/lib/source";
 
 export const revalidate = false;
+
+// The site's own heading font, from the design package (jazz.tools only; see
+// the package's font notice). These files are TrueType despite the extension.
+const FONT_DIR = path.join(process.cwd(), "node_modules/@garden-co/design/fonts/jazz");
+
+async function loadFonts() {
+  const [regular, bold] = await Promise.all([
+    readFile(path.join(FONT_DIR, "main-font-latin-400-normal.woff2")),
+    readFile(path.join(FONT_DIR, "main-font-latin-700-normal.woff2")),
+  ]);
+  return [
+    { name: "main_font", data: regular, weight: 400 as const },
+    { name: "main_font", data: bold, weight: 700 as const },
+  ];
+}
+
+// The nav's logo, white with the blue mark, as an SVG data URL.
+const logoDataUrl = `data:image/svg+xml,${encodeURIComponent(
+  renderToStaticMarkup(<JazzLogo color="#fff" />),
+)}`;
 
 const WIDTH = 1200;
 const HEIGHT = 630;
@@ -24,7 +45,7 @@ export async function GET(_req: Request, { params }: RouteContext<"/og/blog/[slu
   const page = blogSource.getPage([slug]);
   if (!page || !page.data.image) notFound();
 
-  const [fonts, hero] = await Promise.all([loadOgFonts(), heroDataUrl(page.data.image)]);
+  const [fonts, hero] = await Promise.all([loadFonts(), heroDataUrl(page.data.image)]);
   const { title, description } = page.data;
 
   return new ImageResponse(
@@ -35,7 +56,7 @@ export async function GET(_req: Request, { params }: RouteContext<"/og/blog/[slu
         display: "flex",
         position: "relative",
         backgroundColor: "#000",
-        fontFamily: "Inter",
+        fontFamily: "main_font",
       }}
     >
       <img
@@ -52,15 +73,15 @@ export async function GET(_req: Request, { params }: RouteContext<"/og/blog/[slu
           display: "flex",
           flexDirection: "column",
           justifyContent: "space-between",
-          padding: "56px 64px",
+          padding: "44px 48px",
         }}
       >
-        <img src={jazzLogoDataUrl} width={160} height={60} style={{ display: "flex" }} />
+        <img src={logoDataUrl} width={150} height={50} style={{ display: "flex" }} />
         <div style={{ display: "flex", flexDirection: "column", gap: "20px", maxWidth: "1000px" }}>
           <span
             style={{
               fontSize: title.length > 50 ? "56px" : "64px",
-              fontWeight: 600,
+              fontWeight: 700,
               color: "#fff",
               lineHeight: 1.1,
               letterSpacing: "-0.025em",
