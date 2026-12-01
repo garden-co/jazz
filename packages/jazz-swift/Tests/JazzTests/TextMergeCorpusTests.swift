@@ -45,7 +45,7 @@ final class TextMergeCorpusTests: XCTestCase {
         XCTAssertGreaterThan(corpus.vectors.count, 1000)
         var mismatches: [String] = []
         for vector in corpus.vectors {
-            let got = try textMergeConformanceVector(
+            let got = try internalTextMergeConformanceVector(
                 mergeFn: corpus.merge_fn, format: vector.format, base: vector.base,
                 held: vector.held, sent: vector.sent,
                 budget: vector.budget ?? corpus.default_budget)
@@ -58,7 +58,7 @@ final class TextMergeCorpusTests: XCTestCase {
         XCTAssertEqual(mismatches, [])
         // A version this build doesn't implement is refused, never merged.
         XCTAssertThrowsError(
-            try textMergeConformanceVector(
+            try internalTextMergeConformanceVector(
                 mergeFn: 2, format: "plain", base: "a", held: "b", sent: "c", budget: 100))
     }
 }

@@ -4705,17 +4705,19 @@ public func generateDeviceKey()throws  -> String  {
 })
 }
 /**
- * One text-merge conformance vector
+ * **Internal conformance hook, not API: it may change or go without
+ * notice.** One text-merge conformance vector
  * (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
- * this library's `jazz-text`, for the platform conformance tests (Swift on
- * iOS, Kotlin on Android): the result, or none past `budget`. An unknown
- * `format` is refused; a merge-function version this build doesn't
+ * this library's `jazz-text`, so the platform conformance tests (Swift on
+ * the iOS simulator, Kotlin on the Android emulator) check the shipped
+ * binary rather than a test build: the result, or none past `budget`. An
+ * unknown `format` is refused; a merge-function version this build doesn't
  * implement is `NotSupported`. Apps never need it: Core merges.
  */
-public func textMergeConformanceVector(mergeFn: UInt32, format: String, base: String, held: String, sent: String, budget: UInt64)throws  -> String?  {
+public func internalTextMergeConformanceVector(mergeFn: UInt32, format: String, base: String, held: String, sent: String, budget: UInt64)throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
         uniffiCallStatus in
-    uniffi_jazz_ffi_fn_func_text_merge_conformance_vector(
+    uniffi_jazz_ffi_fn_func_internal_text_merge_conformance_vector(
         FfiConverterUInt32.lower(mergeFn),
         FfiConverterString.lower(format),
         FfiConverterString.lower(base),
@@ -4744,7 +4746,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_func_generate_device_key() != 27994) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_jazz_ffi_checksum_func_text_merge_conformance_vector() != 52361) {
+    if (uniffi_jazz_ffi_checksum_func_internal_text_merge_conformance_vector() != 60930) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_callcontrol_cancel() != 40454) {

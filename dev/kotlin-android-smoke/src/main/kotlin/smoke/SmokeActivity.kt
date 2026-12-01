@@ -100,7 +100,7 @@ internal suspend fun Smoke.textMerge(corpusJson: String) {
         val vectors = corpus.getJSONArray("vectors")
         check(vectors.length() > 1000) { "only ${vectors.length()} vectors" }
         val mismatches = (0 until vectors.length()).map { vectors.getJSONObject(it) }.filter { vector ->
-            val got = uniffi.jazz_ffi.textMergeConformanceVector(
+            val got = uniffi.jazz_ffi.internalTextMergeConformanceVector(
                 mergeFn,
                 vector.getString("format"),
                 vector.getString("base"),
@@ -113,7 +113,7 @@ internal suspend fun Smoke.textMerge(corpusJson: String) {
         }.map { it.getString("name") }
         check(mismatches.isEmpty()) { "${mismatches.size} vectors differ: ${mismatches.take(5)}" }
         val refused = runCatching {
-            uniffi.jazz_ffi.textMergeConformanceVector(2u, "plain", "a", "b", "c", 100uL)
+            uniffi.jazz_ffi.internalTextMergeConformanceVector(2u, "plain", "a", "b", "c", 100uL)
         }
         check(refused.isFailure) { "merge-function version 2 was not refused" }
     }

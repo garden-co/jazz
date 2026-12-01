@@ -1056,14 +1056,16 @@ pub fn generate_device_key() -> Result<String> {
     core::generate_device_key().map_err(JazzError::from)
 }
 
-/// One text-merge conformance vector
+/// **Internal conformance hook, not API: it may change or go without
+/// notice.** One text-merge conformance vector
 /// (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
-/// this library's `jazz-text`, for the platform conformance tests (Swift on
-/// iOS, Kotlin on Android): the result, or none past `budget`. An unknown
-/// `format` is refused; a merge-function version this build doesn't
+/// this library's `jazz-text`, so the platform conformance tests (Swift on
+/// the iOS simulator, Kotlin on the Android emulator) check the shipped
+/// binary rather than a test build: the result, or none past `budget`. An
+/// unknown `format` is refused; a merge-function version this build doesn't
 /// implement is `NotSupported`. Apps never need it: Core merges.
 #[uniffi::export]
-pub fn text_merge_conformance_vector(
+pub fn internal_text_merge_conformance_vector(
     merge_fn: u32,
     format: String,
     base: String,

@@ -38,7 +38,9 @@ type TextMergeArtifact = {
 // "Determinism"): here the freshly built NAPI and WASM artifacts run them
 // through their own jazz-text, not a JavaScript mirror.
 describe("text merge artifact corpus", () => {
-  it.skipIf(!hasJazzNapiBuild() || !hasJazzWasmBuild())(
+  // Locally it needs both builds; in CI it never skips, so a shard without
+  // them fails instead of passing with no coverage.
+  it.skipIf(!process.env.CI && (!hasJazzNapiBuild() || !hasJazzWasmBuild()))(
     "reproduces every pinned text merge through NAPI and WASM",
     async () => {
       const corpus = textMergeCorpus();
