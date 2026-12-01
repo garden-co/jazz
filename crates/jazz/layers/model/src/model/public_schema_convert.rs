@@ -6953,6 +6953,7 @@ mod tests {
             table_column: table_column.to_owned(),
             id_column: id_column.to_owned(),
             tables: vec!["projects".to_owned()],
+            branch_column: None,
         };
         let members = |check: PolicyExpr| {
             SchemaBuilder::new()

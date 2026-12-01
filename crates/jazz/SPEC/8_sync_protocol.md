@@ -135,32 +135,32 @@ delta's or an access proof's version, and a `BuiltOn::Seq`.
 
 Messages, with their postcard variant tags:
 
-| Tag | Message              | Direction       | Purpose                                                                                                                     |
-| --- | -------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| 0   | `Read`               | client → server | A read, live or once (§8.4)                                                                                                 |
-| 1   | `Unsubscribe`        | client → server | End a live read (§8.5)                                                                                                      |
-| 2   | `ResendWhole`        | client → server | Rows whose shipped deltas did not apply: ship them whole (§8.12)                                                            |
-| 3   | `Settled`            | server → client | A read is complete through positions (§8.4)                                                                                 |
-| 4   | `Commit`             | client → server | One transaction's writes (§8.2)                                                                                             |
-| 5   | `ChunkRequests`      | client → server | Pull large-value nodes (§8.12)                                                                                              |
-| 6   | `PushChunks`         | client → server | Large-value nodes ahead of a commit (§8.12)                                                                                 |
-| 7   | `Chunks`             | server → client | Pulled nodes, and the ones the server cannot answer                                                                         |
-| 8   | `Rows`               | server → client | Row images, with the tx ids of history versions                                                                             |
-| 9   | `AccessLost`         | server → client | Drop a row the reader may no longer read                                                                                    |
-| 10  | `Refused`            | server → client | A read the server cannot serve, with why                                                                                    |
-| 11  | `Fate`               | server → client | A commit's outcome (§8.3)                                                                                                   |
-| 12  | `CheckAllowed`       | client → server | Permission preflight                                                                                                        |
-| 13  | `CheckAllowedResult` | server → client | Its answer: `Allowed`, `Denied` or `Unknown`                                                                                |
-| 14  | `SchemaAdmission`    | server → client | That version's admission changed (§8.9)                                                                                     |
-| 15  | `Stored`             | relay → session | A relay holds the session's commit and uploads it (§8.3)                                                                    |
-| 16  | `Join`               | client → server | Open: the session's version and the catalogue it keeps (§8.9)                                                               |
-| 17  | `Catalogue`          | server → client | Admitted versions, stored names, lens cells, defaults (§8.10)                                                               |
-| 18  | `Welcome`            | server → client | The answer to `Join`: admission and catalogue (§8.9, §8.10)                                                                 |
-| 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                 |
-| 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                           |
-| 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                            |
+| Tag | Message              | Direction       | Purpose                                                                                                                          |
+| --- | -------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | `Read`               | client → server | A read, live or once (§8.4)                                                                                                      |
+| 1   | `Unsubscribe`        | client → server | End a live read (§8.5)                                                                                                           |
+| 2   | `ResendWhole`        | client → server | Rows whose shipped deltas did not apply: ship them whole (§8.12)                                                                 |
+| 3   | `Settled`            | server → client | A read is complete through positions (§8.4)                                                                                      |
+| 4   | `Commit`             | client → server | One transaction's writes (§8.2)                                                                                                  |
+| 5   | `ChunkRequests`      | client → server | Pull large-value nodes (§8.12)                                                                                                   |
+| 6   | `PushChunks`         | client → server | Large-value nodes ahead of a commit (§8.12)                                                                                      |
+| 7   | `Chunks`             | server → client | Pulled nodes, and the ones the server cannot answer                                                                              |
+| 8   | `Rows`               | server → client | Row images, with the tx ids of history versions                                                                                  |
+| 9   | `AccessLost`         | server → client | Drop a row the reader may no longer read                                                                                         |
+| 10  | `Refused`            | server → client | A read the server cannot serve, with why                                                                                         |
+| 11  | `Fate`               | server → client | A commit's outcome (§8.3)                                                                                                        |
+| 12  | `CheckAllowed`       | client → server | Permission preflight                                                                                                             |
+| 13  | `CheckAllowedResult` | server → client | Its answer: `Allowed`, `Denied` or `Unknown`                                                                                     |
+| 14  | `SchemaAdmission`    | server → client | That version's admission changed (§8.9)                                                                                          |
+| 15  | `Stored`             | relay → session | A relay holds the session's commit and uploads it (§8.3)                                                                         |
+| 16  | `Join`               | client → server | Open: the session's version and the catalogue it keeps (§8.9)                                                                    |
+| 17  | `Catalogue`          | server → client | Admitted versions, stored names, lens cells, defaults (§8.10)                                                                    |
+| 18  | `Welcome`            | server → client | The answer to `Join`: admission and catalogue (§8.9, §8.10)                                                                      |
+| 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                      |
+| 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                                |
+| 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                                 |
 | 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `MergeRows` |
-| 23  | `MergeRows`          | server → client | `Rows` with merge annotations, and the fates they settle (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`          |
+| 23  | `MergeRows`          | server → client | `Rows` with merge annotations, and the fates they settle (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a

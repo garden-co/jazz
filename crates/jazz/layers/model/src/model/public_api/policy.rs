@@ -640,12 +640,14 @@ mod tests {
                 table_column: "scopeId".into(),
                 id_column: "identifier".into(),
                 tables: vec!["projects".into()],
+                branch_column: None,
             },
             PolicyExpr::InheritsFrom {
                 operation: Operation::Update,
                 table_column: "scopeId".into(),
                 id_column: "identifier".into(),
                 tables: vec!["boards".into(), "projects".into()],
+                branch_column: None,
             },
             PolicyExpr::InsertedByThisTransaction,
             PolicyExpr::Cmp {
@@ -665,6 +667,17 @@ mod tests {
         let json = r#"{"type":"Or","exprs":[{"type":"Cmp","column":"a","op":"Le","value":{"type":"Literal","value":{"type":"Integer","value":3}}},{"type":"SessionCmp","path":["claims","team"],"op":"Ne","value":{"type":"Text","value":"x"}},{"type":"IsNull","column":"b"},{"type":"SessionIsNull","path":["claims","team"]},{"type":"IsNotNull","column":"c"},{"type":"SessionIsNotNull","path":["claims","team"]},{"type":"Contains","column":"d","value":{"type":"SessionRef","path":["claims","team"]}},{"type":"SessionContains","path":["claims","team"],"value":{"type":"BigInt","value":"-9"}},{"type":"In","column":"e","session_path":["claims","team"]},{"type":"InList","column":"f","values":[{"type":"Literal","value":{"type":"Boolean","value":true}},{"type":"SessionRef","path":["claims","team"]}]},{"type":"SessionInList","path":["claims","team"],"values":[{"type":"Null"},{"type":"Double","value":1.5}]},{"type":"Exists","table":"t","condition":{"type":"Not","expr":{"type":"True"}}},{"type":"ExistsRel","rel":{"TableScan":{"table":"shares"}}},{"type":"Inherits","operation":"Select","via_column":"g","max_depth":2},{"type":"InheritsReferencing","operation":"Update","source_table":"s","via_column":"h","max_depth":null},{"type":"InheritsFrom","operation":"Select","table_column":"scopeId","id_column":"identifier","tables":["projects"]},{"type":"InheritsFrom","operation":"Update","table_column":"scopeId","id_column":"identifier","tables":["boards","projects"]},{"type":"InsertedByThisTransaction"},{"type":"Cmp","column":"scopeId","op":"Eq","value":{"type":"TableIdentity","table":"projects"}},{"type":"And","exprs":[{"type":"False"},{"type":"Or","exprs":[]}]}]}"#;
         assert_eq!(serde_json::to_string(&expr).unwrap(), json);
         assert_eq!(serde_json::from_str::<PolicyExpr>(json).unwrap(), expr);
+        // A branch column is written only when set (E2EE R19).
+        let on_branch = PolicyExpr::InheritsFrom {
+            operation: Operation::Select,
+            table_column: "tableId".into(),
+            id_column: "rowId".into(),
+            tables: vec!["docs".into()],
+            branch_column: Some("branch".into()),
+        };
+        let json = r#"{"type":"InheritsFrom","operation":"Select","table_column":"tableId","id_column":"rowId","tables":["docs"],"branch_column":"branch"}"#;
+        assert_eq!(serde_json::to_string(&on_branch).unwrap(), json);
+        assert_eq!(serde_json::from_str::<PolicyExpr>(json).unwrap(), on_branch);
         for (input, error) in [
             (
                 r#"{"type":"InheritsFrom","operation":"Select","table_column":"scopeId","id_column":"identifier"}"#,
