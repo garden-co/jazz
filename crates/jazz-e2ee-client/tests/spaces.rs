@@ -4048,6 +4048,72 @@ fn a_member_change_pass_run_offline_is_tried_again_online() {
     });
 }
 
+/// Contract: a pass after this client's change of a space's members that
+/// stops at its most batches with members still lacking has not served the
+/// space, and is not a failure: the space stays due at once, with no
+/// failure counted, and the runtime is woken for it now, with no other
+/// trigger. The passes that follow serve every member, however many it
+/// takes, and then the space leaves the queue (protocol §3.4).
+///
+/// Here a pass writes one delivery, and eight members lack the key: eight
+/// capped passes, more than the six failures in a row that give up.
+///
+/// ```text
+/// alice: adds 8 members ──sync──► 1 delivery, partial: due now, 0 failures, wake now
+///   ──sync──► 2 … ──sync──► 8 deliveries, partial ──sync──► none lacking: served
+/// ```
+#[test]
+fn a_member_change_pass_at_its_batch_limit_is_continued_at_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        const MEMBERS: u8 = 8;
+        for seed in 1..=MEMBERS {
+            let member = device(&server, account(seed), MemoryStore::new(), 0x10 + seed);
+            member.activate(&server);
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.client.limit_passes_for_test(1, 1);
+
+        for written in 1..=usize::from(MEMBERS) {
+            alice.sync_spaces(&server, &mut watch).unwrap();
+            assert_eq!(count(&server, "__e2ee_space_deliveries"), written);
+            assert_eq!(
+                alice.client.pending_member_pass_for_test(&address).unwrap(),
+                Some((0, None)),
+                "capped pass {written} leaves the space due at once, no failure counted"
+            );
+            assert_eq!(
+                alice.client.next_member_pass_retry_for_test(),
+                Some(std::time::Duration::ZERO),
+                "capped pass {written} wakes the runtime now"
+            );
+        }
+        // The clock has not moved: the last pass runs because the space is
+        // due, finds no member lacking, and serves it.
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            usize::from(MEMBERS)
+        );
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
 /// Contract: a member row this client staged that never commits (its
 /// transaction was abandoned or rejected) is waited for only a while, then
 /// dropped from the queue, so it costs no query on later turns; while it is
@@ -6353,5 +6419,69 @@ fn a_client_on_its_endpoint_domain_shares_nothing_with_the_app_id_domain() {
             Some(0x54),
             false,
         );
+    });
+}
+
+/// Contract: a pass after this client's change of a space's members that
+/// stops at its most batches goes on at once only while passes make net
+/// progress. When a server (or read) keeps showing the same members
+/// lacking, the second capped pass finds as many as the first: it counts as
+/// a failed pass, waits 2 s, and no wake is owed now; the passes then give
+/// up after the usual six failures instead of repeating back to back.
+///
+/// ```text
+/// alice adds 3 members; every pass's deliveries are hidden
+///   sync ──► partial, 3 lacking: due at once
+///   sync ──► partial, 3 lacking again: failure 1, retry in 2 s
+///   … 2, 4, 8, 16, 32 s ──► given up
+/// ```
+#[test]
+fn a_capped_pass_with_no_net_progress_backs_off() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+        for seed in 1..=3 {
+            let member = device(&server, account(seed), MemoryStore::new(), 0x10 + seed);
+            member.activate(&server);
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.client.limit_passes_for_test(1, 1);
+        alice.client.hide_pass_writes_for_test(true);
+
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((0, None)),
+            "the first capped pass goes on at once"
+        );
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait))),
+            "no net progress: a failed pass"
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), Some(wait));
+        for wait in [2, 4, 8, 16, 32] {
+            alice
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(wait));
+            alice.sync_spaces(&server, &mut watch).unwrap();
+        }
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None,
+            "given up after six failures"
+        );
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
     });
 }

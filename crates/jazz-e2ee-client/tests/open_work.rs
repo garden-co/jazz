@@ -1043,6 +1043,171 @@ fn carol_added_by_a_dead_adder(
     carol
 }
 
+/// Alice adds three members to `space` and her app dies before it delivers.
+fn three_added_by_a_dead_adder(
+    server: &Db,
+    dir: &Path,
+    alice: &Returning,
+    space: uuid::Uuid,
+) -> Vec<Returning> {
+    let added: Vec<_> = [(0xc0, 3), (0xd0, 4), (0xe0, 5)]
+        .into_iter()
+        .map(|(seed, node)| {
+            let member = Returning::new(dir, account(seed), node);
+            member.open(server).close();
+            member
+        })
+        .collect();
+    let adder = alice.open_quiet(server);
+    for member in &added {
+        adder.add_member(server, space, &member.id());
+    }
+    adder.close();
+    added
+}
+
+/// Contract: a background step whose pass stops at its most batches with
+/// members still owed the key stays queued, due again at once while each
+/// pass finds fewer members lacking, until every one is served, with no
+/// other trigger (protocol §3.4). Here each pass writes one delivery.
+///
+/// ```text
+/// alice adds carol, dave and erin and dies
+/// bob ──open: background step (1 delivery)──► still queued ──► step ──► step ──► all served
+/// ```
+#[test]
+fn a_capped_background_step_stays_queued_until_every_member_is_served() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let added = three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let session = bob.open_quiet(&server);
+        session.client.limit_passes_for_test(1, 1);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.drive_until(&server, |_| {
+            added
+                .iter()
+                .all(|member| deliveries_to(&server, spaces[0], &member.id()) == 1)
+        });
+        session.close();
+    });
+}
+
+/// Contract: a background step whose pass stops at its most batches and
+/// finds as many members lacking as the one before (a server that keeps
+/// hiding the deliveries) counts as a failure: it waits its back-off
+/// instead of running again back to back (protocol §3.4).
+///
+/// ```text
+/// bob ──step: 3 lacking (1 written, hidden)──► at once ──step: 3 lacking──► wait 2 s ──► step
+/// ```
+#[test]
+fn a_capped_background_step_without_progress_backs_off() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let session = bob.open_quiet(&server);
+        let address = session.address(spaces[0]);
+        session.client.limit_passes_for_test(1, 1);
+        session.client.hide_pass_writes_for_test(true);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        let steps = |work: &[(&'static str, SpaceAddress)]| {
+            work.iter()
+                .filter(|entry| **entry == ("background", address.clone()))
+                .count()
+        };
+        let work = session.turn(&server, 300);
+        assert_eq!(steps(&work), 2, "{work:?}");
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        let work = session.turn(&server, 300);
+        assert_eq!(steps(&work), 1, "{work:?}");
+        session.close();
+    });
+}
+
+/// Contract: a reconnect pass that stops at its most batches with members
+/// left is continued by the background pass until every member is served,
+/// with no other trigger: a host that ticks only when the runtime asks (a
+/// wake, or a deadline of now) serves all three members added (protocol
+/// §3.4).
+///
+/// ```text
+/// bob offline ──► alice adds carol, dave and erin and dies
+/// bob reconnects ──reconnect pass (1 delivery)──► step ──► step ──► all served
+/// ```
+#[test]
+fn a_capped_reconnect_pass_is_continued_until_every_member_is_served() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let session = bob.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        session.runtime.set_online(false);
+        session.settle(&server);
+        let added = three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        session.client.limit_passes_for_test(1, 1);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.work();
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        session.runtime.set_online(true);
+        session.runtime.drive();
+        // A host that ticks only when asked.
+        let served = || {
+            added
+                .iter()
+                .map(|member| deliveries_to(&server, spaces[0], &member.id()))
+                .collect::<Vec<_>>()
+        };
+        let mut ticks = 0;
+        while served() != [1, 1, 1] {
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(
+                asked,
+                "the host was not asked to tick after {ticks} ticks: {:?}",
+                served()
+            );
+            ticks += 1;
+            assert!(ticks < 5_000, "not served: {:?}", served());
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            block_on(session.db.tick()).unwrap();
+            session.runtime.drive();
+        }
+        let (blocking, _) = split(session.work());
+        assert!(
+            blocking.iter().any(|(kind, _)| *kind == "pass"),
+            "a reconnect pass ran: {blocking:?}"
+        );
+        session.close();
+    });
+}
+
 /// Contract: the background pass counts as started only once its spaces
 /// are listed: a listing that failed is tried again after its wait, in the
 /// same session.
@@ -2369,6 +2534,153 @@ fn a_failed_watch_opening_is_retried_and_the_background_pass_runs() {
         session.drive_until(&server, |_| {
             deliveries_to(&server, spaces[1], &carol.id()) == 1
         });
+        session.close();
+    });
+}
+/// Runs `session` as an idle host does until `done`: it serves its network
+/// traffic as it arrives, and runs the runtime only at a wake, or when the
+/// last deadline it was told comes due; a deadline already due when told
+/// is dropped, as a host's timer drops one in the past. Panics when the
+/// host is idle with nothing due. Returns how long the host waited.
+fn run_as_idle_host(
+    session: &Opened,
+    server: &Db,
+    mut done: impl FnMut() -> bool,
+) -> std::time::Duration {
+    let wakes = Rc::new(std::cell::Cell::new(0_usize));
+    session.bridge.set_wake(Box::new({
+        let wakes = wakes.clone();
+        move || wakes.set(wakes.get() + 1)
+    }));
+    let clock = Rc::new(std::cell::Cell::new(std::time::Duration::ZERO));
+    let due = Rc::new(std::cell::Cell::new(None));
+    session.bridge.set_store_wake(Some(Box::new({
+        let (clock, due) = (clock.clone(), due.clone());
+        move |wake| {
+            if let StoreWake::Deadline(delay) = wake {
+                due.set(
+                    delay
+                        .filter(|delay| !delay.is_zero())
+                        .map(|delay| clock.get() + delay),
+                );
+            }
+        }
+    })));
+    session.runtime.drive();
+    let mut turns = 0;
+    loop {
+        pump(server, &session.db);
+        if done() {
+            return clock.get();
+        }
+        if wakes.replace(0) == 0 {
+            let at = due
+                .take()
+                .unwrap_or_else(|| panic!("idle with nothing due after {turns} turns"));
+            // Its timer fires a little after the deadline, as a real one
+            // does (the runtime measures the deadline on the real clock,
+            // which runs on while the test holds the runtime's).
+            let delay = at.saturating_sub(clock.get()) + std::time::Duration::from_millis(200);
+            session.client.advance_settle_clock(delay);
+            clock.set(clock.get() + delay);
+        }
+        turns += 1;
+        assert!(turns < 5_000, "not done after {turns} turns");
+        session.runtime.drive();
+    }
+}
+
+/// Contract: a watch-driven pass over a space another member changed that
+/// stops at its most batches with members left joins the background pass,
+/// as a capped pass outside the watch does (protocol §3.4): due again at
+/// once, then, while each pass finds as many members lacking as the one
+/// before, after a back-off, never dropped. Here each pass writes one
+/// delivery and a server hides it, so no pass makes progress.
+///
+/// ```text
+/// bob uses the space ──► alice adds carol, dave and erin and dies
+/// bob's watch ──pass: 3 lacking (1 written, hidden)──► step at once: 3 lacking ──► back-off ──► step
+/// ```
+#[test]
+fn a_capped_watch_pass_over_a_space_another_member_changed_joins_the_background_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let session = bob.open_quiet(&server);
+        session.runtime.set_online(true);
+        session
+            .runtime
+            .use_space(true, "projects".into(), spaces[0].to_string());
+        session.settle(&server);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.work();
+        session.client.limit_passes_for_test(1, 1);
+        session.client.hide_pass_writes_for_test(true);
+        three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let address = session.address(spaces[0]);
+        let count = |work: &[(&'static str, SpaceAddress)], kind: &str| {
+            work.iter()
+                .filter(|entry| **entry == (kind, address.clone()))
+                .count()
+        };
+        let mut work = session.drive_until(&server, |work| count(work, "pass") > 0);
+        work.extend(session.turn(&server, 300));
+        assert_eq!(count(&work, "background"), 1, "{work:?}");
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(5));
+        let work = session.turn(&server, 300);
+        assert_eq!(count(&work, "background"), 1, "{work:?}");
+        session.close();
+    });
+}
+
+/// Contract: a pass over a space whose members this client changed that
+/// stops at its most batches with progress is continued with no other
+/// trigger: the runtime asks its host for another turn at once (a deadline
+/// of now would be dropped), and an idle host serves every member added.
+/// Here each pass writes one delivery.
+///
+/// ```text
+/// alice adds carol, dave and erin ──pass (1)──► wake ──pass (1)──► wake ──pass (1)──► all served
+/// ```
+#[test]
+fn a_capped_member_pass_with_progress_wakes_an_idle_host() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let added: Vec<_> = [(0xc0, 3), (0xd0, 4), (0xe0, 5)]
+            .into_iter()
+            .map(|(seed, node)| {
+                let member = Returning::new(dir.path(), account(seed), node);
+                member.open(&server).close();
+                member
+            })
+            .collect();
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.limit_passes_for_test(1, 1);
+        for member in &added {
+            session.add_member(&server, spaces[0], &member.id());
+        }
+        let waited = run_as_idle_host(&session, &server, || {
+            added
+                .iter()
+                .all(|member| deliveries_to(&server, spaces[0], &member.id()) == 1)
+        });
+        assert_eq!(
+            waited,
+            std::time::Duration::ZERO,
+            "a pass waited for a retry"
+        );
         session.close();
     });
 }

@@ -60,6 +60,23 @@ pub(crate) struct BackgroundSpace {
     pub newer: bool,
 }
 
+/// What a pass over a space did, for a space whose members this client
+/// changed (protocol §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PassOutcome {
+    /// Its read showed this device a member of a space with an accepted
+    /// root, and it delivered to every member it found lacking.
+    Served,
+    /// It ran before the authority accepted the space's root, or before
+    /// this device's member row: it served nothing.
+    Premature,
+    /// It wrote its most batches with members still to serve: the next
+    /// pass goes on with the rest. `lacking` is how many members its first
+    /// read found lacking a version this device delivers, by which the
+    /// next pass tells whether this one made net progress.
+    Partial { lacking: usize },
+}
+
 /// Which rotation to make.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rotation {
@@ -72,8 +89,9 @@ impl E2eeClient {
     /// that lacks a version this device holds, at most
     /// [`DELIVERY_BATCH`], read and committed in `tx`. Also evaluates the
     /// needs-rotation mark from the same read. How many deliveries it
-    /// wrote, and whether the read showed this device a member of a space
-    /// with an accepted root, so that what it wrote is all it had to write.
+    /// wrote, whether the read showed this device a member of a space with
+    /// an accepted root, so that what it wrote is all it had to write, and
+    /// how many members lacked a version this device delivers.
     async fn deliver_step<'a>(
         &'a self,
         db: &Db,
@@ -81,7 +99,7 @@ impl E2eeClient {
         space: &SpaceAddress,
         previous: &mut Option<DeliveryChain<'a>>,
         resume: bool,
-    ) -> Result<(usize, bool), ClientError> {
+    ) -> Result<(usize, bool, usize), ClientError> {
         let mut read = self
             .read_space_of(db, tx, space, SpaceReadPurpose::Deliver(previous))
             .await?;
@@ -118,7 +136,7 @@ impl E2eeClient {
             if let Some(deps) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 *deps = Default::default();
             }
-            return Ok((0, false));
+            return Ok((0, false, 0));
         }
         // A member whose current generation is above 0 was reset
         // (protocol §2.11): told once per space, account and generation.
@@ -151,7 +169,7 @@ impl E2eeClient {
             if let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 *watched = deps;
             }
-            return Ok((0, false));
+            return Ok((0, false, 0));
         };
         let eligible = acquisition.has_current(&chain)
             && !self.shared.keys.borrow().rotation_refused.contains(space);
@@ -193,8 +211,20 @@ impl E2eeClient {
             self.shared.keys.borrow_mut().rotation_pending.remove(space);
         }
         let lacking = lacking_held(&chain, &read.ledger, &directory, &acquisition.keys)?;
+        let due = lacking
+            .lacking
+            .iter()
+            .filter(|member| {
+                member.account_id != self.shared.account_id
+                    && member
+                        .epoch_ids
+                        .iter()
+                        .any(|epoch| acquisition.keys.version(epoch).is_some())
+            })
+            .count();
         let suite = self.shared.registry.select(&self.shared.selected)?;
         let writer = self.space_writer(suite);
+        let batch = self.delivery_batch();
         let mut written = 0;
         'members: for member in &lacking.lacking {
             if member.account_id == self.shared.account_id {
@@ -219,7 +249,7 @@ impl E2eeClient {
                 let Some(version) = acquisition.keys.version(epoch) else {
                     continue;
                 };
-                if written == DELIVERY_BATCH {
+                if written == batch {
                     break 'members;
                 }
                 let delivery = deliver(
@@ -234,7 +264,15 @@ impl E2eeClient {
             }
         }
         if written > 0 {
-            self.publish(db, tx).await?;
+            // Tests may drop the writes, as a server that hides them would
+            // make them look.
+            #[cfg(any(test, feature = "testing"))]
+            let publish = !self.shared.member_watch.borrow().hide_pass_writes;
+            #[cfg(not(any(test, feature = "testing")))]
+            let publish = true;
+            if publish {
+                self.publish(db, tx).await?;
+            }
         } else if resume {
             self.resume_rotation(
                 space,
@@ -247,7 +285,7 @@ impl E2eeClient {
         if let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
             *watched = deps;
         }
-        Ok((written, true))
+        Ok((written, true, due))
     }
 
     /// The rest of this device's last rotation of `space`, found again after
@@ -314,13 +352,14 @@ impl E2eeClient {
     /// showed this device a member of a space with an accepted root, so the
     /// members it found lacking were all delivered to. A pass that ran
     /// before the authority accepted the space's root, or before this
-    /// device's member row, wrote nothing and served nothing.
+    /// device's member row, wrote nothing and served nothing; one that
+    /// wrote its most batches with members left served only part of it.
     pub(crate) async fn deliver_pass_served(
         &self,
         db: &Db,
         space: &SpaceAddress,
-    ) -> Result<(usize, bool), ClientError> {
-        self.deliver_pass_outcome(db, space, false).await
+    ) -> Result<PassOutcome, ClientError> {
+        Ok(self.deliver_pass_outcome(db, space, false).await?.1)
     }
 
     /// The pass over `space`; with `resume`, it also finds the rest of this
@@ -334,14 +373,14 @@ impl E2eeClient {
         Ok(self.deliver_pass_outcome(db, space, resume).await?.0)
     }
 
-    /// The pass over `space`, with whether it served the space (see
-    /// [`E2eeClient::deliver_pass_served`]).
+    /// The pass over `space`: how many deliveries it wrote, and what it
+    /// served (see [`E2eeClient::deliver_pass_served`]).
     async fn deliver_pass_outcome(
         &self,
         db: &Db,
         space: &SpaceAddress,
         resume: bool,
-    ) -> Result<(usize, bool), ClientError> {
+    ) -> Result<(usize, PassOutcome), ClientError> {
         self.ensure_open()?;
         #[cfg(any(test, feature = "testing"))]
         self.shared
@@ -362,19 +401,51 @@ impl E2eeClient {
         }
         let mut total = 0;
         let mut previous = None;
-        for _ in 0..MAX_BATCHES {
+        let mut first_lacking = None;
+        for _ in 0..self.max_batches() {
             let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
                 self.deliver_step(db, tx, space, &mut previous, resume)
                     .await
             })
             .await;
             match outcome {
-                Ok((0, served)) => return Ok((total, served)),
-                Ok((written, _)) => total += written,
+                Ok((0, true, _)) => return Ok((total, PassOutcome::Served)),
+                Ok((0, false, _)) => return Ok((total, PassOutcome::Premature)),
+                Ok((written, _, lacking)) => {
+                    first_lacking.get_or_insert(lacking);
+                    total += written;
+                }
                 Err(error) => return Err(self.forget_account_on(error)),
             }
         }
-        Ok((total, true))
+        // Every batch was full: members may be left, and only a pass that
+        // finds none to serve served the space.
+        Ok((
+            total,
+            PassOutcome::Partial {
+                lacking: first_lacking.unwrap_or_default(),
+            },
+        ))
+    }
+
+    /// The most batches one pass writes: [`MAX_BATCHES`], or fewer in a
+    /// test.
+    fn max_batches(&self) -> usize {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((batches, _)) = self.shared.member_watch.borrow().pass_limits {
+            return batches;
+        }
+        MAX_BATCHES
+    }
+
+    /// The most deliveries one batch of a pass writes: [`DELIVERY_BATCH`],
+    /// or fewer in a test.
+    fn delivery_batch(&self) -> usize {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((_, deliveries)) = self.shared.member_watch.borrow().pass_limits {
+            return deliveries;
+        }
+        DELIVERY_BATCH
     }
 
     /// The pass over every held space when the app starts or asks to serve
@@ -419,7 +490,23 @@ impl E2eeClient {
         space: &SpaceAddress,
         resume: bool,
     ) -> Result<usize, ClientError> {
-        let mut outcome = self.deliver_pass_with(db, space, resume).await;
+        let mut outcome =
+            self.deliver_pass_outcome(db, space, resume)
+                .await
+                .map(|(written, served)| {
+                    // A pass that stopped at its most batches is the runtime's
+                    // to go on with (see `MemberWatch::capped_passes`).
+                    let mut watch = self.shared.member_watch.borrow_mut();
+                    match served {
+                        PassOutcome::Partial { lacking } => {
+                            watch.capped_passes.insert(space.clone(), lacking);
+                        }
+                        PassOutcome::Served | PassOutcome::Premature => {
+                            watch.capped_passes.remove(space);
+                        }
+                    }
+                    written
+                });
         if resume
             && let Ok(written) = outcome
             && self
@@ -796,6 +883,35 @@ impl E2eeClient {
         }
     }
 
+    /// The spaces whose last pass outside the watch stopped at its most
+    /// batches, with how many members it found lacking (see
+    /// `MemberWatch::capped_passes`), taken once; with `space`, only that
+    /// space's.
+    pub(crate) fn take_capped_passes(
+        &self,
+        space: Option<&SpaceAddress>,
+    ) -> Vec<(SpaceAddress, usize)> {
+        let mut watch = self.shared.member_watch.borrow_mut();
+        match space {
+            Some(space) => watch
+                .capped_passes
+                .remove(space)
+                .map(|lacking| (space.clone(), lacking))
+                .into_iter()
+                .collect(),
+            None => std::mem::take(&mut watch.capped_passes)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// Whether a pass left work for the runtime's background pass that it
+    /// has not taken yet: a space whose pass outside the watch stopped at
+    /// its most batches.
+    pub(crate) fn background_work_untaken(&self) -> bool {
+        !self.shared.member_watch.borrow().capped_passes.is_empty()
+    }
+
     /// Counts a failed or premature pass over `space`, a space whose
     /// members this client changed (protocol §3.4). Online it is one more
     /// in a row; the next pass waits [`retry_delay`], and the
@@ -817,6 +933,36 @@ impl E2eeClient {
             watch.member_passes.remove(space);
         } else {
             pending.retry_at = Some(now + retry_delay(pending.failures));
+        }
+    }
+
+    /// Settles a pass over `space`, a space whose members this client
+    /// changed, that wrote its most batches with members left to serve
+    /// (protocol §3.4), `lacking` of them when it began. While passes make
+    /// net progress (each finds fewer members lacking than the one before)
+    /// that is not a failure: the failures in a row start again, and the
+    /// space is due again at once, the runtime woken for it. One that finds
+    /// as many lacking as the last, as when a server or read keeps showing
+    /// them, counts as a failed pass: it waits [`retry_delay`] and the
+    /// passes give up after [`ROTATION_ATTEMPTS`], as for any failure.
+    pub(crate) fn member_pass_partial(&self, space: &SpaceAddress, lacking: usize) {
+        let progressed = {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            let Some(pending) = watch.member_passes.get_mut(space) else {
+                return;
+            };
+            let progressed = pending.lacking.is_none_or(|before| lacking < before);
+            pending.lacking = Some(lacking);
+            // No net progress withdraws the wake an earlier pass owed.
+            pending.wake = progressed;
+            if progressed {
+                pending.failures = 0;
+                pending.retry_at = None;
+            }
+            progressed
+        };
+        if !progressed {
+            self.member_pass_failed(space);
         }
     }
 
@@ -873,18 +1019,42 @@ impl E2eeClient {
     }
 
     /// When the next pass over a space whose members this client changed
-    /// is due again after a failed or premature one. Only a retry time
-    /// still ahead counts, as for [`E2eeClient::next_rotation_retry`].
+    /// is due again: now, after one that served part of the space, or
+    /// after a failed or premature one. Only a retry time still ahead
+    /// counts, as for [`E2eeClient::next_rotation_retry`]; the wake owed
+    /// for a partial pass is asked for until the runtime takes it (see
+    /// [`E2eeClient::take_member_pass_wake`]).
     pub(crate) fn next_member_pass_retry(&self) -> Option<web_time::Instant> {
         let now = self.shared.now();
-        self.shared
-            .member_watch
-            .borrow()
+        let watch = self.shared.member_watch.borrow();
+        if watch.member_passes.values().any(|pending| pending.wake) {
+            return Some(now);
+        }
+        watch
             .member_passes
             .values()
             .filter_map(|pending| pending.retry_at)
             .filter(|at| *at > now)
             .min()
+    }
+
+    /// Whether a pass over a space whose members this client changed
+    /// served only part of it since the last call, so the runtime owes it a
+    /// turn now. Taken once: a turn that then fails before its pass (or
+    /// runs none) asks for no other, and the space, still due, waits for
+    /// the next trigger instead of keeping the runtime busy.
+    pub(crate) fn take_member_pass_wake(&self) -> bool {
+        let mut owed = false;
+        for pending in self
+            .shared
+            .member_watch
+            .borrow_mut()
+            .member_passes
+            .values_mut()
+        {
+            owed |= std::mem::take(&mut pending.wake);
+        }
+        owed
     }
 
     /// One rotation transaction: the successor and the first batch. Its

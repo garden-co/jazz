@@ -1799,6 +1799,18 @@ async fn main_loop(this: Rc<Encryption>) {
                     }
                     background_due = true;
                 }
+                // Spaces whose pass outside the watch (a reconnect pass, or
+                // one the app called) stopped at its most batches with
+                // members left join the background pass: due again at once
+                // while each such pass finds fewer lacking than the one
+                // before, else after a back-off (protocol §3.4).
+                for (space, lacking) in client.take_capped_passes(None) {
+                    let now = client.shared.now();
+                    let online = client.shared.keys.borrow().online;
+                    background
+                        .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                        .capped(space, lacking, now, online);
+                }
                 if std::mem::take(&mut reconnect) {
                     let retained = covered.then_some(&*watch);
                     match client
@@ -1830,7 +1842,12 @@ async fn main_loop(this: Rc<Encryption>) {
                     match client.background_spaces(&db, opening).await {
                         Ok(spaces) => {
                             watch.forget_delivery_opening();
-                            background = Some(BackgroundQueue::new(spaces, client.shared.now()));
+                            let mut listed = BackgroundQueue::new(spaces, client.shared.now());
+                            // Retries queued before the listing stay queued.
+                            if let Some(queued) = background.take() {
+                                listed.keep(queued);
+                            }
+                            background = Some(listed);
                             background_due = false;
                             background_retry = None;
                         }
@@ -1931,8 +1948,19 @@ async fn main_loop(this: Rc<Encryption>) {
                         queue.progressed(ended);
                     }
                     match outcome {
-                        // A step that served its space is done.
-                        StepOutcome::Done(Ok(_)) => {}
+                        // A step that served its space is done. One whose
+                        // pass stopped at its most batches with members left
+                        // stays queued: due again at once while each finds
+                        // fewer members lacking than the one before, else
+                        // counted as a failure, with its back-off.
+                        StepOutcome::Done(Ok(_)) => {
+                            if let Some((_, lacking)) =
+                                client.take_capped_passes(Some(&step.space.space)).pop()
+                            {
+                                let online = client.shared.keys.borrow().online;
+                                queue.partial(step, lacking, client.shared.now(), online);
+                            }
+                        }
                         StepOutcome::Done(Err(error)) => {
                             // Told once per space and reason in the
                             // session, however often the step is retried.
@@ -1988,14 +2016,22 @@ async fn main_loop(this: Rc<Encryption>) {
         drop(turn);
         // A wake from queueing work may have been consumed while this
         // iteration was suspended after its drain point. Ask for the next
-        // iteration only if it can take work left in the queues.
+        // iteration only if it can take work left in the queues. A pass
+        // over a space whose members this client changed that served only
+        // part of it is due now too: its deadline above is now, which a
+        // host whose clock has not moved since this drive began drops. So
+        // is any capped pass's work for the background pass left untaken in
+        // this turn (a reconnect pass's runs after the take): only the next
+        // turn queues it.
+        let pass_owed = client.take_member_pass_wake();
         if this.reconnected.get()
             || this.first_online.get()
             || background_now
+            || pass_owed
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
-                && !this.uses.borrow().is_empty())
+                && (!this.uses.borrow().is_empty() || client.background_work_untaken()))
         {
             (this.wake)();
         }
@@ -2090,6 +2126,9 @@ struct BackgroundStep {
     waits_online: bool,
     /// The reason of the last `delivery-failed` it told.
     told: Option<String>,
+    /// How many members its last pass that stopped at its most batches
+    /// found lacking: the next such pass must find fewer to be due at once.
+    lacking: Option<usize>,
     /// How long it ran, over its runs since it last failed: it fails
     /// once that reaches [`BACKGROUND_STEP_LIMIT`].
     ran: Duration,
@@ -2108,6 +2147,7 @@ impl BackgroundQueue {
                     waits_online: false,
                     told: None,
                     ran: Duration::ZERO,
+                    lacking: None,
                 })
                 .collect(),
             progress_at: now,
@@ -2151,6 +2191,75 @@ impl BackgroundQueue {
             step.waits_online = true;
         }
         self.steps.push_back(step);
+    }
+
+    /// Settles a step whose pass stopped at its most batches with members
+    /// left, `lacking` of them when it began (protocol §3.4). While passes
+    /// make net progress (each finds fewer lacking than the one before), it
+    /// is due again at once and its failures start again; one that finds as
+    /// many as the last counts as a failure, with its back-off.
+    fn partial(
+        &mut self,
+        mut step: BackgroundStep,
+        lacking: usize,
+        now: web_time::Instant,
+        online: bool,
+    ) {
+        let progressed = step.lacking.is_none_or(|before| lacking < before);
+        step.lacking = Some(lacking);
+        if progressed {
+            step.tried = true;
+            step.ran = Duration::ZERO;
+            step.failures = 0;
+            step.retry_at = None;
+            self.steps.push_back(step);
+        } else {
+            self.failed(step, now, online);
+        }
+    }
+
+    /// Settles `space`, whose pass outside the background pass stopped at
+    /// its most batches with `lacking` members left, as [`Self::partial`]
+    /// does: its queued step if it has one, else a new one.
+    fn capped(
+        &mut self,
+        space: jazz_e2ee::protocol::records::space::SpaceAddress,
+        lacking: usize,
+        now: web_time::Instant,
+        online: bool,
+    ) {
+        let step = match self.steps.iter().position(|step| step.space.space == space) {
+            Some(at) => self.steps.remove(at).expect("the step is there"),
+            None => BackgroundStep {
+                space: crate::spaces::BackgroundSpace {
+                    space,
+                    held: true,
+                    newer: false,
+                },
+                tried: false,
+                failures: 0,
+                retry_at: None,
+                waits_online: false,
+                told: None,
+                ran: Duration::ZERO,
+                lacking: None,
+            },
+        };
+        self.partial(step, lacking, now, online);
+    }
+
+    /// Keeps the steps of `queued` whose space this queue lacks, behind its
+    /// own.
+    fn keep(&mut self, queued: BackgroundQueue) {
+        for step in queued.steps {
+            if !self
+                .steps
+                .iter()
+                .any(|own| own.space.space == step.space.space)
+            {
+                self.steps.push_back(step);
+            }
+        }
     }
 
     /// Puts back a step that was stopped: due again, behind the others, so

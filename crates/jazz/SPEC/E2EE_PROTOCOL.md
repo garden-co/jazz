@@ -2120,7 +2120,15 @@ applications and users never handle deliveries.
   it succeeds with its root accepted: a pass that ran before the authority
   accepted the root (a member added in the transaction that creates the
   space) or that failed is tried again after 2 s, doubling to 32 s, and
-  the sixth in a row leaves the space to the other moments; when a watched space changes (§3.8), for the spaces in use; and
+  the sixth in a row leaves the space to the other moments; a pass that
+  stopped at its most batches with members still to serve is not a
+  failure, and the next runs at once, as long as each such pass finds
+  fewer members lacking than the one before; one that finds as many (a
+  server or read that keeps showing them) counts as a failed pass, with
+  its wait and give-up (a device that does not yet hold the
+  space's key has nothing to deliver and drops the space at once: the
+  other holders' passes serve the new member); when a watched space
+  changes (§3.8), for the spaces in use; and
   whenever the app calls the public method that runs it, for every space or
   for one. Applications should call it after adding members. A new member
   of a space no holder is looking at gets its key at the next session or
@@ -2152,7 +2160,12 @@ applications and users never handle deliveries.
   2 s, doubling to 32 s (told `delivery-failed` once per space and
   reason), and neither holds back the other spaces; a listing of the
   spaces that failed, and an opening of the key watch that failed (every
-  pass waits for the watch), are tried again the same way. The runtime
+  pass waits for the watch), are tried again the same way. A background
+  step, a reconnect pass or a pass
+  the app called that stopped at its most batches with members still to
+  serve keeps (or puts) its space in the background pass, due again at once
+  while each such pass finds fewer members lacking than the one before;
+  one that finds as many counts as a failed step, with its wait. The runtime
   asks its host to wake it at the earliest time any of this work is due. The first connection of a session that
   started offline is not a reconnect: the steps waiting for it run. A
   connection that comes back after the session was online is a reconnect,

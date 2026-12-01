@@ -806,6 +806,14 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Makes every delivery pass drop its writes instead of publishing
+    /// them, as a server that hides them would make them look.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hide_pass_writes_for_test(&self, hide: bool) {
+        self.shared.member_watch.borrow_mut().hide_pass_writes = hide;
+    }
+
     /// Makes the next `count` full acquisitions of a space fail, as a
     /// failed read of the space would.
     #[doc(hidden)]
@@ -855,6 +863,15 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_passes_for_test(&self, count: u32) {
         self.shared.member_watch.borrow_mut().fail_passes = count;
+    }
+
+    /// Makes each delivery pass write at most `batches` batches of at most
+    /// `deliveries` deliveries, so that a test reaches the bounds with a
+    /// few members.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_passes_for_test(&self, batches: usize, deliveries: usize) {
+        self.shared.member_watch.borrow_mut().pass_limits = Some((batches, deliveries));
     }
 
     /// The pass over `space` this client still owes after changing its

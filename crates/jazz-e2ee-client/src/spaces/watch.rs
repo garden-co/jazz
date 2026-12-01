@@ -16,7 +16,7 @@ use jazz::e2ee::SpaceAddress as DbSpaceAddress;
 use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 
-use super::{SpaceKeyState, space_query};
+use super::{PassOutcome, SpaceKeyState, space_query};
 use crate::account::rows::{self, account_id_cell, row_account_id, uuid_cell};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
@@ -652,10 +652,10 @@ impl E2eeClient {
             }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
-            let mut passed = false;
+            let mut passed = None;
             if pass {
                 match self.deliver_pass_served(db, &space).await {
-                    Ok((_, served)) => passed = served,
+                    Ok(outcome) => passed = Some(outcome),
                     Err(error) => {
                         if state.is_ok() {
                             state = Err(error);
@@ -664,17 +664,44 @@ impl E2eeClient {
                 }
             }
             // A space whose members this client changed is done once a pass
-            // served it, or when this device holds no key to deliver.
+            // served it, or when this device holds no key to deliver. That
+            // last is a known limit: a member added to a space whose key
+            // this device does not hold yet is left to the other holders'
+            // passes, which serve it at their natural moments (protocol
+            // §3.4). A pass that stopped at its most batches made progress:
+            // it is not a failure, and the next runs at once.
             if member_passes.contains(&space) {
-                if passed || (state.is_ok() && !needs_pass) {
-                    self.shared
-                        .member_watch
-                        .borrow_mut()
-                        .member_passes
-                        .remove(&space);
-                } else {
-                    self.member_pass_failed(&space);
+                match passed {
+                    Some(PassOutcome::Partial { lacking }) => {
+                        self.member_pass_partial(&space, lacking)
+                    }
+                    Some(PassOutcome::Served) => {
+                        self.shared
+                            .member_watch
+                            .borrow_mut()
+                            .member_passes
+                            .remove(&space);
+                    }
+                    None if state.is_ok() && !needs_pass => {
+                        self.shared
+                            .member_watch
+                            .borrow_mut()
+                            .member_passes
+                            .remove(&space);
+                    }
+                    Some(PassOutcome::Premature) | None => self.member_pass_failed(&space),
                 }
+            } else if let Some(PassOutcome::Partial { lacking }) = passed {
+                // A pass over a space another member changed that stopped at
+                // its most batches is the runtime's to go on with, as one
+                // outside the watch is (see `MemberWatch::capped_passes`):
+                // due again at once while each finds fewer members lacking,
+                // else with a back-off.
+                self.shared
+                    .member_watch
+                    .borrow_mut()
+                    .capped_passes
+                    .insert(space.clone(), lacking);
             }
             if (pass || pending_deliveries.contains(&space))
                 && let Err(error) = &state

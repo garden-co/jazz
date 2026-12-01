@@ -756,8 +756,18 @@ pub(crate) struct MemberWatch {
     /// Spaces whose members this client changed, kept until a pass over
     /// the space succeeds with its root accepted (protocol §3.4): a pass
     /// that ran before the authority accepted the root, or that failed, is
-    /// tried again after [`crate::spaces::retry_delay`].
+    /// tried again after [`crate::spaces::retry_delay`]; one that wrote its
+    /// most batches with members left is tried again at once.
     pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
+    /// Spaces whose last pass outside the watch (a reconnect pass, a
+    /// background step or a pass the app called), or watch-driven pass over
+    /// a space whose members this client did not change, wrote its most
+    /// batches with members left, with how many it found lacking when it
+    /// began. The
+    /// runtime keeps each in its background pass, due again at once while
+    /// each such pass finds fewer lacking than the one before (protocol
+    /// §3.4). Taken by the runtime.
+    pub capped_passes: BTreeMap<SpaceAddress, usize>,
     /// Spaces told `delivery-failed` in the current round: one sync and the
     /// startup or reconnect sweep that follows it.
     pub delivery_failures_told: BTreeSet<SpaceAddress>,
@@ -783,6 +793,14 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Tests: the most batches one delivery pass writes, and the most
+    /// deliveries in each, in place of the release's bounds.
+    #[cfg(any(test, feature = "testing"))]
+    pub pass_limits: Option<(usize, usize)>,
+    /// Tests: a pass's deliveries are dropped instead of published, as a
+    /// server that hides them would make them look.
+    #[cfg(any(test, feature = "testing"))]
+    pub hide_pass_writes: bool,
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
@@ -814,6 +832,12 @@ pub(crate) struct PendingPass {
     pub failures: u32,
     /// No attempt before this, after a failed or premature pass.
     pub retry_at: Option<web_time::Instant>,
+    /// The last pass served part of the space: the runtime owes it a turn
+    /// now. Taken by the runtime at the end of the turn that asks for it.
+    pub wake: bool,
+    /// How many members the last pass that served part of the space found
+    /// lacking when it began: the next must find fewer to go on at once.
+    pub lacking: Option<usize>,
 }
 
 impl MemberWatch {
