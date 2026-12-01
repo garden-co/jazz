@@ -132,3 +132,52 @@ async fn exhausted_recovery_is_reported_to_callers() {
         }))
         .await
 }
+
+/// A creator index the client's store cannot work out (its catalogue read
+/// fails, here every time) is an optimisation lost, not a broken store:
+/// the tick logs it and succeeds, so the driver keeps syncing.
+///
+/// ```text
+/// alice ──insert──► local ──tick (creator index ✗, logged) ✓──► server
+/// ```
+#[tokio::test]
+async fn a_failed_creator_index_step_leaves_the_client_running() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    let schema = || {
+        SchemaBuilder::new()
+            .table(
+                TableSchema::builder("todos")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::eq_session(
+                                "$createdBy.account",
+                                vec!["user".to_owned()],
+                            ))
+                            .with_insert(PolicyExpr::True),
+                    ),
+            )
+            .build()
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = JazzServer::start_with_schema(schema())
+                .await
+                .expect("start test server");
+            // On this thread: the client's store, not the server's.
+            jazz::db::fail_creator_refreshes_for_test(u32::MAX);
+            let alice = jazz_testkit::connect(
+                server.make_client_context_for_user(schema(), "alice-creator-index"),
+            )
+            .await
+            .expect("connect client");
+            let tx = write(&alice, "syncs anyway");
+            reach_server(&alice, tx)
+                .await
+                .expect("the driver kept going and the write synced");
+            write(&alice, "still syncing");
+            jazz::db::fail_creator_refreshes_for_test(0);
+            server.shutdown().await;
+        })
+        .await
+}

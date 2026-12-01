@@ -623,6 +623,12 @@ impl E2eeHooks for Hooks {
                 let opened = match stored {
                     Err(()) => Opened::Unreadable(DataError::InvalidCiphertext),
                     Ok(None) => Opened::Empty,
+                    // A merge-function version this client does not
+                    // implement: it can neither derive nor trust the
+                    // column's values (protocol §1.5).
+                    Ok(Some(_)) if codec.merge_unsupported => {
+                        Opened::Unreadable(DataError::UnsupportedFormat)
+                    }
                     Ok(Some(stored)) => {
                         open_cell(&self.shared.registry, &keys.held, &target, &column, stored)
                             .map_err(failed)?
@@ -664,11 +670,9 @@ impl E2eeHooks for Hooks {
                     },
                     Opened::Missing { epoch_id } => {
                         let space = db_address(&address);
-                        self.shared.report(Report::MissingKey {
-                            table: site.table.to_owned(),
-                            space: space.clone(),
-                            epoch_id: epoch_id.clone(),
-                        });
+                        // Reported once the runtime's fetch of the key has
+                        // finished or failed and the version is still not
+                        // held (see `E2eeClient::settle_reads`).
                         self.shared.missing(Missing {
                             table: site.table.to_owned(),
                             id: row_uuid,
@@ -993,6 +997,7 @@ pub(crate) fn plans(
                     name,
                     &column.plain,
                     column.cell_type(),
+                    column.merge.as_ref(),
                     entry.equality.contains(name),
                 )?,
             );

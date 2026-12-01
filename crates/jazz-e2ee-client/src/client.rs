@@ -722,6 +722,90 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// The full acquisitions (`"acquire"`), passes (`"pass"`) and steps of
+    /// the session's background pass (`"background"`, before that step's
+    /// own work) run since the last call, in order, each with its space.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_work_for_test(&self) -> Vec<(&'static str, jazz::e2ee::SpaceAddress)> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().work)
+            .into_iter()
+            .map(|(kind, space)| (kind, crate::state::db_address(&space)))
+            .collect()
+    }
+
+    /// Makes the background pass's step of `space` wait forever (`None`:
+    /// none), as one held up by a slow server would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_background_step_of_for_test(&self, space: Option<&jazz::e2ee::SpaceAddress>) {
+        self.shared.member_watch.borrow_mut().hold_background_space =
+            space.map(crate::state::unchecked_address);
+    }
+
+    /// Queues `rows` rows of `table` in `space` left out for want of
+    /// version `epoch_id`, as reads would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queue_missing_for_test(
+        &self,
+        table: &str,
+        space: &jazz::e2ee::SpaceAddress,
+        epoch_id: &str,
+        rows: usize,
+    ) {
+        for _ in 0..rows {
+            self.shared.missing(crate::state::Missing {
+                table: table.to_owned(),
+                id: jazz::ids::RowUuid(uuid::Uuid::new_v4()),
+                column: "body".to_owned(),
+                space: crate::state::unchecked_address(space),
+                epoch_id: epoch_id.to_owned(),
+            });
+        }
+    }
+
+    /// Makes the next `count` listings of the background pass's spaces
+    /// fail, as a failed read of the local store would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_background_lists_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_background_lists = count;
+    }
+
+    /// Makes the steps of the session's background pass wait forever, as
+    /// one held up by a slow server would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_background_steps_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_background = hold;
+    }
+
+    /// Leaves the rest of a rotation of `space` pending, its retry due
+    /// `after` from now: what a failed batch leaves.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_retry_in_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+        after: std::time::Duration,
+    ) -> Result<(), ClientError> {
+        let now = self.shared.now();
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .pending_deliveries
+            .insert(
+                crate::spaces::protocol_address(space)?,
+                crate::state::PendingRotation {
+                    accounts: vec![uuid::Uuid::new_v4().to_string()],
+                    failures: 1,
+                    retry_at: Some(now + after),
+                },
+            );
+        Ok(())
+    }
+
     /// Makes the next `count` full acquisitions of a space fail, as a
     /// failed read of the space would.
     #[doc(hidden)]
@@ -763,6 +847,57 @@ impl E2eeClient {
         let now = self.shared.now();
         self.next_rotation_retry()
             .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Makes the next `count` delivery passes fail before they read, as a
+    /// failed read of the space would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_passes_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_passes = count;
+    }
+
+    /// The pass over `space` this client still owes after changing its
+    /// members, if any: its failed or premature passes in a row, and how
+    /// long until the next may run (`None`: no wait).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pending_member_pass_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Option<(u32, Option<std::time::Duration>)>, ClientError> {
+        let now = self.shared.now();
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .member_passes
+            .get(&space)
+            .map(|pending| {
+                (
+                    pending.failures,
+                    pending.retry_at.map(|at| at.saturating_duration_since(now)),
+                )
+            }))
+    }
+
+    /// When the runtime is next woken to retry a pass over a space whose
+    /// members this client changed: how long from now (`None`: none).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn next_member_pass_retry_for_test(&self) -> Option<std::time::Duration> {
+        let now = self.shared.now();
+        self.next_member_pass_retry()
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Makes the next `count` openings of the key watch fail, as a failed
+    /// subscription would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_watch_opens_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_watch_opens = count;
     }
 
     /// Makes the next [`E2eeClient::sync_spaces`] fail before it serves

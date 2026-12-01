@@ -4230,7 +4230,7 @@ mod tests {
         operation: &str,
         body: serde_json::Value,
     ) -> reqwest::Response {
-        reqwest::Client::new()
+        crate::http_client()
             .post(format!(
                 "{}/apps/{}/admin/accounts/{operation}",
                 core.base_url(),
@@ -5701,7 +5701,7 @@ mod tests {
             "title",
             vec!["identity".to_owned(), "subject".to_owned()],
         ));
-        let response = reqwest::Client::new()
+        let response = crate::http_client()
             .post(format!("http://{addr}/apps/{}/admin/bundles", state.app_id))
             .header("X-Jazz-Admin-Secret", "admin-secret")
             .header("Content-Type", "application/json")
@@ -6855,7 +6855,7 @@ mod tests {
         select: PolicyExpr,
     ) -> (reqwest::StatusCode, serde_json::Value) {
         let hash = jazz::tools::public_schema::SchemaHash::compute(schema).to_string();
-        let response = reqwest::Client::new()
+        let response = crate::http_client()
             .post(format!("http://{addr}/apps/{}/admin/bundles", state.app_id))
             .header("X-Jazz-Admin-Secret", "admin-secret")
             .header("Content-Type", "application/json")
@@ -7257,7 +7257,7 @@ mod tests {
         let source = private_docs_public_schema();
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&source).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         let schema = || ThinRequest {
@@ -7331,7 +7331,7 @@ mod tests {
         let source = private_docs_public_schema();
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&source).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
@@ -7427,7 +7427,7 @@ mod tests {
         let source = private_docs_public_schema();
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&source).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
@@ -7573,7 +7573,7 @@ mod tests {
         use crate::runtime::{ServerRuntimeHandle, StorageConfig};
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&private_docs_public_schema()).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         runtime.set_egress_limits_for_test(limits).await;

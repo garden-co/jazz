@@ -356,7 +356,7 @@ impl JwksCache {
         Self {
             endpoint: String::new(),
             refresh_flight: std::sync::Mutex::new(None),
-            http_client: reqwest::Client::new(),
+            http_client: crate::http_client(),
             ttl: JWKS_CACHE_TTL,
             max_stale: JWKS_MAX_STALE,
             cached: RwLock::new(Some(CachedJwksEntry {
@@ -1197,7 +1197,7 @@ mod tests {
         let gate = probe.gate_next_cohort().await;
         let cache = std::sync::Arc::new(JwksCache::new(
             probe.endpoint(),
-            reqwest::Client::new(),
+            crate::http_client(),
             Duration::from_secs(60),
             Duration::from_secs(60),
         ));
@@ -1260,7 +1260,7 @@ mod tests {
         let old_secret = "old-jwks-secret";
         let new_secret = "new-jwks-secret";
         let probe = JwksProbe::start(jwks_document("old-kid", old_secret)).await;
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let cache = std::sync::Arc::new(JwksCache::new(
             probe.endpoint(),
             client.clone(),
@@ -1442,7 +1442,7 @@ mod tests {
         );
         let cache = JwksCache::new(
             "http://127.0.0.1:1/jwks".to_owned(),
-            reqwest::Client::new(),
+            crate::http_client(),
             Duration::from_secs(60),
             Duration::from_secs(60),
         );
@@ -1464,7 +1464,7 @@ mod tests {
         probe.set_body(None).await;
         let cache = JwksCache::new(
             probe.endpoint(),
-            reqwest::Client::new(),
+            crate::http_client(),
             Duration::from_secs(60),
             Duration::from_secs(60),
         );
@@ -1500,7 +1500,7 @@ mod tests {
         let gate = probe.gate_next_cohort().await;
         let cache = std::sync::Arc::new(JwksCache::new(
             probe.endpoint(),
-            reqwest::Client::new(),
+            crate::http_client(),
             Duration::from_secs(60),
             Duration::from_secs(60),
         ));

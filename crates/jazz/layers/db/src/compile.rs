@@ -167,6 +167,13 @@ enum Term {
     Large(LargeColumn),
     /// An enum column's cell ([`EnumColumn`]).
     Enum(EnumColumn),
+    /// `$createdBy.account`: the account looked up from the row's stored
+    /// creator code (`cell`), and that code (`code`). Equality with a bound
+    /// account seeks the codes first (see [`creator_seek`]).
+    Creator {
+        cell: String,
+        code: String,
+    },
     /// A bound value (literal, parameter, session or claim value): its
     /// placeholder and the value itself.
     Bound(String, Sql),
@@ -183,6 +190,7 @@ impl Term {
             Term::Sql(sql) | Term::Bound(sql, _) => Some(sql),
             Term::Large(column) => Some(&column.cell),
             Term::Enum(column) => Some(&column.cell),
+            Term::Creator { cell, .. } => Some(cell),
             Term::Missing | Term::NaN => None,
         }
     }
@@ -272,6 +280,16 @@ pub struct Ctx<'a> {
     /// refused rather than followed (it could recurse without end). A
     /// deployment refuses such a policy first (`check_deployable_policies`).
     in_inherits_from: bool,
+    /// Pins of the root row's columns: `(column SQL, placeholder)` for each
+    /// top-level `column IS literal` filter of a plain read (see
+    /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
+    pins: Vec<(String, String)>,
+    capture_pins: bool,
+    /// Whether the root read policy is compiling with `pins` in force.
+    pinning: bool,
+    /// Whether a plain read pins its root policy at all (off for the
+    /// differential tests' reference compile).
+    pub hoist_pins: bool,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -394,6 +412,30 @@ pub struct Compiled {
     pub partial: Vec<Option<crate::query::Part>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static HOIST_PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether reads compiled on this thread pin their root read policy to
+/// their filters (`Ctx::pinned_term`). On by default; the differential
+/// tests turn it off for the reference result.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_hoist_pinned_policies(on: bool) {
+    HOIST_PINS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn hoist_pins() -> bool {
+    HOIST_PINS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn hoist_pins() -> bool {
+    true
+}
+
 impl<'a> Ctx<'a> {
     pub fn new(
         schema: &'a Schema,
@@ -420,6 +462,10 @@ impl<'a> Ctx<'a> {
             namespace: None,
             in_inherits_from: false,
             unknown_identities: 0,
+            pins: Vec::new(),
+            capture_pins: false,
+            pinning: false,
+            hoist_pins: hoist_pins(),
         }
     }
 
@@ -954,6 +1000,7 @@ impl<'a> Ctx<'a> {
                 "this query form (policy branches, inherits, relation)",
             ));
         }
+        self.pinning = self.hoist_pins;
         let (table, projection, wheres) = self.root_rows(query, include_deleted)?;
         let alias = "t";
         if let Some(aggregate) = &query.aggregate {
@@ -1010,7 +1057,10 @@ impl<'a> Ctx<'a> {
             wheres.push(format!("({alias}._state & {STATE_DELETED}) = 0"));
         }
         for filter in &query.filters {
-            wheres.push(self.predicate(filter, table, alias)?);
+            self.capture_pins = matches!(filter, Predicate::Eq(..));
+            let sql = self.predicate(filter, table, alias);
+            self.capture_pins = false;
+            wheres.push(sql?);
         }
         for reachable in &query.reachable {
             wheres.push(self.reachable(reachable, table, alias)?);
@@ -1048,8 +1098,19 @@ impl<'a> Ctx<'a> {
         }
         self.array_requirements(table, alias, &query.array_subqueries, &mut wheres)?;
         if let Some(session) = self.policy {
-            wheres.push(self.read_policy(table, alias, session)?);
+            // The root's policy is ANDed with these filters in one WHERE:
+            // a row it is checked for has each pinned column equal (`IS`)
+            // to its literal, so the policy may read the literal instead,
+            // and a term that read only pinned columns of the row runs
+            // once per statement, not once per row. Only a plain read's
+            // root pins (`compile_shape` sets `pinning`).
+            let pinning = std::mem::take(&mut self.pinning);
+            self.pinning = pinning && !self.pins.is_empty();
+            let policy = self.read_policy(table, alias, session);
+            self.pinning = false;
+            wheres.push(policy?);
         }
+        self.pins.clear();
         Ok((table, projection, wheres))
     }
 
@@ -2255,6 +2316,7 @@ impl<'a> Ctx<'a> {
         table: &Table,
         alias: &str,
     ) -> Result<String, Error> {
+        let (left_operand, right_operand) = (left, right);
         let (left, right) = match (left, right) {
             (Operand::Column(column), other) => (
                 self.operand(left, table, alias)?,
@@ -2269,6 +2331,29 @@ impl<'a> Ctx<'a> {
                 self.operand(right, table, alias)?,
             ),
         };
+        if self.capture_pins && matches!(op, CmpOp::Eq) {
+            let pinned = match (left_operand, right_operand) {
+                (Operand::Column(column), other) | (other, Operand::Column(column))
+                    if !matches!(other, Operand::Column(_)) =>
+                {
+                    Some(column)
+                }
+                _ => None,
+            };
+            if let Some(column) = pinned.filter(|column| pinnable(table, column)) {
+                let (column_term, value) = match (&left, &right) {
+                    (Term::Sql(sql), value @ Term::Bound(..))
+                    | (value @ Term::Bound(..), Term::Sql(sql)) => (Some(sql), value),
+                    _ => (None, &Term::Missing),
+                };
+                if let (Some(sql), Term::Bound(placeholder, _)) = (column_term, value)
+                    && *sql == column_sql(table, alias, column)?
+                    && !self.pins.iter().any(|(pinned, _)| pinned == sql)
+                {
+                    self.pins.push((sql.clone(), placeholder.clone()));
+                }
+            }
+        }
         self.cmp(op, left, right)
     }
 
@@ -2375,7 +2460,7 @@ impl<'a> Ctx<'a> {
                 let column = path
                     .get(1)
                     .ok_or_else(|| query_error("outer row reference without a column"))?;
-                self.column_term(table, alias, column)
+                self.pinned_term(table, alias, column)
             }
             PolicyValue::SessionRef(path) => {
                 let value = session.resolve(path);
@@ -2454,12 +2539,12 @@ impl<'a> Ctx<'a> {
                 op,
                 value: PolicyValue::SessionRef(path),
             } if is_claim(path) => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let right = self.claim_term(session, path, table.column_type(column))?;
                 self.cmp(op.clone(), left, right)?
             }
             PolicyExpr::Cmp { column, op, value } => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let right = self.policy_value(value, outer, session)?;
                 self.cmp(op.clone(), left, right)?
             }
@@ -2491,7 +2576,8 @@ impl<'a> Ctx<'a> {
                         };
                         self.claim_term(session, path, ty.as_ref())?
                     }
-                    value => self.policy_value(value, outer, session)?,
+                    // A function's argument: never a pin (see `pinned_term`).
+                    value => self.unpinned(|ctx| ctx.policy_value(value, outer, session))?,
                 };
                 if is_array(table, column) {
                     self.array_contains(left, right)
@@ -2503,7 +2589,7 @@ impl<'a> Ctx<'a> {
                 column,
                 session_path,
             } => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let values = match (session.resolve(session_path), table.column_type(column)) {
                     (Some(claim), Some(ty)) if is_claim(session_path) => claims_as(ty, claim),
                     (Some(Value::Array(values)), _) => values,
@@ -2517,7 +2603,7 @@ impl<'a> Ctx<'a> {
                 self.in_list(left, options)?
             }
             PolicyExpr::InList { column, values } => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let ty = table.column_type(column);
                 let options = values
                     .iter()
@@ -3093,7 +3179,7 @@ impl<'a> Ctx<'a> {
                 let (table, alias) = scope
                     .outer
                     .ok_or_else(|| query_error("outer column outside a policy"))?;
-                self.column_term(table, alias, &column.column)
+                self.pinned_term(table, alias, &column.column)
             }
             RelationValueRef::FrontierColumn(_) => Err(unsupported("frontier columns")),
             RelationValueRef::RowId(row) => Ok(Term::Sql(self.row_id(rel, *row, scope)?)),
@@ -3250,7 +3336,8 @@ impl<'a> Ctx<'a> {
                     None => None,
                 };
                 let left = self.resolve_term(rel, left)?;
-                let right = self.rel_value_as(right, ty.as_ref(), rel, scope)?;
+                let right =
+                    self.unpinned(|ctx| ctx.rel_value_as(right, ty.as_ref(), rel, scope))?;
                 self.contains(left, right)
             }
             RelationPredicate::StartsWith { left, right }
@@ -3267,7 +3354,9 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 let left = self.resolve_term(rel, left)?;
-                let right = self.rel_value_as(right, Some(&ValueType::String), rel, scope)?;
+                let right = self.unpinned(|ctx| {
+                    ctx.rel_value_as(right, Some(&ValueType::String), rel, scope)
+                })?;
                 self.affix(left, right, end)
             }
             RelationPredicate::Removed(removed) => match *removed {},
@@ -4041,6 +4130,22 @@ fn is_range(op: &CmpOp) -> bool {
     matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
 }
 
+/// `$createdBy.account` equal to a bound (non-null) account, as the
+/// creator codes interned for that account and then the rows that carry one
+/// of them. With an index on the stored code, a read seeks: it costs the
+/// rows it matches, not the rows the table holds. An account has one code
+/// per login identity; `IN` takes them all.
+///
+/// `+n` drops the key's integer affinity, which would otherwise stop SQLite
+/// using the index on the untyped stored column. The `IS NOT NULL` guard
+/// keeps the result true or false, as the `IS` comparison it replaces is,
+/// so `NOT` and `OR` around it read the same.
+fn creator_seek(code: &str, account: &str) -> String {
+    format!(
+        "({code} IS NOT NULL AND {code} IN (SELECT +n FROM _jazz_authors WHERE account = {account}))"
+    )
+}
+
 fn cmp_plain(op: &CmpOp, l: &str, r: &str) -> String {
     match op {
         CmpOp::Eq => format!("({l} IS {r})"),
@@ -4097,9 +4202,43 @@ fn literal_of(value: &Sql) -> Option<&[u8]> {
 }
 
 impl Ctx<'_> {
+    /// [`Self::column_term`] for a comparison in the root read policy:
+    /// a pinned column of the root row reads as its filter's placeholder
+    /// (see `root_rows`). Kept a plain SQL term, so the comparison is
+    /// compiled exactly as it is against the column; only its text
+    /// changes. Only comparison sites call this, never a function over
+    /// the column.
+    fn pinned_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
+        let term = self.column_term(table, alias, column)?;
+        if !self.pinning {
+            return Ok(term);
+        }
+        if let Term::Sql(sql) = &term
+            && let Some((_, placeholder)) = self.pins.iter().find(|(pinned, _)| pinned == sql)
+        {
+            return Ok(Term::Sql(placeholder.clone()));
+        }
+        Ok(term)
+    }
+
+    /// `body` with no pin in force: for operands that are a function's
+    /// arguments, where equal values need not be interchangeable.
+    fn unpinned<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let pinning = std::mem::replace(&mut self.pinning, false);
+        let result = body(self);
+        self.pinning = pinning;
+        result
+    }
+
     /// A column as an operand: a large-capable column compares by its cell.
     fn column_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
         let sql = column_sql(table, alias, column)?;
+        if column == "$createdBy.account" {
+            return Ok(Term::Creator {
+                cell: sql,
+                code: stored_sql(alias, "$createdBy"),
+            });
+        }
         Ok(self.large_term(table, sql, column))
     }
 
@@ -4264,6 +4403,12 @@ impl Ctx<'_> {
         }
         Ok(match (left, right) {
             (Term::Missing | Term::NaN, _) | (_, Term::Missing | Term::NaN) => "0".to_owned(),
+            (Term::Creator { code, .. }, Term::Bound(value, sql))
+            | (Term::Bound(value, sql), Term::Creator { code, .. })
+                if op == CmpOp::Eq && !matches!(sql, Sql::Null) =>
+            {
+                creator_seek(&code, &value)
+            }
             // A range in a schema whose order is not tag order compares
             // ranks.
             (Term::Enum(column), right @ Term::Bound(..))
@@ -4539,11 +4684,15 @@ impl Ctx<'_> {
             .into_iter()
             .map(|key| format!("{} {}", key.sql, key.direction))
             .collect();
-        let tie = match order.last().map(|key| key.direction) {
-            Some(OrderDirection::Desc) => "DESC",
-            _ => "ASC",
-        };
-        keys.push(format!("{alias}.id {tie}"));
+        // Ties break by row id, unless the order already ends with it (a
+        // second `id` key orders nothing, and makes SQLite sort more).
+        if order.last().is_none_or(|key| key.column != "id") {
+            let tie = match order.last().map(|key| key.direction) {
+                Some(OrderDirection::Desc) => "DESC",
+                _ => "ASC",
+            };
+            keys.push(format!("{alias}.id {tie}"));
+        }
         Ok(keys.join(", "))
     }
 
@@ -4579,6 +4728,37 @@ impl Ctx<'_> {
         }
         Ok(terms)
     }
+}
+
+/// Whether a filter `column IS literal` may pin `column` for the root's
+/// read policy: a number, bool or uuid cell compared as it is, so a value
+/// equal to it under `IS` stands in for it in every comparison. Not an
+/// enum, an array or JSON, an elided or author column, and not text or
+/// bytes: those are large-capable, and a large cell compares by its own
+/// rules (`cmp_large`), which a pin would bypass.
+fn pinnable(table: &Table, column: &str) -> bool {
+    let Some(col) = table.column(column) else {
+        return column == "id";
+    };
+    col.tags.is_none()
+        && crate::values::elided_as(column).is_none()
+        && crate::values::author_part(column).is_none()
+        && crate::values::author_record(column).is_none()
+        && !crate::large::large_capable(col)
+        && matches!(
+            table.column_type(column).map(unwrap_nullable_type),
+            Some(
+                ValueType::U8
+                    | ValueType::U16
+                    | ValueType::U32
+                    | ValueType::U64
+                    | ValueType::I32
+                    | ValueType::I64
+                    | ValueType::F64
+                    | ValueType::Bool
+                    | ValueType::Uuid
+            )
+        )
 }
 
 /// One order key: its SQL and its direction.
@@ -4945,6 +5125,44 @@ mod tests {
             "EXISTS (SELECT 1 FROM json_each(t.a) WHERE value = 3)",
         ] {
             assert_eq!(plain_exists(sql), None, "{sql}");
+        }
+    }
+
+    /// A creator seek has the value of the comparison it replaced on every
+    /// row, a row whose stored code is NULL included: true or false, never
+    /// NULL, so a bare `NOT` or `OR` around it selects the same rows.
+    /// (The compiler's own `NOT` is `NOT COALESCE(.., 0)`, which would hide
+    /// a NULL; the seek does not lean on that.)
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_creator_seek_reads_as_the_comparison_it_replaced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _jazz_authors (n INTEGER PRIMARY KEY, account BLOB);
+             INSERT INTO _jazz_authors VALUES (1, X'0A'), (2, X'0A'), (3, X'0B');
+             CREATE TABLE t (id INTEGER, code);
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, NULL), (5, 9);",
+        )
+        .unwrap();
+        let old = "((SELECT account FROM _jazz_authors WHERE n = t.code) IS ?1)";
+        let new = super::creator_seek("t.code", "?1");
+        // alice (two codes), bob, and an account with no code.
+        for account in [[0x0a], [0x0b], [0x0c]] {
+            for wrap in ["{}", "NOT {}", "({} OR 0)", "NOT ({} OR 0)", "({} AND 1)"] {
+                let values = |check: &str| -> Vec<(i64, Option<i64>)> {
+                    let sql = format!(
+                        "SELECT id, {} FROM t ORDER BY id",
+                        wrap.replace("{}", check)
+                    );
+                    let mut statement = conn.prepare(&sql).unwrap();
+                    statement
+                        .query_map([account.to_vec()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect()
+                };
+                assert_eq!(values(&new), values(old), "{wrap} for account {account:?}");
+            }
         }
     }
 }

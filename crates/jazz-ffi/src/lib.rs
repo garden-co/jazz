@@ -1056,6 +1056,34 @@ pub fn generate_device_key() -> Result<String> {
     core::generate_device_key().map_err(JazzError::from)
 }
 
+/// **Internal conformance hook, not API, with no API-stability promise: it
+/// may change or go without notice, and isn't in the public docs.** One
+/// text-merge conformance vector
+/// (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
+/// this library's `jazz-text`, so the platform conformance tests (Swift on
+/// the iOS simulator, Kotlin on the Android emulator) check the shipped
+/// binary rather than a test build: the result, or none past `budget`. An
+/// unknown `format` is refused; a merge-function version this build doesn't
+/// implement is `NotSupported`. Apps never need it: Core merges.
+#[uniffi::export]
+pub fn internal_text_merge_conformance_vector(
+    merge_fn: u32,
+    format: String,
+    base: String,
+    held: String,
+    sent: String,
+    budget: u64,
+) -> Result<Option<String>> {
+    let format = jazz_text::TextFormat::from_name(&format).ok_or_else(|| JazzError::Refused {
+        reason: format!("unknown text format {format:?}"),
+    })?;
+    jazz_text::merge(merge_fn, format, &base, &held, &sent, budget).map_err(|error| {
+        JazzError::NotSupported {
+            reason: error.to_string(),
+        }
+    })
+}
+
 /// What a subscription calls with its deltas.
 #[uniffi::export(with_foreign)]
 pub trait SubscriptionListener: Send + Sync {

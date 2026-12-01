@@ -161,3 +161,56 @@ fn a_client_from_bindings_reads_the_same_declarations() {
             .is_none()
     );
 }
+
+/// An encrypted text column's strategy and merge-function version survive
+/// code generation: the bindings carry the stored column's `merge` and
+/// `mergeFn` in the schema (so the same hash and merge table) and the entry's
+/// `merge`, which the client builds the sealed type from, and the code
+/// reads and writes the column as a string.
+#[cfg(feature = "e2ee-text-merge")]
+#[test]
+fn an_encrypted_text_column_round_trips_through_the_bindings() {
+    use jazz::tools::public_schema::{ColumnMergeStrategy, TextMerge};
+    let app = br#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": { "docs": {
+            "columns": { "body": { "type": "bytes", "merge": "markdown", "mergeFn": 1 } },
+            "encryption": { "space": "id", "scope": "docs", "columns": { "body": "string?" } } } } }"#;
+    let permissions = br#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "docs": { "read": "exists __e2ee_members(scopeId = table_id('docs'), identifier = this.id, accountId = session.user)" } } }"#;
+    let bound = jazz_codegen::compile_app(app).unwrap();
+    let from_bindings =
+        artifact::load_backend(bound.as_bytes(), permissions).unwrap_or_else(|e| panic!("{e}"));
+    let from_files = artifact::load(app, permissions).unwrap();
+    assert_eq!(from_bindings.current_hash(), from_files.current_hash());
+    assert_eq!(from_bindings.encryption(), from_files.encryption());
+    assert_eq!(from_bindings.bundle(), from_files.bundle());
+    assert!(
+        from_bindings
+            .current_schema()
+            .contains_key(&jazz::tools::TableName::from("__e2ee_merge_resolutions"))
+    );
+    let app_id = jazz::tools::AppId::from_name("docs-app");
+    let (_, declarations) =
+        artifact::bound_declarations(bound.as_bytes(), app_id, "test", true).unwrap();
+    assert_eq!(
+        declarations.unwrap().tables["docs"].columns["body"].merge,
+        Some(TextMerge {
+            strategy: ColumnMergeStrategy::Markdown,
+            function: 1
+        })
+    );
+    let model = jazz_codegen::App::load(app).unwrap();
+    let body = model
+        .table("docs")
+        .unwrap()
+        .columns
+        .iter()
+        .find(|column| column.name == "body")
+        .unwrap();
+    assert_eq!(body.ty.ty, jazz::tools::ColumnType::Text);
+    assert!(body.encrypted);
+    assert!(
+        model.table("__e2ee_merge_resolutions").is_none(),
+        "Jazz's own, never the app's"
+    );
+}

@@ -50,6 +50,16 @@ pub(crate) fn retry_delay(failures: u32) -> std::time::Duration {
     std::time::Duration::from_secs(1u64 << failures.clamp(1, ROTATION_ATTEMPTS - 1))
 }
 
+/// A space of the session's background pass (see
+/// [`E2eeClient::background_spaces`]).
+pub(crate) struct BackgroundSpace {
+    pub space: SpaceAddress,
+    /// This device held keys of it when the pass began.
+    pub held: bool,
+    /// A stored delivery to this account is of a version it does not hold.
+    pub newer: bool,
+}
+
 /// Which rotation to make.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rotation {
@@ -61,7 +71,9 @@ impl E2eeClient {
     /// The deliveries one transaction writes for `address`: to every member
     /// that lacks a version this device holds, at most
     /// [`DELIVERY_BATCH`], read and committed in `tx`. Also evaluates the
-    /// needs-rotation mark from the same read. How many deliveries it wrote.
+    /// needs-rotation mark from the same read. How many deliveries it
+    /// wrote, and whether the read showed this device a member of a space
+    /// with an accepted root, so that what it wrote is all it had to write.
     async fn deliver_step<'a>(
         &'a self,
         db: &Db,
@@ -69,7 +81,7 @@ impl E2eeClient {
         space: &SpaceAddress,
         previous: &mut Option<DeliveryChain<'a>>,
         resume: bool,
-    ) -> Result<usize, ClientError> {
+    ) -> Result<(usize, bool), ClientError> {
         let mut read = self
             .read_space_of(db, tx, space, SpaceReadPurpose::Deliver(previous))
             .await?;
@@ -106,7 +118,7 @@ impl E2eeClient {
             if let Some(deps) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 *deps = Default::default();
             }
-            return Ok(0);
+            return Ok((0, false));
         }
         // A member whose current generation is above 0 was reset
         // (protocol §2.11): told once per space, account and generation.
@@ -139,7 +151,7 @@ impl E2eeClient {
             if let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 *watched = deps;
             }
-            return Ok(0);
+            return Ok((0, false));
         };
         let eligible = acquisition.has_current(&chain)
             && !self.shared.keys.borrow().rotation_refused.contains(space);
@@ -235,7 +247,7 @@ impl E2eeClient {
         if let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
             *watched = deps;
         }
-        Ok(written)
+        Ok((written, true))
     }
 
     /// The rest of this device's last rotation of `space`, found again after
@@ -298,6 +310,19 @@ impl E2eeClient {
         self.deliver_pass_with(db, space, false).await
     }
 
+    /// The pass over `space`, and whether it served the space: its read
+    /// showed this device a member of a space with an accepted root, so the
+    /// members it found lacking were all delivered to. A pass that ran
+    /// before the authority accepted the space's root, or before this
+    /// device's member row, wrote nothing and served nothing.
+    pub(crate) async fn deliver_pass_served(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+    ) -> Result<(usize, bool), ClientError> {
+        self.deliver_pass_outcome(db, space, false).await
+    }
+
     /// The pass over `space`; with `resume`, it also finds the rest of this
     /// device's last rotation of it (see [`E2eeClient::resume_rotation`]).
     async fn deliver_pass_with(
@@ -306,9 +331,34 @@ impl E2eeClient {
         space: &SpaceAddress,
         resume: bool,
     ) -> Result<usize, ClientError> {
+        Ok(self.deliver_pass_outcome(db, space, resume).await?.0)
+    }
+
+    /// The pass over `space`, with whether it served the space (see
+    /// [`E2eeClient::deliver_pass_served`]).
+    async fn deliver_pass_outcome(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        resume: bool,
+    ) -> Result<(usize, bool), ClientError> {
         self.ensure_open()?;
+        #[cfg(any(test, feature = "testing"))]
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .work
+            .push(("pass", space.clone()));
         if !self.shared.keys.borrow().online {
             return Err(offline());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.fail_passes > 0 {
+                watch.fail_passes -= 1;
+                return Err(crate::StoreError::Failed("pass failed for the test".into()).into());
+            }
         }
         let mut total = 0;
         let mut previous = None;
@@ -319,12 +369,12 @@ impl E2eeClient {
             })
             .await;
             match outcome {
-                Ok(0) => return Ok(total),
-                Ok(written) => total += written,
+                Ok((0, served)) => return Ok((total, served)),
+                Ok((written, _)) => total += written,
                 Err(error) => return Err(self.forget_account_on(error)),
             }
         }
-        Ok(total)
+        Ok((total, true))
     }
 
     /// The pass over every held space when the app starts or asks to serve
@@ -354,30 +404,161 @@ impl E2eeClient {
             if watch.is_some_and(|watch| watch.covers_delivery(&space)) {
                 continue;
             }
-            let mut outcome = self.deliver_pass_with(db, &space, resume).await;
-            if resume
-                && let Ok(written) = outcome
-                && self
-                    .shared
-                    .member_watch
-                    .borrow()
-                    .pending_deliveries
-                    .contains_key(&space)
-            {
-                outcome = self
-                    .finish_rotation(db, &space)
-                    .await
-                    .map(|rest| written + rest);
-            }
-            if outcome.is_ok()
-                && self.holds_refused_key(&space)
-                && let Err(error) = self.repair_auto(db, &space).await
-            {
-                outcome = Err(error);
-            }
+            let outcome = self.pass_outside_watch(db, &space, resume).await;
             results.push((db_address(&space), outcome));
         }
         Ok(results)
+    }
+
+    /// One space's pass outside the watch: with `resume`, also the rest of
+    /// this device's last rotation of it; then the repair of rows written
+    /// under a refused creation's key.
+    async fn pass_outside_watch(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        resume: bool,
+    ) -> Result<usize, ClientError> {
+        let mut outcome = self.deliver_pass_with(db, space, resume).await;
+        if resume
+            && let Ok(written) = outcome
+            && self
+                .shared
+                .member_watch
+                .borrow()
+                .pending_deliveries
+                .contains_key(space)
+        {
+            outcome = self
+                .finish_rotation(db, space)
+                .await
+                .map(|rest| written + rest);
+        }
+        if outcome.is_ok()
+            && self.holds_refused_key(space)
+            && let Err(error) = self.repair_auto(db, space).await
+        {
+            outcome = Err(error);
+        }
+        outcome
+    }
+
+    /// The spaces of the session's background pass (protocol §3.4): every
+    /// held space and every space a delivery to this account names, in the
+    /// local store or in `opening` (the rows the watch of these deliveries
+    /// opened with), each with whether one of those deliveries is of a
+    /// version this device does not hold. Read from the local store only,
+    /// and the held keys looked up once.
+    pub(crate) async fn background_spaces(
+        &self,
+        db: &Db,
+        opening: &[jazz::db::CurrentRow],
+    ) -> Result<Vec<BackgroundSpace>, ClientError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.fail_background_lists > 0 {
+                watch.fail_background_lists -= 1;
+                return Err(crate::StoreError::Failed("listing failed for the test".into()).into());
+            }
+        }
+        let account = crate::account::rows::account_id_cell(&self.shared.account_id)?;
+        let query = jazz::query::Query::from(crate::account::rows::SPACE_DELIVERIES).filter(
+            jazz::query::eq(
+                jazz::query::col("recipientAccountId"),
+                jazz::query::lit(account),
+            ),
+        );
+        let stored = db
+            .all(
+                &db.prepare_query(&query)?,
+                jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+            )
+            .await?;
+        let mut spaces: std::collections::BTreeMap<SpaceAddress, BTreeSet<String>> =
+            Default::default();
+        {
+            let keys = self.shared.keys.borrow();
+            for root in keys.held.spaces() {
+                let epochs = spaces.entry(root.address().clone()).or_default();
+                for (depth, _) in root.held() {
+                    epochs.extend(root.epoch_at(depth).map(str::to_owned));
+                }
+            }
+        }
+        let held: BTreeSet<SpaceAddress> = spaces.keys().cloned().collect();
+        let mut newer = BTreeSet::new();
+        for row in stored.iter().chain(opening) {
+            let (Some(space), Some(jazz::records::Value::Uuid(epoch))) =
+                (crate::state::row_space(row), row.cell("keyEpochId"))
+            else {
+                continue;
+            };
+            let Ok(space) = SpaceAddress::new(&space.scope_id, &space.identifier) else {
+                continue;
+            };
+            if !spaces
+                .get(&space)
+                .is_some_and(|epochs| epochs.contains(&epoch.to_string()))
+            {
+                newer.insert(space.clone());
+            }
+            spaces.entry(space).or_default();
+        }
+        Ok(spaces
+            .into_keys()
+            .filter(|space| held.contains(space) || newer.contains(space))
+            .map(|space| BackgroundSpace {
+                held: held.contains(&space),
+                newer: newer.contains(&space),
+                space,
+            })
+            .collect())
+    }
+
+    /// One step of the session's background pass: acquires the space when
+    /// a stored delivery is of a version this device does not hold, then
+    /// runs its pass, with the rest of this device's last rotation of it,
+    /// if it holds keys of it. A failed acquisition does not stop the pass
+    /// with the keys already held; the first error is returned.
+    pub(crate) async fn background_step(
+        &self,
+        db: &Db,
+        step: &BackgroundSpace,
+    ) -> Result<usize, ClientError> {
+        let space = &step.space;
+        #[cfg(any(test, feature = "testing"))]
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .work
+            .push(("background", space.clone()));
+        #[cfg(any(test, feature = "testing"))]
+        if self.shared.member_watch.borrow().hold_background
+            || self
+                .shared
+                .member_watch
+                .borrow()
+                .hold_background_space
+                .as_ref()
+                == Some(space)
+        {
+            std::future::pending::<()>().await;
+        }
+        let mut held = step.held;
+        let mut acquired = Ok(());
+        if step.newer {
+            match self.acquire_full(db, space).await {
+                Ok(done) => held |= done.state == super::SpaceKeyState::Held,
+                Err(error) => acquired = Err(error),
+            }
+        }
+        let passed = if held {
+            self.pass_outside_watch(db, space, true).await
+        } else {
+            Ok(0)
+        };
+        acquired.and(passed)
     }
 
     /// After a device removal this device made: the pass over every space
@@ -615,6 +796,47 @@ impl E2eeClient {
         }
     }
 
+    /// Counts a failed or premature pass over `space`, a space whose
+    /// members this client changed (protocol §3.4). Online it is one more
+    /// in a row; the next pass waits [`retry_delay`], and the
+    /// [`ROTATION_ATTEMPTS`]th leaves the space to the next pass that runs
+    /// anyway (a reconnect, the next session, the app's call). Offline it
+    /// is not counted, and waits as long as a first failure. Nothing
+    /// pending: nothing to count.
+    pub(crate) fn member_pass_failed(&self, space: &SpaceAddress) {
+        let online = self.shared.keys.borrow().online;
+        let now = self.shared.now();
+        let mut watch = self.shared.member_watch.borrow_mut();
+        let Some(pending) = watch.member_passes.get_mut(space) else {
+            return;
+        };
+        if online {
+            pending.failures += 1;
+        }
+        if pending.failures >= ROTATION_ATTEMPTS {
+            watch.member_passes.remove(space);
+        } else {
+            pending.retry_at = Some(now + retry_delay(pending.failures));
+        }
+    }
+
+    /// The spaces whose members this client changed with a pass due now:
+    /// none offline, where a pass cannot run.
+    pub(crate) fn due_member_passes(&self) -> BTreeSet<SpaceAddress> {
+        if !self.shared.keys.borrow().online {
+            return BTreeSet::new();
+        }
+        let now = self.shared.now();
+        self.shared
+            .member_watch
+            .borrow()
+            .member_passes
+            .iter()
+            .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
+            .map(|(space, _)| space.clone())
+            .collect()
+    }
+
     /// Tells the app `delivery-failed` for `space`, at most once per round:
     /// a sync of the watched spaces and the startup or reconnect sweep that
     /// follows it.
@@ -644,6 +866,21 @@ impl E2eeClient {
             .member_watch
             .borrow()
             .pending_deliveries
+            .values()
+            .filter_map(|pending| pending.retry_at)
+            .filter(|at| *at > now)
+            .min()
+    }
+
+    /// When the next pass over a space whose members this client changed
+    /// is due again after a failed or premature one. Only a retry time
+    /// still ahead counts, as for [`E2eeClient::next_rotation_retry`].
+    pub(crate) fn next_member_pass_retry(&self) -> Option<web_time::Instant> {
+        let now = self.shared.now();
+        self.shared
+            .member_watch
+            .borrow()
+            .member_passes
             .values()
             .filter_map(|pending| pending.retry_at)
             .filter(|at| *at > now)

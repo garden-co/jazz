@@ -124,6 +124,10 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
         .route("/schema/{hash}", get(schema_handler))
         .route("/schemas", get(schema_hashes_handler))
         .nest("/admin", admin_routes)
+        // A core's memory warning, for the backend in front of it: inside the
+        // gates, so only an admitted caller sees it. Only a core started with
+        // one sets it (`vercel()`'s), and its backend strips it.
+        .route_layer(middleware::from_fn(crate::memory_warning::add_header))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             app_shutdown_gate,
@@ -172,6 +176,69 @@ mod tests {
     use futures::{SinkExt as _, StreamExt as _};
     use jazz::ids::AuthorSubject;
     use serde_json::Value;
+
+    /// A core running low on memory tells the backend in front of it, on the
+    /// app routes that backend is admitted to, and nobody else: a caller the
+    /// core's workload gate refuses (as a `vercel()` core refuses everyone but
+    /// its functions) never sees the warning.
+    ///
+    /// ```
+    /// backend ──credential──► core ──204 + x-jazz-memory-warning──► backend
+    /// mallory ──no token────► gate ──401, no warning──────────────► mallory
+    /// ```
+    #[tokio::test]
+    async fn only_admitted_callers_see_the_memory_warning() {
+        use crate::memory_warning::{MEMORY_WARNING_HEADER, set_current};
+        let admit = |path: String, secret: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(path);
+            if let Some(secret) = secret {
+                request = request.header("X-Jazz-Backend-Secret", secret);
+            }
+            request.body(body::Body::empty()).unwrap()
+        };
+        let backend = super::create_router(make_sync_test_state("memory-warning-secret").await);
+        let app = AppId::from_name("memory-warning-workload");
+        let gated = super::create_router(
+            ServerBuilder::new(app)
+                .with_auth_config(AuthConfig {
+                    trusted_workload: Some(crate::middleware::workload::TrustedWorkload {
+                        issuer: "https://oidc.example".to_owned(),
+                        audience: "aud".to_owned(),
+                        subject: "sub".to_owned(),
+                    }),
+                    ..AuthConfig::default()
+                })
+                .with_storage(StorageBackend::InMemory)
+                .build()
+                .await
+                .unwrap()
+                .state,
+        );
+
+        set_current(Some("app a (core c) is running low on memory".into()));
+        let admitted = backend
+            .oneshot(admit(
+                test_app_route("/backend/admit"),
+                Some("memory-warning-secret"),
+            ))
+            .await
+            .unwrap();
+        let refused = gated
+            .oneshot(admit(format!("/apps/{app}/backend/admit"), None))
+            .await
+            .unwrap();
+        set_current(None);
+
+        assert_eq!(admitted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            admitted.headers().get(MEMORY_WARNING_HEADER).unwrap(),
+            "app a (core c) is running low on memory"
+        );
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert!(refused.headers().get(MEMORY_WARNING_HEADER).is_none());
+    }
 
     #[tokio::test]
     async fn backend_admission_requires_exact_service_secret_and_application() {

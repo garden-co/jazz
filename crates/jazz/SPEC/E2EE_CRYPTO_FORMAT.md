@@ -123,9 +123,38 @@ and `{"element":<column type>,"type":"Array"}`. Strings are written as
 ECMAScript `JSON.stringify` writes them. A JSON schema keeps its values,
 objects with sorted keys and integers in decimal; a schema with any other
 number cannot be encrypted. Other column types cannot be encrypted.
+An encrypted text column ([protocol](E2EE_PROTOCOL.md) §1.5, §5.7) adds
+its merge strategy and merge-function version as a `merge` key, which no
+other column has, so every other cell type is unchanged:
+`{"column_type":<column type>,"merge":{"function":<MERGE_FN>,"strategy":"<strategy>"},"nullable":<true|false>}`,
+where `<strategy>` is `text`, `markdown` or `html` and `<MERGE_FN>` is the
+unsigned decimal version. A cell sealed under one strategy or version
+therefore does not open under another. Its byte fixtures are pinned when
+encrypted text columns are built.
 Fixtures: `{"column_type":{"type":"Text"},"nullable":false}` and
 `{"column_type":{"element":{"type":"Enum","variants":["x"]},"type":"Array"},"nullable":false}`,
 asserted by the `jazz-e2ee-client` tests.
+
+### Merge-input refs, version 1
+
+A text merge's inputs ([protocol](E2EE_PROTOCOL.md) §5.7) are named by
+refs, stored in the mark row's `base`, `held` and `sent` columns of
+`__e2ee_merge_resolutions` (protocol §1.3). Encoding
+`jazz-e2ee-merge-ref-v1`, integers unsigned big-endian:
+
+| Field      | Encoding                                         |
+| ---------- | ------------------------------------------------ |
+| Kind       | One byte: `01` for `Sent`, `02` for `Effective`  |
+| Branch key | Four-byte byte length, then the branch key bytes |
+| Seq        | Eight bytes                                      |
+
+Any other kind byte, or trailing bytes, makes the ref malformed.
+
+The inputs digest is the first 16 bytes of
+`SHA-256(4a 45 32 4d 01 ‖ base ‖ held ‖ sent)`: the prefix `JE2M`, version
+1, then the three refs in that order, each in the encoding above. Byte
+fixtures for refs and digests are pinned when encrypted text columns are
+built.
 
 ## Built-in key wrapping, version 1
 
