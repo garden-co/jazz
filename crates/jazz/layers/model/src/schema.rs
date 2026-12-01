@@ -1658,7 +1658,11 @@ const SCHEMA_ID_DOMAIN_LATEST_ONLY: &str = "jazz-schema-latest-only-tables";
 /// version (SPEC 4 §4.3): a `u64` count and, per such column in (table,
 /// column) order, the length-prefixed table and column names and the
 /// version as a `u64`, then the encoding the schema would have without
-/// them. Every schema whose columns name none keeps its id.
+/// them. Every schema whose columns name none (or name version 1, kept as
+/// none) keeps its id, so the section is backward compatible: no stored
+/// schema changes id, and only a schema that pins another version, which
+/// no earlier Jazz could express, is addressed through it. Pinned by
+/// `merge_fn_versions_change_hashes_only_when_pinned`.
 const SCHEMA_ID_DOMAIN_MERGE_FNS: &str = "jazz-schema-merge-fn-versions";
 
 fn canonical_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {

@@ -614,7 +614,7 @@ mod gate_on {
         )
         .expect_err("not Jazz's definition");
         assert!(
-            format!("{error:?}").contains("not the definition"),
+            format!("{error:?}").contains("not a definition"),
             "{error:?}"
         );
     }
