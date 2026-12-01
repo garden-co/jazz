@@ -26,7 +26,9 @@
 //! # Determinism
 //!
 //! Every platform runs this one implementation (natively, in WASM, through
-//! `jazz-ffi`), and a version's result is a function of its inputs alone:
+//! `jazz-ffi`), and a version's result is a function of its inputs alone.
+//! On the merge path ([`merge`] and what it calls; anchors and ranges, which
+//! score with `f64`, are not on it):
 //!
 //! - Unicode and word tables are this crate's own, never the toolchain's
 //!   (`char::is_whitespace`, `is_alphabetic` and the like change with Rust's

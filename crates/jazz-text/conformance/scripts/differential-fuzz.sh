@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Native-versus-WASM differential fuzz of the jazz-text merge.
 #
-#   differential-fuzz.sh [SECONDS] [SEED]
+#   differential-fuzz.sh [SECONDS] [SEED] [BATCHES]
 #
 # Builds text-merge-fuzz natively and for wasm32-wasip1 (run under Node's
 # WASI), then runs batches of random edit scripts through both with the same
-# seeds until SECONDS have passed, diffing the per-case digests. A difference
+# seeds until SECONDS have passed (or, given BATCHES, exactly that many
+# batches, so a rerun covers the same cases), diffing the per-case digests. A difference
 # prints the seed and case index; replay it with
 #   text-merge-fuzz SEED CASES MAX_TOKENS MAX_EDITS --show INDEX
 # on each side. Also checks the frozen corpus on the WASM build.
 set -euo pipefail
 seconds="${1:-60}"
 seed="${2:-$(date +%s)}"
+max_batches="${3:-}"
 root="$(cd "$(dirname "$0")/../../../.." && pwd)"
 cd "$root"
 cargo build --release -p jazz-text-conformance --bins
@@ -25,9 +27,14 @@ work="$(mktemp -d)"
 deadline=$((SECONDS + seconds))
 batches=0
 cases=0
+batch_seed="$seed"
+shape=()
+# A crash or trap on either side (a WASM stack overflow, a panic) says what
+# to replay.
+trap 'echo "FAILED: seed $batch_seed, shape ${shape[*]:-}, after $batches batches (base seed $seed)"' ERR
 # Shapes: many small values, and fewer long, heavily edited ones.
 shapes=("2000 40 6" "300 600 30" "20 4000 120")
-while ((SECONDS < deadline)); do
+while ((SECONDS < deadline)) && [[ -z "$max_batches" || $batches -lt $max_batches ]]; do
   shape=(${shapes[$((batches % ${#shapes[@]}))]})
   batch_seed=$((seed + batches))
   "$native" "$batch_seed" "${shape[@]}" >"$work/native.txt"

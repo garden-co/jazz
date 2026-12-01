@@ -7,6 +7,15 @@
 //! `MERGE_FN` with its own corpus, not a regenerated one.
 
 use jazz_text::{MERGE_FN, SUPPORTED_MERGE_FNS};
+use sha2::{Digest, Sha256};
+
+/// Each version's committed corpus, by SHA-256. Written once, when the
+/// version's corpus is introduced, and never changed: a merge change plus a
+/// regenerated corpus fails here, not only in review of the fixture diff.
+const FROZEN: &[(u32, &str)] = &[(
+    1,
+    "825f265266f58c4029421869d569edcaa9a25304c47df2a64a189d2113264e74",
+)];
 use jazz_text_conformance::{CORPUS_FORMAT, Corpus, check, corpus_path, generate, to_json};
 
 fn read(version: u32) -> (String, Corpus) {
@@ -24,7 +33,19 @@ fn read(version: u32) -> (String, Corpus) {
 #[test]
 fn every_supported_version_reproduces_its_corpus() {
     for &version in SUPPORTED_MERGE_FNS {
-        let (_, corpus) = read(version);
+        let (text, corpus) = read(version);
+        let pinned = FROZEN
+            .iter()
+            .find(|(frozen, _)| *frozen == version)
+            .unwrap_or_else(|| panic!("merge_fn {version} has no pinned corpus hash"));
+        let digest: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            digest, pinned.1,
+            "text_merge_vectors_v{version}.json changed: a version's corpus is frozen"
+        );
         assert_eq!(corpus.format, CORPUS_FORMAT);
         assert_eq!(corpus.merge_fn, version);
         let failures = check(&corpus);

@@ -1,0 +1,86 @@
+name: Text merge determinism
+
+# The jazz-text merge must give the same bytes on every platform
+# (crates/jazz-text/src/lib.rs, "Determinism"; E2EE §5.7). On every PR and
+# merge group that touches the merge: the frozen conformance corpus natively
+# on Linux, macOS and Windows, and two minutes of native-versus-WASM
+# differential fuzz. nightly-tests.yml fuzzes for an hour.
+
+on:
+  pull_request:
+    paths: &paths
+      - "crates/jazz-text/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/text-merge-determinism.yml"
+  push:
+    branches: ["merge-group/**"]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}
+
+jobs:
+  corpus-linux:
+    name: Corpus (Linux) and differential fuzz
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: "false"
+          setup-node: "false"
+          rust-targets: wasm32-wasip1
+      - name: Run jazz-text and its conformance corpus
+        run: cargo test --release -p jazz-text -p jazz-text-conformance
+      - name: Check the corpus is frozen
+        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen
+      - name: Differential fuzz, native against WASM (2 minutes)
+        run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 120 "${GITHUB_RUN_ID}"
+
+  corpus-macos:
+    name: Corpus (macOS)
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: "false"
+          setup-node: "false"
+      - name: Run jazz-text and its conformance corpus
+        run: cargo test --release -p jazz-text -p jazz-text-conformance
+      - name: Check the corpus is frozen
+        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen
+
+  corpus-windows:
+    name: Corpus (Windows)
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: "false"
+          setup-node: "false"
+      - name: Run jazz-text and its conformance corpus
+        run: cargo test --release -p jazz-text -p jazz-text-conformance
+      - name: Check the corpus is frozen
+        run: cargo run --release -p jazz-text-conformance --bin text-merge-corpus -- frozen

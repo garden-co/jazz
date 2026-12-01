@@ -1,7 +1,8 @@
 //! `text-merge-corpus generate|check|frozen [PATH]`
 //!
-//! - `generate` writes this build's corpus for `MERGE_FN` (only when
-//!   introducing a version: a version's corpus is frozen once committed);
+//! - `generate` writes this build's corpus for `MERGE_FN`, only when that
+//!   version has none yet: a version's corpus is frozen once committed, and
+//!   a change to its results is a new `MERGE_FN`, never a regenerated file;
 //! - `check` runs every vector of the file on this build (native, or
 //!   `wasm32-wasip1` under a WASI runtime) and fails on any difference;
 //! - `frozen` also requires the file to be exactly what the generator
@@ -19,6 +20,13 @@ fn main() -> ExitCode {
     let path = args.get(1).cloned().unwrap_or(default_path);
     match args.first().map(String::as_str) {
         Some("generate") => {
+            if std::path::Path::new(&path).exists() {
+                eprintln!(
+                    "{path} exists: a merge-function version's corpus is frozen. A change \
+                     that alters its results is a new MERGE_FN, with a new corpus beside it."
+                );
+                return ExitCode::FAILURE;
+            }
             let corpus = generate();
             std::fs::write(&path, to_json(&corpus)).expect("write corpus");
             println!("wrote {} vectors to {path}", corpus.vectors.len());
