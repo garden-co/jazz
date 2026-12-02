@@ -317,6 +317,10 @@ mod plan {
             self.0.stop();
             DEVICE.with(|device| device.borrow_mut().take());
         }
+
+        fn waiting_reader(&self) -> Option<Rc<dyn jazz::db::WaitingReader>> {
+            Some(self.0.waiting_reader())
+        }
     }
 
     /// The loop holds the runtime, so a client that is dropped (an open that

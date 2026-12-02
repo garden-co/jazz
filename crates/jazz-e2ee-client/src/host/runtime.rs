@@ -609,6 +609,15 @@ impl Encryption {
     /// but cannot drain (its queue is full, its link is stuck) would
     /// otherwise make every drive ask again at once and spin the host. A new
     /// ask follows only once what waited has gone (a tick sent it).
+    /// What the binding entry points run reads that wait for the server
+    /// through ([`E2eeClient::waiting_reader`]): this runtime's client, on
+    /// its database, asking the host for ticks as it does.
+    pub fn waiting_reader(&self) -> Rc<dyn jazz::db::WaitingReader> {
+        let wake = Rc::clone(&self.wake);
+        self.client
+            .waiting_reader(&self.db, Some(Rc::new(move || wake())))
+    }
+
     pub fn wake_if_owed(&self) {
         let batch = self.db.pending_upstream_send_batch();
         if self.woken_batch.replace(batch) != batch && batch.is_some() {

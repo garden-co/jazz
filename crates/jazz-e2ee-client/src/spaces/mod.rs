@@ -1237,6 +1237,29 @@ impl E2eeClient {
         self.settle_missing(db, missing).await
     }
 
+    /// For a read that waits for the server (`crate::waiting`): acquires
+    /// the keys of the rows it left out, given as the entries its run
+    /// queued (taken off the queue), and settles them with their reports,
+    /// as [`E2eeClient::settle_reads`] would. Whether a key may have
+    /// arrived, so the read is worth running once more. Offline, or once
+    /// closed, nothing is fetched and the entries go back to the queue for
+    /// the runtime to report. The read drops this when its deadline
+    /// passes: the entries not yet settled go back to the queue then too.
+    pub(crate) async fn establish_keys(&self, db: &Db, entries: Vec<Missing>) -> bool {
+        let mut requeue = Requeue {
+            shared: &self.shared,
+            entries: entries.clone(),
+        };
+        if entries.is_empty() || self.ensure_open().is_err() || !self.shared.keys.borrow().online {
+            return false;
+        }
+        // A failure keeps the failed space's entries for the next settle
+        // and starts its back-off; another space may have settled.
+        let held = self.settle_missing(db, entries).await.unwrap_or(true);
+        requeue.entries.clear();
+        held
+    }
+
     /// Tells the listeners of each of `entries` whose version this device
     /// still does not hold: a read left its row out, and the fetch of the
     /// key finished or failed (or none can run) without it. While the
@@ -1592,5 +1615,27 @@ impl Drop for WritePreparation<'_> {
             .borrow_mut()
             .rotation_tried
             .retain(|(call, _)| *call != Some(id));
+    }
+}
+
+/// The entries a dropped [`E2eeClient::establish_keys`] took and had not
+/// settled: queued again, but for the versions held since.
+struct Requeue<'a> {
+    shared: &'a Shared,
+    entries: Vec<Missing>,
+}
+
+impl Drop for Requeue<'_> {
+    fn drop(&mut self) {
+        let unsettled: Vec<Missing> = {
+            let keys = self.shared.keys.borrow();
+            self.entries
+                .drain(..)
+                .filter(|entry| !keys.held.holds(&entry.space, &entry.epoch_id))
+                .collect()
+        };
+        for entry in unsettled {
+            self.shared.missing(entry);
+        }
     }
 }
