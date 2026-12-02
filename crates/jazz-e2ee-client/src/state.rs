@@ -140,7 +140,9 @@ pub enum Report {
     /// The runtime could not deliver keys to members of the space: the
     /// rest of a rotation (once per attempt), a pass after the space's
     /// members or keys changed, or the startup or reconnect pass over held
-    /// spaces. At most once per space per round of these.
+    /// spaces, or the app's explicit pass (`keysDeliver`). At most once per
+    /// space per round of these. `reason` is `"<code>: <message>"`, as an
+    /// explicit pass answers it (see `ClientError::describe`).
     DeliveryFailed {
         space: DbSpaceAddress,
         reason: String,
