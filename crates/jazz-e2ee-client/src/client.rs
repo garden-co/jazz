@@ -20,7 +20,7 @@ use jazz_e2ee::protocol::content::local::{
     StoredApproval, StoredDevice, decode_device_document,
 };
 use jazz_e2ee::protocol::content::store::{
-    HeldKeyRecord, Rejected, RejectedRecord, SealedKeys, StoreOwner,
+    HeldKeyRecord, Rejected, RejectedRecord, Rejection, SealedKeys, StoreOwner,
 };
 use jazz_e2ee::protocol::derive;
 use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
@@ -104,6 +104,11 @@ struct ChainDocumentState {
     /// The verified prefix the record holds, once checked; `None` when it
     /// failed its checks or there is none.
     prefix: Option<VerifiedPrefix>,
+    /// A record this device signed that is deeper than this runtime's held
+    /// lineage: another runtime of the device recorded more. It is checked
+    /// again when the lineage may have reached it, and never replaced by a
+    /// shallower record.
+    deeper: Option<HeldChainRecord>,
 }
 
 #[derive(Default)]
@@ -491,6 +496,7 @@ impl E2eeClient {
                 revision: Some(stored.revision),
                 unchecked,
                 prefix: None,
+                deeper: None,
             },
         );
     }
@@ -519,7 +525,7 @@ impl E2eeClient {
             let Some(state) = documents.chains.get_mut(&root_id) else {
                 continue;
             };
-            if let Some(record) = state.unchecked.take() {
+            if let Some(record) = state.unchecked.take().or_else(|| state.deeper.take()) {
                 let checked = {
                     let keys = self.shared.keys.borrow();
                     let space = keys
@@ -535,6 +541,9 @@ impl E2eeClient {
                 };
                 match checked {
                     Ok(prefix) => state.prefix = Some(prefix),
+                    // Signed by this device, but deeper than this runtime's
+                    // lineage: kept for when the lineage reaches it.
+                    Err(Rejection::Depth) => state.deeper = Some(record),
                     Err(reason) => {
                         self.skipped(&format!("{CHAIN_PREFIX}{root_id}"), format!("{reason:?}"))
                     }
@@ -551,7 +560,9 @@ impl E2eeClient {
     /// lineage of its root that the chain shows (§6.2), signed by the
     /// device. Written only when deeper than the record kept, so an
     /// acquisition that verified nothing new writes nothing. A save that
-    /// meets another writer's reads that record and keeps the deeper.
+    /// meets another writer's reads that record and keeps the deeper. A
+    /// record deeper than this runtime's held lineage, which it cannot
+    /// check yet, is never replaced: a record never goes back.
     pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
         let root_id = chain.root().row.id.clone();
         let depth = {
@@ -584,6 +595,29 @@ impl E2eeClient {
                 return Ok(());
             }
             let state = documents.chains.entry(root_id.clone()).or_default();
+            if let Some(record) = state.deeper.take() {
+                let checked = {
+                    let keys = self.shared.keys.borrow();
+                    let Some(space) = keys.held.space(&root_id) else {
+                        return Ok(());
+                    };
+                    let device = self.shared.device()?;
+                    Self::owner_of(&self.shared, &device).load_held_chain(
+                        &record,
+                        space.root(),
+                        space.successors(),
+                    )?
+                };
+                match checked {
+                    Ok(theirs) => state.prefix = Some(theirs),
+                    // Deeper than the lineage, so deeper than `depth`.
+                    Err(Rejection::Depth) => {
+                        state.deeper = Some(record);
+                        return Ok(());
+                    }
+                    Err(_) => {}
+                }
+            }
             if state
                 .prefix
                 .as_ref()
@@ -625,7 +659,8 @@ impl E2eeClient {
                 }
                 Ok(None) => {
                     // Another writer saved a record of this root: check it,
-                    // and keep it if it is as deep.
+                    // and keep it if it is as deep, or if it is deeper than
+                    // this runtime's lineage.
                     documents.chains.remove(&root_id);
                     match self.store.load(&self.scope, &name).await? {
                         Some(stored) => {
@@ -636,17 +671,7 @@ impl E2eeClient {
                         }
                     }
                     let state = documents.chains.get_mut(&root_id).expect("just inserted");
-                    if let Some(record) = state.unchecked.take() {
-                        let keys = self.shared.keys.borrow();
-                        if let Some(space) = keys.held.space(&root_id) {
-                            let device = self.shared.device()?;
-                            if let Ok(theirs) = Self::owner_of(&self.shared, &device)
-                                .load_held_chain(&record, space.root(), space.successors())?
-                            {
-                                state.prefix = Some(theirs);
-                            }
-                        }
-                    }
+                    state.deeper = state.unchecked.take();
                 }
                 Err(StoreError::Wiped) => return Err(self.close()),
                 Err(error) => return Err(error.into()),

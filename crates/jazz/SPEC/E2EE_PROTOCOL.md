@@ -3709,7 +3709,11 @@ its signature verifies, the held lineage has root `rootId` and its first
 one per version, none after `through`. A longer held lineage is fine: a
 runtime that does not write the record may have extended it. A record that
 fails is skipped and reported, and the next acquisition replays the chain
-in full and writes a new one. A record of another format is refused and
+in full and writes a new one. One exception: a record that passes binding,
+signature and root but is deeper than this runtime's held lineage was
+written by another runtime of the device that verified more. It is not
+reported, is checked again once the lineage may reach it, and is never
+replaced by a shallower record: a device's record never goes back. A record of another format is refused and
 never overwritten (§6.1). A byte fixture pins the encoding
 (`content/local.rs`, `content/fixtures/held-chain-v1.json`). The
 held-key document is unchanged, and a runtime that loads only held-key

@@ -928,3 +928,109 @@ fn an_acquisition_that_moves_only_the_prefix_writes_only_the_record() {
         assert_eq!(counts(&again).resumed, 1);
     });
 }
+
+/// The depth of the held-chain record in `device`'s store.
+fn recorded_depth(device: &Device) -> u64 {
+    let (_, _, bytes) = device.record();
+    HeldChainRecord::decode(&bytes).unwrap().depth
+}
+
+/// Contract: a runtime never replaces a deeper held-chain record with a
+/// shallower one. Two runtimes of bob's device share one store. The first
+/// has verified version 1 and is shown only that far. Between its `keep`
+/// and its record save, the second records version 2. The first runtime's
+/// shorter lineage cannot check that record, so it leaves it, on this
+/// acquisition and the next. Once its lineage reaches version 2, it adopts
+/// the record and resumes from it.
+///
+/// ```text
+/// store: record 0 ◄── bob (lineage 0, shown R ── s1): keep lineage 1
+///                 ◄── other runtime saves record 2 (before bob's save)
+///        bob's record save conflicts ──► record stays 2, twice
+/// bob, shown the whole chain ──► adopts record 2 ──► resumes from it
+/// ```
+#[test]
+fn a_runtime_with_a_shorter_lineage_never_replaces_a_deeper_record() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        let (scope, name, _) = bob.record();
+
+        // Another runtime of bob's device records version 2 in a copy.
+        let copy = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+            copy.overwrite(&scope, &doc, stored.bytes);
+        }
+        let other = Device::open(&server, bob.who, copy, 3);
+        assert_eq!(other.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, deeper) = other.record();
+        assert_eq!(HeldChainRecord::decode(&deeper).unwrap().depth, 2);
+
+        // Bob's next record save first meets that record.
+        let racing = Rc::new(std::cell::Cell::new(false));
+        let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
+            let (store, racing, name) = (bob.store.clone(), racing.clone(), name.clone());
+            move |scope, doc, _, _| {
+                let (store, deeper) = (store.clone(), deeper.clone());
+                let race = doc == name && !racing.replace(true);
+                Box::pin(async move {
+                    if race {
+                        let incarnation = store.open_scope(scope).await.unwrap();
+                        let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
+                        store
+                            .save(scope, incarnation, doc, &deeper, current)
+                            .await
+                            .unwrap();
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
+        let (db, link) = session(&client, &server, bob.who, &settings, 4, None);
+        let stale = Device {
+            who: bob.who,
+            client,
+            db,
+            store: bob.store.clone(),
+            _link: link,
+        };
+        stale.activate(&server);
+        assert_eq!(stale.held_depths(space), [0]);
+
+        let tip = alice.client.with_held(|held| {
+            held.roots_of(&address(&alice.db, space))[0].successors()[1]
+                .id
+                .clone()
+        });
+        let to_version_1: Rc<View> = Rc::new(move |_, successors| {
+            successors.retain(|row| row.row.id != tip);
+        });
+        stale.client.set_server_view_for_test(Some(to_version_1));
+        for attempt in 0..2 {
+            assert_eq!(
+                stale.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "attempt {attempt}"
+            );
+            assert_eq!(stale.held_depths(space), [0, 1], "attempt {attempt}");
+            assert_eq!(recorded_depth(&stale), 2, "attempt {attempt}");
+        }
+        assert!(racing.get());
+
+        stale.client.set_server_view_for_test(None);
+        counts(&stale);
+        assert_eq!(stale.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(stale.held_depths(space), [0, 1, 2]);
+        assert_eq!(recorded_depth(&stale), 2);
+        assert_eq!(counts(&stale).records_written, 0, "adopted, not rewritten");
+        assert_eq!(stale.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let resumed = counts(&stale);
+        assert_eq!((resumed.resumed, resumed.successor_rows), (1, 1));
+    });
+}
