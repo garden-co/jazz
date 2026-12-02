@@ -79,4 +79,20 @@ class EncryptionTest {
         result = """{"delivered":5,"failed":1}"""
         assertEquals(KeyDeliveryResult(delivered = 5, failed = 1), encryption.keysDeliver())
     }
+
+    @Test
+    fun delivery_names_each_failed_space_and_its_reason() = runTest {
+        val native = object : Native by FakeNative() {
+            override fun encryptionCall(op: String, argsJson: String): String =
+                """{"delivered":2,"failed":1,"failures":[{"space":{"scopeId":"s","id":"p"},"reason":"database: refused"}]}"""
+        }
+        assertEquals(
+            KeyDeliveryResult(
+                delivered = 2,
+                failed = 1,
+                failures = listOf(DeliveryFailure(DeliverySpace(scopeId = "s", id = "p"), "database: refused")),
+            ),
+            Encryption(native) { it() }.keysDeliver(),
+        )
+    }
 }

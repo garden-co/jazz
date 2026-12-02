@@ -1,14 +1,55 @@
 ---
 title: Rivet
-description: Run your app's Jazz core in a Rivet actor.
+description: Run your app's Jazz core in a Rivet actor, on Rivet Cloud or your own infrastructure.
 ---
 
-In order to run Jazz on Rivet, you run the Jazz core and the Jazz backend as separate processes. The core is a standalone Rust application provided by the `jazz-rivet` crate. All of Jazz's data lives inside a Rivet actor's embedded SQLite database (except for large values, that can be stored in blob storage). The Jazz backend authenticates users and publishes the app and permissions to the actor. Clients connect to the backend's usual `/jazz` endpoint.
+[Rivet](https://rivet.dev) runs stateful actors: long-lived processes that each own their data in an
+embedded SQLite database, sleep when idle and wake on the next request. Jazz runs your app's core
+(the part of Jazz that stores and syncs its data) as one such actor. That gives you:
+
+- **One database per actor.** The core's data lives in the actor's own SQLite database, next to the
+  code that uses it. There is no separate database server to provision or connect to.
+- **Portability.** The same actor runs on Rivet Cloud or on a Rivet Engine you host yourself, and
+  locally on your machine during development.
+- **Large values where you want them.** Keep them in the actor's SQLite database, an S3-compatible
+  bucket or a Vercel Blob store.
+
+This page sets up your **main backend**: the backend that runs `createJazz`, serves sync to your
+browsers and apps, and decides who each user is. Other trusted machines reach Jazz through it as
+[backend clients](/docs/setup/backend-client).
 
 <Callout type="warn" title="Experimental">
   Jazz on Rivet is experimental. The `rivet()` store and the `jazz-rivet` runner may change in any
   release, without a deprecation period. Try it, and tell us what breaks.
 </Callout>
+
+## How it fits together
+
+You run two processes:
+
+- **The Jazz core**, `jazz-rivet`: a Rust executable that registers a `jazz` actor with Rivet. Each
+  actor hosts one Jazz core and keeps its data in the actor's SQLite database.
+- **Your TypeScript backend**: it signs users in, serves the usual `/jazz` endpoint to clients, and
+  connects to the actor with the `rivet()` store from `jazz-tools/backend`. It also publishes your
+  app's schema and permissions to the actor.
+
+Browsers and apps talk only to your backend. The two processes share a secret, `JAZZ_CORE_SECRET`,
+which authenticates the backend to the core.
+
+## Limits
+
+Know these before you choose Rivet:
+
+- **Actors stay awake while clients are connected.** Each WebSocket session keeps its actor awake
+  until it disconnects, so an app with clients that are always connected keeps its actor running.
+  Rivet's WebSocket hibernation would let it sleep, but it doesn't work for this yet
+  ([rivet-dev/rivet#5964](https://github.com/rivet-dev/rivet/issues/5964)).
+- **A killed core takes a while to come back.** An actor that sleeps, or whose core stops
+  gracefully, is back in under a second. If the core process is killed instead, Rivet takes about
+  13 to 20 seconds in our tests to notice and restart the actor, and requests wait until then. Stop
+  the core with `SIGTERM` when you can.
+- **You build the core from source.** `jazz-rivet` is installed with `cargo install`, which needs a
+  Rust toolchain. There are no prebuilt binaries yet.
 
 ## Running Jazz locally
 
@@ -27,17 +68,17 @@ version=$(node -p 'require("./node_modules/jazz-tools/package.json").version')
 cargo install --locked "jazz-rivet@$version"
 ```
 
-Set `JAZZ_CORE_SECRET` to the same secret in the Jazz core and backend environments and start the core:
+Generate a secret of at least 32 characters, for example with `openssl rand -hex 32`, and save it. Set `JAZZ_CORE_SECRET` to it in both the Jazz core and backend environments, and start the core:
 
 ```sh
-export JAZZ_CORE_SECRET='<your-shared-secret>'
+export JAZZ_CORE_SECRET='<your-saved-secret>'
 export RIVET_ENGINE_BINARY_PATH="$(node -p 'require("@rivetkit/engine-cli").getEnginePath()')"
 jazz-rivet
 ```
 
 ### Running the Jazz backend
 
-The Rust process registers the `jazz` actor in the `default` Rivet pool. The TypeScript process serves `/jazz` and connects to that actor:
+`jazz-rivet` registers the `jazz` actor in the `default` Rivet pool. Your TypeScript backend serves `/jazz` and connects to that actor:
 
 ```ts
 import { createServer } from "node:http";
@@ -70,20 +111,20 @@ Locally, `jazz-rivet` starts the Rivet engine at `http://127.0.0.1:6420`, whose 
 ```sh
 export JAZZ_RIVET_ENDPOINT=http://127.0.0.1:6420
 export RIVET_TOKEN=default
-export JAZZ_CORE_SECRET='<your-shared-secret>'
+export JAZZ_CORE_SECRET='<your-saved-secret>'
 ```
 
 `jazz.nodeHandler` serves HTTP requests at `/jazz`, and `jazz.attach(server)` handles WebSocket upgrades on the same port. If your app already has a Node HTTP server, route `/jazz` and its subpaths to `jazz.nodeHandler` and attach Jazz to that server.
 
-Opening the store gets or creates the actor in the Rivet pool. Keep its namespace and key stable across releases. A new key opens a separate database. WebSocket sessions keep the actor awake until disconnect. Its SQLite storage survives sleep.
-
-An actor that sleeps or whose core stops gracefully is back in under a second. If the core process is killed instead, Rivet takes about 13 to 20 seconds to notice and restart the actor, and requests wait until then. Stop it with `SIGTERM` when you can.
+Opening the store gets or creates the actor for `key` in the Rivet pool. Keep its namespace and key stable across releases: a new key opens a separate, empty database. The actor's SQLite database survives sleep and restarts. See [Limits](#limits) for how long the actor stays awake and how fast it comes back.
 
 Choose where the core keeps large values with the required `blobs` option.
 
 - `"sqlite"` keeps the bytes in the actor database. Use this for existing actors that already store their large values there.
 - `s3({ bucket, region })` keeps chunks in an S3-compatible bucket.
 - `vercelBlob({ storeId })` keeps chunks in a private Vercel Blob store.
+
+Import `s3` and `vercelBlob` from `jazz-tools/backend`. The core reads and writes the chunks, so give it the credentials, not the backend: set the usual environment variables in the `jazz-rivet` environment (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or another AWS credential source, for S3; `BLOB_READ_WRITE_TOKEN` for Vercel Blob). `rivet()` refuses a `credentials` option.
 
 You can move from SQLite to an external store. Switching away from an external destination is refused because existing chunks live there.
 

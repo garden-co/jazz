@@ -2600,3 +2600,89 @@ async fn advice_on_an_encrypted_write_judges_its_sealed_cells() {
     mallory.shutdown().await.unwrap();
     app.stop().await;
 }
+
+/// Whether bob's key saves take [`SLOW_KEY_SAVE`] in
+/// `a_single_waiting_read_returns_a_row_whose_key_is_still_being_saved`.
+static SLOW_SAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long one of bob's key saves takes there.
+const SLOW_KEY_SAVE: Duration = Duration::from_millis(700);
+
+/// Contract: through `JazzClient` (the path the FFI bindings and this
+/// crate take), ONE read that waits for the server, a `Remote` read or a
+/// first load that waits 5 s, returns alice's task to bob, a member whose
+/// key was delivered but not yet acquired. Bob's key saves are slow, so
+/// the runtime cannot hold the key before the read's server answer: the
+/// read itself waits for it.
+///
+/// ```text
+/// alice ──task, member row and delivery for bob──► server
+/// bob ──one waiting read──► server answers: task left out (key-pending)
+///        └─ acquire the key (saving it takes 700 ms) ──► [task]
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_waiting_read_returns_a_row_whose_key_is_still_being_saved() {
+    use bindings::NewE2eeMember;
+    use jazz_app_support::jazz::db::{FirstLoad, ReadOpts};
+    use std::sync::atomic::Ordering;
+    let app = App::start().await;
+    let alice = app.device().await;
+    ready(&alice).await;
+    let project = make_project(&alice, "plans").await;
+    let at = alice
+        .encryption()
+        .call("spaceRow", json!({ "table": "projects", "id": project }))
+        .await
+        .unwrap();
+    let id =
+        |value: &serde_json::Value| ObjectId::from_uuid(value.as_str().unwrap().parse().unwrap());
+    let (scope, identifier) = (id(&at["scopeId"]), id(&at["identifier"]));
+    add_task(&alice, &project, "for members").await.unwrap();
+    for wait in [false, true] {
+        SLOW_SAVES.store(false, Ordering::SeqCst);
+        let config = app
+            .user(DeviceKey::generate().unwrap())
+            .encryption(store_with_hook(|_, _| {
+                if SLOW_SAVES.load(Ordering::SeqCst) {
+                    let (saved, done) = futures::channel::oneshot::channel::<()>();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(SLOW_KEY_SAVE);
+                        let _ = saved.send(());
+                    });
+                    Box::pin(async move {
+                        let _ = done.await;
+                        Ok(())
+                    })
+                } else {
+                    Box::pin(async { Ok(()) })
+                }
+            }));
+        let bob = Jazz::open(client_files(), config).await.unwrap();
+        ready(&bob).await;
+        SLOW_SAVES.store(true, Ordering::SeqCst);
+        let bob_account = ObjectId::from_uuid(bob.account().unwrap().0);
+        alice
+            .durable(jazz_app_support::DurabilityTier::GlobalServer)
+            .insert(NewE2eeMember::new(scope, identifier, bob_account))
+            .await
+            .unwrap();
+        deliver(&alice).await;
+        let rows = bob
+            .with_client(move |client| async move {
+                if wait {
+                    let mut opts = ReadOpts::for_read_tier(ReadTier::LocalFirst);
+                    opts.first_load = FirstLoad::WaitForRemote { timeout_ms: 5_000 };
+                    Ok(client.query_with_opts(Query::from("tasks"), opts).await?)
+                } else {
+                    Ok(client.query(Query::from("tasks"), ReadTier::Remote).await?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one read returns the task (waits: {wait})");
+        SLOW_SAVES.store(false, Ordering::SeqCst);
+        bob.shutdown().await.unwrap();
+    }
+    alice.shutdown().await.unwrap();
+    app.stop().await;
+}

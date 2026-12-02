@@ -9,6 +9,7 @@ use super::{
 };
 use crate::ids::NodeUuid;
 use crate::query::Query;
+use crate::storage::SqlConnection;
 use crate::values::CurrentRow;
 
 /// A ledger read: rows of one cut, each with the authority position it was
@@ -61,7 +62,7 @@ pub enum TransactionFate {
     Unknown,
 }
 
-impl TxRef<'_> {
+impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     /// A ledger read of `prepared` in this serializable transaction: every
     /// row at the transaction's snapshot with its accepted position, and
     /// the snapshot as the common cut. A row not yet accepted (this store's
@@ -136,7 +137,7 @@ impl TxRef<'_> {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// A provisional read of `prepared` (protocol §0 item 6): the rows this
     /// store holds accepted, and its own pending writes, each marked which.
     /// It reads one table: joins, traversals, inheritance and relations are

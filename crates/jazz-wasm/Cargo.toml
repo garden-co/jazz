@@ -54,9 +54,7 @@ default = ["console_error_panic_hook", "transport-compression-ruzstd", "e2ee-cli
 # authority and holds no keys.
 e2ee-client = ["dep:jazz-e2ee-client", "jazz/e2ee-client"]
 bench-probes = []
-# A Durable Object's SQL (`ctx.storage.sql`) as a store
-# (`WasmDb.openDurableObject`), and the Jazz core a Durable Object hosts
-# (`DurableObjectCore`, on jazz-server's engine without its native host).
+# DurableObjectCore runs the server engine over ctx.storage.sql.
 durable-object = ["dep:jazz-server", "dep:bytes"]
 # What a backend's `createJazz` needs on this WASM build (`src/backend.rs`:
 # `serveThinTransaction`, `WasmThinRouter`, ...), for the workerd backend

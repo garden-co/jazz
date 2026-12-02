@@ -1,5 +1,6 @@
 //! Jazz values in SQLite cells, the schema as SQLite sees it, and rows.
 
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -24,16 +25,6 @@ pub(crate) fn query_error(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Query, what.to_string())
 }
 
-/// One-row queries through the connection's statement cache. jazz-db asks
-/// the same few shapes per row (a row's state, an interned author), so
-/// re-parsing each one costs more than running it.
-pub(crate) trait CachedRow {
-    async fn cached_row<T, P, F>(&self, sql: &str, params: P, f: F) -> crate::storage::SqlResult<T>
-    where
-        P: crate::storage::Params,
-        F: FnOnce(&crate::storage::Row<'_>) -> crate::storage::SqlResult<T>;
-}
-
 pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
     let error = error.into();
     // Only the large-value collation and functions interrupt a statement,
@@ -45,53 +36,10 @@ pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
     Error::new(ErrorCode::Storage, error.to_string())
 }
 
-/// Open `SAVEPOINT name`; [`end_savepoint`] closes it.
-#[cfg(feature = "sqlite")]
-pub(crate) fn begin_savepoint(conn: &Storage, name: &str) -> Result<(), Error> {
-    if conn.is_managed() {
-        return Err(not_on_managed_storage(name));
-    }
-    conn.native_conn()
-        .expect("native savepoint")
-        .execute_batch(&format!("SAVEPOINT {name}"))
-        .map_err(storage)?;
-    open_tag_undo(conn);
-    Ok(())
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub(crate) fn begin_savepoint(_conn: &Storage, name: &str) -> Result<(), Error> {
-    Err(not_on_managed_storage(name))
-}
-
-#[cfg(not(feature = "sqlite"))]
-pub(crate) fn end_savepoint(_conn: &Storage, name: &str, _keep: bool) -> Result<(), Error> {
-    Err(not_on_managed_storage(name))
-}
-
-/// The typed refusal for what managed storage (a Durable Object's SQL)
-/// cannot do: keep savepoint `name` open past the call that opened it. A
-/// transaction handle's staged writes stay open between calls; on managed
-/// storage they are refused.
-pub(crate) fn not_on_managed_storage(name: &str) -> Error {
-    Error::new(
-        ErrorCode::Query,
-        format!(
-            "keeping a transaction open between calls (savepoint `{name}`) is not supported on \
-             managed storage (Durable Objects) yet: a core there only accepts finished transactions"
-        ),
-    )
-}
-
 /// Open a tag-undo log for a scope opening on `conn` ([`close_tag_undo`]
 /// closes it).
-pub(crate) fn open_tag_undo(conn: &Storage) {
-    TAG_UNDO.with(|undo| {
-        undo.borrow_mut()
-            .entry(undo_key(conn))
-            .or_default()
-            .push(Vec::new())
-    });
+pub(crate) fn open_tag_undo(key: usize) {
+    TAG_UNDO.with(|undo| undo.borrow_mut().entry(key).or_default().push(Vec::new()));
 }
 
 thread_local! {
@@ -102,13 +50,13 @@ thread_local! {
 }
 
 /// A store's key in [`TAG_UNDO`] ([`Storage::key`]).
-fn undo_key(conn: &Storage) -> usize {
+fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
     conn.key()
 }
 
 /// Drop `conn`'s undo logs as it closes: a savepoint left open dies with
 /// it, and a later connection may get its handle's address.
-pub(crate) fn forget_tag_undo(conn: &Storage) {
+pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
     TAG_UNDO.with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
     ROLLBACKS.with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
 }
@@ -121,7 +69,7 @@ thread_local! {
 }
 
 /// How many rollbacks `conn` has seen (see [`ROLLBACKS`]).
-pub(crate) fn rollbacks(conn: &Storage) -> u64 {
+pub(crate) fn rollbacks<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> u64 {
     ROLLBACKS.with(|rollbacks| {
         rollbacks
             .borrow()
@@ -137,13 +85,16 @@ pub(crate) fn note_rollback(key: usize) {
 }
 
 /// `conn`'s key for [`note_rollback`], for a hook that cannot borrow it.
-pub(crate) fn rollback_key(conn: &Storage) -> usize {
+pub(crate) fn rollback_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
     undo_key(conn)
 }
 
 /// Stored enum column `tags` is about to change on `conn`: the innermost
 /// open savepoint logs how it was, once, to put back if it rolls back.
-pub(crate) fn tags_changing(conn: &Storage, tags: &ColumnTags) {
+pub(crate) fn tags_changing<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tags: &ColumnTags,
+) {
     TAG_UNDO.with(|undo| {
         if let Some(frame) = undo
             .borrow_mut()
@@ -160,10 +111,9 @@ pub(crate) fn tags_changing(conn: &Storage, tags: &ColumnTags) {
 /// the enclosing savepoint's (the outermost's are committed); rolled back,
 /// its columns' tags are put back. `all` closes every open log (SQLite
 /// rolled the whole transaction back).
-pub(crate) fn close_tag_undo(conn: &Storage, kept: bool, all: bool) {
+pub(crate) fn close_tag_undo(key: usize, kept: bool, all: bool) {
     TAG_UNDO.with(|undo| {
         let mut undo = undo.borrow_mut();
-        let key = undo_key(conn);
         let Some(frames) = undo.get_mut(&key) else {
             return;
         };
@@ -193,49 +143,6 @@ pub(crate) fn close_tag_undo(conn: &Storage, kept: bool, all: bool) {
             undo.remove(&key);
         }
     });
-}
-
-/// Release `SAVEPOINT name` (`keep`), or roll back everything since it. SQLite
-/// rolls a whole transaction back by itself after some errors (a full disk,
-/// an I/O error); then the savepoint is gone and there is nothing to undo.
-#[cfg(feature = "sqlite")]
-pub(crate) fn end_savepoint(conn: &Storage, name: &str, keep: bool) -> Result<(), Error> {
-    let sql = if keep {
-        format!("RELEASE {name}")
-    } else {
-        format!("ROLLBACK TO {name}; RELEASE {name}")
-    };
-    match conn
-        .native_conn()
-        .ok_or_else(|| not_on_managed_storage(name))?
-        .execute_batch(&sql)
-    {
-        Ok(()) => {
-            close_tag_undo(conn, keep, false);
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            Ok(())
-        }
-        Err(error) => {
-            // In autocommit mode SQLite already rolled everything back;
-            // otherwise the savepoint is still open (a busy RELEASE, say),
-            // and so is its log.
-            if conn.is_autocommit() {
-                close_tag_undo(conn, false, true);
-            }
-            // The `ROLLBACK TO` may have run before its `RELEASE` failed:
-            // counting one too many only drops a cache entry.
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            if !keep && conn.is_autocommit() {
-                Ok(())
-            } else {
-                Err(storage(error))
-            }
-        }
-    }
 }
 
 /// One SQLite value, as bound or read. Text holds raw bytes, which SQLite

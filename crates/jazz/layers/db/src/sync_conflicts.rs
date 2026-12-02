@@ -23,6 +23,7 @@
 //! every column.
 
 use super::*;
+use crate::storage::SqlConnection;
 
 /// What the authority's accepted history says about one accepted write of a
 /// row. Derived on demand; nothing of it is stored.
@@ -183,7 +184,7 @@ fn authored_overlap(left: Option<&[u8]>, right: Option<&[u8]>) -> bool {
 }
 
 /// Whether a bitmask authors column `code`; `None` authors every column.
-fn authors(cols: Option<&[u8]>, code: u32) -> bool {
+pub(crate) fn authors(cols: Option<&[u8]>, code: u32) -> bool {
     cols.is_none_or(|cols| {
         cols.get(code as usize / 8)
             .is_some_and(|byte| byte & (1 << (code % 8)) != 0)
@@ -217,7 +218,7 @@ fn predecessor(commit: Option<Option<Pos>>) -> Result<Pos, Error> {
 /// Which of a commit's ops write each (stored table, row), in op order.
 pub(super) type RowOps = HashMap<(String, RowUuid), Vec<usize>>;
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Where the predecessor commit `tx` of `node` landed; refused if the
     /// authority rejected it (naming why) or never received it.
     async fn predecessor_at(&self, node: [u8; 16], tx: u64) -> Result<Pos, Error> {
@@ -273,7 +274,7 @@ impl Store {
     /// The code authored-column bitmasks give stored column `name` of
     /// `table`: its position in the row table, which only ever grows by
     /// `ADD COLUMN`, so a code never moves or is reused.
-    async fn column_code(&self, table: &str, name: &str) -> Result<u32, Error> {
+    pub(crate) async fn column_code(&self, table: &str, name: &str) -> Result<u32, Error> {
         if let Some(code) = self
             .column_codes
             .borrow()
@@ -285,7 +286,7 @@ impl Store {
         let codes: HashMap<String, u32> = (async {
             let mut statement = self
                 .conn
-                .prepare_cached(&format!("PRAGMA table_info({})", quote(table)))?;
+                .prepare(&format!("PRAGMA table_info({})", quote(table)), true)?;
             {
                 statement
                     .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, u32>(0)?)))
@@ -644,7 +645,7 @@ impl Store {
         row: RowUuid,
     ) -> Result<Vec<(Vec<u8>, Pos)>, Error> {
         let sql = format!("SELECT _branch, _clock FROM {} WHERE id = ?1", quote(table));
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let versions = statement
             .query_map([row.0.as_bytes().to_vec()], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, Pos::from_t(r.get(1)?)))
@@ -675,7 +676,7 @@ impl Store {
             quote(&format!("{table}__h")),
             upstream = super::band_start(super::PENDING),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let versions = statement
             .query_map(
                 crate::storage::params![row.0.as_bytes().to_vec(), key],
@@ -773,7 +774,7 @@ impl Store {
             quote(table),
             quote(&format!("{table}__h")),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let versions: Vec<Version> = statement
             .query_map(
                 crate::storage::params![row.0.as_bytes().to_vec(), key, from as i64, to as i64],
@@ -1102,7 +1103,7 @@ impl Store {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// First-committer-wins for a serializable upload (SPEC 3 §3.7,
     /// `INV-TX-20`), checked once its writes are applied at `seq` and
     /// before they are kept: every accepted version of a row it wrote that
@@ -1269,7 +1270,7 @@ impl Store {
             quote(table),
             quote(&format!("{table}__h")),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let after: Vec<i64> = statement
             .query_map(
                 crate::storage::params![id, key, floor as i64, before as i64],
@@ -1338,7 +1339,7 @@ fn live_view_base(
     Ok(None)
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether each accepted write of `table`'s row `row` (on `branch`,
     /// `None` unbranched) maybe conflicts, and its conflict analysis, in seq
     /// order (SPEC 4 §4.6, INV-HIST-21). Derived from this store's accepted
@@ -1438,7 +1439,7 @@ impl Db {
             "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 ORDER BY _clock, _writer",
             quote(&format!("{}__h", schema_table.stored)),
         );
-        let mut statement = inner.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = inner.conn.prepare(&sql, true).map_err(storage)?;
         statement
             .query_map(
                 crate::storage::params![row.0.as_bytes().to_vec(), Vec::<u8>::new()],

@@ -39,6 +39,7 @@ export {
   EncryptionStoreRequiredError,
 } from "../encryption/index.js";
 export type {
+  DeliveryOutcome,
   Encryption,
   EncryptionReport,
   PrivateStore,

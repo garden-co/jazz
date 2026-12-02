@@ -9,7 +9,10 @@
 
 use super::*;
 use crate::large::Logical;
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
 use crate::storage::OptionalExtension;
+use crate::storage::SqlConnection;
 use jazz_types::large_values as lv;
 use serde::{Deserialize, Serialize};
 
@@ -203,6 +206,7 @@ fn utf16_byte(text: &str, at: u64) -> Option<usize> {
 #[derive(Clone)]
 pub(super) struct PreparedCell {
     query: PreparedQuery,
+    row: RowUuid,
     column: crate::values::Column,
     /// The branch view the cell is read through: the root for reads, the
     /// write's own target for a partial edit (see [`Self::for_write`]).
@@ -281,16 +285,20 @@ impl PreparedCell {
         };
         Ok(Self {
             query: prepared,
+            row,
             column: col,
             target,
         })
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Drop queues contain only this owner's uploads. SQL errors retain the
     /// receipt for the next maintenance pass; crash recovery uses lease expiry.
-    pub(super) async fn release_dropped_uploads(&self, conn: &Storage) -> Result<(), Error> {
+    pub(super) async fn release_dropped_uploads(
+        &self,
+        conn: &Storage<Driver>,
+    ) -> Result<(), Error> {
         // Removing an in-memory receipt must not outlive a SQL rollback.
         // Callback transactions can tick while suspended; defer cleanup until
         // its deletes can commit independently of that application unit.
@@ -314,7 +322,7 @@ impl Store {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Forget what the finished write's edits derived.
     pub(crate) fn clear_derived(&self) {
         self.pending_nodes.borrow_mut().clear();
@@ -384,7 +392,7 @@ impl Store {
             self.read_namespace(&cell.query).await?,
         )?;
         let value: Option<Sql> = (async {
-            let mut statement = self.conn.prepare_cached(&compiled.sql)?;
+            let mut statement = self.conn.prepare(&compiled.sql, true)?;
             {
                 statement
                     .query_row(params_from_iter(compiled.params.iter()), |r| r.get(3))
@@ -928,7 +936,7 @@ fn identity_of(identity: WriteIdentity) -> Option<AuthorSubject> {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// A byte range of a bytes or string cell. Only the chunks the range
     /// covers are read.
     pub async fn read_value_range(
@@ -1289,9 +1297,9 @@ impl Db {
     /// the encryption key and retry opening before passing the reader here.
     pub async fn feed_streaming_value_from_reader<R: std::io::Read>(
         &self,
-        mut upload: StreamingValueUpload,
+        mut upload: StreamingValueUpload<Driver>,
         mut reader: R,
-    ) -> Result<StreamingValueUpload, Error> {
+    ) -> Result<StreamingValueUpload<Driver>, Error> {
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             match reader.read(&mut buffer) {
@@ -1321,7 +1329,7 @@ impl Db {
         table: &str,
         cells: &BTreeMap<String, Value>,
         column: &str,
-    ) -> Result<StreamingValueUpload, Error> {
+    ) -> Result<StreamingValueUpload<Driver>, Error> {
         if self.inner.mutation_admission_closed.get() {
             return Err(Error::new(
                 ErrorCode::Storage,
@@ -1347,7 +1355,7 @@ impl Db {
         cells: &mut BTreeMap<String, Value>,
         column: &str,
         target: &WriteTarget,
-    ) -> Result<StreamingValueUpload, Error> {
+    ) -> Result<StreamingValueUpload<Driver>, Error> {
         self.begin_row_upload(None, mutation, table, row, cells, column, target)
             .await
     }
@@ -1362,7 +1370,7 @@ impl Db {
         cells: &mut BTreeMap<String, Value>,
         column: &str,
         target: &WriteTarget,
-    ) -> Result<StreamingValueUpload, Error> {
+    ) -> Result<StreamingValueUpload<Driver>, Error> {
         if self.inner.mutation_admission_closed.get() {
             return Err(Error::new(
                 ErrorCode::Storage,
@@ -1372,7 +1380,7 @@ impl Db {
         let mut upload = self.begin_upload(table, cells, column)?;
         if cfg!(feature = "e2ee-client") {
             let schema = self.operation_schema();
-            let mut prepare = async |inner: &Store| {
+            let mut prepare = async |inner: &Store<Driver>| {
                 inner
                     .prepare_stream(&schema, &mut upload, mutation, row, cells, target)
                     .await
@@ -1394,7 +1402,7 @@ impl Db {
         table: &str,
         cells: &BTreeMap<String, Value>,
         column: &str,
-    ) -> Result<StreamingValueUpload, Error> {
+    ) -> Result<StreamingValueUpload<Driver>, Error> {
         let col = streaming_column(self.operation_schema().table(table)?, column)?;
         if cells.contains_key(column) {
             return Err(Error::new(
@@ -1447,7 +1455,7 @@ impl Db {
     /// validation, closes the upload and releases what it stored.
     pub async fn push_streaming_value_upload(
         &self,
-        upload: &mut StreamingValueUpload,
+        upload: &mut StreamingValueUpload<Driver>,
         bytes: &[u8],
     ) -> Result<(), Error> {
         let _operation = self.write_operation().await;
@@ -1463,7 +1471,7 @@ impl Db {
     /// operation.
     async fn stage_streaming_bytes(
         &self,
-        upload: &mut StreamingValueUpload,
+        upload: &mut StreamingValueUpload<Driver>,
         bytes: &[u8],
     ) -> Result<(), Error> {
         self.check_streaming_upload(upload)?;
@@ -1512,7 +1520,7 @@ impl Db {
     /// Abandon an upload and release what it stored.
     pub async fn abort_streaming_value_upload(
         &self,
-        mut upload: StreamingValueUpload,
+        mut upload: StreamingValueUpload<Driver>,
     ) -> Result<(), Error> {
         let _operation = self.write_operation().await;
         self.check_streaming_upload(&mut upload)?;
@@ -1520,7 +1528,10 @@ impl Db {
         crate::large::end_upload(&self.inner.without_overlay().conn, &upload.id).await
     }
 
-    fn check_streaming_upload(&self, upload: &mut StreamingValueUpload) -> Result<(), Error> {
+    fn check_streaming_upload(
+        &self,
+        upload: &mut StreamingValueUpload<Driver>,
+    ) -> Result<(), Error> {
         let mismatch = || schema_error("streaming upload belongs to another database or schema");
         if !upload.owner.ptr_eq(&Rc::downgrade(&self.inner)) {
             return Err(mismatch());
@@ -1546,7 +1557,7 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_streaming_value_upload(
         &self,
-        mut upload: StreamingValueUpload,
+        mut upload: StreamingValueUpload<Driver>,
         mutation: StreamingMutationKind,
         table: &str,
         row: RowUuid,
@@ -1636,7 +1647,7 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     async fn seal_streaming_upload(
         &self,
-        upload: &mut StreamingValueUpload,
+        upload: &mut StreamingValueUpload<Driver>,
         mutation: StreamingMutationKind,
         table: &str,
         row: RowUuid,
@@ -1869,9 +1880,12 @@ fn upload_id() -> [u8; 32] {
 /// A resumable upload of one large value: the tree under construction and
 /// the lease that holds its stored nodes. Dropping a handle schedules its
 /// remaining lease for cleanup by the original owner, never by another store.
-pub struct StreamingValueUpload {
+pub struct StreamingValueUpload<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
     id: [u8; 32],
-    owner: std::rc::Weak<Store>,
+    owner: std::rc::Weak<Store<Driver>>,
     schema: SchemaViewId,
     schema_instance: std::rc::Weak<Schema>,
     pub(super) table: String,
@@ -1893,7 +1907,7 @@ pub struct StreamingValueUpload {
 
 pub(crate) type StreamedSeal<'a> = &'a SealedFor;
 
-impl StreamingValueUpload {
+impl<Driver: SqlConnection + Send> StreamingValueUpload<Driver> {
     /// Set the streamed insert's [`InsertOptions::add_creator_as_member`]
     /// (`Some(false)` creates a space without its creator's membership row).
     /// An update or upsert ignores it, as a plain one does.
@@ -1939,8 +1953,8 @@ impl Drop for UploadLease {
 
 /// Renew the leases a batch holds before it commits; a lease that expired
 /// while the batch was open refuses the commit, as its chunks may be gone.
-pub(crate) async fn renew_upload_leases(
-    inner: &Store,
+pub(crate) async fn renew_upload_leases<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     leases: &[UploadLease],
 ) -> Result<(), Error> {
     let now = streaming_now_ms();
@@ -1955,7 +1969,11 @@ pub(crate) async fn renew_upload_leases(
 /// Refuse to read or write `column` of `table` other than whole when it is
 /// encrypted: a range, a JSON pointer, a delta, an edit or a streamed
 /// value (protocol §5.5).
-fn whole_only(inner: &Store, table: &str, column: &str) -> Result<(), Error> {
+fn whole_only<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    table: &str,
+    column: &str,
+) -> Result<(), Error> {
     inner.refuse_encrypted_part(table, column)
 }
 
@@ -1975,7 +1993,11 @@ fn view_target(head: Option<BranchSelector>, base: Option<BranchViewBase>) -> Wr
 }
 
 /// Charge `staged` to the staging policy's ingress window.
-fn admit_ingress(store: &Store, staged: &[lv::StagedChunk], now: i64) -> Result<(), Error> {
+fn admit_ingress<Driver: SqlConnection + Send>(
+    store: &Store<Driver>,
+    staged: &[lv::StagedChunk],
+    now: i64,
+) -> Result<(), Error> {
     let bytes: u64 = staged.iter().map(|chunk| chunk.encoded.len() as u64).sum();
     if bytes == 0 {
         return Ok(());
@@ -2020,8 +2042,8 @@ fn closed() -> Error {
 /// Whether byte `offset` of the text that `edits` (byte splices, in order)
 /// made from `raw`, `len` bytes long, is a char boundary: its end, or a byte
 /// that doesn't continue a code point. Reads at most one byte of `raw`.
-async fn utf8_boundary(
-    inner: &Store,
+async fn utf8_boundary<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     raw: ValueRef<'_>,
     edits: &[Edit],
     mut offset: u64,
@@ -2058,8 +2080,8 @@ async fn utf8_boundary(
 /// Splices in a page's coordinates, lowered to byte coordinates of the
 /// current value. Each later splice is relative to the value the earlier
 /// ones produced.
-async fn lower_splices(
-    inner: &Store,
+async fn lower_splices<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     column: &crate::values::Column,
     cell: &Sql,
     within: &LargeValueUpdatePage,
@@ -2186,7 +2208,79 @@ fn prepare_mutations(
         .collect()
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// A text edit's value: `text` as made from `edited_from`, merged over
+    /// the column's current value (null reads as "") when that moved on
+    /// since, as the authority merges (SPEC 4 §4.3).
+    fn edit_text(
+        &self,
+        column: &crate::values::Column,
+        current: Option<String>,
+        edited_from: &str,
+        text: &str,
+    ) -> Result<String, Error> {
+        let Some(format) = column.merge.text_format() else {
+            return Err(Error::new(
+                ErrorCode::Schema,
+                format!("`{}` does not merge text", column.name),
+            ));
+        };
+        let current = current.unwrap_or_default();
+        Ok(if current == edited_from {
+            text.to_owned()
+        } else {
+            jazz_text::merge3_within(format, edited_from, &current, text, self.merge_budget.get())
+        })
+    }
+
+    /// Whether `column` of `table` is an encrypted text column this
+    /// client's hooks open (E2EE §1.5), with the `e2ee-text-merge` gate.
+    pub(crate) fn sealed_text_column(&self, table: &str, column: &str) -> bool {
+        cfg!(feature = "e2ee-text-merge")
+            && self.e2ee_hooks().is_some_and(|hooks| {
+                hooks
+                    .declarations()
+                    .tables
+                    .get(table)
+                    .and_then(|entry| entry.columns.get(column))
+                    .is_some_and(|column| column.merge.is_some())
+            })
+    }
+
+    /// The effective value of an encrypted text cell, as text, read
+    /// strictly through the hooks: never a pending cell's value as sent;
+    /// `merge-pending` or `key-pending` when it cannot be established.
+    async fn effective_text(
+        &self,
+        cell: &PreparedCell,
+        identity: Option<AuthorSubject>,
+    ) -> Result<Option<String>, Error> {
+        let read = ReadSpec {
+            view: self.write_view(&cell.target).await?,
+            ..ReadSpec::default()
+        };
+        // The whole row: opening a cell needs its row's space.
+        let mut query = cell.query.clone();
+        query.query = Query::from(cell.query.query.table.as_str()).filter(crate::query::eq(
+            crate::query::col("id"),
+            crate::query::lit(Value::Uuid(cell.row.0)),
+        ));
+        let rows = self
+            .run_for_reader(&query, self.write_base_reader(identity), &read, true)
+            .await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::new(ErrorCode::NotObserved, "the edited row is not observed"))?;
+        Ok(match row.cell(&cell.column.name) {
+            Some(Value::String(text)) => Some(text),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::String(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     /// Lower partial large-value updates into `patch` against the row as
     /// this store sees it now (inside a batch: with its staged writes).
     /// What the edits build is left in `derived` and `pending_nodes`.
@@ -2199,6 +2293,19 @@ impl Store {
         for (prepared, mutation) in mutations {
             let table = &prepared.query.query.table;
             let column = prepared.column.name.clone();
+            // A text edit of an encrypted text column merges over the
+            // cell's effective value, opened as a strict read opens it, and
+            // is sealed as a whole write (E2EE §5.7, `INV-E2EE-MERGE-3`).
+            if let LargeValueUpdate::TextEdit {
+                text, edited_from, ..
+            } = &mutation
+                && self.sealed_text_column(table, &column)
+            {
+                let current = self.effective_text(&prepared, identity).await?;
+                let value = self.edit_text(&prepared.column, current, edited_from, text)?;
+                patch.insert(column, nullable(&prepared.column, Value::String(value)));
+                continue;
+            }
             let (col, mut cell) = self
                 .physical_cell(&prepared, self.write_base_reader(identity))
                 .await?;
@@ -2262,18 +2369,8 @@ impl Store {
                     } else {
                         String::new()
                     };
-                    let value = if current == edited_from {
-                        text
-                    } else {
-                        jazz_text::merge3_within(
-                            format,
-                            &edited_from,
-                            &current,
-                            &text,
-                            self.merge_budget.get(),
-                        )
-                    };
-                    Value::String(value)
+                    let _ = format;
+                    Value::String(self.edit_text(&col, Some(current), &edited_from, &text)?)
                 }
             };
             patch.insert(column, nullable(&col, value));
@@ -2282,7 +2379,7 @@ impl Store {
     }
 }
 
-impl TxRef<'_> {
+impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     /// [`Db::begin_streaming_value_upload_for`] in this transaction: the
     /// row's space, when the cells leave it to the stored row, is the one
     /// the transaction sees, its own writes included, so a value can be
@@ -2295,7 +2392,7 @@ impl TxRef<'_> {
         cells: &mut BTreeMap<String, Value>,
         column: &str,
         target: &WriteTarget,
-    ) -> Result<StreamingValueUpload, Error> {
+    ) -> Result<StreamingValueUpload<Driver>, Error> {
         self.db
             .begin_row_upload(Some(self.id), mutation, table, row, cells, column, target)
             .await
@@ -2308,7 +2405,7 @@ impl TxRef<'_> {
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_streaming_value_upload(
         &self,
-        mut upload: StreamingValueUpload,
+        mut upload: StreamingValueUpload<Driver>,
         mutation: StreamingMutationKind,
         table: &str,
         row: RowUuid,

@@ -140,7 +140,9 @@ pub enum Report {
     /// The runtime could not deliver keys to members of the space: the
     /// rest of a rotation (once per attempt), a pass after the space's
     /// members or keys changed, or the startup or reconnect pass over held
-    /// spaces. At most once per space per round of these.
+    /// spaces, or the app's explicit pass (`keysDeliver`). At most once per
+    /// space per round of these. `reason` is `"<code>: <message>"`, as an
+    /// explicit pass answers it (see `ClientError::describe`).
     DeliveryFailed {
         space: DbSpaceAddress,
         reason: String,
@@ -164,6 +166,23 @@ pub enum Report {
     RotationFailed {
         space: DbSpaceAddress,
         reason: String,
+    },
+    /// An encrypted text cell's merge went past the merge budget: the
+    /// write stands as sent and its concurrent edits stay only in history,
+    /// as plaintext Core's host is told (protocol §5.7). Once per mark.
+    MergeFallback {
+        table: String,
+        id: RowUuid,
+        column: String,
+    },
+    /// A stored resolution whose plaintext differs from what this device
+    /// derives from the mark's inputs (protocol §5.7, "The stored
+    /// resolution wins"): the resolution is shown. Only with the mismatch
+    /// check on. Once per mark.
+    MergeMismatch {
+        table: String,
+        id: RowUuid,
+        column: String,
     },
     /// A report ([`Report::Unreadable`], per space or per row) that no
     /// longer holds: the key was obtained, or the space now has a valid
@@ -1008,6 +1027,10 @@ pub(crate) struct Shared {
     /// Versions reads needed and did not hold, since the runtime last
     /// looked.
     pub(crate) missing: RefCell<VecDeque<Missing>>,
+    /// The entries settles in flight took off `missing` (one per settle
+    /// that holds it), until each settle ends: a waiting read whose rows
+    /// they are waits for them rather than fetch again.
+    pub(crate) settling: RefCell<Vec<Missing>>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1037,6 +1060,10 @@ pub(crate) struct Shared {
     /// retain their own interest independently. On the first write after
     /// expiry the runtime checks the authority before reusing a held key.
     pub(crate) written: RefCell<BTreeMap<SpaceAddress, web_time::Instant>>,
+    /// Encrypted text merges (protocol §5.7): derived plaintexts, the
+    /// merge budget, the mismatch check, and received annotations not yet
+    /// kept in the private store.
+    pub(crate) merges: RefCell<crate::merges::MergeState>,
 }
 
 impl Shared {
@@ -1070,10 +1097,12 @@ impl Shared {
             published: Default::default(),
             creations: Default::default(),
             missing: Default::default(),
+            settling: Default::default(),
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),
+            merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),
             member_watch: Default::default(),
@@ -1226,6 +1255,8 @@ impl Shared {
         keys.closed = true;
         keys.held = Default::default();
         self.device.borrow_mut().take();
+        // Derived plaintexts are private local state too.
+        self.merges.borrow_mut().clear();
     }
 
     pub(crate) fn report(&self, report: Report) {
