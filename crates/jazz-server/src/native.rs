@@ -397,11 +397,7 @@ pub async fn run_until(
     let _memory_warning = match (memory_warning, built.state.store.clone()) {
         (Some(options), Some(store)) => {
             let config = options.config(app_id_string.clone(), limits.memory_limit_bytes);
-            info!(
-                "Memory warning: past {}% of {} MiB",
-                config.threshold_percent,
-                config.budget.bytes() / (1024 * 1024)
-            );
+            info!("{}", config.armed_line());
             Some(crate::memory_warning::WatchGuard(tokio::spawn(
                 crate::memory_warning::watch(
                     crate::memory_warning::MemoryWarning::new(config),
