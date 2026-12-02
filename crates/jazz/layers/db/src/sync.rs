@@ -3242,6 +3242,32 @@ impl Gate {
     }
 }
 
+impl Store {
+    /// [`Db::may_keep_waiting`].
+    pub(crate) fn may_keep_waiting(&self, deadline: Option<Instant>) -> bool {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        let Some(client) = self.client() else {
+            return false;
+        };
+        let link = client.hint.get();
+        let answerable = if self.non_durable.get() {
+            client.port.connected()
+        } else {
+            may_wait(link)
+        };
+        if !answerable {
+            return false;
+        }
+        if let Some(deadline) = deadline {
+            self.wakes.wake_at(deadline);
+        }
+        self.wakes.note_link(link);
+        true
+    }
+}
+
 type WakeHook = Box<dyn Fn(Option<Instant>)>;
 
 /// The earliest deadline requested from the host. Each pending check

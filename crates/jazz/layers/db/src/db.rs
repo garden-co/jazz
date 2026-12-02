@@ -75,6 +75,9 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
+#[path = "waiting_read.rs"]
+mod waiting_read;
+pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -558,6 +561,10 @@ pub struct SubscriptionStream {
     dropped: Rc<std::cell::Cell<usize>>,
     /// A withheld opening, released as one reset of the current rows.
     gate: Option<sync::Gate>,
+    /// Holds a withheld opening back after its gate opened, while the
+    /// runtime above establishes what it left out
+    /// ([`SubscriptionStream::hold_opening`]).
+    hold: Option<Box<dyn OpeningHold>>,
     group: Weak<fanout::GroupSlot>,
     /// The remote read it follows: why the server refused it, once it
     /// has, is reported once and ends the stream.
@@ -598,6 +605,7 @@ impl SubscriptionStream {
         if let Some((code, message, reason)) = refused {
             self.refused = None;
             self.gate = None;
+            self.hold = None;
             return Some(SubscriptionEvent::Rejected {
                 code,
                 message,
@@ -611,6 +619,22 @@ impl SubscriptionStream {
             // The opening lists rows whose large values are complete: while
             // their chunks may still arrive, it waits for them.
             let group = self.group.upgrade()?;
+            if let Some(hold) = &mut self.hold {
+                let unreadable = {
+                    let published = group.published()?;
+                    if gate.may_still_wait() && published.awaiting() {
+                        return None;
+                    }
+                    Arc::clone(&published.unreadable)
+                };
+                // Asked with the group released: what it drives may re-run
+                // the result (a key arrived), and the opening then lists
+                // the result as it is.
+                if hold.holds(&unreadable) {
+                    return None;
+                }
+                self.hold = None;
+            }
             let group = group.published()?;
             if gate.may_still_wait() && group.awaiting() {
                 return None;
@@ -4033,6 +4057,7 @@ impl Db {
             queue,
             dropped: inner.fan.borrow().dropped.clone(),
             gate,
+            hold: None,
             group,
             refused: remote.clone(),
             remote: remote.zip(reach).map(|(_, reach)| {

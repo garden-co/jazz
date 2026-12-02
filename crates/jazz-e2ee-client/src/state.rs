@@ -967,6 +967,10 @@ pub(crate) struct Shared {
     /// Versions reads needed and did not hold, since the runtime last
     /// looked.
     pub(crate) missing: RefCell<VecDeque<Missing>>,
+    /// The entries settles in flight took off `missing` (one per settle
+    /// that holds it), until each settle ends: a waiting read whose rows
+    /// they are waits for them rather than fetch again.
+    pub(crate) settling: RefCell<Vec<Missing>>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1029,6 +1033,7 @@ impl Shared {
             published: Default::default(),
             creations: Default::default(),
             missing: Default::default(),
+            settling: Default::default(),
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
