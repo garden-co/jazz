@@ -287,7 +287,7 @@ impl HeldSpace {
         if self
             .keys
             .get(&depth)
-            .is_some_and(|held| held.key == entry.key && held.mark == entry.mark)
+            .is_some_and(|held| held.mark == entry.mark && bool::from(held.key.ct_eq(&*entry.key)))
         {
             return false;
         }
