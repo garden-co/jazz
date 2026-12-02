@@ -2004,7 +2004,8 @@ async fn main_loop(this: Rc<Encryption>) {
 }
 
 /// The earliest time any pending work is due: the loop's own retries, a
-/// rotation's rest, a read in back-off, a background step's retry, or a
+/// rotation's rest, a pass over a space whose members this client changed,
+/// a read in back-off, a background step's retry, or a
 /// retry of the background listing or of the key watch's opening. No kind
 /// of work hides another's.
 fn pending_deadline(
@@ -2018,6 +2019,7 @@ fn pending_deadline(
         .into_iter()
         .flatten()
         .chain(client.next_rotation_retry())
+        .chain(client.next_member_pass_retry())
         .chain(client.next_settle_retry())
         .chain(background.and_then(|queue| queue.next_retry(now)))
         .chain(

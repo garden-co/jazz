@@ -623,6 +623,12 @@ impl E2eeHooks for Hooks {
                 let opened = match stored {
                     Err(()) => Opened::Unreadable(DataError::InvalidCiphertext),
                     Ok(None) => Opened::Empty,
+                    // A merge-function version this client does not
+                    // implement: it can neither derive nor trust the
+                    // column's values (protocol §1.5).
+                    Ok(Some(_)) if codec.merge_unsupported => {
+                        Opened::Unreadable(DataError::UnsupportedFormat)
+                    }
                     Ok(Some(stored)) => {
                         open_cell(&self.shared.registry, &keys.held, &target, &column, stored)
                             .map_err(failed)?
@@ -991,6 +997,7 @@ pub(crate) fn plans(
                     name,
                     &column.plain,
                     column.cell_type(),
+                    column.merge.as_ref(),
                     entry.equality.contains(name),
                 )?,
             );

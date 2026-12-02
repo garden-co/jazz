@@ -849,6 +849,49 @@ impl E2eeClient {
             .map(|at| at.saturating_duration_since(now))
     }
 
+    /// Makes the next `count` delivery passes fail before they read, as a
+    /// failed read of the space would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_passes_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_passes = count;
+    }
+
+    /// The pass over `space` this client still owes after changing its
+    /// members, if any: its failed or premature passes in a row, and how
+    /// long until the next may run (`None`: no wait).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pending_member_pass_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Option<(u32, Option<std::time::Duration>)>, ClientError> {
+        let now = self.shared.now();
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .member_passes
+            .get(&space)
+            .map(|pending| {
+                (
+                    pending.failures,
+                    pending.retry_at.map(|at| at.saturating_duration_since(now)),
+                )
+            }))
+    }
+
+    /// When the runtime is next woken to retry a pass over a space whose
+    /// members this client changed: how long from now (`None`: none).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn next_member_pass_retry_for_test(&self) -> Option<std::time::Duration> {
+        let now = self.shared.now();
+        self.next_member_pass_retry()
+            .map(|at| at.saturating_duration_since(now))
+    }
+
     /// Makes the next `count` openings of the key watch fail, as a failed
     /// subscription would.
     #[doc(hidden)]

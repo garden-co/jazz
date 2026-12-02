@@ -1206,6 +1206,7 @@ fn equality_follows_the_types_the_format_encodes() {
             EncryptedColumn {
                 plain: PlainType::new(ty, false),
                 sealed_type: None,
+                merge: None,
             },
         )]),
         equality: vec!["data".to_owned()],
