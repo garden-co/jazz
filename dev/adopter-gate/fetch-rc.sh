@@ -6,8 +6,9 @@
 # libjazz_ffi and the Kotlin jar come from the release if attached, else from that dry-run's workflow artifacts.
 . "$(dirname "$0")/lib.sh"; set -e
 # AG_NEED: what this job uses, comma-separated: npm (rc tarballs), server (jazz-tools-linux-x64), languages
-# (libjazz_ffi + Kotlin jar). Default all. Each CI job fetches only its own, so no job waits on a shared download.
-AG_NEED=${AG_NEED:-npm,server,languages}; need() { case ",$AG_NEED," in *",$1,"*) return 0;; esac; return 1; }
+# (libjazz_ffi + Kotlin jar), rivet (release-rivet: jazz-rivet-linux-x64 and the packaged crates; workflow
+# artifacts only, a release ships none). Default all. Each CI job fetches only its own, so no job waits on a shared download.
+AG_NEED=${AG_NEED:-npm,server,languages,rivet}; need() { case ",$AG_NEED," in *",$1,"*) return 0;; esac; return 1; }
 R=${GITHUB_REPOSITORY:-garden-co/jazz}
 # Supply chain (#supply-chain's rule, rn-device-acceptance.yml's pattern): files imported from another run are only
 # used if that run built the commit being gated, AG_EXPECT_SHA (the workflow's jazz_sha, or the RC tag's commit), on a
@@ -62,6 +63,17 @@ if [ "$1" = --run ]; then   # no release: workflow artifacts of a release-artifa
     get "$RUNID" jazz-kotlin-dist && echo "note: Kotlin jar from jazz-kotlin-dist" || echo "note: no Kotlin jar yet (t9 kotlin builds from source)"
   fi
   need languages && { echo "languages from: ${langs:-none}"; [ -n "$langs" ] || echo "note: no language artifacts in run $RUNID (t9 go/swift will fail)"; }
+  # jazz-rivet: release-rivet, from its own job (a release build, the longest one). While the run is in progress,
+  # poll every 15 s up to AG_RIVET_WAIT_S (1800 s); once it has finished without release-rivet, fail at once.
+  if need rivet; then end=$(( $(date +%s) + ${AG_RIVET_WAIT_S:-1800} ))
+    until get "$RUNID" release-rivet; do
+      st=$(ag_retry 3 gh run view "$RUNID" -R "$R" --json status -q .status) || st=unknown
+      [ "$st" = completed ] && { echo "missing artifact release-rivet in run $RUNID (the run finished without it)"; exit 1; }
+      [ "$(date +%s)" -ge $end ] && { echo "missing artifact release-rivet in run $RUNID (not there after ${AG_RIVET_WAIT_S:-1800} s; run $st)"; exit 1; }
+      sleep 15
+    done
+    sha256sum -c SHA256SUMS-rivet; chmod +x jazz-rivet-linux-x64; echo "release-rivet from run $RUNID at $(date -u +%H:%M:%S)"
+  fi
   V=$(ls jazz-tools-*.tgz | sed -E 's/^jazz-tools-(.*)\.tgz$/\1/' | head -1); echo "$V" > VERSION
   sha256sum -c NPM-SHA256SUMS --ignore-missing
   mkdir -p /tmp/jazz-rc-npm && cp ./*.tgz /tmp/jazz-rc-npm/   # dry-run tarballs link each other by file:/tmp/jazz-rc-npm/<tgz>
