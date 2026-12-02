@@ -1197,6 +1197,95 @@ fn a_rest_sent_by_a_failing_sync_compacts_on_the_next_sync() {
     });
 }
 
+/// Contract: an author's step that a sync ran after a rotation's rest
+/// counts as done for that version, as one a pass ran does. Alice's failing
+/// sync sends her rotation's last delivery and her next sync's step deletes
+/// the replaced version's deliveries. A delayed copy of one of them then
+/// reaches the server: her next pass skips the step and keeps it, for her
+/// next rotation's step or an explicit `compact`.
+///
+/// ```text
+/// alice ──successor + 100 deliveries──► server
+/// alice sync ✗ early ──batch: 1 delivery──► server     (no pass)
+/// alice sync ──delete 101 of the old version──► server
+/// a delayed copy of one v0 delivery reaches the server
+/// alice pass ──nothing deleted──► server               (v0: 1 left)
+/// ```
+#[test]
+fn a_step_after_a_failing_syncs_rest_is_not_run_again_by_the_next_pass() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 0xa1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 1..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), DELIVERY_BATCH + 1);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+        };
+        sync().unwrap();
+        let old = all(
+            &server,
+            Query::from(SPACE_DELIVERIES)
+                .filter(eq(col("identifier"), lit(Value::Uuid(space))))
+                .filter(eq(
+                    col("keyEpochId"),
+                    lit(versions(&server, space)[0].clone()),
+                )),
+        )
+        .unwrap();
+        assert_eq!(old.len(), DELIVERY_BATCH + 1);
+        let Some(Value::Uuid(first)) = old[0].cell("recipientAccountId") else {
+            panic!("a delivery without a recipient");
+        };
+        let first = first.to_string();
+        let copy: BTreeMap<String, Value> = old[0]
+            .cells()
+            .filter(|(name, _)| {
+                [
+                    "scopeId",
+                    "identifier",
+                    "keyEpochId",
+                    "senderAccountId",
+                    "recipientAccountId",
+                    "recipientAccountEpochId",
+                    "envelope",
+                ]
+                .contains(name)
+            })
+            .map(|(name, value)| (name.to_owned(), value.cloned().unwrap()))
+            .collect();
+        assert_eq!(copy.len(), 7);
+
+        assert_eq!(alice.rotate(&server, space), DELIVERY_BATCH);
+        alice.client.fail_next_sync_for_test();
+        assert!(sync().is_err());
+        assert_eq!(live(&server, space), [members.clone(), members.clone()]);
+        sync().unwrap();
+        assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+
+        block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::from([first]), members],
+            "the next pass ran the step again"
+        );
+    });
+}
+
 /// Alice may compact her empty space. Bob cannot compact it even when the
 /// membership policy hides its root from him.
 #[test]

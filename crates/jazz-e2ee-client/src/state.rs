@@ -551,9 +551,9 @@ pub(crate) struct KeyState {
     /// them; an explicit call always attempts.
     pub(crate) compaction_refused: BTreeSet<SpaceAddress>,
     /// For each space, the current version (its epoch) whose author's step
-    /// after a pass completed while the client runs: later passes skip the
-    /// step until the space has another current version. An explicit
-    /// `compact` always runs.
+    /// completed while the client runs, after a pass or after a rotation's
+    /// deliveries were all sent: later passes skip the step until the space
+    /// has another current version. An explicit `compact` always runs.
     pub(crate) compacted_at: BTreeMap<SpaceAddress, String>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
