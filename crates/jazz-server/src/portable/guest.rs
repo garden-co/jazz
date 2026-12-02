@@ -136,6 +136,42 @@ pub fn guest_audience(
     Ok(audience.to_owned())
 }
 
+/// The namespace a local-first guest's account is founded in: the app id
+/// the app's backend `stated` (`local_first_founding`: a browser signs its
+/// proof for the endpoint it syncs with and founds its account under the
+/// app id its backend told it), or else the `audience` its proof was
+/// verified against, as before. A stated founding counts only on the
+/// backend's credential (`backend_vouched`, as for [`guest_audience`]) and
+/// only when it names this app (`app_id`): a core founds no account in
+/// another app's namespace on a client's word.
+pub fn guest_founding(
+    stated: Option<&str>,
+    audience: &str,
+    app_id: AppId,
+    backend_vouched: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<String, UnauthenticatedResponse> {
+    let Some(founding) = stated else {
+        return Ok(audience.to_owned());
+    };
+    let founding = Some(founding.trim())
+        .filter(|founding| !founding.is_empty())
+        .ok_or_else(|| {
+            UnauthenticatedResponse::invalid("Invalid device account founding app id")
+        })?;
+    backend_vouched().map_err(|message| {
+        UnauthenticatedResponse::invalid(match message {
+            "Invalid backend secret" => message,
+            _ => "A device account founding app id must be vouched for with the backend secret",
+        })
+    })?;
+    if accounts::device_account_founding_app(founding) != app_id {
+        return Err(UnauthenticatedResponse::invalid(
+            "local_first_founding must name this app's id",
+        ));
+    }
+    Ok(app_id.to_string())
+}
+
 /// Verify a self-signed proof of `issuer` (from [`self_signed_issuer`]) for
 /// `audience` at `now_seconds` (Unix): the session it proves, before any
 /// account is bound to it.
@@ -187,14 +223,16 @@ pub fn principal_of(session: &Session) -> Principal {
 }
 
 /// What a guest's admission runs in the registry before it looks the guest
-/// up: a local-first guest founds its account in the namespace of the
-/// `audience` its proof was verified against (a no-op once founded).
-/// Nothing for any other issuer.
-pub fn founding_command(principal: &Principal, audience: &str) -> Option<AccountCommand> {
+/// up: a local-first guest founds its account in the namespace `founding`
+/// names ([`guest_founding`]: the app id its backend stated, or the audience
+/// its proof was verified against). A no-op once founded in that
+/// namespace; an identity founded in another is refused
+/// (`AlreadyAssigned`). Nothing for any other issuer.
+pub fn founding_command(principal: &Principal, founding: &str) -> Option<AccountCommand> {
     (principal.issuer == identity::DEVICE_ACCOUNT_ISSUER).then(|| {
         AccountCommand::FoundDeviceAccount {
             principal: principal.clone(),
-            app: *accounts::device_account_founding_app(audience).uuid(),
+            app: *accounts::device_account_founding_app(founding).uuid(),
         }
     })
 }
@@ -219,21 +257,34 @@ pub fn bind_account(
 ///
 /// For a host that admits guests only on the app's backend credential,
 /// verified before (a Durable Object core): the audience is the one the
-/// backend `stated_audience`, or `app_id`.
+/// backend `stated_audience`, or `app_id`. Its account is founded in the
+/// app id the backend `stated_founding` ([`guest_founding`]), or the
+/// audience's namespace. A first admission founds the guest's account
+/// unless that namespace is not the app's and the app `encrypts`
+/// ([`accounts::refuse_foreign_founding`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn admit_guest(
     storage: &Storage,
     token: &str,
     peer_identity: AuthorSubject,
     stated_audience: Option<&str>,
+    stated_founding: Option<&str>,
     app_id: AppId,
     now_seconds: u64,
+    encrypts: &dyn Fn() -> bool,
 ) -> Result<Session, GuestRefusal> {
     let issuer = self_signed_issuer(token).ok_or_else(external_jwt_refused)?;
     let audience = guest_audience(stated_audience, app_id, || Ok(()))?;
+    let founding = guest_founding(stated_founding, &audience, app_id, || Ok(()))?;
     let mut session = self_signed_session(token, issuer, &audience, now_seconds)?;
     let account = enrolled_account(peer_identity)?;
     let principal = principal_of(&session);
-    if let Some(command) = founding_command(&principal, &audience) {
+    if let Some(command) = founding_command(&principal, &founding) {
+        accounts::refuse_foreign_founding(
+            *app_id.uuid(),
+            *accounts::device_account_founding_app(&founding).uuid(),
+            encrypts,
+        )?;
         accounts::execute(storage, &command).await?;
     }
     let assignment = accounts::login(storage, &principal).await?;
@@ -332,8 +383,10 @@ mod tests {
                     &proof(&guest, &app.to_string()),
                     peer,
                     None,
+                    None,
                     app,
                     NOW,
+                    &|| false,
                 ))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
                 assert_eq!(session.account_id, peer.account_id(), "{name}");
@@ -380,8 +433,10 @@ mod tests {
                 &proof(&guest, &app.to_string()),
                 peer,
                 None,
+                None,
                 app,
                 NOW,
+                &|| false,
             ))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(session.account_id, peer.account_id(), "{name}");
@@ -401,8 +456,10 @@ mod tests {
                 &proof(&guest, endpoint),
                 peer,
                 Some(endpoint),
+                None,
                 app(),
                 NOW,
+                &|| false,
             ))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(session.account_id, peer.account_id(), "{name}");
@@ -412,14 +469,76 @@ mod tests {
                 &proof(&guest, endpoint),
                 peer,
                 Some("  "),
+                None,
                 app(),
                 NOW,
+                &|| false,
             ))
             .unwrap_err();
             assert_eq!(
                 unauthenticated(refused).message,
                 "Invalid device account audience",
                 "{name}"
+            );
+        }
+    }
+
+    /// A browser's proof is for its endpoint, and the backend states the
+    /// app id its account is founded under: the proof is verified for the
+    /// endpoint and the account founded in the app's namespace, also by an
+    /// app that encrypts (a Durable Object core admits it as native does).
+    /// A founding naming another app, or an empty one, founds nothing.
+    #[test]
+    fn a_stated_founding_founds_an_endpoint_proof_under_the_app_id() {
+        for (name, storage) in stores() {
+            let endpoint = "https://app.example/jazz";
+            let app_id = app().to_string();
+            let guest = seed(9);
+            let founder = peer(&guest, &app_id);
+            let session = jazz::db::block_on(admit_guest(
+                &storage,
+                &proof(&guest, endpoint),
+                founder,
+                Some(endpoint),
+                Some(&app_id),
+                app(),
+                NOW,
+                &|| true,
+            ))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(session.account_id, founder.account_id(), "{name}");
+
+            for (founding, message) in [
+                (
+                    AppId::from_name("another-app").to_string(),
+                    "local_first_founding must name this app's id",
+                ),
+                (" ".to_owned(), "Invalid device account founding app id"),
+            ] {
+                let other = seed(10);
+                let refused = jazz::db::block_on(admit_guest(
+                    &storage,
+                    &proof(&other, endpoint),
+                    peer(&other, &app_id),
+                    Some(endpoint),
+                    Some(&founding),
+                    app(),
+                    NOW,
+                    &|| true,
+                ))
+                .unwrap_err();
+                assert_eq!(unauthenticated(refused).message, message, "{name}");
+            }
+            assert!(
+                jazz::db::block_on(accounts::login(
+                    &storage,
+                    &Principal {
+                        issuer: identity::DEVICE_ACCOUNT_ISSUER.to_owned(),
+                        subject: subject(&seed(10)),
+                    },
+                ))
+                .is_err(),
+                "{name}: nothing founded"
             );
         }
     }
@@ -441,16 +560,34 @@ mod tests {
                 .to_owned();
             assert_ne!(signature, other_signature);
             let forged = format!("{signed}.{other_signature}");
-            let refused = jazz::db::block_on(admit_guest(&storage, &forged, peer, None, app, NOW))
-                .unwrap_err();
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                &forged,
+                peer,
+                None,
+                None,
+                app,
+                NOW,
+                &|| false,
+            ))
+            .unwrap_err();
             assert_eq!(
                 unauthenticated(refused).code,
                 UnauthenticatedCode::Invalid,
                 "{name}"
             );
 
-            let refused = jazz::db::block_on(admit_guest(&storage, "a.b.c", peer, None, app, NOW))
-                .unwrap_err();
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                "a.b.c",
+                peer,
+                None,
+                None,
+                app,
+                NOW,
+                &|| false,
+            ))
+            .unwrap_err();
             assert_eq!(
                 unauthenticated(refused),
                 external_jwt_refused(),
@@ -479,8 +616,10 @@ mod tests {
                 &proof(&guest, &app.to_string()),
                 peer(&guest, &app.to_string()),
                 None,
+                None,
                 app,
                 NOW + TTL + 1,
+                &|| false,
             ))
             .unwrap_err();
             let refused = unauthenticated(refused);
@@ -502,8 +641,10 @@ mod tests {
                 &proof(&guest, &other),
                 peer(&guest, &other),
                 None,
+                None,
                 app,
                 NOW,
+                &|| false,
             ))
             .unwrap_err();
             assert_eq!(
@@ -517,8 +658,10 @@ mod tests {
                 &proof(&guest, "https://app.example/jazz"),
                 peer(&guest, "https://other.example/jazz"),
                 Some("https://other.example/jazz"),
+                None,
                 app,
                 NOW,
+                &|| false,
             ))
             .unwrap_err();
             assert_eq!(
@@ -541,9 +684,17 @@ mod tests {
             let token = proof(&guest, &audience);
 
             let elsewhere = peer(&guest, "another-namespace");
-            let refused =
-                jazz::db::block_on(admit_guest(&storage, &token, elsewhere, None, app, NOW))
-                    .unwrap_err();
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                &token,
+                elsewhere,
+                None,
+                None,
+                app,
+                NOW,
+                &|| false,
+            ))
+            .unwrap_err();
             assert_eq!(
                 denied(refused),
                 "account does not match authenticated identity assignment",
@@ -551,9 +702,17 @@ mod tests {
             );
 
             let someone_else = peer(&seed(9), &audience);
-            let refused =
-                jazz::db::block_on(admit_guest(&storage, &token, someone_else, None, app, NOW))
-                    .unwrap_err();
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                &token,
+                someone_else,
+                None,
+                None,
+                app,
+                NOW,
+                &|| false,
+            ))
+            .unwrap_err();
             assert_eq!(
                 denied(refused),
                 "account does not match authenticated identity assignment",
@@ -562,9 +721,17 @@ mod tests {
 
             let unenrolled =
                 AuthorSubject::reserved(identity::DEVICE_ACCOUNT_ISSUER, &subject(&guest)).unwrap();
-            let refused =
-                jazz::db::block_on(admit_guest(&storage, &token, unenrolled, None, app, NOW))
-                    .unwrap_err();
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                &token,
+                unenrolled,
+                None,
+                None,
+                app,
+                NOW,
+                &|| false,
+            ))
+            .unwrap_err();
             assert_eq!(
                 denied(refused),
                 "public sessions require an enrolled account identity",
@@ -579,8 +746,10 @@ mod tests {
                 &proof(&guest, endpoint),
                 peer(&guest, endpoint),
                 Some(endpoint),
+                None,
                 app,
                 NOW,
+                &|| false,
             ))
             .unwrap_err();
             assert!(
@@ -613,8 +782,17 @@ mod tests {
             let peer = AuthorSubject::reserved(identity::ANONYMOUS_ISSUER, &subject(&guest))
                 .unwrap()
                 .with_account(jazz::account_registry::AccountId(uuid::Uuid::from_u128(1)));
-            let refused = jazz::db::block_on(admit_guest(&storage, &token, peer, None, app, NOW))
-                .unwrap_err();
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                &token,
+                peer,
+                None,
+                None,
+                app,
+                NOW,
+                &|| false,
+            ))
+            .unwrap_err();
             assert!(
                 matches!(
                     refused,
@@ -657,5 +835,72 @@ mod tests {
             .message,
             "A device account audience must be vouched for with the backend secret"
         );
+    }
+
+    /// An encrypting app serves only accounts founded for its own app id: a
+    /// guest whose proof names another audience is refused its first
+    /// admission and its account is not founded, while one of the app's own
+    /// namespace, and any guest of an app that does not encrypt, are
+    /// admitted.
+    #[test]
+    fn an_encrypting_app_does_not_found_a_guest_for_another_audience() {
+        for (name, storage) in stores() {
+            let endpoint = "https://other.example/jazz";
+            let guest = seed(9);
+            let peer = peer(&guest, endpoint);
+            let refused = jazz::db::block_on(admit_guest(
+                &storage,
+                &proof(&guest, endpoint),
+                peer,
+                Some(endpoint),
+                None,
+                app(),
+                NOW,
+                &|| true,
+            ))
+            .unwrap_err();
+            assert_eq!(
+                denied(refused),
+                "an app that encrypts columns serves device accounts founded for its own app id only",
+                "{name}"
+            );
+            let principal = Principal {
+                issuer: identity::DEVICE_ACCOUNT_ISSUER.into(),
+                subject: subject(&guest),
+            };
+            jazz::db::block_on(accounts::login(&storage, &principal))
+                .expect_err("nothing was founded");
+
+            let own = peer_own(&guest);
+            jazz::db::block_on(admit_guest(
+                &storage,
+                &proof(&guest, &app().to_string()),
+                own,
+                None,
+                None,
+                app(),
+                NOW,
+                &|| true,
+            ))
+            .unwrap_or_else(|error| panic!("{name}: its own namespace: {error}"));
+        }
+        let (_, storage) = stores().into_iter().next().unwrap();
+        let guest = seed(10);
+        let endpoint = "https://other.example/jazz";
+        jazz::db::block_on(admit_guest(
+            &storage,
+            &proof(&guest, endpoint),
+            peer(&guest, endpoint),
+            Some(endpoint),
+            None,
+            app(),
+            NOW,
+            &|| false,
+        ))
+        .expect("an app without encryption serves it");
+    }
+
+    fn peer_own(guest: &[u8; 32]) -> AuthorSubject {
+        peer(guest, &app().to_string())
     }
 }

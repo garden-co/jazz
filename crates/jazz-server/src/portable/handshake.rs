@@ -55,7 +55,10 @@ pub fn negotiate_hello(
     let remote = decode_ws_hello(first)?;
     let negotiated = negotiate_wire(
         &remote,
-        current_wire_features() | jazz::wire::FEATURE_THIN_RESULTS | host_features,
+        current_wire_features()
+            | jazz::wire::FEATURE_THIN_RESULTS
+            | jazz::wire::FEATURE_THIN_VIEW_PARTIAL_UPDATES
+            | host_features,
     )?;
     // A downstream browser may be authority-unbound while still accepting the
     // server's authenticated authority in its response Hello.  The server
@@ -208,6 +211,48 @@ mod tests {
             WireFrame::Hello(hello) => assert_eq!(hello.role, WirePeerRole::Core),
             other => panic!("expected the server's Hello, got {other:?}"),
         }
+    }
+
+    /// Branch-view partial-value updates are negotiated, never required
+    /// (SPEC 8.14). The pairings:
+    ///
+    /// ```text
+    /// new thin client  ── offers the bit ──► this server  : negotiated
+    /// older thin client ── no bit ─────────► this server  : not negotiated,
+    ///                                                       linked as before
+    /// new thin client  ── offers the bit ──► older core   : not negotiated
+    ///                                        (no bit in its own features)
+    /// ```
+    ///
+    /// Without it the client refuses the edit locally and never sends the op
+    /// an older core cannot decode; the thin link itself is unaffected.
+    #[test]
+    fn view_partial_updates_are_negotiated_and_never_required() {
+        let thin = current_wire_features() | jazz::wire::FEATURE_THIN_RESULTS;
+        let view = jazz::wire::FEATURE_THIN_VIEW_PARTIAL_UPDATES;
+        let new_client =
+            negotiate_hello(&hello(thin | view), false, jazz::wire::FEATURE_NONE).unwrap();
+        assert_ne!(new_client.features & view, 0);
+        let older_client = negotiate_hello(&hello(thin), false, jazz::wire::FEATURE_NONE).unwrap();
+        assert_eq!(older_client.features & view, 0);
+        assert_ne!(older_client.features & jazz::wire::FEATURE_THIN_RESULTS, 0);
+        let link = link(
+            &admission(
+                CommitUnitTrust::Session,
+                RequestedWebSocketLink::OrdinarySession,
+            ),
+            &older_client,
+        )
+        .unwrap();
+        assert!(link.thin, "an older thin client links as before");
+        // An older core advertises its features without the bit; the
+        // negotiation is their intersection.
+        let older_core = jazz::wire::negotiate_wire(
+            &crate::portable::websocket_codec::decode_ws_hello(&hello(thin | view)).unwrap(),
+            thin,
+        )
+        .unwrap();
+        assert_eq!(older_core.features & view, 0);
     }
 
     /// A one-shot catalogue bootstrap is refused, whatever the Hello.

@@ -1,4 +1,5 @@
 import { clientScope } from "./client-scope.js";
+import { endsVerificationWait } from "./auth-state.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
 import { loadWasmModule, type WasmModule } from "./wasm-loader.js";
@@ -45,6 +46,11 @@ import {
 } from "./browser-worker-config.js";
 import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
 import { randomNodeUuidBytes } from "./runtime-entropy.js";
+import { buildEncryption, compiledBindings } from "../encryption/build.js";
+import { browserPrivateStore } from "../encryption/browser-store.js";
+import { resolveSchemaSource } from "../schema-source.js";
+import { declaredEntries, declaresEncryption } from "../encryption/plain-schema.js";
+import { Encryption } from "../encryption/index.js";
 import { accountConfigBearer } from "../accounts/config-capability.js";
 import { bearerWebSocket } from "./credentialed-transport.js";
 import type { WebSocketConstructor } from "./native-runtime/websocket.js";
@@ -130,7 +136,18 @@ export function selfSignedClientProofFromConfig(
     token: config.jwtToken,
     appId: clientScope(config),
     claimedAuthor: canonicalAuthorSubject(session.issuer, session.user_id, session.account_id),
+    ...(config.localFirstFounding ? { founding: config.localFirstFounding } : {}),
   };
+}
+
+/**
+ * The app id a client's end-to-end encryption domain and private-store scope
+ * use: the one its device account was founded under (the app's real id,
+ * learned from its backend, so a browser shares keys with the app's Node
+ * and native clients), else its client scope.
+ */
+export function encryptionDomain(config: DbConfig): string {
+  return config.localFirstFounding ?? clientScope(config);
 }
 
 function initialSyncFlushEvery(config: DbConfig): number {
@@ -166,8 +183,50 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     return this.module;
   }
 
+  /** The end-to-end encryption runtime built for this tab's account, for an app that declares encryption. */
+  private encryption:
+    | {
+        runtime: import("../encryption/private-store.js").StoreTarget;
+        store: import("../encryption/private-store.js").PrivateStore;
+        accountSecret?: () => string | undefined;
+        app: import("../schema-source.js").SchemaSourceInput;
+      }
+    | undefined;
+
   override async load(config: DbConfig): Promise<void> {
     this.module ??= await loadWasmModule(config.runtimeSources);
+    if (config.encryption && !this.encryption) {
+      if (!config.accountId) {
+        throw new Error("End-to-end encryption needs an account: sign in before opening the app");
+      }
+      if (!declaresEncryption(config.encryption.app)) return;
+      const host = this.module.EncryptionRuntime;
+      if (!host) {
+        throw new Error(
+          "The WASM runtime does not support encrypted apps; rebuild the matching Jazz WASM artifact",
+        );
+      }
+      const secret = config.encryption.accountSecret?.();
+      const built = await buildEncryption({
+        host,
+        app: config.encryption.app,
+        appId: encryptionDomain(config),
+        environment: config.env ?? "dev",
+        accountId: config.accountId,
+        deviceAccountSecret: secret,
+        store: config.encryption.store ?? browserPrivateStore(),
+        addCreatorAsMember: config.encryption.addCreatorAsMember,
+      });
+      this.encryption = {
+        ...built,
+        accountSecret: config.encryption.accountSecret,
+        app: config.encryption.app,
+      };
+    }
+  }
+
+  override encryptionHandle(): Encryption | undefined {
+    return this.ownerRuntime?.encryptionHandle();
   }
 
   override admitConfig(config: DbConfig): void {
@@ -236,6 +295,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     const context: AppContext = {
       appId: clientScope(config),
       accountId: config.accountId,
+      ...(config.localFirstFounding ? { localFirstFounding: config.localFirstFounding } : {}),
       schema,
       driver: config.driver,
       serverUrl: config.serverUrl,
@@ -306,6 +366,19 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     if (!(runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Browser worker connections require the native runtime adapter");
     }
+    ({ onRemoteLinkChange, onFailure } = relayWorkerLink(runtime, onRemoteLinkChange, onFailure));
+    // The worker holds the link: what it says of the server's refusal reaches
+    // this tab's encryption handle too, so its ready() ends at once.
+    const reportAuthFailure = onAuthFailure;
+    const reportAuthRestored = onAuthRestored;
+    onAuthFailure = (reason, message) => {
+      if (endsVerificationWait(reason)) runtime.noteAuthRefused(message || reason);
+      reportAuthFailure(reason, message);
+    };
+    onAuthRestored = () => {
+      runtime.noteAuthRestored();
+      reportAuthRestored();
+    };
     const session = sessionFromConfig(config);
     const selfSignedClientProof = selfSignedClientProofFromConfig(config, session);
     const backendMode = isBackendRuntime(config);
@@ -358,6 +431,16 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
         sessionClaims: sessionFromConfig(config)?.claims ?? {},
         logLevel: config.logLevel,
         telemetryCollectorUrl: config.telemetryCollectorUrl,
+        // The worker holds and relays sealed rows and no keys: the tabs hold them.
+        ...(this.encryption
+          ? {
+              keyless: {
+                bindings: compiledBindings(this.encryption.app),
+                environment: config.env ?? "dev",
+                ...(config.localFirstFounding ? { domain: config.localFirstFounding } : {}),
+              },
+            }
+          : {}),
       },
       createBrowserWorkerFingerprint(config, dbName, getRuntimeSchemaCacheKey(schema)),
       {
@@ -387,6 +470,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     if (!(runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Browser follower connections require the native runtime adapter");
     }
+    ({ onRemoteLinkChange, onFailure } = relayWorkerLink(runtime, onRemoteLinkChange, onFailure));
     const sessionClaims = sessionFromConfig(config)?.claims ?? {};
     const connection = new MessagePortBrowserFollowerConnection(
       runtime,
@@ -419,6 +503,18 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     subscriptionBacklogRows?: number,
   ): NativeRuntimeAdapter {
     if (!this.ownerRuntime || this.ownerRuntime.isClosed()) {
+      const encryption = this.encryption;
+      // The encryption runtime is built in `load` (it waits on the private
+      // store) and given to the first owner runtime, which owns it from then
+      // on. A runtime opened here after that one closed would have none, and
+      // building another cannot happen in this synchronous path: say so,
+      // rather than fail later with the wasm runtime's "not ready". Each
+      // `createDb` has its own source, so a new client is the way back.
+      if (this.ownerRuntime && encryption) {
+        throw new Error(
+          "This database's runtime closed, and its encryption runtime with it: open a new client to use an encrypted app again",
+        );
+      }
       this.ownerRuntime = new NativeRuntimeAdapter(
         this.wasmModule.WasmDb,
         schema,
@@ -434,6 +530,20 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
           subscriptionBacklogRows,
           migrations,
           webSocket,
+          ...(encryption
+            ? {
+                encryption: {
+                  runtime: encryption.runtime,
+                  store: encryption.store,
+                  createHandle: (native, stateChanges) =>
+                    new Encryption(native, {
+                      accountSecret: encryption.accountSecret,
+                      stateChanges,
+                    }),
+                },
+                plainEntries: declaredEntries(resolveSchemaSource(encryption.app)),
+              }
+            : {}),
         },
       );
       return this.ownerRuntime;
@@ -485,9 +595,41 @@ function isPersistentBrowserConfig(config: DbConfig): boolean {
 export function browserWorkerTransportAuth(config: DbConfig): Record<string, unknown> {
   return {
     jwt_token: config.jwtToken ?? null,
+    // The namespace a device account was founded under, stated beside its
+    // token for the app's backend to vouch for (`local_first_founding`).
+    ...(config.jwtToken && config.localFirstFounding
+      ? { local_first_founding: config.localFirstFounding }
+      : {}),
     // Dev/deployment credentials may coexist with a user session in DbConfig.
     // Sending them here would override JWT admission at the server and remove
     // this connection's scope-isolated client-relay capability.
     ...(config.cookieSession ? { backend_session: config.cookieSession } : {}),
+  };
+}
+
+/**
+ * The callbacks of one connection to the shared worker, also telling the
+ * tab's runtime the worker's server link: a tab has no link of its own, and
+ * its encryption is online only while the worker is connected. A connection
+ * that fails takes its link with it, as does one that replaced it.
+ *
+ * @internal Exported for tests.
+ */
+export function relayWorkerLink(
+  runtime: NativeRuntimeAdapter,
+  onRemoteLinkChange: BrowserWorkerConnectionContext["onRemoteLinkChange"],
+  onFailure: BrowserWorkerConnectionContext["onFailure"],
+): Pick<BrowserWorkerConnectionContext, "onRemoteLinkChange" | "onFailure"> {
+  const connection = {};
+  runtime.noteWorkerConnection(connection);
+  return {
+    onRemoteLinkChange: (state, link) => {
+      if (link) runtime.noteWorkerLink(connection, link);
+      onRemoteLinkChange?.(state, link);
+    },
+    onFailure: (error) => {
+      runtime.forgetWorkerLink(connection);
+      onFailure(error);
+    },
   };
 }

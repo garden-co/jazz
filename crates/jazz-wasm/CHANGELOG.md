@@ -1,5 +1,13 @@
 # jazz-wasm
 
+## 2.0.0-beta.7
+
+## 2.0.0-beta.6
+
+## 2.0.0-beta.5
+
+## 2.0.0-beta.4
+
 ## 2.0.0-beta.3
 
 ### Patch Changes

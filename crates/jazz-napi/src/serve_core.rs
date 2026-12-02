@@ -22,6 +22,39 @@ struct ServeCoreOptions {
     shutdown_timeout_secs: Option<u64>,
     max_connections: Option<usize>,
     memory_limit_bytes: Option<u64>,
+    /// Warn when the core's memory runs low ([`jazz_server::memory_warning`]).
+    memory_warning: Option<ServeCoreMemoryWarning>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServeCoreMemoryWarning {
+    /// The core's name in its host (a Vercel Sandbox's), for the warning.
+    core: String,
+    /// Memory per vCPU when no memory limit is readable. Defaults to 2 GiB,
+    /// a Vercel Sandbox's.
+    per_vcpu_bytes: Option<u64>,
+    /// Percent of the core's memory past which it warns. Defaults to 70.
+    threshold_percent: Option<u64>,
+    /// The core logs the warning at most once per this many seconds.
+    /// Defaults to 600.
+    every_secs: Option<u64>,
+}
+
+impl ServeCoreMemoryWarning {
+    fn into_options(self) -> jazz_server::memory_warning::MemoryWarningOptions {
+        use jazz_server::memory_warning as warning;
+        warning::MemoryWarningOptions {
+            core: self.core,
+            per_vcpu_bytes: self.per_vcpu_bytes.unwrap_or(2 * 1024 * 1024 * 1024),
+            threshold_percent: self
+                .threshold_percent
+                .unwrap_or(warning::DEFAULT_THRESHOLD_PERCENT),
+            every: self
+                .every_secs
+                .map_or(warning::DEFAULT_EVERY, std::time::Duration::from_secs),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,7 +181,7 @@ impl ServedCore {
 /// budget, so a second call fails until the first core has stopped.
 #[napi(
     js_name = "serveCore",
-    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number }"
+    ts_args_type = "options: { appId: string; port: number; dataDir: string; blobs: { kind: \"sqlite\" } | { kind: \"files\"; dir?: string } | { kind: \"s3\"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: \"vercel-blob\"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number } }"
 )]
 pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
     let options: ServeCoreOptions = serde_json::from_value(options)
@@ -166,6 +199,32 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
         return Err(Error::from_reason(
             "a trustedWorkload replaces adminSecret and backendSecret; pass neither",
         ));
+    }
+    // A Drive whose store a handover moved elsewhere: forward to the core
+    // that serves it now, and never open the store here (see
+    // jazz_server::forward). Deployments that know only this Sandbox run
+    // this core, the newest on the Drive, through their own start script.
+    if let Some(moved) = jazz_server::forward::read_moved(std::path::Path::new(&options.data_dir))
+        .map_err(Error::from_reason)?
+    {
+        let config = jazz_server::forward::ForwardConfig::new(&moved, trusted_workload.clone())
+            .map_err(Error::from_reason)?;
+        let serving = ServingCore::claim()?;
+        crate::init_server_logs("info");
+        let (stop, stop_requested) = tokio::sync::watch::channel(false);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let port = options.port;
+        napi::bindgen_prelude::spawn(async move {
+            let result = jazz_server::forward::run_until(port, config, stop_requested)
+                .await
+                .map_err(|error| error.to_string());
+            drop(serving);
+            let _ = closed_tx.send(result);
+        });
+        return Ok(ServedCore {
+            stop,
+            closed: std::sync::Mutex::new(Some(closed_rx)),
+        });
     }
     let blobs = options
         .blobs
@@ -215,6 +274,9 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
                 egress_stall_grace_secs: None,
                 slow_reader_min_bytes_per_sec: None,
             },
+            options
+                .memory_warning
+                .map(ServeCoreMemoryWarning::into_options),
             jazz_server::ShutdownSignal::External(stop_requested),
         )
         .await
@@ -226,6 +288,15 @@ pub fn serve_core(options: JsonValue) -> Result<ServedCore> {
         stop,
         closed: std::sync::Mutex::new(Some(closed_rx)),
     })
+}
+
+/// The forward format this core serves on a Drive a handover moved (see
+/// `jazz_server::forward`): a `vercel()` handover installs a core on a
+/// retired Drive only if this says 1 or more, since any other core would
+/// open the stale store there.
+#[napi(js_name = "forwardSupported")]
+pub fn forward_supported() -> u32 {
+    jazz_server::forward::FORWARD_FORMAT
 }
 
 /// Whether this process serves a core now.

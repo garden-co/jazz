@@ -62,6 +62,9 @@ export const ciPartitionJobs = Object.freeze({
   kotlin: "test-kotlin",
   "kotlin-android": "test-kotlin-android",
   "kotlin-android-emulator": "test-kotlin-android-emulator",
+  "text-merge-changes": "text-merge-changes",
+  "text-merge-corpus-macos": "test-text-merge-corpus-macos",
+  "text-merge-corpus-windows": "test-text-merge-corpus-windows",
   "warm-native-builds": "warm-native-builds",
 });
 
@@ -214,6 +217,13 @@ const typescriptPartitions = Object.freeze({
       "--target",
       "wasm32-unknown-unknown",
     ]),
+    // The WASM module and Node binding this partition produced link no
+    // lattice or SHA-3 code (the SLH-DSA dependency carries SHAKE variants
+    // that no build may use).
+    command("no lattice or SHA-3 symbols", "node", [
+      "dev/gates/check-no-lattice-sha3-symbols.mjs",
+      "--correctness-artifacts",
+    ]),
   ]),
 });
 
@@ -227,6 +237,28 @@ export const ciPartitionGroups = Object.freeze({
  * Keep the labels stable: contracts use them to prove a selected failure stops
  * the partition before an unrelated later command can hide it.
  */
+/** jazz-text and its frozen conformance corpus, natively on this platform. */
+const textMergeCorpus = Object.freeze([
+  command("jazz-text and its conformance corpus", "cargo", [
+    "test",
+    "--release",
+    "-p",
+    "jazz-text",
+    "-p",
+    "jazz-text-conformance",
+  ]),
+  command("the text merge corpus is frozen", "cargo", [
+    "run",
+    "--release",
+    "-p",
+    "jazz-text-conformance",
+    "--bin",
+    "text-merge-corpus",
+    "--",
+    "frozen",
+  ]),
+]);
+
 export const ciPartitions = Object.freeze({
   lint: Object.freeze([
     command("format check", "pnpm", ["format:check"]),
@@ -262,6 +294,12 @@ export const ciPartitions = Object.freeze({
     command("changesets release plan", "node", ["dev/gates/changesets.mjs"]),
     command("jazz module layers", "node", ["dev/gates/jazz-module-layers.mjs"]),
     command("actions pinned to commit SHAs", "node", ["dev/gates/actions-pinned.mjs"]),
+    // Only clients seal and open encrypted cells: the server never builds
+    // with the client's encryption hooks.
+    command("server excludes e2ee-client", "node", [
+      "dev/gates/server-excludes-e2ee-client.mjs",
+      "--self-test",
+    ]),
     // The exhaustive target-class compile lives here rather than in front of
     // the TypeScript artifact build: it gates the same push, but no longer
     // delays the longest job's native artifacts by a serial workspace check.
@@ -358,6 +396,40 @@ export const ciPartitions = Object.freeze({
       "--features",
       RUST_CI_FEATURES,
     ]),
+    command("jazz-napi encryption tests", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec cargo test -p jazz-napi --lib --features rn-test-bridge",
+    ]),
+    command("jazz-wasm encryption tests", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-pack-test.sh --node crates/jazz-wasm",
+    ]),
+    // The SLH-DSA key-generation vectors on wasm32 under Node, as the
+    // browser and Durable Object builds run them. wasm-pack would build every
+    // jazz-e2ee test target, and the libsodium cross-checks don't build for
+    // wasm32, so cargo runs just these targets under wasm-bindgen's runner.
+    command("jazz-e2ee SLH-DSA vectors on wasm32", "bash", [
+      "-lc",
+      "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --lib --test slh_dsa",
+    ]),
+    // Run jazz-core's integration tests without the client encryption hooks,
+    // which the workspace run above unifies on through its binding crates.
+    command("jazz-core integration tests without e2ee-client", "node", [
+      "dev/gates/run-rust-tests.mjs",
+      "--require-nextest",
+      "--timeout-seconds",
+      "600",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "-p",
+      "jazz-core",
+      "--test",
+      "integration",
+      "--no-default-features",
+      "--features",
+      "jazz-core/testing",
+    ]),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
     // starts with it: running it here as well only lengthened this job.
@@ -436,15 +508,12 @@ export const ciPartitions = Object.freeze({
   // limits (100 bound parameters, 100 KB statements, expression depth 100,
   // ...), so SQL that would fail there fails here. See
   // dev/durable-objects/README.md.
-  // This is `cargo test --workspace` in three commands. Nextest builds the
+  // This is `cargo test --workspace` in two commands. Nextest builds the
   // same targets and runs the unit, integration, bin and example tests, but
   // runs test binaries in parallel where cargo test ran them one after
-  // another (~200s of a 260s step). The docs todo server's snippet tests
-  // keep cargo test's harness (one process, tests on threads): one of them
-  // depends on that timing under these limits and fails in a process of its
-  // own. Nextest skips doc tests, so the last command runs exactly those.
-  // All three use the same --workspace feature selection, so they share one
-  // build.
+  // another (~200s of a 260s step). Nextest skips doc tests, so the second
+  // command runs exactly those. Both use the same --workspace feature
+  // selection, so they share one build.
   "durable-object-limits": Object.freeze([
     command("Durable Object SQLite limits", "cargo", [
       "nextest",
@@ -454,16 +523,6 @@ export const ciPartitions = Object.freeze({
       "--workspace",
       "--features",
       "jazz-core/durable-object-limits",
-      "-E",
-      "not (package(todo-server-docs) and binary(snippets))",
-    ]),
-    command("Durable Object SQLite limits, docs todo server snippets", "cargo", [
-      "test",
-      "--workspace",
-      "--features",
-      "jazz-core/durable-object-limits",
-      "--test",
-      "snippets",
     ]),
     command("Durable Object SQLite limits doc tests", "cargo", [
       "test",
@@ -496,6 +555,10 @@ export const ciPartitions = Object.freeze({
     command("Jazz Swift package, StagePlan Swift example and docs Swift snippets", "bash", [
       "dev/gates/jazz-swift.sh",
     ]),
+    // The native libraries link no lattice or SHA-3 code: jazz-ffi's (which
+    // jazz-kotlin and the Swift package load, built above) and the React
+    // Native relay linked as an app links it.
+    command("no lattice or SHA-3 native symbols", "bash", ["dev/gates/native-crypto-symbols.sh"]),
   ]),
   // Every crate release-publish.yml publishes packages and builds from its
   // .crate against the others, as crates.io will see them.
@@ -559,6 +622,16 @@ export const ciPartitions = Object.freeze({
       "dev/scripts/test-kotlin-android-emulator.sh",
     ]),
   ]),
+  // Whether the merge group changes the jazz-text merge or its corpus: the
+  // macOS and Windows corpus jobs run only then (never failing open).
+  "text-merge-changes": Object.freeze([
+    command("text merge change detection", "node", ["dev/gates/text-merge-changed.mjs"]),
+  ]),
+  // The text merge must give the same bytes on every platform (E2EE §5.7):
+  // jazz-text and its frozen conformance corpus, natively on macOS and on
+  // Windows (Linux runs them in rust-workspace).
+  "text-merge-corpus-macos": textMergeCorpus,
+  "text-merge-corpus-windows": textMergeCorpus,
 });
 
 export const focusedCommands = Object.freeze([

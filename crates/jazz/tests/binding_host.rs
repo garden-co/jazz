@@ -728,6 +728,54 @@ fn a_backend_writes_as_a_local_first_account_only_once_admitted() {
     argument(backend.admit_device_account_session(&token, "other-app", &author));
 }
 
+/// A browser's device account: its proof is for the endpoint, its account
+/// founded under the app's id. A backend admits it with that founding, and
+/// only the account the founding derives.
+#[test]
+fn a_backend_admits_a_device_account_founded_under_another_namespace() {
+    use jazz::identity::{DEVICE_ACCOUNT_ISSUER, derive_user_id, mint_jazz_self_signed_token};
+    let backend = authority();
+    let endpoint = "https://app.example.com/jazz";
+    let seed = [9; 32];
+    let token = mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, endpoint, 600).unwrap();
+    let user = derive_user_id(&seed).to_string();
+    let author_in = |namespace: &str| {
+        AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &user)
+            .unwrap()
+            .with_account(jazz::account_registry::device_account_id(
+                *jazz::app_id::AppId::from_name(namespace).uuid(),
+                &user,
+            ))
+            .canonical()
+            .to_owned()
+    };
+    let founded = author_in("app");
+    argument(backend.admit_device_account_session(&token, endpoint, &founded));
+    argument(backend.admit_founded_device_account_session(
+        &token,
+        endpoint,
+        Some("app"),
+        &author_in(endpoint),
+    ));
+    backend
+        .admit_founded_device_account_session(&token, endpoint, Some("app"), &founded)
+        .unwrap();
+    let write = backend
+        .insert(
+            "notes",
+            &title("founded"),
+            &json!({ "author": founded.as_bytes() }),
+        )
+        .unwrap();
+    assert!(write.rejected.is_none());
+    assert_eq!(
+        binding_host::verify_self_signed_founded(&token, endpoint, Some("app"), &founded)
+            .unwrap()
+            .canonical(),
+        founded
+    );
+}
+
 /// A device account's proof for app `app` that expires `seconds` from
 /// now, and the canonical author it proves.
 fn local_first_proof_expiring(seed: u8, app: &str, seconds: u64) -> (String, String) {

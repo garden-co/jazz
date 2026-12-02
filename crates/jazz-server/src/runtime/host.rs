@@ -38,7 +38,7 @@ pub(super) struct Runtime {
 /// Open the runtime on the store.
 pub(super) struct Start {
     pub(super) runtime: Runtime,
-    pub(super) initial: Option<CatalogueChange>,
+    pub(super) initial: Option<InitialCatalogue>,
     pub(super) reply: std_mpsc::Sender<Result<(), CatalogueApplyError>>,
 }
 
@@ -61,37 +61,73 @@ pub(super) struct StoreThread {
     pub(super) fault: Arc<Mutex<Option<String>>>,
     /// The app the store serves (see [`AppStore::set_app`]).
     pub(super) app: Arc<Mutex<Option<String>>>,
+    /// The running runtime's held-rows gauge (see [`AppStore::held_rows`]).
+    pub(super) held: HeldGauge,
     /// Tests: runtime ticks so far.
     #[cfg(test)]
     pub(super) ticks: Arc<AtomicU64>,
 }
 
+/// The running runtime's [`jazz::db::HeldRows`], readable from any thread.
+#[derive(Clone, Default)]
+pub(super) struct HeldGauge(Arc<Mutex<Option<Arc<jazz::db::HeldRows>>>>);
+
+impl HeldGauge {
+    pub(super) fn publish(&self, held: Option<Arc<jazz::db::HeldRows>>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = held;
+        }
+    }
+
+    fn sample(&self) -> HeldRowsSample {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map_or_else(HeldRowsSample::default, |held| HeldRowsSample {
+                rows: held.rows(),
+                bytes: held.bytes(),
+            })
+    }
+}
+
+/// Rows live subscriptions hold, as [`AppStore::held_rows`] read them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldRowsSample {
+    pub rows: u64,
+    /// An estimate, from a sample of each result's rows.
+    pub bytes: u64,
+}
+
 /// The file a store lives in.
 #[derive(Clone)]
 pub(super) enum Source {
-    /// The database file, and where its large-value bytes live.
-    File(PathBuf, Blobs),
+    /// The database file containing rows and host tables.
+    File(PathBuf),
     /// An in-memory store shared by name within this process.
     Memory(String),
+    Managed(ManagedStore),
 }
 
 impl Source {
-    pub(super) fn new(storage: &StorageConfig) -> Self {
+    pub(super) fn new(storage: &SqliteSource) -> Self {
         static NEXT_MEMORY_STORE: AtomicU64 = AtomicU64::new(0);
         match storage {
-            StorageConfig::InMemory => Self::Memory(format!(
+            SqliteSource::Managed(store) => Self::Managed(store.clone()),
+            SqliteSource::InMemory => Self::Memory(format!(
                 "jazz-server-{}-{}",
                 std::process::id(),
                 NEXT_MEMORY_STORE.fetch_add(1, Ordering::Relaxed)
             )),
-            StorageConfig::SQLite { path, blobs } => Self::File(path.clone(), blobs.clone()),
+            SqliteSource::File(path) => Self::File(path.clone()),
         }
     }
 
     pub(super) fn open(&self) -> Result<StoreFile, String> {
         match self {
+            Self::Managed(store) => jazz::db::block_on(StoreFile::from_storage((store.0)())),
             Self::Memory(name) => jazz::db::block_on(StoreFile::shared_memory(name)),
-            Self::File(path, _) => {
+            Self::File(path) => {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -110,11 +146,22 @@ impl Source {
         .map_err(|error| format!("open server store: {error}"))
     }
 
+    pub(super) fn reader(&self) -> Result<HostReader, String> {
+        match self {
+            Self::Managed(store) => HostReader::from_storage((store.0)()),
+            Self::Memory(name) => HostReader::shared_memory(name),
+            Self::File(path) => HostReader::open(path, None),
+        }
+        .map_err(|error| format!("open server store reader: {error}"))
+    }
+}
+
+impl Blobs {
     /// The chunk store the runtime's large-value bytes go to, if not the
     /// database file.
     pub(super) fn chunk_store(&self) -> Result<Option<ChunkStoreChoice>, String> {
         match self {
-            Self::File(_, Blobs::Files(dir)) => jazz::chunk_store::FileChunkStore::new(dir)
+            Self::Files(dir) => jazz::chunk_store::FileChunkStore::new(dir)
                 .map(|store| {
                     Some(ChunkStoreChoice {
                         store: Arc::new(store),
@@ -122,20 +169,12 @@ impl Source {
                     })
                 })
                 .map_err(|error| format!("open large-value directory {}: {error}", dir.display())),
-            Self::File(_, Blobs::Network(network)) => Ok(Some(ChunkStoreChoice {
+            Self::Network(network) => Ok(Some(ChunkStoreChoice {
                 store: Arc::clone(&network.store),
                 network: true,
             })),
-            _ => Ok(None),
+            Self::InFile => Ok(None),
         }
-    }
-
-    pub(super) fn reader(&self) -> Result<HostReader, String> {
-        match self {
-            Self::Memory(name) => HostReader::shared_memory(name),
-            Self::File(path, _) => HostReader::open(path, None),
-        }
-        .map_err(|error| format!("open server store reader: {error}"))
     }
 }
 
@@ -423,7 +462,8 @@ impl ChunkIoRunner {
 impl AppStore {
     /// Open the store `storage` names on its own thread.
     pub fn open(storage: &StorageConfig) -> Result<Self, String> {
-        let source = Source::new(storage);
+        let source = Source::new(&storage.source);
+        let blobs = storage.blobs.clone();
         let (work, receiver) = std_mpsc::channel::<Work>();
         let thread_wake = work.clone();
         let (host, host_jobs) = std_mpsc::channel::<HostJob>();
@@ -431,18 +471,23 @@ impl AppStore {
         let tick_queued = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(None));
         let app = Arc::new(Mutex::new(None));
-        let (thread_source, thread_ticks, thread_fault, thread_app) = (
+        let held = HeldGauge::default();
+        let (thread_source, thread_ticks, thread_fault, thread_app, thread_held) = (
             source.clone(),
             Arc::clone(&tick_queued),
             Arc::clone(&fault),
             Arc::clone(&app),
+            held.clone(),
         );
         #[cfg(test)]
         let ticks = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let thread_tick_count = Arc::clone(&ticks);
-        let join = thread::Builder::new()
-            .name("jazz-server-store".to_owned())
+        let mut thread = thread::Builder::new().name("jazz-server-store".to_owned());
+        if let Some(bytes) = storage.store_stack {
+            thread = thread.stack_size(bytes);
+        }
+        let join = thread
             .spawn(move || {
                 let file = match thread_source.open() {
                     Ok(file) => {
@@ -456,6 +501,7 @@ impl AppStore {
                 };
                 StoreLoop {
                     source: thread_source,
+                    blobs,
                     work: receiver,
                     wake: thread_wake,
                     host: host_jobs,
@@ -463,6 +509,7 @@ impl AppStore {
                     tick_queued: thread_ticks,
                     fault: thread_fault,
                     app: thread_app,
+                    held: thread_held,
                     state: State::Idle(Ok(file)),
                     started: None,
                     restarted: None,
@@ -494,6 +541,7 @@ impl AppStore {
                 tick_queued,
                 fault,
                 app,
+                held,
                 #[cfg(test)]
                 ticks,
             }),
@@ -508,9 +556,15 @@ impl AppStore {
         }
     }
 
+    /// Rows the running runtime's live subscriptions hold, and an estimate
+    /// of their bytes ([`jazz::db::HeldRows`]); zero while none runs.
+    pub fn held_rows(&self) -> HeldRowsSample {
+        self.inner.held.sample()
+    }
+
     /// A store that lives as long as its handles.
     pub fn memory() -> Result<Self, String> {
-        Self::open(&StorageConfig::InMemory)
+        Self::open(&StorageConfig::in_memory())
     }
 
     /// Key-value access to one host table.
@@ -596,8 +650,9 @@ impl AppStore {
         &self,
         schema: JazzSchema,
         change: CatalogueChange,
+        kept: crate::portable::deployment::KeptValues,
     ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
-        self.start_with_catalogue(schema, NodeRole::Core, true, false, Some(change))
+        self.start_with_catalogue(schema, NodeRole::Core, true, false, Some((change, kept)))
     }
 
     fn start_with_catalogue(
@@ -606,7 +661,7 @@ impl AppStore {
         role: NodeRole,
         any_stored_catalogue: bool,
         owns_store: bool,
-        initial: Option<CatalogueChange>,
+        initial: Option<InitialCatalogue>,
     ) -> Result<ServerRuntimeHandle, CatalogueApplyError> {
         if role == NodeRole::Relay {
             return Err("relay nodes are not supported yet on SQLite"
@@ -751,6 +806,7 @@ impl Unavailable {
 /// The store thread.
 pub(super) struct StoreLoop {
     pub(super) source: Source,
+    blobs: Blobs,
     pub(super) work: std_mpsc::Receiver<Work>,
     /// Hands runtime work back to this loop (a network chunk store's
     /// finished batches).
@@ -761,6 +817,7 @@ pub(super) struct StoreLoop {
     pub(super) tick_queued: Arc<AtomicBool>,
     pub(super) fault: Arc<Mutex<Option<String>>>,
     pub(super) app: Arc<Mutex<Option<String>>>,
+    pub(super) held: HeldGauge,
     pub(super) state: State,
     /// What the running runtime was opened with, to restart it.
     pub(super) started: Option<Runtime>,
@@ -906,7 +963,7 @@ impl StoreLoop {
     pub(super) fn open_runtime(
         &mut self,
         runtime: Runtime,
-        initial: Option<CatalogueChange>,
+        initial: Option<InitialCatalogue>,
     ) -> Result<(), CatalogueApplyError> {
         let file = match std::mem::replace(&mut self.state, State::Idle(Err(String::new()))) {
             State::Idle(file) => file,
@@ -920,10 +977,11 @@ impl StoreLoop {
                 Owner::open(
                     runtime.schema.clone(),
                     file,
-                    self.source.chunk_store()?,
+                    self.blobs.chunk_store()?,
                     self.wake.clone(),
                     runtime.any_stored_catalogue,
                     self.app.lock().ok().and_then(|app| app.clone()),
+                    self.source.reader().is_ok(),
                     initial,
                 )
             }))
@@ -933,6 +991,7 @@ impl StoreLoop {
         });
         match opened {
             Ok(owner) => {
+                self.held.publish(Some(owner.db.held_rows()));
                 self.state = State::Running(owner);
                 self.started = Some(runtime);
                 // A runtime is serving again: the server is healthy.
@@ -1007,6 +1066,7 @@ impl StoreLoop {
             return;
         };
         self.started = None;
+        self.held.publish(None);
         // A runtime that panicked may panic again on its way down; the file
         // is reopened either way.
         let _ = catch_unwind(AssertUnwindSafe(move || owner.close()));
@@ -1150,6 +1210,11 @@ impl EgressRelease {
 }
 
 impl ServerRuntimeHandle {
+    /// Rows this runtime's live subscriptions hold ([`AppStore::held_rows`]).
+    pub fn held_rows(&self) -> HeldRowsSample {
+        self.inner.store.held_rows()
+    }
+
     /// Start a core runtime over `storage`.
     pub fn start_with_storage(schema: JazzSchema, storage: StorageConfig) -> Result<Self, String> {
         Self::start_with_storage_config(schema, storage, NodeRole::Core)
@@ -1226,13 +1291,16 @@ impl ServerRuntimeHandle {
         // Trusted links are served with full access; a session reads and
         // writes under its identity's policies.
         let served_as = trust.served_as(identity);
+        let paced = trust != CommitUnitTrust::TrustedBackend;
         let session = ServerSession(self.inner.next_session.fetch_add(1, Ordering::Relaxed));
         let (output, receiver) = tokio_mpsc::unbounded_channel();
         let egress = Arc::new(Egress::default());
         self.insert_edge(session, receiver, Arc::clone(&egress))?;
         let opened = self
             .run(move |owner| {
-                Ok(owner.open_session(session, served_as, claims, bundle, output, egress))
+                Ok(owner.paced(paced).and_then(|()| {
+                    owner.open_session(session, served_as, claims, bundle, output, egress)
+                }))
             })
             .await;
         self.settle_open(session, opened)
@@ -1262,11 +1330,11 @@ impl ServerRuntimeHandle {
     pub(super) fn settle_open(
         &self,
         session: ServerSession,
-        opened: Result<Result<(), jazz::db::Error>, String>,
+        opened: Result<Result<(), SessionOpenError>, String>,
     ) -> Result<ServerSession, SessionOpenError> {
         let opened = match opened {
             Ok(Ok(())) => return Ok(session),
-            Ok(Err(error)) => SessionOpenError::Refused(error),
+            Ok(Err(error)) => error,
             Err(message) => SessionOpenError::Runtime(message),
         };
         self.edges()
@@ -1383,7 +1451,10 @@ impl ServerRuntimeHandle {
                 Ok(owner.open_thin_session(session, served_as, claims, bundle, output, egress))
             })
             .await;
-        self.settle_open(session, opened)
+        self.settle_open(
+            session,
+            opened.map(|opened| opened.map_err(SessionOpenError::Refused)),
+        )
     }
 
     /// Wait for room for a thin request `bytes` long on the wire, before
@@ -1620,13 +1691,30 @@ impl ServerRuntimeHandle {
     /// a publish that commits always ends them, so a deployment retried
     /// after a later failure (which then changes nothing) leaves no session
     /// on the permissions it replaced.
+    ///
+    /// A change that admits a schema version also ends every sync session,
+    /// told to reconnect later: its client resumes and is sent only what
+    /// changed, instead of every subscription's result again.
     pub async fn apply_catalogue(
         &self,
         change: CatalogueChange,
         supersedes: Option<jazz::catalogue::BundleId>,
     ) -> Result<(), CatalogueApplyError> {
+        self.apply_catalogue_keeping(change, supersedes, Vec::new())
+            .await
+    }
+
+    /// [`Self::apply_catalogue`] that also keeps `kept` host-table values
+    /// (table, key, value) in the same transaction: a key holding a different
+    /// value fails the whole change ([`Db::apply_catalogue_checked`]).
+    pub async fn apply_catalogue_keeping(
+        &self,
+        change: CatalogueChange,
+        supersedes: Option<jazz::catalogue::BundleId>,
+        kept: crate::portable::deployment::KeptValues,
+    ) -> Result<(), CatalogueApplyError> {
         let (ended, result) = self
-            .run(move |owner| Ok(owner.apply_catalogue(change, supersedes)))
+            .run(move |owner| Ok(owner.apply_catalogue_keeping(change, supersedes, &kept)))
             .await
             .unwrap_or_else(|error| (0, Err(CatalogueApplyError::Failed(error))));
         // Sessions that ended are gone even when a later step failed: the
@@ -1641,6 +1729,17 @@ impl ServerRuntimeHandle {
     /// which a change that committed and then failed may have left behind.
     pub async fn reload_catalogue(&self) -> Result<(), String> {
         self.run(|owner| owner.reload_catalogue()).await
+    }
+
+    /// Whether the app the runtime serves has Jazz's E2EE system tables.
+    pub async fn encrypts(&self) -> Result<bool, String> {
+        self.run(|owner| Ok(owner.encrypts())).await
+    }
+
+    /// Whether the runtime has the account registry its checks read, which
+    /// an app that encrypts columns needs.
+    pub async fn has_account_registry(&self) -> Result<bool, String> {
+        self.run(|owner| Ok(owner.registry_installed)).await
     }
 
     /// Tests: how many sessions (sync and thin) the runtime serves now.

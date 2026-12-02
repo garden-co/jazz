@@ -1,3 +1,4 @@
+import { clientRegistryUrl } from "../accounts/account-manager-core.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -1036,8 +1037,13 @@ describe("browser session against the app's backend", () => {
     await expect(session.loginWithBackend()).rejects.toThrow(refusal);
     // The sign-in made no request. (The session's own "who is signed in"
     // check goes through the app's fetch too, so it isn't counted here.)
-    const signIns = () => requests.filter((url) => !url.includes("backend-user"));
+    // Nor is the startup lookup of the app's id to found device accounts under.
+    const founding = `${clientRegistryUrl({ serverUrl: "http://127.0.0.1:9/jazz" })}/founding`;
+    const signIns = () =>
+      requests.filter((url) => !url.includes("backend-user") && url !== founding);
     expect(signIns()).toEqual([]);
+    // Only the startup lookup: the refused sign-in asked nothing first.
+    expect(requests.filter((url) => url === founding)).toHaveLength(1);
     expect(session.getSnapshot().status).not.toBe("ready");
 
     // A guest can't sign up through the backend here either.

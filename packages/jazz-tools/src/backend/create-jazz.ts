@@ -1,24 +1,23 @@
+import type {
+  JazzStore,
+  JazzCore,
+  JazzCoreTransport,
+  JazzCoreOpenContext,
+  CoreSocket,
+  BackendAccess,
+} from "./core-provider.js";
+
+import { hasSystemTables } from "../encryption/table-names.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { verifyChallenge } from "../local-first-auth/server.js";
 import { BACKEND_SIGNING_KEY_ROUTE, backendSigningKeys } from "./signing-key.js";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Http2SecureServer, Http2Server } from "node:http2";
 import type { Duplex } from "node:stream";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
 import type { JazzCoreSocketEvent } from "jazz-napi";
-import { backendNative, inProcessCore } from "./backend-native.js";
-import {
-  BINDING_ORIGIN,
-  bindingCredential,
-  bindingTransport,
-  networkTransport,
-  refuseRedirect,
-  type CoreBinding,
-  type CoreTransport,
-  type CoreWebSocket,
-} from "./core-transport.js";
-import { registerInProcessTransport } from "../runtime/in-process-transport.js";
+import { declaresEncryption, keylessBackend } from "../encryption/node-host.js";
+import { backendNative } from "./backend-native.js";
+import { routeJazzCoreClient } from "./core-provider.js";
 import { accountAppId, localFirstAccountId } from "../accounts/local-first.js";
 import { AUTHENTICATE_EXPIRES_AT_MISSING } from "../accounts/registry-client.js";
 import { LOCAL_FIRST_JWT_ISSUER, parseJwtPayload } from "../runtime/client-session.js";
@@ -67,10 +66,11 @@ import type { SessionCore } from "../session/state.js";
 import {
   backendDbAttributedTo,
   backendDbForSession,
+  backendHoldsLiveWork,
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
-import type { BackendSchemaInput } from "./create-jazz-context.js";
+import { DEFAULT_ENVIRONMENT, type BackendSchemaInput } from "./create-jazz-context.js";
 import { openThinSessionClient } from "./thin-session-client.js";
 import { asksThinResults, ThinRelay, type ThinTransactionClient } from "./thin-relay.js";
 import {
@@ -81,44 +81,15 @@ import {
 import { BACKEND_USER_ISSUER } from "./backend-issuer.js";
 import { earlyDb, type EarlyDb } from "./early-db.js";
 import {
-  checkNamespaceOption,
-  checkRegionOption,
-  coreName,
-  onVercelDeployment,
-  onVercelHost,
-  openVercelCore,
-  refuseVercelAppId,
-  refuseVercelName,
-  type VercelStoreOptions,
-} from "./vercel-store.js";
-import { logStoreOpened } from "./store-log.js";
-
-export type {
-  VercelNamespace,
-  VercelNamespaceContext,
-  VercelStoreOptions,
-} from "./vercel-store.js";
-export { perBranch } from "./vercel-store.js";
-
-import { files, type BlobStore } from "./blobs.js";
-import {
   createInspector,
   inspectorSettings,
-  newTokenSecret,
   type InspectHook,
   type InspectorOptions,
 } from "./inspect.js";
 import { createInspectorUi } from "./inspect-ui.js";
+import { takeStatedFounding } from "./stated-founding.js";
 import type { InspectSessionInfo } from "../inspect/protocol.js";
 export type { InspectEvent, InspectGrant, InspectHook, InspectorOptions } from "./inspect.js";
-export {
-  files,
-  s3,
-  vercelBlob,
-  type BlobStore,
-  type S3BlobStore,
-  type VercelBlobStore,
-} from "./blobs.js";
 import {
   AuthenticateExpiresAtError,
   reauthenticateAt,
@@ -133,374 +104,7 @@ import {
   isAuthenticationUnavailableError,
   RequestAuthenticationError,
 } from "./request-auth.js";
-import { optionalPeerImportError } from "./optional-peer.js";
-import { closingBeforeDeadline } from "./socket-deadline.js";
-import { importWs, vercelUpgradesSockets } from "./ws-peer.js";
-
-type DurableObjectLifecycle = "while-connected" | "hibernate";
-
-/** Where the core keeps its data. */
-export type JazzStore =
-  | {
-      readonly kind: "sqlite";
-      readonly path: string;
-      readonly blobs: BlobStore;
-    }
-  | { readonly kind: "memory" }
-  | {
-      readonly kind: "remote";
-      readonly url: string;
-      /** The app this core serves. */
-      readonly appId: string;
-      /** This backend's credential for the core, asked for each request and socket. */
-      readonly backendCredential: BackendCredential;
-      /** The app's secret, when `remote()` was given one: agent tokens are signed with a key derived from it. */
-      readonly secret?: string;
-    }
-  | {
-      readonly kind: "durableObjects";
-      readonly lifecycle?: DurableObjectLifecycle;
-      /** The Worker's origin, or a label for a binding. */
-      readonly url: string;
-      /** The core's Durable Object binding, in this Worker. */
-      readonly binding?: CoreBinding;
-      /**
-       * The Worker's `JAZZ_CORE_SECRET`. Absent for a binding without one:
-       * the object hands its own to this backend over RPC.
-       */
-      readonly secret?: string;
-    }
-  | {
-      readonly kind: "vercel";
-      readonly options: VercelStoreOptions;
-      /**
-       * What runs outside a Vercel deployment, e.g. under `next dev`
-       * (default: `sqlite({ path: ".jazz/local" })`).
-       */
-      readonly local: Extract<JazzStore, { kind: "sqlite" | "memory" }>;
-    };
-
-/**
- * A SQLite core in this process, kept in the directory `path`. It generates
- * its app id on first start and keeps it in its own file, `<path>/jazz.sqlite`,
- * with the rest of its identity, so a copy of that file is the same store
- * (alpha.65's `jazz-alpha59-alpha60-import` leaves an alpha.59 app's id in
- * `<path>/app-id`, which the first open takes over). To
- * open a copy beside the original, detach it first: `jazz-tools store detach`. Large
- * values' bytes go to `blobs`, by default `files()` in `<path>/blobs`.
- *
- * Only one process can open `path` at a time (it holds `<path>/jazz.lock`
- * while the core is open); a second one fails with "already open". It
- * refuses to start on serverless hosts with no lasting disk (Vercel, AWS
- * Lambda, Netlify): use `vercel()` or `remote()` there.
- */
-export function sqlite(options: {
-  path: string;
-  blobs?: BlobStore;
-}): Extract<JazzStore, { kind: "sqlite" }> {
-  refuseStoreAppId("sqlite", options);
-  const blobs = options.blobs ?? files();
-  if (
-    blobs !== "sqlite" &&
-    (typeof blobs !== "object" || (blobs.kind !== "files" && blobs.kind !== "s3"))
-  ) {
-    throw new Error('sqlite(): blobs must be files(), s3() or "sqlite"');
-  }
-  return { kind: "sqlite", path: options.path, blobs };
-}
-
-/**
- * An in-memory core in this process: for tests and throwaway previews. Each
- * one is its own store, with a new app id.
- */
-export function memory(options?: { appId?: never }): Extract<JazzStore, { kind: "memory" }> {
-  refuseStoreAppId("memory", options);
-  return { kind: "memory" };
-}
-
-/** Stores keep their own app id; one passed from JavaScript is refused, not ignored. */
-function refuseStoreAppId(store: string, options: unknown): void {
-  if (typeof options === "object" && options !== null && "appId" in options) {
-    throw new Error(
-      `${store}(): appId is not an option: the store keeps its own app id. To keep an alpha.59 app's id, import its data with \`jazz-alpha59-alpha60-import import --app-id\` from the v2.0.0-alpha.65 release.`,
-    );
-  }
-}
-
-/**
- * The credential this backend presents to its core, fresh for each request
- * and socket: the app's secret, or a token that proves which workload this
- * is (a sync server started with `--trusted-workload-*` accepts its
- * platform's OIDC token, such as a Vercel function's).
- */
-export type BackendCredential = () => string | Promise<string>;
-
-/**
- * A core running elsewhere (Jazz Cloud, or a sync server you run), serving
- * the app `appId`, reached from this backend with the app's one secret (its
- * admin secret), or with a `backendCredential` of your own. Browsers still
- * talk only to your backend: it decides who each user is, and the core
- * trusts it to say so. The secret never leaves your server.
- */
-export function remote(
-  options:
-    | { url: string; appId: string; secret: string }
-    | { url: string; appId: string; backendCredential: BackendCredential },
-): Extract<JazzStore, { kind: "remote" }> {
-  const appId = options.appId;
-  if (typeof appId !== "string" || !appId.trim()) {
-    throw new Error("remote(): appId must name the app the core serves (it is empty)");
-  }
-  let backendCredential: BackendCredential;
-  let secret: string | undefined;
-  if ("backendCredential" in options) {
-    backendCredential = options.backendCredential;
-  } else {
-    secret = options.secret;
-    if (secret === undefined && "adminSecret" in options) {
-      throw new Error(
-        "remote(): `adminSecret` and `backendSecret` were replaced by one `secret`, the app's admin secret",
-      );
-    }
-    if (typeof secret !== "string" || !secret.trim()) {
-      throw new Error("remote(): secret must be the app's admin secret (it is empty)");
-    }
-    const given = secret;
-    backendCredential = () => given;
-  }
-  return {
-    kind: "remote",
-    url: options.url.replace(/\/+$/, ""),
-    appId,
-    backendCredential,
-    ...(secret === undefined ? {} : { secret }),
-  };
-}
-
-/** The shortest core secret a Durable Object core accepts. */
-const DURABLE_OBJECT_SECRET_MIN_LENGTH = 32;
-/** The hosts a `durableObjects()` url may reach over plain http. */
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-/** How long the store waits for the core to name its app. */
-const DURABLE_OBJECT_APP_TIMEOUT_MS = 30_000;
-/** An app id the core may name: no path separators, dots or line breaks. */
-const DURABLE_OBJECT_APP_ID = /^[A-Za-z0-9_-]{1,128}$/;
-
-/**
- * A core running in a Cloudflare Durable Object: one SQLite-backed object per
- * app, in a Worker you deploy that exports `JazzCore` and forwards requests to
- * it with `routeJazzRequest` (both from `jazz-tools/durable-object`). `url` is
- * that Worker's origin (e.g. `https://my-app-jazz.example.workers.dev`) and
- * `secret` its `JAZZ_CORE_SECRET`: a random string of at least 32 characters
- * that stays the same across deployments. The object keeps its own app id,
- * which this backend asks it for when the store opens.
- *
- * With `binding` (the core in this Worker, e.g. `env.JAZZ`), `secret` is
- * optional: without one the object hands this backend its own secret over
- * RPC, which only code holding the binding can call. It is
- * `JAZZ_CORE_SECRET` if the Worker sets one, else a secret the object made
- * on its first start and keeps in its SQLite.
- *
- * Large values' bytes go where the core's Worker puts them, so there is no
- * `blobs` option here: bind an R2 bucket to that Worker as `JAZZ_BLOBS`
- * (recommended), or they stay in the object's SQLite.
- *
- * The core admits only this backend, which holds the secret; browsers keep
- * talking to your backend. A Durable Object core doesn't run thin-client
- * transactions (your backend runs them, as with any core) and has no
- * HTTP-stream fallback for the backend's own sockets.
- *
- * @experimental Durable Object cores are new; the options and the Worker's
- * bindings may still change.
- */
-export function durableObjects(
-  options: { lifecycle?: DurableObjectLifecycle } & (
-    | { url: string; secret: string; appId?: never }
-    | { binding: CoreBinding; secret?: string; appId?: never }
-  ),
-): Extract<JazzStore, { kind: "durableObjects" }> {
-  if (typeof options === "object" && options !== null && "appId" in options) {
-    throw new Error(
-      "durableObjects(): appId is not an option: the store keeps its own app id, in the Worker's Durable Object",
-    );
-  }
-  const lifecycle = options?.lifecycle;
-  if (lifecycle !== undefined && lifecycle !== "while-connected" && lifecycle !== "hibernate") {
-    throw new TypeError('durableObjects(): lifecycle must be "while-connected" or "hibernate"');
-  }
-  if (typeof options === "object" && options !== null && "binding" in options) {
-    const { binding, secret } = options;
-    if (
-      typeof binding !== "object" ||
-      binding === null ||
-      (typeof (binding as { fetch?: unknown }).fetch !== "function" &&
-        typeof (binding as { idFromName?: unknown }).idFromName !== "function")
-    ) {
-      throw new Error(
-        "durableObjects(): binding must be the Worker's JazzCore Durable Object binding, e.g. env.JAZZ",
-      );
-    }
-    if (secret !== undefined) checkCoreSecret(secret);
-    return {
-      kind: "durableObjects",
-      url: BINDING_ORIGIN,
-      binding,
-      ...(secret !== undefined && { secret }),
-      ...(lifecycle && { lifecycle }),
-    };
-  }
-  const { url, secret } = (options ?? {}) as { url: string; secret: string };
-  let origin: URL | undefined;
-  try {
-    origin = new URL(url);
-  } catch {
-    // Refused below.
-  }
-  if (
-    !origin ||
-    (origin.protocol !== "https:" && origin.protocol !== "http:") ||
-    origin.pathname.replace(/\/+$/, "") !== "" ||
-    origin.search ||
-    origin.hash
-  ) {
-    throw new Error(
-      `durableObjects(): url must be the Worker's origin, like "https://my-app-jazz.example.workers.dev"; got ${JSON.stringify(url)}`,
-    );
-  }
-  if (origin.username || origin.password) {
-    throw new Error(
-      "durableObjects(): url must not carry a user name or password; the core secret is the only credential",
-    );
-  }
-  // The secret goes with every request: in the clear only to this machine
-  // (`wrangler dev`, tests).
-  if (origin.protocol === "http:" && !LOOPBACK_HOSTS.has(origin.hostname)) {
-    throw new Error(
-      `durableObjects(): url must be https:// (http:// only for localhost, 127.0.0.1 or [::1]); got ${JSON.stringify(url)}`,
-    );
-  }
-  checkCoreSecret(secret);
-  return { kind: "durableObjects", url: origin.origin, secret, ...(lifecycle && { lifecycle }) };
-}
-
-function checkCoreSecret(secret: unknown): void {
-  if (typeof secret !== "string" || secret.length < DURABLE_OBJECT_SECRET_MIN_LENGTH) {
-    throw new Error(
-      `durableObjects(): secret must be the Worker's JAZZ_CORE_SECRET, a random string of at least ${DURABLE_OBJECT_SECRET_MIN_LENGTH} characters`,
-    );
-  }
-}
-
-/**
- * The `remote()` store a `durableObjects()` store opens as: the Worker's
- * object tells this backend its app id (`GET /app`, with the core secret).
- */
-async function durableObjectCore(store: Extract<JazzStore, { kind: "durableObjects" }>) {
-  const transport = store.binding ? bindingTransport(store.binding) : networkTransport();
-  // A binding without a secret: the object's own, which only a binding reaches.
-  const secret = store.secret ?? (await bindingCredential(store.binding!));
-  let response: Response;
-  let body: { appId?: unknown } | undefined;
-  try {
-    response = await transport.fetch(`${store.url}/app`, {
-      headers: { [CREDENTIAL_HEADER]: secret },
-      redirect: "manual",
-      signal: AbortSignal.timeout(DURABLE_OBJECT_APP_TIMEOUT_MS),
-    });
-    await refuseRedirect(store.url, `${store.url}/app`, response, "durableObjects()");
-    body = (await response.json().catch(() => undefined)) as typeof body;
-  } catch (error) {
-    if ((error as { name?: unknown } | null)?.name === "TimeoutError") {
-      throw new Error(
-        `createJazz: the Durable Object core at ${store.url} did not answer within ${DURABLE_OBJECT_APP_TIMEOUT_MS / 1000}s; this Jazz tries again on its next use`,
-        { cause: error },
-      );
-    }
-    throw unreachableCore(store.url, error);
-  }
-  if (response.status === 401 || response.status === 403) {
-    throw new Error(
-      `createJazz: the Durable Object core at ${store.url} refused the secret: durableObjects()'s secret must be the Worker's JAZZ_CORE_SECRET`,
-    );
-  }
-  // The id goes into request paths and log lines: only a plain one.
-  if (!response.ok || typeof body?.appId !== "string" || !DURABLE_OBJECT_APP_ID.test(body.appId)) {
-    throw new Error(
-      `createJazz: ${store.url} did not answer as a Jazz Durable Object core (GET /app: ${response.status}); is url the Worker that exports JazzCore, on this jazz-tools version?`,
-    );
-  }
-  return {
-    ...remote({ url: store.url, appId: body.appId, secret }),
-    transport,
-    lifecycle: store.lifecycle,
-  };
-}
-
-/**
- * The store for apps deployed on Vercel. Use it in dev too: outside a
- * production or preview deployment (`next dev`, `vercel dev`, tests) it runs
- * `local`, by default `sqlite({ path: ".jazz/local" })`.
- *
- * Deployed, it runs a core in a persistent Vercel Sandbox in your own Vercel
- * project, with its data on a Drive, in `region` (required, e.g. `"iad1"`,
- * where earlier versions created every core; fixed at creation, and a
- * different region for an existing core throws). `namespace` (required) says which: the
- * Sandbox is `jazz-<project>-<namespace>`, e.g. one core per environment
- * with `namespace: ({ environment }) => environment`, or production's core
- * and one per preview branch with
- * `namespace: ({ environment, branch }) => environment === "production" ? "production" : perBranch(branch)`.
- * It is created on first use, wakes when a request needs it (about a second)
- * and stops after `idleMs` without requests or sockets. The function's Vercel
- * OIDC token is its only credential, so there are no secrets and no env vars:
- * the core admits only tokens naming the workload its first start pinned
- * (team, project and environment by name), and a deployment of another
- * environment refuses to start or retarget it. All previews share one
- * workload, so preview branches' cores are kept apart, not secured from each
- * other. Anyone with Sandbox access to the project controls its cores. The
- * token comes with each request (it can't be read at module scope), so the
- * core opens on the first request, not when `createJazz` is called; work
- * between requests uses the freshest one seen, and open sockets outlive its
- * expiry. A team or project rename (or
- * a change of OIDC issuer mode) changes the workload: delete `/data/trust` in
- * the Sandbox to re-pin the core. Install `@vercel/sandbox` and
- * `@vercel/functions` next to `jazz-tools`. A deployment of a newer jazz-tools
- * restarts the core on its version, and an older deployment never moves it
- * back. Branch cores are not deleted when a branch merges yet: each keeps its
- * Sandbox and a Drive of up to `maxDriveBytes` until you remove them.
- */
-export function vercel(
-  options: VercelStoreOptions & { local?: Extract<JazzStore, { kind: "sqlite" | "memory" }> },
-): JazzStore {
-  // Refused here, not on the first deployed request: in dev the local
-  // store runs and would never read them.
-  refuseVercelAppId(options ?? {});
-  refuseVercelName(options ?? {});
-  checkNamespaceOption(options ?? {});
-  checkRegionOption(options ?? {});
-  const { local, ...rest } = options;
-  return { kind: "vercel", options: rest, local: local ?? sqlite({ path: ".jazz/local" }) };
-}
-
-function blobOptions(blobs: BlobStore): {
-  blobs: "files" | "s3" | "sqlite";
-  blobsDir?: string;
-  s3Bucket?: string;
-  s3Region?: string;
-  s3Endpoint?: string;
-  s3Prefix?: string;
-} {
-  if (blobs === "sqlite") return { blobs: "sqlite" };
-  if (blobs.kind === "s3") {
-    return {
-      blobs: "s3",
-      ...(blobs.bucket === undefined ? {} : { s3Bucket: blobs.bucket }),
-      ...(blobs.region === undefined ? {} : { s3Region: blobs.region }),
-      ...(blobs.endpoint === undefined ? {} : { s3Endpoint: blobs.endpoint }),
-      ...(blobs.prefix === undefined ? {} : { s3Prefix: blobs.prefix }),
-    };
-  }
-  return { blobs: "files", ...(blobs.dir === undefined ? {} : { blobsDir: blobs.dir }) };
-}
+import { importWs } from "./ws-peer.js";
 
 declare const localFirstGuestBrand: unique symbol;
 
@@ -1086,21 +690,9 @@ const STRIPPED_HEADERS = [
   "x-jazz-backend-access",
   "x-jazz-internal-workload-vouched",
 ];
-const CREDENTIAL_HEADER = "x-jazz-backend-credential";
-const ACCESS_HEADER = "x-jazz-backend-access";
 // What the secret slots carry to a remote core: the access stated next to
 // the backend credential decides what a request gets, not these.
 const STAND_IN_SECRET = "stated-by-backend-credential";
-
-/**
- * The app's secret, when this backend holds it: `remote()`'s `secret`, or
- * an in-process core's own. A core reached with a backend credential holds
- * only {@link STAND_IN_SECRET}, which is no secret.
- */
-function appSecretOf(store: JazzStore, core: { adminSecret: string }): string | undefined {
-  if (store.kind === "remote" && store.secret) return store.secret;
-  return core.adminSecret === STAND_IN_SECRET ? undefined : core.adminSecret;
-}
 
 /**
  * The refusal of every local-first identity by a core that admits none: one
@@ -1160,73 +752,6 @@ const MAX_STREAM_MESSAGE_BYTES = 2 * 1024 * 1024;
  * client ignored flow control and its session ends.
  */
 const MAX_WAITING_SESSION_BYTES = 32 * 1024 * 1024;
-
-interface CoreReply {
-  status: number;
-  headers: string[][];
-  body: Uint8Array;
-}
-
-/** One sync session on the core. */
-export interface CoreSocket {
-  /** False once the session ended. */
-  send(data: Uint8Array): boolean;
-  /**
-   * `send`, resolving once the session has read enough of the messages
-   * before it, so a host that awaits it holds a fast client back. A core
-   * without it takes `send`'s word. Don't call `send` while a
-   * `sendWithRoom` is pending: it can overtake the waiting message.
-   */
-  sendWithRoom?(data: Uint8Array): Promise<boolean>;
-  close(): void;
-  /**
-   * Resolves once the session reaches the core. A session that never does
-   * ends with its close event instead, and this stays pending. Without it,
-   * the session counts as open at once (a core in this process).
-   */
-  readonly opened?: Promise<void>;
-}
-
-/**
- * The access this backend states for a request or socket: `admin` (schema,
- * permissions and account admin calls), `backend` (its own client, and
- * sessions it vouches for) or `session` (a guest's session, or a public
- * route, relayed as is).
- */
-type BackendAccess = "admin" | "backend" | "session";
-
-/** The core this backend fronts: in this process, or reached over the network. */
-interface Core {
-  /**
-   * The app the core serves: the one `remote()` names, or the id an
-   * in-process or Vercel core keeps with its data.
-   */
-  readonly appId: string;
-  /** What an in-process SQLite core keeps for signing agent tokens. */
-  readonly tokenSecret?: string;
-  /** Where this process's own clients reach it. */
-  readonly serverUrl: string;
-  /**
-   * What requests and preludes carry in their secret slots: the core's own
-   * secrets in this process. A remote core replaces them by the `access`
-   * stated next to the backend credential.
-   */
-  readonly adminSecret: string;
-  readonly backendSecret: string;
-  handle(
-    method: string,
-    path: string,
-    headers: string[][],
-    body: Uint8Array,
-    access?: BackendAccess,
-  ): Promise<CoreReply>;
-  openSocket(
-    headers: string[][],
-    onEvent: (error: Error | null, event: JazzCoreSocketEvent) => void,
-    access?: BackendAccess,
-  ): CoreSocket;
-  close(): Promise<void>;
-}
 
 /** What `inspector` is when createJazz isn't given one: one object, so the Inspector reads it once. */
 const NO_INSPECTOR_OPTIONS: InspectorOptions = Object.freeze({});
@@ -1330,9 +855,7 @@ function inProcessWebSocket(
       try {
         while (this.outbox.length > 0 && this.readyState === 1 && this.session) {
           const data = this.outbox.shift()!;
-          const sent = this.session.sendWithRoom
-            ? await this.session.sendWithRoom(data)
-            : this.session.send(data);
+          const sent = await this.session.send(data);
           if (!sent) break;
         }
       } catch (error) {
@@ -1442,11 +965,6 @@ export function pinnedSocket(socket: CoreSocket, bundle: () => string | undefine
       const pinned = pin(data);
       return pinned !== null && socket.send(pinned);
     },
-    async sendWithRoom(data) {
-      const pinned = pin(data);
-      if (pinned === null) return false;
-      return socket.sendWithRoom ? socket.sendWithRoom(pinned) : socket.send(pinned);
-    },
     close: () => socket.close(),
     ...(socket.opened ? { opened: socket.opened } : {}),
   };
@@ -1471,85 +989,6 @@ function withBundle(prelude: Uint8Array, bundle: string | undefined): Uint8Array
   );
 }
 
-/** `bundle` is the published bundle every socket the core opens is pinned to. */
-async function openInProcessCore(
-  store: Extract<JazzStore, { kind: "sqlite" | "memory" }>,
-  bundle: () => string | undefined,
-): Promise<Core> {
-  const backendSecret = randomBytes(32).toString("base64url");
-  const adminSecret = randomBytes(32).toString("base64url");
-  // The core holds `<path>/jazz.lock` with an OS lock while it's open.
-  if (store.kind === "sqlite") refuseServerlessDisk(store.path);
-  // A SQLite store keeps its app id in its own file: a new one on first
-  // start, so the app's identities stay the same across restarts (and
-  // restores of the file) without the app naming an id.
-  const core = await inProcessCore(store.kind).open({
-    ...(store.kind === "sqlite" ? {} : { appId: randomUUID() }),
-    backendSecret,
-    adminSecret,
-    ...(store.kind === "sqlite"
-      ? { dataDir: store.path, ...blobOptions(store.blobs) }
-      : { inMemory: true }),
-  });
-  const handle = async (method: string, path: string, headers: string[][], body: Uint8Array) =>
-    core.handle(method, path, headers, Buffer.from(body));
-  const serverUrl = `http://jazz-${randomUUID()}.invalid`;
-  const unregister = registerInProcessTransport(serverUrl, {
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const url = new URL(request.url);
-      return coreResponse(
-        await handle(
-          request.method,
-          url.pathname + url.search,
-          [...request.headers].map(([name, value]) => [name, value]),
-          new Uint8Array(await request.arrayBuffer()),
-        ),
-      );
-    },
-    // This process's own clients: no handshake deadline, as a burst of
-    // synchronous writes right after one opens holds its Hello back.
-    WebSocket: inProcessWebSocket((_url, onEvent) =>
-      pinnedSocket(core.openInProcessSocket(onEvent), bundle),
-    ),
-  });
-  const appId = core.appId;
-  const opened: Core = {
-    appId,
-    ...(core.tokenSecret == null ? {} : { tokenSecret: core.tokenSecret }),
-    serverUrl,
-    adminSecret,
-    backendSecret,
-    handle,
-    openSocket: (headers, onEvent) => pinnedSocket(core.openSocket(headers, onEvent), bundle),
-    async close() {
-      unregister();
-      await core.close();
-    },
-  };
-  return opened;
-}
-
-/**
- * Serverless functions have no disk that outlives an instance (or none
- * writable at all), so a sqlite store there loses data silently.
- */
-function refuseServerlessDisk(dir: string): void {
-  const host = onVercelHost()
-    ? "Vercel"
-    : process.env.AWS_LAMBDA_FUNCTION_NAME
-      ? "AWS Lambda"
-      : process.env.NETLIFY
-        ? "Netlify"
-        : undefined;
-  if (!host) return;
-  throw new Error(
-    `sqlite({ path: ${JSON.stringify(dir)} }) can't keep data on ${host}: its functions have no lasting disk. ` +
-      (host === "Vercel" ? "Use vercel(), whose local store runs sqlite() in dev, or " : "Use ") +
-      "remote({ url, appId, secret }) to a sync server or Jazz Cloud.",
-  );
-}
-
 /** The access a request from this process's own clients asks for, by the secret slot it fills. */
 function accessOffered(headers: Headers): BackendAccess {
   if (headers.has("x-jazz-admin-secret")) return "admin";
@@ -1557,158 +996,28 @@ function accessOffered(headers: Headers): BackendAccess {
   return "session";
 }
 
-/**
- * A core reached over the network. Every request and socket carries the
- * backend credential and the access it states; a core that trusts a workload
- * admits nothing else, and either way the secrets a request offers itself
- * never count next to it. `secrets` fill the secret slots (stand-ins unless
- * the caller holds the real ones).
- */
-function openRemoteCore(
-  appId: string,
-  target: {
-    url: string;
-    backendCredential: BackendCredential;
-    secrets?: { adminSecret: string; backendSecret: string };
-    transport?: CoreTransport;
-    lifecycle?: DurableObjectLifecycle;
-  },
+/** Register the backend client's local route and pin all sockets to the published bundle. */
+function attachCore(
+  connection: JazzCoreTransport,
   bundle: () => string | undefined,
-): Core {
-  const socketUrl = `${target.url.replace(/^http/, "ws")}/apps/${encodeURIComponent(appId)}/ws`;
-  const transport = target.transport ?? networkTransport();
-  const credentialHeaders = async (access: BackendAccess): Promise<string[][]> => {
-    const credential = await target.backendCredential();
-    if (typeof credential !== "string" || !credential) {
-      throw new Error("backendCredential() returned no credential");
-    }
-    return access === "session"
-      ? [[CREDENTIAL_HEADER, credential]]
-      : [
-          [CREDENTIAL_HEADER, credential],
-          [ACCESS_HEADER, access],
-        ];
-  };
-  const withoutStated = (headers: string[][]) =>
-    headers.filter(([name]) => {
-      const lower = name!.toLowerCase();
-      return lower !== CREDENTIAL_HEADER && lower !== ACCESS_HEADER;
-    });
-
-  const core: Core = {
-    appId,
-    serverUrl: `http://jazz-remote-${randomUUID()}.invalid`,
-    adminSecret: target.secrets?.adminSecret ?? STAND_IN_SECRET,
-    backendSecret: target.secrets?.backendSecret ?? STAND_IN_SECRET,
-    async handle(method, path, headers, body, access = "session") {
-      const requestUrl = `${target.url}${path}`;
-      const response = await transport.fetch(requestUrl, {
-        method,
-        // The request carries this backend's credential: never to another
-        // URL. ("manual", not "error", which workerd doesn't implement.)
-        redirect: "manual",
-        headers: [...withoutStated(headers), ...(await credentialHeaders(access))].map(
-          ([name, value]) => [name!, value!] as [string, string],
-        ),
-        ...(method === "GET" || method === "HEAD" ? {} : { body: body as BodyInit }),
-      });
-      await refuseRedirect(target.url, requestUrl, response);
-      const replyHeaders: string[][] = [];
-      response.headers.forEach((value, name) => {
-        // fetch already decoded the body.
-        if (name !== "content-encoding" && name !== "content-length") {
-          replyHeaders.push([name, value]);
-        }
-      });
-      return {
-        status: response.status,
-        headers: replyHeaders,
-        body: new Uint8Array(await response.arrayBuffer()),
-      };
-    },
-    openSocket: (_headers, onEvent, access = "session") =>
-      pinnedSocket(connect(socketUrl, onEvent, access), bundle),
-    async close() {
-      unregister();
-    },
-  };
-  // Browsers' own headers stay here: the core sees only this backend.
-  function connect(
-    url: string,
-    onEvent: (error: Error | null, event: JazzCoreSocketEvent) => void,
+  options: Parameters<JazzCoreOpenContext["connect"]>[1],
+): JazzCore {
+  const open = (
+    path: string,
+    headers: string[][],
+    onEvent: Parameters<JazzCoreTransport["openSocket"]>[2],
     access: BackendAccess,
-  ): CoreSocket {
-    let ws: CoreWebSocket | undefined;
-    const queued: Uint8Array[] = [];
-    let ended = false;
-    let markOpened!: () => void;
-    const opened = new Promise<void>((resolve) => {
-      markOpened = resolve;
-    });
-    const finish = (code: number, reason: string) => {
-      if (ended) return;
-      ended = true;
-      onEvent(null, { kind: "close", code, reason });
-    };
-    credentialHeaders(access)
-      .then((headers) => {
-        if (ended) return;
-        if (target.lifecycle === "hibernate")
-          headers.push(["x-jazz-socket-lifecycle", "hibernate"]);
-        ws = transport.openWebSocket(url, Object.fromEntries(headers));
-        ws.binaryType = "arraybuffer";
-        ws.addEventListener("open", () => {
-          for (const data of queued.splice(0)) ws!.send(data as Uint8Array<ArrayBuffer>);
-          if (!ended) markOpened();
-        });
-        ws.addEventListener("message", (event) => {
-          const data =
-            typeof event.data === "string"
-              ? new TextEncoder().encode(event.data)
-              : new Uint8Array(event.data as ArrayBuffer);
-          onEvent(null, { kind: "message", data });
-        });
-        ws.addEventListener("close", (event) => finish(event.code, event.reason));
-        // A socket that never connects (the core is down or restarting) can
-        // report only the error, and stay CONNECTING: without this, the link
-        // waits on it forever instead of retrying.
-        ws.addEventListener("error", () => {
-          finish(1006, "connection to the core failed");
-          try {
-            ws?.close();
-          } catch {
-            // Already closing.
-          }
-        });
-      })
-      // A failing credential hook, or a socket that can't even be created.
-      .catch((error: unknown) =>
-        finish(1011, error instanceof Error ? error.message : "no backend credential"),
-      );
-    return {
-      send(data) {
-        if (ended) return false;
-        if (ws?.readyState === 1) ws.send(data as Uint8Array<ArrayBuffer>);
-        else queued.push(data);
-        return true;
-      },
-      close() {
-        ended = true;
-        ws?.close();
-      },
-      opened,
-    };
-  }
+  ) => pinnedSocket(connection.openSocket(path, headers, onEvent, access), bundle);
   // This process's own clients (the backend's session) reach the core
   // through an in-process origin, so they present the credential too.
-  const unregister = registerInProcessTransport(core.serverUrl, {
+  const route = routeJazzCoreClient({
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
       const headers: string[][] = [];
       request.headers.forEach((value, name) => headers.push([name, value]));
       return coreResponse(
-        await core.handle(
+        await connection.handle(
           request.method,
           url.pathname + url.search,
           headers,
@@ -1718,14 +1027,25 @@ function openRemoteCore(
       );
     },
     WebSocket: inProcessWebSocket((url, onEvent) => {
+      if (options?.openClientSocket) return pinnedSocket(options.openClientSocket(onEvent), bundle);
       const { pathname, search } = new URL(url);
-      return pinnedSocket(
-        connect(`${target.url.replace(/^http/, "ws")}${pathname}${search}`, onEvent, "backend"),
-        bundle,
-      );
+      return open(pathname + search, [], onEvent, "backend");
     }),
   });
-  return core;
+  return {
+    appId: connection.appId,
+    ...route,
+    adminSecret: options?.adminSecret ?? STAND_IN_SECRET,
+    backendSecret: options?.backendSecret ?? STAND_IN_SECRET,
+    handle: (method, path, headers, body, access = "session") =>
+      connection.handle(method, path, headers, body, access),
+    openSocket: (headers, onEvent, access = "session") =>
+      open(`/apps/${encodeURIComponent(connection.appId)}/ws`, headers, onEvent, access),
+    async close() {
+      route.close();
+      await connection.close();
+    },
+  };
 }
 
 /**
@@ -1796,21 +1116,6 @@ function jazzSettings(options: CreateJazzOptions): JazzSettings {
   return { basePath, publicUrls, allowedOrigins };
 }
 
-/** The store this process runs: `vercel()` outside a Vercel deployment runs its `local` store. */
-function runningStore(store: JazzStore): JazzStore {
-  return store.kind === "vercel" && !onVercelDeployment() ? store.local : store;
-}
-
-/** The line a store logs when it opens (a `vercel()` core logs its own). */
-function storeOpenedLine(
-  store: Exclude<JazzStore, { kind: "vercel" | "durableObjects" }>,
-  provider: JazzStore["kind"],
-): string {
-  if (store.kind === "sqlite") return `jazz: store sqlite at ${store.path}`;
-  if (store.kind === "memory") return "jazz: store memory (its data lasts as long as this process)";
-  return `jazz: store ${provider} at ${store.url} (app ${store.appId})`;
-}
-
 /** A Jazz with its store open: what a `createJazz` facade hands each call to. */
 interface OpenedJazz extends Omit<Jazz, "ready" | "db" | "attach"> {
   readonly db: Db;
@@ -1820,44 +1125,37 @@ interface OpenedJazz extends Omit<Jazz, "ready" | "db" | "attach"> {
   markAttached(): void;
   /** Apply a later `createJazz` call's app, permissions and options to this open store. */
   reload(options: CreateJazzOptions): Promise<void>;
+  /** What keeps this Jazz from closing as idle now, or undefined when nothing does. */
+  busy(): string | undefined;
 }
 
 /**
  * Open `store` and apply the schema, migrations and permissions `options`
  * declare to its core.
  */
-async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise<OpenedJazz> {
-  const store = opening.kind === "durableObjects" ? await durableObjectCore(opening) : opening;
+async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<OpenedJazz> {
+  await compiledApp(initial);
   let options = initial;
   let { basePath, publicUrls, allowedOrigins } = jazzSettings(options);
   // The bundle this backend published: every socket to the core carries it,
   // and the core governs this backend's sessions by its permissions alone.
   let pin: string | undefined;
-  const bundle = () => pin;
-  const core =
-    store.kind === "remote"
-      ? openRemoteCore(store.appId, store, bundle)
-      : store.kind === "vercel"
-        ? await openVercelCore({
-            options: store.options,
-            // The function's OIDC token is the core's only credential.
-            openRemote: ({ appId, url, backendCredential }) =>
-              openRemoteCore(appId, { url, backendCredential }, bundle),
-          })
-        : await openInProcessCore(store, bundle);
-  // A vercel() core says which it opened itself.
-  if (store.kind !== "vercel") logStoreOpened(storeOpenedLine(store, opening.kind));
+  const core = await store.open({
+    routeClient: routeJazzCoreClient,
+    connect: (transport, options) => attachCore(transport, () => pin, options),
+  });
   const appId = core.appId;
+  // The environment the backend's own session opens the app in; the
+  // clients serving thin sessions' transactions build their keyless hooks
+  // for the same one.
+  const environment = DEFAULT_ENVIRONMENT;
   const issuer = BACKEND_USER_ISSUER;
-  // An in-memory store's agent tokens last as long as its data: this process.
-  const memoryTokenSecret = newTokenSecret();
 
   /** Publish `next`'s bundle: what it is pinned by. Publishing one already published changes nothing. */
   const publish = async (next: CreateJazzOptions) => {
-    await compiledPermissions(next);
     return applyBundle(core.serverUrl, {
       ...next,
-      loaded: compiled.get(next)!,
+      loaded: await compiledApp(next),
       appId,
       adminSecret: core.adminSecret,
       quiet: testHarnessOptions.has(next),
@@ -1872,8 +1170,9 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     pin = published ?? (await publish(next));
     const session = await openJazzSession({
       appId,
+      env: environment,
       app: next.app,
-      permissions: await compiledPermissions(next),
+      permissions: compiledPermissionsOf(next),
       serverUrl: core.serverUrl,
       driver: { type: "memory" },
       initial: { backendSecret: core.backendSecret },
@@ -1892,7 +1191,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     ({ session, client: backend } = await backendSession(options));
   } catch (error) {
     await core.close();
-    throw store.kind === "remote" ? unreachableCore(store.url, error) : error;
+    throw error;
   }
 
   let backendClients = backendClientVerifier(options.backendClients ?? []);
@@ -2094,6 +1393,118 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   }
 
   /**
+   * Whether the core founds a device account under this app's id when this
+   * backend vouches for that namespace (`local_first_founding`), from
+   * `GET /apps/<id>/backend/features`: true, false (a core that says no, or
+   * one from before the route, which answers 404 and founds a browser's
+   * device accounts under the endpoint only), or undefined while the core
+   * can't be asked (unreachable, a 5xx, still starting). Only answers are
+   * kept: a yes for good, a no for a few minutes (the core may be upgraded);
+   * an unknown is asked again next time, never taken for a no.
+   */
+  let localFirstFoundingKnown: { supported: boolean; at: number } | undefined;
+  let localFirstFoundingAsked: Promise<boolean | undefined> | undefined;
+  async function coreFoundsUnderAppId(): Promise<boolean | undefined> {
+    const known = localFirstFoundingKnown;
+    if (known && (known.supported || Date.now() - known.at < 5 * 60_000)) return known.supported;
+    localFirstFoundingAsked ??= (async () => {
+      let supported: boolean | undefined;
+      try {
+        const response = await core.handle(
+          "GET",
+          `/apps/${encodeURIComponent(accountAppId(appId))}/backend/features`,
+          [["x-jazz-backend-secret", core.backendSecret]],
+          new Uint8Array(0),
+          "backend",
+        );
+        if (response.status === 404) supported = false;
+        else if (response.status === 200) {
+          const features = JSON.parse(new TextDecoder().decode(response.body)) as {
+            localFirstFounding?: unknown;
+          };
+          supported = features?.localFirstFounding === true;
+        }
+      } catch {
+        // Unreachable or unreadable: unknown, asked again next time.
+      }
+      if (supported !== undefined) localFirstFoundingKnown = { supported, at: Date.now() };
+      return supported;
+    })().finally(() => {
+      localFirstFoundingAsked = undefined;
+    });
+    return localFirstFoundingAsked;
+  }
+
+  /**
+   * What a browser asks before it founds a device account
+   * (`GET <basePath>/apps/<scope>/accounts/founding`): the app id to found it
+   * under, when the core founds device accounts under it on this backend's
+   * word (see `coreFoundsUnderAppId`), else nothing, and the browser founds
+   * under its endpoint as before. The app id isn't secret: it names the app.
+   * POSTed a device key's proof (its plain-text body), also where that
+   * key's account was founded (`founded`: "app", one of this endpoint's
+   * URLs, or null for a key the core doesn't know).
+   */
+  async function localFirstFounding(request: Request): Promise<Response> {
+    // GET: the app id. POST, with a device key's proof as its plain-text
+    // body: also where that key's account was founded. Both are requests a
+    // page on another origin makes with no preflight.
+    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "POST")
+      return new Response(null, { status: 405 });
+    const supported = await coreFoundsUnderAppId();
+    // Not known yet: the browser asks again (an app that encrypts waits),
+    // rather than found its first account under the endpoint for good.
+    if (supported === undefined)
+      return new Response("core unavailable", {
+        status: 503,
+        headers: { "Cache-Control": "no-store", "Retry-After": "5" },
+      });
+    if (!supported) return Response.json({}, { headers: { "Cache-Control": "no-store" } });
+    // A key the browser restores (a backup, another browser) proves itself
+    // (a proof signed by that key, POSTed as the body): say which
+    // namespace its account was founded in, so the browser opens that
+    // account, not one under its own default. Only to the key's holder.
+    // A proof is a few hundred bytes: a body that says it's longer isn't read.
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    const body =
+      request.method === "POST" && !(declared > MAX_FOUNDING_PROOF_BYTES)
+        ? (await request.text()).trim()
+        : "";
+    const token =
+      body.length > 0 &&
+      body.length <= MAX_FOUNDING_PROOF_BYTES &&
+      parseJwtPayload(body)?.iss === LOCAL_FIRST_JWT_ISSUER
+        ? body
+        : null;
+    const proven = token === null ? null : guestAudience(request, token);
+    let founded: "app" | "endpoint" | null | undefined;
+    if (proven) {
+      const { subject } = proven;
+      try {
+        const { account } = await adminAccounts("resolve", {
+          identity: { issuer: LOCAL_FIRST_JWT_ISSUER, subject },
+        });
+        if (account === localFirstAccountId(appId, subject)) founded = "app";
+        else if (
+          endpointAudiences(request).some(
+            (endpoint) => account === localFirstAccountId(endpoint, subject),
+          )
+        )
+          founded = "endpoint";
+        // Any other account (another endpoint's): unknown, said as nothing.
+      } catch (error) {
+        const { status, code } = error as { status?: number; code?: string };
+        if (status === 404 && code === "identity_not_assigned") founded = null;
+        // Otherwise unknown: the browser keeps its default.
+      }
+    }
+    return Response.json(
+      { appId: accountAppId(appId), ...(founded !== undefined ? { founded } : {}) },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  /**
    * The keys this backend signs its own statements with (link challenges,
    * session renewal tickets), one per label: derived from the app's secret
    * when this backend holds it, else from the backend signing key the core
@@ -2101,7 +1512,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
    */
   const signingKey = backendSigningKeys({
     appId: accountAppId(appId),
-    secret: appSecretOf(store, core),
+    secret: core.appSecret,
     fetchShared: async () => {
       const response = await core.handle(
         "GET",
@@ -2594,6 +2005,9 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       trusted: link.trusted,
       webSocket,
       migrations: shippedMigrations(resolveSchemaSource(options.app)),
+      // An app that declares encryption: the client holds no keys, as the
+      // backend's own does, and refuses encrypted writes itself.
+      keyless: keylessBackend(options.app, appId, environment),
     });
     thinClients += 1;
     let closed = false;
@@ -2892,8 +2306,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
             .then(async (ok) => {
               if (!ok || ended || !socket) return false;
               const core = socket;
-              const toCore = (message: Uint8Array) =>
-                core.sendWithRoom ? core.sendWithRoom(message) : core.send(message);
+              const toCore = (message: Uint8Array) => core.send(message);
               if (!helloSeen) {
                 helloSeen = true;
                 if (asksThinResults(data) && thinLink)
@@ -3043,6 +2456,13 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     if (separateAuth) {
       for (const field of PRELUDE_CREDENTIAL_FIELDS) delete parsed[field];
     }
+    // The namespace a guest founded its device account under (this app's id),
+    // stated beside its token: the backend's word on it, once checked here,
+    // is what the core founds by (top-level `local_first_founding`). Never
+    // passed on as the client stated it.
+    // Read from `auth` alone: a top-level copy is the backend's word, which
+    // a client never states (`PRELUDE_CREDENTIAL_FIELDS` drops it).
+    const statedFounding = takeStatedFounding(parsed, auth);
     const client = await backendClients.resolve(request);
     if (client === "refused") return UNVERIFIED_CREDENTIAL;
     if (client?.kind === "backend") {
@@ -3084,6 +2504,19 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       if (!audience) return UNVERIFIED_CREDENTIAL;
       // Guests are off unless the app's `authenticate` lets this one in.
       if (!(await acceptsGuest(request))) return UNVERIFIED_CREDENTIAL;
+      // A founding other than this app's id, or one a core that founds only
+      // under the endpoint would ignore (and then refuse the account for):
+      // refused here, by a reason the client can read.
+      if (statedFounding != null) {
+        if (statedFounding !== accountAppId(appId)) return UNVERIFIED_CREDENTIAL;
+        const supported = await coreFoundsUnderAppId();
+        // Not known yet: a dropped link the client retries, not a refusal.
+        if (supported === undefined)
+          throw new Error(
+            "createJazz: the core can't be asked yet whether it founds device accounts under the app id",
+          );
+        if (!supported) return UNVERIFIED_CREDENTIAL;
+      }
       if (audience.endpoint === undefined) {
         // Its own token decides who it is; the backend's secret only vouches
         // for the bundle this socket is pinned to (see `pinnedSocket`).
@@ -3100,6 +2533,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       const vouched = {
         ...parsed,
         local_first_audience: audience.endpoint,
+        ...(statedFounding != null ? { local_first_founding: statedFounding } : {}),
         auth: vouchedAuth(auth),
       };
       // The backend's word on the endpoint needs backend access; the
@@ -3735,13 +3169,12 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   }
 
   /**
-   * Answer `request`. `upgrades`: whether the handler it came through
-   * upgrades sockets on this host, which decides what a plain request for
-   * the socket path is told.
+   * Fetch and Next handlers can return an upgrade response. A Node HTTP
+   * handler receives upgrades separately through attach().
    */
-  async function handle(request: Request, upgrades = upgradesSockets): Promise<Response> {
+  async function handle(request: Request, handler?: "fetch" | "next"): Promise<Response> {
     try {
-      return await route(request, upgrades);
+      return await route(request, handler);
     } catch (error) {
       if (error instanceof AuthenticateExpiresAtError) {
         // The app's own setup is wrong, the same way on every request: tell
@@ -3805,9 +3238,15 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     return response;
   }
 
-  async function route(request: Request, upgrades: boolean): Promise<Response> {
+  async function route(request: Request, handler?: "fetch" | "next"): Promise<Response> {
     const path = innerPath(request);
     if (path === null) return new Response("Not found", { status: 404 });
+    // Read by a page on any origin (a backend on another origin than its
+    // app): it carries no cookie, and says nothing that isn't public but to
+    // the holder of the key a proof names.
+    if (/^\/apps\/[^/]+\/accounts\/founding$/.test(path)) {
+      return withFoundingCors(await localFirstFounding(request));
+    }
     if (request.method !== "GET" && request.method !== "HEAD" && !originAllowed(request)) {
       return new Response("origin not allowed", { status: 403 });
     }
@@ -3840,19 +3279,21 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       if (id && request.method === "DELETE") return endStream(id, request);
       return new Response(null, { status: 405 });
     }
-    if (path.endsWith("/ws")) {
-      // A plain request for the socket path: the browser client asks this
-      // after a socket failed before it opened. Where this host upgrades
-      // sockets (attach(), or Vercel), that failure was transient (a
-      // restart, a draining instance) and the client should retry the
-      // socket. Only where it can't does the marker send it to the stream
-      // at once; the client also switches after several failed sockets in
-      // a row, when something in between doesn't pass upgrades on. It asks
-      // with a POST, so a page origin the socket was refused for is refused
-      // here too (403, above), and not taken for a proxy's doing.
-      if (upgrades) {
-        return new Response("Upgrade to a WebSocket", { status: 426 });
+    if (SOCKET_PATH.test(path)) {
+      const upgrading =
+        request.method === "GET" && request.headers.get("upgrade")?.toLowerCase() === "websocket";
+      if (upgrading && !originAllowed(request))
+        return new Response("origin not allowed", { status: 403 });
+      const upgrade = handler && (await options.store.getWebSocketUpgrade?.(handler));
+      if (upgrading && upgrade) {
+        return upgrade(request, (socket) => acceptSocket(request, socket), {
+          maxPayload: MAX_STREAM_MESSAGE_BYTES,
+        });
       }
+      // A probe after a failed upgrade retries the socket when this handler
+      // supports it, or when the app takes upgrades through attach/acceptSocket.
+      if (upgradesSockets || upgrade)
+        return new Response("Upgrade to a WebSocket", { status: 426 });
       return useHttpStream();
     }
     if (!PUBLIC_APP_ROUTES.test(path)) return new Response("Not found", { status: 404 });
@@ -3868,57 +3309,10 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       await core.handle(
         request.method,
         corePath + url.search,
-        store.kind === "remote" || store.kind === "vercel"
-          ? headers.filter(([name]) => REMOTE_FORWARDED_HEADERS.includes(name!.toLowerCase()))
-          : headers,
+        headers.filter(([name]) => REMOTE_FORWARDED_HEADERS.includes(name!.toLowerCase())),
         body,
       ),
     );
-  }
-
-  async function nextHandler(request: Request): Promise<Response> {
-    const path = innerPath(request);
-    // On Vercel this handler upgrades sockets (below), once `ws` is
-    // installed; elsewhere (next dev) only if attach() runs on the same
-    // server. Where it can't, a socket gets the HTTP stream marker, as a
-    // plain request for the socket path does.
-    const onVercel = onVercelHost();
-    const vercelUpgrades = onVercel && (await vercelUpgradesSockets());
-    if (
-      request.method === "GET" &&
-      path?.endsWith("/ws") &&
-      request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
-      onVercel
-    ) {
-      if (!originAllowed(request)) return new Response("origin not allowed", { status: 403 });
-      if (!vercelUpgrades) return useHttpStream();
-      // An optional peer: a literal import inside `try`, so bundlers report
-      // a missing one at runtime, not on every route (see importSandboxSdk).
-      let vercelFunctions: {
-        upgradeWebSocket(
-          handler: (ws: WsLikeSocket) => void,
-          options?: { maxPayload?: number },
-        ): Response;
-        getDeadline?(): Date | undefined;
-      };
-      try {
-        vercelFunctions = (await backendNative().importPeer(
-          "@vercel/functions",
-        )) as unknown as typeof vercelFunctions;
-      } catch (error) {
-        throw optionalPeerImportError("Jazz on Vercel", "@vercel/functions", error);
-      }
-      const { upgradeWebSocket } = vercelFunctions;
-      // The socket ends with this invocation, at the route's maxDuration:
-      // close it just before, so the client reconnects without a stall.
-      const deadline = vercelFunctions.getDeadline?.()?.getTime();
-      return upgradeWebSocket(
-        (ws) =>
-          acceptSocket(request, deadline === undefined ? ws : closingBeforeDeadline(ws, deadline)),
-        { maxPayload: MAX_STREAM_MESSAGE_BYTES },
-      );
-    }
-    return handle(request, upgradesSockets || vercelUpgrades);
   }
 
   function nodeRequest(req: IncomingMessage): Request {
@@ -4041,6 +3435,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
   } | null = null;
   const inspector = createInspector({
     appId,
+    browserFounding: async () => ((await coreFoundsUnderAppId()) ? accountAppId(appId) : undefined),
     get basePath() {
       return basePath;
     },
@@ -4074,17 +3469,13 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
     tokenSecret: async () => {
       const configured = options.inspector?.tokenSecret;
       if (configured !== undefined) return configured;
-      if (store.kind === "remote") return store.secret ?? null;
-      if (store.kind === "sqlite") return (core as Core).tokenSecret ?? null;
-      if (store.kind === "memory") return memoryTokenSecret;
-      // A Vercel core's only credential is the function's OIDC token: there
-      // is no shared secret to sign with.
-      return null;
+      return core.tokenSecret ?? null;
     },
     remoteAddress: (request) => remoteAddresses.get(request),
     serveUi: createInspectorUi(),
   });
 
+  const nextHandler = (request: Request) => handle(request, "next");
   let closing: Promise<void> | undefined;
   return {
     appId,
@@ -4092,7 +3483,7 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       return basePath;
     },
     reload,
-    handle: (request) => handle(request),
+    handle: (request) => handle(request, "fetch"),
     next: () => ({ GET: nextHandler, POST: nextHandler, DELETE: nextHandler }),
     upgrade,
     markAttached,
@@ -4102,6 +3493,16 @@ async function openJazz(initial: CreateJazzOptions, opening: JazzStore): Promise
       return backend.db;
     },
     linkIdentity,
+    busy() {
+      if (liveSessions.size > 0 || clientSockets.size > 0 || streams.size > 0 || thinClients > 0)
+        return "client sessions are open";
+      if (retiring.size > 0) return "a session a reload replaced is still closing";
+      if (backendHoldsLiveWork(backend))
+        return "the app holds a subscription or an open transaction on jazz.db";
+      if (backend.db.getSyncStatus().pendingUploads > 0)
+        return "writes are still on their way to the core";
+      return undefined;
+    },
     async forReqUser(request) {
       const who = await requestSession(request, "forReqUser", true);
       if (!who) throw signedOut("forReqUser");
@@ -4234,7 +3635,7 @@ const testHarnessOptions = new WeakSet<CreateJazzOptions>();
 /** What the Rust loader made of each options' bindings and permissions file, once checked. */
 const compiled = new WeakMap<CreateJazzOptions, LoadedBackendApp>();
 
-/** The checked permissions of options {@link compiledPermissions} has loaded. */
+/** The checked permissions of options {@link compiledApp} has loaded. */
 function compiledPermissionsOf(options: CreateJazzOptions): CompiledPermissionsMap {
   const loaded = compiled.get(options);
   if (!loaded) throw new Error("createJazz: the app's permissions are not loaded yet");
@@ -4249,9 +3650,9 @@ function compiledPermissionsOf(options: CreateJazzOptions): CompiledPermissionsM
  * app's schema. A deployed backend without jazz.app.json in reach checks
  * only the permissions.
  */
-async function compiledPermissions(options: CreateJazzOptions): Promise<CompiledPermissionsMap> {
+async function compiledApp(options: CreateJazzOptions): Promise<LoadedBackendApp> {
   const cached = compiled.get(options);
-  if (cached) return cached.permissions;
+  if (cached) return cached;
   const bound = boundAppOf(options.app);
   // Jazz's loader through a static jazz-napi import, so bundlers and file
   // tracers (Next.js, Vercel) ship the addon with the backend.
@@ -4275,9 +3676,26 @@ async function compiledPermissions(options: CreateJazzOptions): Promise<Compiled
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`createJazz: ${message}`, { cause: error });
   }
+  // Like the Rust runtime, check the current schema's system tables. They
+  // also carry forward into versions that remove their encryption declarations.
+  const current = bound.schema.schemas.find(
+    ({ hash }) => hash.toLowerCase() === loaded.current,
+  )?.schema;
+  const tables = isRecord(current) ? current.tables : undefined;
+  const hasEncryptionTables = isRecord(tables) && hasSystemTables(tables);
+  if (
+    hasEncryptionTables &&
+    (!declaresEncryption(options.app) ||
+      typeof (backendNative().Db as { openMemoryAsBackendKeyless?: unknown })
+        .openMemoryAsBackendKeyless !== "function")
+  ) {
+    throw new Error(
+      "createJazz: this backend cannot open the encrypted app with keyless hooks; rebuild the Jazz native artifact",
+    );
+  }
   for (const warning of loaded.warnings) console.warn(`jazz: ${warning}`);
   compiled.set(options, loaded);
-  return loaded.permissions;
+  return loaded;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -4310,10 +3728,9 @@ function boundAppOf(app: BackendSchemaInput) {
 }
 
 function openFacade(options: CreateJazzOptions): Jazz {
-  // Checked at startup, so a missing `ws` is in the logs before the first socket.
-  if (onVercelHost()) void vercelUpgradesSockets();
-  const store = runningStore(options.store);
-  const key = storeKey(store);
+  const store = options.store;
+  store.assertSupportedEnvironment?.();
+  const key = store.key;
   const entries = registry();
   const shared = key === undefined ? undefined : entries.get(key);
   if (shared && !shared.closing) {
@@ -4374,80 +3791,6 @@ function registry(): Map<string, Entry> {
 }
 
 /**
- * The store's identity in this process: one Jazz runs per store, so a hot
- * reload finds the one it opened. A `remote()` store has none: two
- * backends (deployments, tests) may each run their own Jazz on one remote
- * app, with their own permissions. Nor has a `memory()` store, a new,
- * empty database each time. A module that hot reloads keeps such a Jazz
- * across reloads itself (on `globalThis`), or closes it.
- */
-function storeKey(store: JazzStore): string | undefined {
-  if (store.kind === "sqlite") return `sqlite:${resolve(store.path)}`;
-  if (store.kind === "vercel") {
-    const project = store.options.credentials?.projectId ?? process.env.VERCEL_PROJECT_ID;
-    let name: string | undefined;
-    try {
-      name = project ? coreName(project, store.options.namespace, process.env).name : undefined;
-    } catch {
-      // No namespace for this deployment: its open reports that, not createJazz.
-    }
-    // Without a name the core is unknown: its open reports that.
-    return name ? `vercel:${name}` : undefined;
-  }
-  return undefined;
-}
-
-/**
- * What a store's settings are. The functions it holds (a credential hook)
- * are not settings: the open store calls the latest call's. A Sandbox SDK
- * is: another one is another setting.
- */
-function storeSettings(store: JazzStore): string {
-  return JSON.stringify(store, (name, value: unknown) => {
-    if (name === "sdk" && value !== undefined) return `sdk#${identity(value as object)}`;
-    return typeof value === "function" ? "function" : value;
-  });
-}
-
-const identities = new WeakMap<object, number>();
-let lastIdentity = 0;
-function identity(value: object): number {
-  let id = identities.get(value);
-  if (id === undefined) identities.set(value, (id = ++lastIdentity));
-  return id;
-}
-
-/**
- * The entry's store, its function settings (a credential hook) calling
- * through to the latest `createJazz` call's, so a reload applies them.
- */
-function liveStore(entry: Entry): JazzStore {
-  const through = <T extends object>(value: T, current: () => T | undefined): T => {
-    const out = { ...value } as Record<string, unknown>;
-    for (const [name, field] of Object.entries(value)) {
-      if (typeof field !== "function") continue;
-      out[name] = (...args: unknown[]) => {
-        const latest = (current() as Record<string, unknown> | undefined)?.[name];
-        return ((typeof latest === "function" ? latest : field) as (...a: unknown[]) => unknown)(
-          ...args,
-        );
-      };
-    }
-    return out as T;
-  };
-  const store = entry.store;
-  if (store.kind === "vercel") {
-    return {
-      ...store,
-      options: through(store.options, () =>
-        entry.store.kind === "vercel" ? entry.store.options : undefined,
-      ),
-    };
-  }
-  return through(store, () => entry.store);
-}
-
-/**
  * A later `createJazz` for an entry's store. Before the store opens it takes
  * the new settings; once open, settings that would need another core are
  * refused, so a change never silently goes unapplied.
@@ -4459,13 +3802,7 @@ function adoptStore(entry: Entry, store: JazzStore): void {
     entry.failure = undefined;
     return;
   }
-  if (storeSettings(store) !== storeSettings(entry.store)) {
-    throw new Error(
-      `createJazz(): ${entry.key} is already open in this process with other store settings; restart the process to change them`,
-    );
-  }
-  // The same settings: its function settings are the latest call's now.
-  entry.store = store;
+  entry.store.reload?.(store);
 }
 
 function newEntry(
@@ -4504,7 +3841,7 @@ function openEntry(entry: Entry): Promise<OpenedJazz> {
   const options = entry.options;
   const opening: Promise<OpenedJazz> = (async () => {
     await entry.after;
-    return openJazz(options, liveStore(entry));
+    return openJazz(options, entry.store);
   })().then(
     (opened) => {
       entry.failure = undefined;
@@ -4678,20 +4015,6 @@ function byteLength(data: unknown): number {
   return typeof sized?.byteLength === "number" ? sized.byteLength : 0;
 }
 
-/**
- * A remote core that could not be reached, named, instead of the bare
- * `fetch failed` the request saw. The next use of this Jazz tries again.
- */
-function unreachableCore(url: string, error: unknown): unknown {
-  const cause = (error as { cause?: { code?: unknown; message?: unknown } } | null)?.cause;
-  if (!(error instanceof TypeError) || !cause) return error;
-  const why = typeof cause.code === "string" ? cause.code : String(cause.message ?? error.message);
-  return new Error(
-    `createJazz: could not reach the Jazz core at ${url} (${why}); this Jazz tries again on its next use`,
-    { cause: error },
-  );
-}
-
 /** What `attach()` hands an upgrade to: the `ws` package's server, without one of its own. */
 interface SocketUpgrader {
   handleUpgrade(
@@ -4804,6 +4127,24 @@ const storeUnavailableUpgrade = (retryAfter: number) =>
   `HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${retryAfter}\r\nConnection: close\r\n\r\n`;
 
 const BAD_UPGRADE = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+
+/** Each facade's {@link jazzBusy}. */
+const busyOf = new WeakMap<Jazz, () => string | undefined>();
+
+/**
+ * What keeps `jazz` from closing as idle now (a client session, an app
+ * subscription or open transaction on `jazz.db`, writes not yet at the core,
+ * the store opening), or undefined when nothing does. For hosts that close
+ * an idle Jazz and open a new one on the next request (`jazzBackend`).
+ * Requests in flight are the host's to count.
+ *
+ * @internal
+ */
+export function jazzBusy(jazz: Jazz): string | undefined {
+  const busy = busyOf.get(jazz);
+  if (!busy) throw new Error("jazzBusy: not a Jazz that createJazz returned");
+  return busy();
+}
 
 /** The `Jazz` every `createJazz` for one store returns. */
 function facade(entry: Entry): Jazz {
@@ -4957,6 +4298,15 @@ function facade(entry: Entry): Jazz {
       return (entry.closing ??= closeEntry(entry, early));
     },
   } as Omit<Jazz, "appId"> as Jazz;
+  busyOf.set(jazz, () => {
+    if (entry.closing) return "it is closing";
+    // A failed open clears `opening`; a later try sets it again.
+    if (entry.opening && !entry.opened) return "its store is opening";
+    if (entry.reloading) return "it is applying a later createJazz call";
+    if (early.pending()) return "writes made before the store opened are waiting for it";
+    if (heldSockets > 0) return "sockets are waiting for the store to open";
+    return entry.opened?.busy();
+  });
   // Not enumerable, so printing or comparing a Jazz before it opens reads it not.
   Object.defineProperty(jazz, "appId", {
     get() {
@@ -5068,12 +4418,22 @@ const HELLO_WAIT_MS = 1_000;
  */
 const UNVERIFIED_CREDENTIAL = "unverified-credential";
 
+/** The longest device-key proof the founding route's lookup reads. */
+const MAX_FOUNDING_PROOF_BYTES = 4096;
+
+/** The founding route's answer, readable by a page on any origin (it sends no cookie). */
+function withFoundingCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", "*");
+  return new Response(response.body, { status: response.status, headers });
+}
+
 /**
  * Prelude slots that carry a credential. When the client sends a distinct
  * `auth` object, `admitPrelude` reads these from `auth` alone and drops any
  * top-level copy, so a credential it checks is exactly the one forwarded to
- * the core (`local_first_audience` is the backend's own word on a guest's
- * endpoint, never the client's).
+ * the core (`local_first_audience` and `local_first_founding` are the
+ * backend's own word on a guest's endpoint and founding, never the client's).
  */
 const PRELUDE_CREDENTIAL_FIELDS = [
   "jwt_token",
@@ -5081,6 +4441,7 @@ const PRELUDE_CREDENTIAL_FIELDS = [
   "admin_secret",
   "backend_session",
   "local_first_audience",
+  "local_first_founding",
 ] as const;
 
 /**
@@ -5162,10 +4523,6 @@ function withPrelude(socket: CoreSocket, prelude: Uint8Array): CoreSocket {
   };
   return {
     send: (data) => socket.send(replace(data)),
-    async sendWithRoom(data) {
-      const sent = replace(data);
-      return socket.sendWithRoom ? socket.sendWithRoom(sent) : socket.send(sent);
-    },
     close: () => socket.close(),
     ...(socket.opened ? { opened: socket.opened } : {}),
   };

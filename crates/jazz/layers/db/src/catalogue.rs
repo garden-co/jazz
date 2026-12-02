@@ -37,7 +37,7 @@
 //! An authority's server writes these in the same transaction as the
 //! admission they describe, so a deploy is never half written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::storage::{OptionalExtension, params};
 use serde::Serialize;
@@ -463,6 +463,35 @@ pub(crate) async fn serves_bundles(conn: &Storage) -> Result<bool, Error> {
     .map_err(storage)
 }
 
+/// Every published bundle's id.
+pub(crate) async fn bundle_ids(conn: &Storage) -> Result<Vec<BundleId>, Error> {
+    if !has_bundles(conn).await? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare_cached("SELECT id FROM _jazz_bundles")
+        .map_err(storage)?;
+    let ids: Vec<Vec<u8>> = statement
+        .query_map([], |row| row.get(0))
+        .await
+        .map_err(storage)?
+        .collect()
+        .await
+        .map_err(storage)?;
+    ids.into_iter()
+        .map(|id| {
+            <[u8; 32]>::try_from(id.as_slice())
+                .map(BundleId)
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Storage,
+                        "a bundle id in _jazz_bundles is not 32 bytes",
+                    )
+                })
+        })
+        .collect()
+}
+
 /// The published bundle `id`: its write schema and permissions.
 pub(crate) async fn bundle(
     conn: &Storage,
@@ -499,6 +528,41 @@ async fn exists(conn: &Storage) -> Result<bool, Error> {
     )
     .await
     .map_err(storage)
+}
+
+/// The policies of every permissions revision and published bundle the
+/// store holds, each decoded on its own: one this build cannot decode (a
+/// newer build's, say: not text, not UTF-8, or not permissions it knows) is
+/// left out, and the rest are still returned. For
+/// derived structures that are only an optimisation, such as the creator
+/// indexes.
+pub(crate) async fn granted_permissions(conn: &Storage) -> Result<Vec<Permissions>, Error> {
+    let mut granted = Vec::new();
+    if !exists(conn).await? {
+        return Ok(granted);
+    }
+    let mut sources = vec!["SELECT def FROM _jazz_permissions ORDER BY revision"];
+    if has_bundles(conn).await? {
+        sources.push("SELECT def FROM _jazz_bundles ORDER BY id");
+    }
+    for sql in sources {
+        let mut statement = conn.prepare(sql).map_err(storage)?;
+        // As a raw cell: a definition that is not text is skipped like
+        // one that does not parse, not taken for a failed read.
+        let mut found = statement
+            .query_map([], |r| r.get::<_, crate::values::Sql>(0))
+            .await
+            .map_err(storage)?;
+        while let Some(def) = found.next().await {
+            let crate::values::Sql::Text(def) = def.map_err(storage)? else {
+                continue;
+            };
+            if let Ok(permissions) = serde_json::from_slice(&def) {
+                granted.push(permissions);
+            }
+        }
+    }
+    Ok(granted)
 }
 
 /// The whole catalogue. A file with none (a store no version was admitted
@@ -739,6 +803,56 @@ pub(crate) async fn schema(
         ));
     }
     Ok(Some(schema))
+}
+
+/// The targets of the forward migrations starting at this schema.
+pub(crate) async fn successors(
+    conn: &Storage,
+    source: &SchemaHash,
+) -> Result<HashSet<SchemaHash>, Error> {
+    forward_targets(
+        conn,
+        source,
+        "SELECT target FROM _jazz_lenses WHERE source = ?1",
+    )
+    .await
+}
+
+/// Every schema reachable from `source` by a forward migration.
+pub(crate) async fn descendants(
+    conn: &Storage,
+    source: &SchemaHash,
+) -> Result<HashSet<SchemaHash>, Error> {
+    forward_targets(
+        conn,
+        source,
+        "WITH RECURSIVE descendants(hash) AS (
+             SELECT target FROM _jazz_lenses WHERE source = ?1
+             UNION SELECT l.target FROM _jazz_lenses l JOIN descendants d ON l.source = d.hash
+         ) SELECT hash FROM descendants",
+    )
+    .await
+}
+
+async fn forward_targets(
+    conn: &Storage,
+    source: &SchemaHash,
+    sql: &str,
+) -> Result<HashSet<SchemaHash>, Error> {
+    let mut statement = conn.prepare_cached(sql).map_err(storage)?;
+    let hashes: Vec<Vec<u8>> = statement
+        .query_map([source.as_bytes().as_slice()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .await
+        .map_err(storage)?
+        .collect()
+        .await
+        .map_err(storage)?;
+    hashes
+        .into_iter()
+        .map(|hash| hash_of(hash, "_jazz_lenses"))
+        .collect()
 }
 
 /// The admitted versions' schemas, in admission order, each checked to

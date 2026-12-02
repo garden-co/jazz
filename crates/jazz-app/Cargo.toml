@@ -11,6 +11,10 @@ rust-version.workspace = true
 include = ["src/**", "build.rs", "README.md"]
 
 [features]
+# End-to-end encryption for device apps (`Config::encryption`: the runtime
+# over a private store the app supplies) and keyless backends. Off, an app
+# that declares encryption is refused.
+e2ee-client = ["dep:jazz-e2ee-client", "jazz/e2ee-client"]
 # Unstable, not part of a release yet: the app's Jazz endpoint (`endpoint`),
 # a native main server for an app's users. Run main backends with TS
 # `createJazz`.
@@ -39,6 +43,7 @@ axum = { version = "0.8.9", optional = true, default-features = false, features 
   "ws",
 ] }
 jazz = { workspace = true, features = ["runtime"] }
+jazz-e2ee-client = { workspace = true, optional = true }
 jazz-native-transport.workspace = true
 base64 = "0.22"
 jazz-text.workspace = true
@@ -46,7 +51,7 @@ futures-core = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 hmac = { version = "0.12", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
@@ -79,6 +84,9 @@ name = "test_relay_bin"
 required-features = ["test-relay"]
 
 [dev-dependencies]
+# Signs device-account proofs of a chosen length (the founding route's cap).
+ed25519-dalek = "2"
+jazz-e2ee-client = { workspace = true, features = ["testing"] }
 hmac = "0.12"
 sha2 = "0.10"
 jazz-codegen = { path = "../jazz-codegen" }
@@ -111,3 +119,7 @@ required-features = ["axum"]
 [[test]]
 name = "endpoint"
 required-features = ["unstable-endpoint"]
+
+[[test]]
+name = "endpoint_browser_founding"
+required-features = ["unstable-endpoint", "e2ee-client"]

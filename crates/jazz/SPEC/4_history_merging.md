@@ -17,7 +17,7 @@ Invariant digest:
 - `INV-HIST-8`: For a plain (`MergeStrategy::Lww`) column and for `_deletion`, Core MUST apply each accepted write to the row's post-image as a patch in the order it accepts the writes: every cell the write authored takes the write's value (last arrival wins), every cell it did not author keeps the row's value, and nothing a write authored is dropped. Concurrent writes to different cells of one row therefore all apply, and a write that does not author `_deletion` keeps the row's deletion state, so an edit made over an image older than an accepted delete leaves the row deleted.
 - `INV-HIST-9`: `MergeStrategy::Counter` MUST be declared only on non-nullable integer user columns.
 - `INV-HIST-10`: For `MergeStrategy::Counter`, a write MUST travel as its delta from the row image it was made over, and Core MUST add each accepted delta to the current value, so concurrent increments from the same base sum exactly. Core MUST reject a write whose delta would take the counter outside its column type's range rather than wrap, and a write that does not author a merge column MUST NOT replace that column's accepted ops with the writer's snapshot, also across schema versions.
-- `INV-HIST-24`: A text-merging column (`MergeStrategy::Text`, `Markdown` or `Html`) MUST be declared only on a string user column, nullable or not, and MUST store a plain string or NULL; writes to it travel as plain values. A text edit (a write that names the value it was edited from) MUST be merged by the writer's own store before it is sent, as `merge3(edited_from, held, text)`, and is written as is when the store holds `edited_from`; among concurrent writes only Core merges: when a version before the write that its writer never saw (§4.6) authored the column, Core MUST three-way merge the value its writer last saw of the column (the newest commit on its chain that authored the column, as that commit sent it, or else the accepted version the chain was built on), the value it holds and the write's value at token boundaries (a word both sides typed into is cut into whole characters): changes to disjoint parts of the base all apply, a change both sides made applies once, inserts at one point apply in seq order, overlapping pure inserts and deletes union (as do one side's inserts with the other's replacements), and of two overlapping replacements the write sequenced later wins. Each side's diff against the base first keeps in place the heaviest in-order run of word tokens that occur once on both sides; a block of at least three words one side deleted and reinserted elsewhere is a move, and the other side's changes inside it apply to the moved copy. Whitespace inserted at the very end of the value goes after other inserts there, and in an HTML column the merge drops tags it left unmatched, keeping their content. Otherwise, or when the merge would spend more than a fixed budget of diff steps, the write's value stands as sent. On a nullable column a NULL base merges as the empty string, and a write of NULL or a write over a held NULL stands as sent: the later write wins the whole value. For a version whose value a merge changed, Core MUST also keep that version as its writer sent it, flagged as sent in its state bits, and MUST NOT list, sync or read it as a version.
+- `INV-HIST-24`: A text-merging column (`MergeStrategy::Text`, `Markdown` or `Html`) MUST be declared only on a string user column, nullable or not, and MUST store a plain string or NULL; writes to it travel as plain values. A text edit (a write that names the value it was edited from) MUST be merged by the writer's own store before it is sent, as `merge3(edited_from, held, text)`, and is written as is when the store holds `edited_from`; among concurrent writes only Core merges: when a version before the write that its writer never saw (§4.6) authored the column, Core MUST three-way merge the value its writer last saw of the column (the newest commit on its chain that authored the column, as that commit sent it, or else the accepted version the chain was built on), the value it holds and the write's value at token boundaries (a word both sides typed into is cut into whole characters): changes to disjoint parts of the base all apply, a change both sides made applies once, inserts at one point apply in seq order, overlapping pure inserts and deletes union (as do one side's inserts with the other's replacements), and of two overlapping replacements the write sequenced later wins. Each side's diff against the base first keeps in place the heaviest in-order run of word tokens that occur once on both sides; a block of at least three words one side deleted and reinserted elsewhere is a move, and the other side's changes inside it apply to the moved copy. Whitespace inserted at the very end of the value goes after other inserts there, and in an HTML column the merge drops tags it left unmatched, keeping their content. Otherwise, or when the merge would spend more than a fixed budget of diff steps, the write's value stands as sent. On a nullable column a NULL base merges as the empty string, and a write of NULL or a write over a held NULL stands as sent: the later write wins the whole value. For a version whose value a merge changed, Core MUST also keep that version as its writer sent it, flagged as sent in its state bits, and MUST NOT list, sync or read it as a version. Each text-merging column merges with the merge-function version (`MERGE_FN`) pinned for it. As the one exception, a text strategy MAY also be declared on the stored `bytes` column of an encrypted text column (E2EE §1.5): there Core makes the same decision from metadata alone but never merges; where it would, it accepts the write as sent, keeps no as-sent version, and records a pending mark in `__e2ee_merge_resolutions` (E2EE §5.7).
 - `INV-HIST-25`: A table MAY declare latest-only history retention. A retention change MUST be a version of its own that keeps its predecessor's compatibility id, schemas whose tables all keep full history MUST keep their `SchemaVersionId` and `SchemaHash`, and a write MUST prune by the version it was written under (its session's declared version, else its bundle's; a node's own writes by its own schema), so a write under a full-history version prunes nothing. A schema MUST fail to compile when a latest-only table declares `branchBy` or a text-merging column, and a deploy MUST be refused when it makes a table latest-only for the first time (some admitted version keeps it in full, none latest-only) without confirming that it drops history.
 - `INV-HIST-26`: For each row of a latest-only table a node MUST keep its current version, the newest accepted version it superseded, and every version above that (its own or a relay's unsettled ones), and SHOULD drop the older accepted versions when it writes or receives the next one. A value large enough to be chunked MUST be refused there with a typed not-supported error, since its chunks name versions the table drops.
 - `INV-HIST-27`: A read of a table any admitted version declares latest-only that needs a version the table may have dropped MUST fail with a typed not-supported error or ship whole, never answer with another version; a subscription resuming over a latest-only input that changed since it settled MUST open fresh; and a write to a latest-only table is never maybe conflicting.
@@ -49,14 +49,10 @@ version is identified by the `TxId` that wrote it and names zero or more direct
 `parents` (ch. 2). Every parent resolves to the same physical table, exact branch
 key, `RowUuid`, and content/deletion layer as its child (`INV-HIST-18`). Thus
 `parents` are history edges only: mergeable transactions have no general
-dependency graph, and content does not parent deletion or vice versa. The same
-separation governs serializable first-committer-wins: a content write is compared
-with the content winner, and a deletion/restore write with the deletion winner;
-row/predicate read checks validate the visible state they observed instead. Thus
-content `C` followed by first delete `D` gives `D` no history parent, and a
-later restore parents `D` rather than `C` (covered by
-`serializable_delete_compares_the_deletion_register_not_content` and
-`known_parent_must_match_exact_row_coordinate_and_layer`). Ordering is based on `TxId.time`, the HLC input, with the full
+dependency graph, and content does not parent deletion or vice versa. On the linear-history line
+below, serializable first-committer-wins compares each write with the row's
+accepted versions on its branch key, content and deletion alike (ch. 3 §3.7,
+`INV-TX-20`). Ordering is based on `TxId.time`, the HLC input, with the full
 sort key `(time, node)` used for deterministic tie-breaking.
 
 On the linear-history line versions carry no parents, and Core's seq, not
@@ -145,7 +141,8 @@ and is not applied again, so a retried increment counts once (`INV-EDGE-16`).
 Text-merging columns merge concurrent edits to one string. The text
 strategies (`MergeStrategy::Text`, `Markdown`, `Html`; `text`, `markdown`
 and `html` in the DSL) are opt-in and may be declared only on string
-columns, nullable or not (`INV-HIST-24`). The column stores a plain string, inline or
+columns, nullable or not, or on the stored `bytes` column of an encrypted
+text column (below; `INV-HIST-24`). The column stores a plain string, inline or
 as a large value (ch. 19), and a write to it travels as its plain value.
 Only Core merges concurrent writes; replicas apply a pending text write as
 sent, like any patched cell, until Core's image arrives.
@@ -164,9 +161,9 @@ store keeps no memory of earlier edits to guess from, so an edit named from
 a value that lags the editor's own keystrokes (a subscription a render
 behind) applies those keystrokes again. The store decides only the value it sends: Core sequences it
 like any write, so replicas cannot diverge. A text edit of a column that
-does not merge text is refused with a schema error. Branch views refuse
-text edits explicitly as not supported yet, as they do `applyDiffs`
-(ch. 19).
+does not merge text is refused with a schema error. Through a branch view
+a text edit applies to the value the view shows, the head's or else the
+base's, as `applyDiffs` does (ch. 19 §19.12).
 
 Core reads what the write was built on from its base (§4.6). When no
 version before the write that its writer never saw authored the column
@@ -177,7 +174,16 @@ value the write's writer last saw of the column (walking its chain of
 unsettled commits back to the newest that authored the column, at that
 commit's value as it sent it, or else to the accepted version the chain
 was built on: a commit that left the column alone holds Core's value,
-which its writer never saw); the value Core holds; and the write's value:
+which its writer never saw); the value Core holds; and the write's value.
+The decision reads only the row's versions between the write's base and
+the write's seq, one range read per history table keyed by branch, row and
+seq, like the check of a write that arrives late (§4.6): if none of them
+wrote the column the write takes the fast path, and if one did, the held
+value and the writer's chain links lie in that same range, as does the
+base: the newest chain link that authored the column, or else the cell of
+the version the chain was built on. It never reads the row's whole
+history.
+The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other
   characters; for `Markdown` also delimiter runs, ordered-list markers and
@@ -253,6 +259,31 @@ check that merged markdown or HTML is well formed. Conflict analysis
 (`INV-HIST-21`) stays column-granular, so concurrent writes to one
 text-merging column are reported as overlapping even when they merged
 cleanly.
+
+Each text-merging column records the version of the merge function it
+merges with (`MERGE_FN`), set from the app's default when the deploy
+introduces the column. Core merges a column with its own version,
+and a change to the merge that alters any result is a new version, so a
+value merges alike on every Core and every platform (E2EE §5.7,
+"Determinism"). On a plaintext column a schema version may change it, since
+only Core merges there. On an encrypted column it is part of the column's
+sealed type and changing it needs a new column (E2EE §1.5).
+
+On an encrypted text column (E2EE §5.7) the column is stored as `bytes`
+and carries its strategy and `MERGE_FN` in the schema, so Core sees them as
+for plaintext. Core cannot read the values, so it makes the same decision,
+from the same metadata, and picks the same three inputs, but does not
+merge. Where it would merge, it accepts the write at
+its seq as sent, exactly like a write that took the fast path (no as-sent
+row: the version already holds the value as sent), and inserts a **mark**
+row into the system table `__e2ee_merge_resolutions` in the same commit
+scope, naming the three inputs by version. History gains nothing: no new
+field, row or state bit. Key holders compute the merge and a client with
+write access records it as a resolution row of the same table; every read
+returns the merged (effective) value, so the outcome is that of the same
+write to a plaintext column (`INV-E2EE-MERGE-1`, `INV-E2EE-MERGE-2`,
+`INV-E2EE-MERGE-5`). Such a write is never held back or refused because a
+merge is pending.
 
 _Further invariants._ `INV-HIST-15` — the post-image is a deterministic
 function of the accepted writes in seq order, with no clock or node-local
