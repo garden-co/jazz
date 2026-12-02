@@ -143,7 +143,7 @@ impl OriginCache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
