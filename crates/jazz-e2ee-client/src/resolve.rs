@@ -53,6 +53,7 @@ use web_time::Instant;
 
 use futures::FutureExt;
 use jazz::db::{Db, InsertOptions, ReadOpts, ReadTier};
+use jazz::e2ee::TransactionFate;
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::deployment::artifact::system_tables::MERGE_RESOLUTIONS;
@@ -124,7 +125,14 @@ pub(crate) struct Candidate {
 struct Written {
     /// When the client wrote it last.
     at: Instant,
-    /// When its writes settled (no upload of the row pending), once seen.
+    /// Its commits writing the row whose landing is not known yet, as the
+    /// passes saw them pending upload.
+    txs: BTreeSet<u64>,
+    /// The lowest seq one of them landed at: a mark below it was there
+    /// when the client wrote (an explicit write's), one above it came
+    /// after.
+    first: Option<u64>,
+    /// When its commits all landed, once seen.
     settled: Option<Instant>,
     /// When the resolver last read it.
     read: Option<Instant>,
@@ -179,10 +187,23 @@ pub(crate) struct Resolver {
     /// Core which).
     pub(crate) to_classify: BTreeSet<MarkKey>,
     classified: BTreeSet<MarkKey>,
+    /// Errors other than R20's answer per mark, until it is done.
+    transient: BTreeMap<MarkKey, u8>,
+    /// Rows this session had a resolution accepted on: it may update them,
+    /// as far as it knows, so their marks go out together.
+    allowed: BTreeSet<RowOf>,
     /// Rows (table, row, branch key) the authority refused this session's
     /// resolution of `authorization-denied`.
-    denied: BTreeSet<(String, RowUuid, Vec<u8>)>,
+    denied: BTreeSet<RowOf>,
     pub(crate) metrics: MergeResolutionMetrics,
+}
+
+/// A mark's row: (table, row, branch key), what `authorization-denied`
+/// is about.
+type RowOf = (String, RowUuid, Vec<u8>);
+
+fn row_of(key: &MarkKey) -> RowOf {
+    (key.0.clone(), key.1, key.3.clone())
 }
 
 fn bounded<T: Ord + Clone>(set: &mut BTreeSet<T>, value: T) {
@@ -272,14 +293,16 @@ impl Resolver {
         {
             self.written.remove(&oldest);
         }
-        self.written.insert(
-            key,
-            Written {
-                at: now,
-                settled: None,
-                read: None,
-            },
-        );
+        let written = self.written.entry(key).or_insert_with(|| Written {
+            at: now,
+            txs: BTreeSet::new(),
+            first: None,
+            settled: None,
+            read: None,
+        });
+        written.at = now;
+        written.settled = None;
+        written.read = None;
         // Marks of the row known already: due now, as the write's.
         for (mark, candidate) in self.candidates.iter_mut() {
             if mark.0 == table && mark.1 == row && candidate.due.is_none_or(|(at, _)| at > now) {
@@ -288,31 +311,49 @@ impl Resolver {
         }
     }
 
-    /// The tables of the rows this client wrote and the resolver watches.
-    pub(crate) fn written_tables(&self) -> BTreeSet<String> {
+    /// The written rows and the commits of theirs whose landing is not
+    /// known yet.
+    pub(crate) fn written_txs(&self) -> Vec<((String, RowUuid), Vec<u64>)> {
         self.written
-            .keys()
-            .map(|(table, _)| table.clone())
+            .iter()
+            .map(|(key, written)| (key.clone(), written.txs.iter().copied().collect()))
             .collect()
     }
 
-    /// The written rows to read now, given which still have uploads
-    /// pending (`pending(table, row)`): a row is read once its write is
-    /// made (its known marks) and again once it settled (the marks the
-    /// write got), at most every [`WRITTEN_REREAD`], and forgotten
-    /// [`WRITER_WAIT`] after it settled.
-    pub(crate) fn rows_to_read(
+    /// What a pass learnt of a written row's commits: `pending`, those
+    /// pending upload now; `landed`, earlier ones and the seq each landed
+    /// at (`None`: refused, or unknown to the store).
+    pub(crate) fn written_commits(
         &mut self,
+        row: &(String, RowUuid),
+        pending: &[u64],
+        landed: &[(u64, Option<u64>)],
         now: Instant,
-        pending: impl Fn(&str, RowUuid) -> bool,
-    ) -> Vec<(String, RowUuid)> {
+    ) {
+        let Some(written) = self.written.get_mut(row) else {
+            return;
+        };
+        for (tx, at) in landed {
+            written.txs.remove(tx);
+            if let Some(at) = at {
+                written.first = Some(written.first.map_or(*at, |first| first.min(*at)));
+            }
+        }
+        written.txs.extend(pending.iter().copied());
+        if written.txs.is_empty() && written.settled.is_none() {
+            written.settled = Some(now);
+            // Read at once: the settled rows brought the marks.
+            written.read = None;
+        }
+    }
+
+    /// The written rows to read now: a row is read once its write is made
+    /// (its known marks) and again once its commits landed (the marks they
+    /// got), at most every [`WRITTEN_REREAD`], and forgotten
+    /// [`WRITER_WAIT`] after they landed.
+    pub(crate) fn rows_to_read(&mut self, now: Instant) -> Vec<(String, RowUuid)> {
         let mut out = Vec::new();
         self.written.retain(|(table, row), written| {
-            if written.settled.is_none() && !pending(table, *row) {
-                written.settled = Some(now);
-                // Read at once: the settled rows brought the marks.
-                written.read = None;
-            }
             if written
                 .settled
                 .is_some_and(|settled| now.saturating_duration_since(settled) > WRITER_WAIT)
@@ -331,27 +372,29 @@ impl Resolver {
         out
     }
 
-    /// A mark of a written row is (`own`) or is not the client's own
-    /// write's: the writer's at once; else an explicit write's at once if
-    /// the client first saw it before its writes of the row settled (it
-    /// was there when the client wrote); else left to the live trigger.
+    /// A mark of a written row, by seq: the client's own write's (`own`,
+    /// Core says) is the writer's, at once. Any other below the seq the
+    /// client's write landed at was there when it wrote: the explicit
+    /// write's, at once; so is one seen while the write is still pending,
+    /// as nothing the replica holds can land after a write not yet
+    /// accepted. One above it is another's later write: the live trigger's.
+    /// A write whose landing the passes never saw (it landed before one
+    /// ran) has only the marks known when it was made (`note_write`).
     pub(crate) fn classified(&mut self, key: &MarkKey, own: bool, now: Instant) {
         self.to_classify.remove(key);
         bounded(&mut self.classified, key.clone());
-        let settled = self
-            .written
-            .get(&(key.0.clone(), key.1))
-            .map(|written| written.settled);
-        let Some(candidate) = self.candidates.get_mut(key) else {
+        let Some(written) = self.written.get(&(key.0.clone(), key.1)) else {
             return;
         };
-        let trigger = match settled {
-            _ if own => Trigger::Writer,
-            Some(None) => Trigger::Write,
-            Some(Some(settled)) if candidate.first_seen < settled => Trigger::Write,
+        let trigger = match (own, written.first, written.txs.is_empty()) {
+            (true, _, _) => Trigger::Writer,
+            (false, Some(first), _) if key.4 < first => Trigger::Write,
+            (false, None, false) => Trigger::Write,
             _ => return,
         };
-        candidate.due = Some((now, trigger));
+        if let Some(candidate) = self.candidates.get_mut(key) {
+            candidate.due = Some((now, trigger));
+        }
     }
 
     /// The due marks to resolve now, at most [`PER_PASS`], oldest due
@@ -367,6 +410,20 @@ impl Resolver {
             })
             .collect();
         due.sort();
+        // A row this session has not yet had a resolution accepted on has
+        // one in flight at a time: until the authority answers, the client
+        // does not know it may update the row, and a refusal stops the row
+        // after a single attempt.
+        let mut probing: BTreeSet<RowOf> = self
+            .in_flight
+            .keys()
+            .map(row_of)
+            .filter(|row| !self.allowed.contains(row))
+            .collect();
+        due.retain(|(_, key)| {
+            let row = row_of(key);
+            self.allowed.contains(&row) || probing.insert(row)
+        });
         due.truncate(PER_PASS);
         due.into_iter()
             .filter_map(|(_, key)| {
@@ -411,6 +468,7 @@ impl Resolver {
         let metrics = &mut self.metrics;
         let action = match fate {
             Ok(()) => {
+                bounded(&mut self.allowed, row_of(key));
                 match flight.trigger {
                     Trigger::Writer => metrics.resolved_by_writer += 1,
                     Trigger::Write => metrics.resolved_by_write += 1,
@@ -431,12 +489,28 @@ impl Resolver {
             }
             Err(Fate::AuthorizationDenied) => {
                 metrics.refused += 1;
-                bounded(&mut self.denied, (key.0.clone(), key.1, key.3.clone()));
+                bounded(&mut self.denied, row_of(key));
                 // Nothing of this row is resolved by this session again.
                 let (table, row, branch) = (&key.0, key.1, &key.3);
                 self.candidates
                     .retain(|mark, _| !(mark.0 == *table && mark.1 == row && mark.3 == *branch));
                 FateAction::Stop
+            }
+            Err(Fate::Transient(_)) => {
+                if self.transient.len() >= DERIVED_ENTRIES {
+                    self.transient.clear();
+                }
+                let attempts = self.transient.entry(key.clone()).or_default();
+                *attempts += 1;
+                if *attempts < TRANSIENT_ATTEMPTS {
+                    // Not done: the candidate goes, and a later read notes
+                    // the mark again.
+                    self.candidates.remove(key);
+                    return FateAction::Drop;
+                }
+                self.transient.remove(key);
+                metrics.refused += 1;
+                FateAction::Report
             }
             Err(_) => {
                 metrics.refused += 1;
@@ -475,10 +549,17 @@ pub(crate) enum Fate {
     AlreadyResolved,
     StaleInputs,
     AuthorizationDenied,
-    /// `no-such-pending`, `malformed`, or anything else: reported, never
-    /// retried.
+    /// `no-such-pending` or `malformed`: reported, never retried.
     Other(String),
+    /// Not R20's answer (a local store error, a link or authority change):
+    /// the mark is dropped and noted again by a later read, at most
+    /// [`TRANSIENT_ATTEMPTS`] times; then reported like [`Fate::Other`].
+    Transient(String),
 }
+
+/// How many times a mark is sent and meets an error that is not R20's
+/// answer before the client gives up on it.
+pub(crate) const TRANSIENT_ATTEMPTS: u8 = 3;
 
 impl Fate {
     pub(crate) fn of(error: &jazz::db::Error) -> Self {
@@ -489,8 +570,11 @@ impl Fate {
             Some(Reason::AlreadyResolved) => Fate::AlreadyResolved,
             Some(Reason::StaleInputs) => Fate::StaleInputs,
             Some(Reason::AuthorizationDenied) => Fate::AuthorizationDenied,
-            Some(reason) => Fate::Other(reason.as_str().to_owned()),
-            None => Fate::Other(error.message.clone()),
+            Some(reason @ (Reason::NoSuchPending | Reason::Malformed)) => {
+                Fate::Other(reason.as_str().to_owned())
+            }
+            Some(reason) => Fate::Transient(reason.as_str().to_owned()),
+            None => Fate::Transient(error.message.clone()),
         }
     }
 
@@ -499,7 +583,7 @@ impl Fate {
             Fate::AlreadyResolved => "already-resolved",
             Fate::StaleInputs => "stale-inputs",
             Fate::AuthorizationDenied => "authorization-denied",
-            Fate::Other(reason) => reason,
+            Fate::Other(reason) | Fate::Transient(reason) => reason,
         }
     }
 }
@@ -517,6 +601,8 @@ pub(crate) enum FateAction {
     Stop,
     /// Report it; not retried.
     Report,
+    /// Dropped, not done: a later read notes the mark again.
+    Drop,
 }
 
 /// The resolution row of `key` saying `kind`, with `value` (protocol §1.3):
@@ -598,22 +684,28 @@ impl E2eeClient {
                 .fate(&key, fate.clone());
             self.after_fate(&key, action, fate.err(), &mut reread);
         }
-        // 2. Rows this client wrote: their marks, before and after.
-        let tables = self.shared.merges.borrow().resolver.written_tables();
-        let mut pending: BTreeMap<String, BTreeSet<RowUuid>> = BTreeMap::new();
-        for table in tables {
-            let rows = db.pending_upload_rows(&table).unwrap_or_default();
-            pending.insert(table, rows.into_iter().collect());
+        // 2. Rows this client wrote: where its writes of them land, and
+        // their marks before and after.
+        let written = self.shared.merges.borrow().resolver.written_txs();
+        for (row, known) in written {
+            let pending = db.pending_upload_txs(&row.0, row.1).unwrap_or_default();
+            let mut landed = Vec::new();
+            for tx in known.into_iter().filter(|tx| !pending.contains(tx)) {
+                match db.transaction_fate(tx).await {
+                    Ok(TransactionFate::Accepted(at)) => landed.push((tx, Some(at))),
+                    Ok(TransactionFate::Pending) => {}
+                    _ => landed.push((tx, None)),
+                }
+            }
+            let now = self.shared.now();
+            self.shared
+                .merges
+                .borrow_mut()
+                .resolver
+                .written_commits(&row, &pending, &landed, now);
         }
         let now = self.shared.now();
-        let written = self
-            .shared
-            .merges
-            .borrow_mut()
-            .resolver
-            .rows_to_read(now, |table, row| {
-                pending.get(table).is_some_and(|rows| rows.contains(&row))
-            });
+        let written = self.shared.merges.borrow_mut().resolver.rows_to_read(now);
         reread.extend(written);
         for (table, row) in reread {
             // Errors leave the marks unresolved: readers derive them.
@@ -681,7 +773,7 @@ impl E2eeClient {
         reread: &mut BTreeSet<(String, RowUuid)>,
     ) {
         match action {
-            FateAction::None | FateAction::Stop => {}
+            FateAction::None | FateAction::Stop | FateAction::Drop => {}
             // The stored resolution reaches this replica with its target
             // row; reading the row shows it (and reports a mismatch).
             FateAction::Adopt => {
@@ -954,5 +1046,87 @@ mod tests {
 
         let metrics = resolver.metrics(now);
         assert_eq!((metrics.retried, metrics.refused), (1, 2));
+    }
+
+    /// Until a resolution of a row is accepted, one of its marks is in
+    /// flight at a time; after, they go out together.
+    #[test]
+    fn an_unproven_row_sends_one_resolution_at_a_time() {
+        let now = Instant::now();
+        let mut resolver = Resolver::default();
+        for at in [1, 2, 3] {
+            resolver.observe(seen(at), true, now, Duration::ZERO);
+        }
+        let later = now + RESOLUTION_DELAY + RESOLUTION_JITTER;
+        let first = resolver.take_due(later);
+        assert_eq!(first.len(), 1);
+        resolver.sent(first[0].0.clone(), 1, Trigger::Live);
+        assert!(
+            resolver.take_due(later).is_empty(),
+            "the first is in flight"
+        );
+        assert_eq!(resolver.fate(&first[0].0, Ok(())), FateAction::None);
+        assert_eq!(resolver.take_due(later).len(), 2, "the row is allowed");
+    }
+
+    /// An error that is not R20's answer drops the mark, not done: a later
+    /// read notes it again. After [`TRANSIENT_ATTEMPTS`] it is reported.
+    #[test]
+    fn transient_errors_drop_the_mark_until_the_last_attempt() {
+        let now = Instant::now();
+        let mut resolver = Resolver::default();
+        for attempt in 1..=TRANSIENT_ATTEMPTS {
+            resolver.observe(seen(1), true, now, Duration::ZERO);
+            assert_eq!(
+                resolver.candidates.len(),
+                1,
+                "noted again, attempt {attempt}"
+            );
+            resolver.sent(key(1), u64::from(attempt), Trigger::Live);
+            let action = resolver.fate(&key(1), Err(Fate::Transient("busy".to_owned())));
+            let expected = if attempt < TRANSIENT_ATTEMPTS {
+                FateAction::Drop
+            } else {
+                FateAction::Report
+            };
+            assert_eq!(action, expected);
+        }
+        resolver.observe(seen(1), true, now, Duration::ZERO);
+        assert!(resolver.candidates.is_empty(), "given up");
+    }
+
+    /// Marks of a written row by seq: the client's own write's is the
+    /// writer's; one below where its write landed, or seen while the write
+    /// is pending, the explicit write's; one above it, nobody's but the
+    /// live trigger's.
+    #[test]
+    fn written_rows_classify_marks_by_seq() {
+        let now = Instant::now();
+        let row = ("docs".to_owned(), RowUuid(uuid::Uuid::nil()));
+        let mut resolver = Resolver::default();
+        resolver.note_write("docs", row.1, now);
+        // Pending: whatever it sees landed before the write.
+        resolver.written_commits(&row, &[7], &[], now);
+        resolver.observe(seen(3), false, now, Duration::ZERO);
+        resolver.classified(&key(3), false, now);
+        // Landed at 10.
+        resolver.written_commits(&row, &[], &[(7, Some(10))], now);
+        for at in [5, 10, 12] {
+            resolver.observe(seen(at), false, now, Duration::ZERO);
+            resolver.classified(&key(at), at == 10, now);
+        }
+        let due: BTreeMap<u64, Trigger> = resolver
+            .candidates
+            .iter()
+            .filter_map(|(key, candidate)| Some((key.4, candidate.due?.1)))
+            .collect();
+        assert_eq!(
+            due,
+            BTreeMap::from([
+                (3, Trigger::Write),
+                (5, Trigger::Write),
+                (10, Trigger::Writer)
+            ])
+        );
     }
 }

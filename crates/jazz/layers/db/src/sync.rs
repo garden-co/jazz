@@ -9098,6 +9098,7 @@ impl Store {
 
     /// Whether `node`'s commit accepted at `seq` exists (by
     /// `_jazz_transactions_by_t`).
+    #[cfg(feature = "e2ee-client")]
     pub(crate) async fn settled_at(&self, node: [u8; 16], seq: u64) -> Result<bool, Error> {
         let found = self
             .conn
@@ -11679,6 +11680,27 @@ impl Db {
             .borrow()
             .as_ref()
             .map_or(0, |queue| queue.borrow().len())
+    }
+
+    /// This store's commits pending upload that write `table`'s row `row`,
+    /// through any branch, oldest first: `Db::transaction_fate` answers
+    /// where each lands. An encrypting client's resolver learns from them
+    /// the seq of its own write of a row (E2EE §5.7, "Resolving").
+    pub fn pending_upload_txs(&self, table: &str, row: RowUuid) -> Result<Vec<u64>, Error> {
+        let schema = self.operation_schema();
+        let stored = schema.stored_table(table)?;
+        // Any branch: `on_id` keys by table and id alone.
+        let key: RowKey = (stored.to_owned(), row, Vec::new());
+        let mut txs: Vec<u64> = self
+            .inner
+            .pending
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |queue| {
+                queue.borrow().on_id(&key).copied().collect()
+            });
+        txs.sort_unstable();
+        Ok(txs)
     }
 
     /// The rows of `table` written by a local commit that awaits the

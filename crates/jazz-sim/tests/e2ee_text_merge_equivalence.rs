@@ -57,7 +57,13 @@
 //! steps, runs a resolve pass on one of them after moving its clock on by
 //! 0–5 s: writers resolve their own marks at once, live reads after the
 //! 2 s + 0–2 s delay, in whatever order the passes and syncs fall. A
-//! device's clock is held still and moves only there.
+//! device's clock is held still and moves only there. A fourth device, the
+//! read-only watcher (encrypted world only, outside the schedule), holds
+//! the docs live and resolves too: docs are updatable only by sessions
+//! whose `editor` claim matches the row's `editors` cell, which it lacks,
+//! so it must be refused `authorization-denied` at most once per row and
+//! branch, never report `merge-resolution-refused`, and end with nothing
+//! in flight.
 //!
 //! `JAZZ_E2EE_MERGE_FUZZ_NO_RESOLVE` turns resolving off (a replay of the
 //! schedule alone). `JAZZ_E2EE_MERGE_FUZZ_SEEDS` and `JAZZ_E2EE_MERGE_FUZZ_STEPS` scale it;
@@ -103,6 +109,10 @@ const ENVIRONMENT: &str = "sim";
 const DEVICES: usize = 3;
 /// The device that syncs through the relay.
 const RELAYED: usize = DEVICES - 1;
+/// The read-only watcher's index (encrypted world only, outside the
+/// schedule's devices): it holds the docs live and runs resolve passes,
+/// but may update no doc, so every resolution of its is refused.
+const WATCHER: usize = DEVICES;
 /// The encrypted text columns, and the plaintext one steps write.
 const ENCRYPTED: [&str; 2] = ["body", "notes"];
 const COLUMNS: [&str; 3] = ["body", "notes", "title"];
@@ -132,16 +142,29 @@ fn writes() -> TablePolicies {
         .with_delete(PolicyExpr::True)
 }
 
+/// Docs: any device may insert and delete; only sessions whose `editor`
+/// claim is the row's `editors` (`yes`) may update. Every device of the
+/// schedule is one; the read-only watcher (encrypted world only) is not.
+fn editable() -> TablePolicies {
+    let editors = PolicyExpr::eq_session("editors", vec!["claims".to_owned(), "editor".to_owned()]);
+    TablePolicies::new()
+        .with_insert(PolicyExpr::True)
+        .with_update(Some(editors.clone()), editors)
+        .with_delete(PolicyExpr::True)
+}
+
 fn schema(encrypted: bool, config: Config) -> JazzSchema {
-    let table =
-        |columns: Vec<ColumnDescriptor>, branch_by: Vec<String>, read: PolicyExpr| TableSchema {
-            columns: RowDescriptor::new(columns),
-            indexed_columns: None,
-            composite_indexes: Vec::new(),
-            policies: writes().with_select(read),
-            branch_by: branch_by.into_iter().map(Into::into).collect(),
-            history: Default::default(),
-        };
+    let table = |columns: Vec<ColumnDescriptor>,
+                 branch_by: Vec<String>,
+                 policies: TablePolicies,
+                 read: PolicyExpr| TableSchema {
+        columns: RowDescriptor::new(columns),
+        indexed_columns: None,
+        composite_indexes: Vec::new(),
+        policies: policies.with_select(read),
+        branch_by: branch_by.into_iter().map(Into::into).collect(),
+        history: Default::default(),
+    };
     let text = |name: &str, nullable: bool| {
         if encrypted {
             // Stored as required bytes, as the protocol prescribes.
@@ -169,6 +192,7 @@ fn schema(encrypted: bool, config: Config) -> JazzSchema {
             table(
                 vec![ColumnDescriptor::new("name", ColumnType::Text)],
                 Vec::new(),
+                writes(),
                 PolicyExpr::True,
             ),
         ),
@@ -179,6 +203,7 @@ fn schema(encrypted: bool, config: Config) -> JazzSchema {
                     ColumnDescriptor::new("projectId", ColumnType::Uuid).references("projects"),
                     ColumnDescriptor::new("title", ColumnType::Text),
                     ColumnDescriptor::new("team", ColumnType::Text),
+                    ColumnDescriptor::new("editors", ColumnType::Text),
                     text("body", config.nullable),
                     text("notes", true),
                 ]
@@ -194,6 +219,7 @@ fn schema(encrypted: bool, config: Config) -> JazzSchema {
                 } else {
                     Vec::new()
                 },
+                editable(),
                 read,
             ),
         ),
@@ -258,7 +284,7 @@ fn author(device: usize) -> AuthorSubject {
 fn claims(config: Config, device: usize) -> BTreeMap<String, Value> {
     let (team, branch) = match (config.restricted, device) {
         (false, _) => ("red", None),
-        (true, 0) => ("red", None),
+        (true, 0 | WATCHER) => ("red", None),
         (true, 1) => ("blue", None),
         (true, _) => ("none", config.branched.then_some(DRAFT)),
     };
@@ -269,6 +295,11 @@ fn claims(config: Config, device: usize) -> BTreeMap<String, Value> {
     out.insert(
         jazz::query::provider_claim_key("branch"),
         Value::Uuid(uuid::Uuid::from_bytes(branch.unwrap_or([0; 16]))),
+    );
+    // The watcher reads as device 0 does, and may update nothing.
+    out.insert(
+        jazz::query::provider_claim_key("editor"),
+        Value::String(if device == WATCHER { "no" } else { "yes" }.to_owned()),
     );
     out
 }
@@ -394,8 +425,10 @@ struct World {
     devices: Vec<RefCell<Device>>,
     stores: Stores,
     key: RefCell<Option<jazz_e2ee::protocol::content::HeldSpace>>,
-    /// Each device's reports, across its restarts.
+    /// Each device's reports, across its restarts (the watcher's last).
     reports: Vec<Rc<RefCell<Vec<jazz_e2ee_client::Report>>>>,
+    /// The read-only watcher (encrypted world only).
+    watcher: Option<Device>,
 }
 
 const PROJECT: [u8; 16] = [
@@ -431,7 +464,8 @@ impl World {
             devices: Vec::new(),
             stores,
             key: RefCell::new(None),
-            reports: (0..DEVICES).map(|_| Rc::default()).collect(),
+            reports: (0..=DEVICES).map(|_| Rc::default()).collect(),
+            watcher: None,
         };
         let mut world = world;
         // The project, inserted by the authority itself.
@@ -449,8 +483,65 @@ impl World {
             world.devices.push(RefCell::new(device));
             world.start_device(i);
         }
+        if encrypted {
+            world.watcher = Some(world.open_watcher());
+        }
         world.sync_all();
         world
+    }
+
+    /// The read-only watcher: in memory, linked to the authority, holding
+    /// the key and a live read of the docs through each view.
+    fn open_watcher(&self) -> Device {
+        let client = block_on(E2eeClient::open(ClientConfig {
+            store: Rc::new(MemoryStore::new()),
+            declarations: declarations(self.config),
+            account_id: ACCOUNT.to_owned(),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        client.set_merge_budget(self.config.budget);
+        client.set_merge_mismatch_check(true);
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        let sink = self.reports[WATCHER].clone();
+        client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+        let who = author(WATCHER);
+        let claims = claims(self.config, WATCHER);
+        let db = block_on(Db::open(
+            DbConfig::new(schema(true, self.config), identity(0x70, who)).with_e2ee(client.hooks()),
+        ))
+        .unwrap();
+        db.set_merge_budget_for_test(self.config.budget);
+        block_on(db.set_identity_claims(who, claims.clone()));
+        let link = link(&self.server, &db, who, &claims);
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(self.server.tick()).unwrap();
+        }
+        assert!(block_on(client.prepare(&db)).unwrap());
+        let held = self.key.borrow().clone().expect("the devices hold the key");
+        client.record_fixture_rotation_check(held.address());
+        block_on(client.keep(held)).unwrap();
+        let docs = self
+            .views()
+            .into_iter()
+            .map(|view| {
+                let query = db.prepare_query(&Query::from("docs")).unwrap();
+                let live =
+                    block_on(db.subscribe(&query, self.read_opts(view, ReadTier::LocalFirst)))
+                        .unwrap();
+                (view, live, BTreeMap::new())
+            })
+            .collect();
+        Device {
+            db,
+            client: Some(client),
+            reports: self.reports[WATCHER].clone(),
+            link: Some(link),
+            docs,
+        }
     }
 
     fn open_relay(
@@ -564,12 +655,20 @@ impl World {
     /// Device `i`'s clock moves on by `after_ms`, then it runs a resolve
     /// pass, as its runtime would.
     fn resolve(&self, i: usize, after_ms: u64) {
-        let device = self.devices[i].borrow();
-        let Some(client) = &device.client else {
-            return;
+        let resolve = |device: &Device| {
+            if let Some(client) = &device.client {
+                client.advance_settle_clock(std::time::Duration::from_millis(after_ms));
+                block_on(client.resolve_merges(&device.db)).unwrap();
+            }
         };
-        client.advance_settle_clock(std::time::Duration::from_millis(after_ms));
-        block_on(client.resolve_merges(&device.db)).unwrap();
+        match i {
+            WATCHER => {
+                if let Some(watcher) = &self.watcher {
+                    resolve(watcher);
+                }
+            }
+            i => resolve(&self.devices[i].borrow()),
+        }
     }
 
     /// A fresh link for device `i` (a reconnect: the read resumes).
@@ -822,6 +921,9 @@ impl World {
             if relayed {
                 self.relay_tick();
             }
+            if let Some(watcher) = &self.watcher {
+                block_on(watcher.db.tick()).unwrap();
+            }
         }
         for &i in online {
             block_on(self.db(i).tick()).unwrap();
@@ -869,6 +971,7 @@ impl World {
             ),
             ("title".to_owned(), Value::String("t".to_owned())),
             ("team".to_owned(), Value::String(team.to_owned())),
+            ("editors".to_owned(), Value::String("yes".to_owned())),
             ("body".to_owned(), self.text("body", body)),
         ]);
         let target = if self.config.branched {
@@ -1423,10 +1526,15 @@ impl Run {
     /// Between steps, from `rng` (its own stream): sometimes a resolver
     /// moves its clock on and runs a resolve pass.
     fn maybe_resolve(&mut self, rng: &mut Lcg) {
-        if self.resolvers.is_empty() || !rng.chance(1, 3) {
+        if !rng.chance(1, 3) {
             return;
         }
-        let device = self.resolvers[rng.usize(self.resolvers.len())];
+        // The read-only watcher, a fourth of the time; else a resolver.
+        let device = if rng.chance(1, 4) || self.resolvers.is_empty() {
+            WATCHER
+        } else {
+            self.resolvers[rng.usize(self.resolvers.len())]
+        };
         let after_ms = if rng.chance(1, 2) {
             0
         } else {
@@ -1439,8 +1547,24 @@ impl Run {
     /// differs from its derivation (`merge-mismatch`, on in the simulator),
     /// or a resolution refused for a reason the resolver does not handle.
     fn check_reports(&self) {
-        for (i, device) in self.encrypted.devices.iter().enumerate() {
-            let device = device.borrow();
+        let watcher = self.encrypted.watcher.as_ref().expect("the watcher");
+        let devices: Vec<Ref<'_, Device>> =
+            self.encrypted.devices.iter().map(RefCell::borrow).collect();
+        // The read-only watcher: refused `authorization-denied` at most
+        // once per row and branch, nothing accepted, nothing left in flight.
+        let metrics = watcher.client.as_ref().unwrap().merge_resolution_metrics();
+        let resolved =
+            metrics.resolved_by_writer + metrics.resolved_by_write + metrics.resolved_by_fallback;
+        // Rows times branches (main and the draft, at most).
+        let cells = 2 * self.rows.len() as u64;
+        WATCHER_REFUSED.with(|refused| refused.set(refused.get() + metrics.refused as usize));
+        if resolved > 0 || metrics.in_flight > 0 || metrics.refused > cells {
+            self.fail(format!(
+                "the read-only watcher resolved, or kept trying: {metrics:?} over {} rows",
+                self.rows.len()
+            ));
+        }
+        for (i, device) in devices.iter().map(|d| &**d).chain([watcher]).enumerate() {
             if let Some(client) = &device.client {
                 client.flush_reports();
             }
@@ -1841,13 +1965,24 @@ impl Run {
             };
             // A device whose own resolutions still wait to upload (commits
             // the plaintext twin never makes) may take a round longer to
-            // hear the rest: it gets one, in both twins alike, while it
-            // shows a value other than the twin's.
+            // hear the rest: it gets one, at most two, in both twins alike,
+            // while it shows a value other than the twin's. Only its
+            // resolutions count: its extra uploads must all be resolutions
+            // in flight. A value still different after that fails below.
             let (plain, encrypted) = {
                 let (mut plain, mut encrypted) = (plain, encrypted);
-                for _ in 0..3 {
-                    let lagging = self.encrypted.db(device).pending_upload_count()
-                        > self.plain.db(device).pending_upload_count();
+                for _ in 0..2 {
+                    let extra = self
+                        .encrypted
+                        .db(device)
+                        .pending_upload_count()
+                        .saturating_sub(self.plain.db(device).pending_upload_count());
+                    let resolutions = self.encrypted.devices[device]
+                        .borrow()
+                        .client
+                        .as_ref()
+                        .map_or(0, |client| client.merge_resolution_metrics().in_flight);
+                    let lagging = extra > 0 && extra <= resolutions;
                     let differs = plain.iter().any(|(view, rows)| {
                         rows.iter().any(|(row, shown)| {
                             matches!(encrypted[view].get(row), Some(Ok(e)) if shown.as_ref().ok() != Some(e))
@@ -1856,6 +1991,7 @@ impl Run {
                     if settled || !lagging || !differs {
                         break;
                     }
+                    LAG_ROUNDS.with(|rounds| rounds.set(rounds.get() + 1));
                     self.plain.sync_rounds(&[device], 1);
                     self.encrypted.sync_rounds(&[device], 1);
                     match (self.plain.read(device), self.encrypted.read(device)) {
@@ -2165,7 +2301,7 @@ pub(crate) fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> 
     // Everyone online, long enough for every fetch to be answered; the
     // resolvers' delays pass and they resolve what they hold.
     for _ in 0..3 {
-        for device in run.resolvers.clone() {
+        for device in run.resolvers.clone().into_iter().chain([WATCHER]) {
             run.apply(Step::Resolve {
                 device,
                 after_ms: 5_000,
@@ -2195,6 +2331,10 @@ pub(crate) fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> 
 thread_local! {
     /// Resolutions the history checks compared, over the seeds run.
     static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Extra rounds a device lagging behind its own resolutions was given.
+    static LAG_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The read-only watcher's refused attempts (`authorization-denied`).
+    static WATCHER_REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Contract: for every seed, every key holder's reads equal the plaintext
@@ -2234,10 +2374,17 @@ fn encrypted_text_merges_read_as_the_plaintext_app_reads() {
             resolved >= seeds.div_ceil(2),
             "{resolved} resolutions checked over {seeds} seeds"
         );
+        // And the read-only watcher must have tried, and been refused.
+        let refused = WATCHER_REFUSED.with(std::cell::Cell::get);
+        assert!(refused > 0, "the read-only watcher never tried to resolve");
     }
     eprintln!(
-        "merge rows: {marks}, reads that waited on inputs: {pending}, resolutions checked: {}",
-        RESOLVED.with(std::cell::Cell::get)
+        "merge rows: {marks}, reads that waited on inputs: {pending}, resolutions checked: {}, \
+         extra rounds for devices behind their own resolutions: {}, \
+         the read-only watcher's refused attempts: {}",
+        RESOLVED.with(std::cell::Cell::get),
+        LAG_ROUNDS.with(std::cell::Cell::get),
+        WATCHER_REFUSED.with(std::cell::Cell::get)
     );
 }
 

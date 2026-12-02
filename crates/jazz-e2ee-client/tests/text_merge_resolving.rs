@@ -535,6 +535,11 @@ fn an_explicit_write_resolves() {
 #[test]
 fn a_read_only_member_derives_but_never_resolves() {
     let net = Net::new(true);
+    let told: Rc<RefCell<Vec<Report>>> = Rc::default();
+    let sink = told.clone();
+    net.devices[2]
+        .client
+        .on_report(move |report| sink.borrow_mut().push(report.clone()));
     let row = net.insert(0, "a b c");
     net.sync_all();
     net.concurrent(row, "a B c", "a b C");
@@ -553,6 +558,16 @@ fn a_read_only_member_derives_but_never_resolves() {
     assert_eq!(net.read(2, row).as_deref(), Some("x a B C y"));
     let metrics = net.metrics(2);
     assert_eq!((metrics.refused, metrics.in_flight), (1, 0), "{metrics:?}");
+    // Handled, never reported: no `merge-resolution-refused`.
+    net.devices[2].client.flush_reports();
+    assert!(
+        !told
+            .borrow()
+            .iter()
+            .any(|r| matches!(r, Report::MergeResolutionRefused { .. })),
+        "{:?}",
+        told.borrow()
+    );
 }
 
 // ---- unreadable ----
@@ -728,4 +743,46 @@ fn handled_refusals_are_not_reported() {
             .wait_for_sync(jazz::tx::DurabilityTier::Global, None),
     )
     .expect("no rejection of the app's");
+}
+
+/// Contract: a one-shot read never makes a mark due, with or without a
+/// live query of the same query open beside it: only the live query does,
+/// and only after its delay.
+#[test]
+fn a_one_shot_read_beside_a_live_query_of_it_resolves_no_sooner() {
+    let net = Net::with(false, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    // No live query of `body` on device 2: one-shot reads alone.
+    for _ in 0..3 {
+        assert_eq!(net.read(2, row).as_deref(), Some("a B C"));
+        net.settle(&[2]);
+    }
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER + Duration::from_secs(1));
+    net.settle(&[2]);
+    assert!(net.rows("resolution").is_empty());
+    // The same query, live, beside the one-shot reads.
+    let db = &net.devices[2].db;
+    let _live = block_on(db.subscribe(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        Default::default(),
+    ))
+    .unwrap();
+    net.sync_all();
+    for _ in 0..3 {
+        assert_eq!(net.read(2, row).as_deref(), Some("a B C"));
+        net.settle(&[2]);
+    }
+    net.advance(RESOLUTION_DELAY - Duration::from_millis(1));
+    net.read(2, row);
+    net.settle(&[2]);
+    assert!(
+        net.rows("resolution").is_empty(),
+        "not before the live delay"
+    );
+    net.advance(RESOLUTION_JITTER + Duration::from_millis(2));
+    net.settle(&[2]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(net.metrics(2).resolved_by_fallback, 1);
 }
