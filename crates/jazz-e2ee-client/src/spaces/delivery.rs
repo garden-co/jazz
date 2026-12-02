@@ -873,13 +873,16 @@ impl E2eeClient {
             // this device replaces an older one's rest. A newer rotation
             // may have committed and stored its rest while this one waited
             // for its commit: that rest is kept, as it owes every member
-            // the newer version, and this one's is dropped.
+            // the newer version, and this one's is dropped. So is this
+            // one's when a background pass found it again meanwhile: that
+            // rest is the same, less the members it served, and a batch
+            // of it may be in flight.
             let mut watch = self.shared.member_watch.borrow_mut();
-            let newer = watch
+            let kept = watch
                 .pending_deliveries
                 .get(space)
-                .is_some_and(|queued| queued.depth > rest.depth);
-            if !newer {
+                .is_some_and(|queued| queued.depth >= rest.depth);
+            if !kept {
                 if rest.accounts.is_empty() {
                     watch.pending_deliveries.remove(space);
                 } else {
