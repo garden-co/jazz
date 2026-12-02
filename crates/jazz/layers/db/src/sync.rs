@@ -2154,6 +2154,34 @@ fn writer(ops: &[StagedOp]) -> Option<AuthorSubject> {
     }
 }
 
+/// Whether a commit of these ops is an encrypting client's resolution
+/// (E2EE §5.7, "Resolving"): its only op inserts a `resolution` row of
+/// `__e2ee_merge_resolutions`. The client runtime makes it and reads its
+/// fate itself; it is never the app's write, so the app's waits
+/// ([`Db::wait_for_sync`], [`Db::wait_for_pending_writes`]) neither wait
+/// for it nor report its refusal. Told from the ops alone, as stored, so
+/// it holds after a restart too. Names may be logical or stored
+/// (`name~hash`).
+fn resolution_commit(ops: &[StagedOp]) -> bool {
+    fn logical(name: &str) -> &str {
+        name.split('~').next().unwrap_or(name)
+    }
+    let [StagedOp::Insert(table, cells, _)] = ops else {
+        return false;
+    };
+    logical(table) == jazz_model::schema::MERGE_RESOLUTIONS_TABLE
+        && cells.iter().any(|(name, value)| {
+            logical(name) == "role"
+                && match value {
+                    Value::String(role) => role == "resolution",
+                    Value::Nullable(Some(inner)) => {
+                        matches!(&**inner, Value::String(role) if role == "resolution")
+                    }
+                    _ => false,
+                }
+        })
+}
+
 impl Pending {
     /// Where it orders among unsettled versions.
     fn order(&self) -> Order {
@@ -10752,7 +10780,8 @@ impl Db {
         }
         // A relayed commit is a session's, not this store's: its refusal is
         // that session's to report.
-        let unreported = relayed.is_none().then(|| writer(&ops));
+        // Nor is a resolution the app's (`resolution_commit`).
+        let unreported = (relayed.is_none() && !resolution_commit(&ops)).then(|| writer(&ops));
         // A session's commit goes up under its own id, at its own clock;
         // this store's at the stamp its writes took.
         let (bases, id, clock) = match relayed {
@@ -11500,7 +11529,13 @@ impl Db {
             }
             let inner = self.inner.without_overlay();
             let client = inner.client().expect("client");
-            client.pending.borrow().iter().map(|p| p.tx).collect()
+            client
+                .pending
+                .borrow()
+                .iter()
+                .filter(|p| !resolution_commit(&p.ops))
+                .map(|p| p.tx)
+                .collect()
         };
         for tx in pending {
             self.wait_for_transaction(tx, tier).await?;
@@ -11534,7 +11569,7 @@ impl Db {
                 .pending
                 .borrow()
                 .iter()
-                .filter(|p| self::writer(&p.ops) == writer)
+                .filter(|p| !resolution_commit(&p.ops) && self::writer(&p.ops) == writer)
                 .map(|p| p.tx)
                 .collect()
         };
@@ -12655,7 +12690,13 @@ impl Db {
                                 let queue = client.pending.borrow();
                                 let settling = queue.get(tx);
                                 let serializable = settling.is_some_and(|p| p.serializable);
-                                let settling_writer = settling.map(|p| writer(&p.ops));
+                                // A resolution's refusal is the runtime's,
+                                // never reported to the app: `None` here.
+                                let settling_writer = match settling {
+                                    Some(p) if resolution_commit(&p.ops) => None,
+                                    Some(p) => Some(writer(&p.ops)),
+                                    None => Some(None),
+                                };
                                 if let (Some(changed), Some(settling)) =
                                     (changed.as_mut(), settling)
                                 {
@@ -12716,10 +12757,11 @@ impl Db {
                                 client.local_fates.insert(tx);
                             }
                             // A relayed commit is a session's, not this store's.
-                            if result.is_err() && !relayed {
-                                client
-                                    .unreported_rejections
-                                    .insert(tx, settling_writer.flatten());
+                            if result.is_err()
+                                && !relayed
+                                && let Some(writer) = settling_writer
+                            {
+                                client.unreported_rejections.insert(tx, writer);
                             }
                             client.pending.borrow_mut().remove(tx);
                             client.fates.insert(tx, result);

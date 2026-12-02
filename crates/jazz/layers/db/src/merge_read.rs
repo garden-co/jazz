@@ -680,9 +680,10 @@ impl Store {
                 _ => {}
             }
         }
+        // What a resolution of it repeats: only a pending mark needs it.
         let mark_row = match mark {
-            Some(image) => self.mark_row(&merges, image).await?,
-            None => None,
+            Some(image) if resolution.is_none() => self.mark_row(&merges, image).await?,
+            _ => None,
         };
         let fetch = (
             stored.to_owned(),

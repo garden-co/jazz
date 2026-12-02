@@ -134,6 +134,8 @@ struct Written {
     first: Option<u64>,
     /// When its commits all landed, once seen.
     settled: Option<Instant>,
+    /// Whether the read after they landed, which may fetch, was made.
+    fetched: bool,
     /// When the resolver last read it.
     read: Option<Instant>,
 }
@@ -298,10 +300,12 @@ impl Resolver {
             txs: BTreeSet::new(),
             first: None,
             settled: None,
+            fetched: false,
             read: None,
         });
         written.at = now;
         written.settled = None;
+        written.fetched = false;
         written.read = None;
         // Marks of the row known already: due now, as the write's.
         for (mark, candidate) in self.candidates.iter_mut() {
@@ -350,8 +354,11 @@ impl Resolver {
     /// The written rows to read now: a row is read once its write is made
     /// (its known marks) and again once its commits landed (the marks they
     /// got), at most every [`WRITTEN_REREAD`], and forgotten
-    /// [`WRITER_WAIT`] after they landed.
-    pub(crate) fn rows_to_read(&mut self, now: Instant) -> Vec<(String, RowUuid)> {
+    /// [`WRITER_WAIT`] after they landed. Each with whether the read may
+    /// ask the upstream for what it lacks: only the first read after the
+    /// write landed does (its marks' inputs came eagerly, SPEC 8 §8.4);
+    /// the others read what the replica holds.
+    pub(crate) fn rows_to_read(&mut self, now: Instant) -> Vec<(String, RowUuid, bool)> {
         let mut out = Vec::new();
         self.written.retain(|(table, row), written| {
             if written
@@ -364,8 +371,10 @@ impl Resolver {
                 .read
                 .is_none_or(|read| now.saturating_duration_since(read) >= WRITTEN_REREAD)
             {
+                let fetch = written.settled.is_some() && !written.fetched;
+                written.fetched |= fetch;
                 written.read = Some(now);
-                out.push((table.clone(), *row));
+                out.push((table.clone(), *row, fetch));
             }
             true
         });
@@ -706,10 +715,16 @@ impl E2eeClient {
         }
         let now = self.shared.now();
         let written = self.shared.merges.borrow_mut().resolver.rows_to_read(now);
-        reread.extend(written);
-        for (table, row) in reread {
+        // Rows to read: an adopted or refetched mark's may fetch; a written
+        // row's only on its first read after its write landed.
+        let mut reads: BTreeMap<(String, RowUuid), bool> =
+            reread.into_iter().map(|row| (row, true)).collect();
+        for (table, row, fetch) in written {
+            *reads.entry((table, row)).or_default() |= fetch;
+        }
+        for ((table, row), fetch) in reads {
             // Errors leave the marks unresolved: readers derive them.
-            let _ = self.read_row(db, &table, row).await;
+            let _ = self.read_row(db, &table, row, fetch).await;
         }
         // Which of the marks those reads found are this client's writes'.
         let classify: Vec<MarkKey> = self
@@ -793,13 +808,24 @@ impl E2eeClient {
     }
 
     /// Read `table`'s row `row` for its marks: a resolver's read, not an
-    /// app's. Missing inputs are fetched.
-    async fn read_row(&self, db: &Db, table: &str, row: RowUuid) -> Result<(), jazz::db::Error> {
+    /// app's. Missing inputs are fetched only when `fetch`; otherwise it
+    /// reads what the replica holds.
+    async fn read_row(
+        &self,
+        db: &Db,
+        table: &str,
+        row: RowUuid,
+        fetch: bool,
+    ) -> Result<(), jazz::db::Error> {
         let query = db.prepare_query(&Query::from(table).filter(eq(col("id"), lit(row.0))))?;
         db.all(
             &query,
             ReadOpts {
-                tier: ReadTier::LocalFirst,
+                tier: if fetch {
+                    ReadTier::LocalFirst
+                } else {
+                    ReadTier::LocalOnly
+                },
                 ..Default::default()
             },
         )

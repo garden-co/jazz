@@ -668,7 +668,18 @@ fn concurrent_resolvers_resolve_each_mark_exactly_once() {
         assert_eq!(net.read(i, row).as_deref(), Some("x a B C y"));
     }
     assert_eq!(accepted, 2);
-    assert!(adopted <= 4, "the rest adopted, never stored");
+    // Every other attempt of the editors lost a race and adopted the stored
+    // one; the reader (device 2) was refused once, for the row.
+    for i in 0..2 {
+        assert_eq!(
+            net.metrics(i).refused,
+            0,
+            "device {i}: {:?}",
+            net.metrics(i)
+        );
+    }
+    assert!(net.metrics(2).refused <= 1, "{:?}", net.metrics(2));
+    assert!(adopted <= 4, "{adopted}: at most the two losers per mark");
 }
 
 // ---- transactions ----
@@ -785,4 +796,34 @@ fn a_one_shot_read_beside_a_live_query_of_it_resolves_no_sooner() {
     net.settle(&[2]);
     assert_eq!(net.rows("resolution").len(), 1);
     assert_eq!(net.metrics(2).resolved_by_fallback, 1);
+}
+
+/// Contract: a refused resolution never reaches the app: the app's
+/// `wait_for_sync` (and `wait_for_pending_writes`) neither waits for the
+/// runtime's resolution commits nor reports their refusal, even between
+/// the refusal arriving and the resolver's next pass (#review-loop's
+/// probe). Core tells a resolution commit from its ops, so this holds
+/// after a restart too.
+#[test]
+fn a_refused_resolution_never_reaches_the_apps_sync_wait() {
+    let net = Net::new(true);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.settle(&[2]);
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    // Device 2 (reader) sends its resolution; the refusal arrives on sync.
+    net.resolve(&[2]);
+    assert_eq!(net.metrics(2).in_flight, 1, "{:?}", net.metrics(2));
+    let db = &net.devices[2].db;
+    // While in flight: the app's waits do not wait on it.
+    block_on(db.wait_for_pending_writes(jazz::tx::DurabilityTier::Local)).unwrap();
+    net.sync_all();
+    // Refused, before the resolver's next pass: still not the app's.
+    block_on(db.wait_for_sync(jazz::tx::DurabilityTier::Global, None))
+        .expect("the app saw no refusal");
+    block_on(db.wait_for_pending_writes(jazz::tx::DurabilityTier::Global))
+        .expect("the app waits on none of the runtime's commits");
+    net.resolve(&[2]);
+    assert_eq!(net.metrics(2).refused, 1, "{:?}", net.metrics(2));
 }

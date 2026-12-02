@@ -1966,9 +1966,10 @@ impl Run {
             // A device whose own resolutions still wait to upload (commits
             // the plaintext twin never makes) may take a round longer to
             // hear the rest: it gets one, at most two, in both twins alike,
-            // while it shows a value other than the twin's. Only its
-            // resolutions count: its extra uploads must all be resolutions
-            // in flight. A value still different after that fails below.
+            // while it shows a value other than the twin's that the twin
+            // showed earlier (stale, never wrong). Only its resolutions
+            // count: its extra uploads must all be resolutions in flight. A
+            // value still different after that fails below.
             let (plain, encrypted) = {
                 let (mut plain, mut encrypted) = (plain, encrypted);
                 for _ in 0..2 {
@@ -1983,12 +1984,28 @@ impl Run {
                         .as_ref()
                         .map_or(0, |client| client.merge_resolution_metrics().in_flight);
                     let lagging = extra > 0 && extra <= resolutions;
-                    let differs = plain.iter().any(|(view, rows)| {
-                        rows.iter().any(|(row, shown)| {
-                            matches!(encrypted[view].get(row), Some(Ok(e)) if shown.as_ref().ok() != Some(e))
-                        })
-                    });
-                    if settled || !lagging || !differs {
+                    // Each value it shows that is not the twin's must be
+                    // one the twin itself showed earlier: stale, never
+                    // wrong. Anything else is compared, and fails, below.
+                    let mut differs = false;
+                    let mut stale = true;
+                    for (view, rows) in &plain {
+                        for (row, shown) in rows {
+                            let Some(Ok(e)) = encrypted[view].get(row) else {
+                                continue;
+                            };
+                            if shown.as_ref().ok() == Some(e) {
+                                continue;
+                            }
+                            differs = true;
+                            stale &= e.iter().all(|(column, value)| {
+                                self.seen[device]
+                                    .get(&(*view, *row, *column))
+                                    .is_some_and(|earlier| earlier.contains(value))
+                            });
+                        }
+                    }
+                    if settled || !lagging || !differs || !stale {
                         break;
                     }
                     LAG_ROUNDS.with(|rounds| rounds.set(rounds.get() + 1));
