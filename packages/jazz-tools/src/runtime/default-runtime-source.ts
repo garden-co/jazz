@@ -1,4 +1,5 @@
 import { clientScope } from "./client-scope.js";
+import { selfSignedClientProofFromConfig } from "./self-signed-client-proof.js";
 import { endsVerificationWait } from "./auth-state.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
@@ -39,7 +40,7 @@ import {
 } from "./client-session.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { httpUrlToWs } from "./url.js";
-import { authorBytesForSession, canonicalAuthorSubject } from "./author-id.js";
+import { authorBytesForSession } from "./author-id.js";
 import {
   createBrowserAuthSessionKey,
   createBrowserStorageOwner,
@@ -122,24 +123,7 @@ function isBackendRuntime(config: DbConfig): boolean {
   return !sessionFromConfig(config) && Boolean(config.adminSecret);
 }
 
-export function selfSignedClientProofFromConfig(
-  config: DbConfig,
-  session: ReturnType<typeof sessionFromConfig>,
-): NativeSelfSignedClientProof | undefined {
-  if (
-    !session ||
-    !config.jwtToken ||
-    (session.issuer !== LOCAL_FIRST_JWT_ISSUER && session.issuer !== ANONYMOUS_JWT_ISSUER)
-  ) {
-    return undefined;
-  }
-  return {
-    token: config.jwtToken,
-    appId: clientScope(config),
-    claimedAuthor: canonicalAuthorSubject(session.issuer, session.user_id, session.account_id),
-    ...(config.localFirstFounding ? { founding: config.localFirstFounding } : {}),
-  };
-}
+export { selfSignedClientProofFromConfig };
 
 /**
  * The app id a client's end-to-end encryption domain and private-store scope
