@@ -54,6 +54,7 @@ mod spaces;
 mod state;
 pub mod store;
 mod values;
+mod waiting;
 
 pub use account::{
     AccountStatus, AccountWatch, ApprovedBy, DeviceInfo, DeviceStatus, OwnAccount, PendingApproval,
@@ -66,6 +67,7 @@ pub use spaces::{MEMBER_LIMIT, SpaceKeyState, SpaceWatch, account_watch_queries,
 pub use spaces::{epoch_deliveries_query, successor_probe};
 pub use state::{MAX_REPORTS, Report};
 pub use store::{MemoryStore, PrivateStore, StoreError, Stored};
+pub use waiting::REMOTE_WAIT_LIMIT;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
