@@ -4011,6 +4011,18 @@ Limits:
   shows that, and such a server can already sign as the account to every
   client until the real root appears. A chain that does not start with
   the verified prefix is reported (`chain-fork`) and refused.
+- **Successors that do not check can cost a device a full read.** A
+  device follows the chain from its recorded version in at most 16 reads
+  (§3.3). Sixteen successors chained by predecessor from that version,
+  which need not be valid (a member allowed to rotate can write them,
+  R16, and a server can show them), take it past those reads, so each of
+  its acquisitions reads every successor of the space, as a full replay
+  does, and checks those it has not recorded. The cost is at most that of
+  a full replay, and lasts until the device records a later valid
+  version: the walk then starts there, and successors naming an older
+  version are not read again. A writer that keeps adding such successors
+  after each new version keeps every device at the cost of a full
+  replay.
 - **A bad sealing key record works until its signer is removed.** Senders
   cannot check derivation (§2.12), so while a non-derived record of an
   account is the first valid one, they keep sealing to it, and a correct

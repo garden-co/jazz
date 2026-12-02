@@ -2090,3 +2090,101 @@ fn a_held_document_saved_by_merging_is_written_again() {
         assert_eq!(saves_since(&before, &store), saves(&[("held", 1)]));
     });
 }
+
+/// `count` successor rows that do not check, each naming the version
+/// before it, the first naming `predecessor`: copies of `model` with fresh
+/// epochs, as a member allowed to rotate (R16) can write them. Returns the
+/// last one's epoch.
+fn plant_junk_chain(
+    server: &Db,
+    model: &jazz::db::CurrentRow,
+    predecessor: uuid::Uuid,
+    count: usize,
+) -> uuid::Uuid {
+    let mut predecessor = predecessor;
+    for _ in 0..count {
+        let epoch = uuid::Uuid::new_v4();
+        let mut cells: BTreeMap<String, Value> = model
+            .cells()
+            .filter_map(|(column, value)| Some((column.to_owned(), value?.clone())))
+            .filter(|(column, _)| column != "id")
+            .collect();
+        cells.insert("epochId".to_owned(), Value::Uuid(epoch));
+        cells.insert("predecessor".to_owned(), Value::Uuid(predecessor));
+        block_on(server.insert("__e2ee_space_successors", cells, Default::default())).unwrap();
+        predecessor = epoch;
+    }
+    predecessor
+}
+
+/// Known limit, pinned and listed in §8: a device follows the chain from
+/// its recorded version in at most 16 reads. Fifteen junk successors
+/// chained from bob's recorded version are read on the way; a sixteenth
+/// takes the walk past its reads, so each acquisition reads every
+/// successor of the space, as a full replay does, and keeps what he
+/// verified. The cost is bounded by that full read. It lasts until he
+/// records a later valid version: the walk then starts there, and the
+/// junk, which names the older version, is not read.
+///
+/// ```text
+/// alice ──rotate ×40──► bob records 40; junk j1..j15 (j1 names v40)
+/// bob ──acquire──► walk: v40 + j1..j15 (16 rows)
+/// junk j16 ──► bob ──acquire──► every successor (56), held to 40, twice
+/// alice ──rotate (v41)──► bob ──acquire──► every successor (57), records 41
+/// alice ──rotate (v42)──► bob ──acquire──► v41 + v42 only
+/// ```
+#[test]
+fn junk_successors_past_the_walk_cost_a_full_read_until_a_later_version() {
+    within(|| {
+        const DEPTH: usize = 40;
+        const STEPS: usize = 16;
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        for _ in 0..DEPTH {
+            alice.rotate(&server, space);
+        }
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let tip = uuid::Uuid::parse_str(&bob.epoch_at(space, DEPTH)).unwrap();
+        let successors = all(&server, Query::from("__e2ee_space_successors")).unwrap();
+        let model = successors
+            .iter()
+            .find(|row| row.cell("epochId") == Some(Value::Uuid(tip)))
+            .unwrap();
+        let last = plant_junk_chain(&server, model, tip, STEPS - 1);
+        counts(&bob);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let read = counts(&bob);
+        assert_eq!(read.successor_rows, STEPS, "the walk: {read:?}");
+
+        plant_junk_chain(&server, model, last, 1);
+        for _ in 0..2 {
+            assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+            let read = counts(&bob);
+            assert_eq!(read.successor_rows, DEPTH + STEPS, "{read:?}");
+            assert_eq!(read.records_written, 0, "{read:?}");
+            assert_eq!(bob.held_depths(space).last(), Some(&DEPTH));
+        }
+
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let read = counts(&bob);
+        assert_eq!(
+            (read.successor_rows, read.records_written),
+            (DEPTH + 1 + STEPS, 1),
+            "{read:?}"
+        );
+
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(
+            counts(&bob),
+            ChainReadCounts {
+                resumed: 1,
+                replayed: 0,
+                successor_rows: 2,
+                records_written: 1,
+            }
+        );
+        assert_eq!(bob.held_depths(space).last(), Some(&(DEPTH + 2)));
+    });
+}
