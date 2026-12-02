@@ -73,7 +73,7 @@ impl Store {
     /// read answers the rows it left out, one entry per row, so its reader
     /// can tell the result is incomplete (a window applied before opening
     /// returns a short page, which these entries make up).
-    pub(crate) fn open_read(
+    pub(crate) async fn open_read(
         &self,
         prepared: &PreparedQuery,
         read: &ReadSpec,
@@ -91,6 +91,15 @@ impl Store {
         } else {
             BTreeMap::new()
         };
+        // The effective-value inputs of its encrypted text cells (E2EE
+        // §5.7): gathered here, since the hooks never read the store.
+        // Boxed: a read's future stays small, and a table without encrypted
+        // text columns pays nothing.
+        let merges = if cfg!(feature = "e2ee-text-merge") && self.reads_sealed_text(prepared) {
+            Box::pin(self.merge_cells(prepared, rows, read.view.as_ref(), !read.local_only)).await?
+        } else {
+            Default::default()
+        };
         let site = ReadSite {
             strict,
             table,
@@ -98,6 +107,7 @@ impl Store {
             shape: prepared.shape,
             splices: &read.splices,
             lens_defaults: &lens_defaults,
+            merges: &merges,
         };
         // The outcome's reports (protocol §4.3) stay with the hooks that
         // built them: their runtime delivers them. Core reads the outcome
@@ -109,6 +119,23 @@ impl Store {
                     space: space.clone(),
                 }
                 .error());
+            }
+            // A cell whose effective value cannot be established yet: never
+            // its value as sent, never a skipped row (protocol §4.4).
+            if let Some(pending) = outcome
+                .unreadable
+                .iter()
+                .find(|report| report.code == crate::e2ee::UnreadableCode::MergePending)
+            {
+                return Err(Error::with_reason(
+                    ErrorCode::NotObserved,
+                    crate::options::Reason::MergePending,
+                    format!(
+                        "merge-pending: `{table}.{}` of row {} has a merge whose inputs this device does not hold yet",
+                        pending.column.as_deref().unwrap_or_default(),
+                        pending.id.map(|id| id.0.to_string()).unwrap_or_default(),
+                    ),
+                ));
             }
             return Err(Error::new(
                 ErrorCode::Query,
