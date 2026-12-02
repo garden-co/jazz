@@ -935,26 +935,9 @@ impl World {
         append: &str,
     ) -> Result<(), jazz::db::Error> {
         let db = self.db(i);
-        let trace = std::env::var_os("JAZZ_E2EE_MERGE_FUZZ_VERBOSE").is_some();
-        if trace {
-            eprintln!(
-                "  serializable on {} device {i}: begin",
-                if self.encrypted {
-                    "encrypted"
-                } else {
-                    "plaintext"
-                }
-            );
-        }
         let tx = block_on(db.serializable_tx())?;
-        if trace {
-            eprintln!("  began");
-        }
         let query = db.prepare_query(&Query::from("docs").filter(eq(col("id"), lit(row.0))))?;
         let rows = self.drive(i, tx.all_prepared(&query))?;
-        if trace {
-            eprintln!("  read");
-        }
         let current = rows
             .first()
             .map(|found| text_of(found.cell(column)).unwrap_or_default())
@@ -968,9 +951,6 @@ impl World {
             )]),
             self.update_opts(view),
         ))?;
-        if trace {
-            eprintln!("  wrote");
-        }
         self.drive(i, tx.commit()).map(drop)
     }
 
