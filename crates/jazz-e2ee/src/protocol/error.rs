@@ -238,6 +238,18 @@ impl From<Error> for ProtocolError {
 }
 
 impl ProtocolError {
+    /// Whether sealing to one recipient failed because of that recipient's
+    /// key: a key no seal can succeed with, or one the sealer does not
+    /// support (another mechanism's), which the protocol's seal returns as
+    /// `unsupported-recipient`. A sender skips that recipient and goes on
+    /// with the others; a provider or randomness failure is not this.
+    pub const fn is_recipient_key_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Crypto(Error::InvalidInput) | Self::Refused(RefusalCode::UnsupportedRecipient)
+        )
+    }
+
     /// Whether the provider failed, as opposed to the input or evidence.
     pub const fn is_provider_failure(&self) -> bool {
         matches!(self, Self::ProviderFailure)

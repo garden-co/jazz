@@ -363,6 +363,7 @@ impl E2eeHooks for Hooks {
             && let (Some(Value::Uuid(scope)), Some(Value::Uuid(id))) =
                 (write.cells.get("scopeId"), write.cells.get("identifier"))
         {
+            let bound = self.shared.member_queue_bound();
             let mut changes = self.shared.member_changes.borrow_mut();
             push_bounded(
                 &mut changes,
@@ -374,23 +375,23 @@ impl E2eeHooks for Hooks {
                     },
                     self.shared.now(),
                 ),
-                crate::state::MAX_REPORTS,
+                bound,
             );
         }
         // A member row this client deletes, a removal: the space is served
         // before the next encrypted write, so the pass sets the
         // needs-rotation mark and that write rotates first (protocol §3.4,
         // §3.5). A delete names no cells: the runtime finds the space from
-        // the deleted row.
+        // the deleted row. The queue has no cap: a removal dropped from it
+        // would lose its space's rotation, and each entry is served (and
+        // leaves the queue) before the next encrypted write.
         if write.table == crate::account::rows::SPACE_MEMBERS
             && matches!(write.kind, WriteKind::Delete)
         {
-            let mut removals = self.shared.member_removals.borrow_mut();
-            push_bounded(
-                &mut removals,
-                (write.row, self.shared.now()),
-                crate::state::MAX_REPORTS,
-            );
+            self.shared
+                .member_removals
+                .borrow_mut()
+                .push_back((write.row, self.shared.now()));
         }
         let Some(plan) = self.plan(write.table) else {
             return Ok(());
