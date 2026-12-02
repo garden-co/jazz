@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { textFieldSync, type TextFieldSync } from "jazz-tools/text-field";
 
 export type InlineTextVariant = "title" | "heading" | "body";
@@ -57,7 +57,11 @@ export function InlineText({
     area.style.height = `${area.scrollHeight}px`;
   };
 
-  useEffect(() => {
+  // A layout effect, so the sync listens before the browser can deliver a
+  // keystroke: `autoFocus` focuses the field as it mounts, and text typed
+  // before the sync starts would become its base without being written.
+  // Declared before the effect that applies values, so it runs first.
+  useLayoutEffect(() => {
     const synced = textFieldSync(element.current!, {
       onChange: (next, { editedFrom }) => changed.current?.(next, editedFrom),
     });
