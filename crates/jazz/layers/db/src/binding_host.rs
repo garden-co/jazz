@@ -1068,6 +1068,7 @@ impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
             bound: self.bound.clone(),
             admitted: self.admitted.clone(),
             requeue: self.requeue.clone(),
+            waiting: self.waiting.clone(),
         }
     }
 }

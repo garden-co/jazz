@@ -774,7 +774,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             quote(table),
             quote(&format!("{table}__h")),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let versions: Vec<Version> = statement
             .query_map(
                 crate::storage::params![row.0.as_bytes().to_vec(), key, from as i64, to as i64],
