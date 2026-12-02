@@ -837,6 +837,7 @@ impl E2eeClient {
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
                     version: None,
+                    sending: None,
                     retry_at: Some(
                         now.checked_sub(std::time::Duration::from_secs(1))
                             .unwrap_or(now),
@@ -925,6 +926,7 @@ impl E2eeClient {
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
                     version: None,
+                    sending: None,
                     retry_at: Some(now + after),
                 },
             );

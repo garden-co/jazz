@@ -2783,3 +2783,64 @@ fn a_step_completed_on_another_chain_does_not_count() {
         }
     });
 }
+
+/// Contract: one member of a rotation's rest gets one delivery of its
+/// version from this device, however the finishers of the rest overlap.
+/// Alice rotates a space with Bob to version 1 with no deliveries of her
+/// own, leaving Bob to the rest. Her sync's batch to Bob commits; before it
+/// is acknowledged, the runtime's background pass over the space runs its
+/// pass and the rest. Bob has one delivery of version 1.
+///
+/// ```text
+/// alice ──successor v1, no deliveries──► server       (rest: bob)
+/// alice sync rest ──v1→bob──► server ┐ acknowledgement held
+/// alice background ── pass, rest: in flight, nothing sent
+///                       acknowledged ┘
+/// ```
+#[test]
+fn a_background_pass_leaves_a_batch_in_flight_to_its_finisher() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let bob = active(&server, account(0xb0), 2);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let address = alice.address(space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.client.limit_rotation_first_batch_for_test(0);
+
+        assert_eq!(alice.rotate(&server, space), 0);
+        let v1 = versions(&server, space).pop().unwrap();
+        alice.client.hold_rotation_batches_for_test(true);
+        let mut sync = std::pin::pin!(alice.client.sync_spaces(&alice.db, &mut watch));
+        drive_until_held(&server, &alice.db, sync.as_mut(), || {
+            alice.client.rotation_batch_held_for_test()
+        });
+        assert_eq!(deliveries_of(&server, space, &v1).len(), 1);
+        alice.client.hold_rotation_batches_for_test(false);
+        assert!(
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.background_step_for_test(&alice.db, &address),
+            )
+            .unwrap()
+        );
+        drive(&server, &[&alice.db], sync).unwrap();
+        assert_eq!(
+            deliveries_of(&server, space, &v1).len(),
+            1,
+            "bob got a second delivery of version 1"
+        );
+        assert!(
+            alice
+                .client
+                .rotation_rest_for_test(&address)
+                .unwrap()
+                .is_empty()
+        );
+    });
+}

@@ -7608,3 +7608,60 @@ fn a_capped_pass_with_no_net_progress_backs_off() {
         assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
     });
 }
+
+/// Contract: two finishers of one rotation's rest that overlap send each
+/// of its members one delivery. Alice rotates a space with Bob, leaving Bob
+/// to the rest, and two finishers of the rest run at once: the first sends
+/// Bob's batch, and the second, finding that batch in flight, leaves the
+/// rest to it.
+///
+/// ```text
+/// alice ──successor v2, no deliveries──► server     (rest: bob)
+/// finisher 1 ──v2→bob──► server
+/// finisher 2 ── batch in flight: nothing sent
+/// ```
+#[test]
+fn two_finishers_of_one_rest_deliver_once() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    let address = space_address(&alice, space);
+    write_note(&server, &alice, space, SECRET).unwrap();
+    server_member(&server, &alice, space, &bob.id());
+    pump(&server, &alice.db);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 1);
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+    let deliveries = || {
+        all(&server, Query::from("__e2ee_space_deliveries"))
+            .unwrap()
+            .len()
+    };
+    let before = deliveries();
+    let (first, second) = drive(&server, &[&alice.db], async {
+        futures::join!(
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+        )
+    });
+    assert_eq!((first.unwrap(), second.unwrap()), (1, 0));
+    assert_eq!(
+        deliveries() - before,
+        1,
+        "bob got two deliveries of the new version"
+    );
+    assert!(
+        alice
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+    );
+}
