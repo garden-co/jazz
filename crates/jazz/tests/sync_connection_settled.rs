@@ -812,6 +812,28 @@ fn a_relay_asks_again_for_its_position_while_it_lags_a_held_fate() {
     assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
 }
 
+/// A relay's clock stepped back (a device's time changed) puts its next
+/// ask off by no more than a wait, not by the step.
+#[test]
+fn a_relay_clock_stepped_back_does_not_put_off_its_next_ask() {
+    let (server, relay, tab, link, _tab_link) = relay_holding_a_fate();
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    *link.hold.borrow_mut() = None;
+    link.held.borrow_mut().clear();
+    insert(&server, 5, "b", "theirs");
+    pump3(&server, &relay, &tab);
+    assert_eq!(position_asks(&link).len(), 1);
+    // An hour back, before the next ask was due.
+    let back = CLOCK - 3_600_000;
+    relay.set_clock_for_test(Some(back));
+    pump3(&server, &relay, &tab);
+    assert_eq!(position_asks(&link).len(), 1, "not again before a wait");
+    relay.set_clock_for_test(Some(back + 200));
+    pump3(&server, &relay, &tab);
+    assert_eq!(position_asks(&link).len(), 2, "asked again a wait later");
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+}
+
 /// While its fates stay held, a relay's asks back off: the wait doubles
 /// to 5 s, and past a minute of holding to a minute.
 #[test]

@@ -18678,6 +18678,11 @@ impl Db {
             match probe.next {
                 None => return Ok(()),
                 Some(at) if now < at => {
+                    // Never further off than a wait: a clock stepped back
+                    // (a device's time changed) would otherwise put the
+                    // ask off by the step.
+                    let at = at.min(now + probe.wait);
+                    probe.next = Some(at);
                     inner
                         .wakes
                         .wake_at(Instant::now() + std::time::Duration::from_millis(at - now));
