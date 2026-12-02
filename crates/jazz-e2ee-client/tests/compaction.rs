@@ -2282,3 +2282,108 @@ fn the_next_rotations_step_removes_an_older_delivery_that_arrived_again() {
         );
     });
 }
+
+/// Contract: a rest that a watched sync sends leads to its author's step,
+/// even when a step completed for the version before the rest was sent.
+/// Alice rotates a space of 101 other members, so one is left; Bob delivers
+/// the new version to that member, and Alice's pass, finding nothing left,
+/// runs the step. A delayed copy of a version-0 delivery then reaches the
+/// server. Alice's sync, with the space in use, sends her own delivery to
+/// the last member; by the sync after it, the copy is gone.
+///
+/// ```text
+/// alice ──successor + 100 deliveries──► server; bob ──v1→last──► server
+/// alice pass ──delete 101 of v0──► server
+/// a delayed copy of one v0 delivery reaches the server
+/// alice sync, space in use ──batch: v1→last──► server
+/// alice sync ──delete the v0 copy──► server
+/// ```
+#[test]
+fn a_rest_sent_by_a_watched_sync_runs_its_step_after_an_earlier_completion() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 0xa1);
+        let space = new_project(&server, &alice);
+        let mut others = Vec::new();
+        for seed in 1..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            others.push(member);
+        }
+        let members: BTreeSet<String> = others.iter().map(Device::id).collect();
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), DELIVERY_BATCH + 1);
+        let v0 = versions(&server, space)[0].clone();
+        let of = |epoch: &Value| {
+            all(
+                &server,
+                Query::from(SPACE_DELIVERIES).filter(eq(col("keyEpochId"), lit(epoch.clone()))),
+            )
+            .unwrap()
+        };
+        let old = of(&v0);
+        assert_eq!(old.len(), DELIVERY_BATCH + 1);
+        let copy: BTreeMap<String, Value> = old[0]
+            .cells()
+            .filter(|(name, _)| {
+                [
+                    "scopeId",
+                    "identifier",
+                    "keyEpochId",
+                    "senderAccountId",
+                    "recipientAccountId",
+                    "recipientAccountEpochId",
+                    "envelope",
+                ]
+                .contains(name)
+            })
+            .map(|(name, value)| (name.to_owned(), value.cloned().unwrap()))
+            .collect();
+        assert_eq!(copy.len(), 7);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+
+        assert_eq!(alice.rotate(&server, space), DELIVERY_BATCH);
+        let v1 = versions(&server, space).pop().unwrap();
+        let recipients = |rows: Vec<jazz::db::CurrentRow>| -> BTreeSet<String> {
+            rows.iter()
+                .map(|row| match row.cell("recipientAccountId") {
+                    Some(Value::Uuid(id)) => id.to_string(),
+                    other => panic!("a delivery without a recipient: {other:?}"),
+                })
+                .collect()
+        };
+        let served = recipients(of(&v1));
+        let last: Vec<&String> = members.difference(&served).collect();
+        assert_eq!(last.len(), 1);
+        let bob = others
+            .iter()
+            .find(|member| served.contains(&member.id()))
+            .unwrap();
+        assert!(bob.bodies(&server, space).contains(SECRET));
+        assert_eq!(bob.pass(&server, space).unwrap(), 1);
+        pump(&server, &alice.db);
+        assert_eq!(alice.pass(&server, space).unwrap(), 0);
+        assert!(of(&v0).is_empty(), "the pass ran no step");
+
+        block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(of(&v0).len(), 1);
+        watch.use_space(&alice.address(space));
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+        assert_eq!(of(&v1).len(), DELIVERY_BATCH + 2, "the rest was not sent");
+        sync();
+        assert!(
+            of(&v0).is_empty(),
+            "the step of the rest a watched sync sent did not run"
+        );
+    });
+}

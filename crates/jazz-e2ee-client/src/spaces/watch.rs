@@ -733,12 +733,13 @@ impl E2eeClient {
             // would wait for the next sync trigger and never give up.
             if pending_deliveries.contains(&space) {
                 if state.is_ok() {
+                    // The rest is sent: its author's step is queued, so a
+                    // step that completed before it does not count. A pass
+                    // that follows may run it; one that ran alone leaves
+                    // it to the next sync.
                     match self.finish_rotation(db, &space).await {
                         Err(error) => state = Err(error),
-                        // No pass follows a batch that ran alone, so the
-                        // author's step waits for the next sync.
-                        Ok(_) if retry_only.contains(&space) => self.queue_author_step(&space),
-                        Ok(_) => {}
+                        Ok(_) => self.queue_author_step(&space),
                     }
                 } else {
                     self.rotation_attempt_failed(&space);
