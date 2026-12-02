@@ -1876,12 +1876,31 @@ async fn main_loop(this: Rc<Encryption>) {
                     };
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
-                            let failed = results.iter().filter(|(_, done)| done.is_err()).count();
-                            let delivered: usize = results
-                                .iter()
-                                .filter_map(|(_, done)| done.as_ref().ok())
-                                .sum();
-                            Ok(json!({ "delivered": delivered, "failed": failed }))
+                            // Each failure is answered with its space and
+                            // reason, and told `delivery-failed` like a
+                            // failure of the passes the runtime runs itself.
+                            let mut delivered = 0;
+                            let mut failures = Vec::new();
+                            for (space, done) in results {
+                                match done {
+                                    Ok(written) => delivered += written,
+                                    Err(error) => {
+                                        if let Ok(address) = crate::spaces::protocol_address(&space)
+                                        {
+                                            client.tell_delivery_failed(&address, &error);
+                                        }
+                                        failures.push(json!({
+                                            "space": { "scopeId": space.scope_id, "id": space.identifier },
+                                            "reason": describe(error),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(json!({
+                                "delivered": delivered,
+                                "failed": failures.len(),
+                                "failures": failures,
+                            }))
                         }
                         Err(error) => Err(describe(error)),
                     };
@@ -2572,57 +2591,7 @@ fn removal_outcomes(outcomes: Vec<(String, Result<(), ClientError>)>) -> Value {
 
 /// A runtime error as JS sees it: a stable code, then the message.
 fn describe(error: ClientError) -> String {
-    // The failure that ended the call as it would be told alone, with the
-    // outcomes of the requests tried before it.
-    if let ClientError::RemovalsIncomplete { outcomes, source } = error {
-        return format!(
-            "removals: {}",
-            json!({
-                "error": describe(*source),
-                "outcomes": removal_outcomes(outcomes),
-            }),
-        );
-    }
-    if let ClientError::AccountResetPublication {
-        record_ids,
-        refused,
-        source,
-    } = &error
-    {
-        let code = match source.as_ref() {
-            ClientError::Database(error) => error
-                .reason
-                .map_or(error.code.as_str(), |reason| reason.as_str()),
-            ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-            _ => "error",
-        };
-        return format!(
-            "publication: {}",
-            json!({
-                "stage": "account-reset",
-                "outcome": if *refused { "refused" } else { "unknown" },
-                "code": code,
-                "recordIds": record_ids.as_ref(),
-                "message": source.to_string(),
-            }),
-        );
-    }
-    let code = match &error {
-        ClientError::ApprovalAnswered => "approval-answered",
-        ClientError::NoChallenge => "no-challenge",
-        ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
-        ClientError::Store(_) => "store",
-        ClientError::Closed => "closed",
-        ClientError::NoAccount => "no-account",
-        ClientError::RotationTimedOut => "rotation-timed-out",
-        ClientError::Unsupported(_) => "unsupported",
-        ClientError::Database(_) => "database",
-        // The protocol's own code when it has one (`recovery-root-mismatch`,
-        // `stale-state`, ...): what a caller tells expected refusals by.
-        ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-        _ => "error",
-    };
-    format!("{code}: {error}")
+    error.describe()
 }
 
 /// Move the JSON string's allocation into a zeroizing buffer and parse it
@@ -3450,7 +3419,7 @@ mod tests {
             .poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(
             result,
-            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0 })))
+            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0, "failures": [] })))
         );
         runtime.drive();
         assert_eq!(wakes.get(), 1, "the drained loop schedules no idle wakes");

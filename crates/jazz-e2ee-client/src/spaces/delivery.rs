@@ -1174,7 +1174,8 @@ impl E2eeClient {
 
     /// Tells the app `delivery-failed` for `space`, at most once per round:
     /// a sync of the watched spaces and the startup or reconnect sweep that
-    /// follows it.
+    /// follows it. The reason is [`ClientError::describe`]'s,
+    /// `"<code>: <message>"`, as an explicit pass answers it.
     pub(crate) fn tell_delivery_failed(&self, space: &SpaceAddress, error: &ClientError) {
         if !self
             .shared
@@ -1187,7 +1188,7 @@ impl E2eeClient {
         }
         self.shared.flush(vec![Report::DeliveryFailed {
             space: db_address(space),
-            reason: error.to_string(),
+            reason: error.describe(),
         }]);
     }
 
