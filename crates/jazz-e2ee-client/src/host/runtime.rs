@@ -610,6 +610,15 @@ impl Encryption {
     /// but cannot drain (its queue is full, its link is stuck) would
     /// otherwise make every drive ask again at once and spin the host. A new
     /// ask follows only once what waited has gone (a tick sent it).
+    /// What the binding entry points run reads that wait for the server
+    /// through ([`E2eeClient::waiting_reader`]): this runtime's client, on
+    /// its database, asking the host for ticks as it does.
+    pub fn waiting_reader(&self) -> Rc<dyn jazz::db::WaitingReader> {
+        let wake = Rc::clone(&self.wake);
+        self.client
+            .waiting_reader(&self.db, Some(Rc::new(move || wake())))
+    }
+
     pub fn wake_if_owed(&self) {
         let batch = self.db.pending_upstream_send_batch();
         if self.woken_batch.replace(batch) != batch && batch.is_some() {
@@ -1407,6 +1416,11 @@ impl Encryption {
 /// watches see changes, completing removal requests when the account changes.
 async fn main_loop(this: Rc<Encryption>) {
     let (client, db) = (Rc::clone(&this.client), Rc::clone(&this.db));
+    // The merge annotations kept from before a restart: offline too, the
+    // database knows which encrypted text cells are pending (protocol §5.7).
+    if let Err(error) = Box::pin(client.restore_merge_annotations(&db)).await {
+        *this.last_error.borrow_mut() = Some(describe(error));
+    }
     // The runtime needs the catalogue identities, known after one sync.
     this.stage
         .set("waiting for the app's table identities from the server");
@@ -1797,6 +1811,10 @@ async fn main_loop(this: Rc<Encryption>) {
         if this.status.get() == Some(AccountStatus::Active)
             && let Err(error) = Box::pin(client.settle_reads(&db)).await
         {
+            *this.last_error.borrow_mut() = Some(describe(error));
+        }
+        // Merge annotations received since the last pass, kept for a restart.
+        if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         if this.status.get() == Some(AccountStatus::Active) {
@@ -2730,6 +2748,12 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
         }
+        Report::MergeFallback { table, id, column } => json!({
+            "type": "merge-fallback", "table": table, "id": id.0.to_string(), "column": column,
+        }),
+        Report::MergeMismatch { table, id, column } => json!({
+            "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
+        }),
         Report::UndeliverableMember {
             space: at,
             account,
