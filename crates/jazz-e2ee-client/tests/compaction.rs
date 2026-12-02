@@ -2844,3 +2844,201 @@ fn a_background_pass_leaves_a_batch_in_flight_to_its_finisher() {
         );
     });
 }
+
+/// Alice's project with three other members and a note, each member
+/// holding version 0: the server, Alice, the members' account IDs and the
+/// project.
+fn alice_and_three(server: &Db) -> (Device, BTreeSet<String>, uuid::Uuid) {
+    let alice = active(server, account(0xa1), 1);
+    let space = new_project(server, &alice);
+    let mut members = BTreeSet::new();
+    for seed in 2..=4 {
+        let member = active(server, account(seed), seed);
+        add_member(server, &alice, space, &member.id());
+        members.insert(member.id());
+    }
+    pump(server, &alice.db);
+    alice.write(server, space, SECRET);
+    assert_eq!(alice.pass(server, space).unwrap(), 3);
+    (alice, members, space)
+}
+
+/// Contract: a pass's author's step does not run once another step
+/// completed at the version the pass read while it waited. Alice rotates a
+/// space of four members to version 1, delivering to all three others at
+/// once, so the step is queued. Her pass reads version 1 and, before its
+/// step's first transaction, her sync runs the queued step, which
+/// completes. A delayed copy of a version-0 delivery then reaches the
+/// server; the pass's step, resumed, leaves it.
+///
+/// ```text
+/// alice ──successor v1 + 3 deliveries──► server      (step queued)
+/// alice pass ── reads v1, nothing to deliver ── step held ┐
+/// alice sync ──delete v0→3 members──► server: step done at v1
+/// a delayed copy of a v0 delivery reaches the server      │
+///                         step resumed ── the copy stays ─┘
+/// ```
+#[test]
+fn a_passs_step_stops_once_another_step_completed_at_its_version() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let (alice, members, space) = alice_and_three(&server);
+        let v0 = versions(&server, space)[0].clone();
+        let copy = delayed_copy(&deliveries_of(&server, space, &v0)[0]);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        assert_eq!(alice.rotate(&server, space), 3);
+        let address = alice.address(space);
+        alice.client.hold_pass_author_steps_for_test(true);
+        let mut pass = std::pin::pin!(deliver_for(&alice.client, &alice.db, &address));
+        drive_until_held(&server, &alice.db, pass.as_mut(), || {
+            alice.client.pass_author_step_held_for_test()
+        });
+        alice.client.hold_pass_author_steps_for_test(false);
+        sync();
+        assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+
+        block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliveries_of(&server, space, &v0).len(), 1);
+        assert_eq!(drive(&server, &[&alice.db], pass).unwrap(), 0);
+        assert_eq!(
+            deliveries_of(&server, space, &v0).len(),
+            1,
+            "the pass's step ran after the sync's completed at version 1"
+        );
+    });
+}
+
+/// Contract: a late batch of an older rotation's rest leaves a newer
+/// rotation's completed step completed. Alice rotates a space of four
+/// members to version 1 with no deliveries of her own, so all three are
+/// left to the rest. Her sync's batch of that rest commits; before it is
+/// acknowledged she rotates to version 2, delivering to all three at once,
+/// and her pass runs version 2's step, which completes. A delayed copy of
+/// a version-0 delivery then reaches the server. The sync resumes, having
+/// sent three deliveries of version 1; her next syncs leave the copy.
+///
+/// ```text
+/// alice ──successor v1, no deliveries──► server       (rest: 3 members)
+/// alice sync rest ──v1→3 members──► server ┐ acknowledgement held
+/// alice ──successor v2 + 3 deliveries──► server       │
+/// alice pass ──delete v0, v1──► server: step done at v2
+/// a delayed copy of a v0 delivery reaches the server  │
+///                       acknowledged: 3 sent of v1 ───┘
+/// alice sync, sync ── the copy stays
+/// ```
+#[test]
+fn a_late_batch_of_an_older_rest_leaves_a_newer_step_completed() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let (alice, members, space) = alice_and_three(&server);
+        let v0 = versions(&server, space)[0].clone();
+        let copy = delayed_copy(&deliveries_of(&server, space, &v0)[0]);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.sync_spaces(&alice.db, &mut watch),
+        )
+        .unwrap();
+
+        alice.client.limit_rotation_first_batch_for_test(0);
+        assert_eq!(alice.rotate(&server, space), 0);
+        alice.client.hold_rotation_batches_for_test(true);
+        {
+            let mut sync = std::pin::pin!(alice.client.sync_spaces(&alice.db, &mut watch));
+            drive_until_held(&server, &alice.db, sync.as_mut(), || {
+                alice.client.rotation_batch_held_for_test()
+            });
+            assert_eq!(live(&server, space)[1], members);
+            alice.client.hold_rotation_batches_for_test(false);
+            alice
+                .client
+                .limit_rotation_first_batch_for_test(DELIVERY_BATCH);
+            assert_eq!(alice.rotate(&server, space), 3);
+            assert_eq!(alice.pass(&server, space).unwrap(), 0);
+            assert_eq!(
+                live(&server, space),
+                [BTreeSet::new(), BTreeSet::new(), members.clone()]
+            );
+
+            block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+            pump(&server, &alice.db);
+            drive(&server, &[&alice.db], sync).unwrap();
+        }
+        assert_eq!(deliveries_of(&server, space, &v0).len(), 1);
+        for _ in 0..2 {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            deliveries_of(&server, space, &v0).len(),
+            1,
+            "version 1's late batch made version 2's completed step run again"
+        );
+    });
+}
+
+/// Contract: a queued author's step stays queued until it has run, so a
+/// sync dropped while it runs leaves it to the next. Alice rotates a space
+/// of four members to version 1, delivering to all three others at once,
+/// so the step is queued. Her sync begins the step and is dropped before
+/// its first transaction; her next syncs run it.
+///
+/// ```text
+/// alice ──successor v1 + 3 deliveries──► server      (step queued)
+/// alice sync ── step held ── dropped
+/// alice sync ──delete v0→3 members──► server
+/// ```
+#[test]
+fn a_sync_dropped_during_a_queued_step_leaves_it_for_the_next() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let (alice, members, space) = alice_and_three(&server);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.sync_spaces(&alice.db, &mut watch),
+        )
+        .unwrap();
+
+        assert_eq!(alice.rotate(&server, space), 3);
+        alice.client.hold_queued_author_steps_for_test(true);
+        {
+            let mut sync = std::pin::pin!(alice.client.sync_spaces(&alice.db, &mut watch));
+            drive_until_held(&server, &alice.db, sync.as_mut(), || {
+                alice.client.queued_author_step_held_for_test()
+            });
+        }
+        alice.client.hold_queued_author_steps_for_test(false);
+        assert_eq!(live(&server, space), [members.clone(), members.clone()]);
+        for _ in 0..2 {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), members],
+            "the dropped sync's step was lost"
+        );
+    });
+}

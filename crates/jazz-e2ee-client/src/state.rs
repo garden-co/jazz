@@ -558,6 +558,11 @@ pub(crate) struct KeyState {
     /// once one completed at its rotation's version or a later one of the
     /// same chain. An explicit `compact` always runs.
     pub(crate) compacted_at: BTreeMap<SpaceAddress, ChainVersion>,
+    /// For each space, how many times a committed batch of this device's
+    /// rest made its author's step due again. A step records its
+    /// completion only if this did not change while it ran: deliveries
+    /// committed after its reads may let it delete more.
+    pub(crate) author_step_resets: BTreeMap<SpaceAddress, u64>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
 }
@@ -593,6 +598,50 @@ impl KeyState {
         match self.space_reads.get(space) {
             Some((_, false)) => UnreadableCode::KeyUnavailable,
             _ => UnreadableCode::KeyPending,
+        }
+    }
+
+    /// The author's step of `space` as a step starting now sees it: pass
+    /// it to [`KeyState::record_author_step`] once the step completes.
+    pub(crate) fn author_step_seen(&self, space: &SpaceAddress) -> u64 {
+        self.author_step_resets.get(space).copied().unwrap_or(0)
+    }
+
+    /// Whether a step of `space` completed at `version` or at a later
+    /// version of its chain.
+    pub(crate) fn author_step_covers(&self, space: &SpaceAddress, version: &ChainVersion) -> bool {
+        self.compacted_at
+            .get(space)
+            .is_some_and(|done| done.covers(version))
+    }
+
+    /// A batch of this device's rest of the rotation to `version` (`None`:
+    /// not known) committed deliveries: a step completed at that version or
+    /// a later one of its chain no longer counts, and a step running now
+    /// records nothing.
+    pub(crate) fn reset_author_step(
+        &mut self,
+        space: &SpaceAddress,
+        version: Option<&ChainVersion>,
+    ) {
+        if version.is_none_or(|version| self.author_step_covers(space, version)) {
+            self.compacted_at.remove(space);
+        }
+        *self.author_step_resets.entry(space.clone()).or_default() += 1;
+    }
+
+    /// Records a step of `space` that completed at `current`, the version
+    /// its last transaction read, if nothing reset the step since `seen`
+    /// ([`KeyState::author_step_seen`]) and no step completed at it or a
+    /// later version of its chain meanwhile.
+    pub(crate) fn record_author_step(
+        &mut self,
+        space: &SpaceAddress,
+        seen: u64,
+        current: ChainVersion,
+    ) {
+        if self.author_step_seen(space) == seen && !self.author_step_covers(space, &current) {
+            self.compacted_at.insert(space.clone(), current);
         }
     }
 
@@ -865,6 +914,13 @@ pub(crate) struct MemberWatch {
     /// Tests: a pass's author's step is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub author_step_held: bool,
+    /// Tests: the author's step a sync runs for a queued rotation waits
+    /// before its first transaction, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_queued_author_steps: bool,
+    /// Tests: a queued rotation's author's step is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub queued_author_step_held: bool,
     /// Tests: the held clock moves on by this right after the next failed
     /// pass over a space whose members this client changed, or failed
     /// attempt at the rest of a rotation, as when the rest of its turn

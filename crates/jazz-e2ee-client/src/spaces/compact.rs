@@ -226,7 +226,7 @@ impl E2eeClient {
                 self.system_policies().number()
             )));
         }
-        self.compact_with(db, &protocol_address(space)?, Target::All, enter)
+        self.compact_with(db, &protocol_address(space)?, Target::All, None, enter)
             .await
             .map(|(done, _)| done)
     }
@@ -255,22 +255,20 @@ impl E2eeClient {
         // it skipped, an older delivery sent again) waits for that
         // rotation's step, which also looks at every older version, the
         // next start, or an explicit `compact`. The pass's chain only
-        // decides whether to skip: what the step records is the version
-        // its own last transaction read, which may be a later one.
+        // decides whether to skip, here and again before each of the
+        // step's transactions, since another step (a sync's) may complete
+        // meanwhile: what the step records is the version its own last
+        // transaction read, which may be a later one.
         let Ok(current) = ChainVersion::current(&verified) else {
             return;
         };
-        {
+        let seen = {
             let keys = self.shared.keys.borrow();
-            if keys.compaction_refused.contains(space)
-                || keys
-                    .compacted_at
-                    .get(space)
-                    .is_some_and(|done| done.covers(&current))
-            {
+            if keys.compaction_refused.contains(space) || keys.author_step_covers(space, &current) {
                 return;
             }
-        }
+            keys.author_step_seen(space)
+        };
         #[cfg(any(test, feature = "testing"))]
         std::future::poll_fn(|_| {
             let mut watch = self.shared.member_watch.borrow_mut();
@@ -283,34 +281,57 @@ impl E2eeClient {
         })
         .await;
         let done = self
-            .compact_with(db, space, Target::Replaced, async |_| ())
+            .compact_with(db, space, Target::Replaced, Some(&current), async |_| ())
             .await;
-        self.author_step_done(space, done);
+        self.author_step_done(space, seen, done);
     }
 
     /// The author's step for `space` after a rotation by this device whose
     /// deliveries are all sent, when no pass ran it: the step itself reads
-    /// whether this account wrote the current successor. It always runs,
-    /// since the deliveries sent since a pass's step may let it delete
-    /// more; its completion and failures are handled as after a pass.
-    pub(super) async fn compact_after_rotation(&self, db: &Db, space: &SpaceAddress) {
+    /// whether this account wrote the current successor. It runs unless a
+    /// step completed at `version`, the rotation's version (`None`: not
+    /// known), or at a later version of its chain, checked again before
+    /// each of its transactions. `seen` is the step's state when the caller
+    /// decided to run it ([`crate::state::KeyState::author_step_seen`]);
+    /// its completion and failures are handled as after a pass.
+    pub(super) async fn compact_after_rotation(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        version: Option<&ChainVersion>,
+        seen: u64,
+    ) {
         if !self.compaction_allowed()
             || self.shared.keys.borrow().compaction_refused.contains(space)
         {
             return;
         }
+        #[cfg(any(test, feature = "testing"))]
+        std::future::poll_fn(|_| {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.queued_author_step_held = watch.hold_queued_author_steps;
+            if watch.queued_author_step_held {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
         let done = self
-            .compact_with(db, space, Target::Replaced, async |_| ())
+            .compact_with(db, space, Target::Replaced, version, async |_| ())
             .await;
-        self.author_step_done(space, done);
+        self.author_step_done(space, seen, done);
     }
 
     /// Records an author's step that completed for `current`, the current
     /// version its last transaction read, so later passes skip it until the
-    /// next rotation, or reports its failure.
+    /// next rotation, unless a batch of this device's rest committed since
+    /// `seen` or a step completed at that version or a later one meanwhile;
+    /// or reports its failure.
     fn author_step_done(
         &self,
         space: &SpaceAddress,
+        seen: u64,
         done: Result<(Compaction, Option<ChainVersion>), ClientError>,
     ) {
         match done {
@@ -318,8 +339,7 @@ impl E2eeClient {
                 self.shared
                     .keys
                     .borrow_mut()
-                    .compacted_at
-                    .insert(space.clone(), current);
+                    .record_author_step(space, seen, current);
             }
             Ok(_) => {}
             Err(error) => self.shared.flush(vec![Report::CompactionFailed {
@@ -332,12 +352,16 @@ impl E2eeClient {
     /// Runs `target`'s transactions until one deletes nothing. For the
     /// author's step, also the current version at the cut of the last
     /// transaction, when this account wrote its successor: the version the
-    /// step completed for, never one read before it.
+    /// step completed for, never one read before it. With `unless_done`, it
+    /// stops before any transaction once a step completed at that version
+    /// or a later one of its chain, recording nothing: that step did the
+    /// work.
     async fn compact_with<G>(
         &self,
         db: &Db,
         space: &SpaceAddress,
         target: Target,
+        unless_done: Option<&ChainVersion>,
         mut enter: impl AsyncFnMut(usize) -> G,
     ) -> Result<(Compaction, Option<ChainVersion>), ClientError> {
         let mut result = Compaction::default();
@@ -347,6 +371,11 @@ impl E2eeClient {
             self.ensure_open()?;
             if !self.shared.keys.borrow().online {
                 return Err(offline());
+            }
+            if unless_done
+                .is_some_and(|version| self.shared.keys.borrow().author_step_covers(space, version))
+            {
+                return Ok((result, None));
             }
             let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
                 let mut recipients = BTreeSet::new();

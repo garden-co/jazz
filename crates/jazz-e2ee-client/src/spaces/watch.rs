@@ -849,32 +849,44 @@ impl E2eeClient {
         // stopped at its bound) does not count, nor does a step completed
         // for an earlier version or on another root or branch. It is not a
         // delivery, so it is not in the results, and it runs once: a
-        // failure is reported and left to the next pass.
+        // failure is reported and left to the next pass. The step stays
+        // queued while it runs, so a sync dropped meanwhile leaves it to
+        // the next one.
         for space in author_steps {
             let version = {
                 // A rotation since then has a rest of its own to keep.
-                let mut watch = self.shared.member_watch.borrow_mut();
+                let watch = self.shared.member_watch.borrow();
                 match watch.pending_deliveries.get(&space) {
-                    Some(pending) if pending.accounts.is_empty() => {}
+                    Some(pending) if pending.accounts.is_empty() => pending.version.clone(),
                     _ => continue,
                 }
-                watch
-                    .pending_deliveries
-                    .remove(&space)
-                    .and_then(|pending| pending.version)
             };
             // A completion on another root or branch of the space never
             // counts, nor one when the rotation's version is not known.
-            let completed = version.is_some_and(|version| {
-                self.shared
-                    .keys
-                    .borrow()
-                    .compacted_at
-                    .get(&space)
-                    .is_some_and(|done| done.covers(&version))
-            });
+            let (completed, seen) = {
+                let keys = self.shared.keys.borrow();
+                (
+                    version
+                        .as_ref()
+                        .is_some_and(|version| keys.author_step_covers(&space, version)),
+                    keys.author_step_seen(&space),
+                )
+            };
             if !completed {
-                self.compact_after_rotation(db, &space).await;
+                self.compact_after_rotation(db, &space, version.as_ref(), seen)
+                    .await;
+            }
+            // Taken off only now, and only while it is the same step: a
+            // newer rotation's entry, or one whose rest committed more
+            // deliveries meanwhile, stays queued.
+            let unchanged = self.shared.keys.borrow().author_step_seen(&space) == seen;
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if unchanged
+                && watch.pending_deliveries.get(&space).is_some_and(|pending| {
+                    pending.accounts.is_empty() && pending.version == version
+                })
+            {
+                watch.pending_deliveries.remove(&space);
             }
         }
         // What was acquired may have moved a space's current version.

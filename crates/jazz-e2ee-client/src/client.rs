@@ -1208,6 +1208,26 @@ impl E2eeClient {
         self.shared.member_watch.borrow().author_step_held
     }
 
+    /// Makes the author's step a sync runs for a rotation with every
+    /// delivery sent wait before its first transaction, until called again
+    /// with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_queued_author_steps_for_test(&self, hold: bool) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .hold_queued_author_steps = hold;
+    }
+
+    /// Whether a queued rotation's author's step is waiting (see
+    /// [`E2eeClient::hold_queued_author_steps_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queued_author_step_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().queued_author_step_held
+    }
+
     /// Whether a delivery pass is waiting after its last read (see
     /// [`E2eeClient::hold_passes_after_read_for_test`]).
     #[doc(hidden)]
