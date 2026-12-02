@@ -726,11 +726,20 @@ impl Store {
         let edits = self.chunk_large_cells(&mut prepared).await?;
         self.derived.borrow_mut().extend(edits.derived);
         self.pending_nodes.borrow_mut().extend(edits.pending_nodes);
-        let core = self.core_merge_write.replace(true);
+        // Core's own write for the length of the apply, and no longer: the
+        // guard restores the flag however the apply ends (an error, a
+        // dropped future, a panic), so no later write is taken for Core's.
+        struct CoreWrite<'a>(&'a Cell<bool>, bool);
+        impl Drop for CoreWrite<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let core = CoreWrite(&self.core_merge_write, self.core_merge_write.replace(true));
         let applied = self
             .apply_as(&prepared, Who::Local, at, None, retention)
             .await;
-        self.core_merge_write.set(core);
+        drop(core);
         self.clear_derived();
         applied?;
         Ok(())

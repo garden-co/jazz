@@ -734,6 +734,9 @@ fn check_one_agrees_with_a_no_op_update() {
             ]),
             None,
         ),
+        // Update clauses that admit everyone: only the read policy keeps
+        // mallory out, as it keeps her from updating (read-for-write).
+        (PolicyExpr::True, Some(PolicyExpr::True)),
     ];
     let states: [(&str, Option<&str>, u8); 4] = [
         ("t", None, BOB),
@@ -788,7 +791,7 @@ fn check_one_agrees_with_a_no_op_update() {
             }
         }
     }
-    assert_eq!(compared, 6 * 4 * 4);
+    assert_eq!(compared, 7 * 4 * 4);
     assert!(
         0 < passed && passed < compared,
         "both outcomes occur: {passed}"

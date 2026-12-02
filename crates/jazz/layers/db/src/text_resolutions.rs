@@ -354,6 +354,12 @@ impl Store {
     /// Whether `policy` holds for `row`'s live version on branch `key` as
     /// committed before the unit at `seq` (its other rows read as of then
     /// too), with the row's update stamp replaced by `stamp`'s when given.
+    ///
+    /// It reads the rows stored on `key` itself, with no branch view, so a
+    /// row the branch only inherits from its base is not found and does not
+    /// pass. A mark's target always has a row of its own there: the merged
+    /// write that made the mark wrote it on its branch (a resolution of an
+    /// inherited cell is the base branch mark's, E2EE §5.7, "Branches").
     #[allow(clippy::too_many_arguments)]
     async fn holds_on_committed(
         &self,
