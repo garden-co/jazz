@@ -679,7 +679,7 @@ impl E2eeClient {
             )
             .await?;
         self.server_view(&mut Vec::new(), &mut successors);
-        self.count_successor_rows(successors.len());
+        self.count_successor_read(successors.len());
         Ok(successors)
     }
 
@@ -688,7 +688,8 @@ impl E2eeClient {
     /// naming as `predecessor` the epoch of the last version or of a
     /// successor read, other than the prefix's own epochs. `None` once that
     /// takes more than [`SUFFIX_STEPS`] reads: the caller reads every
-    /// successor instead.
+    /// successor instead. At most `SUFFIX_STEPS + 1` lookups, which read no
+    /// successor twice, all counted whether or not the walk is given up.
     async fn read_suffix(
         &self,
         db: &Db,
@@ -708,6 +709,7 @@ impl E2eeClient {
                 )
                 .await?;
             self.server_view(&mut Vec::new(), &mut tip);
+            self.count_successor_read(tip.len());
             found.extend(tip);
         }
         let mut seen: BTreeSet<String> = std::iter::once(&prefix.root().row.epoch_id)
@@ -730,6 +732,7 @@ impl E2eeClient {
             ));
             let (mut step, _) = self.read_rows(db, tx, skipped, query).await?;
             self.server_view(&mut Vec::new(), &mut step);
+            self.count_successor_read(step.len());
             next.clear();
             for successor in step {
                 if !ids.insert(successor.row.id.clone()) {
@@ -741,7 +744,6 @@ impl E2eeClient {
                 found.push(successor);
             }
             if next.is_empty() {
-                self.count_successor_rows(found.len());
                 return Ok(Some(found));
             }
         }
@@ -768,15 +770,14 @@ impl E2eeClient {
         }
     }
 
+    /// Tests: counts one read of successors that returned `rows` rows.
     #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
-    fn count_successor_rows(&self, rows: usize) {
+    fn count_successor_read(&self, rows: usize) {
         #[cfg(any(test, feature = "testing"))]
         {
-            self.shared
-                .member_watch
-                .borrow_mut()
-                .chain_read_counts
-                .successor_rows += rows;
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.chain_read_counts.successor_rows += rows;
+            watch.chain_read_counts.successor_reads += 1;
         }
     }
 

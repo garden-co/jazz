@@ -310,6 +310,7 @@ fn a_later_acquisition_reads_only_what_follows_the_verified_prefix() {
                 resumed: 1,
                 replayed: 0,
                 successor_rows: 2,
+                successor_reads: 3,
                 records_written: 1,
             }
         );
@@ -761,6 +762,7 @@ fn a_rotation_reads_only_what_follows_the_verified_prefix() {
                 resumed: 2,
                 replayed: 0,
                 successor_rows: 3,
+                successor_reads: 5,
                 records_written: 1,
             }
         );
@@ -2301,19 +2303,23 @@ fn plant_junk_chain(
 }
 
 /// Known limit, pinned and listed in §8: a device follows the chain from
-/// its recorded version in at most 16 reads. Fifteen junk successors
-/// chained from bob's recorded version are read on the way; a sixteenth
-/// takes the walk past its reads, so each acquisition reads every
-/// successor of the space, as a full replay does, and keeps what he
-/// verified. The cost is bounded by that full read. It lasts until he
-/// records a later valid version: the walk then starts there, and the
-/// junk, which names the older version, is not read.
+/// its recorded version in at most 16 predecessor reads after reading its
+/// recorded last successor. Fifteen junk successors chained from bob's
+/// recorded version are read on the way; a sixteenth takes the walk past
+/// its reads, so each acquisition gives the walk up after 17 lookups and
+/// reads every successor of the space, as a full replay does, and keeps
+/// what he verified. The cost is bounded by that full read plus the 17
+/// lookups, which read no successor twice. It lasts until he records a
+/// later valid version: the walk then starts there, and the junk, which
+/// names the older version, is not read.
 ///
 /// ```text
 /// alice ──rotate ×40──► bob records 40; junk j1..j15 (j1 names v40)
-/// bob ──acquire──► walk: v40 + j1..j15 (16 rows)
-/// junk j16 ──► bob ──acquire──► every successor (56), held to 40, twice
-/// alice ──rotate (v41)──► bob ──acquire──► every successor (57), records 41
+/// bob ──acquire──► walk: v40 + j1..j15 (16 rows, 17 lookups)
+/// junk j16 ──► bob ──acquire──► walk given up (v40 + j1..j16, 17 lookups)
+///   + every successor (56), held to 40, twice
+/// alice ──rotate (v41)──► bob ──acquire──► walk given up + every
+///   successor (57), records 41
 /// alice ──rotate (v42)──► bob ──acquire──► v41 + v42 only
 /// ```
 #[test]
@@ -2337,13 +2343,29 @@ fn junk_successors_past_the_walk_cost_a_full_read_until_a_later_version() {
         counts(&bob);
         assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
         let read = counts(&bob);
-        assert_eq!(read.successor_rows, STEPS, "the walk: {read:?}");
+        assert_eq!(
+            (read.successor_rows, read.successor_reads),
+            (STEPS, STEPS + 1),
+            "the walk: {read:?}"
+        );
 
+        // A full read of every successor, plus at most 17 lookups that
+        // read no successor twice.
+        let within_bound = |read: &ChainReadCounts, all: usize| {
+            read.successor_reads <= 1 + STEPS + 1
+                && read.successor_rows <= all + all
+                && read.successor_rows > all
+        };
         plant_junk_chain(&server, model, last, 1);
         for _ in 0..2 {
             assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
             let read = counts(&bob);
-            assert_eq!(read.successor_rows, DEPTH + STEPS, "{read:?}");
+            assert_eq!(
+                (read.successor_rows, read.successor_reads),
+                ((DEPTH + STEPS) + (STEPS + 1), 1 + (STEPS + 1)),
+                "the walk given up, then every successor: {read:?}"
+            );
+            assert!(within_bound(&read, DEPTH + STEPS), "{read:?}");
             assert_eq!(read.records_written, 0, "{read:?}");
             assert_eq!(bob.held_depths(space).last(), Some(&DEPTH));
         }
@@ -2352,10 +2374,15 @@ fn junk_successors_past_the_walk_cost_a_full_read_until_a_later_version() {
         assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
         let read = counts(&bob);
         assert_eq!(
-            (read.successor_rows, read.records_written),
-            (DEPTH + 1 + STEPS, 1),
+            (
+                read.successor_rows,
+                read.successor_reads,
+                read.records_written
+            ),
+            ((DEPTH + 1 + STEPS) + (STEPS + 2), 1 + (STEPS + 1), 1),
             "{read:?}"
         );
+        assert!(within_bound(&read, DEPTH + 1 + STEPS), "{read:?}");
 
         alice.rotate(&server, space);
         assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
@@ -2365,6 +2392,7 @@ fn junk_successors_past_the_walk_cost_a_full_read_until_a_later_version() {
                 resumed: 1,
                 replayed: 0,
                 successor_rows: 2,
+                successor_reads: 3,
                 records_written: 1,
             }
         );

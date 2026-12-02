@@ -906,8 +906,12 @@ pub struct ChainReadCounts {
     pub resumed: usize,
     /// Chains replayed from every successor.
     pub replayed: usize,
-    /// Successor rows read, by either.
+    /// Successor rows read, by either, a walk given up for a read of every
+    /// successor included.
     pub successor_rows: usize,
+    /// Successor reads: lookups of a resumed chain's walk, given up or
+    /// not, and reads of every successor.
+    pub successor_reads: usize,
     /// Held-chain records written.
     pub records_written: usize,
 }
