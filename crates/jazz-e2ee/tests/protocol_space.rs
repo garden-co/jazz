@@ -179,7 +179,7 @@ fn a_new_member_receives_the_current_version_from_a_holder() {
     let read = world.read();
     let chain = read.chain(&world).unwrap();
     assert_eq!(chain.creator(), ALICE);
-    assert_eq!(chain.versions.len(), 1);
+    assert_eq!(chain.versions().len(), 1);
     let v0 = chain.current().unwrap().epoch_id.clone();
     let alice = world.acquire(ALICE);
     assert!(alice.has_current(&chain));
@@ -242,7 +242,7 @@ fn roots_at_one_position_are_ordered_by_id() {
     world.space.roots.push(Accepted::new(at, bob.clone()));
     let chain = world.read().chain(&world).unwrap();
     let first = if alice.id < bob.id { &alice } else { &bob };
-    assert_eq!(chain.root.row.id, first.id);
+    assert_eq!(chain.root().row.id, first.id);
 }
 
 /// A root written by a device that was removed before the root was
@@ -304,7 +304,7 @@ fn invalid_roots_are_skipped_with_their_reasons() {
     read.ledgers
         .push(PublicAccountLedger::new(CAROL, read.space.through));
     let chain = read.chain(&world).unwrap();
-    assert_eq!(chain.root.position, valid_at);
+    assert_eq!(chain.root().position, valid_at);
     let reasons: Vec<_> = chain
         .lost
         .iter()
@@ -443,7 +443,11 @@ fn the_chain_rule_skips_invalid_successors() {
 
     let v2 = world.rotate(ALICE);
     let chain = world.read().chain(&world).unwrap();
-    let epochs: Vec<_> = chain.versions.iter().map(|v| v.epoch_id.clone()).collect();
+    let epochs: Vec<_> = chain
+        .versions()
+        .iter()
+        .map(|v| v.epoch_id.clone())
+        .collect();
     assert_eq!(epochs, [v0.clone(), v1.clone(), v2.clone()]);
     assert_eq!(chain.history_path(2), [2, 1, 0]);
     assert!(chain.skipped().is_empty());
@@ -456,7 +460,7 @@ fn the_chain_rule_skips_invalid_successors() {
     }
     assert_eq!(bob.keys.newest().unwrap().epoch_id(), v2);
     let (root, successors) = chain.lineage(2).unwrap();
-    assert_eq!(root.id, chain.root.row.id);
+    assert_eq!(root.id, chain.root().row.id);
     assert_eq!(successors.len(), 2);
 }
 
@@ -844,7 +848,7 @@ fn deliveries_are_bound_to_their_space() {
     world
         .space
         .deliveries
-        .push(Accepted::new(chain.root.position, early));
+        .push(Accepted::new(chain.root().position, early));
     let bob = world.acquire(BOB);
     assert!(!bob.has_current(&chain));
     assert!(bob.invalid_deliveries.is_empty());
@@ -1401,7 +1405,7 @@ fn held_keys(world: &World, chain: &SpaceChain) -> SpaceKeys {
     assert!(keys.depths().next().is_some(), "alice holds a version");
     assert!(
         chain
-            .versions
+            .versions()
             .iter()
             .any(|version| keys.epoch_ids().any(|held| held == version.epoch_id)),
         "the held keys belong to this chain"
@@ -1836,7 +1840,7 @@ fn an_unsupported_root_before_a_valid_root_leaves_the_choice_unresolved() {
     // A reader with the mechanism: Bob's root is the space's root.
     let read = world.read();
     let chain = read.chain(&world).unwrap();
-    assert_eq!(chain.root.row.id, bobs.id);
+    assert_eq!(chain.root().row.id, bobs.id);
     let reasons: Vec<_> = chain
         .lost
         .iter()
@@ -1874,8 +1878,8 @@ fn an_unsupported_root_before_a_valid_root_leaves_the_choice_unresolved() {
     let mut without = read.space.clone();
     without.roots.retain(|root| root.row.id != bobs.id);
     let chain = SpaceChain::replay(&without, &directory).unwrap().unwrap();
-    assert_eq!(chain.root.row.id, alices);
-    assert_eq!(chain.root.position, alices_at);
+    assert_eq!(chain.root().row.id, alices);
+    assert_eq!(chain.root().position, alices_at);
     let reasons: Vec<_> = chain.lost.iter().map(|root| root.invalid).collect();
     assert_eq!(
         reasons,
@@ -2237,9 +2241,16 @@ fn successors_at_one_position_are_ordered_by_id() {
     world.space.successors.push(Accepted::new(at, high.clone()));
     world.space.successors.push(Accepted::new(at, low.clone()));
     let chain = world.read().chain(&world).unwrap();
-    let epochs: Vec<_> = chain.versions.iter().map(|v| v.epoch_id.clone()).collect();
+    let epochs: Vec<_> = chain
+        .versions()
+        .iter()
+        .map(|v| v.epoch_id.clone())
+        .collect();
     assert_eq!(epochs, [v0, low.epoch_id.clone()]);
-    assert_eq!(chain.versions[1].successor.as_ref().unwrap().row.id, low.id);
+    assert_eq!(
+        chain.versions()[1].successor.as_ref().unwrap().row.id,
+        low.id
+    );
 }
 
 /// Two valid sealing key records of one epoch and mechanism at one
@@ -2766,7 +2777,7 @@ fn an_invalid_root_with_a_lower_id_at_the_same_position_does_not_displace_a_vali
     world.space.roots.push(Accepted::new(at, invalid.clone()));
     world.space.roots.push(Accepted::new(at, valid.clone()));
     let chain = world.read().chain(&world).unwrap();
-    assert_eq!(chain.root.row.id, valid.id);
+    assert_eq!(chain.root().row.id, valid.id);
     assert_eq!(chain.lost.len(), 1);
     assert_eq!(chain.lost[0].root_id, invalid.id);
     assert_eq!(
@@ -2805,10 +2816,14 @@ fn an_invalid_successor_with_a_lower_id_at_the_same_position_does_not_displace_a
         .successors
         .push(Accepted::new(at, valid.clone()));
     let chain = world.read().chain(&world).unwrap();
-    let epochs: Vec<_> = chain.versions.iter().map(|v| v.epoch_id.clone()).collect();
+    let epochs: Vec<_> = chain
+        .versions()
+        .iter()
+        .map(|v| v.epoch_id.clone())
+        .collect();
     assert_eq!(epochs, [v0, valid.epoch_id.clone()]);
     assert_eq!(
-        chain.versions[1].successor.as_ref().unwrap().row.id,
+        chain.versions()[1].successor.as_ref().unwrap().row.id,
         valid.id
     );
 }
@@ -2825,7 +2840,7 @@ fn a_delivery_at_the_roots_position_counts_for_holders_but_not_for_acquiring() {
     world
         .space
         .deliveries
-        .push(Accepted::new(chain.root.position, early.clone()));
+        .push(Accepted::new(chain.root().position, early.clone()));
 
     let bob = world.acquire(BOB);
     assert!(!bob.has_current(&chain));
@@ -2844,8 +2859,8 @@ fn a_delivery_at_the_roots_position_counts_for_holders_but_not_for_acquiring() {
             .map(|envelope| envelope.record_id)
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(false), [chain.root.row.id.clone(), early.id.clone()]);
-    assert_eq!(ids(true), std::slice::from_ref(&chain.root.row.id));
+    assert_eq!(ids(false), [chain.root().row.id.clone(), early.id.clone()]);
+    assert_eq!(ids(true), std::slice::from_ref(&chain.root().row.id));
 
     world.remove_member(BOB);
     let mark = mark_of(&world);
@@ -3234,7 +3249,7 @@ fn a_member_with_a_broken_account_history_is_skipped_and_marks_the_space() {
 
     world.accept_rotation(junk);
     let chain = world.read().chain(&world).unwrap();
-    assert_eq!(chain.versions.len(), 1);
+    assert_eq!(chain.versions().len(), 1);
     assert_eq!(world.current(), v0);
     world.deliver(ALICE, CAROL, &v0);
     assert!(world.acquire(CAROL).has_current(&chain));
@@ -3252,17 +3267,17 @@ fn a_successor_at_its_predecessors_position_is_not_a_version() {
         .unwrap()
         .records
         .successor;
-    let root_at = world.read().chain(&world).unwrap().root.position;
+    let root_at = world.read().chain(&world).unwrap().root().position;
 
     let mut same = world.read();
     same.space
         .successors
         .push(Accepted::new(root_at, successor.clone()));
     let chain = same.chain(&world).unwrap();
-    assert_eq!(chain.versions.len(), 1);
-    assert_eq!(chain.versions[0].epoch_id, v0);
+    assert_eq!(chain.versions().len(), 1);
+    assert_eq!(chain.versions()[0].epoch_id, v0);
 
     let at = world.next();
     world.space.successors.push(Accepted::new(at, successor));
-    assert_eq!(world.read().chain(&world).unwrap().versions.len(), 2);
+    assert_eq!(world.read().chain(&world).unwrap().versions().len(), 2);
 }

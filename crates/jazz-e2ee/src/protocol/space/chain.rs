@@ -327,6 +327,30 @@ pub enum Divergence {
 /// the read it came from:
 /// every function that takes the chain together with a space ledger or an
 /// account directory refuses evidence from another read.
+///
+/// The root and versions are read-only outside this crate, because
+/// [`SpaceChain::verified_prefix`] trusts them as verified:
+///
+/// ```
+/// # use jazz_e2ee::protocol::space::SpaceChain;
+/// fn tip(chain: &SpaceChain) -> (&str, usize) {
+///     (&chain.root().row.id, chain.versions().len())
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use jazz_e2ee::protocol::space::SpaceChain;
+/// fn drop_tip(chain: &mut SpaceChain) {
+///     chain.versions.pop();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use jazz_e2ee::protocol::space::SpaceChain;
+/// fn swap_root(chain: &mut SpaceChain, other: &SpaceChain) {
+///     chain.root = other.root().clone();
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceChain {
     /// The domain of the root's creator, `Dₐ(creatorAccountId)`, in which
@@ -334,9 +358,11 @@ pub struct SpaceChain {
     pub application: AccountDomain,
     /// The address and root ID every record's context binds.
     pub scope: SpaceScope,
-    pub root: Accepted<SpaceRoot>,
+    /// Read-only outside this crate, like `versions`:
+    /// [`SpaceChain::verified_prefix`] trusts both as verified.
+    pub(crate) root: Accepted<SpaceRoot>,
     /// The root version, then each accepted successor's, in chain order.
-    pub versions: Vec<SpaceVersion>,
+    pub(crate) versions: Vec<SpaceVersion>,
     pub unresolved: Option<Unresolved>,
     /// The other roots of the address (§3.2).
     pub lost: Vec<LostRoot>,
@@ -616,6 +642,16 @@ impl SpaceChain {
         &self.scope.address
     }
 
+    /// The chosen root, as the replay accepted it.
+    pub fn root(&self) -> &Accepted<SpaceRoot> {
+        &self.root
+    }
+
+    /// The root version, then each accepted successor's, in chain order.
+    pub fn versions(&self) -> &[SpaceVersion] {
+        &self.versions
+    }
+
     /// The cut of the read this chain was replayed from.
     pub fn through(&self) -> Position {
         self.source.through
@@ -686,8 +722,7 @@ impl SpaceChain {
         })
     }
 
-    /// A history walk borrows the current versions, so the index stays in
-    /// sync even if a caller edits the public versions between walks.
+    /// The depth of each epoch of the chain, for a history walk.
     pub(super) fn epoch_depths(&self) -> BTreeMap<&str, usize> {
         let mut depths = BTreeMap::new();
         for (depth, version) in self.versions.iter().enumerate() {

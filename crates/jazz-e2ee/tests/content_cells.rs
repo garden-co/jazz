@@ -681,10 +681,10 @@ fn a_refused_roots_key_never_decides_the_spaces_cells() {
     let world = world(25);
     let address = space(ROW);
     let chain = chain_of(&world, ROW);
-    let epoch = chain.root.row.epoch_id.clone();
+    let epoch = chain.root().row.epoch_id.clone();
     let lost = root_from(&world, ROW, root_random_with_epoch(7, 8, &epoch));
     assert_eq!(lost.root.epoch_id, epoch);
-    assert_ne!(lost.root.id, chain.root.row.id);
+    assert_ne!(lost.root.id, chain.root().row.id);
     let domain = shared(&world);
     let target = row(&domain, &address, ROW_1);
     let real = held_of(&world, ALICE, ROW);
@@ -777,7 +777,7 @@ fn a_refused_key_never_writes() {
     let world = world(14);
     let address = space(ROW);
     let lost = root_from(&world, ROW, root_random(4, 5, 6));
-    let space_root = chain_of(&world, ROW).root.row.id.clone();
+    let space_root = chain_of(&world, ROW).root().row.id.clone();
     let mut held = HeldKeys::new();
     held.hold(creation(&world, &lost, "tx-lost")).unwrap();
     assert!(held.holds_unpublished(&address));
@@ -819,7 +819,7 @@ fn a_creation_settles_by_its_fate_and_the_spaces_root() {
     let world = world(15);
     let records = root_from(&world, ROW, root_random(4, 5, 6));
     let own = records.root.id.clone();
-    let other = chain_of(&world, ROW).root.row.id.clone();
+    let other = chain_of(&world, ROW).root().row.id.clone();
     let unpublished = KeyMark::Unpublished {
         transaction: "tx".into(),
     };
@@ -910,7 +910,7 @@ fn keeping_a_deeper_holding_extends_the_lineage() {
     let mut world = world(17);
     let address = space(ROW);
     let mut held = held_of(&world, ALICE, ROW);
-    let root = chain_of(&world, ROW).root.row.id.clone();
+    let root = chain_of(&world, ROW).root().row.id.clone();
     world.rotate(ALICE);
     world.rotate(ALICE);
     held.hold(acquire_held(&world, ALICE, ROW)).unwrap();
@@ -1240,7 +1240,7 @@ fn a_write_uses_only_the_known_roots_keys() {
     let world = world(27);
     let address = space(ROW);
     let chain = chain_of(&world, ROW);
-    let space_root = chain.root.row.id.clone();
+    let space_root = chain.root().row.id.clone();
     let lost = root_from(&world, ROW, root_random(4, 1, 6));
     assert!(lost.root.id < space_root);
     // Before any read of the chain, the pending creation writes.
@@ -1276,7 +1276,7 @@ fn competing_roots_take_no_write_before_a_chain_read() {
     let world = world(41);
     let address = space(ROW);
     let chain = chain_of(&world, ROW);
-    let space_root = chain.root.row.id.clone();
+    let space_root = chain.root().row.id.clone();
     let lost = root_from(&world, ROW, root_random(7, 8, 9));
     // One root alone, either one: the write goes ahead without a read.
     let mut own = HeldKeys::new();
@@ -1452,7 +1452,7 @@ fn a_newer_unresolved_read_forgets_what_it_cannot_confirm_absent() {
     world.deliver(ALICE, BOB, &v0);
     let e1 = world.rotate(BOB);
     let unresolved = read_chain(&world);
-    assert_eq!(unresolved.versions.len(), resolved.versions.len());
+    assert_eq!(unresolved.versions().len(), resolved.versions().len());
     assert!(resolved.unresolved.is_none() && unresolved.unresolved.is_some());
     // A cell under E1, as Bob, who holds it, writes it.
     let bob = held_of(&world, BOB, ROW);
@@ -1506,11 +1506,11 @@ fn a_newer_read_of_another_fork_replaces_the_known_chain() {
     let forked = SpaceChain::replay(&read.space, &read.directory(&world))
         .unwrap()
         .unwrap();
-    assert_eq!(forked.versions[1].epoch_id, s2);
+    assert_eq!(forked.versions()[1].epoch_id, s2);
     world.next();
     let honest = chain_of(&world, ROW);
-    assert_eq!(honest.versions[1].epoch_id, s1);
-    assert_eq!(honest.versions.len(), forked.versions.len());
+    assert_eq!(honest.versions()[1].epoch_id, s1);
+    assert_eq!(honest.versions().len(), forked.versions().len());
     assert!(forked.through() < honest.through());
 
     held.observe_chain(&forked);

@@ -517,12 +517,12 @@ impl E2eeClient {
                         .keys
                         .newest()
                         .map_or(0, |version| version.depth() + 1);
-                    let last = chain.versions.len() - 1;
+                    let last = chain.versions().len() - 1;
                     // Only a newer version can change which key recovery wraps.
                     if first < last {
                         // One read for every newer version, however far
                         // behind this device is.
-                        let newer: BTreeSet<String> = chain.versions[first..last]
+                        let newer: BTreeSet<String> = chain.versions()[first..last]
                             .iter()
                             .map(|version| version.epoch_id.clone())
                             .collect();
@@ -560,7 +560,7 @@ impl E2eeClient {
                         chain
                             .skipped()
                             .into_iter()
-                            .map(|depth| chain.versions[depth].epoch_id.clone()),
+                            .map(|depth| chain.versions()[depth].epoch_id.clone()),
                     );
                 }
                 ledger.deliveries = epoch_deliveries(&epochs, true).await?;
@@ -576,7 +576,7 @@ impl E2eeClient {
                         // If a newer key could not open its history, earlier
                         // deliveries may still give this device the missing keys.
                         let missing: BTreeSet<_> = chain
-                            .versions
+                            .versions()
                             .iter()
                             .map(|v| &v.epoch_id)
                             .filter(|id| !epochs.contains(*id) && !held.contains(id.as_str()))
@@ -655,7 +655,7 @@ impl E2eeClient {
             ledger,
             directory,
             &own.epoch_keys,
-            keys.held.space(&chain.root.row.id),
+            keys.held.space(&chain.root().row.id),
         )?)
     }
 
@@ -1050,7 +1050,7 @@ impl E2eeClient {
                                 ledger,
                                 &directory,
                                 &account.epoch_keys,
-                                keys.held.space(&chain.root.row.id),
+                                keys.held.space(&chain.root().row.id),
                             )?
                         }
                     };
@@ -1260,7 +1260,7 @@ impl E2eeClient {
             self.keep(held).await?;
         }
         self.record_verified(&chain).await?;
-        self.settle_creations(db, space, Some(&chain.root.row.id))
+        self.settle_creations(db, space, Some(&chain.root().row.id))
             .await?;
         let state = match chain.current() {
             Err(ProtocolError::Unsupported(capability)) => SpaceKeyState::Unresolved(capability),
@@ -1978,16 +1978,16 @@ fn fork_point(
             shown_epoch_id: None,
         });
     };
-    if chain.root != *held_root {
+    if *chain.root() != *held_root {
         return Some(ForkPoint {
             depth: 0,
             held_epoch_id: held_root.row.epoch_id.clone(),
-            shown_epoch_id: Some(chain.root.row.epoch_id.clone()),
+            shown_epoch_id: Some(chain.root().row.epoch_id.clone()),
         });
     }
     for (index, held) in prefix.successors().iter().enumerate() {
         let depth = index + 1;
-        match chain.versions.get(depth) {
+        match chain.versions().get(depth) {
             Some(version) if version.successor.as_ref() == Some(held) => {}
             Some(version) => {
                 return Some(ForkPoint {

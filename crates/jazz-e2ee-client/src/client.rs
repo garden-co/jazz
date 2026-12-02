@@ -553,18 +553,18 @@ impl E2eeClient {
     /// acquisition that verified nothing new writes nothing. A save that
     /// meets another writer's reads that record and keeps the deeper.
     pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
-        let root_id = chain.root.row.id.clone();
+        let root_id = chain.root().row.id.clone();
         let depth = {
             let keys = self.shared.keys.borrow();
             let Some(held) = keys.held.space(&root_id) else {
                 return Ok(());
             };
-            if *held.root() != chain.root.row {
+            if *held.root() != chain.root().row {
                 return Ok(());
             }
             held.successors()
                 .iter()
-                .zip(chain.versions.iter().skip(1))
+                .zip(chain.versions().iter().skip(1))
                 .take_while(|(held, version)| {
                     version
                         .successor

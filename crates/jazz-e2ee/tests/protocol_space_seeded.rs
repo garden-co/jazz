@@ -182,7 +182,7 @@ fn rotate_with_a_wrong_history(world: &mut World) -> String {
 /// link: the rows a device verified have been rewritten.
 fn damage_accepted_history(world: &mut World, depth: usize) {
     let chain = world.read().chain(world).unwrap();
-    let accepted = chain.versions[depth].successor.as_ref().unwrap();
+    let accepted = chain.versions()[depth].successor.as_ref().unwrap();
     let index = world
         .space
         .successors
@@ -265,7 +265,7 @@ fn a_seeded_acquisition_matches_the_full_walk_after_every_step() {
                     }
                 }
                 3 if step > 3 => {
-                    let depth = world.read().chain(&world).unwrap().versions.len() - 1;
+                    let depth = world.read().chain(&world).unwrap().versions().len() - 1;
                     if depth > 1 {
                         damage_accepted_history(&mut world, 1 + usize::from(byte[1]) % (depth - 1));
                         rewritten += 1;
@@ -353,7 +353,7 @@ fn a_walk_unwraps_nothing_behind_a_held_key() {
         let acquired =
             acquire_seeded(&chain, &read.space, &directory, &own.epoch_keys, Some(held)).unwrap();
         assert_same(&acquired, &full, "after rotations");
-        assert!(acquired.keys.depths().eq(0..chain.versions.len()));
+        assert!(acquired.keys.depths().eq(0..chain.versions().len()));
         (full_unwraps, unwraps.load(Ordering::SeqCst))
     };
     assert_eq!(counted(&world, &held), (2 * DEPTH + 1, 0));

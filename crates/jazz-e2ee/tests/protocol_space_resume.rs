@@ -187,7 +187,7 @@ fn resuming_from_every_verified_depth_equals_a_full_replay() {
                 .unwrap()
                 .unwrap();
             prefixes.extend(
-                (0..chain.versions.len()).map(|depth| chain.verified_prefix(depth).unwrap()),
+                (0..chain.versions().len()).map(|depth| chain.verified_prefix(depth).unwrap()),
             );
         };
         for _ in 0..10 {
@@ -274,7 +274,7 @@ fn a_suffix_successor_by_a_removed_device_is_refused_and_the_next_valid_taken() 
     assert!(suffix.successors.iter().any(|s| s.row.id == by_phone));
     let resumed = chain_of(SpaceChain::resume(&verified, &suffix, &accounts).unwrap());
     let epochs: Vec<_> = resumed
-        .versions
+        .versions()
         .iter()
         .map(|v| v.epoch_id.as_str())
         .collect();
@@ -310,7 +310,7 @@ fn an_author_who_reset_after_rotating_is_not_read_again() {
 
     let read = world.read();
     let full = read.chain(&world).unwrap();
-    assert_eq!(full.versions.len(), 4);
+    assert_eq!(full.versions().len(), 4);
     let without_bob: Vec<_> = read
         .ledgers
         .iter()
@@ -503,13 +503,13 @@ fn a_reader_routing_other_signing_mechanisms_replays_in_full() {
     world.rotate(BOB);
     let read = world.read();
     let wide = read.chain(&world).unwrap();
-    assert_eq!(wide.versions.len(), 3);
+    assert_eq!(wide.versions().len(), 3);
     let verified = wide.verified_prefix(2).unwrap();
 
     let narrow = Registry::builtin();
     let accounts = directory(&world, &read, &narrow);
     let full = SpaceChain::replay(&read.space, &accounts).unwrap().unwrap();
-    assert_eq!(full.versions.len(), 2);
+    assert_eq!(full.versions().len(), 2);
     assert!(full.unresolved.is_some());
     for space in [read.space.clone(), suffix_read(&read.space, &verified)] {
         assert_eq!(
@@ -598,12 +598,12 @@ fn a_later_device_account_root_does_not_change_a_resumed_verdict() {
     let accounts = read.directory(&world);
     let fresh = read.chain(&world).unwrap();
     assert_eq!(
-        fresh.versions.len(),
+        fresh.versions().len(),
         2,
         "a fresh replay drops X's successor"
     );
     for space in [read.space.clone(), suffix_read(&read.space, &verified)] {
         let resumed = chain_of(SpaceChain::resume(&verified, &space, &accounts).unwrap());
-        assert_eq!(resumed.versions.len(), 3, "the resumed chain keeps it");
+        assert_eq!(resumed.versions().len(), 3, "the resumed chain keeps it");
     }
 }
