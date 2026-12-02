@@ -2668,6 +2668,18 @@ These are design figures, to be measured before landing ([core
 hooks](E2EE_CORE_HOOKS.md), Main risks). A later release may raise the
 limit once measured.
 
+**Costs by number of versions.** Opening a space costs a device time in
+proportion to the versions of its chain. Acquiring replays the chain from
+the root (§3.3): the device reads every successor and checks its signature
+and author activity. The held-key document holds the whole lineage, and a
+reopen checks it and derives the earlier keys from the stored ones (§6.2),
+so a document stores one key record for a chain of ordinary rotations.
+Measured natively in a release build, at 1,000 versions: a first
+acquisition about 130 ms, each later acquisition about 75 ms, a reopen 70
+to 100 ms, and a held-key document of about 2 MB. Each grows linearly, by
+about 0.13 ms, 0.075 ms, 0.1 ms and 2 kB per version. A browser takes
+about three times as long.
+
 ## 4. Reads
 
 ### 4.1 Stored cells
@@ -3492,7 +3504,8 @@ Device private keys are never stored in the clear:
 ### 6.2 Held-key records
 
 Each held-key document stores the space's root and lineage once, and one
-small record per held version that refers to it by depth:
+small record, which refers to it by depth, per held version whose key the
+load cannot derive again from a deeper record (below):
 
 ```text
 lineage record:
@@ -3502,7 +3515,7 @@ lineage record:
   successors: [ <space successor row>, … ],
   signature: [..] }
 
-held-key record (one per epoch):
+held-key record (at most one per epoch):
 { format: "jazz-e2ee-held-key-v3",
   binding: { application: Dₐ(self), device: deviceId, keys: <device hash> },
   rootId, epochId, depth: "<decimal>",
@@ -3535,8 +3548,9 @@ arrays. The lineage record is signed by the device over `B(format, record
 without signature)`.
 A key is sealed to the device: `envelope = seal(device.pub, B(format, body),
 K)` with `body` the record without envelope and signature; then `signature =
-sign(device.signingKey, B(format, body + envelope))`. Storage grows linearly
-with the number of epochs, and the store may split documents further.
+sign(device.signingKey, B(format, body + envelope))`. The lineage grows
+linearly with the number of epochs; for a chain of ordinary rotations the
+records do not (below). The store may split documents further.
 
 On load, the lineage record is accepted only if its binding matches the
 current device, its signature verifies, the root decodes and is a root of
@@ -3558,8 +3572,26 @@ a held-key record skipped as unsupported is carried over unchanged, since it
 may hold a key only this device has, such as a `refused` key written by a
 newer client; a record that failed any other check may be dropped.
 
+**Derived keys.** After the records are checked, the load derives keys
+downwards. From each held key, deepest first, the `history` of the
+successor at that depth unwraps the key of its `historyEpochId` (§3.3),
+which is held as published if that version's marker is valid for it; the
+walk continues from the key it reaches. A key held from a record is kept,
+never replaced by a derived one. A link that does not unwrap, a marker that
+fails, or a mechanism this client lacks ends that walk only, and is not
+reported as a rejection. When the device writes the document, it leaves
+out the record of a key only if the same walk, from the records it writes
+that its own load holds, reproduces that exact key and the key is
+published. So a version no link reaches (skipped by a recovery rotation,
+§3.5), the keys below a link that does not open, the keys below a record
+whose marker is of a mechanism this client lacks, unpublished and refused
+keys, and the depth of a carried record keep their records. A runtime that does not derive holds the keys
+that have records, and obtains the others at its next acquisition: until
+it has been online, it cannot open cells under the versions left out.
+
 The optional `verification` field records the inclusive depth through
-which the device checked a consecutive run of published keys, starting at
+which the device checked a consecutive run of published keys, stored or
+derived, starting at
 the shallowest key held: a member who joined after rotations holds nothing
 below that key. For the built-in Ed25519 device signing mechanism, let `k`
 be BLAKE2b-256 keyed with the device's 32-byte signing seed over
@@ -3589,7 +3621,10 @@ keeps the held keys.
 format name. Once it ships, a further change to the document's encoding
 takes a new format name, as below. The lineage and held-key record bytes
 and the sync protocol are unchanged. Byte fixtures pin a document with the
-field (`content/store.rs`, `content/fixtures/`).
+field (`content/store.rs`, `content/fixtures/`). Leaving out derivable
+records changes which records a document holds, not its encoding, so it
+keeps the format name: a runtime that does not derive loads such a
+document, and a fixture pins one.
 
 Unsupported here means a record of this format whose envelope or signature
 uses a mechanism this client lacks. A newer client that changes the
