@@ -3512,7 +3512,9 @@ describe("createJazz", () => {
     client.resetAndDestroy();
     await closed;
 
-    const errorEmits = emitted.mock.calls.flatMap((call, i) =>
+    // `emit`'s overloads type the spy's calls by its last one; read them plainly.
+    const calls = emitted.mock.calls as unknown as Array<[string | symbol, ...unknown[]]>;
+    const errorEmits = calls.flatMap((call, i) =>
       call[0] === "error" ? [{ error: call[1], result: emitted.mock.results[i] }] : [],
     );
     expect(errorEmits).toHaveLength(1);
