@@ -1,0 +1,18 @@
+{
+  "name": "rivet-shipped-core",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#app": "./jazz.generated.ts",
+    "#permissions": "./jazz.permissions.json"
+  },
+  "dependencies": {
+    "@rivetkit/engine-cli": "3.1.1",
+    "jazz-napi": "2.0.0-beta.0",
+    "jazz-tools": "2.0.0-beta.0",
+    "jazz-wasm": "2.0.0-beta.0",
+    "tsx": "^4",
+    "typescript": "^5",
+    "ws": "^8"
+  }
+}
