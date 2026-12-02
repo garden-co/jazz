@@ -18,6 +18,10 @@ import { fileURLToPath } from "node:url";
 export const GUARDED_PATHS = Object.freeze([
   /^packages\/jazz-tools\/src\/backend\//,
   /^packages\/jazz-tools\/src\/dev\/codegen-napi\.ts$/,
+  // Its paths once made Turbopack trace all of dist/dev, the Inspector
+  // overlay's WASM included, into a createJazz route.
+  /^packages\/jazz-tools\/src\/dev\/app-files\.ts$/,
+  /^packages\/jazz-tools\/scripts\/stage-inspector-overlay\.mjs$/,
   /^crates\/jazz-napi\//,
   /^packages\/jazz-tools\/scripts\/next-trace-napi\.test\.mjs$/,
   /^dev\/gates\/next-trace\.mjs$/,
@@ -76,6 +80,22 @@ const STEPS = [
       "--only",
     ],
   ],
+  // The Inspector UI as a release packs it (build-jazz-packages.yml's "Stage
+  // inspector overlay assets into jazz-tools"): the test checks a route
+  // serves it, and that its WASM builds aren't traced in beside it.
+  [
+    "node",
+    [
+      "dev/gates/run-correctness-consumer.mjs",
+      "--",
+      "pnpm",
+      "--filter",
+      "inspector",
+      "run",
+      "build:embedded",
+    ],
+  ],
+  ["pnpm", ["--filter", "jazz-tools", "run", "stage:inspector-overlay"]],
   [
     "node",
     [
