@@ -490,6 +490,10 @@ pub struct Column {
     pub tags: Option<ColumnTags>,
     /// How concurrent writes to the column merge at the authority.
     pub merge: crate::schema::MergeStrategy,
+    /// The merge-function version (`MERGE_FN`) a text-merging column merges
+    /// with (SPEC 4 `INV-HIST-24`): its schema's pin, else 1. Unused for
+    /// other strategies.
+    pub merge_fn: u32,
 }
 
 impl Column {
@@ -1140,6 +1144,7 @@ fn stored_provenance_columns() -> Vec<Column> {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
         })
         .collect()
 }
@@ -1223,6 +1228,7 @@ fn provenance_columns() -> Vec<Column> {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
         })
         .collect()
 }
@@ -1396,6 +1402,7 @@ impl Schema {
                             .get(&column.name)
                             .copied()
                             .unwrap_or_default(),
+                        merge_fn: table.effective_merge_fn(&column.name).unwrap_or(1),
                     }
                 })
                 .collect();
@@ -1754,6 +1761,7 @@ impl Table {
                     variants: None,
                     tags: None,
                     merge: Default::default(),
+                    merge_fn: 1,
                 })
                 .collect(),
             references: BTreeMap::new(),

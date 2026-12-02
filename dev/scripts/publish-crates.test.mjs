@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { parseCrateFile } from "./install-packaged-crate.mjs";
 import { maxWaitMinutes, rateLimitRetryAt } from "./publish-crates.mjs";
 
 const now = new Date("2026-11-17T00:02:00Z");
@@ -51,4 +52,16 @@ test("the wait cap defaults when unset or empty, and refuses anything else", () 
   assert.equal(maxWaitMinutes("0"), 0);
   assert.throws(() => maxWaitMinutes("3h"), /whole number of minutes/);
   assert.throws(() => maxWaitMinutes("-5"), /whole number of minutes/);
+});
+
+test("a .crate file name splits into crate and version, prerelease included", () => {
+  assert.deepEqual(parseCrateFile("jazz-rivet-2.0.0-beta.7.crate"), {
+    name: "jazz-rivet",
+    version: "2.0.0-beta.7",
+  });
+  assert.deepEqual(parseCrateFile("jazz-ruzstd-0.8.3.crate"), {
+    name: "jazz-ruzstd",
+    version: "0.8.3",
+  });
+  assert.throws(() => parseCrateFile("jazz-rivet.crate"), /not <name>-<version>\.crate/);
 });

@@ -83,6 +83,59 @@ enum ImageOf {
     Unknown,
 }
 
+/// What a row's pending ops say about a local unsettled version's cell
+/// ([`Store::pending_authored`]).
+enum Pending {
+    /// None writes the row on this branch: not this store's own commit.
+    None,
+    /// Some do: whether any wrote the column, and the accepted version the
+    /// oldest was built on.
+    Ops(bool, Option<(Vec<u8>, u64)>),
+    /// One names a branch this store cannot resolve.
+    Unresolved,
+}
+
+/// Whether a pending op whose target is `target` (JSON, as stored) writes
+/// branch `key`; `None` when its branch cannot be told (an unparseable
+/// target, or a selector `resolve` refuses): the caller fails closed.
+fn op_on_key(
+    target: Option<&str>,
+    key: &[u8],
+    resolve: impl Fn(&crate::protocol::BranchSelector) -> Result<Vec<u8>, Error>,
+) -> Option<bool> {
+    let Some(target) = target else {
+        return Some(true);
+    };
+    let target = serde_json::from_str::<super::WireTarget>(target).ok()?;
+    let head = match &target {
+        super::WireTarget::Root => return Some(true),
+        super::WireTarget::Exact(head)
+        | super::WireTarget::View { head, .. }
+        | super::WireTarget::FrozenView { head, .. } => head,
+    };
+    resolve(head).ok().map(|head| head == key)
+}
+
+/// A selector as pending ops store it (by stored column names), by the
+/// names `table` reads.
+fn schema_selector(
+    table: &Table,
+    stored: &crate::protocol::BranchSelector,
+) -> crate::protocol::BranchSelector {
+    crate::protocol::BranchSelector {
+        values: stored
+            .values
+            .iter()
+            .map(|(name, value)| {
+                let name = table
+                    .by_stored(name)
+                    .map_or(name.as_str(), |column| column.name.as_str());
+                (name.to_owned(), value.clone())
+            })
+            .collect(),
+    }
+}
+
 /// The fetches one read needs.
 #[derive(Default)]
 struct Fetches {
@@ -254,13 +307,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .pending_authored(table, (row.id, &key), &column.stored)
             .await?
         {
-            Some((authored, base)) => {
+            Pending::Ops(authored, base) => {
                 built_on = base;
                 authored
             }
+            // An op whose branch this store cannot tell: whether it wrote
+            // the cell is unknown, so the cell is not established
+            // (`INV-E2EE-MERGE-3`: never the value as sent).
+            Pending::Unresolved => return Ok(ImageOf::Unknown),
             // Not this store's own commit (a relay's version it was
             // shipped): what the version records.
-            None => {
+            Pending::None => {
                 let touched: Option<Vec<u8>> = self
                     .conn
                     .cached_row(
@@ -332,6 +389,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 Err(error) if crate::large::is_missing(&error) => continue,
                 Err(error) => return Err(error),
             };
+            #[cfg(feature = "testing")]
+            if self.unnameable_merge_images.get() {
+                continue;
+            }
             if value.as_ref() == Some(cell) {
                 return Ok(ImageOf::At(candidate_key.clone(), *seq));
             }
@@ -383,7 +444,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         (row, key): (RowUuid, &[u8]),
         column: &str,
-    ) -> Result<Option<(bool, Option<(Vec<u8>, u64)>)>, Error> {
+    ) -> Result<Pending, Error> {
         let stored = table.stored.as_str();
         let sql = "SELECT o.op, o.has_cells, \
              EXISTS (SELECT 1 FROM _jazz_pending_cells AS c WHERE c.tx = o.tx AND c.n = o.n AND c.col = ?3) \
@@ -391,7 +452,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
              o.bases, o.target FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2 ORDER BY o.tx, o.n";
         let Ok(mut statement) = self.conn.prepare(sql, true) else {
             // A store without pending tables (an authority) has none.
-            return Ok(None);
+            return Ok(Pending::None);
         };
         let ops: Vec<(String, i64, i64, String, Option<String>)> = statement
             .query_map(
@@ -409,41 +470,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)?;
         // Only the ops that write the row on this branch key: a pending
         // write of the row on another branch says nothing about this one.
-        let on_key = |target: &Option<String>| -> bool {
-            let Some(target) = target else {
-                return true;
-            };
-            let Ok(target) = serde_json::from_str::<super::WireTarget>(target) else {
-                return true;
-            };
-            let head = match &target {
-                super::WireTarget::Root => return true,
-                super::WireTarget::Exact(head)
-                | super::WireTarget::View { head, .. }
-                | super::WireTarget::FrozenView { head, .. } => head,
-            };
-            // Pending ops hold selectors by stored column names; the
-            // table reads them by the names this schema uses.
-            let head = crate::protocol::BranchSelector {
-                values: head
-                    .values
-                    .iter()
-                    .map(|(stored, value)| {
-                        let name = table
-                            .by_stored(stored)
-                            .map_or(stored.as_str(), |column| column.name.as_str());
-                        (name.to_owned(), value.clone())
-                    })
-                    .collect(),
-            };
-            table.selector_key(&head).map_or(true, |head| head == key)
-        };
-        let ops: Vec<_> = ops
-            .into_iter()
-            .filter(|(.., target)| on_key(target))
-            .collect();
+        // One whose branch cannot be told fails closed.
+        let mut on_this_key = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op_on_key(op.4.as_deref(), key, |head| {
+                table.selector_key(&schema_selector(table, head))
+            }) {
+                Some(true) => on_this_key.push(op),
+                Some(false) => {}
+                None => {
+                    tracing::warn!(
+                        table = %table.name,
+                        target = ?op.4,
+                        "a pending op names a branch this store cannot resolve: its row's \
+                         encrypted text reads merge-pending"
+                    );
+                    return Ok(Pending::Unresolved);
+                }
+            }
+        }
+        let ops = on_this_key;
         if ops.is_empty() {
-            return Ok(None);
+            return Ok(Pending::None);
         }
         let authored = ops.iter().any(|(op, has_cells, writes, ..)| {
             *writes != 0 || op == "insert" || (op == "restore" && *has_cells != 0)
@@ -457,7 +505,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => None,
             })
         });
-        Ok(Some((authored, base)))
+        Ok(Pending::Ops(authored, base))
     }
 
     /// Where the cell of the image at `image` on branch `key` gets its
@@ -898,6 +946,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// for again by the next read that needs it.
     pub(crate) fn forget_merge_fetches(&self) {
         self.merge_fetches.borrow_mut().clear();
+        self.merge_answers.set(self.merge_answers.get() + 1);
     }
 
     /// Re-run the live reads of the tables whose merge inputs, merge rows
@@ -913,12 +962,42 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
+impl Db {
+    /// Whether reads asked the upstream for merge inputs or annotated rows
+    /// that no answer has arrived for yet (E2EE §4.6: a read that waits
+    /// waits for them, within its own bound).
+    pub fn awaits_merge_answers(&self) -> bool {
+        !self
+            .inner
+            .without_overlay()
+            .merge_fetches
+            .borrow()
+            .is_empty()
+    }
+
+    /// How many times merge answers arrived from the upstream: a read that
+    /// waits for them runs again once this moves.
+    pub fn merge_answers_received(&self) -> u64 {
+        self.inner.without_overlay().merge_answers.get()
+    }
+}
+
 #[cfg(feature = "testing")]
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// How many merge-input and row fetches this store sent that no answer
     /// has arrived for yet.
     pub fn merge_fetches_in_flight_for_test(&self) -> usize {
         self.inner.without_overlay().merge_fetches.borrow().len()
+    }
+
+    /// Whether no settled image may match a local unsettled version's
+    /// encrypted text cell, as when the image it stands over is not one
+    /// this store can name.
+    pub fn unnameable_merge_images_for_test(&self, unnameable: bool) {
+        self.inner
+            .without_overlay()
+            .unnameable_merge_images
+            .set(unnameable);
     }
 
     /// Forget the fetches this store sent, as an arrival does.
@@ -953,5 +1032,47 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merge.origin.clone(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::op_on_key;
+    use crate::options::{Error, ErrorCode};
+    use crate::protocol::BranchSelector;
+
+    fn target(json: &str) -> Option<&str> {
+        Some(json)
+    }
+
+    /// Contract (`INV-E2EE-MERGE-3`): a pending op counts on the branch its
+    /// target resolves to; one whose branch cannot be told is `None`, which
+    /// the read turns into `merge-pending`, never into the stored bytes, in
+    /// every build (a warning, no assertion).
+    ///
+    /// No schema change reaches it, so this pins the decision directly. A
+    /// stored selector stops resolving only when it lacks a branch column
+    /// that has no default, or holds a value of another type. Schema
+    /// changes refuse both: `names::check_branches` refuses adding a branch
+    /// column without a default, changing a default, or making an existing
+    /// column a branch column, and a column's type cannot change. A renamed
+    /// column is mapped by its stored name. What is left is a damaged or
+    /// foreign store.
+    #[test]
+    fn a_pending_op_whose_branch_cannot_be_told_fails_closed() {
+        let draft = b"draft".to_vec();
+        let resolves = |_: &BranchSelector| Ok::<_, Error>(b"draft".to_vec());
+        let refuses = |_: &BranchSelector| Err(Error::new(ErrorCode::Query, "no such branch"));
+        let exact = r#"{"Exact":{"values":{}}}"#;
+        // On this branch, and on another.
+        assert_eq!(op_on_key(target(exact), &draft, resolves), Some(true));
+        assert_eq!(op_on_key(target(exact), b"main", resolves), Some(false));
+        // The root, and an op without a target, write the row wherever it is.
+        assert_eq!(op_on_key(target(r#""Root""#), &draft, refuses), Some(true));
+        assert_eq!(op_on_key(None, &draft, refuses), Some(true));
+        // Cannot be told: a selector the table refuses, a target that does
+        // not parse.
+        assert_eq!(op_on_key(target(exact), &draft, refuses), None);
+        assert_eq!(op_on_key(target(r#"{"Branch":1}"#), &draft, resolves), None);
     }
 }
