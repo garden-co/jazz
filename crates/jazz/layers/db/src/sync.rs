@@ -73,6 +73,13 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+#[path = "merge_read.rs"]
+mod merge_read;
+#[path = "merge_sync.rs"]
+mod merge_sync;
+pub(crate) use merge_read::FetchKey as MergeFetchKey;
+use merge_sync::{MergeExtras, MergeFetch, with_fate_extras, with_merges};
+
 #[path = "large_delta.rs"]
 mod large_delta;
 pub use crate::options::{FirstLoad, RemoteLinkHint};
@@ -84,6 +91,7 @@ mod conflicts;
 mod pending;
 pub use crate::wire::TransportError;
 pub(crate) use conflicts::Built;
+pub use conflicts::CellRef;
 pub use conflicts::WriteConflict;
 pub use large_delta::{CellDelta, WireDelta};
 pub(crate) use pending::PENDING_DDL;
@@ -872,6 +880,14 @@ pub(crate) fn writer_of_bytes(w: &[u8]) -> Option<([u8; 16], u64)> {
     let tx: [u8; 8] = w.get(16..24)?.try_into().ok()?;
     (w.len() == 24).then_some((node, u64::from_be_bytes(tx)))
 }
+
+/// How many `FetchMergeInputs` a relay parks per session while its upstream
+/// answers; the oldest goes first.
+const MAX_PARKED_MERGE_FETCHES: usize = 64;
+
+/// How long a relay waits for its upstream's merge inputs before it
+/// answers a parked `FetchMergeInputs` with what it holds.
+const MERGE_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The most image bytes one `Rows` carries: a first result of any size
 /// travels as several, each well under the logical message ceiling a
@@ -1773,6 +1789,51 @@ pub enum SyncMessage {
         id: u64,
         rows: Vec<(String, [u8; 16])>,
     },
+    /// Client → server (tag 22), only over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE`]: the merge inputs of
+    /// the mark at `at` of cell `column` (stored names) of `table`'s row
+    /// `row` on branch key `branch`, which this replica lacks (SPEC 8 §8.4,
+    /// E2EE §5.7). The server answers with a
+    /// [`SyncMessage::MergeRows`] holding the versions the mark's refs name
+    /// and their mark and resolution rows, recursively through unresolved
+    /// marks, each under the row's read policy; nothing it may not read.
+    FetchMergeInputs {
+        table: String,
+        branch: Vec<u8>,
+        row: [u8; 16],
+        column: String,
+        at: u64,
+    },
+    /// Server → client (tag 23), only over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE`]: a [`SyncMessage::Rows`]
+    /// with the merge annotations of encrypted text cells whose origin has
+    /// a mark or copy ([`MergeAnnotation`]: transient, never stored as
+    /// history nor part of a version's digest), and the fates these rows
+    /// settle: a writer's marks and eager merge inputs travel in the same
+    /// message as its fate (SPEC 8 §8.3, `INV-SYNC-53`). Applied whole, as
+    /// its rows, then its fates, in order (`INV-SYNC-10`). A message
+    /// without annotations or fates is sent as plain `Rows`.
+    MergeRows {
+        images: Vec<Image>,
+        merges: Vec<MergeAnnotation>,
+        tx_ids: Vec<TxName>,
+        fates: Vec<(TxId, Outcome, bool)>,
+    },
+}
+
+/// The transient merge annotation of one encrypted text cell of an image
+/// (SPEC 8 §8.4.1, E2EE §5.7 "Is a cell pending?"): the image's (stored
+/// table, row, branch key, seq) and stored column, and where the cell gets
+/// its value. Only cells whose origin has a mark or a copy get one; the
+/// origin is never [`CellOrigin::Unmarked`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeAnnotation {
+    pub table: String,
+    pub id: [u8; 16],
+    pub key: Vec<u8>,
+    pub at: u64,
+    pub column: String,
+    pub origin: CellOrigin,
 }
 
 /// The catalogue entries a [`SyncMessage::Catalogue`] or
@@ -1976,6 +2037,8 @@ impl SyncMessage {
             Self::Catalogue(_) => "Catalogue",
             Self::Welcome { .. } => "Welcome",
             Self::ConnectionSettled { .. } => "ConnectionSettled",
+            Self::FetchMergeInputs { .. } => "FetchMergeInputs",
+            Self::MergeRows { .. } => "MergeRows",
         }
     }
 }
@@ -3184,6 +3247,32 @@ impl Gate {
     }
 }
 
+impl Store {
+    /// [`Db::may_keep_waiting`].
+    pub(crate) fn may_keep_waiting(&self, deadline: Option<Instant>) -> bool {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        let Some(client) = self.client() else {
+            return false;
+        };
+        let link = client.hint.get();
+        let answerable = if self.non_durable.get() {
+            client.port.connected()
+        } else {
+            may_wait(link)
+        };
+        if !answerable {
+            return false;
+        }
+        if let Some(deadline) = deadline {
+            self.wakes.wake_at(deadline);
+        }
+        self.wakes.note_link(link);
+        true
+    }
+}
+
 type WakeHook = Box<dyn Fn(Option<Instant>)>;
 
 /// The earliest deadline requested from the host. Each pending check
@@ -3411,6 +3500,14 @@ pub(crate) struct Session {
     first_load: BTreeMap<u64, FirstLoadWait>,
     /// The last [`SyncMessage::ConnectionSettled`] position it was sent.
     connection_settled: Option<u64>,
+    /// On a relay, rows shipped with an encrypted text cell of unknown
+    /// origin (no annotation from upstream here): each was asked for whole
+    /// upstream and ships again once it arrives with its annotations (SPEC
+    /// 8 §8.13).
+    merge_awaited: BTreeSet<(String, RowUuid, Vec<u8>)>,
+    /// On a relay, `FetchMergeInputs` requests this store could not answer
+    /// whole yet: asked upstream, answered from the store once complete.
+    merge_fetches: Vec<(MergeFetch, Instant)>,
     /// On a relay, how far each relayed subscription was told it is
     /// settled: as far as its upstream read's own settle, which may pass
     /// what the relay knows of the connection.
@@ -3486,6 +3583,8 @@ impl Session {
             first_load: BTreeMap::new(),
             connection_settled: None,
             settles: BTreeMap::new(),
+            merge_awaited: BTreeSet::new(),
+            merge_fetches: Vec::new(),
         }
     }
 
@@ -3515,6 +3614,8 @@ impl Session {
 
     fn idle(&self) -> bool {
         self.touched.is_empty()
+            && self.merge_awaited.is_empty()
+            && self.merge_fetches.is_empty()
             && self.refused.is_empty()
             && self.outbox.is_empty()
             && self.resume.is_empty()
@@ -3923,6 +4024,10 @@ struct Resume {
     /// `prior` was read under them, and so is whether the client could read
     /// a supporting row then.
     then: Option<Rc<Schema>>,
+    /// Rows of the read's table with a mark, copy or resolution after
+    /// `since`: each counts as changed and ships with its merge rows (SPEC 8
+    /// §8.4, §8.11).
+    merged: HashSet<RowUuid>,
 }
 
 /// The read a result settled under another bundle ran as: the query
@@ -7086,6 +7191,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         key: &[u8],
         from: Pos,
     ) -> Result<(), Error> {
+        // A whole row leaving (an eviction): a mark or copy row stays while
+        // its target row's image does, and goes with it (E2EE §5.7,
+        // `INV-E2EE-MERGE-7`).
+        let whole = from == Pos::default();
+        if whole && self.merge_target_held(table, row).await? {
+            return Ok(());
+        }
         if let Some(image) = self.current_image(table, row, key).await? {
             self.gone.borrow_mut().push(image);
         }
@@ -7120,6 +7232,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.changed
             .borrow_mut()
             .push((table.to_owned(), row, key.to_vec()));
+        if whole && !self.authority.get() {
+            for merge in self.merge_row_ids_of_target(table, row, key).await? {
+                let merges = self.merge_table()?.stored;
+                Box::pin(self.drop_row(&merges, merge, &[], Pos::default())).await?;
+            }
+        }
         Ok(())
     }
 
@@ -9390,10 +9508,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else {
             None
         };
+        // A mark or resolution after `since` is a change to its target
+        // row (SPEC 8 §8.4): a row of the read's table ships again; one of
+        // a table it reads besides cannot be told apart, so the read opens
+        // fresh.
+        let mut merged = HashSet::new();
+        let root = self
+            .owner()
+            .table(&query.table)
+            .map(|table| table.stored.clone())
+            .ok();
+        for (table, row) in self.merged_since(since).await? {
+            if Some(&table) == root.as_ref() {
+                merged.insert(row);
+            } else if inputs.contains(&table) {
+                return Ok(None);
+            }
+        }
         Ok(Some(Resume {
             since,
             prior,
             then: then.map(|then| then.policies.clone()),
+            merged,
         }))
     }
 
@@ -9893,6 +10029,21 @@ impl Client {
 }
 
 // ---- client ---------------------------------------------------------------
+
+/// The refusal of a commit that authors encrypted text column `column`
+/// over a link without `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
+fn encrypted_text_merge_unsupported(column: &str) -> Error {
+    Error {
+        reason: Some(Reason::EncryptedTextMergeUnsupported),
+        ..Error::new(
+            ErrorCode::WriteRejected,
+            format!(
+                "the commit writes encrypted text column {column} over a link that does not \
+                 support encrypted text merges: upgrade the client"
+            ),
+        )
+    }
+}
 
 /// The refusal of a commit written under a schema version the server has
 /// not deployed (INV-SYNC-52).
@@ -11922,6 +12073,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
+        // The tables whose merge rows, inputs or annotations arrived: their
+        // reads of encrypted text cells may derive what they could not
+        // (E2EE §5.7).
+        let mut merge_tables: BTreeSet<String> = BTreeSet::new();
         {
             let inner = self.inner.without_overlay();
             let forget = {
@@ -11976,6 +12131,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 matches!(
                     message,
                     SyncMessage::Rows { .. }
+                        | SyncMessage::MergeRows { .. }
                         | SyncMessage::AccessLost { .. }
                         | SyncMessage::Settled { .. }
                         | SyncMessage::ConnectionSettled { .. }
@@ -12011,6 +12167,40 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     break;
                 };
                 match message {
+                    // Rows with merge annotations, and the fates they
+                    // settle: the rows install, then each fate, in this
+                    // same pass (SPEC 8 §8.3, §8.4.1). The annotations are
+                    // kept in memory: this store shows and passes on those
+                    // cells by them.
+                    SyncMessage::MergeRows {
+                        images,
+                        merges,
+                        tx_ids,
+                        fates,
+                    } => {
+                        inner.note_received_origins(&merges);
+                        merge_tables.extend(merges.iter().map(|merge| merge.table.clone()));
+                        // Inputs fetched for a cell are its own table's versions.
+                        merge_tables.extend(
+                            images
+                                .iter()
+                                .filter(|image| !inner.sealed_columns(&image.table).is_empty())
+                                .map(|image| image.table.clone()),
+                        );
+                        if !merges.is_empty()
+                            && let Some(hooks) = inner.e2ee_hooks()
+                        {
+                            hooks.merge_annotations_received(&merges);
+                        }
+                        for (id, outcome, global) in fates.into_iter().rev() {
+                            queue.push_front(SyncMessage::Fate {
+                                id,
+                                outcome,
+                                global,
+                            });
+                        }
+                        queue.push_front(SyncMessage::Rows { images, tx_ids });
+                    }
                     // Rows and evictions name stored tables and columns, as
                     // this store mirrors its upstream's.
                     SyncMessage::Rows { images, tx_ids } => {
@@ -12023,6 +12213,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .into_iter()
                             .filter_map(|image| inner.stored_image(image))
                             .collect();
+                        if let Ok(merge_table) = inner.merge_table() {
+                            for image in images
+                                .iter()
+                                .filter(|image| image.table == merge_table.stored)
+                            {
+                                if let Some(target) = inner.merge_image_target(image).await? {
+                                    merge_tables.insert(target);
+                                }
+                            }
+                        }
+                        // Over a link with encrypted text merges, a cell
+                        // that came without an annotation is unmarked.
+                        if inner.merges_on_link(inner.upstream_features()) {
+                            inner.note_unmarked(&images);
+                        }
                         inner
                             .begin_current_batch(images.iter().map(|image| {
                                 (
@@ -12650,6 +12855,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.rebase(changed, None).await?;
             self.inner.without_overlay().reconcile_unsettled().await?;
         }
+        if !merge_tables.is_empty() {
+            let inner = self.inner.without_overlay();
+            // Answers arrived: what is still missing may be asked again.
+            inner.forget_merge_fetches();
+            inner.refresh_merge_reads(merge_tables).await;
+        }
         // Results whose position moved read as of the new one.
         {
             let inner = self.inner.without_overlay();
@@ -12764,6 +12975,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let had_batch = inner
             .client()
             .is_some_and(|client| client.port.queues.owes());
+        // An app with an encrypted text column opens only on a link that
+        // takes part in its merges: it would otherwise read and write the
+        // column last-writer-wins (SPEC 8 §8.1.1). Hosts name a link's
+        // features as they attach it, before its first send.
+        if let Some(error) = inner.lacks_text_merges() {
+            inner.refuse_upstream(error);
+            return Ok(());
+        }
         let demand = inner.chunks.take_demand();
         let (mut out, mut reads, wanted) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -13235,6 +13454,40 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The upstream sent what this store cannot follow (a catalogue it
     /// cannot mirror): drop the link, and fail every remote read with
     /// `error` until the next connection answers it afresh.
+    /// Why this store may not use its upstream link: its app declares an
+    /// encrypted text column and the link did not negotiate
+    /// `FEATURE_ENCRYPTED_TEXT_MERGE`. `None` when it may, or when no link
+    /// is up.
+    fn lacks_text_merges(&self) -> Option<Error> {
+        let features = {
+            let client = self.client()?;
+            if !client.port.connected() {
+                return None;
+            }
+            let transport = client.port.transport.borrow();
+            let transport = transport.as_ref()?;
+            transport.borrow().features()
+        };
+        if features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0 {
+            return None;
+        }
+        let owner = self.owner();
+        let column = owner.tables.values().find_map(|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| super::text_marks::sealed_text(column))
+                .map(|column| format!("{}.{}", table.name, column.name))
+        })?;
+        Some(Error::new(
+            ErrorCode::Protocol,
+            format!(
+                "this app's encrypted text column {column} needs a server that supports \
+                 encrypted text merges; this one does not: upgrade the server"
+            ),
+        ))
+    }
+
     fn refuse_upstream(&self, error: Error) {
         self.detach_upstream();
         if let Some(mut client) = self.client_mut() {
@@ -14963,6 +15216,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     }
                 }
                 keys.extend(composite_keys(table, sets.iter(), &cells));
+                // A mark, copy or resolution row ships to whoever holds its
+                // target row (SPEC 8 §8.4): it matches the target's id watch.
+                if let Some(target) = inner.merge_row_target(&image).await? {
+                    keys.push(target);
+                }
             }
             written_keys.push(((table.clone(), *row, key.clone()), keys));
         }
@@ -15098,6 +15356,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let mut touched = std::mem::take(&mut inner.sessions.borrow_mut()[index].touched);
             let refused = std::mem::take(&mut inner.sessions.borrow_mut()[index].refused);
             let committed = std::mem::take(&mut inner.sessions.borrow_mut()[index].committed);
+            // The rows each accepted commit wrote, by seq: its fate carries
+            // their merge annotations (the writer installs its own image).
+            let committed_rows: Vec<(u64, (String, RowUuid, Vec<u8>))> = committed
+                .iter()
+                .filter(|(.., at)| at.0.accepted())
+                .map(|(table, row, key, at)| (at.0.seq, (table.clone(), *row, key.clone())))
+                .collect();
             let mut echoes = std::mem::take(&mut inner.sessions.borrow_mut()[index].echoes);
             let asked_whole = std::mem::take(&mut inner.sessions.borrow_mut()[index].asked_whole);
             echoes.retain(|echo| {
@@ -15113,7 +15378,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     touched.insert((table, row, key));
                 }
             }
+            let merges_here = inner.merges_on_link(self.session_features(index));
+            let merges_table = inner.merge_table().ok().map(|table| table.stored);
             for ((table, row, key), keys) in &written_keys {
+                // Merge rows travel only over a link that takes part in
+                // encrypted text merges.
+                if merges_table.as_ref() == Some(table)
+                    && (!merges_here
+                        || !(keys.iter().any(|k| watch.contains(k))
+                            && readable(inner, &policies, table, *row, key, policy).await?))
+                {
+                    // A merge row this reader may not read (R19) ships
+                    // nothing, not even an eviction: it would tell of a
+                    // merge on a row the reader no longer sees.
+                    continue;
+                }
                 if keys.iter().any(|k| watch.contains(k)) {
                     // A version the replica already knows it may not read
                     // (evicted, or hidden in a view) ships again only once
@@ -15222,6 +15501,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     resume.as_ref().is_some_and(|resume| {
                         reset
                             && row.seq <= Pos::at(resume.since)
+                            && !resume.merged.contains(&row.id)
                             && resume
                                 .prior
                                 .as_ref()
@@ -15886,6 +16166,87 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     SyncMessage::Catalogue(catalogue)
                 });
             }
+            // Encrypted text merges (SPEC 8 §8.3, §8.4): annotations and
+            // merge rows with the rows, and with each accepted fate its
+            // commit's marks and eager inputs. A relay ships a cell it
+            // cannot annotate `Unknown`, and the row again once it can.
+            // A row the reader lost takes its merge rows with it (R19): they
+            // read as their target row.
+            if inner.merges_on_link(self.session_features(index)) {
+                let mut lost = Vec::new();
+                for eviction in &evictions {
+                    if let SyncMessage::AccessLost { table, id, key, .. } = eviction {
+                        lost.extend(
+                            inner
+                                .merge_rows_of_target(table, RowUuid::from_bytes(*id), key)
+                                .await?,
+                        );
+                    }
+                }
+                evictions.extend(lost);
+            }
+            let mut merges = Vec::new();
+            let mut fate_extras: HashMap<TxId, MergeExtras> = HashMap::new();
+            if !inner.sessions.borrow()[index].merge_fetches.is_empty() {
+                self.retry_merge_fetches(index).await?;
+            }
+            if inner.merges_on_link(self.session_features(index)) {
+                let reader = (&*policies, policy);
+                // Rows shipped with a cell of unknown origin ship again once
+                // their annotations arrived.
+                let awaited = std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_awaited);
+                for (table, row, key) in awaited {
+                    let Some(image) = inner.current_image(&table, row, &key).await? else {
+                        continue;
+                    };
+                    if !inner.merge_known(&image).await? {
+                        inner.sessions.borrow_mut()[index]
+                            .merge_awaited
+                            .insert((table, row, key));
+                    } else if readable(inner, &policies, &table, row, &key, policy).await? {
+                        images.push(image);
+                    }
+                }
+                let (extras, unknown) = inner.merge_extras(&images, reader).await?;
+                for i in unknown {
+                    let image = &images[i];
+                    let named = (image.table.clone(), image.id, image.key.clone());
+                    inner.ask_annotated(named).await?;
+                    inner.sessions.borrow_mut()[index].merge_awaited.insert((
+                        image.table.clone(),
+                        RowUuid::from_bytes(image.id),
+                        image.key.clone(),
+                    ));
+                }
+                history_seqs.extend(extras.history.iter().copied());
+                merges = extras.merges;
+                images.extend(extras.images);
+                let fates: Vec<(TxId, u64)> = inner.sessions.borrow()[index]
+                    .outbox
+                    .iter()
+                    .filter_map(|message| match message {
+                        SyncMessage::Fate {
+                            id,
+                            outcome: Outcome::Accepted { at, .. },
+                            ..
+                        } => Some((*id, *at)),
+                        _ => None,
+                    })
+                    .collect();
+                for (id, at) in fates {
+                    let written: Vec<(String, RowUuid, Vec<u8>)> = committed_rows
+                        .iter()
+                        .filter(|(seq, _)| *seq == at)
+                        .map(|(_, row)| row.clone())
+                        .collect();
+                    let extras = inner
+                        .with_tx_ids(inner.fate_extras(at, &written, reader).await?)
+                        .await?;
+                    if !extras.is_empty() {
+                        fate_extras.insert(id, extras);
+                    }
+                }
+            }
             let tx_ids = if history_seqs.is_empty() {
                 Vec::new()
             } else {
@@ -15979,7 +16340,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // What each read holds reaches the replica before any listing
                 // that would drop a row it holds.
                 out.extend(session.watch.take_holds());
-                out.extend(std::mem::take(&mut session.outbox));
+                // A fate's merge rows and inputs go as rows just ahead of it,
+                // joined with it into one message at the end.
+                for message in std::mem::take(&mut session.outbox) {
+                    if let SyncMessage::Fate { id, .. } = &message
+                        && let Some(extras) = fate_extras.get_mut(id)
+                    {
+                        out.push(SyncMessage::Rows {
+                            images: std::mem::take(&mut extras.images),
+                            tx_ids: std::mem::take(&mut extras.tx_ids),
+                        });
+                    }
+                    out.push(message);
+                }
                 out.extend(settled);
                 // The connection's position follows the tick's rows, settles
                 // and fates, when it moved: a read's settle no longer moves what
@@ -15989,6 +16362,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     matches!(
                         message,
                         SyncMessage::Rows { .. }
+                            | SyncMessage::MergeRows { .. }
                             | SyncMessage::AccessLost { .. }
                             | SyncMessage::Settled { .. }
                             | SyncMessage::Fate { .. }
@@ -16033,7 +16407,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 };
                 let mut shipped = HashSet::new();
                 for message in &mut out {
-                    let SyncMessage::Rows { images, .. } = message else {
+                    let (SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. }) =
+                        message
+                    else {
                         continue;
                     };
                     let mut bases = Vec::new();
@@ -16105,6 +16481,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                     }
                     images.retain(|image| !is_own(image));
+                    // The bases ship with their merge rows and annotations,
+                    // as any image does (SPEC 8 §8.4).
+                    if inner.merges_on_link(self.session_features(index)) && !bases.is_empty() {
+                        let (extras, unknown) =
+                            inner.merge_extras(&bases, (&*policies, policy)).await?;
+                        for i in unknown {
+                            let base = &bases[i];
+                            inner
+                                .ask_annotated((base.table.clone(), base.id, base.key.clone()))
+                                .await?;
+                        }
+                        merges.extend(extras.merges);
+                        bases.extend(extras.images);
+                    }
                     for base in bases {
                         if !images.iter().any(|image| {
                             image.table == base.table
@@ -16122,7 +16512,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 });
             }
             for message in &mut out {
-                if let SyncMessage::Rows { images, .. } = message {
+                if let SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. } =
+                    message
+                {
                     inner.mark_written(images).await?;
                 }
             }
@@ -16133,7 +16525,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let mut unreadable = std::mem::take(&mut inner.sessions.borrow_mut()[index].unreadable);
             for message in &mut out {
                 match message {
-                    SyncMessage::Rows { images, .. } => {
+                    SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. } => {
                         for image in images.iter_mut() {
                             unreadable.remove(&(
                                 image.table.clone(),
@@ -16164,6 +16556,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     generation: session.generation,
                 }
             };
+            // Rows with annotations, and fates with their marks, travel as
+            // `MergeRows` (SPEC 8 §8.3, §8.4.1).
+            let out = with_fate_extras(with_merges(out, merges), fate_extras);
             for message in out {
                 // A failed or backed-up client is dropped, never waited
                 // on: one slow client must not stall the others, and its
@@ -16358,6 +16753,91 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             defer_fetches: self.defer_fetches,
             origin: None,
         }
+    }
+
+    /// Answer session `index`'s `FetchMergeInputs` from this store: a
+    /// `MergeRows` with what the reader may read of the inputs (SPEC 8
+    /// §8.4). `false`: this store lacks some of them (a relay), and nothing
+    /// was sent, unless `partial` (the relay's upstream has answered).
+    async fn answer_merge_fetch(
+        &self,
+        index: usize,
+        fetch: &MergeFetch,
+        partial: bool,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.without_overlay();
+        let row = RowUuid::from_bytes(fetch.row);
+        // Only an encrypted text cell has merge inputs.
+        if !inner.sealed_columns(&fetch.table).contains(&fetch.column) {
+            return Ok(true);
+        }
+        let policy = inner.session_policy(index);
+        let policies = inner.session_policies(index);
+        let mut extras = MergeExtras::default();
+        inner
+            .merge_inputs(
+                (&fetch.table, row, &fetch.branch),
+                &fetch.column,
+                fetch.at,
+                (&policies, policy),
+                false,
+                &mut extras,
+            )
+            .await?;
+        if extras.incomplete && !partial {
+            return Ok(false);
+        }
+        let extras = inner.with_tx_ids(extras).await?;
+        if !extras.is_empty() {
+            inner.sessions.borrow_mut()[index]
+                .outbox
+                .push(SyncMessage::MergeRows {
+                    images: extras.images,
+                    merges: extras.merges,
+                    tx_ids: extras.tx_ids,
+                    fates: Vec::new(),
+                });
+        }
+        Ok(true)
+    }
+
+    /// Session `index`'s parked `FetchMergeInputs` (a relay's), answered
+    /// once its store holds the inputs, or as they are once the upstream
+    /// has had `MERGE_FETCH_WAIT` to answer.
+    async fn retry_merge_fetches(&self, index: usize) -> Result<(), Error> {
+        let parked = std::mem::take(
+            &mut self.inner.without_overlay().sessions.borrow_mut()[index].merge_fetches,
+        );
+        let mut still = Vec::new();
+        for (fetch, since) in parked {
+            let partial = since.elapsed() >= MERGE_FETCH_WAIT;
+            if !self.answer_merge_fetch(index, &fetch, partial).await? {
+                still.push((fetch, since));
+            }
+        }
+        self.inner.without_overlay().sessions.borrow_mut()[index]
+            .merge_fetches
+            .extend(still);
+        Ok(())
+    }
+
+    /// The optional wire features session `index`'s link negotiated.
+    fn session_features(&self, index: usize) -> crate::wire::WireFeatures {
+        let subscriber = {
+            let inner = self.inner.without_overlay();
+            let sessions = inner.sessions.borrow();
+            SubscriberId {
+                slot: index,
+                generation: sessions[index].generation,
+            }
+        };
+        self.inner
+            .transports
+            .borrow()
+            .get(&subscriber)
+            .map_or(crate::wire::FEATURE_NONE, |port| {
+                port.transport.borrow().features()
+            })
     }
 
     async fn serve(&self, index: usize, message: SyncMessage) -> Result<(), Error> {
@@ -16607,6 +17087,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.sessions.borrow_mut()[index]
                     .support
                     .insert(id, support);
+            }
+            // A cell's merge inputs the replica lacks (SPEC 8 §8.4), under
+            // the row's read policy. A relay that cannot answer whole yet
+            // asks its upstream and answers once it can.
+            SyncMessage::FetchMergeInputs {
+                table,
+                branch,
+                row,
+                column,
+                at,
+            } => {
+                if !self
+                    .inner
+                    .without_overlay()
+                    .merges_on_link(self.session_features(index))
+                {
+                    return Err(unsupported(
+                        "FetchMergeInputs over a link that did not negotiate encrypted text merges",
+                    ));
+                }
+                let fetch = MergeFetch {
+                    table,
+                    branch,
+                    row,
+                    column,
+                    at,
+                };
+                if !self.answer_merge_fetch(index, &fetch, false).await? {
+                    let inner = self.inner.without_overlay();
+                    inner.fetch_merge_upstream(&fetch);
+                    let fetches = &mut inner.sessions.borrow_mut()[index].merge_fetches;
+                    if fetches.len() >= MAX_PARKED_MERGE_FETCHES {
+                        fetches.remove(0);
+                    }
+                    fetches.push((fetch, Instant::now()));
+                }
             }
             // Rows the replica could not apply a delta to: each ships
             // whole (or as an eviction), as the replica lacks the version
@@ -16923,6 +17439,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     settled_only: strict,
                     view: viewed.view,
                     splices: Vec::new(),
+                    local_only: false,
                 };
                 let owner = inner.owner();
                 let schema = prepared.source_schema(&owner);
@@ -16998,6 +17515,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .filter(|row| {
                         resume.as_ref().is_some_and(|resume| {
                             row.seq <= Pos::at(resume.since)
+                                && !resume.merged.contains(&row.id)
                                 && resume
                                     .prior
                                     .as_ref()
@@ -17138,6 +17656,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                     }
                 }
+                // Encrypted text merges: annotations and merge rows with the
+                // answer's rows; a relay ships a cell it cannot annotate
+                // `Unknown` and asks for the row whole (SPEC 8 §8.4, §8.13).
+                let mut merges = Vec::new();
+                if inner.merges_on_link(self.session_features(index)) {
+                    let (extras, unknown) =
+                        inner.merge_extras(&images, (&*policies, policy)).await?;
+                    // Shipped flagged `Unknown`: the replica treats the
+                    // cells as pending inputs and asks again (SPEC 8 §8.13).
+                    for i in unknown {
+                        let image = &images[i];
+                        inner
+                            .ask_annotated((image.table.clone(), image.id, image.key.clone()))
+                            .await?;
+                    }
+                    seqs.extend(extras.history.iter().copied());
+                    merges = extras.merges;
+                    images.extend(extras.images);
+                }
                 let mut tx_ids = inner.tx_ids(&seqs).await?;
                 tx_ids.extend(named);
                 let through = at.unwrap_or_else(|| inner.served_through());
@@ -17152,9 +17689,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }));
                 session.outbox.extend(lost);
                 session.outbox.extend(hidden);
-                session
-                    .outbox
-                    .extend(rows_messages(images, tx_ids, ROWS_MESSAGE_BYTES));
+                session.outbox.extend(with_merges(
+                    rows_messages(images, tx_ids, ROWS_MESSAGE_BYTES),
+                    merges,
+                ));
                 session.outbox.push(SyncMessage::Settled {
                     id,
                     through,
@@ -17287,6 +17825,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             (result, rows, Vec::new())
                         }
                         None => match (async {
+                            // A writer that does not take part in encrypted
+                            // text merges would build on values as sent and
+                            // drop other writers' edits (E2EE §5.7).
+                            if let Some(column) =
+                                self.inner.without_overlay().authored_sealed_text(&ops)
+                                && self.session_features(index)
+                                    & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE
+                                    == 0
+                            {
+                                return Err((
+                                    encrypted_text_merge_unsupported(&column),
+                                    Vec::new(),
+                                ));
+                            }
                             let who =
                                 commit_who(policy, &acting).map_err(|error| (error, Vec::new()))?;
                             {
@@ -18309,6 +18861,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.possession.replace(Some(Rc::new(possession)));
                 inner.merge_bases.replace(std::mem::take(&mut built));
                 inner.as_sent.borrow_mut().clear();
+                inner.forget_decisions();
+                inner.start_decision_log();
+                inner.deciding.set(!relay);
                 let applied = (async {
                     inner.note_inherited_merge_bases(&prepared).await?;
                     inner
@@ -18316,6 +18871,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .await?;
                     for op in &prepared {
                         inner.apply_as(op, who, seq, None, Some(retention)).await?;
+                    }
+                    // Encrypted text cells whose merge decision said
+                    // "merge" get their marks with the writes (E2EE §5.7).
+                    // Only the authority decides: a relay forwards and
+                    // never records marks.
+                    if relay {
+                        inner.forget_decisions();
+                    } else {
+                        inner.insert_marks(seq, Some(retention)).await?;
                     }
                     inner.finish_checks(seq).await?;
                     if serializable {
@@ -18330,6 +18894,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.merging.set(false);
                 built = inner.merge_bases.take();
                 inner.inherited_merge_bases.take();
+                inner.forget_decisions();
+                inner.deciding.set(false);
                 // Rows a text merge changed are not as their writer sent them
                 // (an unmerged text write notes no value as sent).
                 merged = inner
@@ -18413,7 +18979,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             })
             .await;
         let rows = match landed_unit.map_err(|e| (e, Vec::new()))? {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                if !trial {
+                    self.inner.without_overlay().log_landed_decisions();
+                }
+                rows
+            }
             Err((error, true)) => {
                 return Err((error, mentioned(self.inner.without_overlay()).await));
             }

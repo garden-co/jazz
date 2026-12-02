@@ -2764,12 +2764,12 @@ impl<'a> Ctx<'a> {
                 table_column,
                 id_column,
                 tables,
+                branch_column,
             } => self.inherits_from(
                 table,
                 alias,
                 *operation,
-                table_column,
-                id_column,
+                (table_column, id_column, branch_column.as_deref()),
                 tables,
                 session,
             )?,
@@ -2820,15 +2820,14 @@ impl<'a> Ctx<'a> {
     /// row of `T` whose id is `id_column` passes `T`'s `operation` policy,
     /// compiled as a direct check of that row (full depth). `Update` is
     /// both clauses, as a save that changes nothing: `USING` and
-    /// (`WITH CHECK`, or `USING` without one).
-    #[allow(clippy::too_many_arguments)]
+    /// (`WITH CHECK`, or `USING` without one). With a branch column, only
+    /// the candidate row on the branch it names counts.
     fn inherits_from(
         &mut self,
         table: &Table,
         alias: &str,
         operation: Operation,
-        table_column: &str,
-        id_column: &str,
+        (table_column, id_column, branch_column): (&str, &str, Option<&str>),
         tables: &[String],
         session: &Session,
     ) -> Result<String, Error> {
@@ -2859,6 +2858,14 @@ impl<'a> Ctx<'a> {
                 self.join_key((target, &p, "id"), (table, alias, id_column))?,
                 format!("({p}._state & {STATE_DELETED}) = 0"),
             ];
+            // The row of that id on the named branch only (E2EE R19): the
+            // column holds the candidate's branch key as its `_branch`.
+            if let Some(branch) = branch_column {
+                conds.push(format!(
+                    "{p}._branch = {}",
+                    column_sql(table, alias, branch)?
+                ));
+            }
             conds.extend(compiled?);
             arms.push(and(&[
                 named,

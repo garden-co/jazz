@@ -578,11 +578,23 @@ pub enum Reason {
     /// §7). [`Error::space`] names the space.
     #[serde(rename = "space-pending")]
     SpacePending,
+    /// A commit that authors an encrypted text column, from a link that did
+    /// not negotiate `FEATURE_ENCRYPTED_TEXT_MERGE` (code `WriteRejected`,
+    /// SPEC 8 §8.1.1, E2EE protocol §5.7): its writer would build on values
+    /// as sent and drop other writers' edits.
+    #[serde(rename = "encrypted-text-merge-unsupported")]
+    EncryptedTextMergeUnsupported,
+    /// A strict read of a cell of an encrypted text column whose effective
+    /// value this device cannot establish yet: its merge inputs are not
+    /// held (code `NotObserved`, E2EE protocol §4.4, §5.7). A strict read
+    /// never returns the value as sent and never skips the row.
+    #[serde(rename = "merge-pending")]
+    MergePending,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 15] = [
+    pub const ALL: [Reason; 17] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -598,11 +610,14 @@ impl Reason {
         Reason::SchemaVersionUnsupported,
         Reason::KeyPending,
         Reason::SpacePending,
+        Reason::EncryptedTextMergeUnsupported,
+        Reason::MergePending,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
     /// reasons, which keep the protocol's kebab-case names (`key-pending`,
-    /// `space-pending`).
+    /// `space-pending`, `encrypted-text-merge-unsupported`,
+    /// `merge-pending`).
     ///
     /// Like [`ErrorCode::as_str`], a durable contract: bindings expose it to
     /// JavaScript as `error.reason`, and the sync wire carries it by this
@@ -625,6 +640,8 @@ impl Reason {
             Reason::SchemaVersionUnsupported => "schema_version_unsupported",
             Reason::KeyPending => "key-pending",
             Reason::SpacePending => "space-pending",
+            Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+            Reason::MergePending => "merge-pending",
         }
     }
 

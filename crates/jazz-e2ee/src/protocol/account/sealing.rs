@@ -87,6 +87,7 @@ pub struct SealingKeys {
     epoch_id: String,
     valid: Vec<Accepted<AccountSealingKey>>,
     pub(super) unsupported: Vec<UnsupportedSealingKey>,
+    unsealable: Vec<Accepted<AccountSealingKey>>,
 }
 
 impl SealingKeys {
@@ -113,6 +114,13 @@ impl SealingKeys {
     /// supported here, by position then ID.
     pub fn unsupported(&self) -> &[UnsupportedSealingKey] {
         &self.unsupported
+    }
+
+    /// Records signed as valid ones are, whose key their mechanism can never
+    /// seal to (the wrong length, or a point it refuses): not valid, kept so
+    /// that a sender can say why it cannot deliver to the account.
+    pub fn unsealable(&self) -> &[Accepted<AccountSealingKey>] {
+        &self.unsealable
     }
 
     /// Whether the record with this ID is valid.
@@ -199,6 +207,9 @@ impl SealingKeys {
 enum Validity {
     Valid,
     Invalid,
+    /// Signed as a valid record is, with a key its mechanism can never seal
+    /// to: not valid.
+    Unsealable,
     Unsupported(UnsupportedCapability),
 }
 
@@ -221,10 +232,12 @@ impl AccountReplay<'_> {
         by_position_then_id(&mut records);
         let mut valid = Vec::new();
         let mut unsupported = Vec::new();
+        let mut unsealable = Vec::new();
         for record in records {
             match self.sealing_key_valid(&state, record)? {
                 Validity::Valid => valid.push(record.clone()),
                 Validity::Invalid => {}
+                Validity::Unsealable => unsealable.push(record.clone()),
                 Validity::Unsupported(capability) => unsupported.push(UnsupportedSealingKey {
                     record_id: record.row.id.clone(),
                     signer_id: record.row.signer_id.clone(),
@@ -239,7 +252,28 @@ impl AccountReplay<'_> {
             epoch_id: state.epoch_id().to_owned(),
             valid,
             unsupported,
+            unsealable,
         }))
+    }
+
+    /// Whether the key of a correctly signed record can be sealed to (§2.12):
+    /// a key its mechanism can never seal to (the wrong length, or a point
+    /// it refuses) would fail every delivery to the account, so the record
+    /// is not valid and no sender selects it. A mechanism this registry
+    /// lacks cannot be checked here: its records stay valid, unsupported
+    /// rather than invalid, and a sender only selects a record of the
+    /// mechanism it seals with.
+    fn sealable(&self, row: &AccountSealingKey) -> ProtocolResult<Validity> {
+        let sealer = match self.registry().key_sealer(row.mechanism()) {
+            Ok(sealer) => sealer,
+            Err(Error::UnknownMechanism) => return Ok(Validity::Valid),
+            Err(error) => return Err(error.into()),
+        };
+        match sealer.check_recipient(&row.public()) {
+            Ok(()) => Ok(Validity::Valid),
+            Err(Error::InvalidInput | Error::RecipientUnsupported) => Ok(Validity::Unsealable),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Whether `record` is a valid sealing key record of `state`'s chain.
@@ -304,7 +338,7 @@ impl AccountReplay<'_> {
             &bytes,
             &row.signature,
         ) {
-            Ok(true) => Ok(Validity::Valid),
+            Ok(true) => self.sealable(row),
             Ok(false) => Ok(Validity::Invalid),
             Err(ProtocolError::Unsupported(capability)) => Ok(Validity::Unsupported(capability)),
             Err(error) => Err(error),

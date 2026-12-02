@@ -62,6 +62,9 @@ export const ciPartitionJobs = Object.freeze({
   kotlin: "test-kotlin",
   "kotlin-android": "test-kotlin-android",
   "kotlin-android-emulator": "test-kotlin-android-emulator",
+  "text-merge-changes": "text-merge-changes",
+  "text-merge-corpus-macos": "test-text-merge-corpus-macos",
+  "text-merge-corpus-windows": "test-text-merge-corpus-windows",
   "warm-native-builds": "warm-native-builds",
 });
 
@@ -234,6 +237,28 @@ export const ciPartitionGroups = Object.freeze({
  * Keep the labels stable: contracts use them to prove a selected failure stops
  * the partition before an unrelated later command can hide it.
  */
+/** jazz-text and its frozen conformance corpus, natively on this platform. */
+const textMergeCorpus = Object.freeze([
+  command("jazz-text and its conformance corpus", "cargo", [
+    "test",
+    "--release",
+    "-p",
+    "jazz-text",
+    "-p",
+    "jazz-text-conformance",
+  ]),
+  command("the text merge corpus is frozen", "cargo", [
+    "run",
+    "--release",
+    "-p",
+    "jazz-text-conformance",
+    "--bin",
+    "text-merge-corpus",
+    "--",
+    "frozen",
+  ]),
+]);
+
 export const ciPartitions = Object.freeze({
   lint: Object.freeze([
     command("format check", "pnpm", ["format:check"]),
@@ -404,6 +429,34 @@ export const ciPartitions = Object.freeze({
       "--no-default-features",
       "--features",
       "jazz-core/testing",
+    ]),
+    // Encrypted text merges with their gate on, until it goes: the
+    // workspace run keeps the gate off (no workspace crate turns it on), so
+    // its gate-off tests run there and its gate-on ones here: jazz-core's
+    // integration tests, the client's derivation tests and the equivalence
+    // fuzz against a plaintext twin.
+    command("encrypted text merges with the e2ee-text-merge gate", "node", [
+      "dev/gates/run-rust-tests.mjs",
+      "--require-nextest",
+      "--timeout-seconds",
+      "900",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "-p",
+      "jazz-core",
+      "-p",
+      "jazz-e2ee-client",
+      "-p",
+      "jazz-sim",
+      "--test",
+      "integration",
+      "--test",
+      "text_merges",
+      "--test",
+      "e2ee_text_merge_equivalence",
+      "--features",
+      "jazz-core/testing,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge",
     ]),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
@@ -597,6 +650,16 @@ export const ciPartitions = Object.freeze({
       "dev/scripts/test-kotlin-android-emulator.sh",
     ]),
   ]),
+  // Whether the merge group changes the jazz-text merge or its corpus: the
+  // macOS and Windows corpus jobs run only then (never failing open).
+  "text-merge-changes": Object.freeze([
+    command("text merge change detection", "node", ["dev/gates/text-merge-changed.mjs"]),
+  ]),
+  // The text merge must give the same bytes on every platform (E2EE §5.7):
+  // jazz-text and its frozen conformance corpus, natively on macOS and on
+  // Windows (Linux runs them in rust-workspace).
+  "text-merge-corpus-macos": textMergeCorpus,
+  "text-merge-corpus-windows": textMergeCorpus,
 });
 
 export const focusedCommands = Object.freeze([

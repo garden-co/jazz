@@ -182,7 +182,17 @@ wrote the column the write takes the fast path, and if one did, the held
 value and the writer's chain links lie in that same range, as does the
 base: the newest chain link that authored the column, or else the cell of
 the version the chain was built on. It never reads the row's whole
-history.
+history. The decision is defined over that range: from the version at or
+just below the chain's floor (or its lowest link, for a chain that ends
+at a link with no base, which saw nothing before it) up to the write. A
+version below a chain's lowest blind link is therefore not missed; merging
+over it could only have left the write as sent, since the value held is
+then the newest link's own. Likewise a write whose base is the very version
+it lands over (a branch view's first copy over a base that has not moved)
+takes the fast path: its merge could only give it back as sent. Both
+rest on the merge giving back the write as sent when the held value is
+the base, byte for byte, which every `MERGE_FN` guarantees (E2EE §5.7,
+"Determinism").
 The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other
@@ -277,7 +287,9 @@ merge. Where it would merge, it accepts the write at
 its seq as sent, exactly like a write that took the fast path (no as-sent
 row: the version already holds the value as sent), and inserts a **mark**
 row into the system table `__e2ee_merge_resolutions` in the same commit
-scope, naming the three inputs by version. History gains nothing: no new
+scope, naming the three inputs by version (and keeping what a commit that
+wrote the cell more than once sent before its last write, over which
+plaintext Core folds the merge). History gains nothing: no new
 field, row or state bit. Key holders compute the merge and a client with
 write access records it as a resolution row of the same table; every read
 returns the merged (effective) value, so the outcome is that of the same

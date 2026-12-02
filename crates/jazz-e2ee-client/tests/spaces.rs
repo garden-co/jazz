@@ -10,7 +10,7 @@ mod common;
 mod mechanisms;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use common::*;
@@ -878,6 +878,92 @@ fn start_runtime(server: &Db, client: E2eeClient, db: &Rc<Db>) {
         }
     });
     runtime.stop();
+}
+
+/// Contract: the app's explicit delivery pass (`keysDeliver`) answers,
+/// for each held space whose pass failed, the space and the reason, and
+/// tells it `delivery-failed` as a pass the runtime runs itself does. A
+/// failure is not only a count the app cannot explain.
+///
+/// ```text
+/// alice holds "plans" ──keysDeliver, its pass fails──► { failed: 1,
+///   failures: [{ space: plans, reason }] } + delivery-failed(plans)
+/// ```
+#[test]
+fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let seen = reports_of(&alice);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+        let before = seen.borrow().len();
+
+        client.fail_passes_for_test(1);
+        let call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let answer = drive(&server, &[&db], async {
+            let mut call = call;
+            loop {
+                runtime.drive();
+                let waker = futures::task::noop_waker();
+                let mut context = std::task::Context::from_waker(&waker);
+                if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                    break answer;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{answer}");
+        assert_eq!(failures[0]["space"]["scopeId"], address.scope_id.as_str());
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        // `"<code>: <message>"`, in the answer and the report alike.
+        assert!(
+            reason.starts_with("store: ") && reason.contains("pass failed for the test"),
+            "{reason}"
+        );
+        let told: Vec<_> = seen.borrow()[before..]
+            .iter()
+            .filter_map(|report| match report {
+                Report::DeliveryFailed { space, reason } => Some((space.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, address);
+        assert_eq!(told[0].1, reason, "the report's reason is the answer's");
+    });
 }
 
 /// Alice rotates for eight other members. Selection reads everyone's
@@ -4048,6 +4134,219 @@ fn a_member_change_pass_run_offline_is_tried_again_online() {
     });
 }
 
+/// Contract: a pass after this client's change of a space's members that
+/// stops at its most batches with members still lacking has not served the
+/// space, and is not a failure: the space stays due at once, with no
+/// failure counted, and the runtime is woken for it now, with no other
+/// trigger. The passes that follow serve every member, however many it
+/// takes, and then the space leaves the queue (protocol §3.4).
+///
+/// Here a pass writes one delivery, and eight members lack the key: eight
+/// capped passes, more than the six failures in a row that give up.
+///
+/// ```text
+/// alice: adds 8 members ──sync──► 1 delivery, partial: due now, 0 failures, wake now
+///   ──sync──► 2 … ──sync──► 8 deliveries, partial ──sync──► none lacking: served
+/// ```
+#[test]
+fn a_member_change_pass_at_its_batch_limit_is_continued_at_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        const MEMBERS: u8 = 8;
+        for seed in 1..=MEMBERS {
+            let member = device(&server, account(seed), MemoryStore::new(), 0x10 + seed);
+            member.activate(&server);
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.client.limit_passes_for_test(1, 1);
+
+        for written in 1..=usize::from(MEMBERS) {
+            alice.sync_spaces(&server, &mut watch).unwrap();
+            assert_eq!(count(&server, "__e2ee_space_deliveries"), written);
+            assert_eq!(
+                alice.client.pending_member_pass_for_test(&address).unwrap(),
+                Some((0, None)),
+                "capped pass {written} leaves the space due at once, no failure counted"
+            );
+            assert_eq!(
+                alice.client.next_member_pass_retry_for_test(),
+                Some(std::time::Duration::ZERO),
+                "capped pass {written} wakes the runtime now"
+            );
+        }
+        // The clock has not moved: the last pass runs because the space is
+        // due, finds no member lacking, and serves it.
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            usize::from(MEMBERS)
+        );
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
+/// Contract: a pass that serves a space whose members this client changed
+/// takes it off the queue whichever moment ran it: after a failed pass,
+/// the app's call delivers, and no retry is left to run (protocol §3.4).
+///
+/// ```text
+/// alice: adds carol ──sync──► pass fails: due in 2 s
+/// alice: deliver() ──► delivery written to carol, nothing due
+///   +2 s ──sync──► no pass
+/// ```
+#[test]
+fn a_member_change_served_by_another_pass_is_not_passed_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        alice.client.fail_passes_for_test(1);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait)))
+        );
+
+        drive(&server, &[&alice.db], alice.client.deliver_keys(&alice.db)).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None,
+            "the app's pass served the space"
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+
+        alice.client.take_work_for_test();
+        alice.client.advance_settle_clock(wait);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert!(
+            !alice
+                .client
+                .take_work_for_test()
+                .iter()
+                .any(|(kind, at)| *kind == "pass" && *at == address),
+            "no pass is left to run"
+        );
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+    });
+}
+
+/// Contract: a member change this client commits while a pass over its
+/// space is already past its reads is not served by that pass, which read
+/// the members before it: the pass leaves the change queued, and the
+/// change's own retry delivers to the new member (protocol §3.4).
+///
+/// ```text
+/// alice: adds carol ──sync──► pass fails: carol's change due in 2 s
+/// alice: deliver() ── reads, delivers to carol ── held ┐
+/// alice: adds dave ──sync──► pass fails: dave's change due in 2 s
+///                                       deliver() ends ┘ dave's change still due
+///   +2 s ──sync──► delivery written to dave
+/// ```
+#[test]
+fn a_member_change_queued_during_a_serving_pass_keeps_its_own_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+        let wait = std::time::Duration::from_secs(2);
+
+        // Carol's change is queued: its first pass fails.
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        alice.client.fail_passes_for_test(1);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait)))
+        );
+
+        // The app's pass reads the members, delivers to Carol, and is held
+        // before it ends.
+        alice.client.hold_passes_after_read_for_test(true);
+        let mut pass = std::pin::pin!(deliver_for(&alice.client, &alice.db, &address));
+        drive(
+            &server,
+            &[&alice.db],
+            futures::future::poll_fn(|cx| {
+                if alice.client.pass_held_for_test() {
+                    return std::task::Poll::Ready(());
+                }
+                assert!(pass.as_mut().poll(cx).is_pending());
+                std::task::Poll::Pending
+            }),
+        );
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+
+        // Dave's change commits meanwhile and is queued: its pass fails.
+        let dave = device(&server, account(0xd0), MemoryStore::new(), 8);
+        dave.activate(&server);
+        add_member(&server, &alice, space, &dave.id());
+        alice.client.fail_passes_for_test(1);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait)))
+        );
+
+        // The held pass ends served, from reads made before Dave's row: Dave's
+        // change stays queued.
+        alice.client.hold_passes_after_read_for_test(false);
+        assert_eq!(drive(&server, &[&alice.db], pass).unwrap(), 1);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait))),
+            "a change queued during the pass keeps its own pass"
+        );
+
+        alice.client.advance_settle_clock(wait);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+    });
+}
+
 /// Contract: a member row this client staged that never commits (its
 /// transaction was abandoned or rejected) is waited for only a while, then
 /// dropped from the queue, so it costs no query on later turns; while it is
@@ -4229,6 +4528,63 @@ fn a_refused_rotation_never_blocks_the_write() {
         )
         .unwrap();
         assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+    });
+}
+
+/// Contract: a write never seals under a rotation's key before the
+/// authority accepts the rotation. Bob's rotation before his write is
+/// refused (he may not update the space row): his note is sealed under the
+/// last accepted version, the root's, and stays readable to the members,
+/// Bob and Alice. No content exists under a key that never entered the
+/// space's history (protocol §3.5).
+///
+/// ```text
+/// alice removes carol ──► bob: needs rotation
+/// bob ──write──► rotation refused ──► note under the root's version ──► alice and bob read it
+/// ```
+#[test]
+fn a_write_while_a_rotation_is_refused_seals_under_the_accepted_version() {
+    within(|| {
+        let (server, alice, bob, carol, space) = rotation_refusal_members();
+        alice.follow_notes(&server);
+        bob.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        deliver(&server, &alice, &[&bob, &carol], space);
+        pump(&server, &bob.db);
+        bob.acquire(&server, &space_address(&bob, space)).unwrap();
+        let root = all(&server, Query::from(SPACES)).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+
+        block_on(alice.db.delete(
+            MEMBERS,
+            member_row(&server, &carol.id()),
+            Default::default(),
+        ))
+        .unwrap();
+        pump(&server, &alice.db);
+        pump(&server, &bob.db);
+        deliver(&server, &bob, &[&alice], space);
+        assert!(
+            bob.client
+                .needs_rotation(&space_address(&bob, space))
+                .unwrap()
+        );
+        let note = write_note(&server, &bob, space, "from bob").unwrap();
+        pump(&server, &bob.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0, "refused");
+        assert_eq!(note_epoch(&server, &note), root);
+        pump(&server, &alice.db);
+        for reader in [&alice, &bob] {
+            let bodies: Vec<_> = read_notes(&server, reader, space)
+                .unwrap()
+                .iter()
+                .filter_map(|row| row.cell("body"))
+                .collect();
+            assert!(bodies.contains(&text("from bob")), "{bodies:?}");
+        }
     });
 }
 
@@ -5493,6 +5849,120 @@ fn a_member_missing_root_device_keys_does_not_block_delivery_to_another_member()
     });
 }
 
+/// A space Alice and Bob share, with two more members this client cannot
+/// evaluate: Carol, whose account history needs a capability it lacks, and
+/// Dave, whose history contradicts itself. Returns the server, Alice, Bob,
+/// the space, Carol's and Dave's account IDs, and the reports Alice makes.
+#[allow(clippy::type_complexity)]
+fn space_with_unevaluable_members(
+    dir: &std::path::Path,
+) -> (
+    Db,
+    Device,
+    Device,
+    uuid::Uuid,
+    String,
+    String,
+    Rc<RefCell<Vec<Report>>>,
+) {
+    let settings = EncryptionSettings::default();
+    let path = dir.join("server.sqlite");
+    let carol = account(0xc0);
+    {
+        let server = secure_authority_with(&settings, Some(&path));
+        device(&server, carol, MemoryStore::new(), 3).activate(&server);
+    }
+    tamper(&path, "__e2ee_account_roots", "ledgerVersion", 2i64);
+    let server = secure_authority_with(&settings, Some(&path));
+    let dave = device(&server, account(0xd0), MemoryStore::new(), 4);
+    dave.activate(&server);
+    let (alice, bob, space) = shared_space(&server);
+    add_member(&server, &alice, space, &account_id(carol));
+    add_member(&server, &alice, space, &dave.id());
+    contradict_history(&server, &dave.id());
+    let seen = reports_of(&alice);
+    (
+        server,
+        alice,
+        bob,
+        space,
+        account_id(carol),
+        dave.id(),
+        seen,
+    )
+}
+
+/// Whether `seen` tells `undeliverable-member` for `account` in `space`.
+fn told_undeliverable(
+    seen: &Rc<RefCell<Vec<Report>>>,
+    space: &jazz::e2ee::SpaceAddress,
+    account: &str,
+) -> bool {
+    seen.borrow().iter().any(|report| {
+        matches!(
+            report,
+            Report::UndeliverableMember { space: at, account: skipped, .. }
+                if at == space && skipped == account
+        )
+    })
+}
+
+/// Contract: a pass that skips members it cannot evaluate tells the app
+/// `undeliverable-member` for each, as the rest of a rotation does, and
+/// still serves the others: Carol (a capability this client lacks) and Dave
+/// (a contradiction) are told, and Bob gets his delivery (protocol §3.4).
+///
+/// ```text
+/// alice ──pass──► bob: delivery      undeliverable-member: carol, dave
+/// ```
+#[test]
+fn a_pass_tells_each_member_it_cannot_evaluate() {
+    within(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, alice, bob, space, carol, dave, seen) =
+            space_with_unevaluable_members(dir.path());
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let at = space_address(&alice, space);
+        assert!(
+            told_undeliverable(&seen, &at, &carol),
+            "{:?}",
+            seen.borrow()
+        );
+        assert!(told_undeliverable(&seen, &at, &dave), "{:?}", seen.borrow());
+        pump(&server, &bob.db);
+        assert_eq!(read_notes(&server, &bob, space).unwrap().len(), 1);
+    });
+}
+
+/// Contract: a rotation's own batch that skips members it cannot evaluate
+/// tells the app `undeliverable-member` for each, and still delivers the new
+/// version to the others: Carol and Dave are told, and Bob reads a note
+/// written after the rotation (protocol §3.5).
+///
+/// ```text
+/// alice ──rotate──► successor + bob's delivery      undeliverable-member: carol, dave
+/// ```
+#[test]
+fn a_rotation_batch_tells_each_member_it_cannot_evaluate() {
+    within(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, alice, bob, space, carol, dave, seen) =
+            space_with_unevaluable_members(dir.path());
+        let at = space_address(&alice, space);
+        assert_eq!(alice.rotate(&server, &at).unwrap(), 1);
+        assert!(
+            told_undeliverable(&seen, &at, &carol),
+            "{:?}",
+            seen.borrow()
+        );
+        assert!(told_undeliverable(&seen, &at, &dave), "{:?}", seen.borrow());
+        write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        pump(&server, &bob.db);
+        assert_eq!(read_notes(&server, &bob, space).unwrap().len(), 2);
+    });
+}
+
 /// When Alice's provider cannot verify Bob's device approval, delivery in
 /// their rootless space returns the provider error. A retry after the provider
 /// recovers finds that the space still has no root.
@@ -6353,5 +6823,874 @@ fn a_client_on_its_endpoint_domain_shares_nothing_with_the_app_id_domain() {
             Some(0x54),
             false,
         );
+    });
+}
+
+/// The built-in key sealing without its recipient key check, as a
+/// mechanism that checks only its ID would be: a record with a key no seal
+/// can succeed with stays valid to it, and its sealing fails.
+struct UncheckedSealer;
+
+impl jazz_e2ee::agility::MechanismImpl for UncheckedSealer {
+    fn mechanism(&self) -> jazz_e2ee::envelope::Mechanism<'static> {
+        jazz_e2ee::mechanisms::key_seal::MECHANISM
+    }
+}
+
+impl jazz_e2ee::agility::KeySealer for UncheckedSealer {
+    fn derive_key_pair(&self, ikm: &[u8]) -> jazz_e2ee::Result<jazz_e2ee::agility::KeyPair> {
+        jazz_e2ee::mechanisms::key_seal::Builtin.derive_key_pair(ikm)
+    }
+
+    fn seal(
+        &self,
+        recipient: &jazz_e2ee::agility::PublicKey,
+        context: &[u8],
+        key: &[u8; 32],
+        rng: &mut dyn jazz_e2ee::RandomSource,
+    ) -> jazz_e2ee::Result<Vec<u8>> {
+        jazz_e2ee::mechanisms::key_seal::Builtin.seal(recipient, context, key, rng)
+    }
+
+    fn open(
+        &self,
+        recipient: &jazz_e2ee::agility::KeyPair,
+        context: &[u8],
+        envelope: &[u8],
+    ) -> jazz_e2ee::Result<jazz_e2ee::Zeroizing<[u8; 32]>> {
+        jazz_e2ee::mechanisms::key_seal::Builtin.open(recipient, context, envelope)
+    }
+}
+
+/// A key sealer of the built-in mechanism that does not support a recipient
+/// key of another length than its own: its seal fails as unsupported, as a
+/// third-party sealer's can for a key it cannot take.
+struct NarrowSealer;
+
+impl jazz_e2ee::agility::MechanismImpl for NarrowSealer {
+    fn mechanism(&self) -> jazz_e2ee::envelope::Mechanism<'static> {
+        jazz_e2ee::mechanisms::key_seal::MECHANISM
+    }
+}
+
+impl jazz_e2ee::agility::KeySealer for NarrowSealer {
+    fn derive_key_pair(&self, ikm: &[u8]) -> jazz_e2ee::Result<jazz_e2ee::agility::KeyPair> {
+        jazz_e2ee::mechanisms::key_seal::Builtin.derive_key_pair(ikm)
+    }
+
+    fn seal(
+        &self,
+        recipient: &jazz_e2ee::agility::PublicKey,
+        context: &[u8],
+        key: &[u8; 32],
+        rng: &mut dyn jazz_e2ee::RandomSource,
+    ) -> jazz_e2ee::Result<Vec<u8>> {
+        if recipient.bytes.len() != 32 {
+            return Err(jazz_e2ee::Error::RecipientUnsupported);
+        }
+        jazz_e2ee::mechanisms::key_seal::Builtin.seal(recipient, context, key, rng)
+    }
+
+    fn open(
+        &self,
+        recipient: &jazz_e2ee::agility::KeyPair,
+        context: &[u8],
+        envelope: &[u8],
+    ) -> jazz_e2ee::Result<jazz_e2ee::Zeroizing<[u8; 32]>> {
+        jazz_e2ee::mechanisms::key_seal::Builtin.open(recipient, context, envelope)
+    }
+}
+
+/// Contract: a member whose key the sealer does not support (its seal
+/// fails as unsupported, which the protocol's seal returns as the refusal
+/// `unsupported-recipient`) is skipped and told `undeliverable-member`, as
+/// one whose key no seal succeeds with is; the pass still delivers to the
+/// others.
+///
+/// ```text
+/// bob ──record with a 31-byte key──► authority
+/// alice's pass (sealer: unsupported for bob) ──carol's delivery──► authority
+///              ──undeliverable-member: bob──► app
+/// ```
+#[test]
+fn a_member_whose_key_the_sealer_does_not_support_is_skipped() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sqlite");
+        let bob = account(0xb0);
+        {
+            let server = secure_authority_with(&settings, Some(&path));
+            let client = open_account(Rc::new(MemoryStore::new()), bob, settings.clone(), None);
+            let (db, _link) = session(&client, &server, bob, &settings, 2, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            drop((db, _link));
+            publish_unsealable_key(&path, &client, vec![7; 31]);
+        }
+        let server = secure_authority_with(&settings, Some(&path));
+        let mut registry = jazz_e2ee::registry::Registry::builtin();
+        registry
+            .replace_key_sealer(std::sync::Arc::new(NarrowSealer))
+            .unwrap();
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: Rc::new(MemoryStore::new()),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(account(0xa1)),
+            registry,
+            random: Box::new(jazz_e2ee::OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, account(0xa1), &settings, 0xa1, None);
+        let alice = Device {
+            who: account(0xa1),
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        alice.activate(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 0xc0);
+        carol.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        add_member(&server, &alice, space, &account_id(bob));
+        add_member(&server, &alice, space, &carol.id());
+        let seen = reports_of(&alice);
+        assert_eq!(deliver(&server, &alice, &[&carol], space), 1);
+        assert!(
+            seen.borrow().iter().any(|report| matches!(
+                report,
+                Report::UndeliverableMember { account, .. } if *account == account_id(bob)
+            )),
+            "{:?}",
+            seen.borrow()
+        );
+        carol.follow_notes(&server);
+        assert_eq!(read_notes(&server, &carol, space).unwrap().len(), 1);
+    });
+}
+
+/// Replaces the stored public key `from` of `who`'s sealing key record with
+/// `to`, signed again by `who`'s device: a record its own device signed,
+/// with a key no seal can succeed with.
+fn publish_unsealable_key(path: &std::path::Path, who: &E2eeClient, to: Vec<u8>) {
+    use jazz_e2ee::protocol::domain::AppDomain;
+    use jazz_e2ee::registry::Registry;
+
+    let mut record = who
+        .with_account(|account| account.public.account_keys[0].row.clone())
+        .unwrap();
+    let from = record.public_key.clone();
+    let domain = AppDomain::new(
+        &app_id().as_object_id().uuid().to_string(),
+        Some(ENVIRONMENT),
+    )
+    .unwrap()
+    .account(who.account_id())
+    .unwrap();
+    let device = who.device().unwrap().clone();
+    let signer = Registry::builtin();
+    let signer = signer
+        .signer(device.signing.public.mechanism.as_mechanism())
+        .unwrap();
+    record.public_key = to;
+    record.signature = signer
+        .sign(&device.signing, &record.signed_bytes(&domain).unwrap())
+        .unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let column = |name: &str| -> String {
+        conn.prepare("SELECT name FROM pragma_table_info('__e2ee_account_keys')")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|stored| stored == name || stored.starts_with(&format!("{name}~")))
+            .unwrap()
+    };
+    let (key, signature) = (column("publicKey"), column("signature"));
+    let changed = conn
+        .execute(
+            &format!(
+                "UPDATE \"__e2ee_account_keys\" SET \"{key}\" = ?1, \"{signature}\" = ?2 \
+                 WHERE \"{key}\" = ?3"
+            ),
+            rusqlite::params![record.public_key, record.signature, from],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// Bob's sealing key record carries a 31-byte key, and Dave's a
+/// small-order point, each signed by their own device. Alice's pass still
+/// delivers to Carol and Erin and tells the app that Bob and Dave were
+/// skipped; after Alice removes Erin, her rotation succeeds and Carol reads
+/// the note written after it. With `unchecked`, Alice's sealer accepts both
+/// records as valid, and each seal fails: the delivery and the rotation
+/// skip that member instead of failing.
+///
+/// ```text
+/// bob, dave ──signed records with unsealable keys──► authority
+/// alice's pass ──deliveries to carol and erin──► authority
+///              ──undeliverable-member: bob, dave──► app
+/// alice removes erin ──rotate (carol only)──► authority
+/// carol reads both notes; erin only the first
+/// ```
+fn unsealable_members_do_not_block_the_space(unchecked: bool) {
+    let settings = EncryptionSettings::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let small_order: Vec<u8> = (0..32)
+        .map(|at| {
+            u8::from_str_radix(
+                &"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+                    [at * 2..at * 2 + 2],
+                16,
+            )
+            .unwrap()
+        })
+        .collect();
+    let (bob, dave) = (account(0xb0), account(0xd0));
+    {
+        let server = secure_authority_with(&settings, Some(&path));
+        for (node, (who, bad)) in [(bob, vec![7; 31]), (dave, small_order)]
+            .into_iter()
+            .enumerate()
+        {
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, _link) = session(&client, &server, who, &settings, 1 + node as u8, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            drop((db, _link));
+            publish_unsealable_key(&path, &client, bad);
+        }
+    }
+    let server = secure_authority_with(&settings, Some(&path));
+    let mut registry = jazz_e2ee::registry::Registry::builtin();
+    if unchecked {
+        registry
+            .replace_key_sealer(std::sync::Arc::new(UncheckedSealer))
+            .unwrap();
+    }
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(MemoryStore::new()),
+        declarations: declarations_with(settings.clone()),
+        account_id: account_id(account(0xa1)),
+        registry,
+        random: Box::new(jazz_e2ee::OsRandom),
+        device_account: None,
+    }))
+    .unwrap();
+    let (db, link) = session(&client, &server, account(0xa1), &settings, 0xa1, None);
+    let alice = Device {
+        who: account(0xa1),
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    };
+    alice.activate(&server);
+    let carol = device(&server, account(0xc0), MemoryStore::new(), 0xc0);
+    carol.activate(&server);
+    let erin = device(&server, account(0xe0), MemoryStore::new(), 0xe0);
+    erin.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    pump(&server, &alice.db);
+    for member in [account_id(bob), account_id(dave), carol.id(), erin.id()] {
+        add_member(&server, &alice, space, &member);
+    }
+    let seen = reports_of(&alice);
+    assert_eq!(deliver(&server, &alice, &[&carol, &erin], space), 2);
+    let skipped = || -> BTreeSet<String> {
+        seen.borrow()
+            .iter()
+            .filter_map(|report| match report {
+                Report::UndeliverableMember { account, .. } => Some(account.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        skipped(),
+        BTreeSet::from([account_id(bob), account_id(dave)])
+    );
+    carol.follow_notes(&server);
+    erin.follow_notes(&server);
+    assert_eq!(read_notes(&server, &carol, space).unwrap().len(), 1);
+    assert_eq!(read_notes(&server, &erin, space).unwrap().len(), 1);
+
+    block_on(
+        alice
+            .db
+            .delete(MEMBERS, member_row(&server, &erin.id()), Default::default()),
+    )
+    .unwrap();
+    pump(&server, &alice.db);
+    let address = space_address(&alice, space);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 1, "carol only");
+    write_note(&server, &alice, space, "after").unwrap();
+    pump(&server, &alice.db);
+    assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+    pump(&server, &carol.db);
+    assert_eq!(read_notes(&server, &carol, space).unwrap().len(), 2);
+    pump(&server, &erin.db);
+    assert_eq!(read_notes(&server, &erin, space).unwrap().len(), 1);
+}
+
+/// Contract: a later batch of a rotation's rest skips a member whose seal
+/// fails, as the rotation's own batch and the pass do, and still delivers
+/// to the others. Bob's and Dave's records carry keys no seal succeeds with
+/// and Alice's sealer accepts them; her rotation's own batch is capped at
+/// one member, so the other of Carol and Erin is left to the rest with Bob
+/// and Dave. The rest's batch delivers to that member alone and ends.
+///
+/// ```text
+/// alice ──rotate (own batch: 1)──► rest: [carol or erin, bob, dave]
+/// alice ──rest batch──► 1 delivery; bob and dave skipped; nothing left
+/// ```
+#[test]
+fn a_later_rotation_batch_skips_a_member_whose_seal_fails() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sqlite");
+        let (bob, dave) = (account(0xb0), account(0xd0));
+        {
+            let server = secure_authority_with(&settings, Some(&path));
+            for (node, who) in [bob, dave].into_iter().enumerate() {
+                let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+                let (db, _link) = session(&client, &server, who, &settings, 1 + node as u8, None);
+                drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+                drop((db, _link));
+                publish_unsealable_key(&path, &client, vec![7; 31]);
+            }
+        }
+        let server = secure_authority_with(&settings, Some(&path));
+        let mut registry = jazz_e2ee::registry::Registry::builtin();
+        registry
+            .replace_key_sealer(std::sync::Arc::new(UncheckedSealer))
+            .unwrap();
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: Rc::new(MemoryStore::new()),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(account(0xa1)),
+            registry,
+            random: Box::new(jazz_e2ee::OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, account(0xa1), &settings, 0xa1, None);
+        let alice = Device {
+            who: account(0xa1),
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        alice.activate(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 0xc0);
+        carol.activate(&server);
+        let erin = device(&server, account(0xe0), MemoryStore::new(), 0xe0);
+        erin.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        for member in [account_id(bob), account_id(dave), carol.id(), erin.id()] {
+            add_member(&server, &alice, space, &member);
+        }
+        assert_eq!(deliver(&server, &alice, &[&carol, &erin], space), 2);
+
+        let address = space_address(&alice, space);
+        alice.client.limit_rotation_first_batch_for_test(1);
+        assert_eq!(alice.rotate(&server, &address).unwrap(), 1);
+        let rest: BTreeSet<String> = alice
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(rest.len(), 3, "{rest:?}");
+        assert!(rest.contains(&account_id(bob)) && rest.contains(&account_id(dave)));
+        let written = drive(
+            &server,
+            &[&alice.db],
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(
+            alice.client.pending_rotation_for_test(&address).unwrap(),
+            None
+        );
+        write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        for reader in [&carol, &erin] {
+            reader.follow_notes(&server);
+            assert_eq!(read_notes(&server, reader, space).unwrap().len(), 2);
+        }
+    });
+}
+
+#[test]
+fn members_whose_keys_cannot_be_sealed_to_do_not_block_the_space() {
+    within(|| unsealable_members_do_not_block_the_space(false));
+}
+
+#[test]
+fn a_member_whose_seal_fails_is_skipped_not_fatal() {
+    within(|| unsealable_members_do_not_block_the_space(true));
+}
+
+/// Gives `account`'s history a contradiction on the authority: a second
+/// keys row of its root device with another signing key. This client
+/// cannot evaluate the account any more (protocol §3.4, "A member this
+/// client cannot evaluate").
+fn contradict_history(server: &Db, account: &str) {
+    let account = Value::Uuid(uuid::Uuid::parse_str(account).unwrap());
+    let device = all(
+        server,
+        Query::from("__e2ee_account_roots").filter(eq(col("accountId"), lit(account))),
+    )
+    .unwrap()
+    .remove(0)
+    .cell("deviceId")
+    .unwrap();
+    let keys = all(
+        server,
+        Query::from("__e2ee_device_keys").filter(eq(col("deviceId"), lit(device))),
+    )
+    .unwrap()
+    .remove(0);
+    let mut cells: BTreeMap<String, Value> = keys
+        .cells()
+        .filter_map(|(column, value)| Some((column.to_owned(), value?.clone())))
+        .collect();
+    cells.insert("signingPublicKey".to_owned(), Value::Bytes(vec![8; 32]));
+    block_on(server.insert("__e2ee_device_keys", cells, Default::default())).unwrap();
+}
+
+/// Alice rotates for 102 other members, which leaves two for the rest of
+/// her rotation. One of them, X, then gets a contradiction in its account
+/// history, so this client cannot evaluate it. The rest's batch still
+/// delivers to the other, Y, tells the app X was skipped, and ends the
+/// rest: one member nobody can evaluate never fails the batch for the
+/// others, as it does not in the pass or the rotation's own batch.
+///
+/// ```text
+/// alice ──rotate: successor + 100──► authority     rest: [X, Y]
+/// X's history ──a second keys row of its device──► contradiction
+/// alice ──rest batch: Y only──► authority      undeliverable-member: X
+/// ```
+#[test]
+fn a_member_nobody_can_evaluate_does_not_fail_a_rotation_batch() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    for seed in 1..=102 {
+        let member = device(&server, account(seed), MemoryStore::new(), seed);
+        member.activate(&server);
+        server_member(&server, &alice, space, &member.id());
+    }
+    pump(&server, &alice.db);
+    let address = space_address(&alice, space);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 100);
+    let rest = alice.client.rotation_rest_for_test(&address).unwrap();
+    let [x, y] = <[String; 2]>::try_from(rest).unwrap();
+    contradict_history(&server, &x);
+    let epoch = all(&server, Query::from("__e2ee_space_successors"))
+        .unwrap()
+        .remove(0)
+        .cell("epochId")
+        .unwrap();
+    let delivered_to = |account: &str| {
+        all(
+            &server,
+            Query::from("__e2ee_space_deliveries")
+                .filter(eq(col("keyEpochId"), lit(epoch.clone())))
+                .filter(eq(
+                    col("recipientAccountId"),
+                    lit(Value::Uuid(uuid::Uuid::parse_str(account).unwrap())),
+                )),
+        )
+        .unwrap()
+        .len()
+    };
+    let seen = reports_of(&alice);
+
+    let written = drive(
+        &server,
+        &[&alice.db],
+        alice.client.finish_rotation_for_test(&alice.db, &address),
+    )
+    .unwrap();
+    assert_eq!(written, 1);
+    assert_eq!((delivered_to(&x), delivered_to(&y)), (0, 1));
+    assert!(
+        seen.borrow().iter().any(|report| matches!(
+            report,
+            Report::UndeliverableMember { account, .. } if *account == x
+        )),
+        "{:?}",
+        seen.borrow()
+    );
+    assert_eq!(
+        alice.client.pending_rotation_for_test(&address).unwrap(),
+        None
+    );
+}
+
+/// Alice rotates for 101 other members, so the rest of her rotation, one
+/// member, is due. Her next sync fails before it serves anything (here, a
+/// failed read of her local store); it still delivers that rest, since
+/// nothing else would run it and a retry already due wakes nothing.
+///
+/// ```text
+/// alice ──rotate: successor + 100──► authority     rest: 1 member, due
+/// alice ──sync ✗ early──► the rest's batch still runs ──1 delivery──► authority
+/// ```
+#[test]
+fn a_sync_that_fails_early_still_runs_a_due_rotation_rest() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    for seed in 1..=101 {
+        let member = device(&server, account(seed), MemoryStore::new(), seed);
+        member.activate(&server);
+        server_member(&server, &alice, space, &member.id());
+    }
+    pump(&server, &alice.db);
+    let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+    alice.sync_spaces(&server, &mut watch).unwrap();
+    let address = space_address(&alice, space);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 100);
+    let [left] =
+        <[String; 1]>::try_from(alice.client.rotation_rest_for_test(&address).unwrap()).unwrap();
+    let delivered = || {
+        all(
+            &server,
+            Query::from("__e2ee_space_deliveries").filter(eq(
+                col("recipientAccountId"),
+                lit(Value::Uuid(uuid::Uuid::parse_str(&left).unwrap())),
+            )),
+        )
+        .unwrap()
+        .len()
+    };
+    let before = delivered();
+
+    alice.client.fail_next_sync_for_test();
+    assert!(alice.sync_spaces(&server, &mut watch).is_err());
+    assert_eq!(delivered(), before + 1);
+    assert_eq!(
+        alice.client.pending_rotation_for_test(&address).unwrap(),
+        None
+    );
+}
+
+/// Alice and Bob share a space, delivered to Bob; Alice removes Bob, and her
+/// next pass is made to fail as a failed read of the space would. Returns
+/// Alice, the space, the root epoch and the reports she makes from then on.
+fn removal_whose_pass_fails(server: &Db) -> (Device, uuid::Uuid, Value, Rc<RefCell<Vec<Report>>>) {
+    let (alice, bob, space) = shared_space(server);
+    assert_eq!(deliver(server, &alice, &[&bob], space), 1);
+    let root = all(server, Query::from(SPACES)).unwrap()[0]
+        .cell("epochId")
+        .unwrap();
+    block_on(
+        alice
+            .db
+            .delete(MEMBERS, member_row(server, &bob.id()), Default::default()),
+    )
+    .unwrap();
+    pump(server, &alice.db);
+    let seen = reports_of(&alice);
+    alice.client.fail_passes_for_test(1);
+    (alice, space, root, seen)
+}
+
+/// Contract: a member removal marks its space for rotation whatever its
+/// pass's outcome, as a device removal does: when the pass that follows
+/// Alice's removal of Bob fails, the space is marked anyway, the failure is
+/// told (`delivery-failed`), and her next write rotates first, so the
+/// removal is followed by a rotation (protocol §3.5).
+///
+/// ```text
+/// alice removes bob ──write──► pass ✗ (told, marked) ──► rotate ──► note under K'
+/// ```
+#[test]
+fn a_failed_pass_after_a_removal_still_rotates_before_the_write() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, space, root, seen) = removal_whose_pass_fails(&server);
+        let at = space_address(&alice, space);
+        let note = write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert_ne!(note_epoch(&server, &note), root, "no rotation came first");
+        assert!(
+            seen.borrow().iter().any(|report| matches!(
+                report,
+                Report::DeliveryFailed { space, .. } if *space == at
+            )),
+            "{:?}",
+            seen.borrow()
+        );
+        assert_eq!(alice.client.pending_member_removals(), 0);
+    });
+}
+
+/// Alice's device on `store`, as `device` makes one.
+fn device_on(
+    server: &Db,
+    who: AuthorSubject,
+    store: Rc<dyn jazz_e2ee_client::PrivateStore>,
+    node: u8,
+) -> Device {
+    let settings = EncryptionSettings::default();
+    let client = open_account(store, who, settings.clone(), None);
+    let (db, link) = session(&client, server, who, &settings, node, None);
+    Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    }
+}
+
+/// Contract: a restart after a removal does not lose its rotation. Alice
+/// removes Bob and her runtime restarts before any pass: the queued
+/// removal and any mark lived only in memory. Her first write's check of
+/// the space fails (her store fails once), which marks the space for
+/// rotation all the same, and the write rotates first (protocol §3.5).
+///
+/// ```text
+/// alice removes bob    (restart)
+/// alice ──write──► check ✗ (marked) ──► rotate ──► note under K'
+/// ```
+#[test]
+fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = FaultyStore::default();
+        let alice = device_on(&server, account(0xa1), store.store(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let root = all(&server, Query::from(SPACES)).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device_on(&server, account(0xa1), store.store(), 3);
+        alice.activate(&server);
+        let checks = Rc::new(RefCell::new(0));
+        alice.client.on_report({
+            let checks = checks.clone();
+            let failing = store.failing.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                    failing.set(false);
+                }
+            }
+        });
+        store.failing.set(true);
+        let note = write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(*checks.borrow(), 1, "the check failed once");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert_ne!(note_epoch(&server, &note), root, "no rotation came first");
+    });
+}
+
+/// Contract: a rotation before a write that is cut off by the write's
+/// deadline, after staging its rows and before publishing them, is a
+/// failure the app is told of (`rotation-failed`, timed out), not "no key
+/// to rotate". The write goes on under the current version, as after any
+/// rotation that failed (protocol §3.5), and the space still needs
+/// rotation.
+///
+/// ```text
+/// alice removes bob ──write (deadline)──► rotation staged, deadline passes
+///   ──► rotation-failed (timed out); the write is granted the current key
+/// ```
+#[test]
+fn a_rotation_cut_off_by_its_deadline_is_a_timed_out_failure() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        let seen = reports_of(&alice);
+        let address = space_address(&alice, space);
+        alice.client.expire_next_rotation_for_test();
+        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(60);
+        let ready = drive(
+            &server,
+            &[&alice.db],
+            alice
+                .client
+                .prepare_host_write(&alice.db, &address, Some(deadline)),
+        )
+        .unwrap();
+        assert!(
+            ready,
+            "out of time, the write goes on under the current key"
+        );
+        let timed_out = ClientError::RotationTimedOut.to_string();
+        assert!(
+            seen.borrow().iter().any(|report| matches!(
+                report,
+                Report::RotationFailed { space, reason } if *space == address && *reason == timed_out
+            )),
+            "{:?}",
+            seen.borrow()
+        );
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: the queue of member removals this client wrote drops none of
+/// them, however many wait (here one more than the member queues' bound,
+/// lowered to 10 for the test): the first, Bob's, is still served, so the
+/// space is marked and Alice's next write rotates first.
+///
+/// ```text
+/// alice removes bob, then 10 other member rows ──► 11 queued
+/// alice ──write──► bob's removal served: rotate first, then the note
+/// ```
+#[test]
+fn no_member_removal_is_dropped_from_its_queue() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let bound = 10;
+        alice.client.bound_member_queue_for_test(bound);
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        let scope = block_on(alice.db.table_identity("projects"))
+            .unwrap()
+            .unwrap()
+            .0;
+        let elsewhere = uuid::Uuid::new_v4();
+        for _ in 0..bound {
+            let row = block_on(alice.db.insert(
+                MEMBERS,
+                BTreeMap::from([
+                    ("scopeId".to_owned(), Value::Uuid(scope)),
+                    ("identifier".to_owned(), Value::Uuid(elsewhere)),
+                    ("accountId".to_owned(), Value::Uuid(uuid::Uuid::new_v4())),
+                ]),
+                Default::default(),
+            ))
+            .unwrap();
+            block_on(alice.db.delete(MEMBERS, row.row_uuid(), Default::default())).unwrap();
+        }
+        assert_eq!(alice.client.pending_member_removals(), bound + 1);
+
+        write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(
+            !alice
+                .client
+                .needs_rotation(&space_address(&alice, space))
+                .unwrap()
+        );
+    });
+}
+
+/// Contract: a pass after this client's change of a space's members that
+/// stops at its most batches goes on at once only while passes make net
+/// progress. When a server (or read) keeps showing the same members
+/// lacking, the second capped pass finds as many as the first: it counts as
+/// a failed pass, waits 2 s, and no wake is owed now; the passes then give
+/// up after the usual six failures instead of repeating back to back.
+///
+/// ```text
+/// alice adds 3 members; every pass's deliveries are hidden
+///   sync ──► partial, 3 lacking: due at once
+///   sync ──► partial, 3 lacking again: failure 1, retry in 2 s
+///   … 2, 4, 8, 16, 32 s ──► given up
+/// ```
+#[test]
+fn a_capped_pass_with_no_net_progress_backs_off() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+        for seed in 1..=3 {
+            let member = device(&server, account(seed), MemoryStore::new(), 0x10 + seed);
+            member.activate(&server);
+            add_member(&server, &alice, space, &member.id());
+        }
+        alice.client.limit_passes_for_test(1, 1);
+        alice.client.hide_pass_writes_for_test(true);
+
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((0, None)),
+            "the first capped pass goes on at once"
+        );
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait))),
+            "no net progress: a failed pass"
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), Some(wait));
+        for wait in [2, 4, 8, 16, 32] {
+            alice
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(wait));
+            alice.sync_spaces(&server, &mut watch).unwrap();
+        }
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None,
+            "given up after six failures"
+        );
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
     });
 }

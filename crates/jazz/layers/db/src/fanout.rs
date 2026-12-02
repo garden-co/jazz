@@ -1367,13 +1367,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut unreadable = Vec::new();
         let (rows, awaiting) = match (async {
             let mut rows = run?;
-            unreadable = self.open_read(
+            unreadable = Box::pin(self.open_read(
                 prepared,
                 &visible,
                 false,
                 &mut rows,
                 Some(&mut group.missing_read_keys),
-            )?;
+            ))
+            .await?;
             self.nest_relations(prepared, identity, &visible, rows)
                 .await
         })
@@ -2792,13 +2793,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // as a full run's are.
         if self.e2ee_hooks().is_some() {
             let mut missing_read_keys = MissingReadKeys::new();
-            let left_out = match self.open_read(
+            let left_out = match Box::pin(self.open_read(
                 &group.prepared,
                 &read,
                 false,
                 &mut fresh,
                 Some(&mut missing_read_keys),
-            ) {
+            ))
+            .await
+            {
                 Ok(left_out) => left_out,
                 Err(error) => return Some(Err(error)),
             };
@@ -3152,13 +3155,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         group.applied = cut_of(&read);
         let mut rows = self.run(&group.prepared, group.identity, &read).await?;
         let mut missing_read_keys = MissingReadKeys::new();
-        let unreadable = self.open_read(
+        let unreadable = Box::pin(self.open_read(
             &group.prepared,
             &read,
             false,
             &mut rows,
             Some(&mut missing_read_keys),
-        )?;
+        ))
+        .await?;
         let rows = self
             .nest_relations_kept(
                 &group.prepared,
@@ -3299,10 +3303,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 )
             };
             let (from, to) = (rank(before), rank(&out.row));
-            if from == to {
-                continue;
-            }
             for column in &group.key.splices {
+                // An encrypted text column's cells are effective values the
+                // hooks opened: its splices are diffed here, between them,
+                // never between stored ciphertexts (E2EE §5.7).
+                if self.sealed_text_column(&group.prepared.query.table, column) {
+                    if let (Some(old), Some(new)) =
+                        (cell_of(before, column), cell_of(&out.row, column))
+                        && old != new
+                        && let Some(splices) = page_splices(old, new)
+                    {
+                        out.splices.push((column.clone(), splices));
+                    }
+                    continue;
+                }
+                if from == to {
+                    continue;
+                }
                 let part = group
                     .prepared
                     .query
@@ -4443,6 +4460,7 @@ pub(crate) fn view_masks<'t>(
         }),
         cut: view.base_cut.clone(),
         splices: Vec::new(),
+        local_only: read.local_only,
     };
     let mut out: Vec<ViewMask> = Vec::new();
     let tables: Vec<String> = tables.into_iter().cloned().chain(root.clone()).collect();
@@ -5003,8 +5021,14 @@ impl EvidenceWalk<'_> {
                 table_column,
                 id_column,
                 tables,
+                branch_column,
             } => {
-                if !column(table_column, own) || !column(id_column, own) {
+                if !column(table_column, own)
+                    || !column(id_column, own)
+                    || branch_column
+                        .as_deref()
+                        .is_some_and(|branch| !column(branch, own))
+                {
                     return false;
                 }
                 for name in tables {

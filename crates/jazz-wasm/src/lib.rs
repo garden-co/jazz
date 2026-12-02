@@ -2152,6 +2152,8 @@ impl WasmDb {
         let claims = binding_host::claims(identity, json_or_null(claims)?).map_err(host_error)?;
         let link =
             block_on(self.binding()?.accept_subscriber(identity, claims)).map_err(host_error)?;
+        // A tab's database, served in process: it runs this build.
+        link.set_features(jazz::wire::current_wire_features());
         Ok(js_sys::Promise::resolve(&JsValue::from(
             WasmTransport::new(link),
         )))

@@ -11,6 +11,7 @@ members = [
   "crates/jazz-e2ee",
   "crates/jazz-e2ee-client",
   "crates/jazz-text",
+  "crates/jazz-text/conformance",
   "crates/wasm-tracing",
   "crates/jazz-wasm",
   "crates/jazz-native-transport",

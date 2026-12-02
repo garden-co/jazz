@@ -1051,6 +1051,9 @@ pub struct Binding<
     admitted: Rc<RefCell<BTreeMap<String, SelfSignedProof>>>,
     /// Whether the next tick reports the retry store's refusals again.
     requeue: Rc<Cell<bool>>,
+    /// What a read that waits for the server runs through: the encryption
+    /// runtime's, once registered ([`Binding::set_waiting_reader`]).
+    waiting: Rc<RefCell<Option<Rc<dyn crate::db::WaitingReader>>>>,
 }
 
 impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
@@ -1115,7 +1118,27 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             bound: Rc::default(),
             admitted: Rc::default(),
             requeue: Rc::new(Cell::new(true)),
+            waiting: Rc::default(),
         }
+    }
+
+    /// Run the reads that wait for the server (a `Remote` read, a first
+    /// load that waits for it, and such a subscription's opening) through
+    /// `reader`, the encryption runtime's: it establishes what a read left
+    /// out within the read's deadline before the read answers. `None`
+    /// removes it. Every other read is untouched.
+    pub fn set_waiting_reader(&self, reader: Option<Rc<dyn crate::db::WaitingReader>>) {
+        *self.waiting.borrow_mut() = reader;
+    }
+
+    /// The waiting reader for a read with `opts`, and the read's deadline,
+    /// when it waits for the server and one is registered.
+    fn waiting_reader(
+        &self,
+        opts: &ReadOpts,
+    ) -> Option<(Rc<dyn crate::db::WaitingReader>, Option<web_time::Instant>)> {
+        let deadline = opts.waiting_deadline()?;
+        Some((self.waiting.borrow().clone()?, deadline))
     }
 
     /// `future`, parked on this binding's progress, asking for a tick
@@ -1755,19 +1778,56 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         // A Remote read must be covered by the server; its budget runs
         // from its first wait, and restarts as the commits ahead of it
         // settle.
+        // The one more run after a waiting reader's wait has a budget of its
+        // own: the wait between the runs is not a wait for coverage.
         let require_coverage = opts.tier == crate::db::ReadTier::Remote;
-        let budget = CoverageBudget::new(
-            db.clone(),
-            REMOTE_READ_COVERAGE_BUDGET,
-            web_time::Instant::now,
-        );
-        let expired = move || budget.spent();
+        let budget = || {
+            CoverageBudget::new(
+                db.clone(),
+                REMOTE_READ_COVERAGE_BUDGET,
+                web_time::Instant::now,
+            )
+        };
+        let (first, again) = (budget(), budget());
+        let expired = move || first.spent();
+        let expired_again = move || again.spent();
         let hooks = Rc::clone(&self.hooks);
+        // A read that waits for the server runs through the waiting reader
+        // (not one in a transaction, which is strict and answers at once).
+        let waiting = open_tx
+            .is_none()
+            .then(|| self.waiting_reader(&opts))
+            .flatten();
         Ok(Box::pin(self.parked(async move {
             let coverage: Option<&dyn Fn() -> bool> = require_coverage.then_some(&expired);
-            let mut read = std::pin::pin!(
-                db.all_serialized_query_reporting(&query, opts, open_tx, admission, coverage)
-            );
+            let coverage_again: Option<&dyn Fn() -> bool> =
+                require_coverage.then_some(&expired_again);
+            let run = |again: bool| {
+                let mut opts = opts.clone();
+                // Run once more after a wait: a first load waits for the
+                // server only for what is left of its deadline.
+                if again
+                    && let Some((_, Some(deadline))) = &waiting
+                    && let FirstLoad::WaitForRemote { timeout_ms } = &mut opts.first_load
+                {
+                    let left = deadline.saturating_duration_since(web_time::Instant::now());
+                    *timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                }
+                let read = db.all_serialized_query_reporting(
+                    &query,
+                    opts,
+                    open_tx,
+                    admission.clone(),
+                    if again { coverage_again } else { coverage },
+                );
+                Box::pin(read) as futures::future::LocalBoxFuture<'_, _>
+            };
+            let mut read = std::pin::pin!(async {
+                match &waiting {
+                    Some((reader, deadline)) => reader.read(*deadline, &run).await,
+                    None => run(false).await,
+                }
+            });
             // A row whose large values are missing records their chunks for
             // the next send, and a serializable read asks its next remote
             // read from here once the last one is answered; ask for the tick
@@ -1806,6 +1866,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let query: Query = jazz_model::query::decode_client_query_postcard(query)
             .map_err(|error| HostError::Argument(format!("undecodable query: {error}")))?;
         let mut prepared = self.db.prepare_query(&query)?;
+        let waiting = self.waiting_reader(&opts);
         let stream = match author {
             Some(author) => {
                 if explicit {
@@ -1816,6 +1877,12 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             }
             None => block_on(self.db.subscribe(&prepared, opts)),
         }?;
+        // A subscription whose opening waits for the server also waits,
+        // within the same deadline, for what the runtime establishes.
+        let mut stream = stream;
+        if let Some((reader, deadline)) = waiting {
+            stream.hold_opening(reader.hold_opening(deadline));
+        }
         self.hooks.schedule_tick();
         Ok(stream)
     }

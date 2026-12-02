@@ -70,10 +70,18 @@ export class EncryptionError extends Error {
     | "device-account-secret-required"
     | "no-account"
     | "secret-format-mismatch"
+    /** A rotation before a write ran past the write's deadline before it was published. */
+    | "rotation-timed-out"
     | (string & Record<never, never>);
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";
   declare readonly recordIds?: readonly [string, string, string];
+  /**
+   * For `devices.completeRemovals()` ended by a failure after it had tried
+   * some requests: their outcomes, in the order tried (a refusal among them
+   * included). `code` and `message` are the failure's, as without them.
+   */
+  declare readonly outcomes?: readonly RemovalOutcome[];
   constructor(code: string, message: string) {
     super(message);
     this.name = "EncryptionError";
@@ -122,7 +130,22 @@ export type EncryptionReport =
    * per failed attempt; the next write tries again.
    */
   | { type: "rotation-failed"; space: ReportSpace; reason: string }
-  /** A background pass could not deliver keys to members of the space. */
+  /**
+   * Jazz skipped `account`, a member of `space`, when delivering the space's
+   * key, for `reason`: its published sealing key can never be sealed to, or
+   * this client's sealer does not support it; its account history needs a
+   * capability this client lacks; or its account history contradicts
+   * itself. The other members are served; this one gets the key from a later
+   * delivery once that changes (its account publishes a usable key, or this
+   * client is updated), or from a member whose client can deliver to it.
+   * Told once per space, account and reason.
+   */
+  | { type: "undeliverable-member"; space: ReportSpace; account: string; reason: string }
+  /**
+   * A pass could not deliver keys to members of the space: one the runtime
+   * runs itself, or {@link Keys.deliver}. `reason` is `"<code>: <message>"`.
+   * Told at most once per space in a round of the runtime's passes.
+   */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
    * Reports Jazz kept for the app while nothing took them, past its limit:
@@ -193,6 +216,10 @@ function failure(error: unknown, operation?: string): EncryptionError {
   if (operation === "resetAccount" && code === "publication") {
     const { code, message, stage, outcome, recordIds } = JSON.parse(detail!);
     return Object.assign(new EncryptionError(code, message), { stage, outcome, recordIds });
+  }
+  if (operation === "completeRemovals" && code === "removals") {
+    const { error, outcomes } = JSON.parse(detail!);
+    return Object.assign(failure(error, operation), { outcomes });
   }
   // For a protocol refusal, the runtime gives its reason in the code.
   return new EncryptionError(code!, detail === "E2EE operation refused" ? message : detail!);
@@ -678,7 +705,11 @@ export class Devices {
     await this.call("requestRemoval");
   }
 
-  /** Completes pending removal requests. */
+  /**
+   * Completes pending removal requests, one outcome per request tried. A
+   * failure of the account rejects; one that came after some requests were
+   * tried carries their outcomes in `EncryptionError.outcomes`.
+   */
   completeRemovals(): Promise<RemovalOutcome[]> {
     return this.call("completeRemovals");
   }
@@ -913,6 +944,16 @@ export class MemberWrite implements PromiseLike<MemberRow> {
   }
 }
 
+/** What an explicit delivery pass did (see {@link Keys.deliver}). */
+export type DeliveryOutcome = {
+  /** Deliveries written. */
+  delivered: number;
+  /** Spaces whose pass failed. */
+  failed: number;
+  /** Each failed space, with why its pass failed: `"<code>: <message>"`. */
+  failures: Array<{ space: { scopeId: string; id: string }; reason: string }>;
+};
+
 export class Keys {
   constructor(private readonly call: Call) {}
 
@@ -921,8 +962,15 @@ export class Keys {
    * new members, newly approved devices and rotated spaces get their keys.
    * It also runs by itself at start, on reconnect and when a member
    * changes in a space in use.
+   *
+   * Answers how many deliveries it wrote and, for each space whose pass
+   * failed, the space and the reason, `"<code>: <message>"` (for example
+   * `"database: …"`). Each failure is also reported as `delivery-failed`
+   * with the same reason, unless that space's failure was already reported
+   * in this round of the runtime's passes. A failed pass is tried again at
+   * the runtime's next moments.
    */
-  deliver(): Promise<{ delivered: number; failed: number }> {
+  deliver(): Promise<DeliveryOutcome> {
     return this.call("keysDeliver");
   }
 

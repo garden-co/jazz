@@ -550,6 +550,14 @@ pub fn test_wire_frame_corpus_features() -> String {
     jazz::wire::current_wire_features().to_string()
 }
 
+/// Test-only: whether this build takes encrypted text columns (the
+/// `e2ee-text-merge` gate), so the TypeScript tests know which of `main`'s
+/// refusal or the accepted column to expect.
+#[napi(js_name = "__testE2eeTextMerge", skip_typescript)]
+pub fn test_e2ee_text_merge() -> bool {
+    cfg!(feature = "e2ee-text-merge")
+}
+
 /// One row of the Inspector's `explain`: whether each read-policy clause holds.
 #[napi(object)]
 pub struct ExplainedReadRow {
@@ -2231,14 +2239,19 @@ impl NapiDb {
             let inner = owner.inner.borrow();
             let inner = inner.as_ref().expect("just opened");
             let host = Rc::downgrade(&inner.host);
-            *inner.host.encryption.borrow_mut() = Some(runtime.builder.attach(
+            let encryption = runtime.builder.attach(
                 Rc::clone(&inner.binding.db),
                 Box::new(move || {
                     if let Some(host) = host.upgrade() {
                         host.request_tick();
                     }
                 }),
-            ));
+            );
+            // Reads that wait for the server acquire the keys they lack.
+            inner
+                .binding
+                .set_waiting_reader(Some(encryption.waiting_reader()));
+            *inner.host.encryption.borrow_mut() = Some(encryption);
         }
         Ok(owner)
     }

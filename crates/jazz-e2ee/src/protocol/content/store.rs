@@ -16,8 +16,20 @@
 //! load skipped as unsupported (one only a newer client can open may be
 //! such a key), and a later record of the same epoch never lifts a
 //! refusal. A rewrite drops a record that failed any other check.
+//!
+//! A document leaves out the record of a key that the load derives again
+//! from the records it keeps: walking down from the deepest key, each
+//! version's `history` link opens the key it names, which must pass its
+//! version's marker. A key is left out only when that walk reproduces it
+//! exactly and its mark is `published`, so a version no link reaches (one
+//! skipped by a recovery rotation), the keys below a link that does not
+//! open, and unpublished or refused keys keep their records. On load, a
+//! stored record wins over a derived key, and a link that does not open, or
+//! is of a mechanism this reader does not route, ends that walk only: it is
+//! never a rejection. A runtime that does not derive loads the records that
+//! are present and regains the rest at its next acquisition.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -32,7 +44,7 @@ use crate::registry::Registry;
 use super::super::account::build::LocalDevice;
 use super::super::domain::{AccountDomain, AppDomain};
 use super::super::error::{ProtocolError, ProtocolResult};
-use super::super::space::keys::{Outcome, marker};
+use super::super::space::keys::{Outcome, marker, space_candidate};
 use super::super::{key_crypto, signing};
 use super::held::{HeldEntry, HeldSpace, KeyMark};
 pub use super::stored::{
@@ -238,8 +250,10 @@ impl StoreOwner<'_> {
     }
 
     /// The whole document of `space`: its lineage, the records of
-    /// `carried`, unchanged, and one record per held key. Storing a key
-    /// rewrites only its root's document (§6.1). `carried` are the records
+    /// `carried`, unchanged, and one record per held key that the load
+    /// does not derive again from the others (see the module
+    /// documentation). Storing a key rewrites only its root's document
+    /// (§6.1). `carried` are the records
     /// the last load of this document skipped as unsupported
     /// ([`Loaded::unsupported`]), so that a key this device cannot open is
     /// not lost; it is empty only for a new document: passing `&[]` when
@@ -283,15 +297,29 @@ impl StoreOwner<'_> {
             ));
         }
         let lineage = self.seal_lineage(space)?;
+        let left_out = self.derived_on_load(space, carried)?;
+        let stored = || {
+            space
+                .keys
+                .iter()
+                .filter(|(depth, _)| !left_out.contains(depth))
+        };
+        let prefixes = prefix_hashes(
+            &space.root,
+            &space.successors,
+            stored()
+                .map(|(&depth, _)| depth)
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )?;
+        let binding = lineage.binding.clone();
         // Carried records first: a reader that opens both lets this
         // device's own record of an epoch replace one carried, unless the
         // carried one is `refused`.
-        let prefixes = prefix_hashes(&space.root, &space.successors, space.keys.keys().copied())?;
-        let binding = lineage.binding.clone();
-        let mut keys = Vec::with_capacity(carried.len() + space.keys.len());
+        let mut keys = Vec::with_capacity(carried.len() + space.keys.len() - left_out.len());
         keys.extend_from_slice(carried);
         let mut sealed = SealedKeys::default();
-        for ((&depth, entry), prefix) in space.keys.iter().zip(prefixes) {
+        for ((&depth, entry), prefix) in stored().zip(prefixes) {
             let reused = previous.records.get(&depth).filter(|(held, record)| {
                 held.mark == entry.mark
                     && bool::from(held.key.ct_eq(&*entry.key))
@@ -320,6 +348,111 @@ impl StoreOwner<'_> {
             },
             sealed,
         ))
+    }
+
+    /// The held depths whose records a document of `space` leaves out: the
+    /// load ([`Self::derive_held_keys`]) derives each of them again, as the
+    /// same key and as `published`, from the records kept. This runs the
+    /// load's walk, deepest first: at each depth the load holds the stored
+    /// key if this owner's load holds its record, else the key derived
+    /// from above, and the walk continues from it. A depth with a carried
+    /// record keeps its own.
+    fn derived_on_load(
+        &self,
+        space: &HeldSpace,
+        carried: &[HeldKeyRecord],
+    ) -> ProtocolResult<BTreeSet<usize>> {
+        let mut left_out = BTreeSet::new();
+        if !derives_held_keys() {
+            return Ok(left_out);
+        }
+        let Some(&deepest) = space.keys.keys().next_back() else {
+            return Ok(left_out);
+        };
+        let carried: BTreeSet<u64> = carried.iter().map(|record| record.depth).collect();
+        // What the load holds at each depth once the walk reaches it.
+        let mut loaded: BTreeMap<usize, Zeroizing<[u8; 32]>> = BTreeMap::new();
+        let mut depths = EpochDepths::default();
+        for depth in (0..=deepest).rev() {
+            if let Some(entry) = space.keys.get(&depth) {
+                let reproduced = loaded
+                    .get(&depth)
+                    .is_some_and(|derived| bool::from(derived.ct_eq(&*entry.key)));
+                if reproduced
+                    && entry.mark == KeyMark::Published
+                    && !carried.contains(&(depth as u64))
+                {
+                    left_out.insert(depth);
+                } else if self.record_loads(space, depth, &entry.key)? {
+                    loaded.insert(depth, entry.key.clone());
+                }
+            }
+            let Some(key) = loaded.get(&depth) else {
+                continue;
+            };
+            if let Some((target, derived)) =
+                derive_below(self.registry, space, &mut depths, depth, key)?
+                && !loaded.contains_key(&target)
+            {
+                loaded.insert(target, derived);
+            }
+        }
+        Ok(left_out)
+    }
+
+    /// Whether this owner's load holds the record it seals of `key` at
+    /// `depth`: the record opens with the device's own sealing key, so the
+    /// load holds it exactly when the key passes its version's marker under
+    /// this owner's mechanisms. A record whose marker this owner does not
+    /// route is kept but not held, so the walk does not continue from it.
+    fn record_loads(
+        &self,
+        space: &HeldSpace,
+        depth: usize,
+        key: &[u8; 32],
+    ) -> ProtocolResult<bool> {
+        let version = depth.checked_sub(1).map(|at| &space.successors[at]);
+        Ok(matches!(
+            marker(
+                self.registry,
+                key,
+                &space.application,
+                &space.scope,
+                &space.root,
+                version,
+            )?,
+            Outcome::Ok(())
+        ))
+    }
+
+    /// Derives, deepest first, the key each held key's `history` link
+    /// opens, and holds it as `published` where no key is held yet (§3.3):
+    /// a stored record wins over a derived key. A link that does not open,
+    /// or is of a mechanism this reader does not route, ends that walk
+    /// only.
+    fn derive_held_keys(&self, space: &mut HeldSpace) -> ProtocolResult<()> {
+        if !derives_held_keys() {
+            return Ok(());
+        }
+        let mut depths = EpochDepths::default();
+        for depth in (1..=space.successors.len()).rev() {
+            let Some(entry) = space.keys.get(&depth) else {
+                continue;
+            };
+            if let Some((target, key)) =
+                derive_below(self.registry, space, &mut depths, depth, &entry.key)?
+                && !space.keys.contains_key(&target)
+            {
+                space.keep_entry(
+                    target,
+                    HeldEntry {
+                        key,
+                        mark: KeyMark::Published,
+                    },
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Encodes the held space for the private store, authenticating the
@@ -467,6 +600,8 @@ impl StoreOwner<'_> {
         if space.epoch_at(depth) != Some(record.epoch_id.as_str()) {
             return Ok(Err(Rejection::Epoch));
         }
+        #[cfg(test)]
+        KEY_ENVELOPES_OPENED.set(KEY_ENVELOPES_OPENED.get() + 1);
         let key = match self.registry.open_sealed(
             core::slice::from_ref(&self.device.sealing),
             &record.body_bytes()?,
@@ -631,6 +766,7 @@ impl StoreOwner<'_> {
                 }
             }
         }
+        self.derive_held_keys(&mut space)?;
         Ok(Loaded {
             revision: document.revision,
             space: Some(space),
@@ -656,6 +792,116 @@ impl StoreOwner<'_> {
     }
 }
 
+/// The depth whose key the `history` link of the version at `depth` wraps:
+/// its predecessor's, except after a recovery rotation (§3.5). `None` for
+/// the root, and for a link that names no earlier version of the lineage.
+fn history_target(space: &HeldSpace, depths: &mut EpochDepths, depth: usize) -> Option<usize> {
+    let successor = space.successors.get(depth.checked_sub(1)?)?;
+    let epoch = successor.history_epoch_id.as_str();
+    if space.epoch_at(depth - 1) == Some(epoch) {
+        return Some(depth - 1);
+    }
+    depths
+        .depth_of(space, epoch)
+        .filter(|&target| target < depth)
+}
+
+/// The depth of each epoch of one walk's lineage, indexed on the first
+/// link that skips a version, so that a walk over many recovery rotations
+/// looks each one up once instead of scanning the lineage. The lineage
+/// must not change during the walk. Where an epoch repeats, its shallowest
+/// depth, as [`HeldSpace::depth_of`] gives.
+#[derive(Default)]
+struct EpochDepths(Option<HashMap<String, usize>>);
+
+impl EpochDepths {
+    fn depth_of(&mut self, space: &HeldSpace, epoch: &str) -> Option<usize> {
+        self.0
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                EPOCHS_VISITED.set(EPOCHS_VISITED.get() + space.successors.len() + 1);
+                (0..=space.successors.len())
+                    .rev()
+                    .filter_map(|depth| Some((space.epoch_at(depth)?.to_owned(), depth)))
+                    .collect()
+            })
+            .get(epoch)
+            .copied()
+    }
+}
+
+/// Opens the `history` link of the version at `depth` with `key`, that
+/// version's key, and checks the opened key against the marker of the
+/// version the link names: the step of the walk that saving and loading a
+/// document share. `None` when there is no link, or the link or the marker
+/// does not open or is of a mechanism this reader does not route. A
+/// provider failure fails.
+fn derive_below(
+    registry: &Registry,
+    space: &HeldSpace,
+    depths: &mut EpochDepths,
+    depth: usize,
+    key: &[u8; 32],
+) -> ProtocolResult<Option<(usize, Zeroizing<[u8; 32]>)>> {
+    let Some(target) = history_target(space, depths, depth) else {
+        return Ok(None);
+    };
+    let successor = &space.successors[depth - 1];
+    let context = successor.history_context(&space.application, &space.scope)?;
+    let Outcome::Ok(opened) = space_candidate(key_crypto::unwrap(
+        registry,
+        key,
+        &context,
+        &successor.history,
+    ))?
+    else {
+        return Ok(None);
+    };
+    let version = target.checked_sub(1).map(|at| &space.successors[at]);
+    Ok(
+        match marker(
+            registry,
+            &opened,
+            &space.application,
+            &space.scope,
+            &space.root,
+            version,
+        )? {
+            Outcome::Ok(()) => Some((target, opened)),
+            Outcome::Invalid | Outcome::Unsupported => None,
+        },
+    )
+}
+
+/// Whether documents leave out the records of keys the load derives, and
+/// the load derives them. Tests turn it off to act as a runtime that
+/// predates derivation: it writes one record per held key and loads only
+/// the records present.
+#[cfg(not(any(test, feature = "conformance")))]
+fn derives_held_keys() -> bool {
+    true
+}
+
+#[cfg(any(test, feature = "conformance"))]
+fn derives_held_keys() -> bool {
+    DERIVES_HELD_KEYS.get()
+}
+
+/// For tests only: makes every [`StoreOwner`] on this thread act as a
+/// runtime that predates derived held keys (`false`), writing one record
+/// per held key and loading only the records present, or as this one
+/// (`true`, the default).
+#[doc(hidden)]
+#[cfg(any(test, feature = "conformance"))]
+pub fn set_derives_held_keys(derives: bool) {
+    DERIVES_HELD_KEYS.set(derives);
+}
+
+#[cfg(any(test, feature = "conformance"))]
+std::thread_local! {
+    static DERIVES_HELD_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 pub(super) fn verify_stored_signature(
     registry: &Registry,
     key: &PublicKey,
@@ -677,6 +923,9 @@ std::thread_local! {
     static BINDINGS_DERIVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_RECORDS_VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEY_RECORDS_SEALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEY_ENVELOPES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Lineage epochs compared or indexed to find a version's depth.
+    pub(super) static EPOCHS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -684,8 +933,12 @@ mod tests {
     use super::super::stored::PREFIX_ROWS_ENCODED;
     use super::*;
     use crate::agility::MechanismConfig;
+    use crate::agility::{KeyWrapper, MechanismImpl};
     use crate::conformance::FixedRandom;
+    use crate::envelope::Mechanism;
+    use crate::mechanisms::key_envelope;
     use crate::protocol::records::space::{SpaceRoot, SpaceSuccessor};
+    use std::sync::Arc;
 
     const ALICE: &str = "a11ce000-0000-5000-8000-00000000a11c";
 
@@ -724,8 +977,15 @@ mod tests {
         }
 
         /// Alice's space rotated `rotations` times, holding every key
-        /// (the key at depth `d` is `[d; 32]`).
+        /// (the key at depth `d` is `[d; 32]`). No `history` link opens.
         fn space(&self, rotations: usize, rng: &mut dyn RandomSource) -> HeldSpace {
+            self.chain(&vec![Link::Broken; rotations], rng)
+        }
+
+        /// Alice's space rotated once per entry of `links`, each
+        /// successor's `history` written as its entry says, holding every
+        /// key (the key at depth `d` is `[d; 32]`).
+        fn chain(&self, links: &[Link], rng: &mut dyn RandomSource) -> HeldSpace {
             let suite = self.registry.select(&MechanismConfig::default()).unwrap();
             let mechanism = suite.key_wrap.mechanism();
             let application = self.domain.account(ALICE).unwrap();
@@ -767,14 +1027,18 @@ mod tests {
                 )]),
                 verified_through: None,
             };
-            for depth in 1..=rotations {
+            for (depth, &link) in (1..).zip(links) {
                 let predecessor = space.epoch_at(depth - 1).unwrap().to_owned();
+                let target = match link {
+                    Link::Recovery(target) => target,
+                    _ => depth - 1,
+                };
                 let mut successor = SpaceSuccessor {
                     id: test_id(100 + depth),
                     scope_id: space.root.scope_id.clone(),
                     identifier: space.root.identifier.clone(),
-                    predecessor: predecessor.clone(),
-                    history_epoch_id: predecessor,
+                    predecessor,
+                    history_epoch_id: space.epoch_at(target).unwrap().to_owned(),
                     epoch_id: test_id(1000 + depth),
                     author_account_id: ALICE.into(),
                     author_device_id: self.device.id.clone(),
@@ -790,6 +1054,17 @@ mod tests {
                     .unwrap();
                 successor.verification =
                     suite.key_wrap.wrap(&key, &context, &[0; 32], rng).unwrap();
+                let context = successor
+                    .history_context(&space.application, &space.scope)
+                    .unwrap();
+                let wrapper: &dyn KeyWrapper = match link {
+                    Link::Broken => &Broken,
+                    Link::Unrouted => &key_envelope::Sibling(UNROUTED),
+                    Link::Predecessor | Link::Recovery(_) => suite.key_wrap,
+                };
+                successor.history = wrapper
+                    .wrap(&key, &context, &[target as u8; 32], rng)
+                    .unwrap();
                 space.successors.push(successor);
                 space.keep_entry(
                     depth,
@@ -800,6 +1075,57 @@ mod tests {
                 );
             }
             space
+        }
+    }
+
+    /// How a successor's `history` link is written.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Link {
+        /// Wraps the predecessor's key.
+        Predecessor,
+        /// Wraps the key of this earlier depth: a recovery rotation (§3.5)
+        /// that skips the versions between.
+        Recovery(usize),
+        /// Does not open.
+        Broken,
+        /// Wraps the predecessor's key under [`UNROUTED`], a mechanism only
+        /// [`wide_registry`] routes.
+        Unrouted,
+    }
+
+    const UNROUTED: Mechanism<'static> = Mechanism::new("com.example.wrap", 1);
+
+    /// The built-in mechanisms and a key wrapper of [`UNROUTED`].
+    fn wide_registry() -> Registry {
+        let mut registry = Registry::builtin();
+        registry
+            .register_key_wrapper(Arc::new(key_envelope::Sibling(UNROUTED)))
+            .unwrap();
+        registry
+    }
+
+    /// Writes a `history` link that is not an envelope.
+    struct Broken;
+
+    impl MechanismImpl for Broken {
+        fn mechanism(&self) -> Mechanism<'static> {
+            UNROUTED
+        }
+    }
+
+    impl KeyWrapper for Broken {
+        fn wrap(
+            &self,
+            _: &[u8; 32],
+            _: &[u8],
+            _: &[u8; 32],
+            _: &mut dyn RandomSource,
+        ) -> crate::Result<Vec<u8>> {
+            Ok(vec![1])
+        }
+
+        fn unwrap(&self, _: &[u8; 32], _: &[u8], _: &[u8]) -> crate::Result<Zeroizing<[u8; 32]>> {
+            Err(Error::InvalidCiphertext)
         }
     }
 
@@ -1173,5 +1499,554 @@ mod tests {
         assert!(reopened.rejected.is_empty());
         assert_eq!(reopened.revision, 4);
         assert_eq!(reopened.space.unwrap().held().count(), 2);
+    }
+
+    /// Each held key with its depth and mark.
+    fn held_keys(space: &HeldSpace) -> Vec<(usize, [u8; 32], KeyMark)> {
+        space
+            .keys
+            .iter()
+            .map(|(&depth, entry)| (depth, *entry.key, entry.mark.clone()))
+            .collect()
+    }
+
+    /// The depths of the key records a stored document holds.
+    fn stored_depths(bytes: &[u8]) -> Vec<u64> {
+        decode_document(bytes)
+            .unwrap()
+            .keys
+            .iter()
+            .map(|record| record.as_ref().unwrap().depth)
+            .collect()
+    }
+
+    /// Reopens `bytes`, checks that nothing is rejected, and returns the
+    /// keys held and the document to reopen next (the marked one, if the
+    /// reopen marked it).
+    fn reopen(owner: &StoreOwner<'_>, bytes: &[u8]) -> (HeldSpace, Vec<u8>) {
+        let loaded = owner.load_stored_document(bytes).unwrap().unwrap();
+        assert_eq!(loaded.rejected, []);
+        let next = loaded.updated_document.unwrap_or_else(|| bytes.to_vec());
+        (loaded.space.unwrap(), next)
+    }
+
+    /// Saving and then loading a document gives back the same keys and
+    /// marks. The generated chains mix ordinary links, recovery rotations,
+    /// links that do not open and links of a second mechanism. Each holds
+    /// what acquisitions of some of its versions would: a delivered key and
+    /// every key its links open. The root may be unpublished or refused.
+    #[test]
+    fn generated_chains_reload_the_same_keys_and_marks() {
+        let mut rng = cycling_random();
+        let mut alice = Alice::new(&mut rng);
+        alice.registry = wide_registry();
+        let owner = alice.owner();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let (mut kept, mut left_out) = (0, 0);
+        for _ in 0..150 {
+            let rotations = next(9);
+            let links: Vec<Link> = (1..=rotations)
+                .map(|depth| match next(8) {
+                    0 => Link::Broken,
+                    1 => Link::Unrouted,
+                    2 if depth >= 2 => Link::Recovery(next(depth - 1)),
+                    _ => Link::Predecessor,
+                })
+                .collect();
+            let full = alice.chain(&links, &mut rng);
+            let mut held = BTreeSet::new();
+            for delivered in 0..=rotations {
+                if next(3) != 0 {
+                    continue;
+                }
+                let mut at = delivered;
+                while held.insert(at) && at > 0 {
+                    match links[at - 1] {
+                        Link::Broken => break,
+                        Link::Recovery(target) => at = target,
+                        Link::Predecessor | Link::Unrouted => at -= 1,
+                    }
+                }
+            }
+            let Some(&deepest) = held.last() else {
+                continue;
+            };
+            let mut space = truncated(&full, deepest);
+            space.keys.retain(|depth, _| held.contains(depth));
+            if let Some(root) = space.keys.get_mut(&0) {
+                root.mark = match next(4) {
+                    0 => KeyMark::Unpublished {
+                        transaction: "alice's creation".into(),
+                    },
+                    1 => KeyMark::Refused,
+                    _ => KeyMark::Published,
+                };
+            }
+            let expected = held_keys(&space);
+            let bytes = owner
+                .seal_stored_document(&space, &[], 0, &mut rng)
+                .unwrap();
+            let records = stored_depths(&bytes).len();
+            kept += records;
+            left_out += expected.len() - records;
+            let (reopened, marked) = reopen(&owner, &bytes);
+            assert_eq!(held_keys(&reopened), expected, "{links:?} holding {held:?}");
+            let (reopened, _) = reopen(&owner, &marked);
+            assert_eq!(held_keys(&reopened), expected, "{links:?} holding {held:?}");
+            let again = owner
+                .seal_stored_document(&reopened, &[], 0, &mut rng)
+                .unwrap();
+            assert_eq!(stored_depths(&again).len(), records);
+            let (reopened, _) = reopen(&owner, &again);
+            assert_eq!(held_keys(&reopened), expected, "{links:?} holding {held:?}");
+        }
+        assert!(
+            kept > 0 && left_out > kept,
+            "kept {kept}, left out {left_out}"
+        );
+    }
+
+    /// A record is left out only when the load's walk reproduces that
+    /// exact key as published. Alice's chain has a link at 3 that does not
+    /// open, and a recovery rotation at 5 that skips version 4; her root is
+    /// still unpublished. The document keeps the records of 6 (the
+    /// deepest), 4 (no link reaches it), 2 (below the link that does not
+    /// open) and 0 (unpublished); after a reopen every key is held again.
+    /// A held key that its link does not reproduce keeps its record.
+    #[test]
+    fn a_record_is_left_out_only_when_the_walk_reproduces_its_key() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let mut space = alice.chain(
+            &[
+                Link::Predecessor,
+                Link::Predecessor,
+                Link::Broken,
+                Link::Predecessor,
+                Link::Recovery(3),
+                Link::Predecessor,
+            ],
+            &mut rng,
+        );
+        space.keys.get_mut(&0).unwrap().mark = KeyMark::Unpublished {
+            transaction: "alice's creation".into(),
+        };
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [0, 2, 4, 6]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+
+        space.keys.get_mut(&1).unwrap().key = Zeroizing::new([0xff; 32]);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [0, 1, 2, 4, 6]);
+    }
+
+    /// A link of a mechanism the reader does not route ends that walk
+    /// only, and is not a rejection. Alice's device saved her space under
+    /// a registry that routes every link: one record. A runtime without the
+    /// second mechanism loads it, rejects nothing and holds the keys down
+    /// to that link; its own save of every key keeps the records below the
+    /// link. With the mechanism back, every key returns from either
+    /// document.
+    #[test]
+    fn an_unrouted_link_ends_only_its_walk() {
+        let mut rng = cycling_random();
+        let mut alice = Alice::new(&mut rng);
+        alice.registry = wide_registry();
+        let wide = alice.owner();
+        let builtin = Registry::builtin();
+        let narrow = StoreOwner {
+            registry: &builtin,
+            ..wide
+        };
+        let space = alice.chain(
+            &[
+                Link::Predecessor,
+                Link::Predecessor,
+                Link::Unrouted,
+                Link::Predecessor,
+                Link::Predecessor,
+            ],
+            &mut rng,
+        );
+        let bytes = wide.seal_stored_document(&space, &[], 0, &mut rng).unwrap();
+        assert_eq!(stored_depths(&bytes), [5]);
+        let (partial, _) = reopen(&narrow, &bytes);
+        assert_eq!(partial.keys.keys().copied().collect::<Vec<_>>(), [3, 4, 5]);
+        let (reopened, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+
+        let bytes = narrow
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [2, 5]);
+        for owner in [&narrow, &wide] {
+            let (reopened, _) = reopen(owner, &bytes);
+            assert_eq!(held_keys(&reopened), held_keys(&space));
+        }
+    }
+
+    /// A record is left out only when the saving owner's own load holds
+    /// the key it is derived from. Version 1's marker is of a mechanism
+    /// only the wide registry routes; its `history` link, to the root, is
+    /// built in. Alice's space was loaded wide and holds both keys. A save
+    /// by a runtime without that mechanism keeps the root's record: the
+    /// load skips record 1 as unsupported and still holds the root, as the
+    /// full document gave it. With the mechanism back, both keys return.
+    #[test]
+    fn a_record_is_kept_when_its_deriving_record_does_not_load() {
+        let mut rng = cycling_random();
+        let mut alice = Alice::new(&mut rng);
+        alice.registry = wide_registry();
+        let wide = alice.owner();
+        let builtin = Registry::builtin();
+        let narrow = StoreOwner {
+            registry: &builtin,
+            ..wide
+        };
+        let mut space = alice.chain(&[Link::Predecessor], &mut rng);
+        let context = space.successors[0]
+            .marker_context(&space.application, &space.scope)
+            .unwrap();
+        space.successors[0].verification = key_envelope::Sibling(UNROUTED)
+            .wrap(&[1; 32], &context, &[0; 32], &mut rng)
+            .unwrap();
+        let bytes = wide.seal_stored_document(&space, &[], 0, &mut rng).unwrap();
+        let (wide_loaded, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&wide_loaded), held_keys(&space));
+
+        let bytes = narrow
+            .seal_stored_document(&wide_loaded, &[], 0, &mut rng)
+            .unwrap();
+        let loaded = narrow.load_stored_document(&bytes).unwrap().unwrap();
+        assert_eq!(
+            loaded
+                .rejected
+                .iter()
+                .map(|rejected| rejected.reason)
+                .collect::<Vec<_>>(),
+            [Rejection::Unsupported]
+        );
+        assert_eq!(loaded.unsupported.len(), 1);
+        let narrow_loaded = loaded.space.unwrap();
+        assert_eq!(held_keys(&narrow_loaded), held_keys(&truncated(&space, 0)));
+        assert_eq!(stored_depths(&bytes), [0, 1]);
+        let (reopened, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+    }
+
+    /// Rewrites the `history` link of the version at `depth` of `space` to
+    /// name `target`'s epoch and wrap `wrapped` under that version's key
+    /// (`[depth; 32]`, as [`Alice::chain`] writes it), with the built-in
+    /// key wrapper.
+    fn relink(
+        alice: &Alice,
+        space: &mut HeldSpace,
+        depth: usize,
+        target: usize,
+        wrapped: [u8; 32],
+        rng: &mut dyn RandomSource,
+    ) {
+        let suite = alice.registry.select(&MechanismConfig::default()).unwrap();
+        let epoch = space.epoch_at(target).unwrap().to_owned();
+        let successor = &mut space.successors[depth - 1];
+        successor.history_epoch_id = epoch;
+        let context = successor
+            .history_context(&space.application, &space.scope)
+            .unwrap();
+        successor.history = suite
+            .key_wrap
+            .wrap(&[depth as u8; 32], &context, &wrapped, rng)
+            .unwrap();
+    }
+
+    /// A derived key must pass its version's marker. Version 2's `history`
+    /// link opens, but to a key that is not version 1's. Alice holds key 2
+    /// only: after a reopen she holds key 2 and nothing below it.
+    #[test]
+    fn a_link_that_opens_to_a_wrong_key_derives_nothing() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let mut space = alice.chain(&[Link::Predecessor, Link::Predecessor], &mut rng);
+        relink(&alice, &mut space, 2, 1, [0xee; 32], &mut rng);
+        space.keys.retain(|&depth, _| depth == 2);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [2]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+    }
+
+    /// A derived key whose version's marker is of a mechanism the reader
+    /// does not route ends that walk, and is not a rejection. Version 1's
+    /// marker is of a mechanism only the wide registry routes; Alice holds
+    /// key 2 only. A runtime without it holds key 2 alone; with it, every
+    /// key returns.
+    #[test]
+    fn an_unrouted_marker_on_a_derived_key_ends_its_walk() {
+        let mut rng = cycling_random();
+        let mut alice = Alice::new(&mut rng);
+        alice.registry = wide_registry();
+        let wide = alice.owner();
+        let builtin = Registry::builtin();
+        let narrow = StoreOwner {
+            registry: &builtin,
+            ..wide
+        };
+        let mut full = alice.chain(&[Link::Predecessor, Link::Predecessor], &mut rng);
+        let context = full.successors[0]
+            .marker_context(&full.application, &full.scope)
+            .unwrap();
+        full.successors[0].verification = key_envelope::Sibling(UNROUTED)
+            .wrap(&[1; 32], &context, &[0; 32], &mut rng)
+            .unwrap();
+        let mut space = full.clone();
+        space.keys.retain(|&depth, _| depth == 2);
+        let bytes = wide.seal_stored_document(&space, &[], 0, &mut rng).unwrap();
+        let (partial, _) = reopen(&narrow, &bytes);
+        assert_eq!(held_keys(&partial), held_keys(&space));
+        let (reopened, _) = reopen(&wide, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&full));
+    }
+
+    /// A `history` link derives only an earlier version's key. Version 2's
+    /// link names version 3 and wraps its key; version 4's link does not
+    /// open. Alice holds keys 2 and 4: after a reopen she holds those two
+    /// only, never key 3.
+    #[test]
+    fn a_link_to_a_later_version_derives_nothing() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let mut space = alice.chain(
+            &[
+                Link::Predecessor,
+                Link::Predecessor,
+                Link::Predecessor,
+                Link::Broken,
+            ],
+            &mut rng,
+        );
+        relink(&alice, &mut space, 2, 3, [3; 32], &mut rng);
+        space.keys.retain(|&depth, _| depth == 2 || depth == 4);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [2, 4]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(
+            reopened.keys.keys().copied().collect::<Vec<_>>(),
+            [2, 4],
+            "a link names version 3 from version 2"
+        );
+    }
+
+    /// A depth with a carried record keeps this device's own record, so
+    /// that a reader that opens both holds this device's key and mark, not
+    /// the carried one's. Alice's root, unpublished in a carried record,
+    /// is now published and derived from key 1: the document keeps her
+    /// record of it, and a reopen holds it as published.
+    #[test]
+    fn a_carried_depth_keeps_its_own_record() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let space = alice.chain(&[Link::Predecessor], &mut rng);
+        let mut unpublished = truncated(&space, 0);
+        unpublished.keys.get_mut(&0).unwrap().mark = KeyMark::Unpublished {
+            transaction: "alice's creation".into(),
+        };
+        let carried = owner.seal_key(&unpublished, 0, &mut rng).unwrap();
+        let bytes = owner
+            .seal_stored_document(&space, &[carried], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&bytes), [0, 0, 1]);
+        let (reopened, _) = reopen(&owner, &bytes);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+    }
+
+    /// Saving and reopening look up the version each recovery rotation's
+    /// link names once, not by scanning the lineage per link. Every
+    /// rotation of Alice's space after the first is a recovery rotation
+    /// that skips one version: the save and each reopen visit each epoch of
+    /// the lineage at most once, and every key returns.
+    #[test]
+    fn many_recovery_rotations_look_up_each_epoch_once() {
+        const ROTATIONS: usize = 300;
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let links: Vec<Link> = (1..=ROTATIONS)
+            .map(|depth| match depth {
+                1 => Link::Predecessor,
+                _ => Link::Recovery(depth - 2),
+            })
+            .collect();
+        let space = alice.chain(&links, &mut rng);
+        EPOCHS_VISITED.set(0);
+        let bytes = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert!(
+            EPOCHS_VISITED.get() <= ROTATIONS + 1,
+            "save visited {} epochs",
+            EPOCHS_VISITED.get()
+        );
+        assert_eq!(
+            stored_depths(&bytes),
+            [ROTATIONS as u64 - 1, ROTATIONS as u64]
+        );
+        let mut next = bytes;
+        for _ in 0..2 {
+            EPOCHS_VISITED.set(0);
+            let (reopened, marked) = reopen(&owner, &next);
+            assert!(
+                EPOCHS_VISITED.get() <= ROTATIONS + 1,
+                "reopen visited {} epochs",
+                EPOCHS_VISITED.get()
+            );
+            assert_eq!(held_keys(&reopened), held_keys(&space));
+            next = marked;
+        }
+    }
+
+    /// Saving and reopening no longer cost one record per version: Alice's
+    /// space rotated 10 or 100 times seals one record and opens one
+    /// envelope on each reopen, and her next rotation seals only the new
+    /// key.
+    #[test]
+    fn a_rotated_space_seals_and_opens_one_record() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        for rotations in [10, 100] {
+            let full = alice.chain(&vec![Link::Predecessor; rotations], &mut rng);
+            let space = truncated(&full, rotations - 1);
+            KEY_RECORDS_SEALED.set(0);
+            let mut bytes = owner
+                .seal_stored_document(&space, &[], 0, &mut rng)
+                .unwrap();
+            assert_eq!(KEY_RECORDS_SEALED.get(), 1);
+            assert_eq!(stored_depths(&bytes), [rotations as u64 - 1]);
+            let mut loaded = None;
+            for _ in 0..2 {
+                KEY_ENVELOPES_OPENED.set(0);
+                let reopened = owner.load_stored_document(&bytes).unwrap().unwrap();
+                assert_eq!(KEY_ENVELOPES_OPENED.get(), 1);
+                assert_eq!(reopened.rejected, []);
+                assert_eq!(reopened.space.as_ref().unwrap().held().count(), rotations);
+                bytes = reopened.updated_document.clone().unwrap_or(bytes);
+                loaded = Some(reopened);
+            }
+            let loaded = loaded.unwrap();
+            let mut space = loaded.space.unwrap();
+            space.keep(full).unwrap();
+            KEY_RECORDS_SEALED.set(0);
+            let (bytes, _) = owner
+                .seal_stored_document_reusing(&space, &[], 0, &loaded.sealed, &mut rng)
+                .unwrap();
+            assert_eq!(KEY_RECORDS_SEALED.get(), 1, "only the new key");
+            assert_eq!(stored_depths(&bytes), [rotations as u64]);
+            KEY_ENVELOPES_OPENED.set(0);
+            let (reopened, _) = reopen(&owner, &bytes);
+            assert_eq!(KEY_ENVELOPES_OPENED.get(), 1);
+            assert_eq!(held_keys(&reopened), held_keys(&space));
+        }
+    }
+
+    /// A runtime that predates derivation loads a document with records
+    /// left out: it rejects nothing and holds the keys whose records are
+    /// present. Its own rewrite stores one record per key it holds, which
+    /// a deriving runtime reads and compacts again.
+    #[test]
+    fn a_runtime_that_does_not_derive_loads_a_compact_document() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let space = alice.chain(&[Link::Predecessor; 4], &mut rng);
+        let compact = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&compact), [4]);
+
+        DERIVES_HELD_KEYS.set(false);
+        let (older, marked) = reopen(&owner, &compact);
+        assert_eq!(older.keys.keys().copied().collect::<Vec<_>>(), [4]);
+        let (older, _) = reopen(&owner, &marked);
+        assert_eq!(older.keys.keys().copied().collect::<Vec<_>>(), [4]);
+        let full = owner
+            .seal_stored_document(&space, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&full), [0, 1, 2, 3, 4]);
+        DERIVES_HELD_KEYS.set(true);
+
+        for bytes in [&compact, &marked, &full] {
+            let (reopened, _) = reopen(&owner, bytes);
+            assert_eq!(held_keys(&reopened), held_keys(&space));
+        }
+        let (reopened, _) = reopen(&owner, &full);
+        let again = owner
+            .seal_stored_document(&reopened, &[], 0, &mut rng)
+            .unwrap();
+        assert_eq!(stored_depths(&again), [4]);
+    }
+
+    /// A document with records left out, as Alice's device writes it on
+    /// reopen: four published keys, one record, checked through depth 3.
+    /// It is the same format as before derivation: a runtime that does not
+    /// derive loads it and rejects nothing.
+    #[test]
+    fn compact_document_is_pinned() {
+        let mut rng = FixedRandom((0..=255).cycle().take(65_536).collect());
+        let mut alice = Alice::new(&mut rng);
+        let suite = alice.registry.select(&MechanismConfig::default()).unwrap();
+        alice.device.signing = suite.signature.derive_key_pair(&[7; 32]).unwrap();
+        let owner = alice.owner();
+        let space = alice.chain(&[Link::Predecessor; 3], &mut rng);
+        let unmarked = owner
+            .seal_stored_document(&space, &[], 4, &mut rng)
+            .unwrap();
+        let marked = owner
+            .load_stored_document(&unmarked)
+            .unwrap()
+            .unwrap()
+            .updated_document
+            .unwrap();
+        let fixture = include_bytes!("fixtures/held-space-v1-compact.json");
+        if marked != fixture {
+            std::fs::write(
+                std::env::temp_dir().join("held-space-v1-compact.json"),
+                &marked,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(marked).unwrap(),
+            std::str::from_utf8(fixture).unwrap()
+        );
+        assert_eq!(stored_depths(fixture), [3]);
+
+        KEY_RECORDS_VERIFIED.set(0);
+        let (reopened, _) = reopen(&owner, fixture);
+        assert_eq!(KEY_RECORDS_VERIFIED.get(), 0);
+        assert_eq!(held_keys(&reopened), held_keys(&space));
+
+        DERIVES_HELD_KEYS.set(false);
+        let (older, _) = reopen(&owner, fixture);
+        DERIVES_HELD_KEYS.set(true);
+        assert_eq!(older.keys.keys().copied().collect::<Vec<_>>(), [3]);
     }
 }

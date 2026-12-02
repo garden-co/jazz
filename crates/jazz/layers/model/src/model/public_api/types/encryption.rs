@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use jazz_types::app_id::AppId;
 
-use super::{ColumnType, Value};
+use super::{ColumnDescriptor, ColumnMergeStrategy, ColumnType, Value};
 
 /// Everything a client needs to know about one app's encryption, for the
 /// schema version it runs.
@@ -88,6 +88,39 @@ pub struct EncryptedColumn {
     /// means the declared type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_type: Option<PlainType>,
+    /// An encrypted text column's merge strategy and merge-function version
+    /// (protocol §1.5, §5.7), part of its sealed type. They are declared on
+    /// the stored `bytes` column; the loaders copy them here so the client
+    /// sees them with the entry, and every check holds them equal. `None`
+    /// for a last-writer-wins column. Not written in the app file's entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<TextMerge>,
+}
+
+/// An encrypted text column's merge strategy and merge-function version
+/// (`MERGE_FN`): the `merge` key of its sealed type
+/// (E2EE_CRYPTO_FORMAT.md, cell type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextMerge {
+    /// `Text`, `Markdown` or `Html`.
+    pub strategy: ColumnMergeStrategy,
+    /// The merge-function version.
+    pub function: u32,
+}
+
+impl TextMerge {
+    /// The strategy as the sealed type and app files name it.
+    pub fn strategy_name(&self) -> &'static str {
+        match self.strategy {
+            ColumnMergeStrategy::Text => "text",
+            ColumnMergeStrategy::Markdown => "markdown",
+            ColumnMergeStrategy::Html => "html",
+            ColumnMergeStrategy::Counter | ColumnMergeStrategy::GSet => {
+                unreachable!("an encrypted text column has a text strategy")
+            }
+        }
+    }
 }
 
 impl EncryptedColumn {
@@ -185,5 +218,18 @@ impl PlainType {
     /// sealed under (protocol §4.1).
     pub fn same_type(&self, other: &PlainType) -> bool {
         self.column_type == other.column_type && self.nullable == other.nullable
+    }
+}
+
+impl ColumnDescriptor {
+    /// The merge strategy and merge-function version of an encrypted text
+    /// column's stored `bytes` column, if this is one.
+    pub fn text_merge(&self) -> Option<TextMerge> {
+        self.is_sealed_text().then(|| TextMerge {
+            strategy: self.merge_strategy.expect("a sealed text column merges"),
+            function: self
+                .effective_merge_fn()
+                .expect("a text strategy has a merge-function version"),
+        })
     }
 }

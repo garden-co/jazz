@@ -20,6 +20,7 @@ pub(super) enum Job {
         Option<jazz::catalogue::BundleId>,
         tokio_mpsc::UnboundedSender<Outbound>,
         Arc<Egress>,
+        jazz::wire::WireFeatures,
         JobReply<Result<(), SessionOpenError>>,
     ),
     OpenThin(
@@ -58,9 +59,21 @@ pub(super) enum Job {
 impl Job {
     fn run<C: jazz::storage::SqlConnection + Send>(self, owner: &mut Owner<C>) {
         match self {
-            Self::Open(paced, session, served_as, claims, bundle, output, egress, reply) => {
+            Self::Open(
+                paced,
+                session,
+                served_as,
+                claims,
+                bundle,
+                output,
+                egress,
+                negotiated_features,
+                reply,
+            ) => {
                 let _ = reply.send(Ok(owner.paced(paced).and_then(|()| {
-                    owner.open_session(session, served_as, claims, bundle, output, egress)
+                    owner.open_session(session, served_as, claims, bundle, output, egress)?;
+                    owner.set_session_features(session, negotiated_features);
+                    Ok(())
                 })));
             }
             Self::OpenThin(session, served_as, claims, bundle, output, egress, reply) => {
@@ -1501,7 +1514,7 @@ impl ServerRuntimeHandle {
         claims: BTreeMap<String, Value>,
         bundle: Option<jazz::catalogue::BundleId>,
         trust: CommitUnitTrust,
-        _negotiated_features: jazz::wire::WireFeatures,
+        negotiated_features: jazz::wire::WireFeatures,
         _session_context: Option<ConnectionSessionContext>,
         link_admission: ServerLinkAdmission,
     ) -> Result<ServerSession, SessionOpenError> {
@@ -1527,7 +1540,15 @@ impl ServerRuntimeHandle {
         let opened = self
             .request(|reply| {
                 Job::Open(
-                    paced, session, served_as, claims, bundle, output, egress, reply,
+                    paced,
+                    session,
+                    served_as,
+                    claims,
+                    bundle,
+                    output,
+                    egress,
+                    negotiated_features,
+                    reply,
                 )
             })
             .await;

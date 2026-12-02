@@ -34,6 +34,13 @@ durable-object-limits = ["jazz-db/durable-object-limits"]
 managed-storage-emulation = ["testing", "jazz-db/managed-storage-emulation"]
 # See jazz-db's `e2ee-client`.
 e2ee-client = ["jazz-db/e2ee-client"]
+# Encrypted text merges (E2EE §5.7), until they ship: the deploy accepts a
+# text strategy on an encrypted `string` column only with this on.
+e2ee-text-merge = [
+  "jazz-db/e2ee-text-merge",
+  "jazz-model/e2ee-text-merge",
+  "jazz-protocol/e2ee-text-merge",
+]
 testing = [
   "runtime",
   "jazz-types/testing",
@@ -92,6 +99,8 @@ jsonschema = { version = "0.42", default-features = false }
 divan.workspace = true
 jazz-benchmark-guard = { path = "../benchmark-guard" }
 hdrhistogram = "7.5.4"
+# The reference merge, for tests that derive encrypted text merges.
+jazz-text.workspace = true
 tempfile = "3.27.0"
 tar = "0.4"
 libc = "0.2"

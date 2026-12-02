@@ -36,7 +36,7 @@ use crate::state::{Missing, Report, SettleBackoff, Shared, db_address};
 
 pub use delivery::MEMBER_LIMIT;
 use delivery::Rotation;
-pub(crate) use delivery::{BackgroundSpace, retry_delay};
+pub(crate) use delivery::{BackgroundSpace, PassOutcome, retry_delay};
 pub use watch::{SpaceWatch, account_watch_queries, watch_queries};
 
 /// Reads that keep meeting concurrent writes give up after this many
@@ -1095,6 +1095,7 @@ impl E2eeClient {
     /// (left out, reported `MissingKey` by the read, their entries kept).
     /// A success ends the wait.
     async fn settle_missing(&self, db: &Db, missing: Vec<Missing>) -> Result<bool, ClientError> {
+        let _settling = Settling::start(&self.shared, &missing);
         let mut by_space: BTreeMap<SpaceAddress, Vec<Missing>> = BTreeMap::new();
         for entry in missing {
             by_space.entry(entry.space.clone()).or_default().push(entry);
@@ -1235,6 +1236,29 @@ impl E2eeClient {
             return Ok(false);
         }
         self.settle_missing(db, missing).await
+    }
+
+    /// For a read that waits for the server (`crate::waiting`): acquires
+    /// the keys of the rows it left out, given as the entries its run
+    /// queued (taken off the queue), and settles them with their reports,
+    /// as [`E2eeClient::settle_reads`] would. Whether a key may have
+    /// arrived, so the read is worth running once more. Offline, or once
+    /// closed, nothing is fetched and the entries go back to the queue for
+    /// the runtime to report. The read drops this when its deadline
+    /// passes: the entries not yet settled go back to the queue then too.
+    pub(crate) async fn establish_keys(&self, db: &Db, entries: Vec<Missing>) -> bool {
+        let mut requeue = Requeue {
+            shared: &self.shared,
+            entries: entries.clone(),
+        };
+        if entries.is_empty() || self.ensure_open().is_err() || !self.shared.keys.borrow().online {
+            return false;
+        }
+        // A failure keeps the failed space's entries for the next settle
+        // and starts its back-off; another space may have settled.
+        let held = self.settle_missing(db, entries).await.unwrap_or(true);
+        requeue.entries.clear();
+        held
     }
 
     /// Tells the listeners of each of `entries` whose version this device
@@ -1592,5 +1616,55 @@ impl Drop for WritePreparation<'_> {
             .borrow_mut()
             .rotation_tried
             .retain(|(call, _)| *call != Some(id));
+    }
+}
+
+/// The entries a dropped [`E2eeClient::establish_keys`] took and had not
+/// settled: queued again, but for the versions held since.
+struct Requeue<'a> {
+    shared: &'a Shared,
+    entries: Vec<Missing>,
+}
+
+impl Drop for Requeue<'_> {
+    fn drop(&mut self) {
+        let unsettled: Vec<Missing> = {
+            let keys = self.shared.keys.borrow();
+            self.entries
+                .drain(..)
+                .filter(|entry| !keys.held.holds(&entry.space, &entry.epoch_id))
+                .collect()
+        };
+        for entry in unsettled {
+            self.shared.missing(entry);
+        }
+    }
+}
+
+/// The entries a settle in flight took ([`Shared::settling`]), withdrawn
+/// when it ends, however it ends.
+struct Settling<'a> {
+    shared: &'a Shared,
+    entries: Vec<Missing>,
+}
+
+impl<'a> Settling<'a> {
+    fn start(shared: &'a Shared, entries: &[Missing]) -> Self {
+        shared.settling.borrow_mut().extend(entries.iter().cloned());
+        Self {
+            shared,
+            entries: entries.to_vec(),
+        }
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        let mut settling = self.shared.settling.borrow_mut();
+        for entry in &self.entries {
+            if let Some(index) = settling.iter().position(|held| held == entry) {
+                settling.swap_remove(index);
+            }
+        }
     }
 }

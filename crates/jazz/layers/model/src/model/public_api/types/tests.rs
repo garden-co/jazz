@@ -1149,3 +1149,159 @@ fn legacy_payload_enum_columns_hash_as_alpha_64_did() {
         assert_eq!(SchemaHash::compute(&schema).to_hex(), hash, "{json}");
     }
 }
+
+/// A text-merging column's merge-function version (SPEC 4 §4.3) is part of
+/// both schema identities only when a column pins one other than 1: a
+/// schema that pins none keeps the hashes it had before versions existed
+/// (pinned below from `main`), naming version 1 is the same schema as
+/// naming none, and another version makes a schema of its own. The
+/// compatibility id ignores it, as it does merge strategies. A model-level test because schema identity is a byte
+/// encoding: every node must compute the same one.
+#[test]
+fn merge_fn_versions_change_hashes_only_when_pinned() {
+    let docs = |merge_fn: Option<u32>| {
+        let mut schema = SchemaBuilder::new()
+            .table(TableSchema::builder("docs").column("title", ColumnType::Text))
+            .build();
+        let column = &mut schema
+            .get_mut(&TableName::new("docs"))
+            .unwrap()
+            .columns
+            .columns[0];
+        column.merge_strategy = Some(ColumnMergeStrategy::Markdown);
+        column.merge_fn = merge_fn;
+        if let Some(version) = merge_fn {
+            *column = column.clone().merge_fn(version);
+        }
+        schema
+    };
+    let runtime = |schema: &Schema| {
+        crate::model::public_schema_convert::convert_public_schema(schema).unwrap()
+    };
+    assert_eq!(
+        SchemaHash::compute(&docs(None)).to_hex(),
+        "6ffd341c4e278ad86b25151557fb9edbc2be430450f4a96cc189cb60d45aa690"
+    );
+    assert_eq!(
+        runtime(&docs(None)).version_id().0.to_string(),
+        "07a5cd45-23b6-5d62-922d-645044c989c6"
+    );
+    let public: Vec<_> = [None, Some(1), Some(2)]
+        .map(|version| SchemaHash::compute(&docs(version)))
+        .into();
+    assert_eq!(public[0], public[1], "version 1 is the default");
+    assert_ne!(public[1], public[2]);
+    // Even set on the field directly, version 1 hashes as none.
+    let mut direct = docs(None);
+    direct
+        .get_mut(&TableName::new("docs"))
+        .unwrap()
+        .columns
+        .columns[0]
+        .merge_fn = Some(1);
+    assert_eq!(SchemaHash::compute(&direct), public[0]);
+    assert_eq!(
+        runtime(&direct).version_id(),
+        runtime(&docs(None)).version_id()
+    );
+    let json = serde_json::to_value(&docs(Some(1))).unwrap();
+    assert_eq!(json, serde_json::to_value(&docs(None)).unwrap());
+    let read: ColumnDescriptor = serde_json::from_value(serde_json::json!({
+        "name": "title", "column_type": { "type": "Text" }, "nullable": false,
+        "merge_strategy": "Markdown", "merge_fn": 1
+    }))
+    .unwrap();
+    assert_eq!(read.merge_fn, None, "a stated version 1 reads as none");
+    let versions: Vec<_> = [None, Some(1), Some(2)]
+        .map(|version| runtime(&docs(version)))
+        .into();
+    assert_eq!(versions[0].version_id(), versions[1].version_id());
+    assert_ne!(versions[1].version_id(), versions[2].version_id());
+    // A pinned version's identities, pinned too: the public hash's
+    // `[1, version LE]` after the strategy, and the runtime id's
+    // `jazz-schema-merge-fn-versions` section before the rest.
+    assert_eq!(
+        SchemaHash::compute(&docs(Some(2))).to_hex(),
+        "f3761508ad8f38f66abdb728ff743b785090727e23d10a31bd73633432897f0e"
+    );
+    assert_eq!(
+        versions[2].version_id().0.to_string(),
+        "f64b0ca4-f159-549b-83b6-ce1899043881"
+    );
+    assert_eq!(
+        versions[0].compatibility_id(),
+        versions[2].compatibility_id()
+    );
+    // Each column reads its version in one place: its own, else 1.
+    let table = |schema: &crate::schema::JazzSchema| {
+        schema
+            .tables()
+            .iter()
+            .find(|table| table.name == "docs")
+            .unwrap()
+            .effective_merge_fn("title")
+    };
+    assert_eq!(table(&versions[0]), Some(1));
+    assert_eq!(table(&versions[2]), Some(2));
+    assert_eq!(
+        ColumnDescriptor::new("title", ColumnType::Text).effective_merge_fn(),
+        None
+    );
+}
+
+/// A merge-function version needs a text strategy and starts at 1.
+#[test]
+fn merge_fn_versions_need_a_text_strategy() {
+    let column = |strategy: Option<ColumnMergeStrategy>, version: u32| {
+        let mut column = ColumnDescriptor::new("v", ColumnType::Text).merge_fn(version);
+        column.merge_strategy = strategy;
+        column.validate_merge_strategy()
+    };
+    assert!(column(Some(ColumnMergeStrategy::Text), 1).is_ok());
+    assert!(column(Some(ColumnMergeStrategy::Html), 7).is_ok());
+    assert!(
+        column(None, 2)
+            .unwrap_err()
+            .contains("only taken by a text")
+    );
+    // Version 1 is the default, kept as none: naming it is always fine.
+    assert!(column(None, 1).is_ok());
+    assert!(
+        column(Some(ColumnMergeStrategy::Text), 0)
+            .unwrap_err()
+            .contains("start at 1")
+    );
+    let mut counter = ColumnDescriptor::new("n", ColumnType::Integer)
+        .merge_strategy(ColumnMergeStrategy::Counter);
+    counter.merge_fn = Some(1);
+    assert!(counter.validate_merge_strategy().is_err());
+}
+
+/// A text strategy on a required `bytes` column is the stored column of an
+/// encrypted text column (SPEC 4 `INV-HIST-24`'s exception): the schema
+/// takes it only with the `e2ee-text-merge` gate on, and never on an
+/// optional one or for `counter` or `g-set`.
+#[test]
+fn a_text_strategy_on_bytes_follows_the_gate() {
+    let bytes = |strategy| {
+        ColumnDescriptor::new("body", ColumnType::Bytea)
+            .merge_strategy(strategy)
+            .validate_merge_strategy()
+    };
+    for strategy in [
+        ColumnMergeStrategy::Text,
+        ColumnMergeStrategy::Markdown,
+        ColumnMergeStrategy::Html,
+    ] {
+        assert_eq!(bytes(strategy).is_ok(), cfg!(feature = "e2ee-text-merge"));
+        assert!(
+            ColumnDescriptor::new("body", ColumnType::Bytea)
+                .nullable()
+                .merge_strategy(strategy)
+                .validate_merge_strategy()
+                .is_err()
+        );
+    }
+    assert!(bytes(ColumnMergeStrategy::Counter).is_err());
+    assert!(bytes(ColumnMergeStrategy::GSet).is_err());
+}

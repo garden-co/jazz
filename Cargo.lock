@@ -2584,6 +2584,7 @@ dependencies = [
  "jazz-db",
  "jazz-model",
  "jazz-protocol",
+ "jazz-text",
  "jazz-types",
  "jsonschema",
  "jsonwebtoken",
@@ -2625,6 +2626,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.18",
  "tracing",
  "uuid",
@@ -2667,6 +2669,7 @@ dependencies = [
  "jazz-core",
  "jazz-e2ee",
  "jazz-e2ee-client",
+ "jazz-text",
  "postcard",
  "rusqlite",
  "serde_json",
@@ -2828,6 +2831,7 @@ dependencies = [
  "jazz-e2ee-client",
  "jazz-native-transport",
  "jazz-server",
+ "jazz-text",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
@@ -3045,6 +3049,9 @@ dependencies = [
  "hdrhistogram",
  "jazz-benchmark-guard",
  "jazz-core",
+ "jazz-e2ee",
+ "jazz-e2ee-client",
+ "jazz-text",
  "libc",
  "postcard",
  "pprof",
@@ -3078,6 +3085,16 @@ version = "2.0.0-beta.7"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "jazz-text-conformance"
+version = "0.0.0"
+dependencies = [
+ "jazz-text",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

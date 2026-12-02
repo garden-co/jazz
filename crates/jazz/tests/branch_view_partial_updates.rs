@@ -1268,3 +1268,60 @@ fn an_inherited_base_the_writer_may_not_read_is_rejected() {
         None
     );
 }
+
+/// As `a_first_head_edit_merges_with_a_concurrent_base_edit`, but Bob's
+/// first draft edit is one transaction that writes `body` first (the copy)
+/// and then `notes`: the second write holds the copied notes, so it merges
+/// with Carol's concurrent main edit.
+#[test]
+fn a_first_head_transaction_merges_its_later_write_with_a_concurrent_base_edit() {
+    let server = open(0x48);
+    block_on(server.set_authority()).unwrap();
+    let notes = format!("{}\n\nalpha\n\nomega\n", text(LARGE, 23));
+    seed(&server, &text(LARGE, 25), &notes);
+    let bob = open(0x49);
+    let carol = open(0x4a);
+    connect(&server, &bob);
+    connect(&server, &carol);
+    let _b = subscribe(&bob, view_of(&live()));
+    let _c = subscribe(&carol, main_view());
+    pump(&server, &[&bob, &carol]);
+
+    block_on(carol.update(
+        "docs",
+        row(),
+        BTreeMap::from([(
+            "notes".to_owned(),
+            Value::String(notes.replace("alpha", "alpha carol")),
+        )]),
+        on_main(),
+    ))
+    .unwrap();
+    let tx = block_on(bob.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row(),
+        BTreeMap::from([("body".to_owned(), Value::String("short".to_owned()))]),
+        on(live()),
+    ))
+    .unwrap();
+    block_on(tx.update(
+        "docs",
+        row(),
+        BTreeMap::from([(
+            "notes".to_owned(),
+            Value::String(notes.replace("omega", "omega bob")),
+        )]),
+        on(live()),
+    ))
+    .unwrap();
+    block_on(tx.commit()).unwrap();
+    for _ in 0..4 {
+        block_on(carol.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    pump(&server, &[&bob, &carol]);
+    let draft_only = ReadOpts::default().branch_view(draft(), None);
+    let held = string(&server, "notes", draft_only);
+    assert!(held.contains("alpha carol") && held.contains("omega bob"));
+}

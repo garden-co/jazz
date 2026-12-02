@@ -198,6 +198,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     };
   }
 
+  /** Whether the app holds a subscription or an open transaction on this source's client. */
+  holdsLiveWork(): boolean {
+    return this.client?.holdsLiveWork() ?? false;
+  }
+
   get currentRuntime(): FlushableRuntime | undefined {
     return this.runtime;
   }
@@ -903,6 +908,14 @@ export class JazzContext {
     const { client, schema } = this.getClientAndSchema(source);
     this.enableBackendSyncIfConfigured(client);
     return this.wrapDb(client, schema, DbAccessContext.forSession(session), true);
+  }
+
+  /**
+   * Whether the app holds a subscription or an open transaction on any `Db`
+   * of this context (its own, or one scoped to a session).
+   */
+  holdsLiveWork(): boolean {
+    return this.coreSource.holdsLiveWork();
   }
 
   /**

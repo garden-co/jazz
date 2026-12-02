@@ -1583,6 +1583,12 @@ mod core_host {
                 admission.trust,
             )
             .map_err(js)?;
+            // A restored socket's link negotiated what its client offered
+            // and this build serves.
+            core.set_session_features(
+                session,
+                admission.client_features & jazz::wire::current_wire_features(),
+            );
             let replay = match frames {
                 SavedReads::Thin { version, requests } => {
                     core.restore_thin(session, version, requests)
@@ -1785,6 +1791,7 @@ mod core_host {
                     ));
                 }
             };
+            core.set_session_features(session, hello.features);
             let socket = self.install_socket(
                 session,
                 link.thin,
