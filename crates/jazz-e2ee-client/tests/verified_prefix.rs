@@ -1447,12 +1447,15 @@ fn a_provider_failure_checking_the_record_keeps_its_pin() {
     });
 }
 
+/// Run with a save's scope and document name before the save.
+type BeforeSave = Box<dyn Fn(&str, &str)>;
+
 /// A memory store whose next load of `doc` fails once `fail_next_load` is
 /// set, and that runs `before_save` before each save.
 struct FailingLoadStore {
     inner: MemoryStore,
     fail_next_load: Rc<RefCell<Option<String>>>,
-    before_save: Box<dyn Fn(&str, &str)>,
+    before_save: BeforeSave,
 }
 
 impl PrivateStore for FailingLoadStore {
