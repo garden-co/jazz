@@ -60,6 +60,10 @@ pub(crate) struct MergeState {
     reported: std::collections::BTreeSet<(MarkKey, bool)>,
     /// Annotations received and not yet kept in the private store.
     pub(crate) unsaved: VecDeque<MergeAnnotation>,
+    /// How many annotations were ever noted in `unsaved`: the one at its
+    /// front is number `noted - unsaved.len()`, so a save removes exactly
+    /// what it saved, whatever arrived or was dropped meanwhile.
+    noted: u64,
     /// Annotations the private store held at open, for the database.
     pub(crate) restored: Vec<MergeAnnotation>,
 }
@@ -73,6 +77,7 @@ impl Default for MergeState {
             check: cfg!(any(test, feature = "testing")),
             reported: Default::default(),
             unsaved: VecDeque::new(),
+            noted: 0,
             restored: Vec::new(),
         }
     }
@@ -120,10 +125,25 @@ impl MergeState {
         self.order.clear();
     }
 
+    /// The annotations to keep, and how far they go (for [`Self::saved`]).
+    pub(crate) fn to_save(&self) -> (Vec<MergeAnnotation>, u64) {
+        (self.unsaved.iter().cloned().collect(), self.noted)
+    }
+
+    /// The annotations up to `through` ([`Self::to_save`]) are kept: no
+    /// longer unsaved. Those noted since stay.
+    pub(crate) fn saved(&mut self, through: u64) {
+        let mut front = self.noted - self.unsaved.len() as u64;
+        while front < through && self.unsaved.pop_front().is_some() {
+            front += 1;
+        }
+    }
+
     /// Note annotations to keep, bounded.
     pub(crate) fn note_received(&mut self, merges: &[MergeAnnotation]) {
         for merge in merges {
             self.unsaved.push_back(merge.clone());
+            self.noted += 1;
             while self.unsaved.len() > UNSAVED_ANNOTATIONS {
                 self.unsaved.pop_front();
             }
@@ -567,6 +587,36 @@ pub(crate) fn merge_annotations(
 mod tests {
     use super::*;
     use jazz::db::CellOrigin;
+
+    /// Contract: a save removes exactly the annotations it saved: those
+    /// noted while it ran stay unsaved, and a save that never finishes
+    /// (dropped) removes nothing.
+    #[test]
+    fn a_save_removes_only_what_it_saved() {
+        let at = |at: u64| MergeAnnotation {
+            table: "docs".to_owned(),
+            id: [0xd0; 16],
+            key: Vec::new(),
+            at,
+            column: "body".to_owned(),
+            origin: CellOrigin::Unmarked,
+        };
+        let mut state = MergeState::default();
+        state.note_received(&[at(1), at(2)]);
+        let (batch, through) = state.to_save();
+        assert_eq!(batch.len(), 2);
+        // Arrived while the save ran.
+        state.note_received(&[at(3)]);
+        state.saved(through);
+        assert_eq!(state.unsaved.iter().map(|a| a.at).collect::<Vec<_>>(), [3]);
+        // A save dropped part-way: nothing removed, the next saves all.
+        let (_, _dropped) = state.to_save();
+        state.note_received(&[at(4)]);
+        let (batch, through) = state.to_save();
+        assert_eq!(batch.iter().map(|a| a.at).collect::<Vec<_>>(), [3, 4]);
+        state.saved(through);
+        assert!(state.unsaved.is_empty());
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

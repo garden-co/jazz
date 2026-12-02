@@ -1224,20 +1224,18 @@ impl E2eeClient {
     /// device's secrets, so a restart, offline too, still knows which
     /// cells are pending. At most [`crate::merges::KEPT_ANNOTATIONS`], the
     /// newest. Nothing to keep: nothing is written.
+    ///
+    /// Cancel-safe: the annotations stay unsaved until their save is done,
+    /// so a call dropped part-way (a waiting read cut at its deadline)
+    /// loses nothing, and the next call saves them.
     pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
-        let new: Vec<_> = self.shared.merges.borrow_mut().unsaved.drain(..).collect();
+        let (new, through) = self.shared.merges.borrow().to_save();
         if new.is_empty() {
             return Ok(());
         }
-        let saved = self.save_annotations(&new).await;
-        if saved.is_err() {
-            // Kept for the next pass, ahead of what arrived meanwhile.
-            let mut merges = self.shared.merges.borrow_mut();
-            let arrived: Vec<_> = merges.unsaved.drain(..).collect();
-            merges.note_received(&new);
-            merges.note_received(&arrived);
-        }
-        saved
+        self.save_annotations(&new).await?;
+        self.shared.merges.borrow_mut().saved(through);
+        Ok(())
     }
 
     async fn save_annotations(&self, new: &[jazz::db::MergeAnnotation]) -> Result<(), ClientError> {

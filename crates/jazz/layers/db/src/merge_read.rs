@@ -479,10 +479,11 @@ impl Store {
                 Some(true) => on_this_key.push(op),
                 Some(false) => {}
                 None => {
-                    debug_assert!(
-                        false,
-                        "a pending op's branch this store cannot resolve: {:?}",
-                        op.4
+                    tracing::warn!(
+                        table = %table.name,
+                        target = ?op.4,
+                        "a pending op names a branch this store cannot resolve: its row's \
+                         encrypted text reads merge-pending"
                     );
                     return Ok(Pending::Unresolved);
                 }
@@ -1046,7 +1047,17 @@ mod tests {
 
     /// Contract (`INV-E2EE-MERGE-3`): a pending op counts on the branch its
     /// target resolves to; one whose branch cannot be told is `None`, which
-    /// the read turns into `merge-pending`, never into the stored bytes.
+    /// the read turns into `merge-pending`, never into the stored bytes, in
+    /// every build (a warning, no assertion).
+    ///
+    /// No schema change reaches it, so this pins the decision directly. A
+    /// stored selector stops resolving only when it lacks a branch column
+    /// that has no default, or holds a value of another type. Schema
+    /// changes refuse both: `names::check_branches` refuses adding a branch
+    /// column without a default, changing a default, or making an existing
+    /// column a branch column, and a column's type cannot change. A renamed
+    /// column is mapped by its stored name. What is left is a damaged or
+    /// foreign store.
     #[test]
     fn a_pending_op_whose_branch_cannot_be_told_fails_closed() {
         let draft = b"draft".to_vec();

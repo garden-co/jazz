@@ -251,7 +251,7 @@ impl Net {
     /// holding the project's key, not linked.
     fn device(
         &self,
-        store: Rc<MemoryStore>,
+        store: Rc<dyn jazz_e2ee_client::PrivateStore>,
         path: Option<&std::path::Path>,
         node: u8,
     ) -> (E2eeClient, Db) {
@@ -1353,7 +1353,12 @@ impl Net {
     /// holding the project's key, linked when `online`, its reads that
     /// wait run through the runtime's waiting reader. It holds no doc yet:
     /// a read brings the row, its inputs only when asked for.
-    fn waiting(&self, store: Rc<MemoryStore>, path: &std::path::Path, online: bool) -> Waiting {
+    fn waiting(
+        &self,
+        store: Rc<dyn jazz_e2ee_client::PrivateStore>,
+        path: &std::path::Path,
+        online: bool,
+    ) -> Waiting {
         let (client, db) = self.device(store, Some(path), 9);
         let client = Rc::new(client);
         let link = online.then(|| link(&self.server, &db));
@@ -1595,4 +1600,203 @@ fn an_unsettled_version_over_an_image_this_store_cannot_name_reads_merge_pending
         Err("merge-pending"),
         "an image it cannot name"
     );
+}
+
+/// Contract: a waiting read cut at its deadline while the annotations of
+/// the inputs it waited for are being saved loses none of them: the
+/// runtime's next pass saves them, so a restart offline still reads the
+/// merge (Joe's criterion holds when a save is slow).
+#[test]
+fn a_waiting_read_cut_during_its_annotation_save_loses_none() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let (row, expected) = marked_merge(&net);
+    // The cell's origin is the mark below its image: a restart needs the
+    // annotation.
+    block_on(net.holders[0].db.update(
+        "docs",
+        row,
+        BTreeMap::from([("title".to_owned(), text("renamed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    net.sync_all();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader.db");
+    let memory = MemoryStore::new();
+    let stalled = Rc::new(std::cell::Cell::new(false));
+    let store = {
+        let stalled = Rc::clone(&stalled);
+        Rc::new(jazz_e2ee_client::testing::StoreWithSaveHook::new(
+            memory.clone(),
+            move |_, _, _, _| {
+                if stalled.get() {
+                    Box::pin(futures::future::pending())
+                } else {
+                    Box::pin(async { Ok(()) })
+                }
+            },
+        ))
+    };
+    {
+        let reader = net.waiting(store, &path, true);
+        stalled.set(true);
+        let query = postcard::to_allocvec(&Query::from("docs")).unwrap();
+        let read = reader
+            .binding
+            .all_reporting(
+                query,
+                &serde_json::json!({ "tier": "local-first", "first_load_remote_wait_ms": 1_500 }),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // Driven until the read's deadline cuts its wait.
+        let mut read = std::pin::pin!(read);
+        let started = std::time::Instant::now();
+        let answer = loop {
+            if let Some(answer) = futures::FutureExt::now_or_never(read.as_mut()) {
+                break answer.unwrap();
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "the read never answered"
+            );
+            block_on(reader.binding.db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let answered = body_of(answer, row);
+        assert!(
+            answered == Ok(Some(text(&expected))) || answered == Err("merge-pending"),
+            "never as sent: {answered:?}"
+        );
+        // The save goes through on the runtime's next pass.
+        stalled.set(false);
+        block_on(reader._client.keep_merge_annotations()).unwrap();
+    }
+    let reader = net.waiting(Rc::new(memory), &path, false);
+    assert_eq!(
+        reader.read(&net.server, "local-only", row),
+        Ok(Some(text(&expected))),
+        "restarted offline"
+    );
+}
+
+/// Contract: a waiting read waits again after each run while rows stay
+/// `merge-pending` and its run asked for more. Here two more offline
+/// edits are marked while the read waits for the first mark's inputs: its
+/// second run finds the new mark, and it waits again for that mark's
+/// inputs, then answers the merge of all three edits.
+#[test]
+fn a_waiting_read_waits_again_for_a_mark_its_next_run_finds() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let (row, _) = marked_merge(&net);
+    // The next pair of offline edits, sent only once the read waits.
+    net.write(0, row, Some("zero one two three four five"));
+    net.write(1, row, Some("minus zero one two three four"));
+    let dir = tempfile::tempdir().unwrap();
+    let reader = net.waiting(Rc::new(MemoryStore::new()), &dir.path().join("r.db"), true);
+    let db = &reader.binding.db;
+    let answers = db.merge_answers_received();
+    let query = postcard::to_allocvec(&Query::from("docs")).unwrap();
+    let read = reader
+        .binding
+        .all_reporting(
+            query,
+            &serde_json::json!({ "tier": "remote" }),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let mut read = std::pin::pin!(read);
+    let mut edited = false;
+    let answer = (0..4_000)
+        .find_map(|_| {
+            let answer = futures::FutureExt::now_or_never(read.as_mut());
+            if answer.is_none() {
+                if !edited && db.merge_answers_received() > answers {
+                    edited = true;
+                    net.sync(&[0]);
+                    net.sync(&[1]);
+                }
+                block_on(db.tick()).unwrap();
+                block_on(net.server.tick()).unwrap();
+            }
+            answer
+        })
+        .expect("the read answered")
+        .unwrap();
+    assert!(edited, "the edits landed while the read waited");
+    assert!(
+        db.merge_answers_received() >= answers + 2,
+        "it waited for a second answer"
+    );
+    net.sync_all();
+    let expected = net.read(0, row);
+    assert!(matches!(expected, Ok(Some(_))), "{expected:?}");
+    assert_eq!(
+        body_of(answer, row),
+        expected.map(|body| body.map(|body| text(&body)))
+    );
+}
+
+/// Contract: the same for a subscription whose opening waits: its hold
+/// waits again for the mark its re-run result finds, and the opening lists
+/// the merge of all three edits.
+#[test]
+fn a_waiting_subscription_waits_again_for_a_mark_its_result_finds() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let (row, _) = marked_merge(&net);
+    net.write(0, row, Some("zero one two three four five"));
+    net.write(1, row, Some("minus zero one two three four"));
+    let dir = tempfile::tempdir().unwrap();
+    let reader = net.waiting(Rc::new(MemoryStore::new()), &dir.path().join("r.db"), true);
+    let db = &reader.binding.db;
+    let answers = db.merge_answers_received();
+    let query = postcard::to_allocvec(&Query::from("docs")).unwrap();
+    let mut stream = reader
+        .binding
+        .subscribe(
+            &query,
+            &serde_json::json!({ "tier": "local-first", "first_load_remote_wait_ms": 30_000 }),
+            None,
+            None,
+        )
+        .unwrap();
+    let mut edited = false;
+    let opening = (0..4_000)
+        .find_map(|_| {
+            let event = stream.try_next_event();
+            if event.is_none() {
+                if !edited && db.merge_answers_received() > answers {
+                    edited = true;
+                    net.sync(&[0]);
+                    net.sync(&[1]);
+                }
+                block_on(db.tick()).unwrap();
+                block_on(net.server.tick()).unwrap();
+            }
+            event
+        })
+        .expect("the subscription opened");
+    assert!(edited, "the edits landed while the opening waited");
+    net.sync_all();
+    let expected = net.read(0, row).unwrap().map(|body| text(&body));
+    let jazz::db::SubscriptionEvent::Delta {
+        added, unreadable, ..
+    } = &opening
+    else {
+        panic!("{opening:?}");
+    };
+    assert!(
+        unreadable.as_deref().unwrap_or_default().is_empty(),
+        "{unreadable:?}"
+    );
+    let body = added
+        .iter()
+        .find(|r| r.row.row_uuid() == row)
+        .and_then(|r| r.row.cell("body"));
+    assert_eq!(body, expected);
 }
