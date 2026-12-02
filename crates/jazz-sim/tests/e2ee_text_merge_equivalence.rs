@@ -1012,6 +1012,22 @@ impl World {
             .collect()
     }
 
+    /// The docs the draft branch holds a version of, on the authority.
+    fn draft_rows(&self) -> BTreeSet<RowUuid> {
+        if !self.config.branched {
+            return BTreeSet::new();
+        }
+        let opts = ReadOpts::for_read_tier(ReadTier::LocalOnly).branch_view(branch(DRAFT), None);
+        block_on(self.server.all(
+            &self.server.prepare_query(&Query::from("docs")).unwrap(),
+            opts,
+        ))
+        .unwrap()
+        .iter()
+        .map(|row| row.row_uuid())
+        .collect()
+    }
+
     /// What device `i` shows of every doc through every view, locally;
     /// `None` while a read waits for something only a sync brings (the
     /// chunks of a large value).
@@ -1494,8 +1510,22 @@ impl Run {
     }
 
     /// Whether `device` through `view` may leave `row` out `merge-pending`
-    /// for good: the draft-only reader of E2EE §5.7's known limit.
-    fn known_pending(&self, device: usize, view: View) -> bool {
+    /// for good: E2EE §5.7's known limit, a draft-only reader of a row
+    /// copied into the draft (whose cell's inputs sit on main, which it may
+    /// not read). An uncopied inherited row must settle equal.
+    fn known_pending(
+        &self,
+        device: usize,
+        view: View,
+        row: &RowUuid,
+        copied: &BTreeSet<RowUuid>,
+    ) -> bool {
+        self.limited_view(device, view) && copied.contains(row)
+    }
+
+    /// Whether `device` reads `view` as the draft-only reader of the known
+    /// limit.
+    fn limited_view(&self, device: usize, view: View) -> bool {
         draft_only(self.config, device) && matches!(view, View::Draft | View::Frozen)
     }
 
@@ -1520,6 +1550,9 @@ impl Run {
     /// the plaintext app reads.
     fn check(&mut self, settled: bool) {
         self.note_merges();
+        // The rows the draft holds a version of (copied into it), as the
+        // plaintext authority stores them.
+        let copied = self.plain.draft_rows();
         for device in 0..DEVICES {
             // A read waiting for chunks (a large value) gets a round of
             // sync, in both twins alike, until both read.
@@ -1558,7 +1591,7 @@ impl Run {
                     match encrypted.get(row) {
                         Some(Ok(e)) if e == doc => {}
                         Some(Err("merge-pending")) if !settled => self.pending_seen += 1,
-                        Some(Err("merge-pending")) if self.known_pending(device, *view) => {}
+                        Some(Err("merge-pending")) if self.known_pending(device, *view, row, &copied) => {}
                         other => self.fail(format!(
                             "device {device}, {view:?}, row {row:?}: plaintext shows {doc:?}, encrypted shows {other:?}"
                         )),
@@ -1587,7 +1620,9 @@ impl Run {
                     Ok(strict) => self.fail(format!(
                         "device {device}, {view:?}: a strict read returned {strict:?}, the plaintext app shows {expected:?}"
                     )),
-                    Err(reason) if reason == "merge-pending" && (!settled || self.known_pending(device, *view)) => {}
+                    Err(reason)
+                        if reason == "merge-pending"
+                            && (!settled || (self.limited_view(device, *view) && !copied.is_empty())) => {}
                     Err(reason) => self.fail(format!("device {device}, {view:?}: a strict read failed: {reason}")),
                 }
             }
@@ -1615,12 +1650,13 @@ impl Run {
                 }
                 if settled {
                     let mut live = live;
-                    if self.known_pending(device, view) {
-                        // Rows it leaves out for good are not compared.
+                    if self.limited_view(device, view) {
+                        // Copied rows it leaves out for good are not
+                        // compared; every other row must be equal.
                         live.retain(|row, _| twin.contains_key(row));
                         let twin: BTreeMap<_, _> = twin
                             .iter()
-                            .filter(|(row, _)| live.contains_key(row))
+                            .filter(|(row, _)| live.contains_key(row) || !copied.contains(row))
                             .map(|(r, d)| (*r, d.clone()))
                             .collect();
                         if live != twin {
@@ -1862,7 +1898,18 @@ fn encrypted_text_merges_read_as_the_plaintext_app_reads() {
     // The schedule must actually exercise merges, or it proves nothing (a
     // replayed seed need not).
     if std::env::var_os("JAZZ_E2EE_MERGE_FUZZ_SEED").is_none() {
-        assert!(marks > 0, "no seed produced a mark");
+        // A schedule that stops producing merges, or reads that catch one
+        // mid-fetch, must fail loudly, never pass empty: at least one mark
+        // per seed, and a mid-fetch read per four seeds, on average.
+        let seeds = env("JAZZ_E2EE_MERGE_FUZZ_SEEDS", 12) as usize;
+        assert!(
+            marks >= seeds,
+            "{marks} marks over {seeds} seeds: the schedule barely merges"
+        );
+        assert!(
+            pending >= seeds.div_ceil(4),
+            "{pending} reads caught a row mid-fetch over {seeds} seeds"
+        );
     }
     eprintln!("merge rows: {marks}, reads that waited on inputs: {pending}");
 }

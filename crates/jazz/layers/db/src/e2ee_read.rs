@@ -96,7 +96,7 @@ impl Store {
         // Boxed: a read's future stays small, and a table without encrypted
         // text columns pays nothing.
         let merges = if cfg!(feature = "e2ee-text-merge") && self.reads_sealed_text(prepared) {
-            Box::pin(self.merge_cells(prepared, rows, !read.local_only)).await?
+            Box::pin(self.merge_cells(prepared, rows, read.view.as_ref(), !read.local_only)).await?
         } else {
             Default::default()
         };

@@ -97,6 +97,7 @@ impl Store {
         &self,
         prepared: &PreparedQuery,
         rows: &[CurrentRow],
+        view: Option<&crate::compile::View>,
         fetch: bool,
     ) -> Result<MergeCells, Error> {
         let mut out = MergeCells::new();
@@ -123,7 +124,8 @@ impl Store {
                 let Some(cell) = row.cell(&column.name) else {
                     continue;
                 };
-                let Some((key, image)) = self.read_image(table, column, row, &cell).await? else {
+                let Some((key, image)) = self.read_image(table, column, row, &cell, view).await?
+                else {
                     continue;
                 };
                 let slot = (row.id, row.seq.t(), column.name.clone());
@@ -163,6 +165,7 @@ impl Store {
         column: &crate::values::Column,
         row: &CurrentRow,
         cell: &Value,
+        view: Option<&crate::compile::View>,
     ) -> Result<Option<(Vec<u8>, u64)>, Error> {
         let sql = format!(
             "SELECT _branch, {col} FROM {current} WHERE id = ?1 AND _clock = ?2 \
@@ -252,10 +255,35 @@ impl Store {
         if authored {
             return Ok(None);
         }
-        Ok(self
+        if let Some(settled) = self
             .version_at_or_before(&table.stored, row.id, &key, MAX_SEQ)
             .await?
-            .map(|settled| (key, settled)))
+        {
+            return Ok(Some((key, settled)));
+        }
+        // The branch holds no settled version of the row yet: the unsettled
+        // one is a first copy through a branch view, standing over the
+        // base branch's version (at the frozen base's cut).
+        let Some(base) = view.and_then(|view| view.base.as_ref().map(|base| (base, view))) else {
+            return Ok(None);
+        };
+        let (base, view) = base;
+        let base_key = table.selector_key(base)?;
+        if base_key == key {
+            return Ok(None);
+        }
+        let settled = match &view.base_cut {
+            None => {
+                self.version_at_or_before(&table.stored, row.id, &base_key, MAX_SEQ)
+                    .await?
+            }
+            Some(cut) => self
+                .version_at(&table.stored, row.id, &base_key, cut)
+                .await?
+                .filter(|(at, _)| at.accepted())
+                .map(|(at, _)| at.seq),
+        };
+        Ok(settled.map(|settled| (base_key, settled)))
     }
 
     /// The origin of the cell of the image at `image`, as far as that
