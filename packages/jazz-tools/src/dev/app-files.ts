@@ -7,7 +7,13 @@
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+// Not `import … from "node:path"`: Turbopack reads `join(cwd, root)` below,
+// with `cwd` only known at runtime, as a path into this module's own
+// directory, and so traced all of dist/dev (the Inspector overlay's build,
+// both WASM binaries) into every Next.js route that runs createJazz. It
+// doesn't follow the builtin fetched this way. Node and workerd (with
+// nodejs_compat, which the static import needed too) both provide it.
+const { join, relative } = process.getBuiltinModule("node:path");
 import { schemaSourceHash } from "./codegen-napi.js";
 
 export const APP_FILE = "jazz.app.json";
