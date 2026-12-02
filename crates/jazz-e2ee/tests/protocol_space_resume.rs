@@ -19,6 +19,7 @@ use jazz_e2ee::agility::MechanismConfig;
 use jazz_e2ee::protocol::account::build::LocalDevice;
 use jazz_e2ee::protocol::error::ProtocolError;
 use jazz_e2ee::protocol::space::build::{self, Author};
+use jazz_e2ee::protocol::space::members::DeliveryChain;
 use jazz_e2ee::protocol::space::{
     AccountDirectory, Divergence, Resumed, SpaceChain, SpaceLedger, VerifiedPrefix,
 };
@@ -707,4 +708,44 @@ fn a_valid_earlier_sibling_of_a_recorded_successor_is_not_skipped() {
             .len()
             == 2
     );
+}
+
+/// Contract: a delivery chain is reused only for a read of the same kind
+/// as the one it was verified from: the successors after the same prefix,
+/// or every successor. With a prefix of the root alone, the suffix read and
+/// a read of every successor hold the same rows here, yet a resumed chain
+/// is not reused for the full read, nor a replayed one for the suffix.
+///
+/// ```text
+/// R ── s1 ── s2; prefix: R
+/// resumed from R, read again after R ──► reused
+/// resumed from R, read of every successor (same rows) ──► not reused
+/// replayed, read after R (same rows) ──► not reused
+/// ```
+#[test]
+fn a_delivery_chain_is_reused_only_for_a_read_of_the_same_kind() {
+    let mut world = World::new(27);
+    world.account(ALICE);
+    world.add_member(ALICE);
+    world.create(ALICE);
+    world.rotate(ALICE);
+    world.rotate(ALICE);
+    let read = world.read();
+    let registry = &world.shared.registry;
+    let accounts = directory(&world, &read, registry);
+    let prefix = read.chain(&world).unwrap().verified_prefix(0).unwrap();
+    let suffix = suffix_read(&read.space, &prefix);
+    assert_eq!(suffix.successors, read.space.successors, "the same rows");
+
+    let resumed = DeliveryChain::resume(&prefix, &suffix, &accounts, registry)
+        .unwrap()
+        .unwrap();
+    assert!(resumed.reuse(&suffix, &accounts).unwrap().is_some());
+    assert!(resumed.reuse(&read.space, &accounts).unwrap().is_none());
+
+    let replayed = DeliveryChain::replay(&read.space, &accounts, registry)
+        .unwrap()
+        .unwrap();
+    assert!(replayed.reuse(&read.space, &accounts).unwrap().is_some());
+    assert!(replayed.reuse(&suffix, &accounts).unwrap().is_none());
 }

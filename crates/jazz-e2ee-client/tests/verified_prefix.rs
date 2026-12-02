@@ -30,6 +30,7 @@ use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee_client::{
     ChainReadCounts, ClientError, E2eeClient, MemoryStore, PrivateStore, Report, SpaceKeyState,
+    StoreError,
 };
 
 const MEMBERS: &str = "__e2ee_members";
@@ -433,6 +434,35 @@ fn another_valid_root_with(
     registry: &Registry,
     config: &MechanismConfig,
 ) -> Accepted<SpaceRoot> {
+    valid_root_from(alice, space, position, registry, config, &mut OsRandom)
+}
+
+/// Randomness whose first 16-byte draw is `first`: a root built from it
+/// takes `first` as its ID.
+struct FirstBytes(Option<[u8; 16]>);
+
+impl jazz_e2ee::RandomSource for FirstBytes {
+    fn fill(&mut self, dest: &mut [u8]) -> jazz_e2ee::Result<()> {
+        match self.0 {
+            Some(first) if dest.len() == 16 => {
+                self.0 = None;
+                dest.copy_from_slice(&first);
+                Ok(())
+            }
+            _ => OsRandom.fill(dest),
+        }
+    }
+}
+
+/// A root of `space` by alice's device, valid at `position`, with `rng`.
+fn valid_root_from(
+    alice: &Device,
+    space: uuid::Uuid,
+    position: Position,
+    registry: &Registry,
+    config: &MechanismConfig,
+    rng: &mut dyn jazz_e2ee::RandomSource,
+) -> Accepted<SpaceRoot> {
     let domain = AppDomain::new(
         &app_id().as_object_id().uuid().to_string(),
         Some(ENVIRONMENT),
@@ -454,7 +484,7 @@ fn another_valid_root_with(
                 domain: &domain,
                 account_id: alice.client.account_id(),
             };
-            space_root(&writer, &address, &author, &mut OsRandom).unwrap()
+            space_root(&writer, &address, &author, rng).unwrap()
         })
         .unwrap();
     Accepted::new(position, records.root)
@@ -1642,5 +1672,421 @@ fn a_fork_refuses_only_its_own_space() {
         let again = bob.acquire(&server, forked);
         assert!(matches!(again, Err(ClientError::ChainFork)), "{again:?}");
         assert_eq!(forks(&seen.borrow()).len(), 1, "reported once");
+    });
+}
+
+/// Contract: a read at an earlier cut than the one bob's prefix was
+/// verified in honestly shows less: a recorded version it lacks is no fork.
+/// His record's cut is moved past every read here, so each read is at an
+/// earlier cut, as one served by a replica behind the one he verified
+/// against would be, and the read lacks his last recorded version. He is
+/// shown no fork, keeps his keys and record, and acquires again once the
+/// read shows it.
+///
+/// ```text
+/// bob records v2 (cut moved later) ── read without v2 ──► held, no fork
+/// ```
+#[test]
+fn a_read_at_an_earlier_cut_is_not_a_fork() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, bytes) = bob.record();
+        let mut record = HeldChainRecord::decode(&bytes).unwrap();
+        record.through = Position(record.through.0 + 1_000_000);
+        let device = bob.client.device().unwrap().clone();
+        let registry = Registry::builtin();
+        let signer = registry
+            .signer(device.signing.public.mechanism.as_mechanism())
+            .unwrap();
+        record.signature = signer
+            .sign(&device.signing, &record.signed_bytes().unwrap())
+            .unwrap();
+        let later = record.encode().unwrap();
+        let store = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+            let bytes = if doc == name {
+                later.clone()
+            } else {
+                stored.bytes
+            };
+            store.overwrite(&scope, &doc, bytes);
+        }
+        let reopened = Device::open(&server, bob.who, store, 3);
+        let tip = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, space))[0].successors()[1]
+                .id
+                .clone()
+        });
+        let seen = observe_reports(&reopened.client);
+        let without_tip: Rc<View> = Rc::new(move |_, successors| {
+            successors.retain(|row| row.row.id != tip);
+        });
+        reopened.client.set_server_view_for_test(Some(without_tip));
+        for _ in 0..2 {
+            let read = reopened.acquire(&server, space);
+            assert!(matches!(read, Ok(SpaceKeyState::Held)), "{read:?}");
+            assert_eq!(forks(&seen.borrow()), []);
+            assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+            assert_eq!(reopened.record().2, later, "the record is kept");
+        }
+        reopened.client.set_server_view_for_test(None);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+    });
+}
+
+/// Contract: a held-chain record of a format this runtime does not read is
+/// a newer runtime's: it is reported, never overwritten, and this runtime
+/// replays in full instead, even after verifying further.
+///
+/// ```text
+/// bob's store: chain record of a newer format ──reopen──► reported
+/// alice ──rotate──► bob ──acquire ×2──► full replay, held, record untouched
+/// ```
+#[test]
+fn a_newer_runtime_s_chain_record_is_never_overwritten() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, _) = bob.record();
+        let newer = br#"{"format":"jazz-e2ee-held-chain-v2"}"#.to_vec();
+        let store = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+            let bytes = if doc == name {
+                newer.clone()
+            } else {
+                stored.bytes
+            };
+            store.overwrite(&scope, &doc, bytes);
+        }
+        let reopened = Device::open(&server, bob.who, store, 3);
+        let skipped = reopened
+            .client
+            .take_reports()
+            .into_iter()
+            .filter(|report| matches!(report, Report::SkippedRecord { document, .. } if *document == name))
+            .count();
+        assert_eq!(skipped, 1);
+
+        alice.rotate(&server, space);
+        counts(&reopened);
+        for _ in 0..2 {
+            assert_eq!(
+                reopened.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held
+            );
+            assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+            let read = counts(&reopened);
+            assert_eq!((read.replayed, read.records_written), (1, 0), "{read:?}");
+            assert_eq!(reopened.record().2, newer);
+        }
+    });
+}
+
+/// Contract: bob records only the chain of a root he holds. A server shows
+/// him, with no record to compare against, another valid root of the space
+/// that carries his held root's ID, in its place: that chain is not his
+/// held root's, he waits for its key, and no record is written for it.
+/// Shown his root again, he records it and resumes from it.
+///
+/// ```text
+/// bob holds R (ID X), no record ── server shows R' (ID X) for R ──► no record
+/// server shows R ──► record written ──► next acquisition resumed
+/// ```
+#[test]
+fn a_record_is_written_only_for_the_held_root() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, bytes) = bob.record();
+        let root_at = HeldChainRecord::decode(&bytes).unwrap().positions[0];
+        let store = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            if doc != name {
+                let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+                store.overwrite(&scope, &doc, stored.bytes);
+            }
+        }
+        let reopened = Device::open(&server, bob.who, store.clone(), 3);
+        let held_id = name.strip_prefix("chain-").unwrap().to_owned();
+        let same_id = valid_root_from(
+            &alice,
+            space,
+            root_at,
+            &Registry::builtin(),
+            &MechanismConfig::default(),
+            &mut FirstBytes(Some(*uuid::Uuid::parse_str(&held_id).unwrap().as_bytes())),
+        );
+        assert_eq!(same_id.row.id, held_id);
+        let shown: Rc<View> = Rc::new(move |roots, _| {
+            for root in roots
+                .iter_mut()
+                .filter(|root| root.row.id == same_id.row.id)
+            {
+                *root = same_id.clone();
+            }
+        });
+        reopened.client.set_server_view_for_test(Some(shown));
+        counts(&reopened);
+        let shown_read = reopened.acquire(&server, space);
+        assert!(
+            matches!(shown_read, Ok(SpaceKeyState::KeyPending)),
+            "{shown_read:?}"
+        );
+        assert_eq!(counts(&reopened).records_written, 0);
+        assert!(block_on(store.load(&scope, &name)).unwrap().is_none());
+
+        reopened.client.set_server_view_for_test(None);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(counts(&reopened).records_written, 1);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(counts(&reopened).resumed, 1);
+    });
+}
+
+/// A copy of `device`'s store, byte for byte.
+fn copy_of(device: &Device) -> MemoryStore {
+    let scope = device.store.scopes().pop().unwrap();
+    let store = MemoryStore::new();
+    for doc in block_on(device.store.list(&scope)).unwrap() {
+        let stored = block_on(device.store.load(&scope, &doc)).unwrap().unwrap();
+        store.overwrite(&scope, &doc, stored.bytes);
+    }
+    store
+}
+
+/// A copy of `device`'s store with `change` applied to its held-key
+/// document of `space`'s root.
+fn with_held_document(
+    device: &Device,
+    change: impl Fn(&mut serde_json::Value),
+) -> (MemoryStore, String, String) {
+    let scope = device.store.scopes().pop().unwrap();
+    let store = MemoryStore::new();
+    let mut held = None;
+    for doc in block_on(device.store.list(&scope)).unwrap() {
+        let mut bytes = block_on(device.store.load(&scope, &doc))
+            .unwrap()
+            .unwrap()
+            .bytes;
+        if doc.starts_with("held-") {
+            let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            change(&mut document);
+            bytes = serde_json::to_vec(&document).unwrap();
+            held = Some(doc.clone());
+        }
+        store.overwrite(&scope, &doc, bytes);
+    }
+    (store, scope, held.expect("a held-key document"))
+}
+
+fn skipped_documents(device: &Device, name: &str) -> usize {
+    device
+        .client
+        .take_reports()
+        .into_iter()
+        .filter(
+            |report| matches!(report, Report::SkippedRecord { document, .. } if document == name),
+        )
+        .count()
+}
+
+/// Contract: a held-key document that holds a record skipped on open is
+/// not what memory holds, so the next acquisition writes it again, even
+/// with nothing new; reopened after that, nothing is skipped.
+///
+/// ```text
+/// bob's held document: key 2 + a damaged copy ──reopen──► skipped, held 0..2
+/// bob ──acquire (nothing new)──► held document written ──reopen──► no skip
+/// ```
+#[test]
+fn a_held_document_with_a_skipped_record_is_written_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (store, _, name) = with_held_document(&bob, |document| {
+            let keys = document["keys"].as_array_mut().unwrap();
+            let mut damaged = keys[0].clone();
+            damaged["depth"] = serde_json::Value::String("3".to_owned());
+            keys.push(damaged);
+        });
+        let reopened = Device::open(&server, bob.who, store.clone(), 3);
+        assert_eq!(skipped_documents(&reopened, &name), 1);
+        assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+
+        let before = revisions(&store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(saves_since(&before, &store), saves(&[("held", 1)]));
+        let again = Device::open(&server, bob.who, store, 4);
+        assert_eq!(skipped_documents(&again, &name), 0);
+        assert_eq!(again.held_depths(space), [0, 1, 2]);
+    });
+}
+
+/// Bob's device on `store`, every save of which first runs `hook`.
+fn open_with_save_hook(
+    server: &Db,
+    bob: &Device,
+    store: MemoryStore,
+    node: u8,
+    hook: impl for<'a> Fn(
+        &'a str,
+        &'a str,
+        &'a [u8],
+        Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), StoreError>>
+    + 'static,
+) -> Device {
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), hook);
+    let settings = EncryptionSettings::default();
+    let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
+    let (db, link) = session(&client, server, bob.who, &settings, node, None);
+    let device = Device {
+        who: bob.who,
+        client,
+        db,
+        store,
+        _link: link,
+    };
+    device.activate(server);
+    device
+}
+
+/// Bob's device on `store`, whose next save of a held-key document fails.
+/// The returned flag is set once that save was refused.
+fn open_failing_one_held_save(
+    server: &Db,
+    bob: &Device,
+    store: MemoryStore,
+    node: u8,
+) -> (Device, Rc<std::cell::Cell<bool>>) {
+    let failed = Rc::new(std::cell::Cell::new(false));
+    let hook_failed = failed.clone();
+    let device = open_with_save_hook(server, bob, store, node, move |_, doc, _, _| {
+        let fail = doc.starts_with("held-") && !hook_failed.replace(true);
+        Box::pin(async move {
+            if fail {
+                Err(StoreError::Failed("refused once".to_owned()))
+            } else {
+                Ok(())
+            }
+        })
+    });
+    (device, failed)
+}
+
+/// Contract: on open, bob's runtime saves the verification it advanced in
+/// a held-key document; when that save fails, the stored document is not
+/// what memory holds, so the next acquisition writes it, even with
+/// nothing new.
+///
+/// ```text
+/// bob ──acquire──► held document (verification not yet advanced)
+/// reopen: advanced verification ──save ✗──► acquire (nothing new) ──► written
+/// ```
+#[test]
+fn a_held_document_whose_save_failed_on_open_is_written_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let store = copy_of(&bob);
+        let (reopened, failed) = open_failing_one_held_save(&server, &bob, store.clone(), 3);
+        assert!(failed.get(), "the open saved the advanced verification");
+        assert_eq!(reopened.held_depths(space), [0, 1]);
+
+        let before = revisions(&store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(saves_since(&before, &store), saves(&[("held", 1)]));
+    });
+}
+
+/// Contract: a held-key save that meets another writer's document merges
+/// it and saves both; the stored document is then not exactly what memory
+/// holds, so the next acquisition writes it, even with nothing new.
+///
+/// ```text
+/// alice ──rotate──► bob ──acquire (K2)──► save meets another writer's ──► merged
+/// bob ──acquire (nothing new)──► held document written
+/// ```
+#[test]
+fn a_held_document_saved_by_merging_is_written_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let store = copy_of(&bob);
+        let armed = Rc::new(std::cell::Cell::new(false));
+        let raced = Rc::new(std::cell::Cell::new(false));
+        let reopened = open_with_save_hook(&server, &bob, store.clone(), 3, {
+            let (store, armed, raced) = (store.clone(), armed.clone(), raced.clone());
+            move |scope, doc, _, _| {
+                let race = doc.starts_with("held-") && armed.replace(false);
+                raced.set(raced.get() || race);
+                let store = store.clone();
+                let (scope, doc) = (scope.to_owned(), doc.to_owned());
+                Box::pin(async move {
+                    if race {
+                        let incarnation = store.open_scope(&scope).await.unwrap();
+                        let current = store.load(&scope, &doc).await.unwrap().unwrap();
+                        store
+                            .save(
+                                &scope,
+                                incarnation,
+                                &doc,
+                                &current.bytes,
+                                Some(current.revision),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(())
+                })
+            }
+        });
+        armed.set(true);
+        alice.rotate(&server, space);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert!(raced.get(), "the save met another writer's");
+        assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+
+        let before = revisions(&store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(saves_since(&before, &store), saves(&[("held", 1)]));
     });
 }
