@@ -4208,6 +4208,12 @@ function facade(entry: Entry): Jazz {
         }
       };
       const upgradeJazz = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+        // Node stops handling a socket's errors once it hands it over as an
+        // upgrade. Until `ws` takes it (and after a refusal Jazz writes
+        // itself, such as the 503 while the store opens or after a close),
+        // a client that resets it would raise an uncaught ECONNRESET and
+        // crash the host's process.
+        socket.on("error", () => socket.destroy());
         const now = settledNow(entry);
         if (now) return take(now, req, socket, head);
         use().then(
