@@ -1165,3 +1165,56 @@ fn a_fork_is_reported_after_the_signing_mechanisms_change() {
         assert_eq!(kept, record, "the record is kept");
     });
 }
+
+/// Contract: an acquisition that saves nothing still notices that another
+/// runtime wiped the store, as the save it used to make did: it fails
+/// closed and drops the device's secrets. It recreates nothing, and a new
+/// device that another runtime opened since is not taken for its own.
+///
+/// ```text
+/// bob: acquire (held) ── another runtime of bob's device: wipe
+///   [── and, in the second case, a runtime opens a new device there]
+/// bob: acquire (nothing to save) ──► Closed, secrets dropped
+/// ```
+#[test]
+fn an_acquisition_that_saves_nothing_notices_a_wipe() {
+    within(|| {
+        for reopened in [false, true] {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (alice, bob, space) = shared_space(&server);
+            alice.rotate(&server, space);
+            assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+            assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+
+            let open = || {
+                open_account(
+                    Rc::new(bob.store.clone()),
+                    bob.who,
+                    EncryptionSettings::default(),
+                    None,
+                )
+            };
+            block_on(open().wipe()).unwrap();
+            let fresh = reopened.then(open);
+            let closed = bob.acquire(&server, space);
+            assert!(
+                matches!(closed, Err(ClientError::Closed)),
+                "reopened {reopened}: {closed:?}"
+            );
+            assert!(matches!(bob.client.device(), Err(ClientError::Closed)));
+            match fresh {
+                None => assert!(bob.store.scopes().is_empty(), "recreated"),
+                // The new device is untouched: it stays open and stored.
+                Some(fresh) => {
+                    assert!(fresh.device().is_ok());
+                    let scope = bob.store.scopes().pop().unwrap();
+                    assert!(
+                        block_on(bob.store.load(&scope, "device"))
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+            }
+        }
+    });
+}

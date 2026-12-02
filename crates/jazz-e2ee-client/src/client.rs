@@ -1496,7 +1496,8 @@ impl E2eeClient {
     /// writer's reads its document again and merges, this device's keys
     /// winning except over a `refused` mark. A keep that changes nothing
     /// held in memory writes nothing when the document already stores
-    /// what is held (`HeldSpace::keep` reports the change).
+    /// what is held (`HeldSpace::keep` reports the change); it still fails
+    /// closed when another runtime wiped the store.
     pub async fn keep(&self, space: HeldSpace) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
@@ -1532,7 +1533,9 @@ impl E2eeClient {
                 .get(&root_id)
                 .is_some_and(|state| state.stored_as_held)
         {
-            return Ok(());
+            // Nothing to save, but a wipe by another runtime is still
+            // noticed here, as the save would have noticed it.
+            return self.ensure_not_wiped().await;
         }
         let mut merged = false;
         for _ in 0..SAVE_ATTEMPTS {
@@ -1602,6 +1605,22 @@ impl E2eeClient {
             }
         }
         Err(StoreError::Conflict.into())
+    }
+
+    /// Fails closed, as a save into a wiped store does, when the store no
+    /// longer holds this runtime's device: another runtime wiped it, and
+    /// perhaps opened a new device since. One read of the small device
+    /// document; it never creates a scope. A device document this runtime
+    /// cannot read is left to the next save.
+    async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
+        let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
+        self.ensure_open()?;
+        let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
+            None | Some(Ok(None)) => false,
+            Some(Ok(Some(device))) => device.id == self.shared.device()?.id,
+            Some(Err(_)) => true,
+        };
+        if ours { Ok(()) } else { Err(self.close()) }
     }
 
     /// Removes verification hints before publishing an account reset or
