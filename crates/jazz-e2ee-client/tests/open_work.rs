@@ -3809,7 +3809,7 @@ fn a_newer_rest_is_served_after_an_older_batch_fails_against_it() {
         );
         assert_eq!(
             session.client.rotation_rest_for_test(&address).unwrap(),
-            [bob.clone()]
+            std::slice::from_ref(&bob)
         );
         session.client.hold_rotation_batches_for_test(false);
         wakes.set(0);
