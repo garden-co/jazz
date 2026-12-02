@@ -15,6 +15,7 @@ use web_time::Instant;
 
 use super::{Db, SerializedReadResult, SubscriptionStream, UnreadableRow};
 use crate::options::{Error, FirstLoad, ReadOpts, ReadTier};
+use crate::storage::SqlConnection;
 
 /// A one-shot read's answer: its rows and the rows it left out.
 pub type WaitingAnswer = (SerializedReadResult, Vec<UnreadableRow>);
@@ -77,7 +78,7 @@ impl ReadOpts {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether a waiting read may keep waiting between its runs: `deadline`
     /// (`None`: none) has not passed and the link may still answer, as for
     /// the read's server answer. While it may, the host is asked to tick at
@@ -88,7 +89,7 @@ impl Db {
     }
 }
 
-impl SubscriptionStream {
+impl<Driver: SqlConnection + Send> SubscriptionStream<Driver> {
     /// Hold this subscription's opening back with `hold`
     /// ([`WaitingReader::hold_opening`]). Only an opening that waits for
     /// the server is held: on any other subscription this does nothing, so

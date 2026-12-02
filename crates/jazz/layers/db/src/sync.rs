@@ -44,11 +44,13 @@
 //!   non-serializable commit.
 
 use crate::schema::history::{history_source_table, is_history_table};
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
 use crate::storage::OptionalExtension;
 use crate::storage::Scoped;
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
-use crate::values::CachedRow;
 use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT};
@@ -3245,7 +3247,7 @@ impl Gate {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// [`Db::may_keep_waiting`].
     pub(crate) fn may_keep_waiting(&self, deadline: Option<Instant>) -> bool {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -4331,7 +4333,7 @@ impl StoreFacts {
     /// `facts`, forgetting everything if `conn` rolled back since.
     fn current<'a>(
         facts: &'a RefCell<StoreFacts>,
-        conn: &Storage,
+        conn: &Storage<impl SqlConnection + Send>,
     ) -> std::cell::RefMut<'a, StoreFacts> {
         let mut facts = facts.borrow_mut();
         let rollbacks = crate::values::rollbacks(conn);
@@ -4352,7 +4354,7 @@ impl StoreFacts {
 struct FollowAt(u64, u64);
 
 impl FollowAt {
-    async fn of(conn: &Storage) -> Self {
+    async fn of<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Self {
         // A store that can't say how many rows changed gets a position no
         // other matches, so nothing is reused across it.
         static UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -4430,7 +4432,7 @@ thread_local! {
 /// Tests only: what [`set_follow_read_hook_for_test`] runs, given the
 /// store's connection and the table and column just read.
 #[cfg(any(test, feature = "testing"))]
-pub type FollowReadHook = Box<dyn FnMut(&rusqlite::Connection, &str, &str)>;
+pub type FollowReadHook = Box<dyn FnMut(&Storage, &str, &str)>;
 
 fn follow_memo_count(f: impl FnOnce(&mut FollowMemoStats)) {
     #[cfg(any(test, feature = "testing"))]
@@ -4477,10 +4479,20 @@ pub fn set_follow_read_hook_for_test(hook: Option<FollowReadHook>) {
 }
 
 #[cfg(any(test, feature = "testing"))]
-fn follow_read_hook(conn: &Storage, table: &str, column: &str) {
+fn follow_read_hook<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+    column: &str,
+) {
     FOLLOW_READ_HOOK.with(|cell| {
-        if let (Some(hook), Some(conn)) = (cell.borrow_mut().as_mut(), conn.native_conn()) {
-            hook(conn, table, column);
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook(
+                (conn as &dyn std::any::Any)
+                    .downcast_ref()
+                    .expect("follow-read test connection"),
+                table,
+                column,
+            );
         }
     });
 }
@@ -4683,13 +4695,13 @@ pub struct SubscriberId {
 /// (`Db::send_parked_advice`): dropped unsent, with the wait, it cancels the
 /// request, so nothing of it is kept or sent.
 #[cfg(feature = "e2ee-client")]
-struct UnsentAdvice<'a> {
-    inner: &'a Store,
+struct UnsentAdvice<'a, C: SqlConnection + Send> {
+    inner: &'a Store<C>,
     id: u64,
 }
 
 #[cfg(feature = "e2ee-client")]
-impl Drop for UnsentAdvice<'_> {
+impl<C: SqlConnection + Send> Drop for UnsentAdvice<'_, C> {
     fn drop(&mut self) {
         self.inner
             .session_control(SessionControl::CancelAdvice(self.id));
@@ -4733,7 +4745,7 @@ pub(super) enum SessionControl {
 }
 
 impl SessionControl {
-    pub(super) fn apply(self, inner: &Store) {
+    pub(super) fn apply<Driver: SqlConnection + Send>(self, inner: &Store<Driver>) {
         match self {
             Self::Observe(subscriber, observer, restored) => {
                 if let Some(session) = inner
@@ -5087,7 +5099,7 @@ const ID_AT: &str = "id = ?1 AND +_clock = ?2";
 
 // ---- stored images ----------------------------------------------------------
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     pub(super) fn pending_revision(&self) -> u64 {
         self.pending_revision_base.get()
             + self
@@ -5550,9 +5562,10 @@ impl Store {
             // A version's seq: as `_jazz_transactions` recorded its upload,
             // else this authority's own commit (whose tx is its seq).
             let recorded = (async {
-                let mut statement = self.conn.prepare_cached(
+                let mut statement = self.conn.prepare(
                     "SELECT t.t FROM _jazz_transactions AS t JOIN _jazz_nodes AS n \
                      ON n.n = t.n WHERE t.tx = ?1 AND n.node = ?2 AND t.t < ?3",
+                    true,
                 )?;
                 {
                     statement
@@ -5613,9 +5626,10 @@ impl Store {
     async fn tx_ids(&self, seqs: &BTreeSet<u64>) -> Result<Vec<TxName>, Error> {
         let mut statement = self
             .conn
-            .prepare_cached(
+            .prepare(
                 "SELECT n.node, t.tx FROM _jazz_transactions AS t JOIN _jazz_nodes AS n \
                  ON n.n = t.n WHERE t.t = ?1",
+                true,
             )
             .map_err(storage)?;
         let mut out = Vec::with_capacity(seqs.len());
@@ -6235,7 +6249,7 @@ impl Store {
         } else {
             format!("SELECT * FROM {} WHERE {filter}", quote(&name))
         };
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         // A cached `SELECT *` prepared before its table gained a column
         // names the old columns until a step re-prepares it: the names are
         // read from the first row.
@@ -6765,7 +6779,10 @@ impl Store {
         }
         let mut statement = self
             .conn
-            .prepare_cached("SELECT id FROM _jazz_withheld WHERE tbl = ?1 AND _branch = ?2")
+            .prepare(
+                "SELECT id FROM _jazz_withheld WHERE tbl = ?1 AND _branch = ?2",
+                true,
+            )
             .map_err(storage)?;
         let mut rows = statement
             .query_map(crate::storage::params![table, key], |r| {
@@ -7497,7 +7514,7 @@ impl Store {
                 quote(table),
                 quote(&format!("{table}__h"))
             );
-            let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+            let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
             let keys: Vec<Vec<u8>> = statement
                 .query_map(
                     crate::storage::params![row.0.as_bytes().to_vec(), at.t()],
@@ -7526,7 +7543,7 @@ impl Store {
             let Some(row) = op.row() else { continue };
             let table = op.table();
             let sql = format!("SELECT _branch FROM {} WHERE {ID_AT}", quote(table));
-            let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+            let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
             let keys: Vec<Vec<u8>> = statement
                 .query_map(
                     crate::storage::params![row.0.as_bytes().to_vec(), self.own_pos(seq).t()],
@@ -7685,8 +7702,12 @@ fn watermark_key(
 }
 
 /// Owns a fetch's transient request state, including when its future is cancelled.
-struct PendingFetch<'a> {
-    db: &'a Db,
+struct PendingFetch<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    db: &'a Db<Driver>,
     asked: Option<(u64, u64)>,
 }
 
@@ -7702,7 +7723,7 @@ pub(super) enum ReadCleanup {
 }
 
 impl ReadCleanup {
-    pub(super) fn release(self, inner: &Store) {
+    pub(super) fn release<Driver: SqlConnection + Send>(self, inner: &Store<Driver>) {
         match self {
             Self::Once(id) => {
                 if let Some(mut client) = inner.client_mut() {
@@ -7722,7 +7743,7 @@ impl ReadCleanup {
     }
 }
 
-impl Drop for PendingFetch<'_> {
+impl<Driver: SqlConnection + Send> Drop for PendingFetch<'_, Driver> {
     fn drop(&mut self) {
         if let Some((id, _)) = self.asked {
             self.db.inner.release_read(ReadCleanup::Once(id));
@@ -7752,7 +7773,7 @@ fn decode_stored<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Erro
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Pulls of `wanted` nodes, each through the received row version
     /// whose tree holds it, with the ranges reads of each tree wait on
     /// (SPEC 19.8). A node no received version holds is unavailable.
@@ -8155,7 +8176,7 @@ impl Store {
                 {
                     let mut statement = self
                         .conn
-                        .prepare("SELECT key FROM _jazz_watermarks")
+                        .prepare("SELECT key FROM _jazz_watermarks", false)
                         .map_err(storage)?;
                     let mut keys = statement
                         .query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -8269,7 +8290,10 @@ impl Store {
         }
         let mut statement = self
             .conn
-            .prepare_cached("SELECT tx, error, serializable FROM _jazz_rejected ORDER BY tx")
+            .prepare(
+                "SELECT tx, error, serializable FROM _jazz_rejected ORDER BY tx",
+                true,
+            )
             .map_err(storage)?;
         let rows = statement
             .query_map([], |r| {
@@ -8346,7 +8370,10 @@ impl Store {
     async fn pending_rows(&self, tx: u64) -> Result<Vec<RowKey>, Error> {
         let mut statement = self
             .conn
-            .prepare_cached("SELECT tbl, id, key FROM _jazz_pending_rows WHERE tx = ?1 ORDER BY n")
+            .prepare(
+                "SELECT tbl, id, key FROM _jazz_pending_rows WHERE tx = ?1 ORDER BY n",
+                true,
+            )
             .map_err(storage)?;
         let rows = statement
             .query_map([tx as i64], |r| {
@@ -8972,8 +8999,9 @@ impl Store {
         let expired: Vec<(i64, i64, i64)> = {
             let mut statement = self
                 .conn
-                .prepare_cached(
+                .prepare(
                     "SELECT at, n, tx FROM _jazz_origin_entries WHERE at < ?1 ORDER BY at LIMIT ?2",
+                    true,
                 )
                 .map_err(storage)?;
             (async {
@@ -9783,9 +9811,10 @@ impl Store {
         let node = self.node_code(*self.identity.node.as_bytes()).await?;
         let mut statement = self
             .conn
-            .prepare_cached(
+            .prepare(
                 "SELECT t, tx FROM _jazz_transactions \
                  WHERE n = ?1 AND t > ?2 AND t < ?3",
+                true,
             )
             .map_err(storage)?;
         let own = statement
@@ -10043,7 +10072,7 @@ fn stranded() -> Error {
     )
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
@@ -10950,7 +10979,7 @@ impl Db {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Attach one upstream live read (refcounted by its key): its key, and
     /// what its subscribers see of it (see [`ReadSignal`]).
     async fn attach_upstream_read(
@@ -11092,7 +11121,7 @@ impl Store {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Ask the server for one read and wait for its answer, unless the
     /// link cannot answer or `deadline` passes. Returns the server seq the
     /// answer is complete through and the rows it listed, if it answered,
@@ -11127,7 +11156,7 @@ impl Db {
         // A non-durable foreground's relay answers a local read from its
         // store whatever its own path to the server: the read waits for it
         // while connected to it.
-        let answerable = |inner: &Store| {
+        let answerable = |inner: &Store<Driver>| {
             let client = inner.client().expect("client");
             let link = client.hint.get();
             if inner.non_durable.get() && tier != ReadTier::Remote {
@@ -13392,7 +13421,7 @@ impl Db {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// A stranded replica (see [`stranded`]) has no upstream to answer a
     /// `Remote` read: its rows at the authority's positions are its own,
     /// never confirmed (INV-SYNC-51). A local-first read serves its store.
@@ -14452,7 +14481,7 @@ impl Store {
 
 // ---- server ---------------------------------------------------------------
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether this store may serve a session of `identity`. A store
     /// configured as a user serves only that user: it relays what its
     /// sessions write under its own identity, so another user's writes
@@ -15905,7 +15934,7 @@ impl Db {
             // tick, that version counts as unreadable.)
             // The tables the session's live reads read, built only once a
             // written row asks: most sessions get no accepted write in a tick.
-            let covered_now = |inner: &Store| -> BTreeSet<String> {
+            let covered_now = |inner: &Store<Driver>| -> BTreeSet<String> {
                 inner.sessions.borrow()[index]
                     .subs
                     .values()
@@ -16660,7 +16689,7 @@ impl Db {
     /// A handle on this store under its stored view, which replicated
     /// writes apply under, governed by session `index`'s policies: its
     /// bundle's when it is pinned.
-    async fn stored_db_for(&self, index: usize) -> Db {
+    async fn stored_db_for(&self, index: usize) -> Db<Driver> {
         let inner = self.inner.without_overlay();
         let view = inner.session_stored_view(index).await;
         Db {
@@ -16686,7 +16715,7 @@ impl Db {
         index: usize,
         since: Option<&Since>,
         context: Option<[u8; 32]>,
-        prepare: impl FnOnce(&Db) -> Result<PreparedQuery, Error>,
+        prepare: impl FnOnce(&Db<Driver>) -> Result<PreparedQuery, Error>,
     ) -> Result<Option<Then>, Error> {
         let Some(settled) = since
             .and_then(|since| since.context)
@@ -16716,7 +16745,7 @@ impl Db {
         Ok(Some(Then { prepared, policies }))
     }
 
-    async fn session_db(&self, index: usize) -> Db {
+    async fn session_db(&self, index: usize) -> Db<Driver> {
         let view = self.inner.without_overlay().session_schema(index).await;
         Db {
             inner: self.inner.clone(),
@@ -16834,12 +16863,12 @@ impl Db {
         let Some((author, claims)) = vouched else {
             return f().await;
         };
-        struct Restore<'a> {
-            db: &'a Db,
+        struct Restore<'a, Driver: SqlConnection + Send> {
+            db: &'a Db<Driver>,
             author: AuthorSubject,
             previous: Option<BTreeMap<String, Value>>,
         }
-        impl Drop for Restore<'_> {
+        impl<Driver: SqlConnection + Send> Drop for Restore<'_, Driver> {
             fn drop(&mut self) {
                 let mut claims = self.db.inner.claims.borrow_mut();
                 match self.previous.take() {
@@ -18501,7 +18530,7 @@ impl Db {
             Ok(ops) => ops,
             Err(error) => return Err((error, Vec::new())),
         };
-        let mentioned = async |inner: &Store| -> Vec<(String, RowUuid, Vec<u8>)> {
+        let mentioned = async |inner: &Store<Driver>| -> Vec<(String, RowUuid, Vec<u8>)> {
             let mut out = Vec::new();
             for op in &ops {
                 let (Some(row), Ok(table)) = (op.row(), active_schema.stored_table(op.table()))
@@ -19116,8 +19145,8 @@ pub(super) fn fresh_advice_base() -> u64 {
 }
 
 /// [`readable`] for the version of the row at `at`.
-async fn readable_version(
-    inner: &Store,
+async fn readable_version<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     policies: &Schema,
     table: &str,
     row: RowUuid,
@@ -19156,7 +19185,7 @@ async fn readable_version(
 /// the commit rebases like any other (#5249). A version superseded before
 /// the grant stays unreadable. A relay judges "current" by its own store,
 /// which may lag; its upstream judges again.
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Check each inherited merge base noted for the upload being applied
     /// ([`Store::note_inherited_merge_bases`]): it must be a version of the
     /// base row this store holds and the writer may read (as an access proof
@@ -19200,8 +19229,8 @@ impl Store {
     }
 }
 
-async fn still_readable_version(
-    inner: &Store,
+async fn still_readable_version<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     policies: &Schema,
     table: &str,
     row: RowUuid,
@@ -19243,8 +19272,8 @@ async fn still_readable_version(
 
 /// Whether `identity` may read a row of stored table `table`, by
 /// `policies`' policies (the session's: see [`Store::session_policies`]).
-async fn readable(
-    inner: &Store,
+async fn readable<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     policies: &Schema,
     table: &str,
     row: RowUuid,
@@ -19261,8 +19290,8 @@ async fn readable(
 }
 
 /// [`readable`] for a row the caller just read from this store, at `key`.
-async fn readable_existing(
-    inner: &Store,
+async fn readable_existing<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
     policies: &Schema,
     table: &str,
     row: RowUuid,
@@ -19373,7 +19402,7 @@ pub struct RelationSnapshot {
     pub root_count: usize,
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The bindings' one-shot read: a postcard query, optionally inside an
     /// open transaction. On a client a Remote read, or a local-first read
     /// that waits for the server, fetches first and then reads locally.
@@ -19541,7 +19570,7 @@ pub(crate) struct HeldAcks {
     held: VecDeque<(u64, SubscriberId, SyncMessage)>,
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Send `message`, which tells session `index` one of its commits is
     /// in this store, or hold it until the host has persisted the store.
     pub(crate) fn push_durability_ack(&self, index: usize, message: SyncMessage) {
@@ -19560,7 +19589,7 @@ impl Store {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Hold every ack that tells a session one of its commits is in this
     /// store (a relay's `Stored`, a replica's own acceptance) until the
     /// host reports the store persisted ([`Self::persisted`]). For a host
@@ -19618,7 +19647,7 @@ impl Db {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Mark this store as a non-durable foreground over a durable relay:
     /// its own store starts empty each time, so a subscription's opening,
     /// whatever its tier, waits for the upstream's answer (the relay's
@@ -19639,7 +19668,7 @@ impl Db {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Test diagnostics: pending txs, overlaid rows, fates.
     pub fn sync_debug(&self) -> String {
         let inner = &self.inner;
@@ -19685,7 +19714,7 @@ struct Answered {
     store_failed: Vec<(WirePull, Error)>,
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The chunk store is asked again: every session's pulls it failed to
     /// answer are answered again with it (as deferred pulls, once the
     /// session's outbox drains). Whether there were any.
@@ -19800,8 +19829,8 @@ pub fn pruned_txs_lookups_for_test() -> usize {
 /// `CREATE` (which moves the rollback count, and the table is read again).
 /// [`PRUNED_TXS_DDL`] has one user, which records it: anything else that
 /// came to create the table on an open connection would have to as well.
-async fn has_pruned_txs(
-    conn: &Storage,
+async fn has_pruned_txs<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     known: &std::cell::Cell<Option<Known>>,
 ) -> Result<bool, Error> {
     let rollbacks = crate::values::rollbacks(conn);
@@ -19826,14 +19855,17 @@ async fn has_pruned_txs(
 }
 
 /// Record that `_jazz_pruned_txs` was just created on `conn`.
-fn pruned_txs_created(conn: &Storage, known: &std::cell::Cell<Option<Known>>) {
+fn pruned_txs_created<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    known: &std::cell::Cell<Option<Known>>,
+) {
     known.set(Some(Known {
         holds: true,
         rollbacks: crate::values::rollbacks(conn),
     }));
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Table `name`'s catalogue identity as `consulted.inner` stores it,
     /// for a composite support key: `None` while this store does not know
     /// it, or when `inner` is not a scalar `uuid` column, whose cells could
@@ -19992,7 +20024,6 @@ mod tests {
     /// pruned (no "no such table" error, no stale "exists").
     #[test]
     fn the_pruned_table_bit_follows_a_rolled_back_create() {
-        use crate::values::{begin_savepoint, end_savepoint};
         let conn = Storage::open_in_memory().unwrap();
         let known = std::cell::Cell::new(None);
         let on_disk = |conn: &Storage| -> bool {
@@ -20005,11 +20036,11 @@ mod tests {
         };
         assert!(!crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
 
-        begin_savepoint(&conn, "upload").unwrap();
+        conn.begin_savepoint("upload").unwrap();
         crate::options::block_on(conn.execute_batch(super::PRUNED_TXS_DDL)).unwrap();
         super::pruned_txs_created(&conn, &known);
         assert!(crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
-        end_savepoint(&conn, "upload", false).unwrap();
+        conn.end_savepoint("upload", false).unwrap();
         assert!(!on_disk(&conn));
         assert!(
             !crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap(),
@@ -20020,8 +20051,8 @@ mod tests {
         super::pruned_txs_created(&conn, &known);
         assert!(crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
         // A rollback that undid nothing of it keeps the table.
-        begin_savepoint(&conn, "other").unwrap();
-        end_savepoint(&conn, "other", false).unwrap();
+        conn.begin_savepoint("other").unwrap();
+        conn.end_savepoint("other", false).unwrap();
         assert!(on_disk(&conn));
         assert!(crate::options::block_on(super::has_pruned_txs(&conn, &known)).unwrap());
     }

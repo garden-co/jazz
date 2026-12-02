@@ -10,6 +10,9 @@
 //! and write fates that need the server wait, and they complete on a later
 //! tick or write; [`Progress`] is how those waits learn to poll again.
 
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
+use crate::storage::SqlConnection;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -534,8 +537,12 @@ pub const REMOTE_READ_COVERAGE_CAP: u32 = 10;
 /// relay carries, are not ahead of it and do not count. With nothing
 /// settling (a silent server, a lost link, nothing ahead of the read) it
 /// is a plain wall-clock budget.
-pub struct CoverageBudget<N> {
-    db: Rc<Db>,
+pub struct CoverageBudget<
+    N,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    db: Rc<Db<Driver>>,
     budget: std::time::Duration,
     now: N,
     /// From the first check: when the read began, the settled count then,
@@ -545,9 +552,9 @@ pub struct CoverageBudget<N> {
     since: std::cell::Cell<Option<(web_time::Instant, u64)>>,
 }
 
-impl<N: Fn() -> web_time::Instant> CoverageBudget<N> {
+impl<N: Fn() -> web_time::Instant, Driver: SqlConnection + Send> CoverageBudget<N, Driver> {
     /// A budget for a read on `db`, with `now` as its clock.
-    pub fn new(db: Rc<Db>, budget: std::time::Duration, now: N) -> Self {
+    pub fn new(db: Rc<Db<Driver>>, budget: std::time::Duration, now: N) -> Self {
         Self {
             db,
             budget,
@@ -1022,10 +1029,12 @@ pub struct Write {
 // ---- the binding ------------------------------------------------------------------
 
 /// An open database (or one of its schema views) and its host hooks.
-#[derive(Clone)]
-pub struct Binding {
+pub struct Binding<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
     /// The database.
-    pub db: Rc<Db>,
+    pub db: Rc<Db<Driver>>,
     /// The host's hooks.
     pub hooks: Rc<Hooks>,
     node: NodeUuid,
@@ -1047,6 +1056,22 @@ pub struct Binding {
     waiting: Rc<RefCell<Option<Rc<dyn crate::db::WaitingReader>>>>,
 }
 
+impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
+    fn clone(&self) -> Self {
+        Self {
+            db: self.db.clone(),
+            hooks: self.hooks.clone(),
+            node: self.node,
+            author: self.author,
+            trusted_backend: self.trusted_backend,
+            refused: self.refused.clone(),
+            bound: self.bound.clone(),
+            admitted: self.admitted.clone(),
+            requeue: self.requeue.clone(),
+            waiting: self.waiting.clone(),
+        }
+    }
+}
 /// A Jazz self-signed proof of a device account.
 #[derive(Clone)]
 struct SelfSignedProof {
@@ -1058,11 +1083,11 @@ struct SelfSignedProof {
     expires_at: u64,
 }
 
-impl Binding {
+impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// Bind `db`, opened as `identity`.
     /// Unless `db` is the authority, it is a replica from the start: what
     /// it writes before its upstream connects is uploaded once it does.
-    pub async fn new(db: Db, identity: DbIdentity, trusted_backend: bool) -> Self {
+    pub async fn new(db: Db<Driver>, identity: DbIdentity, trusted_backend: bool) -> Self {
         if !db.is_authority() {
             db.become_replica().await;
         }
@@ -1835,7 +1860,7 @@ impl Binding {
         opts: &O,
         author: Option<&[u8]>,
         claims: Option<serde_json::Value>,
-    ) -> HostResult<SubscriptionStream> {
+    ) -> HostResult<SubscriptionStream<Driver>> {
         let opts = read_opts(opts)?;
         let explicit = author.is_some();
         let author = self.read_author(author)?;
@@ -1865,7 +1890,10 @@ impl Binding {
 
     /// The stream's next event, waiting for a write or tick when there is
     /// none.
-    pub fn next_event<'a>(&'a self, stream: &'a mut SubscriptionStream) -> NextEvent<'a> {
+    pub fn next_event<'a>(
+        &'a self,
+        stream: &'a mut SubscriptionStream<Driver>,
+    ) -> NextEvent<'a, Driver> {
         NextEvent {
             stream,
             progress: &self.hooks.progress,
@@ -2201,7 +2229,7 @@ impl Binding {
         head: Option<BranchSelector>,
         base: Option<BranchViewBase>,
         transaction: Option<&str>,
-    ) -> HostResult<StreamingMutation> {
+    ) -> HostResult<StreamingMutation<Driver>> {
         let identity = match (author, attribution) {
             (Some(_), Some(_)) => {
                 return Err(
@@ -2279,7 +2307,7 @@ impl Binding {
     /// Connect to the server over byte frames the host carries (each one
     /// postcard `SyncMessage`). Resubscriptions and unsettled commits go
     /// out on the next tick.
-    pub fn connect_upstream(&self) -> Link {
+    pub fn connect_upstream(&self) -> Link<Driver> {
         let queues = WireQueues::default();
         let transport = Box::new(WireTransportAdapter::current(QueueTransport {
             queues: queues.clone(),
@@ -2300,7 +2328,7 @@ impl Binding {
         &self,
         identity: AuthorSubject,
         claims: Cells,
-    ) -> HostResult<Link> {
+    ) -> HostResult<Link<Driver>> {
         let queues = WireQueues::default();
         let transport = Box::new(WireTransportAdapter::current(QueueTransport {
             queues: queues.clone(),
@@ -2362,12 +2390,16 @@ pub mod advice {
 }
 
 /// The next event of a subscription (see [`Binding::next_event`]).
-pub struct NextEvent<'a> {
-    stream: &'a mut SubscriptionStream,
+pub struct NextEvent<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    stream: &'a mut SubscriptionStream<Driver>,
     progress: &'a Progress,
 }
 
-impl Future for NextEvent<'_> {
+impl<Driver: SqlConnection + Send> Future for NextEvent<'_, Driver> {
     type Output = SubscriptionEvent;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<SubscriptionEvent> {
@@ -2481,9 +2513,12 @@ pub fn event_chunk(event: SubscriptionEvent) -> HostResult<EventChunk> {
 
 // ---- streaming mutations -----------------------------------------------------------
 
-struct StreamingState {
-    binding: Binding,
-    upload: StreamingValueUpload,
+struct StreamingState<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    binding: Binding<Driver>,
+    upload: StreamingValueUpload<Driver>,
     mutation: StreamingMutationKind,
     table: String,
     row: RowUuid,
@@ -2500,8 +2535,11 @@ struct StreamingState {
 /// A large value uploaded in chunks, then published as one row mutation.
 /// Each push applies synchronously, so none is in flight when another call
 /// arrives. A failed push closes the mutation.
-pub struct StreamingMutation {
-    state: Option<Box<StreamingState>>,
+pub struct StreamingMutation<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    state: Option<Box<StreamingState<Driver>>>,
     /// A push failed: the upload takes no more chunks and cannot finish,
     /// but stays for [`StreamingMutation::abort`] to release.
     failed: bool,
@@ -2511,7 +2549,7 @@ fn closed() -> HostError {
     "streaming mutation is closed".into()
 }
 
-impl StreamingMutation {
+impl<Driver: SqlConnection + Send> StreamingMutation<Driver> {
     /// Upload the next chunk.
     pub fn push(&mut self, chunk: &[u8]) -> HostResult<()> {
         let state = self
@@ -2658,15 +2696,18 @@ enum LinkKind {
 
 /// One sync link, carried by the host as byte frames. The database's tick
 /// applies received frames and produces outbound ones.
-pub struct Link {
-    binding: Binding,
+pub struct Link<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    binding: Binding<Driver>,
     queues: WireQueues,
     kind: LinkKind,
 }
 
-impl Link {
+impl<Driver: SqlConnection + Send> Link<Driver> {
     /// The binding this link belongs to.
-    pub fn binding(&self) -> &Binding {
+    pub fn binding(&self) -> &Binding<Driver> {
         &self.binding
     }
 

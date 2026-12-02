@@ -70,7 +70,7 @@ impl MergeExtras {
 /// everything).
 pub(crate) type Reader<'a> = (&'a Schema, Option<AuthorSubject>);
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// `extras` with the tx ids of its history versions.
     pub(crate) async fn with_tx_ids(&self, mut extras: MergeExtras) -> Result<MergeExtras, Error> {
         if !extras.history.is_empty() {
@@ -1042,7 +1042,7 @@ pub(crate) fn with_fate_extras(
     out
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Ask the upstream for the merge inputs of the mark at `at` of
     /// `column` of `table`'s row `row` on branch key `key` (SPEC 8 §8.4,
     /// `FetchMergeInputs`); they arrive as rows. `false` when there is no
@@ -1074,7 +1074,7 @@ impl Db {
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The merge annotation this replica received for `column` of
     /// `table`'s row on branch key `key` in its image at seq `image`, if
     /// it still holds one.

@@ -19,7 +19,9 @@ e2ee-text-merge = ["jazz/e2ee-text-merge"]
 [dependencies]
 base64 = "0.22"
 futures = "0.3"
-jazz = { workspace = true, features = ["e2ee-client"] }
+# Its database handles are the SQLite ones every client host opens
+# (`Db`'s default connection).
+jazz = { workspace = true, features = ["e2ee-client", "sqlite"] }
 jazz-e2ee.workspace = true
 jazz-text.workspace = true
 serde_json = "1.0.145"

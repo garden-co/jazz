@@ -130,7 +130,7 @@ impl Session {
         let subscriber = core
             .accept_subscriber(session_user(), Default::default())
             .unwrap();
-        let transactions = ThinTransactions::new(session_user()).unwrap();
+        let transactions: ThinTransactions = ThinTransactions::new(session_user()).unwrap();
         Self {
             core,
             client,
@@ -290,7 +290,8 @@ fn core_row(session: &Session, value: &str) -> RowUuid {
 
 #[test]
 fn only_transaction_requests_are_served_from_the_sessions_client() {
-    let transactions = ThinTransactions::new(AuthorSubject::for_test_bytes([1; 16])).unwrap();
+    let transactions: ThinTransactions =
+        ThinTransactions::new(AuthorSubject::for_test_bytes([1; 16])).unwrap();
     let tx = Some("0190f3e4000070008000000000000007".to_owned());
     for op in [
         ThinOp::Begin {
@@ -685,7 +686,9 @@ fn staged_writes_are_the_sessions_whatever_the_clients_own_identity() {
 
 #[test]
 fn a_system_session_is_refused() {
-    assert!(ThinTransactions::new(AuthorSubject::SYSTEM).is_err());
+    assert!(
+        ThinTransactions::<jazz::storage::DefaultConnection>::new(AuthorSubject::SYSTEM).is_err()
+    );
 }
 
 #[test]
