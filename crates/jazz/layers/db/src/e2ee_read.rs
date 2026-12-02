@@ -102,6 +102,7 @@ impl Store {
         };
         let site = ReadSite {
             strict,
+            live: missing.is_some(),
             table,
             query: &prepared.query,
             shape: prepared.shape,

@@ -66,6 +66,9 @@ pub(crate) struct MergeState {
     noted: u64,
     /// Annotations the private store held at open, for the database.
     pub(crate) restored: Vec<MergeAnnotation>,
+    /// Which derived marks this client saves, and when
+    /// ([`crate::resolve`]).
+    pub(crate) resolver: crate::resolve::Resolver,
 }
 
 impl Default for MergeState {
@@ -79,6 +82,7 @@ impl Default for MergeState {
             unsaved: VecDeque::new(),
             noted: 0,
             restored: Vec::new(),
+            resolver: Default::default(),
         }
     }
 }
@@ -119,10 +123,20 @@ impl MergeState {
         self.reported.insert((mark.clone(), mismatch))
     }
 
-    /// Forget every derived plaintext (sign-out, a closed runtime).
+    /// Forget every derived plaintext (sign-out, a closed runtime), and
+    /// what the resolver knew.
     pub(crate) fn clear(&mut self) {
         self.derived.clear();
         self.order.clear();
+        self.resolver.clear();
+    }
+
+    /// Forget the derived value of one mark: its inputs are fetched and
+    /// derived again (a resolution refused `stale-inputs`).
+    pub(crate) fn forget(&mut self, key: &MarkKey) {
+        if self.derived.remove(key).is_some() {
+            self.order.retain(|kept| kept != key);
+        }
     }
 
     /// The annotations to keep, and how far they go (for [`Self::saved`]).
@@ -200,6 +214,12 @@ pub(crate) struct Deriver<'a> {
     pub(crate) notices: Vec<Notice>,
     /// The values of the derivation's marks evaluated so far, in order.
     pub(crate) done: Vec<Input>,
+    /// The derivation's marks without a resolution whose value (or
+    /// unreadable `sent`) this client established, with their mark rows:
+    /// what a resolver may save ([`crate::resolve`]).
+    pub(crate) unresolved: Vec<(MarkKey, jazz::e2ee::MergeMarkRow, crate::resolve::Outcome)>,
+    /// The derivation's marks that have a resolution.
+    pub(crate) resolved: Vec<MarkKey>,
 }
 
 impl Deriver<'_> {
@@ -212,6 +232,25 @@ impl Deriver<'_> {
         self.done.clear();
         for mark in &derivation.marks {
             let value = self.mark(mark)?;
+            let key = self.key(mark);
+            match (&mark.resolution, &mark.row, &value) {
+                (Some(_), _, _) => self.resolved.push(key),
+                (None, Some(row), Input::Value(value)) => self.unresolved.push((
+                    key,
+                    row.clone(),
+                    crate::resolve::Outcome::Merged(value.clone().map(Zeroizing::new)),
+                )),
+                // Only `sent` makes a mark's value unreadable (a `held` or
+                // `base` that does not open is absent): `unreadable`.
+                (None, Some(row), Input::Unreadable) => self.unresolved.push((
+                    key,
+                    row.clone(),
+                    crate::resolve::Outcome::Unreadable,
+                )),
+                // A key, a format or an input not held: no resolution,
+                // the mark stays pending.
+                _ => {}
+            }
             self.done.push(value);
         }
         Ok(match self.done.pop() {

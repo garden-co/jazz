@@ -1817,6 +1817,15 @@ async fn main_loop(this: Rc<Encryption>) {
         if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
+        // Encrypted text merges this client saves (protocol §5.7,
+        // "Resolving"): fates of resolutions sent, rows it wrote, marks
+        // due. Each resolution is a commit of its own, never an app's.
+        if this.status.get() == Some(AccountStatus::Active)
+            && client.resolving()
+            && let Err(error) = Box::pin(client.resolve_merges(&db)).await
+        {
+            *this.last_error.borrow_mut() = Some(describe(error));
+        }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
                 match Box::pin(client.watch_spaces(&db)).await {
@@ -2213,6 +2222,7 @@ fn pending_deadline(
         .chain(client.next_rotation_retry())
         .chain(client.next_member_pass_retry())
         .chain(client.next_settle_retry())
+        .chain(client.next_merge_resolution().filter(|at| *at > now))
         .chain(background.and_then(|queue| queue.next_retry(now)))
         .chain(
             session_retries
@@ -2722,6 +2732,15 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         }),
         Report::MergeMismatch { table, id, column } => json!({
             "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
+        }),
+        Report::MergeResolutionRefused {
+            table,
+            id,
+            column,
+            reason,
+        } => json!({
+            "type": "merge-resolution-refused", "table": table, "id": id.0.to_string(),
+            "column": column, "reason": reason,
         }),
         Report::UndeliverableMember {
             space: at,

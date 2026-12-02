@@ -1,0 +1,728 @@
+//! Which clients save encrypted text merges, and when (`E2EE_PROTOCOL.md`
+//! §5.7 "Resolving", R20, `INV-E2EE-MERGE-4`): the writer after its own
+//! write, a live query after the resolution delay, a client writing the
+//! row; never a one-shot read, never inside an app's transaction, one
+//! resolution per commit.
+//!
+//! ```text
+//!   alice-0 (editor) ─┐                 ┌─ resolve pass: due marks ──► one resolution per commit
+//!   alice-1 (editor) ─┼─ authority ─────┤
+//!   alice-2 (reader) ─┘   (R20)         └─ fates: accepted / already-resolved / stale-inputs /
+//!                                                 authorization-denied / …
+//! ```
+//!
+//! Every device is one of alice's, holding the project's key. The authority
+//! serves each as its own session with a `role` claim: `editor` may update
+//! docs, `reader` may only read them. The test holds each runtime's clock
+//! still and steps it ([`E2eeClient::advance_settle_clock`]), and runs the
+//! resolve pass ([`E2eeClient::resolve_merges`]) where a runtime would.
+
+// Behind the `e2ee-text-merge` gate (this crate's feature).
+#![cfg(feature = "e2ee-text-merge")]
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::{ALICE, ENVIRONMENT, app_id, new_space_key, text};
+use jazz::db::{
+    Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
+    Upstream, block_on,
+};
+use jazz::e2ee::{E2eeDeclarations, EncryptedColumn, EncryptionEntry, PlainType, TextMerge};
+use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::query::Query;
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::deployment::artifact::system_tables::{
+    MERGE_RESOLUTIONS, merge_resolutions_table,
+};
+use jazz::tools::{
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, Operation, PolicyExpr, RowDescriptor,
+    Schema, TableName, TablePolicies, TableSchema,
+};
+use jazz::wire::{WireFeatures, current_wire_features};
+use jazz_e2ee::OsRandom;
+use jazz_e2ee::registry::Registry;
+use jazz_e2ee_client::{
+    ClientConfig, E2eeClient, MemoryStore, MergeResolutionMetrics, RESOLUTION_DELAY,
+    RESOLUTION_JITTER, Report,
+};
+
+// ---- the app ----
+
+fn editors() -> PolicyExpr {
+    PolicyExpr::eq_session("role", vec!["claims".to_owned(), "role".to_owned()])
+}
+
+/// `projects(name)`; `docs(projectId, title, role, body)`, whose encrypted
+/// `body` merges as text, readable by all and updatable by sessions whose
+/// `role` claim is the row's `role` (`editor`); and the merge table, read
+/// as its target row (R19).
+fn schema() -> JazzSchema {
+    let table = |columns: Vec<ColumnDescriptor>, policies: TablePolicies| TableSchema {
+        columns: RowDescriptor::new(columns),
+        indexed_columns: None,
+        composite_indexes: Vec::new(),
+        policies,
+        branch_by: Vec::new(),
+        history: Default::default(),
+    };
+    let mut merges = merge_resolutions_table();
+    merges.policies = TablePolicies::new().with_select(PolicyExpr::InheritsFrom {
+        operation: Operation::Select,
+        table_column: "tableId".to_owned(),
+        id_column: "rowId".to_owned(),
+        tables: vec!["docs".to_owned()],
+        branch_column: Some("branch".to_owned()),
+    });
+    JazzSchema::new(&Schema::from([
+        (
+            TableName::new("projects"),
+            table(
+                vec![ColumnDescriptor::new("name", ColumnType::Text)],
+                common::allow_all(),
+            ),
+        ),
+        (
+            TableName::new("docs"),
+            table(
+                vec![
+                    ColumnDescriptor::new("projectId", ColumnType::Uuid).references("projects"),
+                    ColumnDescriptor::new("title", ColumnType::Text),
+                    ColumnDescriptor::new("role", ColumnType::Text),
+                    ColumnDescriptor::new("body", ColumnType::Bytea)
+                        .merge_strategy(ColumnMergeStrategy::Text),
+                ],
+                TablePolicies::new()
+                    .with_select(PolicyExpr::True)
+                    .with_insert(PolicyExpr::True)
+                    .with_update(Some(editors()), editors())
+                    .with_delete(PolicyExpr::True),
+            ),
+        ),
+        (TableName::from(MERGE_RESOLUTIONS), merges),
+    ]))
+    .unwrap()
+}
+
+fn declarations() -> E2eeDeclarations {
+    E2eeDeclarations {
+        app_id: app_id(),
+        environment: ENVIRONMENT.to_owned(),
+        settings: Default::default(),
+        tables: BTreeMap::from([(
+            "docs".to_owned(),
+            EncryptionEntry {
+                space: "projectId".to_owned(),
+                scope: "projects".to_owned(),
+                columns: BTreeMap::from([(
+                    "body".to_owned(),
+                    EncryptedColumn {
+                        plain: PlainType {
+                            column_type: ColumnType::Text,
+                            nullable: false,
+                            default: None,
+                        },
+                        sealed_type: None,
+                        merge: Some(TextMerge {
+                            strategy: ColumnMergeStrategy::Text,
+                            function: jazz_text::MERGE_FN,
+                        }),
+                    },
+                )]),
+                equality: Vec::new(),
+            },
+        )]),
+    }
+}
+
+// ---- links ----
+
+struct Pipe {
+    out: Rc<RefCell<VecDeque<SyncMessage>>>,
+    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+}
+
+impl Transport for Pipe {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+
+    fn features(&self) -> WireFeatures {
+        current_wire_features()
+    }
+}
+
+fn author(i: usize) -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xa0 + i as u8; 16])
+}
+
+/// Link `client` to `server` as session `who` with `role`.
+fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let upstream = block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+    })));
+    let claims = BTreeMap::from([(
+        jazz::query::provider_claim_key("role"),
+        Value::String(role.to_owned()),
+    )]);
+    block_on(server.accept_subscriber_with_claims(
+        Box::new(Pipe {
+            out: down,
+            inbound: up,
+        }),
+        who,
+        Some(claims.clone()),
+    ))
+    .unwrap();
+    block_on(server.set_identity_claims(who, claims));
+    upstream
+}
+
+// ---- the network ----
+
+struct Device {
+    client: E2eeClient,
+    db: Db,
+    _link: Upstream,
+    /// A live read of the docs: of every column, or (a device without a
+    /// live query of `body`) of `title` alone.
+    live: Option<RefCell<jazz::db::SubscriptionStream>>,
+}
+
+struct Net {
+    server: Db,
+    devices: Vec<Device>,
+    space: uuid::Uuid,
+}
+
+/// Each device's role: device 2 is a reader.
+const ROLES: [&str; 3] = ["editor", "editor", "reader"];
+
+impl Net {
+    /// Devices 0 and 1 (the writers) hold a live query of the docs;
+    /// device 2 when `reader_live`.
+    fn new(reader_live: bool) -> Self {
+        Self::with(reader_live, "reader")
+    }
+
+    /// [`Self::new`], with device 2 in `role` (`editor`: it may resolve).
+    fn with(reader_live: bool, role: &str) -> Self {
+        let live = [true, true, reader_live];
+        let roles = [ROLES[0], ROLES[1], role];
+        let server = block_on(Db::open(DbConfig::new(schema(), common::identity(0)))).unwrap();
+        block_on(server.set_authority()).unwrap();
+        let mut net = Net {
+            server,
+            devices: Vec::new(),
+            space: uuid::Uuid::nil(),
+        };
+        let mut key = None;
+        for (i, role) in roles.into_iter().enumerate() {
+            let client = block_on(E2eeClient::open(ClientConfig {
+                store: Rc::new(MemoryStore::new()),
+                declarations: declarations(),
+                account_id: ALICE.to_owned(),
+                registry: Registry::builtin(),
+                random: Box::new(OsRandom),
+                device_account: None,
+            }))
+            .unwrap();
+            // Held still from here on: the test steps it.
+            client.advance_settle_clock(Duration::ZERO);
+            client.set_merge_mismatch_check(true);
+            let db = block_on(Db::open(
+                DbConfig::new(
+                    schema(),
+                    DbIdentity {
+                        node: NodeUuid::from_bytes([1 + i as u8; 16]),
+                        author: author(i),
+                    },
+                )
+                .with_e2ee(client.hooks()),
+            ))
+            .unwrap();
+            let link = link(&net.server, &db, author(i), role);
+            // A device without a live query of the docs still holds them,
+            // through one of their plaintext columns alone: it never
+            // derives `body` live, so it never makes a mark due.
+            let query = match live[i] {
+                true => Query::from("docs"),
+                false => Query::from("docs").select(["title"]),
+            };
+            let live = Some(RefCell::new(
+                block_on(db.subscribe(&db.prepare_query(&query).unwrap(), Default::default()))
+                    .unwrap(),
+            ));
+            net.devices.push(Device {
+                client,
+                db,
+                _link: link,
+                live,
+            });
+            net.sync(&[i]);
+            assert!(block_on(net.devices[i].client.prepare(&net.devices[i].db)).unwrap());
+            if i == 0 {
+                net.space = block_on(net.devices[0].db.insert(
+                    "projects",
+                    BTreeMap::from([("name".to_owned(), text("plans"))]),
+                    Default::default(),
+                ))
+                .unwrap()
+                .row_uuid()
+                .0;
+                net.sync(&[0]);
+                let address = common::address(&net.devices[0].db, net.space);
+                key = Some(new_space_key(
+                    &net.devices[0].client.device().unwrap(),
+                    &address,
+                ));
+            }
+            let held = key.clone().unwrap();
+            net.devices[i]
+                .client
+                .record_fixture_rotation_check(held.address());
+            block_on(net.devices[i].client.keep(held)).unwrap();
+        }
+        net.sync_all();
+        net
+    }
+
+    fn sync(&self, online: &[usize]) {
+        for _ in 0..12 {
+            for &i in online {
+                block_on(self.devices[i].db.tick()).unwrap();
+            }
+            block_on(self.server.tick()).unwrap();
+        }
+        for &i in online {
+            block_on(self.devices[i].db.tick()).unwrap();
+        }
+    }
+
+    fn sync_all(&self) {
+        self.sync(&[0, 1, 2]);
+    }
+
+    /// The resolve pass of each of `devices`, as their runtimes run it.
+    fn resolve(&self, devices: &[usize]) {
+        for &i in devices {
+            block_on(self.devices[i].client.resolve_merges(&self.devices[i].db)).unwrap();
+        }
+    }
+
+    /// Rounds of resolve passes and syncs, the clock still.
+    fn settle(&self, resolvers: &[usize]) {
+        for _ in 0..4 {
+            self.resolve(resolvers);
+            self.sync_all();
+        }
+        self.resolve(resolvers);
+    }
+
+    /// Every device's clock moves on by `by`.
+    fn advance(&self, by: Duration) {
+        for device in &self.devices {
+            device.client.advance_settle_clock(by);
+        }
+    }
+
+    fn insert(&self, i: usize, body: &str) -> RowUuid {
+        block_on(self.devices[i].db.insert(
+            "docs",
+            BTreeMap::from([
+                ("projectId".to_owned(), Value::Uuid(self.space)),
+                ("title".to_owned(), text("t")),
+                ("role".to_owned(), text("editor")),
+                ("body".to_owned(), text(body)),
+            ]),
+            Default::default(),
+        ))
+        .unwrap()
+        .row_uuid()
+    }
+
+    fn write(&self, i: usize, row: RowUuid, column: &str, value: &str) {
+        block_on(self.devices[i].db.update(
+            "docs",
+            row,
+            BTreeMap::from([(column.to_owned(), text(value))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+
+    /// Devices 0 and 1 edit `row`'s body offline over the same value; 1's
+    /// lands second and is marked. Nobody resolves yet.
+    fn concurrent(&self, row: RowUuid, left: &str, right: &str) {
+        self.write(0, row, "body", left);
+        self.write(1, row, "body", right);
+        self.sync(&[0]);
+        self.sync(&[1]);
+        self.sync_all();
+    }
+
+    /// What device `i` reads for `row`'s body, one-shot and local.
+    fn read(&self, i: usize, row: RowUuid) -> Option<String> {
+        let db = &self.devices[i].db;
+        let rows = block_on(db.all(
+            &db.prepare_query(&Query::from("docs")).unwrap(),
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+        ))
+        .unwrap();
+        let row = rows.iter().find(|r| r.row_uuid() == row)?;
+        match row.cell("body") {
+            Some(Value::String(text)) => Some(text),
+            other => panic!("not text: {other:?}"),
+        }
+    }
+
+    /// The authority's merge rows of `role`, by `at`.
+    fn rows(&self, role: &str) -> Vec<jazz::db::CurrentRow> {
+        let query = self
+            .server
+            .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+            .unwrap();
+        let mut rows: Vec<_> = block_on(self.server.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.cell("role") == Some(text(role)))
+            .collect();
+        rows.sort_by_key(|row| match row.cell("at") {
+            Some(Value::I64(at)) => at,
+            _ => 0,
+        });
+        rows
+    }
+
+    fn metrics(&self, i: usize) -> MergeResolutionMetrics {
+        self.devices[i].client.merge_resolution_metrics()
+    }
+
+    fn live_updates(&self, i: usize) {
+        if let Some(live) = &self.devices[i].live {
+            while live.borrow_mut().try_next_event().is_some() {}
+        }
+    }
+}
+
+fn kind(row: &jazz::db::CurrentRow) -> Option<String> {
+    match row.cell("kind") {
+        Some(Value::String(kind)) => Some(kind),
+        Some(Value::Nullable(Some(inner))) => match *inner {
+            Value::String(kind) => Some(kind),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---- triggers ----
+
+/// Contract: one-shot reads derive the merge and never resolve it, however
+/// long the mark stays unresolved and however often they read it.
+#[test]
+fn one_shot_reads_never_resolve() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    assert_eq!(net.rows("mark").len(), 1);
+    for _ in 0..3 {
+        for i in 0..3 {
+            assert_eq!(net.read(i, row).as_deref(), Some("a B C"));
+        }
+        net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER + Duration::from_secs(60));
+        // Device 2 never wrote the row: only its one-shot reads saw it.
+        net.settle(&[2]);
+    }
+    assert!(net.rows("resolution").is_empty());
+    let metrics = net.metrics(2);
+    assert_eq!(metrics.unresolved, 1, "known unresolved: {metrics:?}");
+    assert_eq!(metrics.in_flight, 0);
+}
+
+/// Contract: the writer resolves its own marked write as soon as its write
+/// settles, before any live reader's delay runs out: the fallback never
+/// fires, and readers adopt the writer's resolution with no emission.
+#[test]
+fn the_writer_resolves_first() {
+    let net = Net::new(true);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    for i in 0..3 {
+        net.live_updates(i);
+    }
+    net.settle(&[0, 1, 2]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 1, "resolved at once");
+    assert_eq!(kind(&resolutions[0]).as_deref(), Some("merged"));
+    assert_eq!(net.metrics(1).resolved_by_writer, 1, "{:?}", net.metrics(1));
+    // The delay passes: nobody else resolves.
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER + Duration::from_millis(1));
+    net.settle(&[0, 1, 2]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    for i in 0..3 {
+        let metrics = net.metrics(i);
+        assert_eq!(metrics.resolved_by_fallback, 0, "device {i}: {metrics:?}");
+        assert_eq!(metrics.unresolved, 0, "device {i}: {metrics:?}");
+        assert_eq!(net.read(i, row).as_deref(), Some("a B C"));
+    }
+}
+
+/// Contract: when the writer does not resolve, another editor holding the
+/// row in a live query resolves after 2 s plus at most 2 s, never before 2 s.
+#[test]
+fn the_fallback_fires_after_the_delay() {
+    let net = Net::with(true, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    // The writers never run a resolve pass; device 2's live read saw the
+    // mark at this clock.
+    net.settle(&[2]);
+    assert!(net.rows("resolution").is_empty());
+    net.advance(RESOLUTION_DELAY - Duration::from_millis(1));
+    net.settle(&[2]);
+    assert!(net.rows("resolution").is_empty(), "not before the delay");
+    net.advance(RESOLUTION_JITTER + Duration::from_millis(2));
+    net.settle(&[2]);
+    assert_eq!(net.rows("resolution").len(), 1, "after delay and jitter");
+    let metrics = net.metrics(2);
+    assert_eq!(metrics.resolved_by_fallback, 1, "{metrics:?}");
+    assert_eq!(metrics.resolved_by_writer, 0);
+}
+
+/// Contract: a client writing the row (here only its plaintext title)
+/// resolves the row's unresolved marks at once, in commits of their own.
+#[test]
+fn an_explicit_write_resolves() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.read(0, row);
+    net.settle(&[0]);
+    assert!(net.rows("resolution").is_empty());
+    net.write(0, row, "title", "renamed");
+    net.settle(&[0]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(net.metrics(0).resolved_by_write, 1, "{:?}", net.metrics(0));
+    for i in 0..3 {
+        assert_eq!(net.read(i, row).as_deref(), Some("a B C"));
+    }
+}
+
+// ---- permissions ----
+
+/// Contract: a read-only member derives every merge but never stores a
+/// resolution. It may not tell from its replica (claims live at the
+/// authority), so its first attempt is refused `authorization-denied`, and
+/// it never tries that row again in this session.
+#[test]
+fn a_read_only_member_derives_but_never_resolves() {
+    let net = Net::new(true);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.settle(&[2]);
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    net.settle(&[2]);
+    assert!(net.rows("resolution").is_empty());
+    assert_eq!(net.read(2, row).as_deref(), Some("a B C"));
+    assert_eq!(net.metrics(2).refused, 1, "{:?}", net.metrics(2));
+    // A second mark of the same row: derived, not even tried.
+    net.concurrent(row, "x a B C", "a B C y");
+    net.settle(&[2]);
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    net.settle(&[2]);
+    assert!(net.rows("resolution").is_empty());
+    assert_eq!(net.read(2, row).as_deref(), Some("x a B C y"));
+    let metrics = net.metrics(2);
+    assert_eq!((metrics.refused, metrics.in_flight), (1, 0), "{metrics:?}");
+}
+
+// ---- unreadable ----
+
+/// Contract: a marked write whose `sent` does not decrypt is resolved
+/// `unreadable` (no value), and a later mark of the cell resolves `merged`
+/// over it: it blocks nothing.
+#[test]
+fn an_unreadable_sent_resolves_unreadable_and_blocks_nothing() {
+    let net = Net::new(false);
+    let row = net.insert(0, "one two");
+    net.sync_all();
+    // A keyless writer, offline over the same value as device 0, stores
+    // bytes no key opens; it lands second and is marked.
+    let keyless = block_on(Db::open(DbConfig::new(
+        schema(),
+        DbIdentity {
+            node: NodeUuid::from_bytes([9; 16]),
+            author: author(9),
+        },
+    )))
+    .unwrap();
+    let _link = link(&net.server, &keyless, author(9), "editor");
+    let _docs = block_on(keyless.subscribe(
+        &keyless.prepare_query(&Query::from("docs")).unwrap(),
+        Default::default(),
+    ))
+    .unwrap();
+    for _ in 0..12 {
+        block_on(keyless.tick()).unwrap();
+        block_on(net.server.tick()).unwrap();
+    }
+    net.write(0, row, "body", "one two three");
+    net.sync(&[0]);
+    block_on(keyless.update(
+        "docs",
+        row,
+        BTreeMap::from([(
+            "body".to_owned(),
+            Value::Bytes(b"garbage that is no cell record of this column at all".to_vec()),
+        )]),
+        Default::default(),
+    ))
+    .unwrap();
+    for _ in 0..12 {
+        block_on(keyless.tick()).unwrap();
+        block_on(net.server.tick()).unwrap();
+    }
+    net.sync_all();
+    assert_eq!(net.rows("mark").len(), 1, "the keyless write is marked");
+    net.settle(&[0]);
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    net.settle(&[0]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 1);
+    assert_eq!(kind(&resolutions[0]).as_deref(), Some("unreadable"));
+    assert_eq!(
+        resolutions[0].cell("value"),
+        Some(Value::Nullable(None)),
+        "no value"
+    );
+    // Later writes merge over it as an absent held and resolve `merged`.
+    net.concurrent(row, "left", "right");
+    net.settle(&[0, 1]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 2, "the later mark resolves too");
+    assert_eq!(kind(&resolutions[1]).as_deref(), Some("merged"));
+    assert_eq!(net.read(2, row), net.read(0, row));
+}
+
+// ---- concurrency ----
+
+/// Contract: three resolvers race over the same two marks of one cell;
+/// each mark is resolved exactly once, the others adopt it
+/// (`already-resolved`), and every reader shows the stored resolutions.
+#[test]
+fn concurrent_resolvers_resolve_each_mark_exactly_once() {
+    let net = Net::new(true);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.concurrent(row, "x a B C", "a B C y");
+    assert_eq!(net.rows("mark").len(), 2);
+    // Everybody's delay passes before anybody syncs again.
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    net.resolve(&[0, 1, 2]);
+    net.sync_all();
+    net.settle(&[0, 1, 2]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 2, "one per mark");
+    let (mut accepted, mut adopted) = (0, 0);
+    for i in 0..3 {
+        let metrics = net.metrics(i);
+        accepted += metrics.resolved_by_writer
+            + metrics.resolved_by_write
+            + metrics.resolved_by_fallback;
+        adopted += metrics.adopted;
+        assert_eq!(metrics.in_flight, 0, "device {i}: {metrics:?}");
+        assert_eq!(net.read(i, row).as_deref(), Some("x a B C y"));
+    }
+    assert_eq!(accepted, 2);
+    assert!(adopted <= 4, "the rest adopted, never stored");
+}
+
+// ---- transactions ----
+
+/// Contract: a resolution never joins an application transaction. A
+/// client writing the row inside an open transaction resolves the row's
+/// mark in a commit of its own; the transaction commits on its own (R20
+/// would refuse a bundle `malformed`) and is accepted.
+#[test]
+fn no_resolution_joins_an_app_transaction() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.read(0, row);
+    let db = &net.devices[0].db;
+    let tx = block_on(db.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        BTreeMap::from([("title".to_owned(), text("in a transaction"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    // The resolver runs while the transaction is open.
+    net.resolve(&[0]);
+    let receipt = block_on(tx.commit()).unwrap();
+    net.settle(&[0]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    block_on(db.wait_for_transaction(receipt.0, jazz::tx::DurabilityTier::Global))
+        .expect("the app's transaction is accepted on its own");
+    let title = block_on(net.server.all(
+        &net.server.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap()
+    .into_iter()
+    .find(|r| r.row_uuid() == row)
+    .unwrap()
+    .cell("title");
+    assert_eq!(title, Some(text("in a transaction")));
+}
+
+/// Contract: nothing the resolver does reaches the app as a rejection or
+/// a report, except refusals it does not retry.
+#[test]
+fn handled_refusals_are_not_reported() {
+    let net = Net::new(true);
+    let told: Rc<RefCell<Vec<Report>>> = Rc::default();
+    let sink = told.clone();
+    net.devices[2]
+        .client
+        .on_report(move |report| sink.borrow_mut().push(report.clone()));
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    net.resolve(&[0, 1, 2]);
+    net.settle(&[0, 1, 2]);
+    net.devices[2].client.flush_reports();
+    assert!(
+        !told
+            .borrow()
+            .iter()
+            .any(|r| matches!(r, Report::MergeResolutionRefused { .. })),
+        "{:?}",
+        told.borrow()
+    );
+    block_on(net.devices[2].db.wait_for_sync(jazz::tx::DurabilityTier::Global, None))
+        .expect("no rejection of the app's");
+}

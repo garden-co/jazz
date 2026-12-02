@@ -13,6 +13,10 @@
 //!     live read     == twin's live or one-shot value now (never one it moved past)
 //!     no read shows a merged write's value as sent once the twin moved off it
 //!   at the end, all online: everything equal, nothing pending
+//!   resolutions (plan step 8): resolver devices save merges in random order,
+//!     after random delays, some devices never; at the end every stored
+//!     resolution equals the twin's merged value for that write (the
+//!     effective history), and no device ever reports `merge-mismatch`
 //! ```
 //!
 //! **The app.** `projects(name)` is the space table; `docs(projectId, title,
@@ -48,7 +52,15 @@
 //! `merge-pending`: accepted for that reader through a draft view, at the
 //! end too. Every value it does show must still be the twin's.
 //!
-//! `JAZZ_E2EE_MERGE_FUZZ_SEEDS` and `JAZZ_E2EE_MERGE_FUZZ_STEPS` scale it;
+//! **Resolutions.** A second random stream, so every seed's schedule is
+//! unchanged, picks which devices ever resolve (some never do) and, between
+//! steps, runs a resolve pass on one of them after moving its clock on by
+//! 0–5 s: writers resolve their own marks at once, live reads after the
+//! 2 s + 0–2 s delay, in whatever order the passes and syncs fall. A
+//! device's clock is held still and moves only there.
+//!
+//! `JAZZ_E2EE_MERGE_FUZZ_NO_RESOLVE` turns resolving off (a replay of the
+//! schedule alone). `JAZZ_E2EE_MERGE_FUZZ_SEEDS` and `JAZZ_E2EE_MERGE_FUZZ_STEPS` scale it;
 //! `JAZZ_E2EE_MERGE_FUZZ_SEED=<n>` replays one seed (a failure prints it,
 //! with its configuration and every step).
 
@@ -352,6 +364,8 @@ type Shown = Result<Doc, &'static str>;
 struct Device {
     db: Db,
     client: Option<E2eeClient>,
+    /// What the runtime reported (encrypted), kept across restarts.
+    reports: Rc<RefCell<Vec<jazz_e2ee_client::Report>>>,
     link: Option<Upstream>,
     /// Live reads of the docs through each view, with the docs each shows.
     docs: Vec<(View, jazz::db::SubscriptionStream, BTreeMap<RowUuid, Doc>)>,
@@ -380,6 +394,8 @@ struct World {
     devices: Vec<RefCell<Device>>,
     stores: Stores,
     key: RefCell<Option<jazz_e2ee::protocol::content::HeldSpace>>,
+    /// Each device's reports, across its restarts.
+    reports: Vec<Rc<RefCell<Vec<jazz_e2ee_client::Report>>>>,
 }
 
 const PROJECT: [u8; 16] = [
@@ -415,6 +431,7 @@ impl World {
             devices: Vec::new(),
             stores,
             key: RefCell::new(None),
+            reports: (0..DEVICES).map(|_| Rc::default()).collect(),
         };
         let mut world = world;
         // The project, inserted by the authority itself.
@@ -469,6 +486,10 @@ impl World {
             .unwrap();
             client.set_merge_budget(self.config.budget);
             client.set_merge_mismatch_check(true);
+            // Held still: resolve steps move it on.
+            client.advance_settle_clock(std::time::Duration::ZERO);
+            let sink = self.reports[i].clone();
+            client.on_report(move |report| sink.borrow_mut().push(report.clone()));
             client
         });
         let who = author(i);
@@ -490,6 +511,7 @@ impl World {
         Device {
             db,
             client,
+            reports: self.reports[i].clone(),
             link: None,
             docs: Vec::new(),
         }
@@ -537,6 +559,17 @@ impl World {
         for view in self.views() {
             self.watch(i, view);
         }
+    }
+
+    /// Device `i`'s clock moves on by `after_ms`, then it runs a resolve
+    /// pass, as its runtime would.
+    fn resolve(&self, i: usize, after_ms: u64) {
+        let device = self.devices[i].borrow();
+        let Some(client) = &device.client else {
+            return;
+        };
+        client.advance_settle_clock(std::time::Duration::from_millis(after_ms));
+        block_on(client.resolve_merges(&device.db)).unwrap();
     }
 
     /// A fresh link for device `i` (a reconnect: the read resumes).
@@ -1293,6 +1326,9 @@ enum Step {
     RelayForgets,
     /// Both authorities capture their state: frozen views are at it.
     Capture,
+    /// Device `device`'s clock moves on by `after_ms`, then its runtime
+    /// runs a resolve pass (encrypted only: plaintext Core merged already).
+    Resolve { device: usize, after_ms: u64 },
 }
 
 /// Values a device has shown, per view, row and column.
@@ -1324,6 +1360,10 @@ struct Run {
     branched_deletes: bool,
     /// Steps drawn so far (skipped ones included): what a replay needs.
     drawn: usize,
+    /// The devices that ever resolve (plan step 8): the others never do.
+    resolvers: Vec<usize>,
+    /// Resolutions the history check compared.
+    resolved: usize,
 }
 
 impl Run {
@@ -1360,7 +1400,163 @@ impl Run {
             pending_seen: 0,
             branched_deletes: false,
             drawn: 0,
+            // From their own stream: the seed's app and schedule stay as
+            // they were. Sometimes nobody resolves at all.
+            // `JAZZ_E2EE_MERGE_FUZZ_NO_RESOLVE` replays a seed with nobody
+            // resolving: step 7's schedule.
+            resolvers: {
+                let mut rng = Lcg::new(seed ^ 0x5e5e_0b0b_d00d_f00d);
+                let all: Vec<usize> = (0..DEVICES).filter(|_| rng.chance(2, 3)).collect();
+                if std::env::var_os("JAZZ_E2EE_MERGE_FUZZ_NO_RESOLVE").is_some() {
+                    Vec::new()
+                } else {
+                    all
+                }
+            },
+            resolved: 0,
         }
+    }
+
+    /// Between steps, from `rng` (its own stream): sometimes a resolver
+    /// moves its clock on and runs a resolve pass.
+    fn maybe_resolve(&mut self, rng: &mut Lcg) {
+        if self.resolvers.is_empty() || !rng.chance(1, 3) {
+            return;
+        }
+        let device = self.resolvers[rng.usize(self.resolvers.len())];
+        let after_ms = if rng.chance(1, 2) {
+            0
+        } else {
+            rng.usize(5_001) as u64
+        };
+        self.apply(Step::Resolve { device, after_ms });
+    }
+
+    /// Fail on what no device may ever report: a stored resolution that
+    /// differs from its derivation (`merge-mismatch`, on in the simulator),
+    /// or a resolution refused for a reason the resolver does not handle.
+    fn check_reports(&self) {
+        for (i, device) in self.encrypted.devices.iter().enumerate() {
+            let device = device.borrow();
+            if let Some(client) = &device.client {
+                client.flush_reports();
+            }
+            for report in device.reports.borrow().iter() {
+                if matches!(
+                    report,
+                    jazz_e2ee_client::Report::MergeMismatch { .. }
+                        | jazz_e2ee_client::Report::MergeResolutionRefused { .. }
+                ) {
+                    self.fail(format!("device {i} reported {report:?}"));
+                }
+            }
+        }
+    }
+
+    /// The effective history (E2EE §5.7): each merged write's stored
+    /// resolution, opened, is the value the plaintext authority stored for
+    /// that write. The twins' writes pair by row, column and branch in
+    /// order (their decisions are equal, `INV-E2EE-MERGE-1`); their seqs
+    /// differ, as resolutions are commits of their own. Returns how many
+    /// resolutions it compared.
+    fn check_history(&self) -> usize {
+        type Cell = (RowUuid, String, Vec<u8>);
+        let by_cell = |decisions: Vec<jazz::db::DecisionRecord>| {
+            let mut out: BTreeMap<Cell, Vec<u64>> = BTreeMap::new();
+            for decision in decisions {
+                // By logical name: a stored name carries a version suffix
+                // (`body~6db0a5`) that differs between the twins.
+                let column = decision
+                    .column
+                    .split('~')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                out.entry((decision.row, column, decision.branch))
+                    .or_default()
+                    .push(decision.at);
+            }
+            out
+        };
+        let plain = by_cell(self.plain.server.merge_decisions_for_test());
+        let encrypted = by_cell(self.encrypted.server.merge_decisions_for_test());
+        let server = &self.encrypted.server;
+        let column_ids: BTreeMap<uuid::Uuid, &str> = ENCRYPTED
+            .iter()
+            .map(|column| {
+                let id = block_on(server.column_identity("docs", column))
+                    .unwrap()
+                    .unwrap();
+                (id.0, *column)
+            })
+            .collect();
+        let resolutions = block_on(server.all(
+            &server.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap(),
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+        ))
+        .unwrap();
+        let device = self.encrypted.devices[0].borrow();
+        let client = device.client.as_ref().unwrap();
+        let mut compared = 0;
+        for resolution in resolutions {
+            if resolution.cell("role") != Some(Value::String("resolution".to_owned())) {
+                continue;
+            }
+            let (Some(Value::Uuid(row)), Some(Value::Bytes(branch)), Some(Value::Uuid(column)), Some(Value::I64(at))) = (
+                resolution.cell("rowId"),
+                resolution.cell("branch"),
+                resolution.cell("columnId"),
+                resolution.cell("at"),
+            ) else {
+                self.fail(format!("a resolution row without its key: {resolution:?}"));
+            };
+            let row = RowUuid(row);
+            let column = column_ids[&column];
+            let cell = (row, column.to_owned(), branch.clone());
+            let Some(n) = encrypted
+                .get(&cell)
+                .and_then(|ats| ats.iter().position(|seq| *seq == at as u64))
+            else {
+                self.fail(format!(
+                    "a resolution of no mark: {row:?}.{column} at {at} on {branch:?}; decisions {:?}",
+                    encrypted.iter().filter(|(cell, _)| cell.0 == row).collect::<Vec<_>>()
+                ));
+            };
+            let Some(&twin_at) = plain.get(&cell).and_then(|ats| ats.get(n)) else {
+                self.fail(format!("{row:?}.{column}: merge {n} has no plaintext twin"));
+            };
+            let twin = block_on(self.plain.server.stored_by_ref_for_test(
+                "docs",
+                row,
+                column,
+                &CellRef::Effective(branch.clone(), twin_at),
+            ))
+            .unwrap()
+            .map(|value| text_of(Some(value)));
+            let stored = match resolution.cell("value") {
+                Some(Value::Nullable(Some(inner))) => match *inner {
+                    Value::Bytes(bytes) => bytes,
+                    other => self.fail(format!("a resolution value {other:?}")),
+                },
+                Some(Value::Bytes(bytes)) => bytes,
+                other => self.fail(format!(
+                    "{row:?}.{column} at {at}: a resolution without a value ({other:?}), \
+                     though every write of the simulator decrypts"
+                )),
+            };
+            let opened = client
+                .open_cell_for_test("docs", row, column, uuid::Uuid::from_bytes(PROJECT), &stored)
+                .unwrap_or_else(|| {
+                    self.fail(format!("{row:?}.{column} at {at}: the resolution does not open"))
+                });
+            if Some(opened.clone()) != twin {
+                self.fail(format!(
+                    "{row:?}.{column}: merge {n} resolved as {opened:?}; the plaintext app stored {twin:?}"
+                ));
+            }
+            compared += 1;
+        }
+        compared
     }
 
     fn fail(&self, what: String) -> ! {
@@ -1503,6 +1699,10 @@ impl Run {
                 self.plain.capture();
                 true
             }
+            Step::Resolve { device, after_ms } => {
+                self.encrypted.resolve(*device, *after_ms);
+                true
+            }
         };
         if applied {
             match &step {
@@ -1617,6 +1817,32 @@ impl Run {
                         "device {device}: a read waits for chunks that never arrive"
                     ))
                 })
+            };
+            // A device whose own resolutions still wait to upload (commits
+            // the plaintext twin never makes) may take a round longer to
+            // hear the rest: it gets one, in both twins alike, while it
+            // shows a value other than the twin's.
+            let (plain, encrypted) = {
+                let (mut plain, mut encrypted) = (plain, encrypted);
+                for _ in 0..3 {
+                    let lagging = self.encrypted.db(device).pending_upload_count()
+                        > self.plain.db(device).pending_upload_count();
+                    let differs = plain.iter().any(|(view, rows)| {
+                        rows.iter().any(|(row, shown)| {
+                            matches!(encrypted[view].get(row), Some(Ok(e)) if shown.as_ref().ok() != Some(e))
+                        })
+                    });
+                    if settled || !lagging || !differs {
+                        break;
+                    }
+                    self.plain.sync_rounds(&[device], 1);
+                    self.encrypted.sync_rounds(&[device], 1);
+                    match (self.plain.read(device), self.encrypted.read(device)) {
+                        (Some(p), Some(e)) => (plain, encrypted) = (p, e),
+                        _ => break,
+                    }
+                }
+                (plain, encrypted)
             };
             for (view, plain) in &plain {
                 let encrypted = &encrypted[view];
@@ -1909,16 +2135,27 @@ pub(crate) fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> 
     let mut run = Run::new(seed);
     run.branched_deletes = branched_deletes;
     let mut rng = Lcg::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+    let mut resolving = Lcg::new(seed ^ 0x0123_4567_89ab_cdef);
     for n in 0..steps {
         run.step(&mut rng, n);
+        run.maybe_resolve(&mut resolving);
         run.check(false);
     }
-    // Everyone online, long enough for every fetch to be answered.
+    // Everyone online, long enough for every fetch to be answered; the
+    // resolvers' delays pass and they resolve what they hold.
     for _ in 0..3 {
+        for device in run.resolvers.clone() {
+            run.apply(Step::Resolve {
+                device,
+                after_ms: 5_000,
+            });
+        }
         run.encrypted.sync_all();
         run.plain.sync_all();
     }
     run.check(true);
+    run.check_reports();
+    run.resolved += run.check_history();
     let marks = block_on(
         run.encrypted.server.all(
             &run.encrypted
@@ -1930,7 +2167,13 @@ pub(crate) fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> 
     )
     .unwrap()
     .len();
+    RESOLVED.with(|resolved| resolved.set(resolved.get() + run.resolved));
     (marks, run.pending_seen)
+}
+
+thread_local! {
+    /// Resolutions the history checks compared, over the seeds run.
+    static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Contract: for every seed, every key holder's reads equal the plaintext
@@ -1964,8 +2207,17 @@ fn encrypted_text_merges_read_as_the_plaintext_app_reads() {
             pending >= seeds.div_ceil(4),
             "{pending} reads caught a row mid-fetch over {seeds} seeds"
         );
+        // And resolutions must be stored and checked against the twin.
+        let resolved = RESOLVED.with(std::cell::Cell::get);
+        assert!(
+            resolved >= seeds.div_ceil(2),
+            "{resolved} resolutions checked over {seeds} seeds"
+        );
     }
-    eprintln!("merge rows: {marks}, reads that waited on inputs: {pending}");
+    eprintln!(
+        "merge rows: {marks}, reads that waited on inputs: {pending}, resolutions checked: {}",
+        RESOLVED.with(std::cell::Cell::get)
+    );
 }
 
 /// Seed 69: an offline device writes a row on main while the draft holds

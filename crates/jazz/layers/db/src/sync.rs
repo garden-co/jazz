@@ -9096,6 +9096,22 @@ impl Store {
         }
     }
 
+    /// Whether `node`'s commit accepted at `seq` exists (by
+    /// `_jazz_transactions_by_t`).
+    pub(crate) async fn settled_at(&self, node: [u8; 16], seq: u64) -> Result<bool, Error> {
+        let found = self
+            .conn
+            .cached_row(
+                "SELECT count(*) FROM _jazz_transactions AS t JOIN _jazz_nodes AS n ON n.n = t.n \
+             WHERE t.t = ?2 AND n.node = ?1",
+                crate::storage::params![node.to_vec(), Pos::at(seq).t()],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .map_err(storage)?;
+        Ok(found > 0)
+    }
+
     /// Where each of `own` (this replica's commits unsettled at a
     /// serializable snapshot) has since landed.
     pub(crate) async fn own_landings(&self, own: &[u64]) -> Result<HashMap<u64, Pos>, Error> {

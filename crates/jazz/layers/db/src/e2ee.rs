@@ -259,6 +259,10 @@ pub struct ReadSite<'a> {
     /// reads before writing (protocol §4.4): any row the hook would leave
     /// out fails the read.
     pub strict: bool,
+    /// A live query's read (a subscription's run or update), as opposed to
+    /// a one-shot read: only a live query's reader resolves pending merges
+    /// it holds (protocol §5.7, "Resolving").
+    pub live: bool,
     /// The table the rows are of.
     pub table: &'a str,
     /// The query read, as executed (after [`E2eeHooks::plan_query`]).
@@ -315,6 +319,19 @@ pub struct MergeMark {
     /// store does not hold (a resolution needs none), and for a mark the
     /// hooks said they hold the value of ([`E2eeHooks::merge_derived`]).
     pub inputs: Option<MergeInputs>,
+    /// The mark row's own identity, as a resolution of it names it
+    /// (protocol §1.3, R20): `None` when the store holds a resolution
+    /// without its mark row.
+    pub row: Option<MergeMarkRow>,
+}
+
+/// What a resolution of a mark repeats from its mark row (protocol §1.3):
+/// the target's catalogue identities and the inputs digest it merged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeMarkRow {
+    pub table_id: uuid::Uuid,
+    pub column_id: uuid::Uuid,
+    pub inputs: Vec<u8>,
 }
 
 /// A mark's merge inputs, each as stored (protocol §5.7, "Merge inputs").

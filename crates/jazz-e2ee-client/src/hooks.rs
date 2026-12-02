@@ -113,7 +113,7 @@ pub(crate) fn code(error: DataError) -> UnreadableCode {
     }
 }
 
-fn column<'a>(
+pub(crate) fn column<'a>(
     catalogue: &'a Catalogue,
     table: &str,
     name: &str,
@@ -170,6 +170,40 @@ impl Hooks {
                 }
             };
             self.shared.report(report);
+        }
+    }
+
+    /// What a derivation found for the resolver ([`crate::resolve`]): the
+    /// marks it may save, made due by a live read after the delay, and the
+    /// marks found resolved.
+    fn note_marks(
+        &self,
+        live: bool,
+        space: &SpaceAddress,
+        unresolved: Vec<(crate::merges::MarkKey, jazz::e2ee::MergeMarkRow, crate::resolve::Outcome)>,
+        resolved: Vec<crate::merges::MarkKey>,
+    ) {
+        if unresolved.is_empty() && resolved.is_empty() {
+            return;
+        }
+        let now = self.shared.now();
+        let mut merges = self.shared.merges.borrow_mut();
+        for key in &resolved {
+            merges.resolver.resolved(key);
+        }
+        for (key, row, outcome) in unresolved {
+            let jitter = if live { self.shared.resolution_jitter() } else { Default::default() };
+            merges.resolver.observe(
+                crate::resolve::Seen {
+                    key,
+                    row,
+                    space: space.clone(),
+                    outcome,
+                },
+                live,
+                now,
+                jitter,
+            );
         }
     }
 
@@ -396,6 +430,20 @@ impl E2eeHooks for Hooks {
         let Some(plan) = self.plan(write.table) else {
             return Ok(());
         };
+        // An explicit write of a row with encrypted text columns: the
+        // row's unresolved marks are resolved at once, in a commit of their
+        // own, and so are the marks this write gets (protocol §5.7,
+        // "Resolving"). An insert has none yet.
+        if matches!(write.kind, WriteKind::Update | WriteKind::Upsert)
+            && plan.columns.values().any(|codec| codec.merge.is_some())
+        {
+            let now = self.shared.now();
+            self.shared
+                .merges
+                .borrow_mut()
+                .resolver
+                .note_write(write.table, write.row, now);
+        }
         let refused = |message: &str| SealError::Refused(rejected(message));
         if self.shared.keys.borrow().closed {
             return Err(SealError::Refused(closed()));
@@ -700,10 +748,15 @@ impl E2eeHooks for Hooks {
                             state: &self.shared.merges,
                             notices: Vec::new(),
                             done: Vec::new(),
+                            unresolved: Vec::new(),
+                            resolved: Vec::new(),
                         };
                         let effective = deriver.effective(derivation).map_err(failed)?;
                         let notices = std::mem::take(&mut deriver.notices);
+                        let unresolved = std::mem::take(&mut deriver.unresolved);
+                        let resolved = std::mem::take(&mut deriver.resolved);
                         self.merge_notices(site.table, row_uuid, name, &address, notices);
+                        self.note_marks(site.live, &address, unresolved, resolved);
                         Some(match effective {
                             Effective::Value(value) => {
                                 let value = match value {
