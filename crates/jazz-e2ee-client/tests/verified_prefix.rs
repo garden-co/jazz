@@ -789,3 +789,142 @@ fn two_devices_rotating_from_one_version_make_one_successor_of_it() {
         assert_eq!(alice.held_depths(space).last(), Some(&3));
     });
 }
+
+/// Every document in `store`, with its revision: each save moves one on.
+fn revisions(store: &MemoryStore) -> BTreeMap<String, u64> {
+    let mut revisions = BTreeMap::new();
+    for scope in store.scopes() {
+        for doc in block_on(store.list(&scope)).unwrap() {
+            let stored = block_on(store.load(&scope, &doc)).unwrap().unwrap();
+            revisions.insert(doc, stored.revision);
+        }
+    }
+    revisions
+}
+
+/// The saves since `before`, by kind of document (`held`, `chain`, ...).
+fn saves_since(before: &BTreeMap<String, u64>, store: &MemoryStore) -> BTreeMap<String, u64> {
+    let mut saves = BTreeMap::new();
+    for (doc, revision) in revisions(store) {
+        let made = revision - before.get(&doc).copied().unwrap_or(0);
+        if made > 0 {
+            let kind = doc.split('-').next().unwrap().to_owned();
+            *saves.entry(kind).or_default() += made;
+        }
+    }
+    saves
+}
+
+fn saves(kinds: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    kinds
+        .iter()
+        .map(|(kind, count)| (kind.to_string(), *count))
+        .collect()
+}
+
+/// Contract: an acquisition that changes nothing bob holds writes nothing
+/// to his private store, in the session that acquired the keys and after a
+/// restart; one that adds a key writes the held-key document once and the
+/// deeper held-chain record once; a restart after each reads back the keys
+/// and resumes from the recorded prefix.
+///
+/// ```text
+/// bob ──acquire (K0..K2)──► store ──acquire (nothing new)──► no save
+///     ──reopen──acquire (nothing new)──► no save
+/// alice ──rotate──► bob ──acquire (K3)──► held ×1, chain ×1
+///     ──reopen──acquire (nothing new)──► resumed, no save, K0..K3 held
+/// ```
+#[test]
+fn an_acquisition_that_changes_nothing_writes_nothing() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space), [0, 1, 2]);
+
+        let before = revisions(&bob.store);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(saves_since(&before, &bob.store), saves(&[]), "same session");
+
+        let reopened = Device::open(&server, bob.who, bob.store.clone(), 3);
+        assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+        let before = revisions(&bob.store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(
+            saves_since(&before, &bob.store),
+            saves(&[]),
+            "after a restart"
+        );
+        assert_eq!(counts(&reopened).resumed, 1);
+
+        alice.rotate(&server, space);
+        let before = revisions(&bob.store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(
+            saves_since(&before, &bob.store),
+            saves(&[("chain", 1), ("held", 1)]),
+            "a new key"
+        );
+
+        let again = Device::open(&server, bob.who, bob.store.clone(), 4);
+        assert_eq!(again.held_depths(space), [0, 1, 2, 3]);
+        let before = revisions(&bob.store);
+        assert_eq!(again.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(saves_since(&before, &bob.store), saves(&[]));
+        let resumed = counts(&again);
+        assert_eq!((resumed.resumed, resumed.successor_rows), (1, 1));
+    });
+}
+
+/// Contract: an acquisition that moves only the recorded prefix (bob's
+/// held-chain record is gone, his keys are not) writes the record once
+/// and leaves the held-key document alone; after a restart the next
+/// acquisition resumes from it.
+///
+/// ```text
+/// bob's store, chain record deleted ──reopen──acquire (full replay)──►
+///   chain ×1, held ×0 ──reopen──acquire──► resumed, no save
+/// ```
+#[test]
+fn an_acquisition_that_moves_only_the_prefix_writes_only_the_record() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, _) = bob.record();
+        let store = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            if doc != name {
+                let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+                store.overwrite(&scope, &doc, stored.bytes);
+            }
+        }
+
+        let reopened = Device::open(&server, bob.who, store.clone(), 3);
+        let before = revisions(&store);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        let replayed = counts(&reopened);
+        assert_eq!((replayed.replayed, replayed.records_written), (1, 1));
+        assert_eq!(saves_since(&before, &store), saves(&[("chain", 1)]));
+
+        let again = Device::open(&server, bob.who, store.clone(), 4);
+        assert_eq!(again.held_depths(space), [0, 1, 2]);
+        let before = revisions(&store);
+        assert_eq!(again.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(saves_since(&before, &store), saves(&[]));
+        assert_eq!(counts(&again).resumed, 1);
+    });
+}

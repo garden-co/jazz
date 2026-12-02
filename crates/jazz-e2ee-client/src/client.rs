@@ -77,8 +77,12 @@ pub struct ClientConfig<'a> {
 struct HeldDocumentState {
     /// The store's revision of the document, `None` before it exists.
     revision: Option<u64>,
-    /// Bytes confirmed by a save whose held state still matches memory.
-    confirmed_bytes: Option<Vec<u8>>,
+    /// Whether the document at `revision` stores exactly the keys held in
+    /// memory for this root: after a clean load, or a save whose state
+    /// memory still matches. A keep that changes nothing in memory then
+    /// writes nothing. Every change to the held space in memory goes
+    /// through a save (`keep`) or clears this (`clear_verified_history`).
+    stored_as_held: bool,
     /// The document's own removal counter (§6.4).
     removals: u64,
     /// Records skipped as unsupported, carried over unchanged (§6.2).
@@ -683,9 +687,15 @@ impl E2eeClient {
         for rejected in &loaded.rejected {
             self.skipped(name, rejection(rejected));
         }
+        // On open, what loads is held as it is: the document stores it
+        // exactly when nothing was skipped and any advanced verification
+        // depth was saved. Otherwise the next keep writes the document.
+        let mut stored_as_held = advance_verification
+            && loaded.rejected.is_empty()
+            && self.shared.keys.borrow().held.space(root_id).is_none();
         let mut state = HeldDocumentState {
             revision: Some(stored.revision),
-            confirmed_bytes: None,
+            stored_as_held: false,
             removals: loaded.revision,
             carried: loaded.unsupported,
             lineage: None,
@@ -711,7 +721,7 @@ impl E2eeClient {
             {
                 Ok(revision) => state.revision = Some(revision),
                 Err(StoreError::Wiped) => return Err(self.close()),
-                Err(_) => {}
+                Err(_) => stored_as_held = false,
             }
         }
         let space = match loaded.space {
@@ -726,6 +736,7 @@ impl E2eeClient {
             }
             space => space,
         };
+        state.stored_as_held = stored_as_held && space.is_some();
         documents.held.insert(root_id.to_owned(), state);
         Ok(space)
     }
@@ -1187,7 +1198,9 @@ impl E2eeClient {
     /// save, so a key the device could lose on a restart never seals a
     /// write; a failed save holds nothing. A save that meets another
     /// writer's reads its document again and merges, this device's keys
-    /// winning except over a `refused` mark.
+    /// winning except over a `refused` mark. A keep that changes nothing
+    /// held in memory writes nothing when the document already stores
+    /// what is held (`HeldSpace::keep` reports the change).
     pub async fn keep(&self, space: HeldSpace) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
@@ -1196,49 +1209,51 @@ impl E2eeClient {
         if documents.unrecognised.contains(&name) {
             return Err(ClientError::UnrecognisedDocument(name));
         }
-        let mut staged = {
+        let (mut staged, changed) = {
             let keys = self.shared.keys.borrow();
-            let base = keys.held.space(&root_id).cloned().or_else(|| {
-                documents
+            match keys.held.space(&root_id) {
+                Some(held) => {
+                    let mut base = held.clone();
+                    let changed = base.keep(space)?;
+                    (base, changed)
+                }
+                None => match documents
                     .held
                     .get(&root_id)
                     .and_then(|state| state.lineage.clone())
-            });
-            match base {
-                Some(mut base) => {
-                    base.keep(space)?;
-                    base
-                }
-                None => space,
+                {
+                    Some(mut lineage) => {
+                        lineage.keep(space)?;
+                        (lineage, true)
+                    }
+                    None => (space, true),
+                },
             }
         };
+        if !changed
+            && documents
+                .held
+                .get(&root_id)
+                .is_some_and(|state| state.stored_as_held)
+        {
+            return Ok(());
+        }
+        let mut merged = false;
         for _ in 0..SAVE_ATTEMPTS {
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
             let state = documents.held.entry(root_id.clone()).or_default();
-            let unchanged = || {
-                self.shared
-                    .keys
-                    .borrow()
-                    .held
-                    .space(&root_id)
-                    .is_some_and(|held| held.same_stored_state(&staged))
+            let (bytes, sealed) = {
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
+                    &staged,
+                    &state.carried,
+                    state.removals,
+                    &state.sealed,
+                    &mut **self.shared.random.borrow_mut(),
+                )?
             };
-            let (bytes, sealed) =
-                if let Some(bytes) = state.confirmed_bytes.take().filter(|_| unchanged()) {
-                    (bytes, state.sealed.clone())
-                } else {
-                    let device = self.shared.device()?;
-                    Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
-                        &staged,
-                        &state.carried,
-                        state.removals,
-                        &state.sealed,
-                        &mut **self.shared.random.borrow_mut(),
-                    )?
-                };
-            // The store still checks the incarnation and revision for reused bytes.
             match retry_save(
                 self.store
                     .save(
@@ -1256,12 +1271,17 @@ impl E2eeClient {
                     state.sealed = sealed;
                     self.ensure_open()?;
                     self.shared.keys.borrow_mut().held.hold(staged.clone())?;
-                    state.confirmed_bytes = unchanged().then_some(bytes);
+                    // `staged` is what memory held plus `space`, so memory
+                    // now holds exactly what was saved, unless the save
+                    // merged another writer's document: then the next keep
+                    // writes.
+                    state.stored_as_held = !merged;
                     return Ok(());
                 }
                 Ok(None) => {
                     // Another writer saved this root's document: take its
                     // keys too, then write both.
+                    merged = true;
                     documents.held.remove(&root_id);
                     let theirs = match self.store.load(&self.scope, &name).await? {
                         Some(stored) => {
@@ -1295,7 +1315,7 @@ impl E2eeClient {
         self.ensure_open()?;
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
-            state.confirmed_bytes = None;
+            state.stored_as_held = false;
         }
         for name in self.store.list(&self.scope).await? {
             let Some(root) = name.strip_prefix(HELD_PREFIX) else {
