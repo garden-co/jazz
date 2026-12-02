@@ -773,6 +773,8 @@ pub(crate) struct MemberWatch {
     pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
     /// The last [`PendingPass::queued`] given out.
     pub member_pass_seq: u64,
+    /// The last [`PendingRotation::sending`] claim given out.
+    pub rest_claims: u64,
     /// Spaces whose members a failed attempt left unserved, for the
     /// runtime's background pass, which retries each with a back-off and
     /// never gives up (protocol §3.4): the rest of a rotation of this
@@ -892,6 +894,11 @@ pub(crate) struct PendingRotation {
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+    /// The claim of the finisher whose batch of this rest is in flight
+    /// (see [`MemberWatch::rest_claims`]): no other finisher sends a batch
+    /// of it meanwhile, since that batch's members are taken off the rest
+    /// only once it has committed.
+    pub sending: Option<u64>,
 }
 
 /// A space whose members this client changed, waiting for a pass over it

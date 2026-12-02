@@ -107,6 +107,27 @@ pub(super) enum Rotation {
     Recovery,
 }
 
+/// A finisher's claim on the rest of a rotation while its batch is in
+/// flight ([`PendingRotation::sending`]), released when the batch's outcome
+/// is settled or the finisher is dropped. Only the claim it set is
+/// released: a newer rotation's rest is left alone.
+struct RestClaim<'a> {
+    client: &'a E2eeClient,
+    space: &'a SpaceAddress,
+    claim: u64,
+}
+
+impl Drop for RestClaim<'_> {
+    fn drop(&mut self) {
+        let mut watch = self.client.shared.member_watch.borrow_mut();
+        if let Some(pending) = watch.pending_deliveries.get_mut(self.space)
+            && pending.sending == Some(self.claim)
+        {
+            pending.sending = None;
+        }
+    }
+}
+
 impl E2eeClient {
     /// The deliveries one transaction writes for `address`: to every member
     /// that lacks a version this device holds, at most
@@ -907,15 +928,25 @@ impl E2eeClient {
         self.ensure_open()?;
         let mut written = 0;
         loop {
-            let (epoch_id, batch): (String, Vec<String>) = {
+            let (epoch_id, batch, claim): (String, Vec<String>, RestClaim<'_>) = {
                 let mut watch = self.shared.member_watch.borrow_mut();
-                let Some(pending) = watch.pending_deliveries.get(space) else {
+                watch.rest_claims += 1;
+                let claim = watch.rest_claims;
+                let Some(pending) = watch.pending_deliveries.get_mut(space) else {
                     return Ok(written);
                 };
                 if pending.accounts.is_empty() {
                     watch.pending_deliveries.remove(space);
                     return Ok(written);
                 }
+                // Another finisher's batch of this rest is in flight (the
+                // background pass's, a sync's): its members leave the rest
+                // only once it has committed, so this one leaves the rest
+                // to it rather than send them a second delivery.
+                if pending.sending.is_some() {
+                    return Ok(written);
+                }
+                pending.sending = Some(claim);
                 (
                     pending.epoch_id.clone(),
                     pending
@@ -924,6 +955,11 @@ impl E2eeClient {
                         .take(DELIVERY_BATCH)
                         .cloned()
                         .collect(),
+                    RestClaim {
+                        client: self,
+                        space,
+                        claim,
+                    },
                 )
             };
             let outcome = if self.shared.keys.borrow().online {
@@ -934,6 +970,7 @@ impl E2eeClient {
             } else {
                 Err(offline())
             };
+            drop(claim);
             let mut watch = self.shared.member_watch.borrow_mut();
             let Some(pending) = watch.pending_deliveries.get_mut(space) else {
                 // A rotation in the meantime replaced or ended this one.
