@@ -1110,6 +1110,106 @@ fn a_runtime_with_a_shorter_lineage_never_replaces_a_deeper_record() {
     });
 }
 
+/// Contract: a record save that meets a deeper record this runtime cannot
+/// check yet keeps the prefix it already verified pinned until it can: a
+/// later read that hides a version inside that prefix is still a fork.
+///
+/// ```text
+/// bob verified R ── s1 (record 1); alice adds s2, s3
+/// other runtime of bob's device records 3
+/// bob's runtime, shown R ── s1 ── s2: its record save meets record 3,
+///   which its lineage (to s2) cannot check yet
+/// bob's runtime, shown R without s1 ──► fork at 1
+/// ```
+#[test]
+fn a_deeper_record_met_on_save_keeps_the_verified_pin() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(recorded_depth(&bob), 1);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        let (scope, name, _) = bob.record();
+
+        let copy = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+            copy.overwrite(&scope, &doc, stored.bytes);
+        }
+        let other = Device::open(&server, bob.who, copy, 3);
+        assert_eq!(other.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, deeper) = other.record();
+        assert_eq!(HeldChainRecord::decode(&deeper).unwrap().depth, 3);
+
+        let racing = Rc::new(std::cell::Cell::new(false));
+        let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
+            let (store, racing, name) = (bob.store.clone(), racing.clone(), name.clone());
+            move |scope, doc, _, _| {
+                let (store, deeper) = (store.clone(), deeper.clone());
+                let race = doc == name && !racing.replace(true);
+                Box::pin(async move {
+                    if race {
+                        let incarnation = store.open_scope(scope).await.unwrap();
+                        let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
+                        store
+                            .save(scope, incarnation, doc, &deeper, current)
+                            .await
+                            .unwrap();
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
+        let (db, link) = session(&client, &server, bob.who, &settings, 4, None);
+        let behind = Device {
+            who: bob.who,
+            client,
+            db,
+            store: bob.store.clone(),
+            _link: link,
+        };
+        behind.activate(&server);
+        assert_eq!(behind.held_depths(space), [0, 1]);
+        let seen = observe_reports(&behind.client);
+
+        let successors = alice.client.with_held(|held| {
+            held.roots_of(&address(&alice.db, space))[0]
+                .successors()
+                .iter()
+                .map(|successor| successor.id.clone())
+                .collect::<Vec<_>>()
+        });
+        let (first, last) = (successors[0].clone(), successors[2].clone());
+        let to_version_2: Rc<View> = Rc::new(move |_, successors| {
+            successors.retain(|row| row.row.id != last);
+        });
+        behind.client.set_server_view_for_test(Some(to_version_2));
+        assert_eq!(behind.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert!(racing.get());
+        assert_eq!(behind.held_depths(space), [0, 1, 2]);
+        assert_eq!(recorded_depth(&behind), 3, "the deeper record stays");
+
+        let without_first: Rc<View> = Rc::new(move |_, successors| {
+            successors.retain(|row| row.row.id != first);
+        });
+        behind.client.set_server_view_for_test(Some(without_first));
+        let refused = behind.acquire(&server, space);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 1, .. }]),
+            "{reported:?}"
+        );
+    });
+}
+
 /// Bob's device again on his store, with an application that also allows
 /// a second signature mechanism: the signing mechanisms it routes differ
 /// from those its held-chain record was verified with.

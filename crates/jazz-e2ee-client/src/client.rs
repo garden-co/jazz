@@ -620,7 +620,8 @@ impl E2eeClient {
                 let record = state.deeper.take().expect("the record just checked");
                 match checked {
                     Ok(theirs) => state.prefix = Some(theirs),
-                    // Deeper than the lineage, so deeper than `depth`.
+                    // Deeper than the lineage, so deeper than `depth`; the
+                    // pin this runtime verified holds until it is checked.
                     Err(Rejection::Depth) => {
                         state.deeper = Some(record);
                         return Ok(());
@@ -674,10 +675,14 @@ impl E2eeClient {
                     // Another writer saved a record of this root: check it,
                     // and keep it if it is as deep, or if it is deeper than
                     // this runtime's lineage.
-                    // Load before dropping the pin this runtime holds: a
-                    // failed load leaves it in place.
+                    // Load before dropping the record this runtime holds:
+                    // a failed load leaves it in place. The pin it verified
+                    // stays while the other record waits to be checked.
                     let stored = self.store.load(&self.scope, &name).await?;
-                    documents.chains.remove(&root_id);
+                    let pinned = documents
+                        .chains
+                        .remove(&root_id)
+                        .and_then(|state| state.prefix);
                     match stored {
                         Some(stored) => {
                             self.read_chain_record(&mut documents, &name, &root_id, stored);
@@ -688,6 +693,7 @@ impl E2eeClient {
                     }
                     let state = documents.chains.get_mut(&root_id).expect("just inserted");
                     state.deeper = state.unchecked.take();
+                    state.prefix = pinned;
                 }
                 Err(StoreError::Wiped) => return Err(self.close()),
                 Err(error) => return Err(error.into()),
