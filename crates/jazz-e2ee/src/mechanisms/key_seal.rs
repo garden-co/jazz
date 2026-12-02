@@ -116,6 +116,10 @@ fn derive_as(mechanism: Mechanism<'_>, ikm: &[u8]) -> Result<KeyPair> {
     })
 }
 
+fn check_recipient_as(mechanism: Mechanism<'_>, recipient: &PublicKey) -> Result<()> {
+    hpke::check_public_key(own_public(mechanism, recipient)?)
+}
+
 fn seal_key_as(
     mechanism: Mechanism<'_>,
     recipient: &PublicKey,
@@ -156,6 +160,10 @@ impl KeySealer for Builtin {
         derive_as(MECHANISM, ikm)
     }
 
+    fn check_recipient(&self, recipient: &PublicKey) -> Result<()> {
+        check_recipient_as(MECHANISM, recipient)
+    }
+
     fn seal(
         &self,
         recipient: &PublicKey,
@@ -193,6 +201,10 @@ impl MechanismImpl for Sibling {
 impl KeySealer for Sibling {
     fn derive_key_pair(&self, ikm: &[u8]) -> Result<KeyPair> {
         derive_as(self.0, ikm)
+    }
+
+    fn check_recipient(&self, recipient: &PublicKey) -> Result<()> {
+        check_recipient_as(self.0, recipient)
     }
 
     fn seal(
