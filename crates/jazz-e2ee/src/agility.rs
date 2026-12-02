@@ -19,7 +19,6 @@ use core::fmt;
 use zeroize::Zeroizing;
 
 use crate::envelope::{self, Mechanism};
-#[cfg(doc)]
 use crate::error::Error;
 use crate::error::Result;
 use crate::random::RandomSource;
@@ -206,6 +205,20 @@ pub trait KeySealer: MechanismImpl {
         key: &[u8; 32],
         rng: &mut dyn RandomSource,
     ) -> Result<Vec<u8>>;
+
+    /// Checks that `recipient` is a key this mechanism can ever seal to,
+    /// without sealing: a key of another mechanism is
+    /// [`Error::RecipientUnsupported`], and one no seal can succeed with
+    /// (the wrong length for the mechanism, or a point it refuses) is
+    /// [`Error::InvalidInput`]. A sealing key record whose key fails is not
+    /// valid, so no sender selects it. The default checks the mechanism
+    /// only; its senders then skip a recipient whose seal fails.
+    fn check_recipient(&self, recipient: &PublicKey) -> Result<()> {
+        if recipient.mechanism != self.mechanism() {
+            return Err(Error::RecipientUnsupported);
+        }
+        Ok(())
+    }
 
     /// Opens an envelope sealed to `recipient` for `context`. Malformed or
     /// unauthentic input is [`Error::InvalidCiphertext`]; a failure of the
