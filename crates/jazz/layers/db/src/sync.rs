@@ -2922,24 +2922,36 @@ struct HeldFate {
     echoes: Vec<Echo>,
 }
 
-/// A relay's ask for its upstream's position while it holds sessions'
-/// fates: an empty one-shot read, whose settle the upstream follows with
-/// the connection's position.
+/// A relay's asks for its upstream's position while it holds sessions'
+/// fates (see [`Db::ask_position_for_held_fates`]). Times are the store's
+/// clock (Unix ms: its configured or test clock, as commit stamps read).
 struct PositionProbe {
-    /// The link ([`Client::connection`]) it was asked on.
-    connection: u64,
-    /// The read asking.
-    read: u64,
-    /// The wait before asking again, once answered with fates still held.
-    wait: std::time::Duration,
-    /// When to ask again, once answered with fates still held.
-    again_at: Option<Instant>,
+    /// When this relay began asking for the fates it now holds.
+    since: u64,
+    /// Whether it said, once, that it held them past
+    /// [`POSITION_PROBE_SLOW_AFTER_MS`].
+    logged: bool,
+    /// The ask in flight: its link ([`Client::connection`]), read and
+    /// table.
+    asking: Option<(u64, u64, String)>,
+    /// The link it asked on, and the tables that link refused to read:
+    /// another is asked, and none once each was refused.
+    refused: (u64, BTreeSet<String>),
+    /// The wait before asking again once an ask is answered with fates
+    /// still held.
+    wait: u64,
+    /// When to ask next (`None`: not before something changes).
+    next: Option<u64>,
 }
 
-/// The first wait before a relay asks again for its upstream's position,
-/// doubling to [`POSITION_PROBE_LAST`] while its fates stay held.
-const POSITION_PROBE_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-const POSITION_PROBE_LAST: std::time::Duration = std::time::Duration::from_secs(5);
+/// The first wait (ms) before a relay asks again for its upstream's
+/// position, doubling to [`POSITION_PROBE_LAST_MS`] while its fates stay
+/// held, and to [`POSITION_PROBE_SLOW_MS`] once they have been held for
+/// [`POSITION_PROBE_SLOW_AFTER_MS`].
+const POSITION_PROBE_FIRST_MS: u64 = 100;
+const POSITION_PROBE_LAST_MS: u64 = 5_000;
+const POSITION_PROBE_SLOW_AFTER_MS: u64 = 60_000;
+const POSITION_PROBE_SLOW_MS: u64 = 60_000;
 
 /// What ships with a held fate, gathered before the fate is made.
 #[derive(Default)]
@@ -9840,6 +9852,10 @@ impl Client {
     /// host says there is no server, it is stranded, or its upstream
     /// serves another authority history. Those release what is held.
     fn holds_fates(&self, at: u64) -> bool {
+        // A stranded store never holds one: it refuses every upstream from
+        // the moment it becomes a replica, so no fate reaches it. Checked
+        // all the same, so a later way to strand a relay cannot hold fates
+        // forever.
         at > self.known && !self.no_server() && !self.stranded && self.authority_changed().is_none()
     }
 
@@ -18567,66 +18583,136 @@ impl Db {
 
     /// A relay still holding sessions' fates (see [`HeldFate`]) after its
     /// tick asks its upstream for its position: an empty one-shot read of a
-    /// held commit's table (else of any table), whose settle the upstream
-    /// follows with the connection's position (`ConnectionSettled`). A
-    /// link that delivers nothing sends none by itself, so a fate held
-    /// across a reconnect, or for a resend after a restart, would otherwise
-    /// wait for unrelated reads. Asked at once on each link; answered while
-    /// fates are still held (the upstream's position lags where they
-    /// landed: a sharded gateway, a cross-shard hold), asked again after a
-    /// wait doubling from [`POSITION_PROBE_FIRST`] to
-    /// [`POSITION_PROBE_LAST`], until the position covers them.
+    /// held commit's table (else of another table), whose settle the
+    /// upstream follows with the connection's position
+    /// (`ConnectionSettled`). A link that delivers nothing sends none by
+    /// itself, so a fate held across a reconnect, or for a resend after a
+    /// restart, would otherwise wait for unrelated reads.
+    ///
+    /// Asked at once on each link. Answered with fates still held (the
+    /// upstream's position lags where they landed: a sharded gateway, a
+    /// cross-shard hold), asked again after a wait doubling from
+    /// [`POSITION_PROBE_FIRST_MS`] to [`POSITION_PROBE_LAST_MS`], and to
+    /// [`POSITION_PROBE_SLOW_MS`] once held for
+    /// [`POSITION_PROBE_SLOW_AFTER_MS`], when it is also logged once.
+    /// Refused (the link cannot read that table, as with schema skew),
+    /// another table is asked at once; once every table was refused on a
+    /// link, it asks nothing more there.
     async fn ask_position_for_held_fates(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
-        let (wait, table) = {
+        let now = inner.hlc_clock_ms();
+        let table = {
             let Some(mut client) = inner.client_mut() else {
                 return Ok(());
             };
             let client = &mut *client;
             if client.held_fates.is_empty() {
-                client.position_probe = None;
+                if let Some((_, read, _)) =
+                    client.position_probe.take().and_then(|probe| probe.asking)
+                {
+                    client.answers.remove(&read);
+                }
                 return Ok(());
             }
             if client.hint.get().detached {
                 return Ok(());
             }
-            let wait = match client.position_probe.as_mut() {
-                Some(probe) if probe.connection == client.connection => {
+            let connection = client.connection;
+            let held = client.held_fates.len();
+            let probe = client.position_probe.get_or_insert(PositionProbe {
+                since: now,
+                logged: false,
+                asking: None,
+                refused: (connection, BTreeSet::new()),
+                wait: POSITION_PROBE_FIRST_MS,
+                next: Some(now),
+            });
+            if !probe.logged && now.saturating_sub(probe.since) >= POSITION_PROBE_SLOW_AFTER_MS {
+                probe.logged = true;
+                tracing::warn!(
+                    target: "jazz::sync",
+                    held,
+                    held_ms = now.saturating_sub(probe.since),
+                    "a relay holds its sessions' Global fates: its upstream's position does \
+                     not cover where their commits landed",
+                );
+            }
+            // A new link: what an older one refused or was asked no longer
+            // counts, and it is asked at once.
+            if probe.refused.0 != connection {
+                probe.refused = (connection, BTreeSet::new());
+                if let Some((_, read, _)) = probe.asking.take() {
+                    client.answers.remove(&read);
+                }
+                probe.wait = POSITION_PROBE_FIRST_MS;
+                probe.next = Some(now);
+            }
+            if let Some((_, read, table)) = probe.asking.take() {
+                match client.answers.get(&read) {
                     // Still asking.
-                    if client.reads.contains_key(&probe.read) {
+                    Some(None) => {
+                        probe.asking = Some((connection, read, table));
                         return Ok(());
                     }
-                    let now = Instant::now();
-                    match probe.again_at {
-                        None => {
-                            let at = now + probe.wait;
-                            probe.again_at = Some(at);
-                            inner.wakes.wake_at(at);
-                            return Ok(());
-                        }
-                        Some(at) if now < at => return Ok(()),
-                        Some(_) => (probe.wait * 2).min(POSITION_PROBE_LAST),
+                    // Answered below the held fates: ask again after the wait.
+                    Some(Some(Ok(_))) => {
+                        probe.next = Some(now + probe.wait);
+                        let cap = if now.saturating_sub(probe.since) >= POSITION_PROBE_SLOW_AFTER_MS
+                        {
+                            POSITION_PROBE_SLOW_MS
+                        } else {
+                            POSITION_PROBE_LAST_MS
+                        };
+                        probe.wait = (probe.wait * 2).min(cap);
                     }
+                    // Refused: another table, at once.
+                    Some(Some(Err(_))) => {
+                        probe.refused.1.insert(table);
+                        probe.next = Some(now);
+                    }
+                    // Its answer slot went with its link.
+                    None => probe.next = Some(now),
                 }
-                _ => POSITION_PROBE_FIRST,
-            };
-            let stored = client
-                .held_fates
-                .iter()
-                .find_map(|held| held.touched.first().map(|(table, ..)| table.clone()));
+                client.answers.remove(&read);
+            }
+            match probe.next {
+                None => return Ok(()),
+                Some(at) if now < at => {
+                    inner
+                        .wakes
+                        .wake_at(Instant::now() + std::time::Duration::from_millis(at - now));
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+            // A held commit's table first, then the others by name; none
+            // the link refused.
             let tables = &inner.owner().tables;
-            let table = stored
-                .and_then(|stored| {
-                    tables
-                        .values()
-                        .find(|table| table.stored == stored)
-                        .map(|table| table.name.clone())
-                })
-                .or_else(|| tables.values().map(|table| table.name.clone()).min());
-            let Some(table) = table else {
+            let held_tables = client.held_fates.iter().filter_map(|held| {
+                let (stored, ..) = held.touched.first()?;
+                tables
+                    .values()
+                    .find(|table| &table.stored == stored)
+                    .map(|table| table.name.clone())
+            });
+            let mut others: Vec<String> = tables.values().map(|table| table.name.clone()).collect();
+            others.sort();
+            let Some(table) = held_tables
+                .chain(others)
+                .find(|table| !probe.refused.1.contains(table))
+            else {
+                // Every table refused on this link: nothing to ask it.
+                probe.next = None;
+                tracing::warn!(
+                    target: "jazz::sync",
+                    held,
+                    "a relay holding its sessions' Global fates cannot ask its upstream \
+                     for its position: the link refused every table",
+                );
                 return Ok(());
             };
-            (wait, table)
+            probe.next = None;
+            table
         };
         let query = Query::from(table.as_str()).limit(0);
         let binding = BTreeMap::new();
@@ -18634,12 +18720,11 @@ impl Db {
             let client = &mut *inner.client_mut().expect("client");
             let id = client.next_id;
             client.next_id += 1;
-            client.position_probe = Some(PositionProbe {
-                connection: client.connection,
-                read: id,
-                wait,
-                again_at: None,
-            });
+            client.answers.insert(id, None);
+            let connection = client.connection;
+            if let Some(probe) = client.position_probe.as_mut() {
+                probe.asking = Some((connection, id, table));
+            }
             id
         };
         let since = inner

@@ -1155,9 +1155,12 @@ its own write. The fate waits, with the rows that ship with it, for the
 answer to a resend of a commit it settled before a restart. Held fates outlive
 a detach. A link that delivers nothing sends no position, so a relay still
 holding fates after its tick asks the link for one, with an empty one-shot
-read, and asks again after a wait (doubling from 100 ms to 5 s) while the
+read, and asks again after a wait (doubling from 100 ms to 5 s, and to a
+minute once it has held them a minute, when it also logs it once) while the
 answer still lags the fates it holds (a sharded gateway's position, a
-cross-shard hold). A relay whose host says it has no server, that is stranded or
+cross-shard hold). An ask the link refuses (it cannot read that table, as with
+schema skew) carries no position: the relay asks with another table at once,
+and once the link refused every table it asks that link nothing more. A relay whose host says it has no server, that is stranded or
 whose upstream serves another authority history passes held fates on. A relay
 whose host says it has no server never numbers accepted positions: its
 sessions' commits stay pending (it answers `Stored`, and the `Fate` comes

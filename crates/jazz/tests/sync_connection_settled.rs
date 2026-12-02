@@ -137,10 +137,12 @@ impl Transport for Down {
 struct Up {
     to_server: Rc<RefCell<VecDeque<SyncMessage>>>,
     from_server: Rc<RefCell<VecDeque<SyncMessage>>>,
+    sent: Rc<RefCell<Vec<SyncMessage>>>,
 }
 
 impl Transport for Up {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.sent.borrow_mut().push(message.clone());
         self.to_server.borrow_mut().push_back(message);
         Ok(())
     }
@@ -154,6 +156,8 @@ struct Link {
     _upstream: Upstream,
     /// The client's session at the server.
     subscriber: SubscriberId,
+    /// What the client sent up.
+    sent: Rc<RefCell<Vec<SyncMessage>>>,
     to_client: Rc<RefCell<VecDeque<SyncMessage>>>,
     log: Rc<RefCell<Vec<SyncMessage>>>,
     hold: Hold,
@@ -197,9 +201,11 @@ fn connect(server: &Db, client: &Db, identity: AuthorSubject) -> Link {
     let log = Rc::new(RefCell::new(Vec::new()));
     let hold: Hold = Rc::new(RefCell::new(None));
     let held = Rc::new(RefCell::new(Vec::new()));
+    let sent = Rc::new(RefCell::new(Vec::new()));
     let upstream = block_on(client.connect_upstream(Box::new(Up {
         to_server: up.clone(),
         from_server: down.clone(),
+        sent: sent.clone(),
     })));
     let subscriber = server
         .accept_subscriber(
@@ -216,6 +222,7 @@ fn connect(server: &Db, client: &Db, identity: AuthorSubject) -> Link {
     Link {
         _upstream: upstream,
         subscriber,
+        sent,
         to_client: down,
         log,
         hold,
@@ -742,39 +749,165 @@ fn a_relay_with_no_server_passes_on_the_fates_it_held() {
     assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
 }
 
-/// The upstream's position can lag where a commit landed (a sharded
-/// gateway's, or a cross-shard hold's): a relay whose ask for its position
-/// is answered below a fate it holds asks again after a wait, until the
-/// position covers it, rather than wait for unrelated traffic.
-#[test]
-fn a_relay_asks_again_for_its_position_while_it_lags_a_held_fate() {
+/// The tables of the relay's asks for its upstream's position (empty
+/// one-shot reads) on `link`, in the order asked.
+fn position_asks(link: &Link) -> Vec<String> {
+    link.sent
+        .borrow()
+        .iter()
+        .filter_map(|m| match m {
+            SyncMessage::Read { query, .. } if query.limit == Some(0) => Some(query.table.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A relay holding a tab's fate, with the authority's position held back
+/// on its link, its clock stopped at `CLOCK`.
+fn relay_holding_a_fate() -> (Db, Db, Db, Link, Link) {
     let server = open(0, AuthorSubject::SYSTEM);
     let relay = open(1, user(1));
+    relay.set_clock_for_test(Some(CLOCK));
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let tab_link = connect(&relay, &tab, user(1));
+    pump3(&server, &relay, &tab);
+    link.hold_position();
+    insert(&tab, 1, "a", "mine");
+    pump3(&server, &relay, &tab);
+    (server, relay, tab, link, tab_link)
+}
+
+/// The relay's stopped clock (Unix ms).
+const CLOCK: i64 = 1_800_000_000_000;
+
+/// The upstream's position can lag where a commit landed (a sharded
+/// gateway's, or a cross-shard hold's): a relay whose ask for its position
+/// is answered below a fate it holds asks again after a wait, by its
+/// clock, until the position covers it, rather than wait for unrelated
+/// traffic.
+#[test]
+fn a_relay_asks_again_for_its_position_while_it_lags_a_held_fate() {
+    let (server, relay, tab, link, _tab_link) = relay_holding_a_fate();
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    assert!(poll(global.as_mut()).is_pending());
+    assert_eq!(position_asks(&link), ["docs"], "asked once, at once");
+    // The positions sent so far, its first ask's answer included, lagged
+    // the commit: they never cover it. Later ones get through. The
+    // position moves on (the lagging shard caught up), but the link
+    // delivers nothing that would carry it.
+    *link.hold.borrow_mut() = None;
+    assert!(!link.held.borrow().is_empty(), "the first ask was answered");
+    link.held.borrow_mut().clear();
+    insert(&server, 5, "b", "theirs");
+    for _ in 0..3 {
+        pump3(&server, &relay, &tab);
+    }
+    assert!(poll(global.as_mut()).is_pending());
+    assert_eq!(position_asks(&link).len(), 1, "not again before its wait");
+    relay.set_clock_for_test(Some(CLOCK + 100));
+    pump3(&server, &relay, &tab);
+    assert_eq!(position_asks(&link).len(), 2, "asked again after 100 ms");
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+}
+
+/// While its fates stay held, a relay's asks back off: the wait doubles
+/// to 5 s, and past a minute of holding to a minute.
+#[test]
+fn a_relay_asks_less_often_the_longer_its_position_lags() {
+    let (server, relay, tab, link, _tab_link) = relay_holding_a_fate();
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    let mut asked_at = Vec::new();
+    for second in 0..=260_i64 {
+        relay.set_clock_for_test(Some(CLOCK + second * 1_000));
+        pump3(&server, &relay, &tab);
+        while asked_at.len() < position_asks(&link).len() {
+            asked_at.push(second);
+        }
+    }
+    assert!(
+        poll(global.as_mut()).is_pending(),
+        "the position never came"
+    );
+    let within = |from: i64, to: i64| asked_at.iter().filter(|&&s| from <= s && s < to).count();
+    // 100 ms doubling to 5 s: asked about a dozen times in the first minute.
+    assert!(within(0, 60) >= 10, "{asked_at:?}");
+    // Then the wait grows to a minute, and stays there: it keeps asking.
+    let late: Vec<_> = asked_at
+        .windows(2)
+        .filter(|pair| pair[0] >= 60)
+        .map(|pair| pair[1] - pair[0])
+        .collect();
+    assert_eq!(late, [5, 10, 20, 40, 60, 60], "{asked_at:?}");
+    assert!(within(120, 261) <= 3, "{asked_at:?}");
+}
+
+/// A link that refuses the relay's ask for its position (it cannot read
+/// that table, as with schema skew) carries no position: the relay asks
+/// with another table at once, and once the link refused every table it
+/// asks it nothing more, rather than retry the same refusal. A new link
+/// is asked again.
+#[test]
+fn a_relay_asks_another_table_when_its_ask_is_refused_then_stops() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let relay = open(1, user(1));
+    relay.set_clock_for_test(Some(CLOCK));
     let tab = open(2, user(1));
     jazz::db::block_on(tab.set_non_durable_client());
     let link = connect(&server, &relay, user(1));
     let _tab_link = connect(&relay, &tab, user(1));
     pump3(&server, &relay, &tab);
-    link.hold_position();
+    // The link's answers to the relay's asks are refusals instead.
+    let sent = link.sent.clone();
+    link.hold(move |m| match m {
+        SyncMessage::ConnectionSettled { .. } => true,
+        SyncMessage::Settled { id, .. } => sent.borrow().iter().any(|asked| {
+            matches!(asked, SyncMessage::Read { id: asked, query, .. }
+                if asked == id && query.limit == Some(0))
+        }),
+        _ => false,
+    });
+    let refuse = |link: &Link| {
+        let held = std::mem::take(&mut *link.held.borrow_mut());
+        for message in held {
+            if let SyncMessage::Settled { id, .. } = message {
+                link.to_client.borrow_mut().push_back(SyncMessage::Refused {
+                    id,
+                    code: jazz::db::ErrorCode::Query,
+                    message: "this link cannot read that table".to_owned(),
+                });
+            }
+        }
+    };
     insert(&tab, 1, "a", "mine");
     let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
     pump3(&server, &relay, &tab);
-    assert!(poll(global.as_mut()).is_pending());
-    // The positions sent so far, its first ask's answer included, lagged
-    // the commit: they never cover it. Later ones get through.
-    *link.hold.borrow_mut() = None;
-    assert!(!link.held.borrow().is_empty(), "the first ask was answered");
-    link.held.borrow_mut().clear();
-    // The position moves on (the lagging shard caught up), but the link
-    // delivers nothing that would carry it.
-    insert(&server, 5, "b", "theirs");
+    assert_eq!(position_asks(&link), ["docs"]);
+    refuse(&link);
     pump3(&server, &relay, &tab);
-    assert!(
-        poll(global.as_mut()).is_pending(),
-        "asked again only after its wait"
+    assert_eq!(
+        position_asks(&link),
+        ["docs", "comments"],
+        "another table, at once"
     );
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    refuse(&link);
     pump3(&server, &relay, &tab);
+    relay.set_clock_for_test(Some(CLOCK + 600_000));
+    for _ in 0..3 {
+        pump3(&server, &relay, &tab);
+    }
+    assert_eq!(
+        position_asks(&link),
+        ["docs", "comments"],
+        "nothing more once every table was refused"
+    );
+    assert!(poll(global.as_mut()).is_pending());
+
+    assert!(relay.detach_connection(&link._upstream));
+    let again = connect(&server, &relay, user(1));
+    pump3(&server, &relay, &tab);
+    assert_eq!(position_asks(&again), ["docs"], "a new link is asked");
     assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
 }
 
