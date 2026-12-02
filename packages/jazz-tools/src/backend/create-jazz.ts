@@ -4126,8 +4126,22 @@ const storeUnavailableUpgrade = (retryAfter: number) =>
 
 const BAD_UPGRADE = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 
-/** Each facade's {@link jazzBusy}. */
+/** Each facade's {@link jazzBusy}, and its close once one started. */
 const busyOf = new WeakMap<Jazz, () => string | undefined>();
+const closingOf = new WeakMap<Jazz, () => Promise<void> | undefined>();
+
+/**
+ * The close of `jazz` once one started (the app's own `jazz.close()`, or a
+ * host's), else undefined. A host that keeps a Jazz across requests
+ * (`jazzBackend`) opens a new one then, rather than serving a closed one.
+ *
+ * @internal
+ */
+export function jazzClosing(jazz: Jazz): Promise<void> | undefined {
+  const closing = closingOf.get(jazz);
+  if (!closing) throw new Error("jazzClosing: not a Jazz that createJazz returned");
+  return closing();
+}
 
 /**
  * What keeps `jazz` from closing as idle now (a client session, an app
@@ -4296,6 +4310,7 @@ function facade(entry: Entry): Jazz {
       return (entry.closing ??= closeEntry(entry, early));
     },
   } as Omit<Jazz, "appId"> as Jazz;
+  closingOf.set(jazz, () => entry.closing);
   busyOf.set(jazz, () => {
     if (entry.closing) return "it is closing";
     // A failed open clears `opening`; a later try sets it again.
