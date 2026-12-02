@@ -2161,7 +2161,9 @@ fn writer(ops: &[StagedOp]) -> Option<AuthorSubject> {
 /// ([`Db::wait_for_sync`], [`Db::wait_for_pending_writes`]) neither wait
 /// for it nor report its refusal. Told from the ops alone, as stored, so
 /// it holds after a restart too. Names may be logical or stored
-/// (`name~hash`).
+/// (`name~hash`). An app that inserts such a row itself, by hand (the
+/// generated API offers no way to), gets the same treatment: R20 decides it
+/// alike, and its fate is not reported to the app's waits.
 fn resolution_commit(ops: &[StagedOp]) -> bool {
     fn logical(name: &str) -> &str {
         name.split('~').next().unwrap_or(name)
@@ -12682,14 +12684,18 @@ impl Db {
                                 client.visibility_moved = true;
                             }
                         }
-                        let (serializable, settling_writer, result, relayed) = {
+                        let (serializable, settling_writer, result, relayed, resolution) = {
                             let client = &mut *inner.client_mut().expect("client");
                             // From the pending commit, not what was sent: a
                             // commit refused before sending was never sent.
-                            let (serializable, settling_writer) = {
+                            let (serializable, settling_writer, resolution) = {
                                 let queue = client.pending.borrow();
                                 let settling = queue.get(tx);
                                 let serializable = settling.is_some_and(|p| p.serializable);
+                                // The client runtime's resolution: its fate
+                                // is the runtime's alone (`resolution_commit`).
+                                let resolution =
+                                    settling.is_some_and(|p| resolution_commit(&p.ops));
                                 // A resolution's refusal is the runtime's,
                                 // never reported to the app: `None` here.
                                 let settling_writer = match settling {
@@ -12702,7 +12708,7 @@ impl Db {
                                 {
                                     changed.extend(settling.rows.iter().cloned());
                                 }
-                                (serializable, settling_writer)
+                                (serializable, settling_writer, resolution)
                             };
                             client.stored.remove(&tx);
                             client.sent.settle(&id);
@@ -12711,7 +12717,7 @@ impl Db {
                             // report, not this store's. One whose session is gone
                             // is reported as the commit the session made.
                             let relayed = client.pending.borrow().relayed_fates.contains_key(&tx);
-                            (serializable, settling_writer, result, relayed)
+                            (serializable, settling_writer, result, relayed, resolution)
                         };
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
@@ -12719,8 +12725,13 @@ impl Db {
                             // payload, for a host that reports refusals,
                             // until the host has (INV-TX-9). A relay keeps
                             // none of its sessions'.
+                            // A resolution's refusal is none of the app's:
+                            // not kept for the host, not counted in the
+                            // upload status, not handed to the host's
+                            // rejection listener (E2EE §5.7, "Resolving").
                             if inner.upstream_rejections.borrow().is_some()
                                 && !relayed
+                                && !resolution
                                 && origins.is_empty()
                             {
                                 inner.retain_rejected(tx, error, serializable).await?;
@@ -12730,7 +12741,7 @@ impl Db {
                                 inner.record_fate(node, session_tx, &refused).await?;
                                 inner.record_settled(node, session_tx, None).await?;
                             }
-                            if !relayed && origins.is_empty() {
+                            if !relayed && !resolution && origins.is_empty() {
                                 self.inner.refusals.borrow_mut().record(error);
                             }
                             let me = *inner.identity.node.as_bytes();
@@ -12743,7 +12754,7 @@ impl Db {
                                     error: error.clone(),
                                     serializable,
                                 };
-                                if origins.is_empty() {
+                                if origins.is_empty() && !resolution {
                                     rejections.push(rejection(me, tx));
                                 }
                                 rejections.extend(

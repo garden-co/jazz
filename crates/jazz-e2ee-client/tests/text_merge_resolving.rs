@@ -798,15 +798,20 @@ fn a_one_shot_read_beside_a_live_query_of_it_resolves_no_sooner() {
     assert_eq!(net.metrics(2).resolved_by_fallback, 1);
 }
 
-/// Contract: a refused resolution never reaches the app: the app's
-/// `wait_for_sync` (and `wait_for_pending_writes`) neither waits for the
-/// runtime's resolution commits nor reports their refusal, even between
-/// the refusal arriving and the resolver's next pass (#review-loop's
-/// probe). Core tells a resolution commit from its ops, so this holds
-/// after a restart too.
+/// Contract: a refused resolution never reaches the app. The app's
+/// `wait_for_sync` and `wait_for_pending_writes` neither wait for the
+/// runtime's resolution commits nor report their refusal, even between the
+/// refusal arriving and the resolver's next pass. A host's mutation-error
+/// channel (upstream rejections), the refusals kept for it, and the upload
+/// status's refusal count never hear of it (#review-loop's probes). Core
+/// tells a resolution commit from its stored ops, so this holds after a
+/// restart too.
 #[test]
-fn a_refused_resolution_never_reaches_the_apps_sync_wait() {
+fn a_refused_resolution_never_reaches_the_app() {
+    use futures::FutureExt;
     let net = Net::new(true);
+    // As every binding host does.
+    net.devices[2].db.track_upstream_rejections();
     let row = net.insert(0, "a b c");
     net.sync_all();
     net.concurrent(row, "a B c", "a b C");
@@ -816,8 +821,20 @@ fn a_refused_resolution_never_reaches_the_apps_sync_wait() {
     net.resolve(&[2]);
     assert_eq!(net.metrics(2).in_flight, 1, "{:?}", net.metrics(2));
     let db = &net.devices[2].db;
-    // While in flight: the app's waits do not wait on it.
-    block_on(db.wait_for_pending_writes(jazz::tx::DurabilityTier::Local)).unwrap();
+    // While in flight: the app's waits, even for the authority, do not
+    // wait on it.
+    for tier in [
+        jazz::tx::DurabilityTier::Local,
+        jazz::tx::DurabilityTier::Global,
+    ] {
+        let waited = db.wait_for_pending_writes(tier).now_or_never();
+        assert!(
+            matches!(waited, Some(Ok(()))),
+            "{tier:?}: the app waits on the runtime's resolution: {waited:?}"
+        );
+        let synced = db.wait_for_sync(tier, None).now_or_never();
+        assert!(matches!(synced, Some(Ok(()))), "{tier:?}: {synced:?}");
+    }
     net.sync_all();
     // Refused, before the resolver's next pass: still not the app's.
     block_on(db.wait_for_sync(jazz::tx::DurabilityTier::Global, None))
@@ -826,4 +843,18 @@ fn a_refused_resolution_never_reaches_the_apps_sync_wait() {
         .expect("the app waits on none of the runtime's commits");
     net.resolve(&[2]);
     assert_eq!(net.metrics(2).refused, 1, "{:?}", net.metrics(2));
+    let db = &net.devices[2].db;
+    let rejections = db.take_upstream_rejections();
+    assert!(
+        rejections.is_empty(),
+        "the host's mutation-error listener would hear it: {rejections:?}"
+    );
+    let kept = block_on(db.rejected_transactions()).unwrap();
+    assert!(kept.is_empty(), "kept for redelivery after a restart");
+    let status = db.upload_status();
+    assert_eq!(
+        (status.rejected, status.last_rejection.is_none()),
+        (0, true),
+        "counted as the app's refused upload"
+    );
 }

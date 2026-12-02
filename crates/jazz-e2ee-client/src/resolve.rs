@@ -1074,6 +1074,34 @@ mod tests {
         assert_eq!((metrics.retried, metrics.refused), (1, 2));
     }
 
+    /// How the authority's answers are told apart: R20's refusals by
+    /// reason, `authorization-denied` by itself, anything else transient.
+    #[test]
+    fn fates_are_told_from_errors() {
+        use jazz::db::{Error, ErrorCode};
+        let refused =
+            |reason: Reason| Fate::of(&Error::with_reason(ErrorCode::WriteRejected, reason, "x"));
+        assert_eq!(refused(Reason::AlreadyResolved), Fate::AlreadyResolved);
+        assert_eq!(refused(Reason::StaleInputs), Fate::StaleInputs);
+        assert_eq!(
+            refused(Reason::AuthorizationDenied),
+            Fate::AuthorizationDenied
+        );
+        assert_eq!(
+            refused(Reason::NoSuchPending),
+            Fate::Other("no-such-pending".to_owned())
+        );
+        assert_eq!(
+            refused(Reason::Malformed),
+            Fate::Other("malformed".to_owned())
+        );
+        assert!(matches!(refused(Reason::KeyPending), Fate::Transient(_)));
+        assert!(matches!(
+            Fate::of(&Error::new(ErrorCode::NotObserved, "a link went away")),
+            Fate::Transient(_)
+        ));
+    }
+
     /// Until a resolution of a row is accepted, one of its marks is in
     /// flight at a time; after, they go out together.
     #[test]
