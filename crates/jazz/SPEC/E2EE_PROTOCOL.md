@@ -464,24 +464,26 @@ nothing. Unlike the space tables it names no space. Each row names a
 **target**: one cell of one version of an encrypted application row. It
 holds two kinds of row:
 
-| Column                     | Type                                       | Mark row                                                                         | Resolution row                                            |
-| -------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| `tableId`                  | `uuid`                                     | The target table's catalogue identity                                            | same                                                      |
-| `branch`                   | `bytes`                                    | The target branch key                                                            | same                                                      |
-| `rowId`                    | `uuid`                                     | The target row                                                                   | same                                                      |
-| `columnId`                 | `uuid`                                     | The target column's catalogue identity                                           | same                                                      |
-| `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                          | same                                                      |
-| `role`                     | string, `mark` or `resolution`             | `mark`                                                                           | `resolution`                                              |
-| `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)` | null                                                      |
-| `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                  | The digest the resolver merged                            |
-| `kind`                     | string, `merged` or `unreadable`, nullable | null                                                                             | set                                                       |
-| `value`                    | `bytes`, nullable                          | null                                                                             | Cell record of the merged value (§4.1), for `merged` only |
-| `$createdBy`, `$createdAt` |                                            | Core (a system write)                                                            | The resolving session and when: attribution, not a gate   |
+| Column                     | Type                                       | Mark row                                                                                                        | Resolution row                                            |
+| -------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `tableId`                  | `uuid`                                     | The target table's catalogue identity                                                                           | same                                                      |
+| `branch`                   | `bytes`                                    | The target branch key                                                                                           | same                                                      |
+| `rowId`                    | `uuid`                                     | The target row                                                                                                  | same                                                      |
+| `columnId`                 | `uuid`                                     | The target column's catalogue identity                                                                          | same                                                      |
+| `at`                       | unsigned 64-bit integer                    | Seq of the version that needs the merge                                                                         | same                                                      |
+| `role`                     | string, `mark`, `copy` or `resolution`     | `mark`                                                                                                          | `resolution`                                              |
+| `base`, `held`, `sent`     | `bytes`, nullable                          | The three cell refs (§5.7), each `Sent(branch, seq)` or `Effective(branch, seq)`                                | null                                                      |
+| `chain`                    | `bytes`, nullable                          | What the commit sent for the cell before its last write, when it wrote it more than once (§5.7); null otherwise | null                                                      |
+| `inputs`                   | `bytes` (16)                               | Digest of the three refs (§5.7)                                                                                 | The digest the resolver merged                            |
+| `kind`                     | string, `merged` or `unreadable`, nullable | null                                                                                                            | set                                                       |
+| `value`                    | `bytes`, nullable                          | null                                                                                                            | Cell record of the merged value (§4.1), for `merged` only |
+| `$createdBy`, `$createdAt` |                                            | Core (a system write)                                                                                           | The resolving session and when: attribution, not a gate   |
 
 - **Key and index.** `(tableId, branch, rowId, columnId, at, role)` is
-  unique, so there is one mark and at most one resolution per merged write.
-  Schemas declare no unique constraints, so the key holds by construction:
-  only Core inserts a mark, once per merged write in its commit scope, and
+  unique, so there is one mark and at most one resolution per merged write,
+  and at most one copy row per copied head cell. Schemas declare no unique
+  constraints, so the key holds by construction: only Core inserts a mark
+  or a copy row, once per merged write or copy in its commit scope, and
   R20 refuses a second resolution in the scope it inserts in. An index on
   `(tableId, rowId, columnId, at)` finds a cell's newest mark in one lookup,
   filtering `branch` among one cell's rows: a `bytes` column cannot order
@@ -495,12 +497,23 @@ holds two kinds of row:
 - **Mark rows** are inserted only by Core, as a system write in the commit
   scope of the write they belong to, when the authority accepts that write
   (R20). Core refuses a mark row from any session.
+- **Copy rows** (`role` = `copy`) are inserted only by Core, like marks:
+  when a write copies a row into a branch (§5.7, "Inherited cells") and an
+  encrypted text cell it carries unauthored has its origin, on the base
+  branch, at a mark (pending or resolved). `at` is the copying version's
+  seq; `base` is `Effective(base branch, v)`, the base version `v` the copy
+  carries the cell of; `held`, `sent`, `chain`, `kind` and `value` are
+  null; `inputs` is the copy's digest
+  ([merge-input refs](E2EE_CRYPTO_FORMAT.md#merge-input-refs-version-1)).
+  A copy authors nothing, so a cell never has a mark and a copy at one
+  seq. No copy row is written for a cell whose origin has no mark.
 - **Resolution rows** are inserted by clients with write access, under
   Core's insert rule (R20), never under an application policy.
-- **Read rule.** A session may read a row of either kind iff it may read the
+- **Read rule.** A session may read a row of any kind iff it may read the
   target row (R19).
-- **Growth.** At most two rows per merged write, never per later version.
-  An app whose writes never merge concurrently has none.
+- **Growth.** At most two rows per merged write, and one per copy of a
+  marked cell into a branch, never per later version. An app whose writes
+  never merge concurrently has none.
 
 **Filling the space address.** `scopeId` is minted by the authority, so the
 application never writes it: the generated members API takes the space
@@ -3016,12 +3029,26 @@ permission are enough to write (§5.1).
   the base-branch version the write was built on: history keeps same-branch
   bases only.
 
+- **Chain.** A commit can write one cell more than once (two updates of
+  the row in one transaction). Its version stores only the last value, and
+  plaintext Core folds the merge over each write in turn: the cell's first
+  write decides as above, and each later one merges over the one before it
+  as sent. The mark keeps what the commit sent for the cell before its
+  last write, oldest first, exactly as received, in `chain`; `sent` is
+  `Sent(S)`, the last. Core holds these values during the admission and
+  only stores them: it decrypts and computes nothing. A commit that wrote
+  the cell once has no chain.
+
 - **Inherited cells.** A branch row not yet copied into the branch reads the
   base branch's image; a copied row carries the base version's unauthored
   cells as stored. Either way the cell's origin is on the base branch, and
   its effective value comes from the base branch's mark and resolution. A
   branch gets a mark only from a write that authors the column on the
-  branch.
+  branch. History keeps same-branch bases only, so the base version a copy
+  carried is known only during its admission (for a frozen base, the
+  version as of the cut). When that version's cell has its origin at a
+  mark, Core records it in a **copy row** (§1.3) in the copy's commit
+  scope; a copy of a cell with no mark records nothing.
 - **Resolution.** A row of `__e2ee_merge_resolutions` for one mark, of kind
   `merged` (fresh ciphertext of the merged value) or `unreadable`.
 - **Effective value** of `c` at a version whose origin is `O`:
@@ -3029,7 +3056,10 @@ permission are enough to write (§5.1).
   - `O` has a `merged` resolution: its value;
   - `O` has an `unreadable` resolution: `Sent(O)`, which reads
     `invalid-ciphertext` as any undecryptable cell does;
-  - otherwise (pending): derived locally as `merge(base, held, sent)`.
+  - otherwise (pending): derived locally as `merge(base, held, sent)`;
+    for a mark with a chain `c1, …, cn`, as plaintext Core's fold:
+    `m1 = merge(base, held, c1)`, then `m(i+1) = merge(ci, mi, c(i+1))`,
+    and the value is `merge(cn, mn, sent)`.
 
 **The merge function.** `merge(base, held, sent)` is exactly plaintext
 Core's rule (SPEC 4 §4.3, `INV-HIST-24`), applied to the decrypted values:
@@ -3048,7 +3078,8 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
   the same merge decision, and pick the same base, held and sent inputs, as
   for the same write to a plaintext text column. It does this from metadata
   alone, and MUST NOT read, compare or transform the ciphertext beyond
-  storing and shipping it.
+  storing and shipping it, and hashing a mark's `chain` into its inputs
+  digest.
 - `INV-E2EE-MERGE-2`: When the decision is "merge", Core MUST accept the
   write at its seq like any other write, store it exactly as a write that
   took the fast path (no hidden as-sent row: the version already holds the
@@ -3073,9 +3104,9 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
   first accepted resolution of a mark is final; a later one is refused
   `already-resolved`.
 - `INV-E2EE-MERGE-5`: Versions, images and history MUST NOT change when a
-  mark or a resolution is recorded. Both are only rows of
-  `__e2ee_merge_resolutions`: one mark per merged write, at most one
-  resolution per mark.
+  mark, a copy or a resolution is recorded. All are only rows of
+  `__e2ee_merge_resolutions`: one mark per merged write, one copy per copy
+  of a marked cell into a branch, at most one resolution per mark.
 - `INV-E2EE-MERGE-6`: Every node that runs a merge for a column MUST run the
   column's pinned `MERGE_FN` on the reference `jazz-text` implementation,
   and MUST get the same bytes on every platform.
@@ -3102,12 +3133,14 @@ fan-out. Reads stay proportionate to what they touch:
 - **Deciding a write** reads only the versions between its base and its seq
   (SPEC 4 §4.3).
 - **Is a cell pending?** (shipping an image, answering `FetchMergeInputs`,
-  checking a resolution): one indexed lookup of the cell's newest mark. No
-  mark: nothing else is read, which is almost every row. A mark at `M`: the
-  versions after `M` up to the image are read, stopping at the first that
-  wrote the column. If one did, the cell's origin is that later version and
-  it is not pending; otherwise the origin is `M`, pending unless a
-  resolution exists. This walk is linear in the versions written since the
+  checking a resolution): one indexed lookup of the cell's newest mark or
+  copy row. Neither: nothing else is read, which is almost every row. One
+  at `M`: the versions after `M` up to the image are read, stopping at the
+  first that wrote the column. If one did, the cell's origin is that later
+  version and it is not pending; otherwise, for a mark, the origin is `M`,
+  pending unless a resolution exists, and for a copy, it is the origin of
+  the base version the copy row names, found the same way on the base
+  branch. This walk is linear in the versions written since the
   cell's newest mark, and only rows with a mark pay it. The result for a
   given image never changes, so Core caches it in memory.
 - **Effective inputs that are pending themselves** resolve through their own
@@ -3174,14 +3207,16 @@ key binds it to its mark instead. On a refusal (§7):
 
 **The inputs digest.** A mark's refs never change: they are derived from
 immutable history. `inputs` is SHA-256 over the prefixed encoding of the
-three refs, truncated to its first 16 bytes; the mark's `base`, `held` and
+three refs (and of the chain, for a mark that has one), truncated to its
+first 16 bytes; the mark's `base`, `held` and
 `sent` columns hold each ref in the same encoding
 ([merge-input refs](E2EE_CRYPTO_FORMAT.md#merge-input-refs-version-1)).
 It is a digest of public metadata, not a cryptographic operation, so Core
 computes it while staying keyless. It makes Core and
 the resolver agree on which values were merged, so a replica bug or stale
 cache is refused before a value computed from the wrong inputs is stored.
-It holds refs only, never values.
+It holds refs, and for a mark with a chain the chain's ciphertexts as
+stored: a hash of ciphertext Core already stores, never of a plaintext.
 
 **Unreadable inputs.** Storage stays agnostic, so a buggy or keyless client
 can write bytes that do not decrypt, and any writer can encrypt a value that
@@ -3330,7 +3365,12 @@ stack depth, allocation failure or time. Each `MERGE_FN` has a frozen
 conformance corpus, `fixtures/text_merge_vectors_v<MERGE_FN>.json`, that
 every shipped artifact reproduces in CI, as the sync wire corpus is checked
 (`jazz::sync_wire_corpus`). A change that alters any vector's result is a
-new `MERGE_FN`. A version stays implemented while any deployed app pins it.
+new `MERGE_FN`. Every `MERGE_FN` also gives back the write as sent when
+the held value is the base, `merge(x, x, y) = y` byte for byte, within the
+budget: Core's decision takes the fast path there (SPEC 4 §4.3), so a
+version that broke it would change what a merge yields. A property test
+checks it over each version's corpus and a fuzzer, and fails on any merge
+that reaches the budget instead. A version stays implemented while any deployed app pins it.
 
 ## 6. Private local state
 
