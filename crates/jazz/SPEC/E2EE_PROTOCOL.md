@@ -2224,7 +2224,10 @@ The recorded root must be there with the same row and position, every
 root ordered before it must still be invalid, and the recorded last
 successor must be there with the same row and position. The chain rule
 then runs from the last recorded version, unchanged; the result is the
-chain a full replay of the same rows gives. A device that is more than 16
+chain a full replay of the same rows gives, unless a row read since would
+change the verdict on a recorded row, which is not judged again (§8,
+"A device checks only what follows the chain it verified"). A device that
+is more than 16
 predecessor reads behind reads every successor instead, and then every
 recorded successor must be there with the same row and position, and the
 chain rule runs over the recorded versions too: each recorded successor is
@@ -3990,15 +3993,24 @@ Limits:
 
 - **A device checks only what follows the chain it verified.** Once a
   device has verified a space's chain to a version, it reads and checks
-  only the rows after it (§3.3). Only rows that a resume does not read go
-  unnoticed: while the device follows the chain by predecessor, it does
-  not read successors that name a recorded version other than the last,
-  so a server that changes or adds such a successor, keeping the root and
-  the last verified successor, is not noticed by this device, though a
-  device verifying from scratch sees the changed chain. A device that
-  reads every successor (more than 16 versions behind) checks each
-  successor ordered before a recorded one. A chain that does not start
-  with the verified prefix is reported (`chain-fork`) and refused.
+  only the rows after it (§3.3). Two kinds of change go unnoticed, though
+  a device verifying from scratch sees the changed chain. First, rows a
+  resume does not read: while the device follows the chain by
+  predecessor, it does not read successors that name a recorded version
+  other than the last, so a server that changes or adds such a successor,
+  keeping the root and the last verified successor, is not noticed by
+  this device. A device that reads every successor (more than 16 versions
+  behind) checks each successor ordered before a recorded one. Second,
+  rows that would change the verdict on a recorded row, which is not
+  judged again: an account's kind is decided over its whole history
+  (§2.4), so a valid `device-account` root shown later for an account
+  that has `app` roots makes those roots not count, and a fresh replay
+  drops what the account's devices signed under them, while a device that
+  recorded such a successor keeps it. Only a server that accepts an `app`
+  root for an account a device-account identity founded, against R6,
+  shows that, and such a server can already sign as the account to every
+  client until the real root appears. A chain that does not start with
+  the verified prefix is reported (`chain-fork`) and refused.
 - **A bad sealing key record works until its signer is removed.** Senders
   cannot check derivation (§2.12), so while a non-derived record of an
   account is the first valid one, they keep sealing to it, and a correct

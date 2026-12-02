@@ -548,10 +548,11 @@ fn a_read_of_only_the_suffix_serves_only_its_prefix() {
     );
 }
 
-/// Known limit, pinned: an account's kind is decided over the whole read
-/// (§2.4 step 1), so a valid `device-account` root accepted later makes the
-/// account's earlier `app` roots not count, and a fresh replay drops what
-/// its devices signed under them. A resumed device keeps a successor it
+/// Known limit, pinned and listed in §8 ("A device checks only what
+/// follows the chain it verified"): an account's kind is decided over the
+/// whole read (§2.4 step 1), so a valid `device-account` root accepted
+/// later makes the account's earlier `app` roots not count, and a fresh
+/// replay drops what its devices signed under them. A resumed device keeps a successor it
 /// verified before. The server refuses an `app` root for an account its
 /// registry says a device-account identity founded (R6), and an app
 /// account's registry ID cannot be derived from a key, so only a server
