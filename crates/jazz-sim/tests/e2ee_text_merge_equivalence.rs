@@ -1328,7 +1328,10 @@ enum Step {
     Capture,
     /// Device `device`'s clock moves on by `after_ms`, then its runtime
     /// runs a resolve pass (encrypted only: plaintext Core merged already).
-    Resolve { device: usize, after_ms: u64 },
+    Resolve {
+        device: usize,
+        after_ms: u64,
+    },
 }
 
 /// Values a device has shown, per view, row and column.
@@ -1490,10 +1493,14 @@ impl Run {
                 (id.0, *column)
             })
             .collect();
-        let resolutions = block_on(server.all(
-            &server.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap(),
-            ReadOpts::for_read_tier(ReadTier::LocalOnly),
-        ))
+        let resolutions = block_on(
+            server.all(
+                &server
+                    .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+                    .unwrap(),
+                ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            ),
+        )
         .unwrap();
         let device = self.encrypted.devices[0].borrow();
         let client = device.client.as_ref().unwrap();
@@ -1502,12 +1509,18 @@ impl Run {
             if resolution.cell("role") != Some(Value::String("resolution".to_owned())) {
                 continue;
             }
-            let (Some(Value::Uuid(row)), Some(Value::Bytes(branch)), Some(Value::Uuid(column)), Some(Value::I64(at))) = (
+            let (
+                Some(Value::Uuid(row)),
+                Some(Value::Bytes(branch)),
+                Some(Value::Uuid(column)),
+                Some(Value::I64(at)),
+            ) = (
                 resolution.cell("rowId"),
                 resolution.cell("branch"),
                 resolution.cell("columnId"),
                 resolution.cell("at"),
-            ) else {
+            )
+            else {
                 self.fail(format!("a resolution row without its key: {resolution:?}"));
             };
             let row = RowUuid(row);
@@ -1545,9 +1558,17 @@ impl Run {
                 )),
             };
             let opened = client
-                .open_cell_for_test("docs", row, column, uuid::Uuid::from_bytes(PROJECT), &stored)
+                .open_cell_for_test(
+                    "docs",
+                    row,
+                    column,
+                    uuid::Uuid::from_bytes(PROJECT),
+                    &stored,
+                )
                 .unwrap_or_else(|| {
-                    self.fail(format!("{row:?}.{column} at {at}: the resolution does not open"))
+                    self.fail(format!(
+                        "{row:?}.{column} at {at}: the resolution does not open"
+                    ))
                 });
             if Some(opened.clone()) != twin {
                 self.fail(format!(

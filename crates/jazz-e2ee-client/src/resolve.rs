@@ -46,17 +46,17 @@ use std::time::Duration;
 
 use jazz::db::Reason;
 use jazz::e2ee::MergeMarkRow;
-use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz::ids::RowUuid;
 use jazz_e2ee::Zeroizing;
+use jazz_e2ee::protocol::records::space::SpaceAddress;
 use web_time::Instant;
 
 use futures::FutureExt;
 use jazz::db::{Db, InsertOptions, ReadOpts, ReadTier};
-use jazz::tx::DurabilityTier;
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::deployment::artifact::system_tables::MERGE_RESOLUTIONS;
+use jazz::tx::DurabilityTier;
 use jazz_e2ee::protocol::content::cells::{CellInput, seal_cells};
 use jazz_e2ee::protocol::content::{KeyMark, RowTarget};
 
@@ -196,8 +196,7 @@ fn bounded<T: Ord + Clone>(set: &mut BTreeSet<T>, value: T) {
 
 impl Resolver {
     fn denied(&self, key: &MarkKey) -> bool {
-        self.denied
-            .contains(&(key.0.clone(), key.1, key.3.clone()))
+        self.denied.contains(&(key.0.clone(), key.1, key.3.clone()))
     }
 
     /// A read derived `seen`, an unresolved mark: note it, and set it due
@@ -263,15 +262,15 @@ impl Resolver {
     /// are resolved at once, and so are the marks its write gets.
     pub(crate) fn note_write(&mut self, table: &str, row: RowUuid, now: Instant) {
         let key = (table.to_owned(), row);
-        if !self.written.contains_key(&key) && self.written.len() >= WRITTEN_ROWS {
-            if let Some(oldest) = self
+        if !self.written.contains_key(&key)
+            && self.written.len() >= WRITTEN_ROWS
+            && let Some(oldest) = self
                 .written
                 .iter()
                 .min_by_key(|(_, written)| written.at)
                 .map(|(key, _)| key.clone())
-            {
-                self.written.remove(&oldest);
-            }
+        {
+            self.written.remove(&oldest);
         }
         self.written.insert(
             key,
@@ -291,7 +290,10 @@ impl Resolver {
 
     /// The tables of the rows this client wrote and the resolver watches.
     pub(crate) fn written_tables(&self) -> BTreeSet<String> {
-        self.written.keys().map(|(table, _)| table.clone()).collect()
+        self.written
+            .keys()
+            .map(|(table, _)| table.clone())
+            .collect()
     }
 
     /// The written rows to read now, given which still have uploads
@@ -381,11 +383,11 @@ impl Resolver {
         self.candidates
             .values()
             .filter_map(|candidate| candidate.due.map(|(at, _)| at))
-            .chain(
-                self.written
-                    .values()
-                    .map(|written| written.read.map_or(written.at, |read| read + WRITTEN_REREAD)),
-            )
+            .chain(self.written.values().map(|written| {
+                written
+                    .read
+                    .map_or(written.at, |read| read + WRITTEN_REREAD)
+            }))
             .min()
     }
 
@@ -432,9 +434,8 @@ impl Resolver {
                 bounded(&mut self.denied, (key.0.clone(), key.1, key.3.clone()));
                 // Nothing of this row is resolved by this session again.
                 let (table, row, branch) = (&key.0, key.1, &key.3);
-                self.candidates.retain(|mark, _| {
-                    !(mark.0 == *table && mark.1 == row && mark.3 == *branch)
-                });
+                self.candidates
+                    .retain(|mark, _| !(mark.0 == *table && mark.1 == row && mark.3 == *branch));
                 FateAction::Stop
             }
             Err(_) => {
@@ -826,10 +827,19 @@ impl E2eeClient {
             row_id: &row.0.to_string(),
         };
         let encrypted = crate::hooks::column(catalogue, table, column, codec).ok()?;
-        let plaintext = match open_cell(&self.shared.registry, &keys.held, &target, &encrypted, bytes)
-            .ok()?
+        let plaintext = match open_cell(
+            &self.shared.registry,
+            &keys.held,
+            &target,
+            &encrypted,
+            bytes,
+        )
+        .ok()?
         {
-            Opened::Value(plaintext) | Opened::StaleSpace { value: plaintext, .. } => plaintext,
+            Opened::Value(plaintext)
+            | Opened::StaleSpace {
+                value: plaintext, ..
+            } => plaintext,
             _ => return None,
         };
         match codec.decode(&plaintext)? {
@@ -854,7 +864,13 @@ mod tests {
     use super::*;
 
     fn key(at: u64) -> MarkKey {
-        ("docs".to_owned(), RowUuid(uuid::Uuid::nil()), "body".to_owned(), vec![], at)
+        (
+            "docs".to_owned(),
+            RowUuid(uuid::Uuid::nil()),
+            "body".to_owned(),
+            vec![],
+            at,
+        )
     }
 
     fn seen(at: u64) -> Seen {
@@ -880,7 +896,11 @@ mod tests {
         let now = Instant::now();
         let mut resolver = Resolver::default();
         resolver.observe(seen(1), false, now, Duration::ZERO);
-        assert!(resolver.take_due(now + Duration::from_secs(3600)).is_empty());
+        assert!(
+            resolver
+                .take_due(now + Duration::from_secs(3600))
+                .is_empty()
+        );
         let jitter = Duration::from_millis(1500);
         resolver.observe(seen(1), true, now, jitter);
         assert!(resolver.take_due(now + RESOLUTION_DELAY).is_empty());

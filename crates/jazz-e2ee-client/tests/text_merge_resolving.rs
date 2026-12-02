@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use common::{ALICE, ENVIRONMENT, app_id, new_space_key, text};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
-    Upstream, block_on,
+    Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport, TransportError, Upstream,
+    block_on,
 };
 use jazz::e2ee::{E2eeDeclarations, EncryptedColumn, EncryptionEntry, PlainType, TextMerge};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -646,9 +646,8 @@ fn concurrent_resolvers_resolve_each_mark_exactly_once() {
     let (mut accepted, mut adopted) = (0, 0);
     for i in 0..3 {
         let metrics = net.metrics(i);
-        accepted += metrics.resolved_by_writer
-            + metrics.resolved_by_write
-            + metrics.resolved_by_fallback;
+        accepted +=
+            metrics.resolved_by_writer + metrics.resolved_by_write + metrics.resolved_by_fallback;
         adopted += metrics.adopted;
         assert_eq!(metrics.in_flight, 0, "device {i}: {metrics:?}");
         assert_eq!(net.read(i, row).as_deref(), Some("x a B C y"));
@@ -723,6 +722,10 @@ fn handled_refusals_are_not_reported() {
         "{:?}",
         told.borrow()
     );
-    block_on(net.devices[2].db.wait_for_sync(jazz::tx::DurabilityTier::Global, None))
-        .expect("no rejection of the app's");
+    block_on(
+        net.devices[2]
+            .db
+            .wait_for_sync(jazz::tx::DurabilityTier::Global, None),
+    )
+    .expect("no rejection of the app's");
 }

@@ -242,11 +242,10 @@ impl Deriver<'_> {
                 )),
                 // Only `sent` makes a mark's value unreadable (a `held` or
                 // `base` that does not open is absent): `unreadable`.
-                (None, Some(row), Input::Unreadable) => self.unresolved.push((
-                    key,
-                    row.clone(),
-                    crate::resolve::Outcome::Unreadable,
-                )),
+                (None, Some(row), Input::Unreadable) => {
+                    self.unresolved
+                        .push((key, row.clone(), crate::resolve::Outcome::Unreadable))
+                }
                 // A key, a format or an input not held: no resolution,
                 // the mark stays pending.
                 _ => {}

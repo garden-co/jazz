@@ -180,7 +180,11 @@ impl Hooks {
         &self,
         live: bool,
         space: &SpaceAddress,
-        unresolved: Vec<(crate::merges::MarkKey, jazz::e2ee::MergeMarkRow, crate::resolve::Outcome)>,
+        unresolved: Vec<(
+            crate::merges::MarkKey,
+            jazz::e2ee::MergeMarkRow,
+            crate::resolve::Outcome,
+        )>,
         resolved: Vec<crate::merges::MarkKey>,
     ) {
         if unresolved.is_empty() && resolved.is_empty() {
@@ -192,7 +196,11 @@ impl Hooks {
             merges.resolver.resolved(key);
         }
         for (key, row, outcome) in unresolved {
-            let jitter = if live { self.shared.resolution_jitter() } else { Default::default() };
+            let jitter = if live {
+                self.shared.resolution_jitter()
+            } else {
+                Default::default()
+            };
             merges.resolver.observe(
                 crate::resolve::Seen {
                     key,
