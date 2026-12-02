@@ -198,6 +198,11 @@ pub(crate) struct Resolver {
     /// resolution of `authorization-denied`.
     denied: BTreeSet<RowOf>,
     pub(crate) metrics: MergeResolutionMetrics,
+    /// Tests: seal a wrong `merged` value (the merge with `!` appended), as
+    /// a malicious resolver with write access would (protocol §5.7, "The
+    /// stored resolution wins").
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) tamper: bool,
 }
 
 /// A mark's row: (table, row, branch key), what `authorization-denied`
@@ -853,6 +858,10 @@ impl E2eeClient {
         let plan = self.shared.plans.get(table)?;
         let codec = plan.columns.get(name)?;
         let value = match text {
+            #[cfg(any(test, feature = "testing"))]
+            Some(text) if self.shared.merges.borrow().resolver.tamper => {
+                Value::String(format!("{}!", text.as_str()))
+            }
             Some(text) => Value::String(text.to_string()),
             None => Value::Nullable(None),
         };
@@ -969,6 +978,15 @@ impl E2eeClient {
             },
             _ => None,
         }
+    }
+
+    /// Tests: from now on this client's resolver seals wrong `merged`
+    /// values (the merge with `!` appended), as a malicious resolver with
+    /// write access would. The stored resolution wins everywhere (protocol
+    /// §5.7); key holders report `merge-mismatch`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn tamper_resolutions_for_test(&self, on: bool) {
+        self.shared.merges.borrow_mut().resolver.tamper = on;
     }
 
     /// Whether [`Self::resolve_merges`] has anything to do or wait for.
