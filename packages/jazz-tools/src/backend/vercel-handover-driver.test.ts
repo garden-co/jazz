@@ -174,14 +174,11 @@ describe("vercel() handover driver", () => {
     const { h, drive } = harness(succeeds);
     const final = await drive();
     expect(final.phase).toBe("retired");
-    expect(phases(h)).toEqual([
-      "starting",
-      "claimed",
-      ...ALL_PHASES.filter((p) => p !== "retired"),
-      "retired",
-    ]);
+    expect(phases(h)).toEqual(["starting", "claimed", ...ALL_PHASES]);
     expect(h.attempts).toHaveLength(1);
     expect(final.successor).toBe(`${BASE}-g1`);
+    // Persisted before handOver ends the source (and the driver with it).
+    expect(h.state!.phase).toBe("retired");
     expect(h.log.join("\n")).toContain("claimed: attempt 1");
   });
 

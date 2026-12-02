@@ -421,16 +421,15 @@ export async function runDriver(d: DriverDeps): Promise<DriverState> {
           precondition: () => tokenProblem(TOKEN_MIN_LEFT_MS),
           onPhase: (phase, detail) => {
             if (phase === "committed") committedDetail = detail;
-            // `retired` comes last, from the driver (it may end the source).
-            if (phase !== "retired") enter(phase, detail);
+            // `retired` is persisted before `handOver` ends the source, and
+            // with it this process: it may never return.
+            enter(phase, phase === "retired" ? `${detail} handed over and retires` : detail);
           },
         });
-        enter("retired", `${config.sourceName} handed over to ${to}`, {
-          successor: to,
-        });
-        // `handOver` already stopped or deleted the source (it runs inside
-        // it): the process rarely gets here.
-        return state;
+        if (state.phase !== "retired") {
+          enter("retired", `${config.sourceName} handed over to ${to}`, { successor: to });
+        }
+        return { ...state, successor: to };
       } catch (error) {
         if (error instanceof HandoverAborted) {
           backoff(error.message);
