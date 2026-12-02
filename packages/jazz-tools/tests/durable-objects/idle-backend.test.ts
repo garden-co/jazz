@@ -19,6 +19,8 @@ afterEach(async () => {
 
 /** The worker's `idleCloseSeconds`, in ms. */
 const IDLE_CLOSE_MS = 500;
+/** Longer than local workerd waits before it evicts an idle object (70 s, as Cloudflare's least). */
+const EVICTION_WAIT_MS = 75_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe.skipIf(!hostBuilt && !process.env.CI)("a backend object with no one connected", () => {
@@ -67,21 +69,30 @@ describe.skipIf(!hostBuilt && !process.env.CI)("a backend object with no one con
     await linkClosed(url);
   });
 
-  it("is evicted once its link to the core is closed", async () => {
-    const { url } = await worker();
-    await ok(url, "/todos", "one");
-    const { generation } = await backend(url);
-    await linkClosed(url);
-    // Nothing reaches the object now: workerd evicts it when idle.
-    await vi.waitFor(
-      async () => {
-        await sleep(5_000);
-        expect((await backend(url)).generation).not.toBe(generation);
-      },
-      { timeout: 50_000, interval: 0 },
-    );
-    expect(await (await ok(url, "/todos")).json()).toEqual(["one"]);
-  });
+  it(
+    "is evicted once its link to the core is closed, and not while it is open",
+    async () => {
+      const { url } = await worker();
+      await ok(url, "/todos", "one");
+      // Control: an app subscription keeps the Jazz, and so its link to the
+      // core, open. With that outgoing socket, workerd keeps the object.
+      await ok(url, "/test/subscribe", "");
+      const { generation } = await backend(url);
+      // No request reaches the object while we wait: any, even a probe,
+      // would keep it resident.
+      await sleep(EVICTION_WAIT_MS);
+      expect(await backend(url)).toEqual({ generation, opened: 1 });
+      expect(await coreSockets(url)).toBeGreaterThan(0);
+
+      // Without the subscription the Jazz closes, and then the object goes.
+      await ok(url, "/test/unsubscribe", "");
+      await linkClosed(url);
+      await sleep(EVICTION_WAIT_MS);
+      expect((await backend(url)).generation).not.toBe(generation);
+      expect(await (await ok(url, "/todos")).json()).toEqual(["one"]);
+    },
+    EVICTION_WAIT_MS * 2 + 60_000,
+  );
 
   it("stays open while a browser is connected, and closes once it leaves", async () => {
     const { url } = await worker();

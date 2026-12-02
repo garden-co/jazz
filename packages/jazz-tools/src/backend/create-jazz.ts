@@ -3498,9 +3498,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         return "client sessions are open";
       if (retiring.size > 0) return "a session a reload replaced is still closing";
       if (backendHoldsLiveWork(backend))
-        return "the app holds a subscription or an open transaction on jazz.db";
-      if (backend.db.getSyncStatus().pendingUploads > 0)
-        return "writes are still on their way to the core";
+        return "the app holds a subscription, an open transaction or an unsent write on jazz.db";
       return undefined;
     },
     async forReqUser(request) {
