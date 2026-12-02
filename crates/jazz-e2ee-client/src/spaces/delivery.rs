@@ -28,7 +28,7 @@ use super::{ATTEMPTS, Replayed, SpaceReadPurpose, SpaceWatch, offline, protocol_
 use crate::account::has_removed_devices;
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
-use crate::state::{PendingRotation, Report, db_address};
+use crate::state::{ChainVersion, PendingRotation, Report, db_address};
 
 /// More member accounts than this in a space is beyond the first release's
 /// design (protocol §3.8): reported once per space, and the runtime goes on.
@@ -345,7 +345,7 @@ impl E2eeClient {
         members: &BTreeSet<String>,
     ) -> Result<(), ClientError> {
         let current = &chain.current()?.epoch_id;
-        let epoch = chain.current_depth()?;
+        let version = ChainVersion::current(chain)?;
         let device = self.shared.device()?.id.clone();
         let rotator = ledger
             .successors
@@ -374,7 +374,7 @@ impl E2eeClient {
                 .entry(space.clone())
                 .or_insert(PendingRotation {
                     accounts,
-                    epoch,
+                    version: Some(version),
                     ..Default::default()
                 });
         }
@@ -831,7 +831,7 @@ impl E2eeClient {
             self.rotate_step(db, tx, space, kind, deadline).await
         })
         .await;
-        let (first, rest, epoch) = match rotated {
+        let (first, rest, version) = match rotated {
             Ok(Some(done)) => done,
             Ok(None) => return Ok(0),
             Err(ClientError::Database(error))
@@ -860,7 +860,7 @@ impl E2eeClient {
                     space.clone(),
                     PendingRotation {
                         accounts: rest.clone(),
-                        epoch,
+                        version: Some(version),
                         ..Default::default()
                     },
                 );
@@ -915,7 +915,7 @@ impl E2eeClient {
         self.ensure_open()?;
         let mut written = 0;
         loop {
-            let batch: Vec<String> = {
+            let (batch, version): (Vec<String>, Option<ChainVersion>) = {
                 let watch = self.shared.member_watch.borrow();
                 let Some(pending) = watch.pending_deliveries.get(space) else {
                     return Ok(written);
@@ -926,12 +926,15 @@ impl E2eeClient {
                 if pending.accounts.is_empty() {
                     return Ok(written);
                 }
-                pending
-                    .accounts
-                    .iter()
-                    .take(DELIVERY_BATCH)
-                    .cloned()
-                    .collect()
+                (
+                    pending
+                        .accounts
+                        .iter()
+                        .take(DELIVERY_BATCH)
+                        .cloned()
+                        .collect(),
+                    pending.version.clone(),
+                )
             };
             let outcome = if self.shared.keys.borrow().online {
                 crate::account::serializable(db, ATTEMPTS, async |tx| {
@@ -941,6 +944,17 @@ impl E2eeClient {
             } else {
                 Err(offline())
             };
+            #[cfg(any(test, feature = "testing"))]
+            std::future::poll_fn(|_| {
+                let mut watch = self.shared.member_watch.borrow_mut();
+                watch.rotation_batch_held = watch.hold_rotation_batches;
+                if watch.rotation_batch_held {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
             let mut watch = self.shared.member_watch.borrow_mut();
             let Some(pending) = watch.pending_deliveries.get_mut(space) else {
                 // A rotation in the meantime replaced or ended this one.
@@ -950,15 +964,21 @@ impl E2eeClient {
             match outcome {
                 Ok(Some(count)) => {
                     written += count;
-                    // A newer rotation may have replaced the rest meanwhile.
-                    if pending.accounts.starts_with(&batch) {
-                        pending.accounts.drain(..batch.len());
+                    // Only the rotation the batch was sent for loses its
+                    // members: a newer rotation that replaced it meanwhile
+                    // keeps its whole rest, even for the same accounts.
+                    if pending.version == version {
+                        if pending.accounts.starts_with(&batch) {
+                            pending.accounts.drain(..batch.len());
+                        }
+                        pending.failures = 0;
+                        pending.retry_at = None;
                     }
-                    pending.failures = 0;
-                    pending.retry_at = None;
                 }
                 Ok(None) => {
-                    watch.pending_deliveries.remove(space);
+                    if pending.version == version {
+                        watch.pending_deliveries.remove(space);
+                    }
                     return Ok(written);
                 }
                 Err(error) => {
@@ -1324,7 +1344,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         kind: Rotation,
         deadline: Option<web_time::Instant>,
-    ) -> Result<Option<(usize, Vec<String>, usize)>, ClientError> {
+    ) -> Result<Option<(usize, Vec<String>, ChainVersion)>, ClientError> {
         let purpose = match kind {
             Rotation::Ordinary => SpaceReadPurpose::Rotate,
             Rotation::Recovery => SpaceReadPurpose::RecoverRotation,
@@ -1434,12 +1454,10 @@ impl E2eeClient {
         if past {
             return Err(ClientError::RotationTimedOut);
         }
+        let mut version = ChainVersion::current(&chain)?;
+        version.epochs.push(records.successor.epoch_id.clone());
         self.publish(db, tx).await?;
-        Ok(Some((
-            records.deliveries.len(),
-            recipients.rest,
-            chain.current_depth()? + 1,
-        )))
+        Ok(Some((records.deliveries.len(), recipients.rest, version)))
     }
 
     /// One batch of deliveries of the current version to `accounts`, each

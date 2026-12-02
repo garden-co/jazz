@@ -2442,3 +2442,92 @@ fn a_second_rotations_step_runs_after_the_first_ones_completed() {
         }
     });
 }
+
+/// Polls `future` until `held` says it waits at a test hold point.
+fn drive_until_held<F: std::future::Future>(
+    server: &Db,
+    db: &Db,
+    mut future: std::pin::Pin<&mut F>,
+    held: impl Fn() -> bool,
+) {
+    drive(
+        server,
+        &[db],
+        futures::future::poll_fn(|cx| {
+            if held() {
+                return std::task::Poll::Ready(());
+            }
+            assert!(future.as_mut().poll(cx).is_pending(), "it ended unheld");
+            std::task::Poll::Pending
+        }),
+    );
+}
+
+/// Contract: a batch of a rotation's rest takes its members off that
+/// rotation's rest only, never off a newer rotation's that replaced it
+/// while the batch was in flight. Alice rotates a space with Bob, leaving
+/// Bob to the rest; the rest's batch commits Bob's version-1 delivery, and
+/// before it is acknowledged Alice rotates again, again leaving Bob to the
+/// rest. Bob gets his version-2 delivery.
+///
+/// ```text
+/// alice ──successor v1, no deliveries──► server      (rest: bob)
+/// alice rest ──v1→bob──► server ┐ acknowledgement held
+/// alice ──successor v2, no deliveries──► server      (rest: bob)
+///                               ┘ acknowledged: v2's rest keeps bob
+/// alice rest ──v2→bob──► server
+/// ```
+#[test]
+fn a_batchs_acknowledgement_leaves_a_newer_rotations_rest_alone() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let bob = active(&server, account(0xb0), 2);
+        add_member(&server, &alice, space, &bob.id());
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 1);
+        let address = alice.address(space);
+        alice.client.limit_rotation_first_batch_for_test(0);
+
+        assert_eq!(alice.rotate(&server, space), 0);
+        assert!(
+            alice
+                .client
+                .rotation_rest_for_test(&address)
+                .unwrap()
+                .contains(&bob.id())
+        );
+        alice.client.hold_rotation_batches_for_test(true);
+        let mut rest = std::pin::pin!(alice.client.finish_rotation_for_test(&alice.db, &address));
+        drive_until_held(&server, &alice.db, rest.as_mut(), || {
+            alice.client.rotation_batch_held_for_test()
+        });
+        assert!(live(&server, space)[1].contains(&bob.id()));
+
+        assert_eq!(alice.rotate(&server, space), 0);
+        assert!(
+            alice
+                .client
+                .rotation_rest_for_test(&address)
+                .unwrap()
+                .contains(&bob.id())
+        );
+        alice.client.hold_rotation_batches_for_test(false);
+        drive(&server, &[&alice.db], rest).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        for _ in 0..2 {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap();
+        }
+        assert!(
+            live(&server, space)[2].contains(&bob.id()),
+            "bob got no delivery of version 2"
+        );
+    });
+}

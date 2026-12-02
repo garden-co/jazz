@@ -836,7 +836,7 @@ impl E2eeClient {
                 crate::state::PendingRotation {
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
-                    epoch: 0,
+                    version: None,
                     retry_at: Some(
                         now.checked_sub(std::time::Duration::from_secs(1))
                             .unwrap_or(now),
@@ -924,7 +924,7 @@ impl E2eeClient {
                 crate::state::PendingRotation {
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
-                    epoch: 0,
+                    version: None,
                     retry_at: Some(now + after),
                 },
             );
@@ -1109,6 +1109,23 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn hold_passes_after_read_for_test(&self, hold: bool) {
         self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
+    }
+
+    /// Makes the rest of a rotation wait after each batch's transaction
+    /// ends, before it takes the batch's members off the rest, until called
+    /// again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_rotation_batches_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_rotation_batches = hold;
+    }
+
+    /// Whether a batch of a rotation's rest is waiting (see
+    /// [`E2eeClient::hold_rotation_batches_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_batch_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().rotation_batch_held
     }
 
     /// Whether a delivery pass is waiting after its last read (see

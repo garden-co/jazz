@@ -860,7 +860,8 @@ impl E2eeClient {
                 watch
                     .pending_deliveries
                     .remove(&space)
-                    .map_or(0, |pending| pending.epoch)
+                    .and_then(|pending| pending.version)
+                    .map_or(0, |version| version.epochs.len() - 1)
             };
             let completed = self
                 .shared

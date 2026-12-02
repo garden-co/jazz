@@ -847,6 +847,14 @@ pub(crate) struct MemberWatch {
     /// Tests: a pass is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub pass_held: bool,
+    /// Tests: the rest of a rotation waits after each batch's transaction
+    /// ends, before it takes the batch's members off the rest, while this is
+    /// set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_rotation_batches: bool,
+    /// Tests: a batch of a rotation's rest is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_batch_held: bool,
     /// Tests: the held clock moves on by this right after the next failed
     /// pass over a space whose members this client changed, or failed
     /// attempt at the rest of a rotation, as when the rest of its turn
@@ -906,10 +914,39 @@ pub(crate) struct PendingRotation {
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
-    /// The depth of the rotation's version in the space's chain (root = 0):
-    /// its author's step is done only once a step completed at it or at a
-    /// later version.
-    pub epoch: usize,
+    /// The rotation's version: its author's step is done only once a step
+    /// completed at its depth or a later one. `None` when not known: any
+    /// completion counts.
+    pub version: Option<ChainVersion>,
+}
+
+/// A version of a space by identity: the root of its chain and the epoch
+/// of every version from the root through it. Depth orders versions only
+/// within one chain: another root, or another branch of a fork, at the
+/// same depth is another version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChainVersion {
+    /// The root record's ID.
+    pub root: String,
+    /// The epochs, root first, through this version.
+    pub epochs: Vec<String>,
+}
+
+impl ChainVersion {
+    /// `chain`'s current version.
+    pub fn current(
+        chain: &jazz_e2ee::protocol::space::SpaceChain,
+    ) -> Result<Self, jazz_e2ee::protocol::ProtocolError> {
+        chain.current()?;
+        Ok(Self {
+            root: chain.root.row.id.clone(),
+            epochs: chain
+                .versions
+                .iter()
+                .map(|version| version.epoch_id.clone())
+                .collect(),
+        })
+    }
 }
 
 /// A space whose members this client changed, waiting for a pass over it
