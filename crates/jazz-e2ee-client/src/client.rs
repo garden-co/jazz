@@ -1074,6 +1074,117 @@ impl E2eeClient {
         *documents = Documents::default();
     }
 
+    /// Keep the merge annotations received since the last call in the
+    /// private store (protocol §5.7, §6.1), protected at rest like the
+    /// device's secrets, so a restart, offline too, still knows which
+    /// cells are pending. At most [`crate::merges::KEPT_ANNOTATIONS`], the
+    /// newest. Nothing to keep: nothing is written.
+    pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
+        use crate::merges::{
+            ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
+        };
+        let new: Vec<_> = self.shared.merges.borrow_mut().unsaved.drain(..).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let _documents = self.documents.lock().await;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            let stored = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await?;
+            let kept = match &stored {
+                Some(stored) => {
+                    let bytes = self.store.unprotect(&stored.bytes).await?;
+                    decode_annotations(&bytes).unwrap_or_else(|| {
+                        self.skipped(ANNOTATIONS_DOCUMENT, "not a merge-annotations document");
+                        Vec::new()
+                    })
+                }
+                None => Vec::new(),
+            };
+            let all = merge_annotations(kept, new.iter().cloned());
+            let bytes = self.store.protect(&encode_annotations(&all)).await?;
+            match self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    ANNOTATIONS_DOCUMENT,
+                    &bytes,
+                    stored.as_ref().map(|stored| stored.revision),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Give `db` back the merge annotations kept in the private store
+    /// ([`Self::keep_merge_annotations`]), as when the runtime opens it.
+    pub async fn restore_merge_annotations(&self, db: &Db) -> Result<(), ClientError> {
+        use crate::merges::{ANNOTATIONS_DOCUMENT, decode_annotations};
+        self.ensure_open()?;
+        let Some(stored) = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await? else {
+            return Ok(());
+        };
+        let bytes = self.store.unprotect(&stored.bytes).await?;
+        match decode_annotations(&bytes) {
+            Some(merges) => db.restore_merge_annotations(&merges),
+            None => self.skipped(ANNOTATIONS_DOCUMENT, "not a merge-annotations document"),
+        }
+        Ok(())
+    }
+
+    /// `value` sealed as `table`'s row `row`, column `column` in space
+    /// row `space` would be written now (H2): a cell record a resolution
+    /// can carry (E2EE §5.7). Tests use it to store resolutions until the
+    /// runtime resolves (plan step 8).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn seal_cell_for_test(
+        &self,
+        table: &str,
+        row: jazz::ids::RowUuid,
+        column: &str,
+        space: &jazz::records::Value,
+        value: jazz::records::Value,
+    ) -> Vec<u8> {
+        let mut cells = BTreeMap::from([(column.to_owned(), value)]);
+        let mut insert_only = BTreeMap::new();
+        let mut companions = Vec::new();
+        let mut write = jazz::e2ee::WriteCells {
+            table,
+            row,
+            kind: jazz::e2ee::WriteKind::Update,
+            cells: &mut cells,
+            insert_only: &mut insert_only,
+            streamed_column: None,
+            stream_root: None,
+            stored_space: Some(space),
+            companion_rows: &mut companions,
+        };
+        self.hooks.seal_write(&mut write).expect("sealed");
+        match cells.remove(column) {
+            Some(jazz::records::Value::Bytes(bytes)) => bytes,
+            other => panic!("not sealed: {other:?}"),
+        }
+    }
+
+    /// The merge budget derivations use (`MERGE_WORK_BUDGET` by default):
+    /// a test sets Core's and the client's alike.
+    pub fn set_merge_budget(&self, budget: u64) {
+        self.shared.merges.borrow_mut().budget = budget;
+    }
+
+    /// Check every stored resolution against the derivation from its
+    /// mark's inputs, reporting `merge-mismatch` where they differ
+    /// (protocol §5.7). Off by default in apps; on in tests.
+    pub fn set_merge_mismatch_check(&self, on: bool) {
+        self.shared.merges.borrow_mut().check = on;
+    }
+
     pub(crate) fn ensure_open(&self) -> Result<(), ClientError> {
         if self.shared.keys.borrow().closed {
             Err(ClientError::Closed)

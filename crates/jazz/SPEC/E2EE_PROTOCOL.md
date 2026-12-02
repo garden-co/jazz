@@ -2740,9 +2740,9 @@ no `id` or `column`, and is deduplicated by `(table, space)`; it is not repeated
 each row. It is withdrawn when the key is obtained, and live queries then
 receive the space's rows as additions. A `merge-pending` row is left out
 until its effective value is derived (§5.7), and is then returned (as an
-addition to live queries) and the report withdrawn; a one-shot read first
-makes one fetch of the missing inputs, bounded by its own timeout (§4.6),
-before it reports the row. A `stale-space` row is returned (it decrypted)
+addition to live queries) and the report withdrawn. A read that waits for
+the server first acquires the keys and fetches the inputs it lacks, within
+its own bound (§4.6), and reports only what it still cannot open. A `stale-space` row is returned (it decrypted)
 and reported. A row whose space coordinate is not a string is
 reported against the space column as `invalid-ciphertext`. Any other error fails the read. Reports are
 deduplicated per account by `(table, id, column, code)` in a bounded
@@ -2765,7 +2765,7 @@ Reads inside a transaction, mutation pre-image reads and authority reads are
 strict: any outcome that would leave a row out fails the read, so a write
 never rests on skipped rows. Rows returned with a report (`empty-cell`,
 `stale-space`) are returned as in any read. A cell whose effective value
-(§5.7) cannot be established within the operation timeout (§4.6, 10 s by
+(§5.7) cannot be established within the operation timeout (10 s by
 default) fails a strict
 read with `merge-pending`: it never returns the cell's value as sent and
 never skips the row.
@@ -2806,36 +2806,50 @@ versions, and the query reports the space once as `key-pending` (a member)
 or `key-unavailable` (not a member) so the result is not mistaken for
 complete.
 
-### 4.6 Subscriptions
+### 4.6 Reads that wait, and live reads
 
-A subscription whose space is `key-pending` waits without emitting, in one
-bounded episode (the operation timeout, 10 s by default). Delivery or
-authority changes trigger fresh reads; there is no polling and retries do not
-extend the deadline. On expiry it emits the rows its held keys decrypt,
-reports the space `key-pending`, and keeps watching; the rows arrive as
-additions once the key is obtained. The members who can deliver may be
-offline for much longer than one episode, so the wait is reported, not
-treated as an error. One-shot reads do not wait for keys.
+A read gives the most information that can be established at its own
+layer: the local store for a local read, the server for a read that waits
+for it. Both `key-pending` (§4.2) and `merge-pending` (§5.7) follow these
+rules.
 
-A row left out as `merge-pending` (§5.7) is waited for in the same bounded
-episode, with the same reset on its end: the subscription emits once the
-missing merge inputs arrive and the effective value is derived, or on expiry
-emits without the row, reports it `merge-pending` and keeps watching, and the
-row arrives as an addition once derived. A one-shot read does not wait for
-the episode: it makes one fetch of the missing inputs (SPEC 8 §8.4),
-bounded by the read's own timeout, and otherwise leaves the row out and
-reports it `merge-pending`. The resolution delay of §5.7 is only the
-fallback resolver's back-off and bounds no read.
-
-While it waits, the subscription delivers nothing, but core keeps computing
-deltas against its own baseline. The subscription wrapper therefore keeps a
-full copy of the latest result (applying each withheld delta to it) and, when
-the wait ends, emits that whole result as one reset (a snapshot replacing
-whatever the subscriber had), after which it forwards deltas unchanged.
-Boundaries: on key arrival or expiry it emits the reset; on stop, sign-out or
-account change it discards the copy and emits nothing; a held-key removal
-during the wait changes nothing until core's next refresh, whose delta the
-copy absorbs.
+- **Local reads.** A one-shot read that does not wait for the server
+  (`LocalOnly`, `LocalFirst`) answers from what the device holds: the rows
+  its held keys open, with effective values derived from the merge inputs
+  it holds. A row it cannot establish is left out and reported. It never
+  waits for a key or a merge input. A `LocalOnly` read starts no
+  acquisition and no fetch; a `LocalFirst` read may start them in the
+  background, so a later read finds what they bring, but never delays its
+  own answer.
+- **Live reads.** A subscription that does not wait for the server emits
+  at once the rows it can establish, leaves the others out and reports
+  them, and keeps watching. Delivery, key, mark, resolution and input
+  arrivals trigger fresh reads; there is no polling. When a key is
+  obtained or a row's effective value is derived, the rows arrive as
+  additions and the reports are withdrawn. The runtime acquires missing
+  keys (§4.2) and fetches missing merge inputs (SPEC 8 §8.4) without being
+  asked.
+- **Reads that wait.** A one-shot read that waits for the server (a
+  remote read tier, or a first-load wait) and a subscription opened with
+  such a wait establish what they can at that layer before they return or
+  first emit: they acquire the keys their rows need (§3.3), fetch the
+  merge inputs their cells need and derive the effective values (§5.7),
+  and read again, at most once after each wait. All of it is bounded by
+  the read's own bound (its timeout, or the subscription's remote-settle
+  bound; the operation timeout, 10 s by default, when it names none). What
+  still cannot be established when the bound runs out is left out and
+  reported, as a local read reports it; nothing waits past the bound. A
+  subscription then continues as a live read.
+- **What a read that waits leaves behind.** The keys it acquired are held
+  keys (§6.2), the merge inputs it fetched are rows of the replica's store,
+  and the merge annotations it received are kept in private local state
+  (§5.7). A device that completes a read that waits and then goes offline,
+  or restarts offline, reads exactly what that read returned. Derived
+  plaintexts may be kept in memory only: they are recomputed from what is
+  stored.
+- **No resolutions from one-shot reads.** A merge a one-shot read derives
+  is shown, never stored: one-shot reads insert no resolution (§5.7,
+  "Resolving").
 
 ## 5. Writes
 
@@ -3190,8 +3204,18 @@ established:
 - a key is missing: `key-pending` (§4.2, §4.6);
 - an input fails to decrypt: "Unreadable inputs" below;
 - an input is not held yet: the replica fetches it (SPEC 8 §8.4). Until it
-  arrives the row is left out and reported `merge-pending` (§4.3, §4.6); a
-  one-shot read makes one fetch, bounded by its own timeout, and no more.
+  arrives the row is left out and reported `merge-pending` (§4.3); a read
+  that waits for the server fetches it within its own bound first, and a
+  `LocalOnly` read does not fetch at all (§4.6). An `Effective` ref names
+  a version: a replica holding only an older version of the row lacks the
+  input.
+
+A replica keeps the annotations it receives in its private local state
+(§6), never in the shared store, so a restart, offline too, still knows
+which cells are pending; one it lacks it asks for again with the row. An
+image of its own accepted write that came without an annotation needs
+none: a mark at that version is the cell's origin, and a version that
+wrote the cell without one holds its effective value.
 
 **Resolving.** Only a local-first client that holds the keys needed and
 whose session may update the target row resolves, on two triggers only:
@@ -3317,7 +3341,7 @@ inputs instead.
 
 - Reads in a serializable transaction are strict (§4.4): a cell whose
   effective value cannot be established within the operation timeout
-  (§4.6) fails the read with `merge-pending`.
+  (§4.4) fails the read with `merge-pending`.
 - A resolution adds no version, so one accepted between a transaction's
   read and its commit never causes a `SerializationConflict` (SPEC 3 §3.7),
   as a plaintext merged value is fixed at accept time. Predicate and
@@ -3674,7 +3698,7 @@ state the device already verified.
 | Outcome                     | Codes                                                                                                                                                                                            | Must                                                                                                                        | Must not                                                                                       |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | Device approval pending     | None                                                                                                                                                                                             | Show "waiting for approval or keys"; complete approval or recovery                                                          | Re-approve, or treat the account as signed out                                                 |
-| Key pending                 | `key-pending`                                                                                                                                                                                    | Report the space `key-pending`; subscriptions wait one bounded episode, then emit and keep watching                         | Poll, fail the read, or report each row `key-unavailable`                                      |
+| Key pending                 | `key-pending`                                                                                                                                                                                    | Report the space `key-pending`; acquire the key (reads that wait: within their bound first, §4.6) and add the rows          | Poll, fail the read, or report each row `key-unavailable`                                      |
 | Merge pending               | `merge-pending`                                                                                                                                                                                  | Leave the row out and fetch the inputs (ordinary reads), or fail (strict reads); derive and return the row once they arrive | Return the value as sent                                                                       |
 | Key unavailable             | `key-unavailable`                                                                                                                                                                                | Return what held keys decrypt; report the rest                                                                              | Write plaintext, or wait for a delivery                                                        |
 | Space pending               | `space-pending`                                                                                                                                                                                  | Refuse the write `space-pending`; report the read; watch for the root (§3.2)                                                | Retry a refused creation automatically in the same run, or write plaintext                     |

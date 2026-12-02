@@ -1,0 +1,564 @@
+//! Encrypted text cells' effective values (`E2EE_PROTOCOL.md` §5.7, core
+//! hooks H12): what a read shows for a cell whose origin is a mark.
+//!
+//! Core gathers, for each such cell, the mark's resolution and its inputs
+//! as stored ([`MergeMark`]); here they are opened under the held keys and
+//! merged with the column's pinned `MERGE_FN`, exactly as plaintext Core
+//! merges (SPEC 4 §4.3):
+//!
+//! ```text
+//!   resolution `merged` ──► its value (checked against the derivation when asked)
+//!   resolution `unreadable` ──► `sent` as stored (reads invalid-ciphertext)
+//!   pending ──► merge(base, held, c1) ─► merge(c1, m1, c2) … ─► merge(cn, mn, sent)
+//! ```
+//!
+//! Inputs that do not open are handled by the protocol's rules: an
+//! unreadable `held` or `base` is absent; an unreadable `sent` gives no
+//! value (the row reads `invalid-ciphertext`); a missing key, an unknown
+//! version or envelope never counts as unreadable and leaves the cell
+//! unreadable for that reason (`key-pending`, `key-unavailable`,
+//! `unsupported-format`), as the cell itself would.
+//!
+//! Derived plaintexts are cached in memory only (private local state,
+//! never the shared store), per mark: a mark's inputs never change.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use jazz::db::MergeAnnotation;
+use jazz::e2ee::{MergeDerivation, MergeInput, MergeInputs, MergeMark, MergeResolution};
+use jazz::ids::RowUuid;
+use jazz::records::Value;
+use jazz_e2ee::Zeroizing;
+use jazz_e2ee::protocol::content::HeldKeys;
+use jazz_e2ee::protocol::content::cells::{Opened, open_cell};
+use jazz_e2ee::protocol::content::{ContentError, DataError, EncryptedColumn, RowTarget};
+use jazz_e2ee::registry::Registry;
+
+use crate::values::ColumnCodec;
+
+/// How many derived plaintexts a client keeps: the oldest goes first.
+pub(crate) const DERIVED_ENTRIES: usize = 16_384;
+
+/// How many received annotations wait for the runtime to keep them, at
+/// most: past it the oldest are dropped (a restart then asks for them).
+pub(crate) const UNSAVED_ANNOTATIONS: usize = 262_144;
+
+/// A mark, as the cache keys it: (table, row, column, branch key, seq).
+pub(crate) type MarkKey = (String, RowUuid, String, Vec<u8>, u64);
+
+/// The client's encrypted text merge state.
+pub(crate) struct MergeState {
+    /// Derived effective values by mark: `None` is a null value.
+    derived: BTreeMap<MarkKey, Option<Zeroizing<String>>>,
+    order: VecDeque<MarkKey>,
+    /// The merge budget (`MERGE_WORK_BUDGET`; tests match Core's).
+    pub(crate) budget: u64,
+    /// Whether a stored resolution is checked against the derivation
+    /// (`merge-mismatch`): off in apps by default, on in tests.
+    pub(crate) check: bool,
+    /// Marks already reported `merge-fallback` or `merge-mismatch`.
+    reported: std::collections::BTreeSet<(MarkKey, bool)>,
+    /// Annotations received and not yet kept in the private store.
+    pub(crate) unsaved: VecDeque<MergeAnnotation>,
+}
+
+impl Default for MergeState {
+    fn default() -> Self {
+        Self {
+            derived: BTreeMap::new(),
+            order: VecDeque::new(),
+            budget: jazz_text::MERGE_WORK_BUDGET,
+            check: cfg!(any(test, feature = "testing")),
+            reported: Default::default(),
+            unsaved: VecDeque::new(),
+        }
+    }
+}
+
+impl MergeState {
+    /// Whether the value of mark `key` is cached.
+    pub(crate) fn holds(&self, key: &MarkKey) -> bool {
+        self.derived.contains_key(key)
+    }
+
+    fn cached(&self, key: &MarkKey) -> Option<Option<String>> {
+        self.derived
+            .get(key)
+            .map(|value| value.as_ref().map(|text| text.to_string()))
+    }
+
+    fn cache(&mut self, key: MarkKey, value: Option<String>) {
+        if self
+            .derived
+            .insert(key.clone(), value.map(Zeroizing::new))
+            .is_none()
+        {
+            self.order.push_back(key);
+            while self.order.len() > DERIVED_ENTRIES {
+                if let Some(old) = self.order.pop_front() {
+                    self.derived.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Whether a mark's fallback (`false`) or mismatch (`true`) is told
+    /// for the first time.
+    pub(crate) fn first_report(&mut self, mark: &MarkKey, mismatch: bool) -> bool {
+        if self.reported.len() >= DERIVED_ENTRIES {
+            self.reported.clear();
+        }
+        self.reported.insert((mark.clone(), mismatch))
+    }
+
+    /// Forget every derived plaintext (sign-out, a closed runtime).
+    pub(crate) fn clear(&mut self) {
+        self.derived.clear();
+        self.order.clear();
+    }
+
+    /// Note annotations to keep, bounded.
+    pub(crate) fn note_received(&mut self, merges: &[MergeAnnotation]) {
+        for merge in merges {
+            self.unsaved.push_back(merge.clone());
+            while self.unsaved.len() > UNSAVED_ANNOTATIONS {
+                self.unsaved.pop_front();
+            }
+        }
+    }
+}
+
+/// What a cell's effective value comes to.
+#[derive(Debug)]
+pub(crate) enum Effective {
+    /// The value: `None` is null.
+    Value(Option<String>),
+    /// No value: the cell reads as `opened` would (a stored value that does
+    /// not decrypt, a key not held, an unknown format).
+    Unopened(Opened),
+    /// A mark the store did not gather, as this client said it held its
+    /// value, is no longer cached: the row is `merge-pending` until it is
+    /// read again.
+    Pending,
+}
+
+/// One input as opened: a value, absent (it did not decrypt: an
+/// unreadable input), or blocked on something that is not "unreadable".
+pub(crate) enum Input {
+    Value(Option<String>),
+    Unreadable,
+    Blocked(Opened),
+    /// See [`Effective::Pending`].
+    Pending,
+}
+
+/// Something worth telling the app, found while deriving.
+pub(crate) enum Notice {
+    /// An input of the mark at (key, seq) did not decrypt and was treated
+    /// as absent (`invalid-ciphertext` against that input).
+    UnreadableInput,
+    /// A merge past the budget: the write stands as sent.
+    Fallback(MarkKey),
+    /// A stored resolution differs from the derivation.
+    Mismatch(MarkKey),
+}
+
+/// Derives effective values for one cell's marks.
+pub(crate) struct Deriver<'a> {
+    pub(crate) registry: &'a Registry,
+    pub(crate) held: &'a HeldKeys,
+    pub(crate) target: &'a RowTarget<'a>,
+    pub(crate) column: &'a EncryptedColumn<'a>,
+    pub(crate) codec: &'a ColumnCodec,
+    pub(crate) table: &'a str,
+    pub(crate) row: RowUuid,
+    pub(crate) name: &'a str,
+    pub(crate) state: &'a std::cell::RefCell<MergeState>,
+    pub(crate) notices: Vec<Notice>,
+    /// The values of the derivation's marks evaluated so far, in order.
+    pub(crate) done: Vec<Input>,
+}
+
+impl Deriver<'_> {
+    /// The effective value of a cell, its derivation's marks evaluated in
+    /// order (each after the marks it names): the last is the cell's.
+    pub(crate) fn effective(
+        &mut self,
+        derivation: &MergeDerivation,
+    ) -> Result<Effective, ContentError> {
+        self.done.clear();
+        for mark in &derivation.marks {
+            let value = self.mark(mark)?;
+            self.done.push(value);
+        }
+        Ok(match self.done.pop() {
+            Some(Input::Value(value)) => Effective::Value(value),
+            Some(Input::Unreadable) | None => {
+                Effective::Unopened(Opened::Unreadable(DataError::InvalidCiphertext))
+            }
+            Some(Input::Blocked(opened)) => Effective::Unopened(opened),
+            Some(Input::Pending) => Effective::Pending,
+        })
+    }
+
+    fn key(&self, mark: &MergeMark) -> MarkKey {
+        (
+            self.table.to_owned(),
+            self.row,
+            self.name.to_owned(),
+            mark.key.clone(),
+            mark.at,
+        )
+    }
+
+    fn mark(&mut self, mark: &MergeMark) -> Result<Input, ContentError> {
+        let key = self.key(mark);
+        let check = self.state.borrow().check;
+        match &mark.resolution {
+            Some(MergeResolution::Merged(stored)) => {
+                let resolved = self.open(Some(stored))?;
+                match resolved {
+                    Input::Value(value) => {
+                        let derived = match &mark.inputs {
+                            Some(inputs) if check => match self.derive(&key, inputs)? {
+                                Input::Value(derived) => Some(derived),
+                                _ => None,
+                            },
+                            Some(_) => None,
+                            None => self.state.borrow().cached(&key),
+                        };
+                        if check && derived.as_ref().is_some_and(|derived| *derived != value) {
+                            self.notices.push(Notice::Mismatch(key));
+                        }
+                        Ok(Input::Value(value))
+                    }
+                    // A merged value that does not decrypt is reported, and
+                    // the value is derived from the inputs instead.
+                    Input::Unreadable => {
+                        self.notices.push(Notice::UnreadableInput);
+                        match &mark.inputs {
+                            Some(inputs) => self.derived(&key, inputs),
+                            None => Ok(match self.state.borrow().cached(&key) {
+                                Some(value) => Input::Value(value),
+                                None => Input::Unreadable,
+                            }),
+                        }
+                    }
+                    blocked => Ok(blocked),
+                }
+            }
+            // `sent` did not decrypt: the stored bytes stand.
+            Some(MergeResolution::Unreadable) => match &mark.inputs {
+                Some(inputs) => {
+                    let sent = self.input(&inputs.sent)?;
+                    if check && matches!(sent, Input::Value(_)) {
+                        self.notices.push(Notice::Mismatch(key));
+                    }
+                    Ok(sent)
+                }
+                None => Ok(Input::Unreadable),
+            },
+            None => match &mark.inputs {
+                Some(inputs) => self.derived(&key, inputs),
+                // Core gathered nothing below a mark this client said it
+                // holds the value of.
+                None => Ok(match self.state.borrow().cached(&key) {
+                    Some(value) => Input::Value(value),
+                    None => Input::Pending,
+                }),
+            },
+        }
+    }
+
+    /// [`Self::derive`], through the cache.
+    fn derived(&mut self, key: &MarkKey, inputs: &MergeInputs) -> Result<Input, ContentError> {
+        if let Some(value) = self.state.borrow().cached(key) {
+            return Ok(Input::Value(value));
+        }
+        let derived = self.derive(key, inputs)?;
+        if let Input::Value(value) = &derived {
+            self.state.borrow_mut().cache(key.clone(), value.clone());
+        }
+        Ok(derived)
+    }
+
+    /// `merge(base, held, sent)`, folded over the chain as plaintext Core
+    /// folds a commit's writes of one cell (protocol §5.7, "Chain").
+    fn derive(&mut self, key: &MarkKey, inputs: &MergeInputs) -> Result<Input, ContentError> {
+        let base = self.input(&inputs.base)?;
+        let held = self.input(&inputs.held)?;
+        let sent = self.input(&inputs.sent)?;
+        let mut chain = Vec::with_capacity(inputs.chain.len());
+        for value in &inputs.chain {
+            chain.push(self.open(Some(value))?);
+        }
+        let mut chain = chain.into_iter();
+        let Some(first) = chain.next() else {
+            return Ok(self.merge(key, &base, &held, sent));
+        };
+        let mut previous = first.clone_input();
+        let mut merged = self.merge(key, &base, &held, first);
+        for next in chain {
+            let following = next.clone_input();
+            merged = self.merge(key, &previous, &merged, next);
+            previous = following;
+        }
+        Ok(self.merge(key, &previous, &merged, sent))
+    }
+
+    /// Plaintext Core's merge rule over opened inputs (SPEC 4 §4.3,
+    /// `INV-HIST-24`).
+    fn merge(&mut self, key: &MarkKey, base: &Input, held: &Input, sent: Input) -> Input {
+        // An input blocked on a key or a format leaves the mark pending.
+        for input in [base, held] {
+            match input {
+                Input::Blocked(opened) => return Input::Blocked(clone_opened(opened)),
+                Input::Pending => return Input::Pending,
+                _ => {}
+            }
+        }
+        let sent_text = match sent {
+            Input::Value(Some(text)) => text,
+            // A null write, or one that does not decrypt, stands as sent.
+            other => return other,
+        };
+        let held = match held {
+            Input::Value(Some(text)) => text,
+            Input::Value(None) => return Input::Value(Some(sent_text)),
+            Input::Unreadable => {
+                self.notices.push(Notice::UnreadableInput);
+                return Input::Value(Some(sent_text));
+            }
+            Input::Blocked(_) | Input::Pending => unreachable!("returned above"),
+        };
+        let base = match base {
+            Input::Value(Some(text)) => text.as_str(),
+            Input::Value(None) if self.codec.nullable => "",
+            Input::Value(None) => return Input::Value(Some(sent_text)),
+            Input::Unreadable => {
+                self.notices.push(Notice::UnreadableInput);
+                ""
+            }
+            Input::Blocked(_) | Input::Pending => unreachable!("returned above"),
+        };
+        let Some((function, format)) = self.codec.merge else {
+            return Input::Value(Some(sent_text));
+        };
+        let budget = self.state.borrow().budget;
+        let traced = jazz_text::merge(function, format, base, held, &sent_text, budget);
+        match traced {
+            Ok(Some(merged)) => Input::Value(Some(merged)),
+            Ok(None) => {
+                self.notices.push(Notice::Fallback(key.clone()));
+                Input::Value(Some(sent_text))
+            }
+            Err(_) => Input::Blocked(Opened::Unreadable(DataError::UnsupportedFormat)),
+        }
+    }
+
+    fn input(&mut self, input: &MergeInput) -> Result<Input, ContentError> {
+        match input {
+            MergeInput::Stored(bytes) => self.open(bytes.as_ref()),
+            MergeInput::Mark(index) => Ok(self
+                .done
+                .get(*index)
+                .map(Input::clone_input)
+                .unwrap_or(Input::Pending)),
+        }
+    }
+
+    /// One stored input, opened and read as text of the column's type.
+    fn open(&self, stored: Option<&Vec<u8>>) -> Result<Input, ContentError> {
+        let opened = match stored {
+            None => Opened::Empty,
+            Some(bytes) => open_cell(self.registry, self.held, self.target, self.column, bytes)?,
+        };
+        Ok(match opened {
+            Opened::Value(plaintext)
+            | Opened::StaleSpace {
+                value: plaintext, ..
+            } => self.text(self.codec.decode(&plaintext)),
+            Opened::Empty => self.text(self.codec.empty.clone()),
+            Opened::Unreadable(DataError::InvalidCiphertext | DataError::EncryptionFailed) => {
+                Input::Unreadable
+            }
+            other => Input::Blocked(other),
+        })
+    }
+
+    /// A decoded value as text: anything but a string (or null, on an
+    /// optional column) of the column's type is unreadable.
+    fn text(&self, value: Option<Value>) -> Input {
+        match value {
+            Some(Value::String(text)) => Input::Value(Some(text)),
+            Some(Value::Nullable(None)) => Input::Value(None),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::String(text) => Input::Value(Some(text)),
+                _ => Input::Unreadable,
+            },
+            _ => Input::Unreadable,
+        }
+    }
+}
+
+impl Input {
+    fn clone_input(&self) -> Input {
+        match self {
+            Input::Value(value) => Input::Value(value.clone()),
+            Input::Unreadable => Input::Unreadable,
+            Input::Blocked(opened) => Input::Blocked(clone_opened(opened)),
+            Input::Pending => Input::Pending,
+        }
+    }
+}
+
+fn clone_opened(opened: &Opened) -> Opened {
+    match opened {
+        Opened::Value(value) => Opened::Value(value.clone()),
+        Opened::StaleSpace { value, space } => Opened::StaleSpace {
+            value: value.clone(),
+            space: space.clone(),
+        },
+        Opened::Empty => Opened::Empty,
+        Opened::Missing { epoch_id } => Opened::Missing {
+            epoch_id: epoch_id.clone(),
+        },
+        Opened::Unreadable(error) => Opened::Unreadable(*error),
+    }
+}
+
+/// The private-store document received merge annotations are kept in
+/// (protocol §5.7, §6.1): protected at rest like the device's secrets.
+pub(crate) const ANNOTATIONS_DOCUMENT: &str = "merge-annotations";
+
+/// How many annotations the document keeps: the newest win. A cell whose
+/// annotation was dropped is asked for again when a read needs it.
+pub(crate) const KEPT_ANNOTATIONS: usize = 65_536;
+
+/// The document's encoding, `jazz-e2ee-merge-annotations-v1`: the magic
+/// `JE2A` and version `01`, a four-byte count, then each annotation:
+/// table, id (16 bytes), branch key, image seq, column, origin. Strings and
+/// byte strings carry a four-byte length; integers are unsigned big-endian.
+/// An origin is a tag, `00` unmarked, `01` stored, `02` pending, `03`
+/// resolved, `04` unknown, followed for `01`–`03` by its branch key and
+/// seq.
+const ANNOTATIONS_MAGIC: [u8; 5] = [0x4a, 0x45, 0x32, 0x41, 0x01];
+
+pub(crate) fn encode_annotations(merges: &[MergeAnnotation]) -> Vec<u8> {
+    use jazz::db::CellOrigin;
+    fn bytes(out: &mut Vec<u8>, value: &[u8]) {
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+    }
+    let mut out = ANNOTATIONS_MAGIC.to_vec();
+    out.extend_from_slice(&(merges.len() as u32).to_be_bytes());
+    for merge in merges {
+        bytes(&mut out, merge.table.as_bytes());
+        out.extend_from_slice(&merge.id);
+        bytes(&mut out, &merge.key);
+        out.extend_from_slice(&merge.at.to_be_bytes());
+        bytes(&mut out, merge.column.as_bytes());
+        let (tag, at) = match &merge.origin {
+            CellOrigin::Unmarked => (0u8, None),
+            CellOrigin::Stored(key, seq) => (1, Some((key, *seq))),
+            CellOrigin::Pending(key, seq) => (2, Some((key, *seq))),
+            CellOrigin::Resolved(key, seq) => (3, Some((key, *seq))),
+            CellOrigin::Unknown => (4, None),
+        };
+        out.push(tag);
+        if let Some((key, seq)) = at {
+            bytes(&mut out, key);
+            out.extend_from_slice(&seq.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// The annotations a document holds; `None` when it is not this encoding.
+pub(crate) fn decode_annotations(mut input: &[u8]) -> Option<Vec<MergeAnnotation>> {
+    use jazz::db::CellOrigin;
+    fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = input.split_at_checked(n)?;
+        *input = rest;
+        Some(head)
+    }
+    fn u32_(input: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_be_bytes(take(input, 4)?.try_into().ok()?))
+    }
+    fn u64_(input: &mut &[u8]) -> Option<u64> {
+        Some(u64::from_be_bytes(take(input, 8)?.try_into().ok()?))
+    }
+    fn bytes(input: &mut &[u8]) -> Option<Vec<u8>> {
+        let n = u32_(input)? as usize;
+        Some(take(input, n)?.to_vec())
+    }
+    if take(&mut input, 5)? != ANNOTATIONS_MAGIC {
+        return None;
+    }
+    let count = u32_(&mut input)? as usize;
+    let mut out = Vec::with_capacity(count.min(KEPT_ANNOTATIONS));
+    for _ in 0..count {
+        let table = String::from_utf8(bytes(&mut input)?).ok()?;
+        let id: [u8; 16] = take(&mut input, 16)?.try_into().ok()?;
+        let key = bytes(&mut input)?;
+        let at = u64_(&mut input)?;
+        let column = String::from_utf8(bytes(&mut input)?).ok()?;
+        let tag = take(&mut input, 1)?[0];
+        let mut origin_at =
+            || -> Option<(Vec<u8>, u64)> { Some((bytes(&mut input)?, u64_(&mut input)?)) };
+        let origin = match tag {
+            0 => CellOrigin::Unmarked,
+            1 => {
+                let (key, seq) = origin_at()?;
+                CellOrigin::Stored(key, seq)
+            }
+            2 => {
+                let (key, seq) = origin_at()?;
+                CellOrigin::Pending(key, seq)
+            }
+            3 => {
+                let (key, seq) = origin_at()?;
+                CellOrigin::Resolved(key, seq)
+            }
+            4 => CellOrigin::Unknown,
+            _ => return None,
+        };
+        out.push(MergeAnnotation {
+            table,
+            id,
+            key,
+            at,
+            column,
+            origin,
+        });
+    }
+    input.is_empty().then_some(out)
+}
+
+/// `kept` with `new` over it, newest last, an annotation per cell and
+/// image, at most [`KEPT_ANNOTATIONS`]: the oldest go first. An `Unknown`
+/// origin is never kept: it says only that a relay could not tell.
+pub(crate) fn merge_annotations(
+    kept: Vec<MergeAnnotation>,
+    new: impl IntoIterator<Item = MergeAnnotation>,
+) -> Vec<MergeAnnotation> {
+    type Key = (String, [u8; 16], Vec<u8>, u64, String);
+    let mut by_key: BTreeMap<Key, (usize, MergeAnnotation)> = BTreeMap::new();
+    for (n, merge) in kept.into_iter().chain(new).enumerate() {
+        if merge.origin == jazz::db::CellOrigin::Unknown {
+            continue;
+        }
+        let key = (
+            merge.table.clone(),
+            merge.id,
+            merge.key.clone(),
+            merge.at,
+            merge.column.clone(),
+        );
+        by_key.insert(key, (n, merge));
+    }
+    let mut all: Vec<(usize, MergeAnnotation)> = by_key.into_values().collect();
+    all.sort_by_key(|(n, _)| *n);
+    let skip = all.len().saturating_sub(KEPT_ANNOTATIONS);
+    all.into_iter().skip(skip).map(|(_, merge)| merge).collect()
+}

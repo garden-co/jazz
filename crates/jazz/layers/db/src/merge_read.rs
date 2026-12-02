@@ -1,0 +1,760 @@
+//! What a keyed replica's read needs to show an encrypted text cell's
+//! effective value (E2EE protocol §5.7 "Readers holding keys", core hooks
+//! H12): Core gathers it from the store, the hooks open and merge it.
+//!
+//! The hooks never await and never read the store, so before they open a
+//! read's rows Core looks up, for each encrypted text cell, the cell's
+//! origin (derived on the authority; on a replica, the annotation its
+//! upstream sent) and, when that origin is a mark, the mark's resolution
+//! and its inputs as stored, recursing through every `Effective` input
+//! that is pending itself ([`Store::merge_cells`]). Rows without marks
+//! cost the origin lookup alone.
+//!
+//! ```text
+//!   row at (key, seq) ──► origin ──┬─ no mark: read as stored
+//!                                  ├─ mark: resolution? + inputs ──► MergeCell::Derive
+//!                                  └─ not held: fetch ──► MergeCell::Pending
+//! ```
+//!
+//! What is not held yet is fetched: the mark's inputs with
+//! `FetchMergeInputs`, an image without its annotation by asking for the
+//! row again. Until they arrive the row is `merge-pending`; their arrival
+//! re-runs the live reads of the table ([`Store::refresh_merge_reads`]).
+
+use super::*;
+use crate::db::text_marks::{CellOrigin, sealed_text};
+use crate::e2ee::{
+    MergeCell, MergeCells, MergeDerivation, MergeInput, MergeInputs, MergeMark, MergeResolution,
+};
+
+/// How many marks one cell's derivation gathers at most before the store
+/// reports the cell `merge-pending`: a guard against a corrupt store. The
+/// hooks' cache of derived values keeps real derivations short: a mark
+/// derived once is not gathered again.
+const MAX_MERGE_MARKS: usize = 65_536;
+
+/// How long a fetch is not repeated while its answer may still be on its
+/// way: the operation timeout (E2EE §4.4).
+const REFETCH_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A fetch Core sends for a read: one mark's inputs, or (with `at` of
+/// `u64::MAX` and no column) a row whole, for its annotations.
+pub(crate) type FetchKey = (String, [u8; 16], Vec<u8>, String, u64);
+
+/// What a gather found: held, or not held yet (fetched).
+enum Found<T> {
+    Held(T),
+    Missing,
+}
+
+/// The cell a derivation is for: table (its name and stored name), row,
+/// branch key and column.
+#[derive(Clone, Copy)]
+struct Cell<'a> {
+    table: &'a str,
+    stored: &'a str,
+    row: RowUuid,
+    key: &'a [u8],
+    column: &'a crate::values::Column,
+}
+
+/// An input as found: a stored cell, or the mark it is pending at.
+#[derive(Clone)]
+enum Ref {
+    Stored(Option<Vec<u8>>),
+    Mark((Vec<u8>, u64)),
+}
+
+/// A mark as gathered.
+struct Loaded {
+    resolution: Option<MergeResolution>,
+    inputs: Option<([Ref; 3], Vec<Vec<u8>>)>,
+}
+
+/// The fetches one read needs.
+#[derive(Default)]
+struct Fetches {
+    marks: BTreeSet<FetchKey>,
+    rows: BTreeSet<(String, [u8; 16], Vec<u8>)>,
+}
+
+impl Store {
+    /// Whether `prepared` reads a table with encrypted text columns.
+    pub(crate) fn reads_sealed_text(&self, prepared: &PreparedQuery) -> bool {
+        let owner = self.owner();
+        prepared
+            .source_schema(&owner)
+            .table(&prepared.query.table)
+            .is_ok_and(|table| table.columns.iter().any(sealed_text))
+    }
+
+    /// The effective-value inputs of the encrypted text cells of `rows`,
+    /// which `prepared` read, for the hooks that open them (H12); with
+    /// `fetch`, what is missing is asked for upstream. Empty
+    /// without the `e2ee-text-merge` gate, for a table with no encrypted
+    /// text column, and for an aggregate.
+    pub(crate) async fn merge_cells(
+        &self,
+        prepared: &PreparedQuery,
+        rows: &[CurrentRow],
+        fetch: bool,
+    ) -> Result<MergeCells, Error> {
+        let mut out = MergeCells::new();
+        if !cfg!(feature = "e2ee-text-merge")
+            || rows.is_empty()
+            || prepared.query.aggregate.is_some()
+            || self.merge_table().is_err()
+        {
+            return Ok(out);
+        }
+        let owner = self.owner();
+        let schema = prepared.source_schema(&owner);
+        let Ok(table) = schema.table(&prepared.query.table) else {
+            return Ok(out);
+        };
+        let columns: Vec<&crate::values::Column> =
+            table.columns.iter().filter(|c| sealed_text(c)).collect();
+        if columns.is_empty() {
+            return Ok(out);
+        }
+        let mut fetches = Fetches::default();
+        for row in rows {
+            for column in &columns {
+                let Some(cell) = row.cell(&column.name) else {
+                    continue;
+                };
+                let Some((key, image)) = self.read_image(table, column, row, &cell).await? else {
+                    continue;
+                };
+                let slot = (row.id, row.seq.t(), column.name.clone());
+                let cell = Cell {
+                    table: &table.name,
+                    stored: &table.stored,
+                    row: row.id,
+                    key: &key,
+                    column,
+                };
+                match self.cell_derivation(cell, image, &mut fetches).await? {
+                    Found::Held(None) => {}
+                    Found::Held(Some(derivation)) => {
+                        out.insert(slot, MergeCell::Derive(derivation));
+                    }
+                    Found::Missing => {
+                        out.insert(slot, MergeCell::Pending);
+                    }
+                }
+            }
+        }
+        // A `LocalOnly` read asks for nothing (E2EE §4.6).
+        if fetch {
+            self.send_merge_fetches(fetches).await?;
+        }
+        Ok(out)
+    }
+
+    /// The image whose cell `cell` of `column` row `row` read: its branch
+    /// key and the accepted seq its origin is found at. `None` when the
+    /// cell is effective as stored: a local unsettled version that wrote
+    /// the column (its writer built it on effective values), or a version
+    /// this store no longer holds.
+    async fn read_image(
+        &self,
+        table: &Table,
+        column: &crate::values::Column,
+        row: &CurrentRow,
+        cell: &Value,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        let sql = format!(
+            "SELECT _branch, {col} FROM {current} WHERE id = ?1 AND _clock = ?2 \
+             UNION ALL SELECT _branch, {col} FROM {history} WHERE id = ?1 AND _clock = ?2 \
+             AND (_state & {STATE_AS_SENT}) = 0",
+            col = quote(&column.stored),
+            current = quote(&table.stored),
+            history = quote(&format!("{}__h", table.stored)),
+        );
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let found: Vec<(Vec<u8>, Sql)> = statement
+            .query_map(
+                crate::storage::params![row.id.0.as_bytes().to_vec(), row.seq.t()],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Sql>(1)?)),
+            )
+            .await
+            .map_err(storage)?
+            .collect::<Vec<_>>()
+            .await
+            .map_err(storage)?;
+        drop(statement);
+        let mut keys: Vec<(Vec<u8>, Sql)> = Vec::new();
+        for (key, stored) in found {
+            if !keys.iter().any(|(k, _)| *k == key) {
+                keys.push((key, stored));
+            }
+        }
+        let key = match keys.len() {
+            0 => return Ok(None),
+            1 => keys.pop().expect("one").0,
+            // One commit wrote the row on several branches at this
+            // clock: the image read is the one holding these bytes.
+            _ => {
+                let mut matching = Vec::new();
+                for (key, stored) in keys {
+                    let value = column_from_sql(column, stored.as_ref(), &self.chunks).await?;
+                    if value.as_ref() == Some(cell) {
+                        matching.push(key);
+                    }
+                }
+                debug_assert_eq!(
+                    matching.len(),
+                    1,
+                    "the bytes a read returned identify exactly one image of the row at its clock"
+                );
+                match matching.into_iter().next() {
+                    Some(key) => key,
+                    None => return Ok(None),
+                }
+            }
+        };
+        if row.seq.accepted() {
+            return Ok(Some((key, row.seq.seq)));
+        }
+        // A local unsettled version: one that authored the column shows
+        // what its writer wrote; any other shows the cell of the newest
+        // settled image it stands over (SPEC 4 `INV-REF-4`).
+        let touched: Option<Vec<u8>> = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT _touched FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3",
+                    quote(&table.stored)
+                ),
+                crate::storage::params![row.id.0.as_bytes().to_vec(), key.clone(), row.seq.t()],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .await
+            .optional()
+            .map_err(storage)?
+            .flatten();
+        let code = self.column_code(&table.stored, &column.stored).await?;
+        if conflicts::authors(touched.as_deref(), code) {
+            return Ok(None);
+        }
+        Ok(self
+            .version_at_or_before(&table.stored, row.id, &key, MAX_SEQ)
+            .await?
+            .map(|settled| (key, settled)))
+    }
+
+    /// The origin of the cell of the image at `image`, as far as that
+    /// version alone tells it, for an image that came without an
+    /// annotation (a replica's own write, accepted by its fate): a mark at
+    /// the version is its origin; a version that wrote the column without
+    /// one holds its effective value. `None` for any other: its origin is
+    /// at an earlier version only the upstream can tell.
+    async fn own_origin(
+        &self,
+        (stored, row, key): (&str, RowUuid, &[u8]),
+        column: &crate::values::Column,
+        image: u64,
+    ) -> Result<Option<CellOrigin>, Error> {
+        if !self
+            .merge_rows_at((stored, row, key), &column.stored, image, &["mark"])
+            .await?
+            .is_empty()
+        {
+            let resolved = !self
+                .merge_rows_at((stored, row, key), &column.stored, image, &["resolution"])
+                .await?
+                .is_empty();
+            return Ok(Some(if resolved {
+                CellOrigin::Resolved(key.to_vec(), image)
+            } else {
+                CellOrigin::Pending(key.to_vec(), image)
+            }));
+        }
+        let wrote = self
+            .first_writer_after(
+                (stored, row, key),
+                &column.stored,
+                image.saturating_sub(1),
+                image,
+            )
+            .await?
+            == Some(image);
+        let copied = !self
+            .merge_rows_at((stored, row, key), &column.stored, image, &["copy"])
+            .await?
+            .is_empty();
+        Ok((wrote && !copied).then(|| CellOrigin::Stored(key.to_vec(), image)))
+    }
+
+    /// Where the cell of the image at `image` on branch `key` gets its
+    /// value: `None` when this store cannot tell (no annotation for an
+    /// image whose cell has marks here, or a relay's `Unknown`).
+    async fn read_origin(
+        &self,
+        (stored, row, key): (&str, RowUuid, &[u8]),
+        column: &crate::values::Column,
+        image: u64,
+    ) -> Result<Option<CellOrigin>, Error> {
+        let origin = match self
+            .shipped_origin((stored, row, key), &column.stored, image)
+            .await?
+        {
+            Some(origin) => Some(origin),
+            None => self.own_origin((stored, row, key), column, image).await?,
+        };
+        Ok(origin.filter(|origin| *origin != CellOrigin::Unknown))
+    }
+
+    /// The derivation of a cell of the image at `image` on branch `key`;
+    /// `None` when its origin has no mark (the stored value is the
+    /// effective one).
+    async fn cell_derivation(
+        &self,
+        cell: Cell<'_>,
+        image: u64,
+        fetches: &mut Fetches,
+    ) -> Result<Found<Option<MergeDerivation>>, Error> {
+        let (stored, row, key) = (cell.stored, cell.row, cell.key);
+        match self
+            .read_origin((stored, row, key), cell.column, image)
+            .await?
+        {
+            Some(CellOrigin::Unmarked | CellOrigin::Stored(..)) => Ok(Found::Held(None)),
+            Some(CellOrigin::Pending(at_key, at) | CellOrigin::Resolved(at_key, at)) => {
+                Ok(match self.derivation(cell, (at_key, at), fetches).await? {
+                    Found::Held(derivation) => Found::Held(Some(derivation)),
+                    Found::Missing => Found::Missing,
+                })
+            }
+            _ => {
+                fetches
+                    .rows
+                    .insert((stored.to_owned(), *row.0.as_bytes(), key.to_vec()));
+                Ok(Found::Missing)
+            }
+        }
+    }
+
+    /// Every mark the effective value of the mark `top` depends on, found
+    /// without recursion, then ordered so each comes after the marks its
+    /// inputs name. A mark the hooks hold the value of is not looked into.
+    async fn derivation(
+        &self,
+        cell: Cell<'_>,
+        top: (Vec<u8>, u64),
+        fetches: &mut Fetches,
+    ) -> Result<Found<MergeDerivation>, Error> {
+        let mut loaded: HashMap<(Vec<u8>, u64), Loaded> = HashMap::new();
+        let mut queue = vec![top.clone()];
+        while let Some(mark) = queue.pop() {
+            if loaded.contains_key(&mark) {
+                continue;
+            }
+            if loaded.len() >= MAX_MERGE_MARKS {
+                return Ok(Found::Missing);
+            }
+            let found = self.load_mark(cell, &mark, fetches).await?;
+            let Found::Held(found) = found else {
+                return Ok(Found::Missing);
+            };
+            if let Some((refs, _)) = &found.inputs {
+                for input in refs {
+                    if let Ref::Mark(below) = input
+                        && !loaded.contains_key(below)
+                    {
+                        queue.push(below.clone());
+                    }
+                }
+            }
+            loaded.insert(mark, found);
+        }
+        // Each mark after the marks it names: a depth-first post-order
+        // from the top, with an explicit stack.
+        let mut order: Vec<(Vec<u8>, u64)> = Vec::with_capacity(loaded.len());
+        let mut index: HashMap<(Vec<u8>, u64), usize> = HashMap::new();
+        let mut stack: Vec<((Vec<u8>, u64), bool)> = vec![(top, false)];
+        while let Some((mark, expanded)) = stack.pop() {
+            if index.contains_key(&mark) {
+                continue;
+            }
+            if expanded {
+                index.insert(mark.clone(), order.len());
+                order.push(mark);
+                continue;
+            }
+            stack.push((mark.clone(), true));
+            if let Some((refs, _)) = &loaded[&mark].inputs {
+                for input in refs {
+                    if let Ref::Mark(below) = input
+                        && !index.contains_key(below)
+                    {
+                        stack.push((below.clone(), false));
+                    }
+                }
+            }
+        }
+        let marks = order
+            .iter()
+            .map(|mark| {
+                let found = &loaded[mark];
+                let input = |input: &Ref| match input {
+                    Ref::Stored(bytes) => MergeInput::Stored(bytes.clone()),
+                    Ref::Mark(below) => MergeInput::Mark(index[below]),
+                };
+                MergeMark {
+                    key: mark.0.clone(),
+                    at: mark.1,
+                    resolution: found.resolution.clone(),
+                    inputs: found.inputs.as_ref().map(|(refs, chain)| MergeInputs {
+                        base: input(&refs[0]),
+                        held: input(&refs[1]),
+                        sent: input(&refs[2]),
+                        chain: chain.clone(),
+                    }),
+                }
+            })
+            .collect();
+        Ok(Found::Held(MergeDerivation { marks }))
+    }
+
+    /// One mark: its resolution, and its inputs as stored or as the marks
+    /// they are pending at.
+    async fn load_mark(
+        &self,
+        cell: Cell<'_>,
+        (key, at): &(Vec<u8>, u64),
+        fetches: &mut Fetches,
+    ) -> Result<Found<Loaded>, Error> {
+        let (stored, row, column) = (cell.stored, cell.row, cell.column);
+        let merges = self.merge_table()?;
+        let images = self
+            .merge_rows_at(
+                (stored, row, key),
+                &column.stored,
+                *at,
+                &["mark", "resolution"],
+            )
+            .await?;
+        let mut mark = None;
+        let mut resolution = None;
+        for image in &images {
+            match self.merge_text(&merges, image, "role").await?.as_deref() {
+                Some("mark") => mark = Some(image),
+                Some("resolution") => {
+                    resolution = Some(
+                        match self.merge_text(&merges, image, "kind").await?.as_deref() {
+                            Some("merged") => MergeResolution::Merged(
+                                self.merge_bytes(&merges, image, "value")
+                                    .await?
+                                    .unwrap_or_default(),
+                            ),
+                            _ => MergeResolution::Unreadable,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        let fetch = (
+            stored.to_owned(),
+            *row.0.as_bytes(),
+            key.clone(),
+            column.stored.clone(),
+            *at,
+        );
+        // The hooks hold its value already: nothing below it is needed.
+        if self
+            .e2ee_hooks()
+            .is_some_and(|hooks| hooks.merge_derived(cell.table, row, &column.name, key, *at))
+        {
+            return Ok(Found::Held(Loaded {
+                resolution,
+                inputs: None,
+            }));
+        }
+        let Some(mark) = mark else {
+            // A resolution stands without its mark; a mark this store does
+            // not hold yet is fetched with its inputs.
+            if resolution.is_some() {
+                return Ok(Found::Held(Loaded {
+                    resolution,
+                    inputs: None,
+                }));
+            }
+            fetches.marks.insert(fetch);
+            return Ok(Found::Missing);
+        };
+        // A resolved mark's inputs serve only to check it: they are not
+        // fetched for it.
+        let mut own = Fetches::default();
+        let inputs = self.mark_refs(cell, &merges, mark, &mut own).await?;
+        Ok(match (inputs, resolution) {
+            (Found::Held(inputs), resolution) => {
+                fetches.marks.extend(own.marks);
+                fetches.rows.extend(own.rows);
+                Found::Held(Loaded {
+                    resolution,
+                    inputs: Some(inputs),
+                })
+            }
+            (Found::Missing, Some(resolution)) => Found::Held(Loaded {
+                resolution: Some(resolution),
+                inputs: None,
+            }),
+            (Found::Missing, None) => {
+                fetches.marks.extend(own.marks);
+                fetches.rows.extend(own.rows);
+                fetches.marks.insert(fetch);
+                Found::Missing
+            }
+        })
+    }
+
+    /// A mark row's three refs, each as stored or as the mark it is
+    /// pending at, and its chain.
+    async fn mark_refs(
+        &self,
+        cell: Cell<'_>,
+        merges: &Table,
+        mark: &Image,
+        fetches: &mut Fetches,
+    ) -> Result<Found<([Ref; 3], Vec<Vec<u8>>)>, Error> {
+        let mut refs = Vec::with_capacity(3);
+        for name in ["base", "held", "sent"] {
+            let Some(cell) = self
+                .merge_bytes(merges, mark, name)
+                .await?
+                .as_deref()
+                .and_then(CellRef::decode)
+            else {
+                return Err(Error::new(
+                    ErrorCode::Schema,
+                    format!("a mark row of `__e2ee_merge_resolutions` has no `{name}` ref"),
+                ));
+            };
+            refs.push(cell);
+        }
+        let chain = match self.merge_bytes(merges, mark, "chain").await? {
+            Some(bytes) => crate::db::text_marks::decode_chain(&bytes).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Schema,
+                    "a mark row of `__e2ee_merge_resolutions` has a malformed chain",
+                )
+            })?,
+            None => Vec::new(),
+        };
+        let mut inputs = Vec::with_capacity(3);
+        let mut missing = false;
+        for named in refs {
+            match self.merge_ref(cell, &named, fetches).await? {
+                Found::Held(input) => inputs.push(input),
+                // Look at every input, so one fetch asks for all of them.
+                Found::Missing => missing = true,
+            }
+        }
+        if missing {
+            return Ok(Found::Missing);
+        }
+        let refs = <[Ref; 3]>::try_from(inputs).ok().expect("three refs");
+        Ok(Found::Held((refs, chain)))
+    }
+
+    /// The input one ref names: the stored cell, or the mark it is pending
+    /// at.
+    async fn merge_ref(
+        &self,
+        cell: Cell<'_>,
+        named: &CellRef,
+        fetches: &mut Fetches,
+    ) -> Result<Found<Ref>, Error> {
+        let (stored, row, column) = (cell.stored, cell.row, cell.column);
+        let (key, version) = match named {
+            CellRef::Sent(key, seq) => (key.clone(), *seq),
+            CellRef::Effective(key, seq) => {
+                let Some(version) = self.version_at_or_before(stored, row, key, *seq).await? else {
+                    return Ok(Found::Missing);
+                };
+                // Core names an `Effective` ref by the version itself. A
+                // replica that lacks it may hold an older one: that is not
+                // the input, it is a missing one.
+                if version != *seq && !self.authority.get() {
+                    return Ok(Found::Missing);
+                }
+                match self
+                    .read_origin((stored, row, key), column, version)
+                    .await?
+                {
+                    Some(CellOrigin::Pending(at_key, at) | CellOrigin::Resolved(at_key, at)) => {
+                        return Ok(Found::Held(Ref::Mark((at_key, at))));
+                    }
+                    Some(_) => (key.clone(), version),
+                    None => {
+                        fetches
+                            .rows
+                            .insert((stored.to_owned(), *row.0.as_bytes(), key.clone()));
+                        return Ok(Found::Missing);
+                    }
+                }
+            }
+        };
+        let Some(sql) = self
+            .read_ref((stored, row), &CellRef::Sent(key, version), &column.stored)
+            .await?
+        else {
+            return Ok(Found::Missing);
+        };
+        match column_from_sql(column, sql.as_ref(), &self.chunks).await {
+            Ok(value) => Ok(Found::Held(Ref::Stored(match value {
+                Some(Value::Bytes(bytes)) => Some(bytes),
+                Some(Value::Nullable(Some(inner))) => match *inner {
+                    Value::Bytes(bytes) => Some(bytes),
+                    _ => None,
+                },
+                _ => None,
+            }))),
+            // A chunked input whose chunks are not here yet.
+            Err(error) if crate::large::is_missing(&error) => Ok(Found::Missing),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A merge row's cell `name` as text.
+    async fn merge_text(
+        &self,
+        merges: &Table,
+        image: &Image,
+        name: &str,
+    ) -> Result<Option<String>, Error> {
+        Ok(match self.merge_value(merges, image, name).await? {
+            Some(Value::String(text)) => Some(text),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::String(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// A merge row's cell `name` as bytes.
+    async fn merge_bytes(
+        &self,
+        merges: &Table,
+        image: &Image,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(match self.merge_value(merges, image, name).await? {
+            Some(Value::Bytes(bytes)) => Some(bytes),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::Bytes(bytes) => Some(bytes),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    async fn merge_value(
+        &self,
+        merges: &Table,
+        image: &Image,
+        name: &str,
+    ) -> Result<Option<Value>, Error> {
+        let Some(column) = merges.column(name) else {
+            return Ok(None);
+        };
+        let Some((_, cell)) = image
+            .cells
+            .iter()
+            .find(|(stored, _)| *stored == column.stored)
+        else {
+            return Ok(None);
+        };
+        let sql = Sql::from(cell);
+        column_from_sql(column, sql.as_ref(), &self.chunks).await
+    }
+
+    /// Send a read's fetches upstream, each at most once per
+    /// [`REFETCH_AFTER`]: its answer re-runs the reads that wait on it.
+    async fn send_merge_fetches(&self, fetches: Fetches) -> Result<(), Error> {
+        if fetches.marks.is_empty() && fetches.rows.is_empty() {
+            return Ok(());
+        }
+        let now = web_time::Instant::now();
+        let due = |key: &FetchKey| {
+            let mut sent = self.merge_fetches.borrow_mut();
+            sent.retain(|_, at| now.duration_since(*at) < REFETCH_AFTER);
+            if sent.contains_key(key) {
+                return false;
+            }
+            sent.insert(key.clone(), now);
+            true
+        };
+        for (table, row, branch, column, at) in fetches.marks {
+            let key = (table.clone(), row, branch.clone(), column.clone(), at);
+            if due(&key) {
+                self.fetch_merge_upstream(&MergeFetch {
+                    table,
+                    branch,
+                    row,
+                    column,
+                    at,
+                });
+            }
+        }
+        for (table, row, branch) in fetches.rows {
+            let key = (table.clone(), row, branch.clone(), String::new(), u64::MAX);
+            if due(&key) {
+                self.ask_annotated((table, row, branch)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget which fetches were sent: answers arrived, so what is still
+    /// missing (an answer that was not whole, as a relay's can be) is asked
+    /// for again by the next read that needs it.
+    pub(crate) fn forget_merge_fetches(&self) {
+        self.merge_fetches.borrow_mut().clear();
+    }
+
+    /// Re-run the live reads of the tables whose merge inputs, merge rows
+    /// or annotations just arrived: rows left out `merge-pending` may be
+    /// derivable now, and a resolution may change an effective value.
+    pub(crate) async fn refresh_merge_reads(&self, tables: BTreeSet<String>) {
+        #[cfg(feature = "e2ee-client")]
+        if !tables.is_empty() && self.e2ee_hooks().is_some() {
+            self.refresh_reading(&tables).await;
+        }
+        #[cfg(not(feature = "e2ee-client"))]
+        let _ = tables;
+    }
+}
+
+impl Db {
+    /// Give this replica back the merge annotations its runtime kept in
+    /// private local state ([`crate::e2ee::E2eeHooks::merge_annotations_received`]),
+    /// as after a restart: it then knows which of its cells are pending
+    /// without asking its upstream, offline too (E2EE §5.7). An annotation
+    /// already held is kept.
+    pub fn restore_merge_annotations(&self, merges: &[MergeAnnotation]) {
+        let inner = self.inner.without_overlay();
+        if inner.authority.get() {
+            return;
+        }
+        let mut origins = inner.origins.borrow_mut();
+        for merge in merges {
+            origins.insert_absent(
+                (
+                    (
+                        merge.table.clone(),
+                        RowUuid::from_bytes(merge.id),
+                        merge.key.clone(),
+                        merge.column.clone(),
+                    ),
+                    merge.at,
+                ),
+                merge.origin.clone(),
+            );
+        }
+    }
+}

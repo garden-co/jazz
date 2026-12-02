@@ -480,6 +480,9 @@ struct ReadSpec {
     /// Columns whose changes updated rows carry as splices
     /// ([`ReadOpts::splices`]).
     splices: Vec<String>,
+    /// A `LocalOnly` read: it answers from what the store holds and asks
+    /// the upstream for nothing, not even missing merge inputs (E2EE §4.6).
+    local_only: bool,
 }
 
 /// The upstream position a replica's read observes. Its upstream settles
@@ -543,6 +546,7 @@ impl ReadSpec {
                 Position::Current
             },
             splices: opts.splices.clone(),
+            local_only: opts.tier == ReadTier::LocalOnly,
         })
     }
 
@@ -2285,6 +2289,7 @@ impl Db {
                 #[cfg(feature = "testing")]
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
+                merge_fetches: RefCell::default(),
                 origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
@@ -6178,7 +6183,9 @@ impl Store {
         strict: bool,
     ) -> Result<(Vec<CurrentRow>, Vec<UnreadableRow>), Error> {
         let mut rows = self.run(prepared, identity, read).await?;
-        let unreadable = self.open_read(prepared, read, strict, &mut rows, None)?;
+        let unreadable = self
+            .open_read(prepared, read, strict, &mut rows, None)
+            .await?;
         Ok((rows, unreadable))
     }
 
@@ -11645,6 +11652,9 @@ struct Store {
     /// Cell origins by cell and image: found here ([`Store::cell_origin`])
     /// or, on a replica, received with the image (SPEC 8 §8.4.1). Bounded.
     origins: RefCell<text_marks::OriginCache>,
+    /// The merge inputs and annotated rows reads asked the upstream for,
+    /// and when: each is asked for again only once its answer is overdue.
+    merge_fetches: RefCell<HashMap<sync::MergeFetchKey, web_time::Instant>>,
     /// The authority's own commit is recording copy rows: origins found
     /// meanwhile are not cached.
     origins_uncached: Cell<bool>,

@@ -71,8 +71,11 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+#[path = "merge_read.rs"]
+mod merge_read;
 #[path = "merge_sync.rs"]
 mod merge_sync;
+pub(crate) use merge_read::FetchKey as MergeFetchKey;
 use merge_sync::{MergeExtras, MergeFetch, with_fate_extras, with_merges};
 
 #[path = "large_delta.rs"]
@@ -12015,6 +12018,9 @@ impl Db {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
+        // Merge rows, inputs or annotations arrived: reads of encrypted
+        // text cells may derive what they could not (E2EE §5.7).
+        let mut merges_arrived = false;
         {
             let inner = self.inner.without_overlay();
             let forget = {
@@ -12117,6 +12123,12 @@ impl Db {
                         fates,
                     } => {
                         inner.note_received_origins(&merges);
+                        merges_arrived = true;
+                        if !merges.is_empty()
+                            && let Some(hooks) = inner.e2ee_hooks()
+                        {
+                            hooks.merge_annotations_received(&merges);
+                        }
                         for (id, outcome, global) in fates.into_iter().rev() {
                             queue.push_front(SyncMessage::Fate {
                                 id,
@@ -12138,6 +12150,10 @@ impl Db {
                             .into_iter()
                             .filter_map(|image| inner.stored_image(image))
                             .collect();
+                        if !merges_arrived && let Ok(merge_table) = inner.merge_table() {
+                            merges_arrived =
+                                images.iter().any(|image| image.table == merge_table.stored);
+                        }
                         // Over a link with encrypted text merges, a cell
                         // that came without an annotation is unmarked.
                         if inner.merges_on_link(inner.upstream_features()) {
@@ -12769,6 +12785,19 @@ impl Db {
         if rebase {
             self.rebase(changed, None).await?;
             self.inner.without_overlay().reconcile_unsettled().await?;
+        }
+        if merges_arrived {
+            let inner = self.inner.without_overlay();
+            // Answers arrived: what is still missing may be asked again.
+            inner.forget_merge_fetches();
+            let tables = inner
+                .stored_view()
+                .tables
+                .keys()
+                .filter(|stored| !inner.sealed_columns(stored).is_empty())
+                .cloned()
+                .collect();
+            inner.refresh_merge_reads(tables).await;
         }
         // Results whose position moved read as of the new one.
         {
@@ -17336,6 +17365,7 @@ impl Db {
                     settled_only: strict,
                     view: viewed.view,
                     splices: Vec::new(),
+                    local_only: false,
                 };
                 let owner = inner.owner();
                 let schema = prepared.source_schema(&owner);

@@ -723,8 +723,17 @@ impl Store {
                         let Some(version) =
                             self.version_at_or_before(stored, row, &from, seq).await?
                         else {
+                            if !self.authority.get() {
+                                extras.incomplete = true;
+                            }
                             continue;
                         };
+                        // The ref names that version: a relay holding only
+                        // an older one asks its upstream for it.
+                        if version != seq && !self.authority.get() {
+                            extras.incomplete = true;
+                            continue;
+                        }
                         let Some(image) = self
                             .input_version((stored, row, &from), version, reader, extras)
                             .await?

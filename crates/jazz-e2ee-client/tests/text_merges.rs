@@ -1,0 +1,1080 @@
+//! Encrypted text merges as key holders read them (`E2EE_PROTOCOL.md`
+//! §5.7, `INV-E2EE-MERGE-3`): every read shows a cell's effective value,
+//! the one a plaintext app shows, never a pending cell's value as sent.
+//!
+//! ```text
+//!   alice (offline) ── "hello brave world" ──┐
+//!                                            ├─► authority: mark, both stored as sent
+//!   bob   (offline) ── "hello world!" ───────┘
+//!                                            ──► every key holder reads
+//!                                                "hello brave world!"
+//! ```
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+
+use common::{ALICE, ENVIRONMENT, allow_all, app_id, identity, new_space_key, text};
+use jazz::db::{
+    Db, DbConfig, ReadOpts, ReadTier, SyncMessage, Transport, TransportError, Upstream, block_on,
+};
+use jazz::e2ee::{E2eeDeclarations, EncryptedColumn, EncryptionEntry, PlainType, TextMerge};
+use jazz::ids::{AuthorSubject, RowUuid};
+use jazz::query::Query;
+use jazz::records::Value;
+use jazz::schema::JazzSchema;
+use jazz::tools::deployment::artifact::system_tables::{
+    MERGE_RESOLUTIONS, merge_resolutions_table,
+};
+use jazz::tools::{
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, Operation, PolicyExpr, RowDescriptor,
+    Schema, TableName, TablePolicies, TableSchema,
+};
+use jazz::wire::{WireFeatures, current_wire_features};
+use jazz_e2ee::OsRandom;
+use jazz_e2ee::registry::Registry;
+use jazz_e2ee_client::{ClientConfig, E2eeClient, MemoryStore};
+
+// ---- the app ----
+
+/// `projects(name)`, the space table; `docs(projectId, title, body)`, whose
+/// `body` is an encrypted `strategy` text column (optional when
+/// `nullable`), stored as bytes; and `__e2ee_merge_resolutions`, read as
+/// its target row (R19).
+fn schema(strategy: ColumnMergeStrategy) -> JazzSchema {
+    let table = |columns: Vec<ColumnDescriptor>| TableSchema {
+        columns: RowDescriptor::new(columns),
+        indexed_columns: None,
+        composite_indexes: Vec::new(),
+        policies: allow_all(),
+        branch_by: Vec::new(),
+        history: Default::default(),
+    };
+    let mut merges = merge_resolutions_table();
+    merges.policies = TablePolicies::new().with_select(PolicyExpr::InheritsFrom {
+        operation: Operation::Select,
+        table_column: "tableId".to_owned(),
+        id_column: "rowId".to_owned(),
+        tables: vec!["docs".to_owned()],
+        branch_column: Some("branch".to_owned()),
+    });
+    let schema = Schema::from([
+        (
+            TableName::new("projects"),
+            table(vec![ColumnDescriptor::new("name", ColumnType::Text)]),
+        ),
+        (
+            TableName::new("docs"),
+            table(vec![
+                ColumnDescriptor::new("projectId", ColumnType::Uuid).references("projects"),
+                ColumnDescriptor::new("title", ColumnType::Text),
+                ColumnDescriptor::new("body", ColumnType::Bytea).merge_strategy(strategy),
+            ]),
+        ),
+        (TableName::from(MERGE_RESOLUTIONS), merges),
+    ]);
+    JazzSchema::new(&schema).unwrap()
+}
+
+fn declarations(strategy: ColumnMergeStrategy, nullable: bool) -> E2eeDeclarations {
+    E2eeDeclarations {
+        app_id: app_id(),
+        environment: ENVIRONMENT.to_owned(),
+        settings: Default::default(),
+        tables: BTreeMap::from([(
+            "docs".to_owned(),
+            EncryptionEntry {
+                space: "projectId".to_owned(),
+                scope: "projects".to_owned(),
+                columns: BTreeMap::from([(
+                    "body".to_owned(),
+                    EncryptedColumn {
+                        plain: PlainType {
+                            column_type: ColumnType::Text,
+                            nullable,
+                            default: None,
+                        },
+                        sealed_type: None,
+                        merge: Some(TextMerge {
+                            strategy,
+                            function: jazz_text::MERGE_FN,
+                        }),
+                    },
+                )]),
+                equality: Vec::new(),
+            },
+        )]),
+    }
+}
+
+// ---- links ----
+
+struct Pipe {
+    out: Rc<RefCell<VecDeque<SyncMessage>>>,
+    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+    features: WireFeatures,
+}
+
+impl Transport for Pipe {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+
+    fn features(&self) -> WireFeatures {
+        self.features
+    }
+}
+
+fn link(server: &Db, client: &Db) -> Upstream {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let features = current_wire_features();
+    let upstream = block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        features,
+    })));
+    block_on(server.accept_subscriber(
+        Box::new(Pipe {
+            out: down,
+            inbound: up,
+            features,
+        }),
+        AuthorSubject::SYSTEM,
+    ))
+    .unwrap();
+    upstream
+}
+
+// ---- the network ----
+
+/// A key holder: its runtime, its database and its link.
+struct Holder {
+    client: E2eeClient,
+    db: Db,
+    _link: Upstream,
+    /// A live read of every doc, so the device holds them.
+    docs: RefCell<jazz::db::SubscriptionStream>,
+}
+
+struct Net {
+    server: Db,
+    holders: Vec<Holder>,
+    strategy: ColumnMergeStrategy,
+    nullable: bool,
+    space: uuid::Uuid,
+    key: Option<jazz_e2ee::protocol::content::HeldSpace>,
+}
+
+impl Net {
+    /// An authority and `n` of alice's devices, each holding the key of
+    /// one project.
+    fn new(n: usize, strategy: ColumnMergeStrategy, nullable: bool) -> Self {
+        let server = block_on(Db::open(DbConfig::new(schema(strategy), identity(0)))).unwrap();
+        block_on(server.set_authority()).unwrap();
+        let mut net = Net {
+            server,
+            holders: Vec::new(),
+            strategy,
+            nullable,
+            space: uuid::Uuid::nil(),
+            key: None,
+        };
+        let mut key = None;
+        for i in 0..n {
+            let client = block_on(E2eeClient::open(ClientConfig {
+                store: Rc::new(MemoryStore::new()),
+                declarations: declarations(strategy, nullable),
+                account_id: ALICE.to_owned(),
+                registry: Registry::builtin(),
+                random: Box::new(OsRandom),
+                device_account: None,
+            }))
+            .unwrap();
+            let db = block_on(Db::open(
+                DbConfig::new(schema(strategy), identity(1 + i as u8)).with_e2ee(client.hooks()),
+            ))
+            .unwrap();
+            let link = link(&net.server, &db);
+            let docs = block_on(db.subscribe(
+                &db.prepare_query(&Query::from("docs")).unwrap(),
+                Default::default(),
+            ))
+            .unwrap();
+            net.holders.push(Holder {
+                client,
+                db,
+                _link: link,
+                docs: RefCell::new(docs),
+            });
+            net.sync(&[i]);
+            assert!(block_on(net.holders[i].client.prepare(&net.holders[i].db)).unwrap());
+            if i == 0 {
+                net.space = block_on(net.holders[0].db.insert(
+                    "projects",
+                    BTreeMap::from([("name".to_owned(), text("plans"))]),
+                    Default::default(),
+                ))
+                .unwrap()
+                .row_uuid()
+                .0;
+                net.sync(&[0]);
+                let address = common::address(&net.holders[0].db, net.space);
+                key = Some(new_space_key(
+                    &net.holders[0].client.device().unwrap(),
+                    &address,
+                ));
+            }
+            let held = key.clone().unwrap();
+            net.holders[i]
+                .client
+                .record_fixture_rotation_check(held.address());
+            block_on(net.holders[i].client.keep(held)).unwrap();
+        }
+        net.key = key;
+        net.sync_all();
+        net
+    }
+
+    /// Another of alice's devices on `store` (and a database at `path`),
+    /// holding the project's key, not linked.
+    fn device(
+        &self,
+        store: Rc<MemoryStore>,
+        path: Option<&std::path::Path>,
+        node: u8,
+    ) -> (E2eeClient, Db) {
+        let client = block_on(E2eeClient::open(ClientConfig {
+            store,
+            declarations: declarations(self.strategy, self.nullable),
+            account_id: ALICE.to_owned(),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        let config = DbConfig::new(schema(self.strategy), identity(node)).with_e2ee(client.hooks());
+        let db = match path {
+            Some(path) => {
+                block_on(Db::open_at(config, path, jazz::db::FileOptions::default())).unwrap()
+            }
+            None => block_on(Db::open(config)).unwrap(),
+        };
+        (client, db)
+    }
+
+    /// Only `online` holders talk to the authority.
+    fn sync(&self, online: &[usize]) {
+        for _ in 0..12 {
+            for &i in online {
+                block_on(self.holders[i].db.tick()).unwrap();
+            }
+            block_on(self.server.tick()).unwrap();
+        }
+        for &i in online {
+            block_on(self.holders[i].db.tick()).unwrap();
+        }
+    }
+
+    fn sync_all(&self) {
+        let all: Vec<usize> = (0..self.holders.len()).collect();
+        self.sync(&all);
+    }
+
+    fn insert(&self, i: usize, body: Option<&str>) -> RowUuid {
+        let body = self.body(body);
+        block_on(self.holders[i].db.insert(
+            "docs",
+            BTreeMap::from([
+                ("projectId".to_owned(), Value::Uuid(self.space)),
+                ("title".to_owned(), text("t")),
+                ("body".to_owned(), body),
+            ]),
+            Default::default(),
+        ))
+        .unwrap()
+        .row_uuid()
+    }
+
+    fn body(&self, body: Option<&str>) -> Value {
+        match (body, self.nullable) {
+            (Some(body), false) => text(body),
+            (Some(body), true) => Value::Nullable(Some(Box::new(text(body)))),
+            (None, _) => Value::Nullable(None),
+        }
+    }
+
+    fn write(&self, i: usize, row: RowUuid, body: Option<&str>) {
+        block_on(self.holders[i].db.update(
+            "docs",
+            row,
+            BTreeMap::from([("body".to_owned(), self.body(body))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+
+    /// What holder `i` reads for `row`'s body, locally: `Err` with the
+    /// code when the read left the row out.
+    fn read(&self, i: usize, row: RowUuid) -> Result<Option<String>, &'static str> {
+        let db = &self.holders[i].db;
+        let query = Query::from("docs");
+        let bytes = postcard::to_allocvec(&query).unwrap();
+        let (result, unreadable) = block_on(db.all_serialized_query_reporting(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        if let Some(left) = unreadable.iter().find(|u| u.id == row) {
+            return Err(left.code);
+        }
+        let rows = block_on(db.all(&db.prepare_query(&query).unwrap(), common::local())).unwrap();
+        let _ = result;
+        let row = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
+        Ok(match row.cell("body") {
+            Some(Value::String(text)) => Some(text),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::String(text) => Some(text),
+                other => panic!("not text: {other:?}"),
+            },
+            Some(Value::Nullable(None)) => None,
+            other => panic!("not text: {other:?}"),
+        })
+    }
+
+    fn format(&self) -> jazz_text::TextFormat {
+        match self.strategy {
+            ColumnMergeStrategy::Markdown => jazz_text::TextFormat::Markdown,
+            ColumnMergeStrategy::Html => jazz_text::TextFormat::Html,
+            _ => jazz_text::TextFormat::Plain,
+        }
+    }
+}
+
+/// Contract: two key holders edit the same text offline; the authority
+/// stores both as sent and marks the second. Every key holder, the second
+/// writer included, reads the three-way merge, never a value as sent.
+#[test]
+fn every_key_holder_reads_the_merge_of_concurrent_offline_edits() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("hello world"));
+    net.sync_all();
+    net.write(0, row, Some("hello brave world"));
+    net.write(1, row, Some("hello world!"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync_all();
+    let merged = jazz_text::merge3(
+        net.format(),
+        "hello world",
+        "hello brave world",
+        "hello world!",
+    );
+    assert_eq!(merged, "hello brave world!");
+    assert_eq!(
+        common::count(&net.server, MERGE_RESOLUTIONS),
+        1,
+        "the authority marked the second write, and stored it as sent"
+    );
+    for i in 0..3 {
+        assert_eq!(net.read(i, row), Ok(Some(merged.clone())), "holder {i}");
+    }
+}
+
+/// Contract: a reader that holds the merged row but not yet its inputs
+/// leaves it out, reports it `merge-pending`, and fetches them: once they
+/// arrive it reads the merge.
+#[test]
+fn a_reader_without_the_inputs_reports_merge_pending_and_fetches_them() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.write(0, row, Some("one 2 three"));
+    net.write(1, row, Some("one two 3"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    // Holder 2 receives the row (and its mark) but has not read the
+    // inputs yet: its first local read may need to fetch them.
+    net.sync_all();
+    let expected = jazz_text::merge3(net.format(), "one two three", "one 2 three", "one two 3");
+    let first = net.read(2, row);
+    assert!(
+        first == Ok(Some(expected.clone())) || first == Err("merge-pending"),
+        "never the value as sent: {first:?}"
+    );
+    net.sync_all();
+    assert_eq!(net.read(2, row), Ok(Some(expected)));
+}
+
+impl Net {
+    /// Holder `i` edits `row`'s body into `text`, made from `edited_from`
+    /// (`editedFrom`).
+    fn edit(&self, i: usize, row: RowUuid, edited_from: &str, text: &str) {
+        block_on(self.holders[i].db.update_with_large_value_mutations(
+            "docs",
+            row,
+            BTreeMap::new(),
+            vec![jazz::db::LargeValueUpdate::TextEdit {
+                column: "body".to_owned(),
+                text: text.to_owned(),
+                edited_from: edited_from.to_owned(),
+            }],
+            Default::default(),
+        ))
+        .unwrap();
+    }
+}
+
+/// Contract: a text edit over a pending cell builds on its effective value.
+/// An edit made from that value stands; one made from an older value is
+/// merged over it, as plaintext Core merges it, so neither side's edit is
+/// lost.
+#[test]
+fn a_text_edit_builds_on_the_effective_value() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("hello world"));
+    net.sync_all();
+    net.write(0, row, Some("hello brave world"));
+    net.write(1, row, Some("hello world!"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync_all();
+    let merged = net.read(2, row).unwrap().unwrap();
+    assert_eq!(merged, "hello brave world!");
+
+    // Made from what it shows.
+    net.edit(2, row, &merged, "hello brave world! bye");
+    net.sync_all();
+    for i in 0..3 {
+        assert_eq!(
+            net.read(i, row),
+            Ok(Some("hello brave world! bye".to_owned())),
+            "holder {i}"
+        );
+    }
+
+    // Made from a value it showed earlier: merged over the current one.
+    net.edit(0, row, "hello world", "HELLO world");
+    net.sync_all();
+    let expected = jazz_text::merge3(
+        net.format(),
+        "hello world",
+        "hello brave world! bye",
+        "HELLO world",
+    );
+    for i in 0..3 {
+        assert_eq!(net.read(i, row), Ok(Some(expected.clone())), "holder {i}");
+    }
+}
+
+/// Contract (Joe's disconnect criterion): a device that read a merged cell,
+/// fetching its inputs, reads exactly the same once disconnected, and again
+/// after a restart while still offline: the inputs are in its store, the
+/// annotations in its private state, the key held.
+#[test]
+fn a_merged_cell_reads_the_same_offline_and_after_an_offline_restart() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.write(0, row, Some("zero one two three"));
+    net.write(1, row, Some("one two three four"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync_all();
+    let expected = jazz_text::merge3(
+        net.format(),
+        "one two three",
+        "zero one two three",
+        "one two three four",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader.db");
+    let store = Rc::new(MemoryStore::new());
+    let read = |db: &Db| -> Result<Option<String>, &'static str> {
+        let query = Query::from("docs");
+        let bytes = postcard::to_allocvec(&query).unwrap();
+        let (_, unreadable) = block_on(db.all_serialized_query_reporting(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        if let Some(left) = unreadable.iter().find(|u| u.id == row) {
+            return Err(left.code);
+        }
+        let rows = block_on(db.all(&db.prepare_query(&query).unwrap(), common::local())).unwrap();
+        Ok(rows
+            .iter()
+            .find(|r| r.row_uuid() == row)
+            .and_then(|r| match r.cell("body") {
+                Some(Value::String(text)) => Some(text),
+                _ => None,
+            }))
+    };
+    {
+        let (client, db) = net.device(store.clone(), Some(&path), 9);
+        let upstream = link(&net.server, &db);
+        let _docs = block_on(db.subscribe(
+            &db.prepare_query(&Query::from("docs")).unwrap(),
+            Default::default(),
+        ))
+        .unwrap();
+        for _ in 0..3 {
+            for _ in 0..12 {
+                block_on(db.tick()).unwrap();
+                block_on(net.server.tick()).unwrap();
+            }
+            block_on(db.tick()).unwrap();
+            if block_on(client.prepare(&db)).unwrap() {
+                break;
+            }
+        }
+        let held = net.key.clone().unwrap();
+        client.record_fixture_rotation_check(held.address());
+        block_on(client.keep(held)).unwrap();
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        assert_eq!(read(&db), Ok(Some(expected.clone())), "online");
+        block_on(client.keep_merge_annotations()).unwrap();
+        assert!(db.detach_connection(&upstream));
+        assert_eq!(read(&db), Ok(Some(expected.clone())), "disconnected");
+    }
+    // Restarted, offline: no link at all.
+    let (client, db) = net.device(store, Some(&path), 9);
+    block_on(client.restore_merge_annotations(&db)).unwrap();
+    assert!(
+        block_on(client.prepare(&db)).unwrap(),
+        "identities from the store"
+    );
+    assert_eq!(read(&db), Ok(Some(expected)), "restarted offline");
+}
+
+// ---- resolutions, unreadable inputs, strict and local reads ----
+
+impl Net {
+    /// The newest mark row on the authority.
+    fn newest_mark(&self) -> jazz::db::CurrentRow {
+        let query = self
+            .server
+            .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+            .unwrap();
+        block_on(self.server.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.cell("role") == Some(text("mark")))
+            .max_by_key(|row| match row.cell("at") {
+                Some(Value::I64(at)) => at,
+                _ => 0,
+            })
+            .expect("a mark")
+    }
+
+    /// Store a resolution of `mark`, as Core accepts one (step 6's rule
+    /// aside): `merged` with `value`, or `unreadable`.
+    fn resolve(&self, mark: &jazz::db::CurrentRow, value: Option<Vec<u8>>) {
+        let mut cells: BTreeMap<String, Value> =
+            ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
+                .into_iter()
+                .map(|name| (name.to_owned(), mark.cell(name).unwrap()))
+                .collect();
+        cells.insert("role".to_owned(), text("resolution"));
+        let some = |value: Value| Value::Nullable(Some(Box::new(value)));
+        match value {
+            Some(value) => {
+                cells.insert("kind".to_owned(), some(text("merged")));
+                cells.insert("value".to_owned(), some(Value::Bytes(value)));
+            }
+            None => {
+                cells.insert("kind".to_owned(), some(text("unreadable")));
+                cells.insert("value".to_owned(), Value::Nullable(None));
+            }
+        }
+        block_on(
+            self.server
+                .insert(MERGE_RESOLUTIONS, cells, Default::default()),
+        )
+        .unwrap();
+    }
+
+    /// `text` sealed for `row`'s body by holder 0.
+    fn seal(&self, row: RowUuid, value: &str) -> Vec<u8> {
+        self.holders[0].client.seal_cell_for_test(
+            "docs",
+            row,
+            "body",
+            &Value::Uuid(self.space),
+            self.body(Some(value)),
+        )
+    }
+
+    /// The authority stores `bytes` as `row`'s body: a writer without keys.
+    fn raw_write(&self, row: RowUuid, bytes: &[u8]) {
+        block_on(self.server.update(
+            "docs",
+            row,
+            BTreeMap::from([("body".to_owned(), Value::Bytes(bytes.to_vec()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+
+    /// Two offline writers: holder 0 writes `left`, holder 1 `right`, both
+    /// over `row`'s current value; holder 1's is marked.
+    fn concurrent(&self, row: RowUuid, left: Option<&str>, right: Option<&str>) {
+        self.write(0, row, left);
+        self.write(1, row, right);
+        self.sync(&[0]);
+        self.sync(&[1]);
+        self.sync_all();
+    }
+
+    /// Every update holder `i`'s live read emitted for `row` since last
+    /// asked.
+    fn updates(&self, i: usize, row: RowUuid) -> usize {
+        let mut stream = self.holders[i].docs.borrow_mut();
+        let mut n = 0;
+        while let Some(event) = stream.try_next_event() {
+            if let jazz::db::SubscriptionEvent::Delta { added, updated, .. } = event {
+                n += added
+                    .iter()
+                    .chain(updated.iter())
+                    .filter(|r| r.row.row_uuid() == row)
+                    .count();
+            }
+        }
+        n
+    }
+}
+
+fn reports(client: &E2eeClient) -> Rc<RefCell<Vec<jazz_e2ee_client::Report>>> {
+    let reports = Rc::new(RefCell::new(Vec::new()));
+    let sink = reports.clone();
+    client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+    reports
+}
+
+/// Contract: a resolution whose value is the derived one changes nothing a
+/// reader sees, and a live read emits nothing for it.
+#[test]
+fn a_matching_resolution_emits_nothing() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("a b c"));
+    net.sync_all();
+    net.concurrent(row, Some("a B c"), Some("a b C"));
+    let merged = net.read(2, row).unwrap().unwrap();
+    assert_eq!(merged, "a B C");
+    net.updates(2, row);
+    let mark = net.newest_mark();
+    net.resolve(&mark, Some(net.seal(row, &merged)));
+    net.sync_all();
+    assert_eq!(net.read(2, row), Ok(Some(merged)));
+    assert_eq!(
+        net.updates(2, row),
+        0,
+        "no emission for a matching resolution"
+    );
+}
+
+/// Contract: a stored resolution wins over the derivation, even a wrong
+/// one; with the mismatch check on the reader reports `merge-mismatch`.
+/// A merged value that does not decrypt is reported, and the reader
+/// derives instead.
+#[test]
+fn a_stored_resolution_wins_and_a_wrong_one_is_reported() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let told = reports(&net.holders[2].client);
+    let row = net.insert(0, Some("a b c"));
+    net.sync_all();
+    net.concurrent(row, Some("a B c"), Some("a b C"));
+    let mark = net.newest_mark();
+    net.resolve(&mark, Some(net.seal(row, "something else")));
+    net.sync_all();
+    assert_eq!(net.read(2, row), Ok(Some("something else".to_owned())));
+    net.holders[2].client.flush_reports();
+    assert!(
+        told.borrow()
+            .iter()
+            .any(|r| matches!(r, jazz_e2ee_client::Report::MergeMismatch { id, .. } if *id == row)),
+        "merge-mismatch reported: {:?}",
+        told.borrow()
+    );
+
+    // A second merge, resolved with bytes that do not decrypt.
+    net.concurrent(row, Some("x something else"), Some("something else y"));
+    let mark = net.newest_mark();
+    net.resolve(
+        &mark,
+        Some(b"not a cell record at all, but long enough to look like one maybe".to_vec()),
+    );
+    net.sync_all();
+    let expected = jazz_text::merge3(
+        net.format(),
+        "something else",
+        "x something else",
+        "something else y",
+    );
+    assert_eq!(net.read(2, row), Ok(Some(expected)));
+}
+
+/// Contract: an unreadable `held` is absent, so the write stands as sent;
+/// an unreadable `base` merges as "".
+#[test]
+fn unreadable_held_or_base_inputs_are_absent() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two"));
+    net.sync_all();
+    // Holder 1 edits offline while a keyless writer stores bytes no key
+    // opens: holder 1's write is marked over an unreadable held.
+    net.write(1, row, Some("one two three"));
+    net.raw_write(
+        row,
+        b"garbage that is not any cell record of this column at all",
+    );
+    net.sync(&[1]);
+    net.sync_all();
+    for i in 0..3 {
+        assert_eq!(
+            net.read(i, row),
+            Ok(Some("one two three".to_owned())),
+            "holder {i}"
+        );
+    }
+
+    // Now the base is unreadable: both build on the keyless write.
+    let row = net.insert(0, Some("seed"));
+    net.sync_all();
+    net.raw_write(
+        row,
+        b"more garbage that is not any cell record of this column at all",
+    );
+    net.sync_all();
+    net.concurrent(row, Some("left"), Some("right"));
+    let expected = jazz_text::merge3(net.format(), "", "left", "right");
+    for i in 0..3 {
+        assert_eq!(net.read(i, row), Ok(Some(expected.clone())), "holder {i}");
+    }
+}
+
+/// Contract: a device that holds the merged row but not its inputs reads
+/// it `merge-pending` from a `LocalOnly` read, which asks for nothing; a
+/// strict read fails `merge-pending`, never returning the value as sent;
+/// a live read fetches the inputs and the row then reads merged.
+#[test]
+fn local_and_strict_reads_of_a_cell_whose_inputs_are_not_held() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.concurrent(row, Some("one 2 three"), Some("one two 3"));
+    let expected = jazz_text::merge3(net.format(), "one two three", "one 2 three", "one two 3");
+
+    // A new device: it receives the row and its mark, not the inputs.
+    let (client, db) = net.device(Rc::new(MemoryStore::new()), None, 7);
+    let _upstream = link(&net.server, &db);
+    let tick = |n: usize| {
+        for _ in 0..n {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    tick(12);
+    assert!(block_on(client.prepare(&db)).unwrap());
+    let held = net.key.clone().unwrap();
+    client.record_fixture_rotation_check(held.address());
+    block_on(client.keep(held)).unwrap();
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let docs = block_on(db.subscribe(&query, Default::default())).unwrap();
+    // Rows and marks in, nothing fetched yet.
+    block_on(db.tick()).unwrap();
+    block_on(net.server.tick()).unwrap();
+    block_on(db.tick()).unwrap();
+    let local = |db: &Db| {
+        let bytes = postcard::to_allocvec(&Query::from("docs")).unwrap();
+        let (_, unreadable) = block_on(db.all_serialized_query_reporting(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        unreadable.into_iter().find(|u| u.id == row).map(|u| u.code)
+    };
+    let rows = block_on(db.all(&query, ReadOpts::for_read_tier(ReadTier::LocalOnly))).unwrap();
+    assert!(
+        rows.iter().all(|r| r.row_uuid() != row),
+        "left out, never shown as sent"
+    );
+    assert_eq!(local(&db), Some("merge-pending"));
+    let strict = block_on(db.all_strict(&query, ReadOpts::for_read_tier(ReadTier::LocalOnly)));
+    let error = strict.expect_err("a strict read never skips the row");
+    assert_eq!(error.reason.map(|r| r.as_str()), Some("merge-pending"));
+    tick(12);
+    drop(docs);
+    let rows = block_on(db.all(&query, ReadOpts::for_read_tier(ReadTier::LocalOnly))).unwrap();
+    let found = rows
+        .iter()
+        .find(|r| r.row_uuid() == row)
+        .expect("derived once fetched");
+    assert_eq!(found.cell("body"), Some(text(&expected)));
+}
+
+/// Contract: a live read asking for `body`'s splices gets, for a merged
+/// row, the splices that turn the effective value it showed into the new
+/// effective value, diffed by the client (Core cannot diff ciphertext).
+#[test]
+fn splices_are_diffed_between_effective_values() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("hello world"));
+    net.sync_all();
+    let db = &net.holders[2].db;
+    let mut stream = block_on(db.subscribe(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts {
+            splices: vec!["body".to_owned()],
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    while stream.try_next_event().is_some() {}
+    let mut shown = "hello world".to_owned();
+    net.concurrent(row, Some("hello brave world"), Some("hello world!"));
+    let mut spliced = 0;
+    while let Some(event) = stream.try_next_event() {
+        let jazz::db::SubscriptionEvent::Delta { updated, added, .. } = event else {
+            continue;
+        };
+        for out in added.iter().filter(|r| r.row.row_uuid() == row) {
+            shown = match out.row.cell("body") {
+                Some(Value::String(text)) => text,
+                other => panic!("{other:?}"),
+            };
+        }
+        for out in updated.iter().filter(|r| r.row.row_uuid() == row) {
+            let new = match out.row.cell("body") {
+                Some(Value::String(text)) => text,
+                other => panic!("{other:?}"),
+            };
+            if let Some((_, splices)) = out.splices.iter().find(|(c, _)| c == "body") {
+                let mut bytes = shown.clone().into_bytes();
+                for splice in splices.iter().rev() {
+                    let at = splice.at as usize;
+                    bytes.splice(
+                        at..at + splice.delete as usize,
+                        splice.insert.iter().copied(),
+                    );
+                }
+                assert_eq!(String::from_utf8(bytes).unwrap(), new, "splices apply");
+                spliced += 1;
+            }
+            shown = new;
+        }
+    }
+    assert_eq!(shown, "hello brave world!");
+    assert!(spliced > 0, "the update carried splices");
+}
+
+/// Contract: a reader without the key reports the merged row `key-pending`,
+/// never `merge-pending` or `invalid-ciphertext` (a missing key is not an
+/// unreadable input, and leaves the mark pending), and reads the merge
+/// once the key arrives.
+#[test]
+fn a_reader_without_the_key_reports_key_pending_then_reads_the_merge() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.concurrent(row, Some("one 2 three"), Some("one two 3"));
+    let expected = jazz_text::merge3(net.format(), "one two three", "one 2 three", "one two 3");
+
+    let (client, db) = net.device(Rc::new(MemoryStore::new()), None, 8);
+    let _upstream = link(&net.server, &db);
+    let _docs = block_on(db.subscribe(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        Default::default(),
+    ))
+    .unwrap();
+    let tick = || {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    tick();
+    assert!(block_on(client.prepare(&db)).unwrap());
+    tick();
+    let bytes = postcard::to_allocvec(&Query::from("docs")).unwrap();
+    let left = |db: &Db| {
+        let (_, unreadable) = block_on(db.all_serialized_query_reporting(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        unreadable.into_iter().find(|u| u.id == row).map(|u| u.code)
+    };
+    let code = left(&db).expect("left out without the key");
+    assert!(
+        code == "key-pending" || code == "key-unavailable",
+        "a missing key, not an unreadable input: {code}"
+    );
+    let held = net.key.clone().unwrap();
+    client.record_fixture_rotation_check(held.address());
+    block_on(client.keep(held)).unwrap();
+    tick();
+    assert_eq!(left(&db), None);
+    let rows = block_on(db.all(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::for_read_tier(ReadTier::LocalOnly),
+    ))
+    .unwrap();
+    let found = rows.iter().find(|r| r.row_uuid() == row).unwrap();
+    assert_eq!(found.cell("body"), Some(text(&expected)));
+}
+
+/// Contract: a mark's inputs may be sealed under different keys of the
+/// space (a rotation between them): a reader holding every key derives the
+/// merge; one lacking the key of an input reports `key-pending` and never
+/// shows the value as sent; once the key arrives it reads the merge.
+#[test]
+fn inputs_under_different_keys() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    // Holder 1 now writes under another key of the space only.
+    let other = {
+        let address = common::address(&net.holders[1].db, net.space);
+        new_space_key(&net.holders[1].client.device().unwrap(), &address)
+    };
+    let (writer, writer_db) = net.device(Rc::new(MemoryStore::new()), None, 5);
+    let _writer_link = link(&net.server, &writer_db);
+    let _writer_docs = block_on(writer_db.subscribe(
+        &writer_db.prepare_query(&Query::from("docs")).unwrap(),
+        Default::default(),
+    ))
+    .unwrap();
+    let tick = |db: &Db| {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    tick(&writer_db);
+    assert!(block_on(writer.prepare(&writer_db)).unwrap());
+    writer.record_fixture_rotation_check(other.address());
+    block_on(writer.keep(other.clone())).unwrap();
+    tick(&writer_db);
+    // Holder 0 (first key) and the writer (second key) edit concurrently.
+    net.write(0, row, Some("one 2 three"));
+    block_on(writer_db.update(
+        "docs",
+        row,
+        BTreeMap::from([("body".to_owned(), text("one two 3"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    net.sync(&[0]);
+    tick(&writer_db);
+    net.sync_all();
+    let expected = jazz_text::merge3(net.format(), "one two three", "one 2 three", "one two 3");
+
+    // A reader holding both keys derives the merge.
+    let (reader, reader_db) = net.device(Rc::new(MemoryStore::new()), None, 6);
+    let _reader_link = link(&net.server, &reader_db);
+    let _reader_docs = block_on(reader_db.subscribe(
+        &reader_db.prepare_query(&Query::from("docs")).unwrap(),
+        Default::default(),
+    ))
+    .unwrap();
+    tick(&reader_db);
+    assert!(block_on(reader.prepare(&reader_db)).unwrap());
+    // Only the second key first: the base and held inputs are under the
+    // first.
+    reader.record_fixture_rotation_check(other.address());
+    block_on(reader.keep(other)).unwrap();
+    tick(&reader_db);
+    let bytes = postcard::to_allocvec(&Query::from("docs")).unwrap();
+    let read = |db: &Db| -> Result<Option<Value>, &'static str> {
+        let (_, unreadable) = block_on(db.all_serialized_query_reporting(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        if let Some(left) = unreadable.into_iter().find(|u| u.id == row) {
+            return Err(left.code);
+        }
+        let rows = block_on(db.all(
+            &db.prepare_query(&Query::from("docs")).unwrap(),
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+        ))
+        .unwrap();
+        Ok(rows
+            .iter()
+            .find(|r| r.row_uuid() == row)
+            .and_then(|r| r.cell("body")))
+    };
+    let code = read(&reader_db).expect_err("an input's key is missing");
+    assert!(
+        code == "key-pending" || code == "key-unavailable",
+        "a missing key, never the value as sent: {code}"
+    );
+    let first = net.key.clone().unwrap();
+    reader.record_fixture_rotation_check(first.address());
+    block_on(reader.keep(first)).unwrap();
+    tick(&reader_db);
+    assert_eq!(read(&reader_db), Ok(Some(text(&expected))));
+}
+
+/// Contract: past the merge budget the write stands as sent, exactly as
+/// plaintext Core falls back, and the reader reports `merge-fallback`.
+#[test]
+fn a_merge_past_the_budget_stands_as_sent_and_is_reported() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    for holder in &net.holders {
+        holder.client.set_merge_budget(5);
+    }
+    let told = reports(&net.holders[2].client);
+    let words = |f: &dyn Fn(usize) -> &'static str| -> String {
+        (0..40).map(f).collect::<Vec<_>>().join(" ")
+    };
+    let base = words(&|_| "w");
+    let row = net.insert(0, Some(&base));
+    net.sync_all();
+    // Edits interleaved through the whole text: the diff takes real work.
+    let left = words(&|i| if i % 4 == 1 { "L" } else { "w" });
+    let right = words(&|i| if i % 4 == 3 { "R" } else { "w" });
+    net.concurrent(row, Some(&left), Some(&right));
+    let expected = jazz_text::try_merge3_within(net.format(), &base, &left, &right, 5)
+        .unwrap_or_else(|| right.clone());
+    assert_eq!(expected, right, "the budget is overrun");
+    assert_eq!(net.read(2, row), Ok(Some(right)));
+    net.holders[2].client.flush_reports();
+    assert!(
+        told.borrow()
+            .iter()
+            .any(|r| matches!(r, jazz_e2ee_client::Report::MergeFallback { id, .. } if *id == row)),
+        "merge-fallback reported: {:?}",
+        told.borrow()
+    );
+}

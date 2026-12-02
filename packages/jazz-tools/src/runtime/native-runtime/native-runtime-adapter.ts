@@ -6738,6 +6738,9 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A write of an encrypted text column over a link without encrypted text
   // merges: refused by the authority, a write's fate.
   "encrypted-text-merge-unsupported": "write_rejected",
+  // A strict read that cannot establish an encrypted text cell's effective
+  // value yet, never a write's fate.
+  "merge-pending": "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

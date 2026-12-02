@@ -50,6 +50,7 @@ mod hooks;
 pub mod host;
 mod keyless;
 mod mechanisms;
+mod merges;
 mod spaces;
 mod state;
 pub mod store;

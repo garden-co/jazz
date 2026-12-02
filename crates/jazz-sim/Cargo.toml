@@ -25,6 +25,16 @@ uuid = "1.18.1"
 
 [dev-dependencies]
 jazz-benchmark-guard = { path = "../benchmark-guard" }
+# The encrypted text merge equivalence fuzz (tests/e2ee_text_merge_equivalence.rs):
+# real client hooks against a plaintext twin.
+jazz-e2ee = { path = "../jazz-e2ee" }
+jazz-e2ee-client = { path = "../jazz-e2ee-client", features = ["testing", "e2ee-text-merge"] }
+jazz-text = { path = "../jazz-text" }
+jazz = { package = "jazz-core", path = "../jazz", default-features = false, features = [
+  "testing",
+  "e2ee-client",
+  "e2ee-text-merge",
+] }
 
 
 [[bench]]
