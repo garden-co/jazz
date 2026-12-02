@@ -222,7 +222,8 @@ pub struct Unresolved {
 
 /// A prefix of a space's chain this device verified: the root and the
 /// successors to some depth, with their positions, the cut of the read it
-/// verified them in, and the signing mechanisms it routed then. Made only
+/// verified them in, the signing mechanisms it routed then, and the
+/// application domain the chain's records are signed in. Made only
 /// by [`SpaceChain::verified_prefix`] from a replayed or resumed chain, or
 /// from a stored record this device signed (§6.2), so a caller cannot
 /// assemble one from rows it did not verify.
@@ -232,18 +233,22 @@ pub struct VerifiedPrefix {
     successors: Vec<Accepted<SpaceSuccessor>>,
     through: Position,
     signers: Vec<MechanismId>,
+    application: AccountDomain,
 }
 
 impl VerifiedPrefix {
     /// A prefix from a stored record: `None` unless the positions strictly
     /// increase, none is after `through`, and each successor names the
     /// previous version as `predecessor`. The caller has checked the
-    /// record's signature and that the rows hash to its prefix.
+    /// record's signature and binding, and that the rows hash to its
+    /// prefix; `application` is the domain of the root's creator in the
+    /// application the record is bound to.
     pub(crate) fn from_stored(
         root: Accepted<SpaceRoot>,
         successors: Vec<Accepted<SpaceSuccessor>>,
         through: Position,
         signers: Vec<MechanismId>,
+        application: AccountDomain,
     ) -> Option<Self> {
         let mut previous = (&root.row.epoch_id, root.position);
         for successor in &successors {
@@ -257,6 +262,7 @@ impl VerifiedPrefix {
             successors,
             through,
             signers,
+            application,
         })
     }
 
@@ -290,6 +296,12 @@ impl VerifiedPrefix {
     /// The signing mechanisms the verifier routed, by ID then version.
     pub fn signing_mechanisms(&self) -> &[MechanismId] {
         &self.signers
+    }
+
+    /// The domain the chain's records are signed in: its root creator's,
+    /// `Dₐ(creatorAccountId)`, in the application it was verified in.
+    pub fn application(&self) -> &AccountDomain {
+        &self.application
     }
 }
 
@@ -426,7 +438,10 @@ impl SpaceChain {
     /// successor of the prefix). Then the chain rule runs from the prefix's
     /// last version, unchanged. Any other read, a read at an earlier cut,
     /// or a reader routing other signing mechanisms than the verifier is
-    /// [`Resumed::Diverged`]: the caller replays in full.
+    /// [`Resumed::Diverged`]: the caller replays in full. A read of another
+    /// address, or whose account directory is of another application
+    /// domain than the prefix was verified in, is
+    /// [`ProtocolError::InconsistentEvidence`].
     ///
     /// The read is either the whole space's or one made with
     /// [`SpaceLedger::successors_from`] the prefix's last record. That read
@@ -445,7 +460,12 @@ impl SpaceChain {
     ) -> ProtocolResult<Resumed> {
         check_read(ledger, Some(accounts))?;
         let scope = prefix.root.row.scope()?;
-        if scope.address != ledger.address {
+        if scope.address != ledger.address
+            || accounts
+                .domain()
+                .account(&prefix.root.row.creator_account_id)?
+                != prefix.application
+        {
             return Err(ProtocolError::InconsistentEvidence);
         }
         let suffix_only = match ledger.successors_read_from() {
@@ -635,6 +655,7 @@ impl SpaceChain {
                 .collect::<Option<_>>()?,
             through: self.source.through,
             signers: self.source.signers.clone(),
+            application: self.application.clone(),
         })
     }
 

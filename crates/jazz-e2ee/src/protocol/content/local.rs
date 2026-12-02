@@ -669,6 +669,7 @@ impl StoreOwner<'_> {
                 .collect(),
             record.through,
             record.mechanisms.clone(),
+            self.domain.account(&root.creator_account_id)?,
         );
         Ok(prefix.ok_or(Rejection::Malformed))
     }
@@ -759,11 +760,7 @@ mod tests {
         (root, successors)
     }
 
-    fn prefix(
-        root: &SpaceRoot,
-        successors: &[SpaceSuccessor],
-        registry: &Registry,
-    ) -> VerifiedPrefix {
+    fn prefix(root: &SpaceRoot, successors: &[SpaceSuccessor], alice: &Alice) -> VerifiedPrefix {
         VerifiedPrefix::from_stored(
             Accepted::new(Position(3), root.clone()),
             successors
@@ -774,7 +771,8 @@ mod tests {
                 })
                 .collect(),
             Position(9_007_199_254_740_993),
-            registry.signing_mechanisms(),
+            alice.registry.signing_mechanisms(),
+            alice.domain.account(&root.creator_account_id).unwrap(),
         )
         .unwrap()
     }
@@ -790,7 +788,7 @@ mod tests {
         let alice = Alice::new(7);
         let owner = alice.owner();
         let (root, successors) = lineage(2);
-        let verified = prefix(&root, &successors, &alice.registry);
+        let verified = prefix(&root, &successors, &alice);
         let record = owner.seal_held_chain(&verified).unwrap();
         let encoded = record.encode().unwrap();
         let fixture = include_bytes!("fixtures/held-chain-v1.json");
@@ -846,7 +844,7 @@ mod tests {
         let alice = Alice::new(7);
         let owner = alice.owner();
         let (root, successors) = lineage(3);
-        let verified = prefix(&root, &successors[..2], &alice.registry);
+        let verified = prefix(&root, &successors[..2], &alice);
         let record = owner.seal_held_chain(&verified).unwrap();
         let load = |record: &HeldChainRecord, root: &SpaceRoot, successors: &[SpaceSuccessor]| {
             owner.load_held_chain(record, root, successors).unwrap()

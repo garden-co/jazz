@@ -2209,7 +2209,10 @@ verified a space's chain (§6.2, held-chain record) and later check only
 what follows. The record names the root, the successors to a depth with
 their positions, the cut of the read and the signing mechanisms the
 reader routed. A later read resumes from it only if the reader routes the
-same signing mechanisms and the read's cut is not earlier. The read then
+same signing mechanisms and the read's cut is not earlier, and only in the
+application domain it was verified in: the record's binding (§6.3) names
+the application and environment, and a record bound elsewhere is skipped,
+reported and replaced after a full replay. The read then
 holds every root of the address, the recorded last successor (read by
 ID), and the successors that name as `predecessor` the last version's
 epoch or the epoch of one already read, in the reader's transaction, so a

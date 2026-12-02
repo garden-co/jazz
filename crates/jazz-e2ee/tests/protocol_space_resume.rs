@@ -607,3 +607,39 @@ fn a_later_device_account_root_does_not_change_a_resumed_verdict() {
         assert_eq!(resumed.versions().len(), 3, "the resumed chain keeps it");
     }
 }
+
+/// Contract: a verified prefix resumes only in the application domain it
+/// was verified in: the domain its chain's signatures use. A read whose
+/// account directory is of another domain (another application or
+/// environment) is refused, even over the same rows.
+#[test]
+fn a_prefix_resumes_only_in_the_domain_it_was_verified_in() {
+    let mut world = World::new(26);
+    world.account(ALICE);
+    world.add_member(ALICE);
+    world.create(ALICE);
+    world.rotate(ALICE);
+    world.rotate(ALICE);
+    let read = world.read();
+    let chain = read.chain(&world).unwrap();
+    let verified = chain.verified_prefix(2).unwrap();
+
+    let registry = Registry::builtin();
+    let other = jazz_e2ee::protocol::domain::AppDomain::new(
+        "00000000-0000-4000-8000-0000000000ff",
+        Some("test"),
+    )
+    .unwrap();
+    let elsewhere =
+        AccountDirectory::new(&read.ledgers, &other, &registry, read.space.through).unwrap();
+    for space in [read.space.clone(), suffix_read(&read.space, &verified)] {
+        assert_eq!(
+            SpaceChain::resume(&verified, &space, &elsewhere).err(),
+            Some(ProtocolError::InconsistentEvidence)
+        );
+        assert_eq!(
+            chain_of(SpaceChain::resume(&verified, &space, &read.directory(&world)).unwrap()),
+            chain
+        );
+    }
+}
