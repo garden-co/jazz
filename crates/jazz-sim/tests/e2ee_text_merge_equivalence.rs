@@ -896,9 +896,7 @@ impl World {
         let mut future = std::pin::pin!(future);
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let db = self.db(i);
-        let mut tick: Option<
-            std::pin::Pin<Box<dyn Future<Output = Result<(), jazz::db::Error>> + '_>>,
-        > = None;
+        let mut tick: Option<Ticking<'_>> = None;
         for _ in 0..2_000 {
             if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut context) {
                 // A tick half done holds the device's operation gate: finish
@@ -1255,6 +1253,12 @@ enum Step {
     Capture,
 }
 
+/// Values a device has shown, per view, row and column.
+type Seen = BTreeMap<(View, RowUuid, &'static str), Vec<Option<String>>>;
+
+/// A device's tick, polled beside a transaction it may wait on.
+type Ticking<'a> = std::pin::Pin<Box<dyn Future<Output = Result<(), jazz::db::Error>> + 'a>>;
+
 /// Per merged write the plaintext authority stored as something other than
 /// sent: (row, column) → the values as sent.
 type AsSent = BTreeMap<(RowUuid, String), BTreeSet<Option<String>>>;
@@ -1268,7 +1272,7 @@ struct Run {
     deleted: BTreeSet<RowUuid>,
     /// Values each plaintext device has shown, per view, row and column
     /// (for stale edits).
-    seen: Vec<BTreeMap<(View, RowUuid, &'static str), Vec<Option<String>>>>,
+    seen: Vec<Seen>,
     as_sent: AsSent,
     /// The plaintext decisions already looked at.
     decisions_seen: usize,
@@ -1671,7 +1675,7 @@ impl Run {
             Step::Insert {
                 device,
                 row: RowUuid::from_bytes(id),
-                team: *rng.choose(&TEAMS),
+                team: rng.choose(&TEAMS),
                 body: value(rng, "body", Some(&"seed text".to_owned()), self.config),
             }
         } else if self.config.branched && !self.config.restricted && rng.chance(1, 30) {
@@ -1778,14 +1782,14 @@ impl Run {
                     device,
                     view,
                     row,
-                    column: *rng.choose(&ENCRYPTED),
+                    column: rng.choose(&ENCRYPTED),
                     append: format!(" {}", rng.choose(WORDS)),
                 },
                 4 if self.config.restricted => Step::Team {
                     device,
                     view,
                     row,
-                    team: *rng.choose(&TEAMS),
+                    team: rng.choose(&TEAMS),
                 },
                 5 => Step::Delete { device, view, row },
                 7 => Step::RelayForgets,

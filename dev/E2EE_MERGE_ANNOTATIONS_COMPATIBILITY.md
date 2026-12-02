@@ -5,9 +5,9 @@ gate). Nothing is migrated: no store holds this document before it.
 
 ## 1. What is stored
 
-| Encoding                              | Where it lives                                                                  | Change |
-| ------------------------------------- | ------------------------------------------------------------------------------- | ------ |
-| `jazz-e2ee-merge-annotations-v1`      | The device's private store, document `merge-annotations` of the account scope, as the platform's protected blob (E2EE protocol §6.1) | New    |
+| Encoding                         | Where it lives                                                                                                                       | Change |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------ |
+| `jazz-e2ee-merge-annotations-v1` | The device's private store, document `merge-annotations` of the account scope, as the platform's protected blob (E2EE protocol §6.1) | New    |
 
 Nothing reaches the shared store, history or the sync wire: the annotations
 are those the upstream sent in `MergeRows` (SPEC 8 §8.4.1), whose wire
