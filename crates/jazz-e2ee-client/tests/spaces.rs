@@ -7380,7 +7380,8 @@ fn device_on(
 /// Contract: a restart after a removal does not lose its rotation. Alice
 /// removes Bob and her runtime restarts before any pass: the queued
 /// removal and any mark lived only in memory. Her first write's check of
-/// the space fails (her store fails once), which marks the space for
+/// the space fails (the server hides the space's root from that read),
+/// which marks the space for
 /// rotation all the same, and the write rotates first (protocol §3.5).
 ///
 /// ```text
@@ -7417,17 +7418,27 @@ fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
         let alice = device_on(&server, account(0xa1), store.store(), 3);
         alice.activate(&server);
         let checks = Rc::new(RefCell::new(0));
+        // The check's read is shown no root until the check has failed.
+        // (A failing store no longer fails it: the check saves nothing
+        // when the held keys are unchanged.)
+        let hidden = Rc::new(std::cell::Cell::new(true));
+        alice.client.set_server_view_for_test(Some(Rc::new({
+            let hidden = hidden.clone();
+            move |roots: &mut Vec<_>, _: &mut Vec<_>| {
+                if hidden.get() {
+                    roots.clear();
+                }
+            }
+        })));
         alice.client.on_report({
             let checks = checks.clone();
-            let failing = store.failing.clone();
             move |report| {
                 if matches!(report, Report::RotationCheckFailed { .. }) {
                     *checks.borrow_mut() += 1;
-                    failing.set(false);
+                    hidden.set(false);
                 }
             }
         });
-        store.failing.set(true);
         let note = write_note(&server, &alice, space, "after").unwrap();
         pump(&server, &alice.db);
         assert_eq!(*checks.borrow(), 1, "the check failed once");
