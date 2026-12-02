@@ -1124,6 +1124,78 @@ pub(crate) fn author_part(column: &str) -> Option<(&'static str, &'static str)> 
     })
 }
 
+/// The index on the stored creator code. A table has it when a policy
+/// checked on its rows compares the creator's account for equality, which
+/// then reads as a seek (see [`creator_checked`]).
+pub(crate) const CREATOR_INDEX: [&str; 1] = ["$createdBy"];
+
+/// The tables whose rows `policies` (table name -> its policies) check with
+/// `$createdBy.account = <value>` or `$createdBy = session.user`: the
+/// checks that compile to a seek on the creator code. A table's own
+/// `using` clauses (read, update, delete) check its rows; an `EXISTS` in
+/// any policy checks the rows of the table it names. Relation-form
+/// policies (`ExistsRel`) are not followed: their creator checks scan.
+/// Nor is a creator check under `NOT`: SQLite cannot seek a negated `IN`,
+/// so the index would cost every write and serve no read.
+pub(crate) fn creator_checked<'a>(
+    policies: impl IntoIterator<Item = (&'a str, &'a TablePolicies)>,
+) -> std::collections::BTreeSet<String> {
+    fn walk(
+        expr: &PolicyExpr,
+        table: &str,
+        own: bool,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        match expr {
+            PolicyExpr::Cmp {
+                column,
+                op: crate::tools::CmpOp::Eq,
+                value,
+            } if own && is_creator_seek(column, value) => {
+                out.insert(table.to_owned());
+            }
+            PolicyExpr::Exists { table, condition } => walk(condition, table, true, out),
+            PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+                for part in parts {
+                    walk(part, table, own, out);
+                }
+            }
+            PolicyExpr::Not(inner) => walk(inner, table, false, out),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for (table, policies) in policies {
+        for (expr, own) in [
+            (&policies.select.using, true),
+            (&policies.update.using, true),
+            (&policies.delete.using, true),
+            (&policies.insert.with_check, false),
+            (&policies.update.with_check, false),
+        ] {
+            if let Some(expr) = expr {
+                walk(expr, table, own, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `column = value` is one [`crate::compile`] reads as a seek on
+/// the creator code: the account against a session value or a literal, or
+/// the whole creator against `session.user`.
+fn is_creator_seek(column: &str, value: &crate::tools::PolicyValue) -> bool {
+    use crate::tools::PolicyValue;
+    match (column, value) {
+        ("$createdBy.account", PolicyValue::Literal(_)) => true,
+        ("$createdBy.account", PolicyValue::SessionRef(path)) => {
+            path.first().map(String::as_str) != Some("__jazz_outer_row")
+        }
+        ("$createdBy", PolicyValue::SessionRef(path)) => path == &["user"],
+        _ => false,
+    }
+}
+
 /// The stored author column behind a readable author record, and whether
 /// it is the whole author (else its identity alone).
 pub(crate) fn author_record(column: &str) -> Option<(&'static str, bool)> {

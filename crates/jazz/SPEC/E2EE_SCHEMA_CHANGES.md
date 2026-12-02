@@ -144,15 +144,14 @@ app encrypts data it already stores. References: the
   kept ones for a version is refused before anything is live, however many
   instances share the store. The transaction belongs to one call and ends
   with it (a Durable Object core holds none open between calls).
-- **Known limits: hosts that keep no declarations.**
-  - A host whose deploy path takes no declarations (the Durable Object host)
-    refuses every schema that has Jazz's system tables, with "has Jazz's
-    system tables but declares no encryption", so an encrypted app cannot
-    deploy there.
-  - A server running without a store (a runtime only) has no account
-    registry, which an encrypted app needs, so it refuses every deploy that
-    brings Jazz's system tables, with "this app encrypts columns, which needs
-    the account registry of an app's store", before anything is applied.
+- **Known limit: a host that keeps no declarations.** The native server and
+  the Durable Object host take the whole deploy body, keep the declarations
+  in the same form in their store's `e2ee_declarations` host table, and read
+  them back for every later deploy. One host keeps none: a server running
+  without a store (a runtime only) has no account registry, which an
+  encrypted app needs, so it refuses every deploy that brings Jazz's system
+  tables, with "this app encrypts columns, which needs the account registry
+  of an app's store", before anything is applied.
 
 ## 3. The deploy's rules on encrypted columns
 
@@ -180,9 +179,17 @@ app encrypts data it already stores. References: the
   when the table is its own space table) and a `scope`, which is not one of
   Jazz's system tables. The space column and `id` stay plaintext: the server
   routes rows by them.
-- An encrypted column is stored as required `bytes`, its stored default is
-  the empty value, and it has no merge strategy (the server cannot merge
-  ciphertext). Names starting with `__e2ee_` are Jazz's own.
+- An encrypted column is stored as required `bytes`, and its stored default
+  is the empty value. It has no merge strategy (the server cannot merge
+  ciphertext), except a text strategy on an encrypted text column: an
+  encrypted `string` column may declare `text`, `markdown` or `html`, and
+  its stored `bytes` column then carries that strategy and the column's
+  merge-function version (`MERGE_FN`) in the schema, where Core decides
+  merges by them and key holders compute them
+  ([protocol](E2EE_PROTOCOL.md) §5.7). Both are also part of its sealed
+  type, and the column takes no equality index
+  ([protocol](E2EE_PROTOCOL.md) §1.5). `counter` and `g-set` stay refused.
+  Names starting with `__e2ee_` are Jazz's own.
 - A required encrypted column that rows may predate declares its plaintext
   default in the entry, where it is public; otherwise it is optional.
 - A declared `default` is a value of the column's declared type: `null` only
@@ -232,6 +239,7 @@ version holds it.
 | Append variants to an encrypted enum                       | Yes, pinning the original type as `sealedType`                               |
 | Any other type change, nullability included                | No: declare a new column, or copy into a new table (§5)                      |
 | Change a column's declared default                         | No                                                                           |
+| Change an encrypted text column's strategy or `MERGE_FN`   | No: declare a new column                                                     |
 | Change the space column or the scope table                 | No: copy into a new table (§5)                                               |
 | Make a plaintext column encrypted                          | No: copy into a new table (§5)                                               |
 | Stop declaring an encrypted column it keeps                | No: drop the column                                                          |
@@ -250,7 +258,11 @@ version holds it.
   declarations of a stored column have the same nullability: an optional
   value carries a presence byte, so changing nullability in either direction
   would leave old cells unreadable. A JSON schema change, even loosening a
-  constraint, also needs a new column.
+  constraint, also needs a new column. An encrypted text column's merge
+  strategy and merge-function version are in `T` too
+  ([cell type](E2EE_CRYPTO_FORMAT.md#cell-type-version-1)), so changing
+  either needs a new column; a plaintext column may change its version by a
+  schema version, since only Core merges there.
 - **Defaults.** Rows stored before a column existed read its declared default,
   so another default would read them differently on clients of each version.
   Every declaration of a stored column therefore has the same default, or
@@ -312,9 +324,8 @@ with another read rule therefore moves in two deploys:
 
 ## 5. Encrypting existing data
 
-Jazz does not convert a plaintext column into an encrypted one. Follow the
-[migration guide](../../../docs/content/docs/e2ee/encrypting-existing-data.mdx)
-to copy it into a new encrypted table. The old table and every old reference
+Jazz does not convert a plaintext column into an encrypted one. Copy it into
+a new encrypted table, writing the copies from clients that hold the keys. The old table and every old reference
 must remain unwritable throughout the final copy and check; stop every writer,
 including sessions pinned to older bundles and backend jobs. A reference
 cannot be retargeted in place, and a required reference cannot be made

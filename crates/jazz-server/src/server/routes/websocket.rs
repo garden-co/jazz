@@ -524,6 +524,7 @@ async fn ws_admission(
     let peer_identity = ws_peer_identity(&prelude.peer_identity)?;
     let requested_link = prelude.requested_link;
     let local_first_audience = prelude.local_first_audience;
+    let local_first_founding = prelude.local_first_founding;
     let bundle = prelude
         .bundle
         .as_deref()
@@ -603,6 +604,14 @@ async fn ws_admission(
             .map_err(|error| format!("invalid local_first_audience value: {error}"))?;
         headers.insert(
             crate::middleware::auth::DEVICE_ACCOUNT_AUDIENCE_HEADER,
+            value,
+        );
+    }
+    if let Some(founding) = local_first_founding.as_deref() {
+        let value = axum::http::HeaderValue::from_str(founding)
+            .map_err(|error| format!("invalid local_first_founding value: {error}"))?;
+        headers.insert(
+            crate::middleware::auth::DEVICE_ACCOUNT_FOUNDING_HEADER,
             value,
         );
     }
@@ -1700,6 +1709,8 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
+        // Reconnects after a schema change are paced, alike on every host.
+        SessionOpenError::Busy(_) => error.retry_later().expect("a busy refusal retries later"),
     }
 }
 
@@ -2067,6 +2078,7 @@ mod tests {
                     ..Default::default()
                 },
                 local_first_audience: None,
+                local_first_founding: None,
                 bundle: None,
             },
             &HeaderMap::new(),
@@ -2111,6 +2123,7 @@ mod tests {
                     ..Default::default()
                 },
                 local_first_audience: None,
+                local_first_founding: None,
                 bundle: None,
             },
             &HeaderMap::new(),
@@ -2151,6 +2164,7 @@ mod tests {
                     ..Default::default()
                 },
                 local_first_audience: None,
+                local_first_founding: None,
                 bundle: None,
             },
             &HeaderMap::new(),
@@ -2175,6 +2189,7 @@ mod tests {
                     ..Default::default()
                 },
                 local_first_audience: None,
+                local_first_founding: None,
                 bundle: None,
             },
             &HeaderMap::new(),
@@ -2198,6 +2213,7 @@ mod tests {
                     ..Default::default()
                 },
                 local_first_audience: None,
+                local_first_founding: None,
                 bundle: None,
             },
             &HeaderMap::new(),
@@ -2234,6 +2250,7 @@ mod tests {
                 ..Default::default()
             },
             local_first_audience: None,
+            local_first_founding: None,
             bundle: None,
         };
 
@@ -2272,6 +2289,7 @@ mod tests {
                 ..Default::default()
             },
             local_first_audience: None,
+            local_first_founding: None,
             bundle: Some("ab".repeat(32)),
         }
     }
@@ -2392,6 +2410,7 @@ mod tests {
             requested_link: RequestedWebSocketLink::OrdinarySession,
             auth,
             local_first_audience: None,
+            local_first_founding: None,
             bundle: None,
         };
         for auth in [
@@ -2496,6 +2515,7 @@ mod tests {
                 ..Default::default()
             },
             local_first_audience: None,
+            local_first_founding: None,
             bundle: None,
         };
 
@@ -4210,7 +4230,7 @@ mod tests {
         operation: &str,
         body: serde_json::Value,
     ) -> reqwest::Response {
-        reqwest::Client::new()
+        crate::http_client()
             .post(format!(
                 "{}/apps/{}/admin/accounts/{operation}",
                 core.base_url(),
@@ -4692,6 +4712,285 @@ mod tests {
             !admitted(&elsewhere),
             "the proof is bound to its own endpoint"
         );
+        core.shutdown().await;
+    }
+
+    /// The first frames a core answers a socket with `prelude` and a
+    /// client hello: a `Hello` when it admits it, else its refusal.
+    #[cfg(feature = "embedded-server")]
+    async fn guest_first_frames(
+        core: &crate::server::testing::JazzServer,
+        prelude: serde_json::Value,
+    ) -> Vec<WireFrame> {
+        let (mut ws, _) = connect_async(format!(
+            "ws://127.0.0.1:{}/apps/{}/ws",
+            core.port(),
+            core.app_id()
+        ))
+        .await
+        .expect("connect");
+        ws.send(WsMessage::Binary(prelude.to_string().into_bytes().into()))
+            .await
+            .expect("send prelude");
+        ws.send(WsMessage::Binary(
+            ws_client_hello_batch_with_features(current_wire_features()).into(),
+        ))
+        .await
+        .expect("send hello");
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(message))) => {
+                    let frames = decode_ws_message(&message);
+                    if !frames.is_empty() {
+                        return frames;
+                    }
+                }
+                _ => return Vec::new(),
+            }
+        }
+    }
+
+    /// A device-account guest's socket prelude as its backend relays it:
+    /// keys from `seed`, its proof signed for `audience`, the account its
+    /// client names founded in `founded_in`, with the backend secret, the
+    /// audience the backend vouches for and the founding it states.
+    #[cfg(feature = "embedded-server")]
+    fn relayed_guest_prelude(
+        core: &crate::server::testing::JazzServer,
+        seed: u8,
+        audience: &str,
+        founded_in: &str,
+        vouched_audience: Option<&str>,
+        stated_founding: Option<&str>,
+    ) -> serde_json::Value {
+        use crate::server::testing::JazzServer;
+        let token = jazz::tools::identity::mint_jazz_self_signed_token(
+            &[seed; 32],
+            jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
+            audience,
+            3600,
+        )
+        .unwrap();
+        let verified =
+            jazz::tools::identity::verify_jazz_self_signed_proof(&token, audience).unwrap();
+        let account = jazz::account_registry::device_account_id(
+            *crate::middleware::auth::device_account_founding_app(founded_in).uuid(),
+            &verified.user_id,
+        );
+        let identity = AuthorSubject::reserved(verified.issuer, &verified.user_id)
+            .unwrap()
+            .with_account(account);
+        let mut prelude = serde_json::json!({
+            "peer_identity": identity.canonical(),
+            "bundle": core.latest_bundle(),
+            "auth": { "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET },
+        });
+        if let Some(audience) = vouched_audience {
+            prelude["local_first_audience"] = audience.into();
+        }
+        if let Some(founding) = stated_founding {
+            prelude["local_first_founding"] = founding.into();
+        }
+        prelude
+    }
+
+    /// The refusal message of a core's first frames, if it refused.
+    fn refusal_of(frames: &[WireFrame]) -> Option<String> {
+        frames.iter().find_map(|frame| match frame {
+            WireFrame::Error(error) => Some(error.message.clone()),
+            _ => None,
+        })
+    }
+
+    /// A browser signs its device-account proof for its endpoint and founds
+    /// its account under the app id its backend told it; the backend vouches
+    /// for both (`local_first_audience`, `local_first_founding`). An
+    /// encrypting app admits it, as it admits a Node client whose proof is
+    /// signed for the app id. A founder with no stated founding (an older
+    /// browser bundle) is founded under its endpoint, which an encrypting
+    /// app still refuses; a founding naming another app, or only the
+    /// client's own copy of it, never founds under the app id.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn an_encrypting_app_founds_a_browser_device_account_under_its_vouched_app_id() {
+        use crate::server::testing::JazzServer;
+        use jazz::tools::deployment::artifact;
+        const APP: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+    "tables": {
+        "projects": { "columns": { "name": "string", "ownerId": "uuid" } },
+        "tasks": {
+            "columns": { "projectId": "uuid", "title": "bytes", "__e2ee_eq_title": "bytes" },
+            "relations": { "project": { "rel": "projects", "column": "projectId" } },
+            "encryption": { "space": "projectId", "scope": "projects",
+                "columns": { "title": "string" }, "equality": ["title"] }
+        }
+    } }"#;
+        const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+    "tables": {
+        "projects": {
+            "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)",
+            "insert": "$createdBy.account = session.user",
+            "update": "ownerId = session.user"
+        },
+        "tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }
+    } }"#;
+        let app = artifact::load(APP.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
+        let mut schema = app.current_schema().clone();
+        for (table, policies) in app.permissions() {
+            schema.get_mut(table).unwrap().policies = policies.clone();
+        }
+        let core = JazzServer::builder()
+            .with_schema(schema)
+            .with_encryption(app.encryption().clone())
+            .start()
+            .await
+            .expect("start encrypting server");
+        let endpoint = "https://app.example.com/jazz";
+        let app_id = core.app_id().to_string();
+        let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
+
+        let browser = guest_first_frames(
+            &core,
+            relayed_guest_prelude(
+                &core,
+                0x61,
+                endpoint,
+                &app_id,
+                Some(endpoint),
+                Some(&app_id),
+            ),
+        )
+        .await;
+        assert!(admitted(&browser), "browser founder admitted: {browser:?}");
+        // Its account is the one a Node client with the same key has: the
+        // same id under the app's namespace, whatever its proof's audience.
+        let same_key_on_node = guest_first_frames(
+            &core,
+            relayed_guest_prelude(&core, 0x61, &app_id, &app_id, None, None),
+        )
+        .await;
+        assert!(admitted(&same_key_on_node), "{same_key_on_node:?}");
+
+        let node = guest_first_frames(
+            &core,
+            relayed_guest_prelude(&core, 0x62, &app_id, &app_id, None, None),
+        )
+        .await;
+        assert!(admitted(&node), "app-id founder admitted: {node:?}");
+
+        // An older browser bundle states no founding: founded under its
+        // endpoint, which an app that encrypts refuses, once and for good.
+        let old_bundle = guest_first_frames(
+            &core,
+            relayed_guest_prelude(&core, 0x63, endpoint, endpoint, Some(endpoint), None),
+        )
+        .await;
+        assert_eq!(
+            refusal_of(&old_bundle).as_deref(),
+            Some(
+                "an app that encrypts columns serves device accounts founded for its own app id only"
+            ),
+            "{old_bundle:?}"
+        );
+        assert!(
+            old_bundle.iter().any(|frame| matches!(
+                frame,
+                WireFrame::Error(error) if error.code == jazz::wire::WireErrorCode::AuthFailed
+                    && error.retry == jazz::wire::WireRetry::Never
+            )),
+            "{old_bundle:?}"
+        );
+
+        // A founding naming another app founds nothing.
+        let other_app = jazz::tools::AppId::from_name("another-app").to_string();
+        let foreign = guest_first_frames(
+            &core,
+            relayed_guest_prelude(
+                &core,
+                0x64,
+                endpoint,
+                &other_app,
+                Some(endpoint),
+                Some(&other_app),
+            ),
+        )
+        .await;
+        assert!(!admitted(&foreign), "{foreign:?}");
+        assert!(
+            refusal_of(&foreign).is_some_and(
+                |message| message.contains("local_first_founding must name this app's id")
+            ),
+            "{foreign:?}"
+        );
+
+        // The client's own copy in `auth` is not the backend's word.
+        let mut client_copy =
+            relayed_guest_prelude(&core, 0x65, endpoint, &app_id, Some(endpoint), None);
+        client_copy["auth"]["local_first_founding"] = app_id.clone().into();
+        let client_copy = guest_first_frames(&core, client_copy).await;
+        assert!(!admitted(&client_copy), "{client_copy:?}");
+        core.shutdown().await;
+    }
+
+    /// A browser guest founded under its endpoint (any bundle before the
+    /// app-id founding) keeps that account: its client keeps stating no
+    /// founding, and is admitted as the same account every time. Stating the
+    /// app id for that key afterwards is refused, never a second account.
+    /// New guests of the same plain app found under the app id.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn a_returning_endpoint_founded_guest_keeps_its_account() {
+        use crate::server::testing::JazzServer;
+        let schema = SchemaBuilder::new()
+            .table(
+                PublicTableSchema::builder("todos")
+                    .column("title", ColumnType::Text)
+                    .policies(public_table_policies()),
+            )
+            .build();
+        let core = JazzServer::start_with_schema(schema)
+            .await
+            .expect("start test server");
+        let endpoint = "https://app.example.com/jazz";
+        let app_id = core.app_id().to_string();
+        let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
+        let returning =
+            || relayed_guest_prelude(&core, 0x71, endpoint, endpoint, Some(endpoint), None);
+
+        let first = guest_first_frames(&core, returning()).await;
+        assert!(admitted(&first), "{first:?}");
+        let again = guest_first_frames(&core, returning()).await;
+        assert!(admitted(&again), "the same account again: {again:?}");
+
+        let rescoped = guest_first_frames(
+            &core,
+            relayed_guest_prelude(
+                &core,
+                0x71,
+                endpoint,
+                &app_id,
+                Some(endpoint),
+                Some(&app_id),
+            ),
+        )
+        .await;
+        assert!(!admitted(&rescoped), "{rescoped:?}");
+        let after = guest_first_frames(&core, returning()).await;
+        assert!(admitted(&after), "still its endpoint account: {after:?}");
+
+        let new_guest = guest_first_frames(
+            &core,
+            relayed_guest_prelude(
+                &core,
+                0x72,
+                endpoint,
+                &app_id,
+                Some(endpoint),
+                Some(&app_id),
+            ),
+        )
+        .await;
+        assert!(admitted(&new_guest), "{new_guest:?}");
         core.shutdown().await;
     }
 
@@ -5402,7 +5701,7 @@ mod tests {
             "title",
             vec!["identity".to_owned(), "subject".to_owned()],
         ));
-        let response = reqwest::Client::new()
+        let response = crate::http_client()
             .post(format!("http://{addr}/apps/{}/admin/bundles", state.app_id))
             .header("X-Jazz-Admin-Secret", "admin-secret")
             .header("Content-Type", "application/json")
@@ -6556,7 +6855,7 @@ mod tests {
         select: PolicyExpr,
     ) -> (reqwest::StatusCode, serde_json::Value) {
         let hash = jazz::tools::public_schema::SchemaHash::compute(schema).to_string();
-        let response = reqwest::Client::new()
+        let response = crate::http_client()
             .post(format!("http://{addr}/apps/{}/admin/bundles", state.app_id))
             .header("X-Jazz-Admin-Secret", "admin-secret")
             .header("Content-Type", "application/json")
@@ -6958,7 +7257,7 @@ mod tests {
         let source = private_docs_public_schema();
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&source).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         let schema = || ThinRequest {
@@ -7032,7 +7331,7 @@ mod tests {
         let source = private_docs_public_schema();
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&source).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
@@ -7128,7 +7427,7 @@ mod tests {
         let source = private_docs_public_schema();
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&source).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
@@ -7274,7 +7573,7 @@ mod tests {
         use crate::runtime::{ServerRuntimeHandle, StorageConfig};
         let runtime = ServerRuntimeHandle::start_with_storage(
             JazzSchema::new(&private_docs_public_schema()).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap();
         runtime.set_egress_limits_for_test(limits).await;
@@ -7842,6 +8141,210 @@ mod tests {
             .filter_map(|row| row.cells.get("body").cloned())
             .collect();
         assert_eq!(bodies, vec![CoreValue::String("Hey world!".to_owned())]);
+    }
+
+    /// A thin client edits, through a branch view, a document its draft
+    /// inherits from main: `updateLargeValuesWithOptions` (SPEC 8.14) applies
+    /// the edit to main's value and copies the row into the draft, standalone
+    /// and inside a transaction, and main keeps its value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thin_partial_value_updates_apply_through_a_branch_view() {
+        use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec, ReadViewSpec};
+        use jazz::thin::{ThinBody, ThinOp};
+        use jazz::tools::{ColumnDescriptor, ColumnMergeStrategy, RowDescriptor, TableName};
+        let source = Schema::from([(
+            TableName::new("notes"),
+            PublicTableSchema {
+                columns: RowDescriptor::new(vec![
+                    ColumnDescriptor::new("branch_id", ColumnType::Uuid),
+                    ColumnDescriptor::new("body", ColumnType::Text)
+                        .merge_strategy(ColumnMergeStrategy::Markdown),
+                ]),
+                indexed_columns: None,
+                composite_indexes: Vec::new(),
+                policies: public_table_policies(),
+                branch_by: vec!["branch_id".into()],
+                history: Default::default(),
+            },
+        )]);
+        let state = ServerBuilder::new(AppId::random())
+            .with_auth_config(AuthConfig {
+                admin_secret: Some("admin-secret".to_owned()),
+                backend_secret: Some("backend-secret".to_owned()),
+                ..Default::default()
+            })
+            .with_storage(StorageBackend::InMemory)
+            .build()
+            .await
+            .expect("build thin test state")
+            .state;
+        publish_source_bundle(&state, &source).await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+        let mut ws = open_thin_ws(addr, &state, alice).await;
+        bind_thin_schema(&mut ws, &source).await;
+        let branch = |byte: u8| {
+            BranchSelector::new([(
+                "branch_id",
+                CoreValue::Uuid(uuid::Uuid::from_bytes([byte; 16])),
+            )])
+        };
+        let (main, draft) = (branch(0x10), branch(0x20));
+        let json = |value: serde_json::Value| serde_json::to_vec(&value).unwrap();
+        let body = |text: &str| {
+            let descriptor =
+                jazz::records::RecordDescriptor::new([("body", jazz::records::ValueType::String)]);
+            let record = jazz::records::OwnedRecord::new(
+                descriptor
+                    .create(&[CoreValue::String(text.to_owned())])
+                    .expect("note record"),
+                descriptor,
+            );
+            jazz::binding_codec::encode_named_cells(&record).expect("encode note cells")
+        };
+        send_thin(
+            &mut ws,
+            1,
+            ThinOp::Insert {
+                table: "notes".to_owned(),
+                cells: body("Hello"),
+                options: json(serde_json::json!({ "branch": main })),
+                transaction: None,
+            },
+        )
+        .await;
+        let ThinBody::Written { row, .. } = thin_answer(&mut ws, 1).await else {
+            panic!("the insert must commit");
+        };
+        const TX: &str = "0190f3e4000070008000000000000011";
+        let view =
+            serde_json::json!({ "head": draft, "base": BranchViewBase::Current(main.clone()) });
+        let edit = |transaction: Option<&str>, mutations: serde_json::Value| {
+            ThinOp::UpdateLargeValuesWithOptions {
+                table: "notes".to_owned(),
+                row,
+                patch: body_patch(),
+                mutations: json(mutations),
+                options: json(view.clone()),
+                transaction: transaction.map(str::to_owned),
+            }
+        };
+        fn body_patch() -> Vec<u8> {
+            let descriptor = jazz::records::RecordDescriptor::new(Vec::<(
+                &str,
+                jazz::records::ValueType,
+            )>::new());
+            let record = jazz::records::OwnedRecord::new(
+                descriptor.create(&[]).expect("empty patch"),
+                descriptor,
+            );
+            jazz::binding_codec::encode_named_cells(&record).expect("encode empty patch")
+        }
+        send_thin(
+            &mut ws,
+            2,
+            edit(
+                None,
+                serde_json::json!([{
+                    "kind": "text_edit",
+                    "column": "body",
+                    "text": "Hello world",
+                    "edited_from": "Hello",
+                }]),
+            ),
+        )
+        .await;
+        match thin_answer(&mut ws, 2).await {
+            ThinBody::Written { .. } => {}
+            other => panic!("the view's text edit must commit, got {other:?}"),
+        }
+        send_thin(
+            &mut ws,
+            3,
+            ThinOp::Begin {
+                transaction: TX.to_owned(),
+                kind: "mergeable".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(thin_answer(&mut ws, 3).await, ThinBody::Ok);
+        send_thin(
+            &mut ws,
+            4,
+            edit(
+                Some(TX),
+                serde_json::json!([{
+                    "kind": "splice",
+                    "column": "body",
+                    "within": { "kind": "text_utf16", "from": 11, "to": 11 },
+                    "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+                }]),
+            ),
+        )
+        .await;
+        match thin_answer(&mut ws, 4).await {
+            ThinBody::Staged { .. } => {}
+            other => panic!("the transaction's splice must stage, got {other:?}"),
+        }
+        send_thin(
+            &mut ws,
+            5,
+            ThinOp::Commit {
+                transaction: TX.to_owned(),
+            },
+        )
+        .await;
+        match thin_answer(&mut ws, 5).await {
+            ThinBody::Written { .. } => {}
+            other => panic!("the transaction must commit, got {other:?}"),
+        }
+        let read = |head: &BranchSelector, base: Option<BranchViewBase>| {
+            json(serde_json::json!({
+                "tier": "remote",
+                "read_view": ReadViewSpec {
+                    source: ReadViewSourceSpec::BranchView {
+                        head: head.clone(),
+                        base,
+                    },
+                    include_deleted: false,
+                },
+            }))
+        };
+        let mut bodies = Vec::new();
+        for (id, options) in [
+            (6, read(&draft, Some(BranchViewBase::Current(main.clone())))),
+            (7, read(&main, None)),
+        ] {
+            send_thin(
+                &mut ws,
+                id,
+                ThinOp::Query {
+                    query: postcard::to_allocvec(&jazz::query::Query::from("notes")).unwrap(),
+                    options,
+                    transaction: None,
+                },
+            )
+            .await;
+            let ThinBody::Rows { rows, .. } = thin_answer(&mut ws, id).await else {
+                panic!("the query must answer rows");
+            };
+            bodies.push(
+                jazz::binding_codec::decode_rows(&rows)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|batch| batch.rows)
+                    .filter_map(|row| row.cells.get("body").cloned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            bodies,
+            vec![
+                vec![CoreValue::String("Hello world!".to_owned())],
+                vec![CoreValue::String("Hello".to_owned())],
+            ],
+            "the draft has both edits; main keeps its value"
+        );
     }
 
     /// Large writes sent together, and small requests sent while they are

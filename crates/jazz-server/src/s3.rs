@@ -15,9 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use crate::s3_signing::Keys;
+use crate::s3_signing::sign;
 use base64::Engine as _;
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
 use jazz::chunk_store::{ChunkStore, NodeKey, StoreFuture};
 use jazz::db::{Error, ErrorCode};
 use sha2::{Digest, Sha256};
@@ -211,22 +212,6 @@ fn container_uri_allowed(uri: &str) -> bool {
     }
 }
 
-/// One set of AWS keys.
-#[derive(Clone)]
-pub struct Keys {
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub session_token: Option<String>,
-}
-
-impl std::fmt::Debug for Keys {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Keys")
-            .field("access_key_id", &self.access_key_id)
-            .finish_non_exhaustive()
-    }
-}
-
 /// An S3-compatible bucket for large-value bytes.
 #[derive(Clone, Debug)]
 pub struct S3Options {
@@ -351,6 +336,18 @@ impl S3Options {
         endpoint: Option<String>,
         prefix: Option<String>,
     ) -> Result<Self, String> {
+        Self::with_credentials(bucket, region, endpoint, prefix, None)
+    }
+
+    /// Resolve the bucket and region as in `from_env`, using supplied credentials
+    /// in preference to the host's credential chain.
+    pub fn with_credentials(
+        bucket: Option<String>,
+        region: Option<String>,
+        endpoint: Option<String>,
+        prefix: Option<String>,
+        credentials: Option<S3Credentials>,
+    ) -> Result<Self, String> {
         let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let bucket = bucket
             .or_else(|| env("S3_BUCKET_NAME"))
@@ -360,7 +357,10 @@ impl S3Options {
             .or_else(|| env("AWS_DEFAULT_REGION"))
             .or_else(|| endpoint.as_ref().map(|_| "auto".to_owned()))
             .ok_or("s3 blobs: no region (set AWS_REGION or pass one)")?;
-        let credentials = S3Credentials::from_env()?;
+        let credentials = match credentials {
+            Some(credentials) => credentials,
+            None => S3Credentials::from_env()?,
+        };
         Ok(Self {
             bucket,
             region,
@@ -475,12 +475,12 @@ impl S3ChunkStore {
         // Redirects are not followed: a cross-host one would carry the
         // session token along, and a bucket's 301 names its region, which
         // `send` handles itself.
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(OPERATION_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("s3 blobs: http client: {error}"))?;
-        let local_http = reqwest::Client::builder()
+        let local_http = crate::http_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1577,61 +1577,6 @@ fn amz_date(at: SystemTime) -> String {
     )
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
-
-/// The SigV4 `Authorization` header for a request to S3. `headers` holds
-/// every header to sign, `x-amz-date` among them, and is sorted in place;
-/// `query` is the canonical query string.
-pub(crate) fn sign(
-    method: &str,
-    path: &str,
-    query: &str,
-    headers: &mut [(String, String)],
-    payload_hash: &str,
-    keys: &Keys,
-    region: &str,
-) -> String {
-    headers.sort_by(|a, b| a.0.cmp(&b.0));
-    let date_time = headers
-        .iter()
-        .find(|(name, _)| name == "x-amz-date")
-        .map(|(_, value)| value.clone())
-        .expect("x-amz-date is signed");
-    let date = &date_time[..8];
-    let canonical_headers: String = headers
-        .iter()
-        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
-        .collect();
-    let signed_headers = headers
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_request =
-        format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
-    let scope = format!("{date}/{region}/s3/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{date_time}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical_request.as_bytes()))
-    );
-    let key = [region.as_bytes(), b"s3", b"aws4_request"].iter().fold(
-        hmac(
-            format!("AWS4{}", keys.secret_access_key).as_bytes(),
-            date.as_bytes(),
-        ),
-        |key, part| hmac(&key, part),
-    );
-    let signature = hex::encode(hmac(&key, string_to_sign.as_bytes()));
-    format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        keys.access_key_id
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1792,6 +1737,50 @@ mod tests {
         block(beside.put(&key, &bytes)).unwrap();
         let again = S3ChunkStore::new(bucket.options("app/"), "store-a".to_owned()).unwrap();
         assert_eq!(block(again.get(&key)).unwrap().as_deref(), Some(&bytes[..]));
+    }
+
+    /// The v1 bucket layout, as bytes: a store under the default Rivet
+    /// prefix (`jazz/<app id>/`) writes the literal owner object and node
+    /// object below, and a store opened over a bucket that already holds
+    /// exactly those objects reads and deletes the node. A change here
+    /// strands every bucket written before it.
+    #[test]
+    fn v1_layout_fixture() {
+        const OWNER: &str = crate::blob_fixtures::OWNER;
+        const PREFIX: &str = crate::blob_fixtures::PREFIX;
+        let (key, bytes) = crate::blob_fixtures::node();
+        let owner_name = format!("bucket/{PREFIX}.jazz-owner");
+        let node_name = format!("bucket/{PREFIX}{}", crate::blob_fixtures::NODE_NAME);
+
+        let bucket = mock::MockS3::start();
+        let store = S3ChunkStore::new(bucket.options(PREFIX), OWNER.to_owned()).unwrap();
+        block(store.put(&key, &bytes)).unwrap();
+        assert_eq!(
+            *bucket.state.objects.lock().unwrap(),
+            std::collections::BTreeMap::from([
+                (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+                (node_name.clone(), bytes.clone()),
+            ])
+        );
+
+        let seeded = mock::MockS3::start();
+        seeded.state.objects.lock().unwrap().extend([
+            (owner_name.clone(), format!("{OWNER}\n").into_bytes()),
+            (node_name, bytes.clone()),
+        ]);
+        let store = S3ChunkStore::new(seeded.options(PREFIX), OWNER.to_owned()).unwrap();
+        assert_eq!(block(store.get(&key)).unwrap().as_deref(), Some(&bytes[..]));
+        block(store.delete(&key)).unwrap();
+        assert_eq!(
+            seeded
+                .state
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![&owner_name]
+        );
     }
 
     /// A bucket in another region than the store was given (on Vercel,
@@ -3072,7 +3061,7 @@ pub(crate) mod mock {
         let path = request.uri().path().to_owned();
         let throttled = state
             .fail_next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
         if throttled {
             return (StatusCode::SERVICE_UNAVAILABLE, Vec::new());

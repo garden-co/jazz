@@ -230,6 +230,7 @@ fn waits_for_chunks(op: &ThinOp) -> bool {
             | ThinOp::Delete { .. }
             | ThinOp::Restore { .. }
             | ThinOp::UpdateLargeValues { .. }
+            | ThinOp::UpdateLargeValuesWithOptions { .. }
     )
 }
 
@@ -300,7 +301,7 @@ fn hex_node(hex: &str) -> Option<[u8; 16]> {
     }
     let digit = |d: u8| (d as char).to_digit(16).map(|v| v as u8);
     let mut node = [0u8; 16];
-    for (byte, pair) in node.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in node.iter_mut().zip(digits.as_chunks::<2>().0) {
         *byte = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(node)
@@ -549,10 +550,7 @@ impl Owner {
             .map(|(session, _)| *session)
             .collect();
         for session in waiting {
-            loop {
-                let Some(thin) = self.thin.get_mut(&session) else {
-                    break;
-                };
+            while let Some(thin) = self.thin.get_mut(&session) {
                 let Some(Parked {
                     request, _ingress, ..
                 }) = thin.parked.pop_front()
@@ -1161,6 +1159,39 @@ fn serve_thin_op(
                 updated_at_ms: *updated_at_ms,
                 ..UpdateOptions::default()
             };
+            match transaction {
+                Some(transaction) => {
+                    let (open, state) = session_transaction(thin, transaction)?;
+                    staged(
+                        state,
+                        row,
+                        noted(block_on(db.tx_ref(open).update_with_large_value_mutations(
+                            table, row, patch, mutations, options,
+                        ))),
+                    )
+                }
+                None => written(noted(block_on(db.update_with_large_value_mutations(
+                    table, row, patch, mutations, options,
+                )))),
+            }
+        }
+        ThinOp::UpdateLargeValuesWithOptions {
+            table,
+            row,
+            patch,
+            mutations,
+            options,
+            transaction,
+        } => {
+            let row = RowUuid::from_bytes(*row);
+            let patch = decode_cells(patch).map_err(host_error)?;
+            let mutations: Vec<LargeValueUpdate> =
+                serde_json::from_slice(mutations).map_err(|error| {
+                    argument(format!("invalid partial-value update descriptor: {error}"))
+                })?;
+            let json = options_json(options)?;
+            let mut options = update_options(&json).map_err(host_error)?;
+            as_session(&mut options.identity, identity)?;
             match transaction {
                 Some(transaction) => {
                     let (open, state) = session_transaction(thin, transaction)?;

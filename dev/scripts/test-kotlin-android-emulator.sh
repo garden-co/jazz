@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Kotlin Android emulator smoke test: dev/kotlin-android-smoke, a minified
-# app of the built jazz-kotlin-android AAR, installed on an x86-64 emulator,
+# app of the built jazz-kotlin-android AAR (jazz-kotlin's Android target), installed on an x86-64 emulator,
 # opens, writes, reads and syncs against a Jazz server and
 # jazz-app-test-relay on this machine (adb reverse), offline after a process
 # kill, and again once the server is back, then checks one app per store
@@ -129,13 +129,13 @@ else
   [ -n "$version" ] || fail "no version in packages/jazz-tools/package.json"
   # The POM and module as publishing writes them, without its signing.
   KOTLIN_ANDROID_ABIS=x86_64 \
-    KOTLIN_ANDROID_TASKS="generatePomFileForMavenPublication generateMetadataFileForMavenPublication" \
+    KOTLIN_ANDROID_TASKS="generatePomFileForAndroidReleasePublication generateMetadataFileForAndroidReleasePublication" \
     bash dev/scripts/test-kotlin-android.sh
-  built=packages/jazz-kotlin-android/build
+  built=packages/jazz-kotlin/build
   mkdir -p "$published/$artifact/$version"
-  cp "$built/outputs/aar/$artifact-release.aar" "$published/$artifact/$version/$artifact-$version.aar"
-  cp "$built/publications/maven/pom-default.xml" "$published/$artifact/$version/$artifact-$version.pom"
-  cp "$built/publications/maven/module.json" "$published/$artifact/$version/$artifact-$version.module"
+  cp "$built/outputs/aar/jazz-kotlin-release.aar" "$published/$artifact/$version/$artifact-$version.aar"
+  cp "$built/publications/androidRelease/pom-default.xml" "$published/$artifact/$version/$artifact-$version.pom"
+  cp "$built/publications/androidRelease/module.json" "$published/$artifact/$version/$artifact-$version.module"
 fi
 echo "testing $artifact $version: $(sha256sum "$published/$artifact/$version/$artifact-$version.aar")"
 mark "AAR ready"
@@ -207,6 +207,7 @@ declare -A phase_rules=(
   [memory]="android.memory"
   [write]="persist.reopen.bearer persist.reopen.device"
   [offline]="offline.device-open offline.bearer-open"
+  [text-merge]="text-merge.corpus"
   [restart]="persist.killed-process sync.offline-write store.second-open store.reopen store.second-open.process store.killed-holder store.reopen-after-failed-open store.delete-reopen"
 )
 # A bearer user's open waits for the backend's sign-in (2.0.0-beta.0 and
@@ -214,7 +215,7 @@ declare -A phase_rules=(
 observe_only=" offline.bearer-open "
 results=()
 # Every phase runs, so one failure doesn't hide the next.
-for phase in memory write offline restart; do
+for phase in memory write offline restart text-merge; do
   # SIGKILLs the last phase's process, which `write` leaves with its apps open.
   timeout 30 "$adb" shell am force-stop "$package"
   timeout 30 "$adb" logcat -c

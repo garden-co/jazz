@@ -349,7 +349,7 @@ async fn an_unknown_deployment_field_names_its_location_and_allowed_fields() {
                 && error.contains(key)
                 && error.contains("expected")
                 && error.contains(if column { "sealedType" } else { "equality" })
-                && !error.contains("docs/e2ee/encrypting-existing-data"),
+                && !error.contains("docs/e2ee/limits#queries-and-schema"),
             "{key}: {refusal}"
         );
     }
@@ -730,7 +730,7 @@ async fn only_encrypted_declarations_refuse_unknown_scalar_type_fields() {
                 && error.contains("title")
                 && error.contains("element")
                 && error.contains("expected `type`")
-                && !error.contains("docs/e2ee/encrypting-existing-data"),
+                && !error.contains("docs/e2ee/limits#queries-and-schema"),
             "{response}"
         );
     }
@@ -2196,6 +2196,7 @@ fn encrypted_app() -> (
                         default: Some(jazz::tools::public_schema::Value::Text(String::new())),
                     },
                     sealed_type: None,
+                    merge: None,
                 },
             )]),
             equality: Vec::new(),
@@ -2295,7 +2296,7 @@ async fn an_encrypted_schema_is_not_deployed_to_a_runtime_without_the_registry()
     *server.state.core_server_shell.write().unwrap() = Some(
         ServerRuntimeHandle::start_with_storage(
             jazz::schema::JazzSchema::new(&schema).unwrap(),
-            StorageConfig::InMemory,
+            StorageConfig::in_memory(),
         )
         .unwrap(),
     );
@@ -2450,6 +2451,50 @@ async fn an_encrypting_app_admits_a_device_account_founder_of_its_own_audience_o
     admit_local_founder(&server.state, &guest(4), &stating(&app_id().to_string()))
         .await
         .expect("the app's own id, stated");
+
+    // A browser: its proof is for the endpoint, and its backend states it
+    // founds under the app's id. Founded there, as a Node client is.
+    let founding_under = |audience: &str, founding: &str| {
+        let mut headers = stating(audience);
+        headers.insert(
+            crate::middleware::auth::DEVICE_ACCOUNT_FOUNDING_HEADER,
+            founding.parse().unwrap(),
+        );
+        headers
+    };
+    admit_local_founder(
+        &server.state,
+        &guest(5),
+        &founding_under(other, &app_id().to_string()),
+    )
+    .await
+    .expect("an endpoint proof founded under the app's id");
+    let assigned = server
+        .state
+        .accounts
+        .as_ref()
+        .unwrap()
+        .login(guest(5))
+        .await
+        .unwrap()
+        .account;
+    assert_eq!(
+        assigned,
+        jazz::account_registry::device_account_id(*app_id().uuid(), &guest(5).subject),
+        "the account id derives from the app id, not the endpoint"
+    );
+    admit_local_founder(
+        &server.state,
+        &guest(6),
+        &founding_under(other, "https://other.example/jazz"),
+    )
+    .await
+    .expect_err("a founding that names another app");
+    let mut unvouched = founding_under(other, &app_id().to_string());
+    unvouched.insert("X-Jazz-Backend-Secret", "wrong".parse().unwrap());
+    admit_local_founder(&server.state, &guest(7), &unvouched)
+        .await
+        .expect_err("a founding the backend didn't state");
 }
 
 /// A running server keeps its first schema while deployments admit later

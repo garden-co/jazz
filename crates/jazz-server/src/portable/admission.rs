@@ -54,6 +54,13 @@ pub enum ServerLinkAdmission {
     },
 }
 
+/// What a core tells its app's backend it supports (`GET
+/// /apps/<id>/backend/features`, on the backend's credential): the same on
+/// every host, so a Durable Object core answers what a native one does.
+pub fn backend_features() -> serde_json::Value {
+    serde_json::json!({ "localFirstFounding": true })
+}
+
 /// The JSON a peer sends first on a new socket, before any wire frame:
 /// who it says it is and the credentials it presents.
 #[derive(serde::Deserialize)]
@@ -75,6 +82,14 @@ pub struct WebSocketPrelude {
     /// [`crate::middleware::auth::DEVICE_ACCOUNT_AUDIENCE_HEADER`]).
     #[serde(default)]
     pub local_first_audience: Option<String>,
+    /// The app id a trusted backend states the client's device account was
+    /// founded under, when its proof is signed for `local_first_audience`
+    /// instead (a browser): honoured only with that backend's secret, and
+    /// only when it names this app (see
+    /// [`crate::portable::guest::guest_founding`]). The client's own copy in
+    /// `auth` is never read.
+    #[serde(default)]
+    pub local_first_founding: Option<String>,
     /// The published permissions bundle (hex id) the backend that opened
     /// this socket serves with; honoured only on that backend's word (its
     /// credential on the upgrade, or its secret here), as a client could
@@ -183,9 +198,10 @@ pub struct UpgradeCredential<'a> {
 }
 
 /// Admits a relayed guest by its own proof: given the proof, the peer it
-/// must be and the audience the backend stated, the session to serve it as.
-pub type GuestVerifier<'a> =
-    dyn FnMut(&str, AuthorSubject, Option<&str>) -> Result<jazz::tools::Session, String> + 'a;
+/// must be, the audience the backend stated and the app id it states the
+/// guest's account was founded under, the session to serve it as.
+pub type GuestVerifier<'a> = dyn FnMut(&str, AuthorSubject, Option<&str>, Option<&str>) -> Result<jazz::tools::Session, String>
+    + 'a;
 
 /// Why [`admit_by_core_secret`] refused a connection: its message, and the
 /// [`WireErrorReason`] a client that reads one is told, when it is known.
@@ -296,6 +312,7 @@ pub fn admit_by_core_secret(
                     token,
                     peer_identity,
                     prelude.local_first_audience.as_deref(),
+                    prelude.local_first_founding.as_deref(),
                 )?;
                 return Ok(WebSocketAdmission {
                     identity: peer_identity,
@@ -362,6 +379,7 @@ pub fn admit_by_core_secret(
             token,
             peer_identity,
             prelude.local_first_audience.as_deref(),
+            prelude.local_first_founding.as_deref(),
         )
         .map_err(|message| CoreSecretRefusal::because(message, WireErrorReason::Invalid))?;
         return Ok(WebSocketAdmission {
@@ -443,7 +461,7 @@ mod core_secret_tests {
         prelude: &WebSocketPrelude,
         upgrade: Option<UpgradeCredential<'_>>,
     ) -> Result<WebSocketAdmission, CoreSecretRefusal> {
-        admit_by_core_secret(prelude, upgrade, SECRET, NOW, &mut |token, _, _| {
+        admit_by_core_secret(prelude, upgrade, SECRET, NOW, &mut |token, _, _, _| {
             Err(format!("no guest verifier in this test (proof `{token}`)"))
         })
     }
@@ -651,10 +669,11 @@ mod core_secret_tests {
             }),
             SECRET,
             NOW,
-            &mut |token, peer, audience| {
+            &mut |token, peer, audience, founding| {
                 assert_eq!(token, "a.b.c");
                 assert_eq!(peer, alice());
                 assert_eq!(audience, None);
+                assert_eq!(founding, None);
                 Ok(guest_session.clone())
             },
         )
@@ -671,8 +690,9 @@ mod core_secret_tests {
     fn a_guest_relayed_on_backend_access_is_verified_for_the_vouched_audience() {
         let relayed: WebSocketPrelude = serde_json::from_value(serde_json::json!({
             "peer_identity": alice().canonical(),
-            "auth": { "jwt_token": "a.b.c" },
+            "auth": { "jwt_token": "a.b.c", "local_first_founding": "client-copy" },
             "local_first_audience": "https://app.example/jazz",
+            "local_first_founding": "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10",
         }))
         .unwrap();
         let guest_session: jazz::tools::Session = serde_json::from_value(serde_json::json!({
@@ -685,18 +705,26 @@ mod core_secret_tests {
             upgrade(SECRET, "backend"),
             SECRET,
             NOW,
-            &mut |token, peer, audience| {
-                asked = Some((token.to_owned(), peer, audience.map(str::to_owned)));
+            &mut |token, peer, audience, founding| {
+                asked = Some((
+                    token.to_owned(),
+                    peer,
+                    audience.map(str::to_owned),
+                    founding.map(str::to_owned),
+                ));
                 Ok(guest_session.clone())
             },
         )
         .unwrap();
+        // The verifier is told the founding the backend stated at the top
+        // level, never the client's own copy in `auth`.
         assert_eq!(
             asked,
             Some((
                 "a.b.c".to_owned(),
                 alice(),
-                Some("https://app.example/jazz".to_owned())
+                Some("https://app.example/jazz".to_owned()),
+                Some("6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10".to_owned())
             ))
         );
         assert_eq!(admitted.trust, CommitUnitTrust::Session);
@@ -718,7 +746,7 @@ mod core_secret_tests {
         let wrong = SECRET.replace('s', "x");
         for upgrade in [None, upgrade(&wrong, "backend"), upgrade(&wrong, "admin")] {
             let mut asked = false;
-            let refused = admit_by_core_secret(&guest, upgrade, SECRET, NOW, &mut |_, _, _| {
+            let refused = admit_by_core_secret(&guest, upgrade, SECRET, NOW, &mut |_, _, _, _| {
                 asked = true;
                 Err("asked".to_owned())
             });
@@ -733,10 +761,11 @@ mod core_secret_tests {
             access: None,
         });
         let mut asked = false;
-        let refused = admit_by_core_secret(&guest, without_access, SECRET, NOW, &mut |_, _, _| {
-            asked = true;
-            Err("asked".to_owned())
-        });
+        let refused =
+            admit_by_core_secret(&guest, without_access, SECRET, NOW, &mut |_, _, _, _| {
+                asked = true;
+                Err("asked".to_owned())
+            });
         assert!(refused.is_err() && !asked);
     }
 }

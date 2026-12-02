@@ -40,6 +40,26 @@ pub struct SpaceWatch {
 }
 
 impl SpaceWatch {
+    /// The deliveries to this account the watch opened with, once a sync
+    /// read the opening; `None` until then. They are not changes, so the
+    /// session's background pass lists their spaces: in a browser tab the
+    /// opening comes from the worker after the pass would otherwise have
+    /// listed an empty store, and it may hold deliveries made while the
+    /// app was closed.
+    pub(crate) fn delivery_opening(&self) -> Option<&[jazz::db::CurrentRow]> {
+        self.own
+            .iter()
+            .find(|(table, _)| *table == rows::SPACE_DELIVERIES)
+            .map_or(Some(&[][..]), |(_, rows)| rows.opening())
+    }
+
+    /// The background pass listed the deliveries' opening: drop it.
+    pub(crate) fn forget_delivery_opening(&mut self) {
+        for (_, rows) in &mut self.own {
+            rows.forget_opening();
+        }
+    }
+
     pub(super) fn covers_delivery(&self, space: &SpaceAddress) -> bool {
         self.interest.contains(space) && !self.unserved.contains(space)
     }
@@ -321,6 +341,14 @@ impl E2eeClient {
     /// the deliveries addressed to it. Spaces join as
     /// [`E2eeClient::sync_spaces`] finds them.
     pub async fn watch_spaces(&self, db: &Db) -> Result<SpaceWatch, ClientError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.fail_watch_opens > 0 {
+                watch.fail_watch_opens -= 1;
+                return Err(crate::StoreError::Failed("watch failed for the test".into()).into());
+            }
+        }
         let account = account_id_cell(&self.shared.account_id)?;
         let mut own = Vec::new();
         for (table, column) in [
@@ -328,12 +356,21 @@ impl E2eeClient {
             (rows::SPACE_DELIVERIES, "recipientAccountId"),
         ] {
             let query = Query::from(table).filter(eq(col(column), lit(account.clone())));
+            // The rows already stored when the app opens are not changes:
+            // only what arrives or changes after the opening triggers work.
+            // The deliveries' opening is kept for the session's background
+            // pass, which acquires what it brings (see
+            // [`SpaceWatch::delivery_opening`]).
+            let stream = db
+                .subscribe(&db.prepare_query(&query)?, Default::default())
+                .await?;
             own.push((
                 table,
-                WatchedRows::new(
-                    db.subscribe(&db.prepare_query(&query)?, Default::default())
-                        .await?,
-                ),
+                if table == rows::SPACE_DELIVERIES {
+                    WatchedRows::from_baseline_keeping_opening(stream)
+                } else {
+                    WatchedRows::from_baseline(stream)
+                },
             ));
         }
         Ok(SpaceWatch {
@@ -443,6 +480,32 @@ impl E2eeClient {
         Ok(served)
     }
 
+    /// `spaces` in the order they are served: first those a read waits
+    /// for (a report waiting for a key or a root, or a read that left rows
+    /// out and is not settled yet), then those an open subscription uses,
+    /// then the rest; by address within each.
+    fn by_priority(&self, spaces: BTreeSet<SpaceAddress>, watch: &SpaceWatch) -> Vec<SpaceAddress> {
+        let mut waited = self.shared.published.borrow().pending_spaces();
+        waited.extend(
+            self.shared
+                .missing
+                .borrow()
+                .iter()
+                .map(|missing| missing.space.clone()),
+        );
+        let mut ordered: Vec<SpaceAddress> = spaces.into_iter().collect();
+        ordered.sort_by_key(|space| {
+            if waited.contains(space) {
+                0
+            } else if watch.uses.contains_key(space) {
+                1
+            } else {
+                2
+            }
+        });
+        ordered
+    }
+
     /// Acquires the keys of every space of interest (see
     /// [`E2eeClient::watch_spaces`]) when something the device watches
     /// changed, or a space joined the watch: a delivery or a new version
@@ -458,12 +521,14 @@ impl E2eeClient {
     ) -> Result<Vec<(DbSpaceAddress, Result<SpaceKeyState, ClientError>)>, ClientError> {
         // A new round of `delivery-failed` reports starts here, before
         // anything that can fail: a sync that stops early must not leave
-        // the last round's spaces muted in this round's sweep.
-        self.shared
-            .member_watch
-            .borrow_mut()
-            .delivery_failures_told
-            .clear();
+        // the last round's spaces muted in this round's sweep. The background
+        // pass's round spans its turns.
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if !watch.failure_round_held {
+                watch.delivery_failures_told.clear();
+            }
+        }
         self.ensure_open()?;
         let mut interest = self.shared.published.borrow().pending_spaces();
         interest.extend(watch.uses.keys().cloned());
@@ -475,12 +540,29 @@ impl E2eeClient {
         // Member rows this client wrote that have committed: their spaces
         // are served now, in use or not (protocol §3.4).
         let committed = self.committed_member_changes(db).await?;
+        // Each stays due until a pass over it succeeds with its root
+        // accepted: one that runs before the authority accepted the root
+        // (a member added in the space's creation) or that fails is tried
+        // again with a backoff, with no other trigger (protocol §3.4).
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            for space in &committed {
+                watch
+                    .member_passes
+                    .insert(space.clone(), Default::default());
+            }
+        }
+        // The spaces this sync owes such a pass: those just changed (also
+        // offline, where the pass fails and waits) and those due again.
+        let mut member_passes = self.due_member_passes();
+        member_passes.extend(committed.iter().cloned());
         // Member rows this client deleted: their spaces' passes run now, so
         // a removal marks its space for rotation (protocol §3.5).
         self.serve_removals(db).await?;
         self.shared.notice_member_changes();
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
+        served.extend(member_passes.iter().cloned());
         for (table, stream) in &mut watch.own {
             let (changed, _) = stream.changes(row_space);
             if *table == rows::SPACE_DELIVERIES {
@@ -515,7 +597,7 @@ impl E2eeClient {
             pending_deliveries.difference(&served).cloned().collect();
         served.extend(pending_deliveries.iter().cloned());
         let mut results = Vec::new();
-        for space in served {
+        for space in self.by_priority(served, watch) {
             // Interest may include malformed coordinates registered by a
             // caller. Report that space's error and continue with the rest.
             let validated = self.ensure_open().and_then(|()| {
@@ -570,11 +652,29 @@ impl E2eeClient {
             }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
-            if pass
-                && let Err(error) = self.deliver_pass(db, &space).await
-                && state.is_ok()
-            {
-                state = Err(error);
+            let mut passed = false;
+            if pass {
+                match self.deliver_pass_served(db, &space).await {
+                    Ok((_, served)) => passed = served,
+                    Err(error) => {
+                        if state.is_ok() {
+                            state = Err(error);
+                        }
+                    }
+                }
+            }
+            // A space whose members this client changed is done once a pass
+            // served it, or when this device holds no key to deliver.
+            if member_passes.contains(&space) {
+                if passed || (state.is_ok() && !needs_pass) {
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .member_passes
+                        .remove(&space);
+                } else {
+                    self.member_pass_failed(&space);
+                }
             }
             if (pass || pending_deliveries.contains(&space))
                 && let Err(error) = &state

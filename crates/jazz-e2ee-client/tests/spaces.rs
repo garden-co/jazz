@@ -463,6 +463,11 @@ fn a_rotation_retry_reads_only_the_accounts_its_batch_uses() {
         server_member(&server, &alice, space, &member.id());
     }
     pump(&server, &alice.db);
+    // The pass Alice owes for adding herself in the setup is served first,
+    // so that only the rotation's rest is owed below.
+    let mut setup = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+    alice.sync_spaces(&server, &mut setup).unwrap();
+    drop(setup);
 
     let address = space_address(&alice, space);
     assert_eq!(alice.rotate(&server, &address).unwrap(), 100);
@@ -503,23 +508,27 @@ fn a_rotation_retry_reads_only_the_accounts_its_batch_uses() {
 
 /// Alice rotates for 101 other members, and every acquisition that must
 /// precede the rest of her rotation fails. Each failure counts as a failed
-/// attempt: the rest is tried again 2 s later, then 4, 8, 16 and 32 s, each
-/// time when its retry comes due and with nothing else syncing in, and
-/// the sixth failure in a row leaves it to the pass of any holder. The
-/// test hooks read the pending rest and the runtime's next wake, which no
-/// public API shows; the failure is injected, as no real server fails a
-/// read on cue.
+/// attempt, and the app is told `delivery-failed` each time: the rest is
+/// tried again 2 s later, then 4, 8, 16 and 32 s, each time when its retry
+/// comes due and with nothing else syncing in, and the sixth failure in a
+/// row leaves it to the pass of any holder. A restart then delivers the
+/// rest: the startup sweep rebuilds it from the server's rows, not from the
+/// list the give-up dropped. The test hooks read the pending rest and the
+/// runtime's next wake, which no public API shows; the failure is injected,
+/// as no real server fails a read on cue.
 ///
 /// ```text
-/// t=0    acquire fails (1) ── retry in 2 s
-/// t=2    acquire fails (2) ── retry in 4 s
+/// t=0    acquire fails (1) ── delivery-failed, retry in 2 s
+/// t=2    acquire fails (2) ── delivery-failed, retry in 4 s
 /// ...
-/// t=62   acquire fails (6) ── given up: nothing pending, no retry
+/// t=62   acquire fails (6) ── delivery-failed, given up: nothing pending
+/// alice restarts ──startup sweep: 1 delivery──► authority
 /// ```
 #[test]
 fn a_rotation_whose_acquisition_keeps_failing_retries_then_gives_up() {
     let server = secure_authority_with(&EncryptionSettings::default(), None);
-    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    let store = MemoryStore::new();
+    let alice = device(&server, account(0xa1), store.clone(), 0xa1);
     alice.activate(&server);
     let space = new_project(&server, &alice, "plans");
     write_note(&server, &alice, space, SECRET).unwrap();
@@ -537,6 +546,35 @@ fn a_rotation_whose_acquisition_keeps_failing_retries_then_gives_up() {
         alice.client.pending_rotation_for_test(&address).unwrap(),
         Some((0, None))
     );
+    let epoch = all(&server, Query::from("__e2ee_space_successors"))
+        .unwrap()
+        .remove(0)
+        .cell("epochId")
+        .unwrap();
+    let alice_id = alice.id();
+    let sent_by_alice = || {
+        all(
+            &server,
+            Query::from("__e2ee_space_deliveries")
+                .filter(eq(col("keyEpochId"), lit(epoch.clone())))
+                .filter(eq(
+                    col("senderAccountId"),
+                    lit(Value::Uuid(uuid::Uuid::parse_str(&alice_id).unwrap())),
+                )),
+        )
+        .unwrap()
+        .len()
+    };
+    let rotated = sent_by_alice();
+    let seen = reports_of(&alice);
+    let delivery_failures = || {
+        seen.borrow()
+            .iter()
+            .filter(|report| {
+                matches!(report, Report::DeliveryFailed { space, .. } if *space == address)
+            })
+            .count()
+    };
     let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
     alice.client.advance_settle_clock(std::time::Duration::ZERO);
     alice.client.fail_acquisitions_for_test(6);
@@ -548,6 +586,7 @@ fn a_rotation_whose_acquisition_keeps_failing_retries_then_gives_up() {
         matches!(synced.as_slice(), [(at, Err(_))] if *at == address),
         "{synced:?}"
     );
+    assert_eq!(delivery_failures(), 1, "delivery-failed after failure 1");
     for (failures, wait) in [(1, 2), (2, 4), (3, 8), (4, 16), (5, 32)] {
         let wait = std::time::Duration::from_secs(wait);
         assert_eq!(
@@ -567,6 +606,13 @@ fn a_rotation_whose_acquisition_keeps_failing_retries_then_gives_up() {
             "attempt {}: {synced:?}",
             failures + 1
         );
+        // Every failure is told, the sixth that gives up included.
+        assert_eq!(
+            delivery_failures(),
+            usize::try_from(failures).unwrap() + 1,
+            "delivery-failed after failure {}",
+            failures + 1
+        );
     }
     // The sixth failure gave up: nothing pending, and no retry to wake for.
     assert_eq!(
@@ -578,6 +624,21 @@ fn a_rotation_whose_acquisition_keeps_failing_retries_then_gives_up() {
         .client
         .advance_settle_clock(std::time::Duration::from_secs(64));
     assert!(alice.sync_spaces(&server, &mut watch).unwrap().is_empty());
+    assert_eq!(delivery_failures(), 6);
+    assert_eq!(
+        sent_by_alice(),
+        rotated,
+        "nothing delivered before the restart"
+    );
+
+    // A restart resumes the rest from the server's rows.
+    drop(watch);
+    drop(alice);
+    let alice = device(&server, account(0xa1), store, 0xa2);
+    alice.activate(&server);
+    let db = Rc::new(alice.db);
+    start_runtime(&server, alice.client, &db);
+    assert_eq!(sent_by_alice(), rotated + 1, "the member left got the rest");
 }
 
 /// Mallory, a member who holds the space's key, gets the new version in
@@ -3245,6 +3306,36 @@ fn observed_removal(server: &Db) -> (Device, uuid::Uuid) {
     (alice, space)
 }
 
+/// Regression for main's session-narrowed sync support (jazz#6356): a
+/// replica keeps every member row of a space it delivers keys for, not
+/// only its reader's own, so alice sees bob's removal by another device and
+/// marks the space for rotation. Narrowed to her own member row, she would
+/// never hear of it, and bob would keep reading new writes.
+///
+/// ```text
+/// alice ──delivers to──► bob
+/// another device ──removes bob──► server ──bob's row deleted──► alice
+/// alice: needs_rotation ✓
+/// ```
+#[test]
+fn a_member_removed_elsewhere_marks_the_space_for_rotation() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let at = space_address(&alice, space);
+        assert!(!alice.client.needs_rotation(&at).unwrap());
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        assert!(
+            alice.client.needs_rotation(&at).unwrap(),
+            "alice learned of bob's removal and marks the space for rotation"
+        );
+    });
+}
+
 /// Read the ciphertext header at the authority to distinguish the old key
 /// from the successor even though Alice can decrypt both.
 fn note_epoch(server: &Db, note: &jazz::db::WriteHandle) -> Value {
@@ -3752,6 +3843,208 @@ fn a_member_this_client_adds_to_a_space_not_in_use_is_served() {
         add_member(&server, &alice, space, &carol.id());
         alice.sync_spaces(&server, &mut watch).unwrap();
         assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+    });
+}
+
+/// A member row of `space` for `account`, inserted by `by` locally, not
+/// pumped to the authority.
+fn local_member(by: &Device, space: uuid::Uuid, account: &str) {
+    let scope = jazz::db::block_on(by.db.table_identity("projects"))
+        .unwrap()
+        .unwrap()
+        .0;
+    let cells = BTreeMap::from([
+        ("scopeId".to_owned(), Value::Uuid(scope)),
+        ("identifier".to_owned(), Value::Uuid(space)),
+        (
+            "accountId".to_owned(),
+            Value::Uuid(uuid::Uuid::parse_str(account).unwrap()),
+        ),
+    ]);
+    block_on(by.db.insert(MEMBERS, cells, Default::default())).unwrap();
+}
+
+/// Contract: a member this client adds in the transaction that creates the
+/// space is served even though the pass that follows the change runs
+/// before the authority accepted the space's root: the space stays due,
+/// and the pass is tried again 2 s later with no other trigger, which
+/// delivers (protocol §3.4). The runtime is woken for it.
+///
+/// ```text
+/// alice: project + members alice, carol ──sync──► pass, no root yet: due in 2 s
+/// alice: first write, root accepted
+///   +1 s ──sync──► not yet       +1 s ──sync──► delivery written to carol
+/// ```
+#[test]
+fn a_member_added_with_the_space_is_served_after_the_root_is_accepted() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        // The project and both member rows, before any root exists.
+        let space = project(&alice.db, "plans");
+        local_member(&alice, space, &alice.id());
+        local_member(&alice, space, &carol.id());
+        let address = space_address(&alice, space);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait))),
+            "a pass before the root is accepted leaves the space due"
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), Some(wait));
+
+        // The first write stages the root; the authority accepts it.
+        pump(&server, &alice.db);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let second = std::time::Duration::from_secs(1);
+        alice.client.advance_settle_clock(wait - second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            0,
+            "retried before its wait"
+        );
+        alice.client.advance_settle_clock(second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
+/// Contract: when the pass that follows this client's change of a space's
+/// members fails, the space stays due and the pass is tried again 2 s
+/// later with no other trigger, which delivers; the failure is told
+/// `delivery-failed` (protocol §3.4).
+///
+/// ```text
+/// alice: adds carol ──sync──► pass fails: due in 2 s, delivery-failed
+///   +1 s ──sync──► not yet       +1 s ──sync──► delivery written to carol
+/// ```
+#[test]
+fn a_failed_pass_after_a_member_change_is_tried_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        let seen = reports_of(&alice);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        alice.client.fail_passes_for_test(1);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((1, Some(wait)))
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), Some(wait));
+        assert_eq!(
+            seen.borrow()
+                .iter()
+                .filter(|report| matches!(
+                    report,
+                    Report::DeliveryFailed { space, .. } if *space == address
+                ))
+                .count(),
+            1
+        );
+
+        let second = std::time::Duration::from_secs(1);
+        alice.client.advance_settle_clock(wait - second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            0,
+            "retried before its wait"
+        );
+        alice.client.advance_settle_clock(second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
+        assert_eq!(alice.client.next_member_pass_retry_for_test(), None);
+    });
+}
+
+/// Contract: the pass that follows this client's change of a space's
+/// members, run offline, fails without counting as a failure in a row: back
+/// online, it is tried again after 2 s, as after a first failure, and
+/// delivers (protocol §3.4).
+///
+/// ```text
+/// alice, offline: adds carol ──sync──► pass fails offline: due in 2 s, 0 failures
+/// alice, online: +1 s ──sync──► not yet       +1 s ──sync──► delivery written to carol
+/// ```
+#[test]
+fn a_member_change_pass_run_offline_is_tried_again_online() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let address = space_address(&alice, space);
+        alice.client.advance_settle_clock(std::time::Duration::ZERO);
+
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        alice.client.set_online(false);
+        add_member(&server, &alice, space, &carol.id());
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+        let wait = std::time::Duration::from_secs(2);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            Some((0, Some(wait))),
+            "an offline pass is not counted, and waits as a first failure"
+        );
+
+        alice.client.set_online(true);
+        let second = std::time::Duration::from_secs(1);
+        alice.client.advance_settle_clock(wait - second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(
+            count(&server, "__e2ee_space_deliveries"),
+            0,
+            "retried before its wait"
+        );
+        alice.client.advance_settle_clock(second);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), 1);
+        assert_eq!(
+            alice.client.pending_member_pass_for_test(&address).unwrap(),
+            None
+        );
     });
 }
 
@@ -5808,5 +6101,257 @@ fn concurrent_reads_do_not_disturb_a_repair() {
         pump(&server, &alice.db);
         pump(&server, &bob.db);
         assert_eq!(read_notes(&server, &bob, space).unwrap().len(), 2);
+    });
+}
+
+/// Contract: a first read of a space whose key the runtime then obtains
+/// files no missing-key report: nothing is told while the key is fetched.
+///
+/// ```text
+/// alice ──space, note, delivery to bob
+/// bob   ──reads: rows left out ──► settle acquires ──► read again: the note,
+///          no missing-key report
+/// ```
+#[test]
+fn a_first_read_of_a_space_whose_key_arrives_reports_no_missing_key() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.deliver_keys(&alice.db)).unwrap();
+        pump(&server, &alice.db);
+
+        let heard = observe_reports(&bob.client);
+        bob.follow_notes(&server);
+        bob.client.take_reports();
+        assert_eq!(read_notes(&server, &bob, space).unwrap().len(), 1);
+        assert!(!missing_key_of(&bob.client.take_reports(), &bob, space));
+        assert!(!missing_key_of(&heard.borrow(), &bob, space));
+    });
+}
+
+/// Contract: a space whose key cannot be obtained (no delivery to bob) is
+/// reported missing once its fetch has finished without the key, and once
+/// only across reads.
+#[test]
+fn a_space_whose_key_cannot_be_obtained_reports_missing_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+
+        let heard = observe_reports(&bob.client);
+        bob.follow_notes(&server);
+        for _ in 0..2 {
+            assert!(read_notes(&server, &bob, space).unwrap().is_empty());
+        }
+        let address = space_address(&bob, space);
+        let told = heard
+            .borrow()
+            .iter()
+            .filter(
+                |report| matches!(report, Report::MissingKey { space, .. } if *space == address),
+            )
+            .count();
+        assert_eq!(told, 1, "the listeners hear it once");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// One app's clients share one E2EE domain. A browser builds its encryption
+// runtime with the app id its backend tells it, as Node and native clients
+// do; it once used its endpoint URL (`AppId::from_text(endpoint)`), a domain
+// no other client of the app shares, and nothing it encrypted reached them,
+// nor theirs it, with no error on either side.
+// ---------------------------------------------------------------------------
+
+const BROWSER_ENDPOINT: &str = "https://app.example.com/jazz";
+
+/// A device on `app`'s E2EE domain. A device account (`secret`) is founded in
+/// `app`'s namespace, as its client founds it.
+fn domain_device(
+    server: &Db,
+    app: jazz::app_id::AppId,
+    who: Option<AuthorSubject>,
+    secret_seed: Option<u8>,
+    node: u8,
+) -> Device {
+    use jazz_e2ee::protocol::derive::RecoverySecret;
+    use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
+    let settings = EncryptionSettings::default();
+    let secret = secret_seed.map(|seed| RecoverySecret::from_bytes([seed; 32]));
+    let who = match (&secret, who) {
+        (Some(secret), _) => {
+            let subject = DeviceAccountIdentity::from_secret(secret)
+                .unwrap()
+                .subject();
+            AuthorSubject::reserved(jazz::identity::DEVICE_ACCOUNT_ISSUER, &subject)
+                .unwrap()
+                .with_account(jazz::account_registry::device_account_id(
+                    *app.as_object_id().uuid(),
+                    &subject,
+                ))
+        }
+        (None, Some(who)) => who,
+        (None, None) => unreachable!(),
+    };
+    let mut declarations = declarations_with(settings.clone());
+    declarations.app_id = app;
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(MemoryStore::new()),
+        declarations,
+        account_id: account_id(who),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(jazz_e2ee::OsRandom),
+        device_account: secret.as_ref(),
+    }))
+    .unwrap();
+    let (db, link, _) = recorded_session(&client, server, who, &settings, node, None);
+    Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    }
+}
+
+/// What a reader got of a note a writer encrypted in a space it made and
+/// added both to: the keys the writer's delivery pass delivered to the
+/// space, the reader's key state, and whether it read the plaintext.
+#[derive(Debug)]
+struct CrossRead {
+    delivered: Result<usize, ClientError>,
+    acquired: Result<SpaceKeyState, ClientError>,
+    readable: bool,
+}
+
+fn cross_read(label: &str, writer: &Device, reader: &Device, server: &Db) -> CrossRead {
+    let space = project(&writer.db, &format!("{label}-space"));
+    pump(server, &writer.db);
+    add_member(server, writer, space, &writer.id());
+    add_member(server, writer, space, &reader.id());
+    write_note(server, writer, space, SECRET).expect("the writer encrypts its note");
+    pump(server, &writer.db);
+    let _ = drive(server, &[&writer.db], writer.client.reconcile(&writer.db));
+    pump(server, &reader.db);
+    let delivered = drive(
+        server,
+        &[&writer.db, &reader.db],
+        deliver_for(&writer.client, &writer.db, &space_address(writer, space)),
+    );
+    pump(server, &reader.db);
+    reader.follow_notes(server);
+    pump(server, &reader.db);
+    let acquired = reader.acquire(server, &space_address(reader, space));
+    let readable = read_notes(server, reader, space)
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.cell("body") == Some(text(SECRET)))
+        })
+        .unwrap_or(false);
+    let writes_own = read_notes(server, writer, space)
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.cell("body") == Some(text(SECRET)))
+        })
+        .unwrap_or(false);
+    assert!(writes_own, "{label}: the writer reads its own note");
+    CrossRead {
+        delivered,
+        acquired,
+        readable,
+    }
+}
+
+fn assert_shared(label: &str, read: &CrossRead) {
+    assert!(
+        matches!(read.delivered, Ok(n) if n >= 1)
+            && matches!(read.acquired, Ok(SpaceKeyState::Held))
+            && read.readable,
+        "{label}: the reader gets the key and reads the note: {read:?}"
+    );
+}
+
+/// A "browser" and a "Node" client of one app, each on `browser_app` and the
+/// app's id, with device accounts when given secrets, read each other's
+/// notes both ways (`shared`), or neither way.
+fn browser_and_node(
+    browser_app: jazz::app_id::AppId,
+    browser_secret: Option<u8>,
+    node_secret: Option<u8>,
+    shared: bool,
+) {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let browser = domain_device(
+        &server,
+        browser_app,
+        Some(account(0xbb)),
+        browser_secret,
+        11,
+    );
+    let node = domain_device(&server, app_id(), Some(account(0xdd)), node_secret, 12);
+    drive(
+        &server,
+        &[&browser.db],
+        browser.client.ensure_account(&browser.db),
+    )
+    .expect("the browser's account");
+    drive(&server, &[&node.db], node.client.ensure_account(&node.db)).expect("the node account");
+    for (label, writer, reader) in [
+        ("node->browser", &node, &browser),
+        ("browser->node", &browser, &node),
+    ] {
+        let read = cross_read(label, writer, reader, &server);
+        if shared {
+            assert_shared(label, &read);
+        } else {
+            assert!(
+                matches!(read.delivered, Ok(0)) && !read.readable,
+                "{label}: another domain's member gets nothing: {read:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_browser_on_the_app_id_shares_spaces_with_a_node_client() {
+    within(|| browser_and_node(app_id(), None, None, true));
+}
+
+#[test]
+fn a_browser_device_account_on_the_app_id_shares_spaces_with_a_node_device_account() {
+    within(|| browser_and_node(app_id(), Some(0x51), Some(0x52), true));
+}
+
+/// Why the browser's domain is the app id: an endpoint domain shares nothing
+/// with the app's other clients, and says so nowhere.
+#[test]
+fn a_client_on_its_endpoint_domain_shares_nothing_with_the_app_id_domain() {
+    within(|| {
+        browser_and_node(
+            jazz::app_id::AppId::from_text(BROWSER_ENDPOINT),
+            None,
+            None,
+            false,
+        );
+        browser_and_node(
+            jazz::app_id::AppId::from_text(BROWSER_ENDPOINT),
+            Some(0x53),
+            Some(0x54),
+            false,
+        );
     });
 }

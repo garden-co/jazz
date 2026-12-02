@@ -422,7 +422,7 @@ fn bulk_and_individual_reopens_authenticate_the_same_documents() {
         assert!(client.with_held(|held| held.space(&root).is_some()));
         assert_eq!(block_on(client.floor(BOB)), Some(original.clone()));
         assert_eq!(block_on(client.floor(MALLORY)), None);
-        assert_eq!(skipped(&client), [damaged.clone()]);
+        assert_eq!(skipped(&client), std::slice::from_ref(&damaged));
     }
 }
 

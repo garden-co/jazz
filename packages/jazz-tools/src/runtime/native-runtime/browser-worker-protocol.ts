@@ -409,9 +409,11 @@ export interface BrowserWorkerInitOptions {
   /**
    * For an app that declares encryption: its compiled bindings and
    * environment, from which the worker builds keyless hooks. The worker keeps
-   * sealed rows and holds no keys.
+   * sealed rows and holds no keys. `domain`: the app id its rows are sealed
+   * under (the one the tab's account was founded under), when it isn't the
+   * worker's `appId`.
    */
-  keyless?: { bindings: string; environment: string };
+  keyless?: { bindings: string; environment: string; domain?: string };
 }
 
 export interface BrowserSharedWorkerConnectRequest {
@@ -722,6 +724,8 @@ export type BrowserWorkerLinkFate = {
    * Tabs stay attached meanwhile, so any of them can supply a new one.
    */
   authFailure: string | null;
+  /** The server's own words on `authFailure`, where it gave them. */
+  authFailureMessage?: string | null;
 };
 
 export type BrowserFollowerPortEvent =

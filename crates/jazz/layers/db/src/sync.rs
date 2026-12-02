@@ -49,6 +49,7 @@ use crate::storage::Scoped;
 use crate::storage::Storage;
 use crate::storage::Value as SqlValue;
 use crate::values::CachedRow;
+use crate::values::CurrentRow;
 use crate::values::query_error;
 use crate::values::{STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT};
 use std::cell::Cell as StdCell;
@@ -70,6 +71,10 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+#[path = "merge_sync.rs"]
+mod merge_sync;
+use merge_sync::{MergeExtras, MergeFetch, with_fate_extras, with_merges};
+
 #[path = "large_delta.rs"]
 mod large_delta;
 pub use crate::options::{FirstLoad, RemoteLinkHint};
@@ -81,6 +86,7 @@ mod conflicts;
 mod pending;
 pub use crate::wire::TransportError;
 pub(crate) use conflicts::Built;
+pub use conflicts::CellRef;
 pub use conflicts::WriteConflict;
 pub use large_delta::{CellDelta, WireDelta};
 pub(crate) use pending::PENDING_DDL;
@@ -269,6 +275,23 @@ pub struct Since {
     #[serde(deserialize_with = "accepted_seq")]
     pub through: u64,
     pub context: Option<[u8; 32]>,
+}
+
+/// The digest of the bundle and claims a session's reads are evaluated
+/// under (see [`Store::read_context`]); `None` for neither.
+fn read_context_of(
+    bundle: Option<crate::catalogue::BundleId>,
+    claims: &Option<BTreeMap<String, Value>>,
+) -> Option<[u8; 32]> {
+    if bundle.is_none() && claims.is_none() {
+        return None;
+    }
+    let bytes = postcard::to_allocvec(&(bundle.map(|bundle| bundle.0), claims))
+        .expect("a session's bundle and claims encode");
+    Some(jazz_types::sha256::derive_key(
+        "jazz session read context v1",
+        &bytes,
+    ))
 }
 
 /// `_clock` of the first version of kind `n`: `_clock < band_start(PENDING)` is
@@ -852,6 +875,14 @@ pub(crate) fn writer_of_bytes(w: &[u8]) -> Option<([u8; 16], u64)> {
     let tx: [u8; 8] = w.get(16..24)?.try_into().ok()?;
     (w.len() == 24).then_some((node, u64::from_be_bytes(tx)))
 }
+
+/// How many `FetchMergeInputs` a relay parks per session while its upstream
+/// answers; the oldest goes first.
+const MAX_PARKED_MERGE_FETCHES: usize = 64;
+
+/// How long a relay waits for its upstream's merge inputs before it
+/// answers a parked `FetchMergeInputs` with what it holds.
+const MERGE_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The most image bytes one `Rows` carries: a first result of any size
 /// travels as several, each well under the logical message ceiling a
@@ -1753,6 +1784,51 @@ pub enum SyncMessage {
         id: u64,
         rows: Vec<(String, [u8; 16])>,
     },
+    /// Client → server (tag 22), only over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE`]: the merge inputs of
+    /// the mark at `at` of cell `column` (stored names) of `table`'s row
+    /// `row` on branch key `branch`, which this replica lacks (SPEC 8 §8.4,
+    /// E2EE §5.7). The server answers with a
+    /// [`SyncMessage::MergeRows`] holding the versions the mark's refs name
+    /// and their mark and resolution rows, recursively through unresolved
+    /// marks, each under the row's read policy; nothing it may not read.
+    FetchMergeInputs {
+        table: String,
+        branch: Vec<u8>,
+        row: [u8; 16],
+        column: String,
+        at: u64,
+    },
+    /// Server → client (tag 23), only over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE`]: a [`SyncMessage::Rows`]
+    /// with the merge annotations of encrypted text cells whose origin has
+    /// a mark or copy ([`MergeAnnotation`]: transient, never stored as
+    /// history nor part of a version's digest), and the fates these rows
+    /// settle: a writer's marks and eager merge inputs travel in the same
+    /// message as its fate (SPEC 8 §8.3, `INV-SYNC-53`). Applied whole, as
+    /// its rows, then its fates, in order (`INV-SYNC-10`). A message
+    /// without annotations or fates is sent as plain `Rows`.
+    MergeRows {
+        images: Vec<Image>,
+        merges: Vec<MergeAnnotation>,
+        tx_ids: Vec<TxName>,
+        fates: Vec<(TxId, Outcome, bool)>,
+    },
+}
+
+/// The transient merge annotation of one encrypted text cell of an image
+/// (SPEC 8 §8.4.1, E2EE §5.7 "Is a cell pending?"): the image's (stored
+/// table, row, branch key, seq) and stored column, and where the cell gets
+/// its value. Only cells whose origin has a mark or a copy get one; the
+/// origin is never [`CellOrigin::Unmarked`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeAnnotation {
+    pub table: String,
+    pub id: [u8; 16],
+    pub key: Vec<u8>,
+    pub at: u64,
+    pub column: String,
+    pub origin: CellOrigin,
 }
 
 /// The catalogue entries a [`SyncMessage::Catalogue`] or
@@ -1956,6 +2032,8 @@ impl SyncMessage {
             Self::Catalogue(_) => "Catalogue",
             Self::Welcome { .. } => "Welcome",
             Self::ConnectionSettled { .. } => "ConnectionSettled",
+            Self::FetchMergeInputs { .. } => "FetchMergeInputs",
+            Self::MergeRows { .. } => "MergeRows",
         }
     }
 }
@@ -2804,6 +2882,10 @@ pub(crate) struct Client {
     answers: HashMap<u64, Option<Result<(Pos, Vec<[u8; 16]>), Error>>>,
     /// Permission preflights asked for; `None` until answered.
     advice: HashMap<u64, Option<PermissionAdvice>>,
+    /// Preflights waiting to be sealed before they are sent, by id: their
+    /// waiter seals them (`Db::permission_advice`).
+    #[cfg(feature = "e2ee-client")]
+    parked_advice: HashMap<u64, ParkedAdvice>,
     /// Nodes pushed for each unsettled commit.
     pushed: HashMap<u64, Vec<jazz_types::large_values::ContentHash>>,
     /// Chunks arrived this tick: results waiting for them run again.
@@ -2838,6 +2920,12 @@ pub(crate) struct Client {
     /// Each with the version of it this store must also hold, if any: an
     /// own commit's, which it could not install (0 for none).
     whole: HashMap<WholeRow, u64>,
+    /// By one-shot request id, the rows its answer left out though this
+    /// store's view of the read admits them by rows the answer does not
+    /// ship, asked for whole instead of evicted ([`admits_by_other_rows`]):
+    /// the read reports once each arrived, or its eviction did. `None`
+    /// while the answer is still being judged.
+    owed: HashMap<u64, Option<Vec<WholeRow>>>,
     /// Fates of own commits applied only once rows they name as written,
     /// which this store could not install, arrived whole (the commit stays
     /// pending meanwhile, so its writes stay visible), and the fates that
@@ -2869,6 +2957,96 @@ pub(crate) struct Relayed {
 /// A session's commit a relay uploads: (session, the commit's id, the rows
 /// it wrote).
 type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
+
+/// The relations among `arrays` that a row needs to be admitted, nested
+/// ones too, reduced to what admits it: no columns, no partial reads.
+fn required_arrays(arrays: &[crate::query::ArraySubquery]) -> Vec<crate::query::ArraySubquery> {
+    use crate::query::ArraySubqueryRequirement;
+    arrays
+        .iter()
+        .filter(|array| array.requirement != ArraySubqueryRequirement::Optional)
+        .map(|array| {
+            let mut array = array.clone();
+            array.select = Some(Vec::new());
+            array.partial.clear();
+            array.nested_arrays = required_arrays(&array.nested_arrays);
+            array
+        })
+        .collect()
+}
+
+/// Whether `query` admits a root row by reading other rows: a required
+/// include or relation, a join, a reachability, inheritance or policy atom,
+/// or a relation facade. An optional include or relation only shapes the
+/// output, and a window is judged by `evict_unanswered` pass by pass.
+///
+/// A one-shot answer to such a read does not judge the replica's cached
+/// rows: it leaves a root row out when the rows that admit it no longer
+/// match, though the root row itself is unchanged and readable, and it
+/// does not ship the rows that failed to match, so the replica cannot tell
+/// that apart from the root row leaving (jazz#6456). A live read's listing
+/// still judges them: the replica keeps only the rows some live read holds,
+/// and the server keeps those current.
+fn admits_by_other_rows(query: &Query) -> bool {
+    use crate::query::ArraySubqueryRequirement;
+    !query.joins.is_empty()
+        || !query.reachable.is_empty()
+        || !query.inherits.is_empty()
+        || !query.policy_branches.is_empty()
+        || query.relation.is_some()
+        || query.includes.iter().any(|include| include.require)
+        || query
+            .array_subqueries
+            .iter()
+            .any(|array| array.requirement != ArraySubqueryRequirement::Optional)
+}
+
+/// A one-shot read of `query` that admits its rows by other rows reports
+/// only the rows its answer, complete through `through`, lists
+/// (INV-SYNC-48): a row the replica admits by a stale copy of another row
+/// (a project closed upstream that it still holds open) is not the
+/// server's result, though it is not evicted ([`admits_by_other_rows`]).
+/// This store's pending versions, and versions past the answer, are not
+/// the answer's to judge.
+///
+/// A windowed read's `rows` are its result without the window
+/// ([`listed_read`]): the listed rows are the server's window (with the
+/// rows before its offset, [`remote_query`]), which this store holds once
+/// the answer arrived, so they are windowed here in the read's order with
+/// this store's own versions (jazz#6460).
+pub(crate) fn listed_only(
+    query: &Query,
+    rows: &mut Vec<CurrentRow>,
+    through: u64,
+    listed: &[[u8; 16]],
+) {
+    if !admits_by_other_rows(query) {
+        return;
+    }
+    let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
+    rows.retain(|row| {
+        let at = row.seq();
+        !at.accepted() || at.seq > through || listed.contains(row.id.0.as_bytes())
+    });
+    // The answer lists what the server read ([`remote_query`]): past an
+    // offset, the whole prefix, which the replica windows itself.
+    rows.drain(..query.offset.min(rows.len()));
+    if let Some(limit) = query.limit {
+        rows.truncate(limit);
+    }
+}
+
+/// The query a read of `prepared` runs here when its result is judged by
+/// an answer's listing ([`listed_only`]): without its window, if it has
+/// one, since the listing is the window.
+pub(crate) fn listed_read(prepared: &PreparedQuery) -> std::borrow::Cow<'_, PreparedQuery> {
+    let query = prepared.query();
+    if admits_by_other_rows(query) && (query.limit.is_some() || query.offset > 0) {
+        std::borrow::Cow::Owned(prepared.unwindowed())
+    } else {
+        std::borrow::Cow::Borrowed(prepared)
+    }
+}
 
 /// A relayed read's upstream answer: its query, binding, whether it read
 /// deleted rows, its read view, the rows it listed and the seq it is
@@ -3251,6 +3429,10 @@ pub(crate) struct Session {
     /// Fetches whose upstream answer arrived, or that this relay already
     /// asked its upstream to refresh: served from this store.
     fetched_upstream: BTreeSet<u64>,
+    /// Of those, the ones that admit their rows by other rows: the rows
+    /// their upstream's answer listed, and the seq it is complete through.
+    /// The session is served only those ([`listed_only`]).
+    fetched_listed: HashMap<u64, (u64, Vec<[u8; 16]>)>,
     /// A relay's pulls of nodes it is still fetching from its upstream:
     /// answered from its store once they arrive (or are unavailable).
     parked_pulls: Vec<WirePull>,
@@ -3287,6 +3469,14 @@ pub(crate) struct Session {
     first_load: BTreeMap<u64, FirstLoadWait>,
     /// The last [`SyncMessage::ConnectionSettled`] position it was sent.
     connection_settled: Option<u64>,
+    /// On a relay, rows shipped with an encrypted text cell of unknown
+    /// origin (no annotation from upstream here): each was asked for whole
+    /// upstream and ships again once it arrives with its annotations (SPEC
+    /// 8 §8.13).
+    merge_awaited: BTreeSet<(String, RowUuid, Vec<u8>)>,
+    /// On a relay, `FetchMergeInputs` requests this store could not answer
+    /// whole yet: asked upstream, answered from the store once complete.
+    merge_fetches: Vec<(MergeFetch, Instant)>,
     /// On a relay, how far each relayed subscription was told it is
     /// settled: as far as its upstream read's own settle, which may pass
     /// what the relay knows of the connection.
@@ -3348,6 +3538,7 @@ impl Session {
             version: None,
             bundle: None,
             fetched_upstream: BTreeSet::new(),
+            fetched_listed: HashMap::new(),
             parked_pulls: Vec::new(),
             store_failed_pulls: Rc::default(),
             deferred_pulls: Rc::default(),
@@ -3361,6 +3552,8 @@ impl Session {
             first_load: BTreeMap::new(),
             connection_settled: None,
             settles: BTreeMap::new(),
+            merge_awaited: BTreeSet::new(),
+            merge_fetches: Vec::new(),
         }
     }
 
@@ -3390,6 +3583,8 @@ impl Session {
 
     fn idle(&self) -> bool {
         self.touched.is_empty()
+            && self.merge_awaited.is_empty()
+            && self.merge_fetches.is_empty()
             && self.refused.is_empty()
             && self.outbox.is_empty()
             && self.resume.is_empty()
@@ -3793,6 +3988,32 @@ struct Resume {
     /// without changing. `prior` is the result as of `since`; a row not in
     /// it ships, and supporting rows whose access changed ship or evict.
     prior: Option<HashSet<RowUuid>>,
+    /// The policies the client's result as of `since` was read under, when
+    /// they are another bundle's than the session's now (see [`Then`]):
+    /// `prior` was read under them, and so is whether the client could read
+    /// a supporting row then.
+    then: Option<Rc<Schema>>,
+    /// Rows of the read's table with a mark, copy or resolution after
+    /// `since`: each counts as changed and ships with its merge rows (SPEC 8
+    /// §8.4, §8.11).
+    merged: HashSet<RowUuid>,
+}
+
+/// The read a result settled under another bundle ran as: the query
+/// prepared under that bundle's policies, and the policies. A session
+/// re-pinned to a new bundle (a deploy publishes one with every schema
+/// version) resumes from what it was shown under the old one.
+/// Where a client's result settled: its position, and the read it ran as
+/// when that was another bundle's (see [`Then`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Settled<'a> {
+    since: u64,
+    then: Option<&'a Then>,
+}
+
+pub(crate) struct Then {
+    prepared: PreparedQuery,
+    policies: Rc<Schema>,
 }
 
 /// What a resumed opening may leave out while following supporting rows:
@@ -3811,6 +4032,9 @@ struct Follow<'w> {
     identity: Option<AuthorSubject>,
     /// The policies `identity` reads by (its session's).
     policies: Rc<Schema>,
+    /// The policies `identity` read by as of a resume's floor, when they
+    /// are another bundle's than its session's now ([`Resume::then`]).
+    then: Option<Rc<Schema>>,
     out: &'w mut Vec<Image>,
     watch: &'w mut Watches,
     held: &'w mut Kept,
@@ -3897,20 +4121,76 @@ pub(crate) enum Support {
 }
 
 /// One equality of a composite [`Support::Array`]: the child's `inner`
-/// column holds `value`.
+/// column holds `from`.
 #[derive(Debug)]
 pub(crate) struct Also {
     inner: String,
-    value: AlsoValue,
+    from: AlsoFrom,
 }
 
-/// What an [`Also`] child's column equals.
+/// Where the value an [`Also`] part follows comes from.
 #[derive(Debug)]
-enum AlsoValue {
-    /// The parent's cell in this stored column.
+pub(crate) enum AlsoFrom {
+    /// The parent's `outer` cell.
     Outer(String),
+    /// The reading session's value at this path (see [`session_value`]):
+    /// the same for every parent the walk follows.
+    Session(Vec<String>),
     /// A fixed value: a table identity a policy compares the column with.
     Fixed(Sql),
+}
+
+/// The value of `session.<path>` an [`AlsoFrom::Session`] part follows, as
+/// a written row's cell would carry it, for a walk on `identity`'s behalf.
+/// `None` (leave the part out, which only widens the support) for a walk
+/// without a policy subject, which reads every row, or a session without
+/// that value.
+fn session_value(path: &[String], identity: Option<AuthorSubject>) -> Option<Sql> {
+    let identity = identity?;
+    let value = crate::compile::Session::for_author(identity, Default::default()).resolve(path)?;
+    crate::values::to_sql(&value).ok().flatten()
+}
+
+/// Whether support can follow `consulted.inner = session.<path>` by value:
+/// the account (`session.user`) meeting a `uuid` column, or the login
+/// (`session.identity.subject` or `.issuer`) a text one. Claims are left
+/// out: the policy compares a claim converted to its column's type, which
+/// the walk does not repeat, so they only widen the support.
+fn followable_by_session(consulted: &crate::values::Table, inner: &str, path: &[String]) -> bool {
+    use crate::records::ValueType;
+    let wanted = match path {
+        [user] if user == "user" => ValueType::Uuid,
+        [identity, part] if identity == "identity" && (part == "subject" || part == "issuer") => {
+            ValueType::String
+        }
+        _ => return false,
+    };
+    column_storage(consulted, inner) == Some((wanted, false))
+}
+
+/// A column's type, nullability aside (`id` is a `uuid`), and whether it
+/// is an enum column; `None` for an array, a real, or a column outside the
+/// stored application columns.
+fn column_storage(
+    table: &crate::values::Table,
+    column: &str,
+) -> Option<(crate::records::ValueType, bool)> {
+    use crate::records::ValueType;
+    if column == "id" {
+        return Some((ValueType::Uuid, false));
+    }
+    if crate::compile::is_array(table, column) {
+        return None;
+    }
+    let column = table.columns.iter().find(|c| c.name == column)?;
+    let mut ty = &column.ty;
+    while let ValueType::Nullable(inner) = ty {
+        ty = inner;
+    }
+    if matches!(ty, ValueType::F64) {
+        return None;
+    }
+    Some((ty.clone(), column.tags.is_some()))
 }
 
 /// Whether support can follow `consulted.inner = table.outer` by value:
@@ -3928,29 +4208,10 @@ fn followable_by_value(
     inner: &str,
 ) -> bool {
     use crate::records::ValueType;
-    /// A column's type, nullability aside (`id` is a `uuid`), and whether
-    /// it is an enum column; `None` for an array, a real, or a column
-    /// outside the stored application columns.
-    fn storage(table: &crate::values::Table, column: &str) -> Option<(ValueType, bool)> {
-        if column == "id" {
-            return Some((ValueType::Uuid, false));
-        }
-        if crate::compile::is_array(table, column) {
-            return None;
-        }
-        let column = table.columns.iter().find(|c| c.name == column)?;
-        let mut ty = &column.ty;
-        while let ValueType::Nullable(inner) = ty {
-            ty = inner;
-        }
-        if matches!(ty, ValueType::F64) {
-            return None;
-        }
-        Some((ty.clone(), column.tags.is_some()))
-    }
-    let (Some((outer_ty, outer_enum)), Some((inner_ty, inner_enum))) =
-        (storage(table, outer), storage(consulted, inner))
-    else {
+    let (Some((outer_ty, outer_enum)), Some((inner_ty, inner_enum))) = (
+        column_storage(table, outer),
+        column_storage(consulted, inner),
+    ) else {
         return false;
     };
     if !outer_enum && !inner_enum {
@@ -4010,6 +4271,49 @@ impl FollowKey {
 pub(crate) struct FollowMemo {
     at: FollowAt,
     by: HashMap<FollowKey, Rc<Vec<Image>>>,
+}
+
+/// Facts of a store's own tables that never change once committed: its
+/// namespace, each node's code in `_jazz_nodes`, and which of its lazily
+/// created tables exist. Read once and kept, so a request does not read
+/// them again: on a Durable Object each read is a statement through the
+/// host.
+///
+/// Learned inside an open transaction, a fact holds only while that
+/// transaction is not rolled back: all of them are forgotten as soon as
+/// the connection's rollback count ([`crate::values::rollbacks`]) moves.
+#[derive(Default)]
+pub(crate) struct StoreFacts {
+    rollbacks: u64,
+    /// The namespace `_jazz_meta` held when last read: `None` until read,
+    /// `Some(None)` while there is none. Every read of a store with no
+    /// namespace yet asks for it, so its absence is kept too; this
+    /// connection's own write ([`Store::persist_namespace`]) replaces it,
+    /// and a rollback forgets it.
+    namespace: Option<Option<[u8; 16]>>,
+    nodes: HashMap<[u8; 16], i64>,
+    tables: HashSet<String>,
+}
+
+/// Most node codes [`StoreFacts`] keeps; it starts over past this.
+const NODE_CODES_MAX: usize = 4096;
+
+impl StoreFacts {
+    /// `facts`, forgetting everything if `conn` rolled back since.
+    fn current<'a>(
+        facts: &'a RefCell<StoreFacts>,
+        conn: &Storage,
+    ) -> std::cell::RefMut<'a, StoreFacts> {
+        let mut facts = facts.borrow_mut();
+        let rollbacks = crate::values::rollbacks(conn);
+        if facts.rollbacks != rollbacks {
+            *facts = StoreFacts {
+                rollbacks,
+                ..Default::default()
+            };
+        }
+        facts
+    }
 }
 
 /// Where a connection stood: its `total_changes()` and how many times it
@@ -4346,12 +4650,50 @@ pub struct SubscriberId {
     generation: u64,
 }
 
+/// A parked preflight its wait took to seal and send
+/// (`Db::send_parked_advice`): dropped unsent, with the wait, it cancels the
+/// request, so nothing of it is kept or sent.
+#[cfg(feature = "e2ee-client")]
+struct UnsentAdvice<'a> {
+    inner: &'a Store,
+    id: u64,
+}
+
+#[cfg(feature = "e2ee-client")]
+impl Drop for UnsentAdvice<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .session_control(SessionControl::CancelAdvice(self.id));
+    }
+}
+
+/// A preflight parked for sealing: where it goes, what, and for whom.
+#[cfg(feature = "e2ee-client")]
+type ParkedAdvice = (
+    Option<Weak<UpstreamPort>>,
+    Box<PermissionAdviceAction>,
+    Acting,
+);
+
 pub(super) enum SessionControl {
     Observe(SubscriberId, RegistrationObserver, bool),
     Restored(SubscriberId),
     Disconnect(SubscriberId),
     Detach(u64),
+    /// Send a permission preflight; `action` `None` answers `Unknown`
+    /// unsent. A `parked` one (sealed since) is sent only if it is still
+    /// asked for.
     RequestAdvice {
+        id: u64,
+        port: Option<Weak<UpstreamPort>>,
+        action: Option<Box<PermissionAdviceAction>>,
+        acting: Acting,
+        parked: bool,
+    },
+    /// Keep a preflight to seal before it is sent (see
+    /// `Db::request_permission_advice`).
+    #[cfg(feature = "e2ee-client")]
+    ParkAdvice {
         id: u64,
         port: Option<Weak<UpstreamPort>>,
         action: Box<PermissionAdviceAction>,
@@ -4391,11 +4733,17 @@ impl SessionControl {
                 port,
                 action,
                 acting,
+                parked,
             } => {
                 if let Some(mut client) = inner.client_mut() {
-                    if port
-                        .as_ref()
-                        .is_some_and(|port| Weak::ptr_eq(port, &Rc::downgrade(&client.port)))
+                    if parked && !client.advice.contains_key(&id) {
+                        // Cancelled while it was sealed.
+                        return;
+                    }
+                    if let Some(action) = action
+                        && port
+                            .as_ref()
+                            .is_some_and(|port| Weak::ptr_eq(port, &Rc::downgrade(&client.port)))
                         && client.port.connected()
                         && may_wait(client.hint.get())
                     {
@@ -4415,7 +4763,23 @@ impl SessionControl {
                     }
                 }
             }
+            #[cfg(feature = "e2ee-client")]
+            Self::ParkAdvice {
+                id,
+                port,
+                action,
+                acting,
+            } => {
+                if let Some(mut client) = inner.client_mut() {
+                    client.advice.insert(id, None);
+                    client.parked_advice.insert(id, (port, action, acting));
+                }
+            }
             Self::CancelAdvice(id) => {
+                #[cfg(feature = "e2ee-client")]
+                if let Some(mut client) = inner.client_mut() {
+                    client.parked_advice.remove(&id);
+                }
                 if let Some(mut client) = inner.client_mut()
                     && client.advice.remove(&id).is_some()
                 {
@@ -4845,21 +5209,28 @@ impl Store {
     ) -> Result<Vec<Support>, Error> {
         use crate::tools::{CmpOp, Operation, PolicyExpr, PolicyValue};
         /// The `(inner, outer)` columns each outer-row equality among an
-        /// `EXISTS` condition's conjuncts correlates, in order.
-        fn correlation<'p>(condition: &'p PolicyExpr, out: &mut Vec<(&'p str, &'p str)>) {
+        /// `EXISTS` condition's conjuncts correlates, in order, and the
+        /// `(inner, path)` of each equality with the session.
+        fn correlation<'p>(
+            condition: &'p PolicyExpr,
+            out: &mut Vec<(&'p str, &'p str)>,
+            session: &mut Vec<(&'p str, &'p [String])>,
+        ) {
             match condition {
                 PolicyExpr::Cmp {
                     column,
                     op: CmpOp::Eq,
                     value: PolicyValue::SessionRef(path),
-                } => {
-                    if let [outer_row, outer] = path.as_slice()
-                        && outer_row == "__jazz_outer_row"
-                    {
-                        out.push((column, outer));
+                } => match path.as_slice() {
+                    [outer_row, outer] if outer_row == "__jazz_outer_row" => {
+                        out.push((column, outer))
                     }
-                }
-                PolicyExpr::And(parts) => parts.iter().for_each(|part| correlation(part, out)),
+                    [outer_row, ..] if outer_row == "__jazz_outer_row" => {}
+                    path => session.push((column, path)),
+                },
+                PolicyExpr::And(parts) => parts
+                    .iter()
+                    .for_each(|part| correlation(part, out, session)),
                 _ => {}
             }
         }
@@ -4899,23 +5270,30 @@ impl Store {
             clauses(policy, &mut exists);
         }
         for (consulted, condition) in exists {
-            let mut equalities = Vec::new();
-            correlation(condition, &mut equalities);
+            let (mut equalities, mut session) = (Vec::new(), Vec::new());
+            correlation(condition, &mut equalities, &mut session);
             // The first outer-row equality leads, as it always has.
             let Some((&(inner, outer), further)) = equalities.split_first() else {
                 continue;
             };
+            // Jazz's E2EE members table stays wide: a device that delivers a
+            // space's keys watches every member row of the space, as it
+            // learns of a removal (and so of the rotation the removal needs)
+            // from the removed member's row.
+            let narrow_by_session = consulted != jazz_model::schema::MEMBERS_TABLE;
             let consulted = active_schema.table(consulted)?;
             // Every further equality narrows the children to one composite
-            // key, each followed by value as the lead is. One that cannot
-            // be (a different type, an array, a real, a provenance column)
-            // is left out, which only widens the support: the session's
-            // policies filter what it finds. A lead that cannot be keeps
-            // its single key.
+            // key, each followed by value as the lead is: with the parent's
+            // cell, or with the reading session's value, so a membership
+            // check follows the reader's own member row rather than every
+            // member's. One that cannot be (a different type, an array, a
+            // real, a provenance column, a claim) is left out, which only
+            // widens the support: the session's policies filter what it
+            // finds. A lead that cannot be keeps its single key.
             let part = |inner: &str, outer: &str| {
                 followable_by_value(table, outer, consulted, inner).then(|| Also {
                     inner: consulted.stored_name(inner).to_owned(),
-                    value: AlsoValue::Outer(table.stored_name(outer).to_owned()),
+                    from: AlsoFrom::Outer(table.stored_name(outer).to_owned()),
                 })
             };
             let mut composite = Vec::new();
@@ -4937,10 +5315,20 @@ impl Store {
                     {
                         composite.push(Also {
                             inner: consulted.stored_name(inner).to_owned(),
-                            value: AlsoValue::Fixed(value),
+                            from: AlsoFrom::Fixed(value),
                         });
                     }
                 }
+                composite.extend(
+                    session
+                        .iter()
+                        .filter(|_| narrow_by_session)
+                        .filter(|&&(inner, path)| followable_by_session(consulted, inner, path))
+                        .map(|&(inner, path)| Also {
+                            inner: consulted.stored_name(inner).to_owned(),
+                            from: AlsoFrom::Session(path.to_vec()),
+                        }),
+                );
                 if !composite.is_empty() {
                     composite.insert(0, lead);
                 }
@@ -5260,19 +5648,22 @@ impl Store {
                 } if !composite.is_empty() => {
                     // One composite key: the children equal to the row on
                     // every equality at once, each by the parent's cell as
-                    // its image carries it. A policy `=` is the null-safe
-                    // `IS`, so a part whose parent cell is NULL (or a
-                    // chunked value, which an image's cell does not show)
-                    // is left out: that only widens the support, and a
-                    // written child with a NULL there still matches the
-                    // key of the parts left. So no composite key holds a
-                    // NULL, as no written row's does ([`composite_keys`]).
+                    // its image carries it, or by the reading session's
+                    // value. A policy `=` is the null-safe `IS`, so a part
+                    // whose value is NULL or missing (a chunked cell, which
+                    // an image does not show, or a session without that
+                    // value, or a walk without a policy subject) is left
+                    // out: that only widens the support, and a written
+                    // child with a NULL there still matches the key of the
+                    // parts left. So no composite key holds a NULL, as no
+                    // written row's does ([`composite_keys`]).
                     let parts: Vec<(String, Sql)> = composite
                         .iter()
                         .filter_map(|also| {
-                            let value = match &also.value {
-                                AlsoValue::Outer(outer) => image_cell(image, outer),
-                                AlsoValue::Fixed(value) => Some(value.clone()),
+                            let value = match &also.from {
+                                AlsoFrom::Outer(outer) => image_cell(image, outer),
+                                AlsoFrom::Session(path) => session_value(path, follow.identity),
+                                AlsoFrom::Fixed(value) => Some(value.clone()),
                             };
                             match value {
                                 Some(Sql::Null) | None => None,
@@ -5283,7 +5674,7 @@ impl Store {
                     // A key needs a part from the row: fixed parts alone
                     // would follow every space of a table.
                     let from_row = composite.iter().any(|also| {
-                        matches!(&also.value, AlsoValue::Outer(outer)
+                        matches!(&also.from, AlsoFrom::Outer(outer)
                             if !matches!(image_cell(image, outer), Some(Sql::Null) | None))
                     });
                     if !from_row {
@@ -5363,8 +5754,9 @@ impl Store {
 
     /// Whether a found supporting row ships: not watched yet (the replica
     /// does not hold it current), unless the client holds this version
-    /// since the floor and could read it then. A row it could not read
-    /// then entered through a membership input that changed.
+    /// since the floor and could read it then, by `policies` (those it read
+    /// by as of the floor). A row it could not read then entered through a
+    /// membership input or a policy that changed.
     async fn ships(
         &self,
         table: &str,
@@ -5625,7 +6017,7 @@ impl Store {
                     unwatched || fresh,
                     floor,
                     follow.identity,
-                    &follow.policies,
+                    follow.then.as_deref().unwrap_or(&follow.policies),
                 )
                 .await?;
             // A row that ships may point at rows the client never had:
@@ -5710,7 +6102,7 @@ impl Store {
                         unwatched,
                         floor,
                         follow.identity,
-                        &follow.policies,
+                        follow.then.as_deref().unwrap_or(&follow.policies),
                     )
                     .await?
                 {
@@ -5773,12 +6165,14 @@ impl Store {
                 let mut seen = BTreeSet::new();
                 for ((t, row, branch), _) in written.iter().filter(|((t, ..), _)| t == *dep) {
                     for image in self.images(t, *row, branch, &columns).await {
-                        seen.extend(
-                            image
-                                .into_iter()
-                                .filter(|(c, _)| c == column)
-                                .map(|(_, v)| v),
-                        );
+                        for (_, value) in image.into_iter().filter(|(c, _)| c == column) {
+                            // A value that could not be known may be the
+                            // pinned one.
+                            let Some(value) = value else {
+                                return Ok(true);
+                            };
+                            seen.insert(value);
+                        }
                     }
                 }
                 values.insert(key.clone(), seen);
@@ -6751,6 +7145,13 @@ impl Store {
         key: &[u8],
         from: Pos,
     ) -> Result<(), Error> {
+        // A whole row leaving (an eviction): a mark or copy row stays while
+        // its target row's image does, and goes with it (E2EE §5.7,
+        // `INV-E2EE-MERGE-7`).
+        let whole = from == Pos::default();
+        if whole && self.merge_target_held(table, row).await? {
+            return Ok(());
+        }
         if let Some(image) = self.current_image(table, row, key).await? {
             self.gone.borrow_mut().push(image);
         }
@@ -6785,6 +7186,12 @@ impl Store {
         self.changed
             .borrow_mut()
             .push((table.to_owned(), row, key.to_vec()));
+        if whole && !self.authority.get() {
+            for merge in self.merge_row_ids_of_target(table, row, key).await? {
+                let merges = self.merge_table()?.stored;
+                Box::pin(self.drop_row(&merges, merge, &[], Pos::default())).await?;
+            }
+        }
         Ok(())
     }
 
@@ -7439,25 +7846,29 @@ impl Store {
         let mut size = 0;
         let mut absent = Vec::new();
         for op in ops {
-            let (row, cells) = match &op.write {
+            // An upsert's created cells (the defaults it fills in when it
+            // creates the row, chunked as written values are) need their
+            // nodes too: the authority may create the row from them.
+            let none = BTreeMap::new();
+            let (row, cells, created) = match &op.write {
+                WireWrite::Upsert {
+                    row,
+                    cells,
+                    created,
+                    ..
+                } => (RowUuid::from_bytes(*row), cells, created),
                 WireWrite::Insert { row, cells, .. }
                 | WireWrite::Update { row, cells, .. }
-                | WireWrite::Upsert { row, cells, .. }
                 | WireWrite::Restore {
                     row,
                     cells: Some(cells),
                     ..
-                } => (RowUuid::from_bytes(*row), cells),
+                } => (RowUuid::from_bytes(*row), cells, &none),
                 _ => continue,
             };
             let mut values = Vec::new();
-            for value in cells.values() {
+            for value in cells.values().chain(created.values()) {
                 large(value, &mut values);
-            }
-            if let WireWrite::Upsert { created, .. } = &op.write {
-                for value in created.values() {
-                    large(value, &mut values);
-                }
             }
             if values.is_empty() {
                 continue;
@@ -7932,6 +8343,12 @@ impl Store {
     }
 
     async fn has_table(&self, name: &str) -> Result<bool, Error> {
+        if StoreFacts::current(&self.facts, &self.conn)
+            .tables
+            .contains(name)
+        {
+            return Ok(true);
+        }
         let count: i64 = self
             .conn
             .cached_row(
@@ -7941,6 +8358,13 @@ impl Store {
             )
             .await
             .map_err(storage)?;
+        // These tables are created when first needed and never dropped:
+        // one that exists is kept. One that does not is asked again.
+        if count > 0 {
+            StoreFacts::current(&self.facts, &self.conn)
+                .tables
+                .insert(name.to_owned());
+        }
         Ok(count > 0)
     }
 
@@ -7971,6 +8395,9 @@ impl Store {
 
     /// The namespace `_jazz_meta` holds, without minting one.
     pub(super) async fn stored_namespace(&self) -> Result<Option<[u8; 16]>, Error> {
+        if let Some(known) = StoreFacts::current(&self.facts, &self.conn).namespace {
+            return Ok(known);
+        }
         let stored = match self
             .conn
             .cached_row(
@@ -7988,6 +8415,9 @@ impl Store {
             Err(crate::storage::SqlError::QueryReturnedNoRows) => None,
             Err(error) => return Err(storage(error)),
         };
+        // A namespace once stored is never replaced, and only
+        // `persist_namespace` stores one: keep what was read, absence too.
+        StoreFacts::current(&self.facts, &self.conn).namespace = Some(stored);
         Ok(stored)
     }
 
@@ -7998,6 +8428,7 @@ impl Store {
         )
         .await
         .map_err(storage)?;
+        StoreFacts::current(&self.facts, &self.conn).namespace = Some(Some(namespace));
         Ok(())
     }
 
@@ -8269,20 +8700,34 @@ impl Store {
     }
 
     async fn node_code(&self, node: [u8; 16]) -> Result<i64, Error> {
+        if let Some(code) = StoreFacts::current(&self.facts, &self.conn)
+            .nodes
+            .get(&node)
+        {
+            return Ok(*code);
+        }
         self.exec(
             "INSERT OR IGNORE INTO _jazz_nodes (node) VALUES (?1)",
             [node.to_vec()],
         )
         .await
         .map_err(storage)?;
-        self.conn
+        let code: i64 = self
+            .conn
             .cached_row(
                 "SELECT n FROM _jazz_nodes WHERE node = ?1",
                 [node.to_vec()],
                 |r| r.get(0),
             )
             .await
-            .map_err(storage)
+            .map_err(storage)?;
+        // A node's code never changes once its row is committed.
+        let mut facts = StoreFacts::current(&self.facts, &self.conn);
+        if facts.nodes.len() >= NODE_CODES_MAX {
+            facts.nodes.clear();
+        }
+        facts.nodes.insert(node, code);
+        Ok(code)
     }
 
     /// Record the cross-shard part `commit` refused, as its decider's
@@ -8552,6 +8997,9 @@ impl Store {
             self.exec("DELETE FROM _jazz_nodes WHERE n = ?1", [code])
                 .await
                 .map_err(storage)?;
+            StoreFacts::current(&self.facts, &self.conn)
+                .nodes
+                .retain(|_, kept| *kept != code);
             if pruned_txs {
                 self.exec("DELETE FROM _jazz_pruned_txs WHERE n = ?1", [code])
                     .await
@@ -8898,9 +9346,10 @@ impl Store {
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
         support: &[Support],
-        since: u64,
+        settled: Settled<'_>,
         request_claims: bool,
     ) -> Result<Option<Resume>, Error> {
+        let Settled { since, then } = settled;
         if self.e2ee_hooks().is_some() {
             return Ok(None);
         }
@@ -8945,7 +9394,18 @@ impl Store {
             }
             inputs.insert(table);
         }
-        let mut moved = false;
+        // Read under another bundle's policies, the client may have been
+        // shown other rows: the result as of `since` is read again under
+        // them, whatever was written since, and their own inputs count.
+        let mut moved = then.is_some();
+        if let (Some(then), Some(author)) = (then, identity) {
+            let policies = then.policies.policy_schema();
+            for table in inputs.clone() {
+                if policies.by_stored(&table).is_some() {
+                    inputs.extend(self.read_policy_tables(policies, &table, author)?);
+                }
+            }
+        }
         for table in &inputs {
             if self.owner().by_stored(table).is_none() {
                 moved = true;
@@ -8980,6 +9440,7 @@ impl Store {
                 cut: Some(Cut::at(Pos::at(since))),
                 ..read.clone()
             };
+            let prepared = then.map_or(prepared, |then| &then.prepared);
             Some(
                 self.run(prepared, identity, &read)
                     .await?
@@ -8990,7 +9451,29 @@ impl Store {
         } else {
             None
         };
-        Ok(Some(Resume { since, prior }))
+        // A mark or resolution after `since` is a change to its target
+        // row (SPEC 8 §8.4): a row of the read's table ships again; one of
+        // a table it reads besides cannot be told apart, so the read opens
+        // fresh.
+        let mut merged = HashSet::new();
+        let root = self
+            .owner()
+            .table(&query.table)
+            .map(|table| table.stored.clone())
+            .ok();
+        for (table, row) in self.merged_since(since).await? {
+            if Some(&table) == root.as_ref() {
+                merged.insert(row);
+            } else if inputs.contains(&table) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Resume {
+            since,
+            prior,
+            then: then.map(|then| then.policies.clone()),
+            merged,
+        }))
     }
 
     /// A session's serializable commit as this relay uploads it, under
@@ -9318,8 +9801,18 @@ impl Client {
             .any(|rows| rows.contains(row))
     }
 
+    /// Whether one-shot request `id`'s answer is still being judged, or
+    /// rows it asked for whole have not arrived (see `Client::owed`).
+    fn owes(&self, id: u64) -> bool {
+        self.owed.get(&id).is_some_and(|rows| {
+            rows.as_ref()
+                .is_none_or(|rows| rows.iter().any(|row| self.whole.contains_key(row)))
+        })
+    }
+
     fn forget_once(&mut self, id: u64) {
         self.answers.remove(&id);
+        self.owed.remove(&id);
         self.reads.remove(&id);
         self.port.queues.outbox.borrow_mut().retain(|message| {
             !matches!(message, SyncMessage::Read { id: read, span: ReadSpan::Once { .. }, .. } if *read == id)
@@ -9435,6 +9928,8 @@ impl Client {
             visibility_moved: false,
             answers: HashMap::new(),
             advice: HashMap::new(),
+            #[cfg(feature = "e2ee-client")]
+            parked_advice: HashMap::new(),
             pushed: HashMap::new(),
             arrived: false,
             relayed_fetches: Vec::new(),
@@ -9445,6 +9940,7 @@ impl Client {
             catalogued: false,
             context: None,
             whole: HashMap::new(),
+            owed: HashMap::new(),
             deferred: VecDeque::new(),
             releasing: None,
             forgotten: false,
@@ -9475,6 +9971,21 @@ impl Client {
 }
 
 // ---- client ---------------------------------------------------------------
+
+/// The refusal of a commit that authors encrypted text column `column`
+/// over a link without `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
+fn encrypted_text_merge_unsupported(column: &str) -> Error {
+    Error {
+        reason: Some(Reason::EncryptedTextMergeUnsupported),
+        ..Error::new(
+            ErrorCode::WriteRejected,
+            format!(
+                "the commit writes encrypted text column {column} over a link that does not \
+                 support encrypted text merges: upgrade the client"
+            ),
+        )
+    }
+}
 
 /// The refusal of a commit written under a schema version the server has
 /// not deployed (INV-SYNC-52).
@@ -9693,6 +10204,7 @@ impl Db {
         include_deleted: bool,
         view: &ReadViewSourceSpec,
         through: u64,
+        admitted: bool,
     ) -> Result<Option<(PreparedQuery, ReadSpec)>, Error> {
         // A history read lists versions and a flat join tuples, not the
         // rows a replica caches.
@@ -9700,11 +10212,18 @@ impl Db {
             return Ok(None);
         }
         // Only which rows the view holds matters: ids, not values (whose
-        // large chunks may not be here yet), nor included rows.
+        // large chunks may not be here yet), nor included rows. `admitted`:
+        // the rows the read itself admits, by its required includes and
+        // relations too.
         let mut query = remote_query(query).into_owned();
         query.select = Some(Vec::new());
-        query.includes.clear();
-        query.array_subqueries.clear();
+        if admitted {
+            query.includes.retain(|include| include.require);
+            query.array_subqueries = required_arrays(&query.array_subqueries);
+        } else {
+            query.includes.clear();
+            query.array_subqueries.clear();
+        }
         let prepared = PreparedQuery {
             query,
             binding: binding.clone(),
@@ -9741,6 +10260,14 @@ impl Db {
     /// row a pending write touches waits for the server's own word on it.
     /// Each pass reads the view again, so rows that move up into a window
     /// are checked too.
+    ///
+    /// `ask_only`, for a one-shot read that admits its rows by other rows
+    /// ([`admits_by_other_rows`]): the answer cannot say a row it leaves out
+    /// left, only that the read no longer admits it, so each row the read
+    /// admits here and the answer leaves out is asked for whole instead of
+    /// evicted. The server ships it as it is, or its eviction. Returns the
+    /// rows asked for.
+    #[allow(clippy::too_many_arguments)]
     async fn evict_unanswered(
         &self,
         query: Query,
@@ -9749,13 +10276,14 @@ impl Db {
         view: &ReadViewSourceSpec,
         listed: &[[u8; 16]],
         through: u64,
-    ) -> Result<(), Error> {
+        ask_only: bool,
+    ) -> Result<Vec<WholeRow>, Error> {
         let active_schema = self.operation_schema();
         let Some((prepared, read)) = self
-            .listed_view(&query, &binding, include_deleted, view, through)
+            .listed_view(&query, &binding, include_deleted, view, through, ask_only)
             .await?
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
         let (table, head, base) = {
@@ -9779,7 +10307,7 @@ impl Db {
             // Ordering by a value whose chunks are not here yet: the rows
             // are reconciled by a later answer.
             let rows = match inner.run(&prepared, None, &read).await {
-                Err(error) if crate::large::is_missing(&error) => return Ok(()),
+                Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
                 rows => rows?,
             };
             let mut stale: Vec<RowUuid> = rows
@@ -9793,10 +10321,11 @@ impl Db {
                 stale.retain(|row| !client.holds_row(&table, row.0.as_bytes()));
             }
             if stale.is_empty() || stale == previous {
-                return Ok(());
+                return Ok(Vec::new());
             }
             let mut evict = Vec::new();
             let mut ask = Vec::new();
+            let mut asked = Vec::new();
             for &row in &stale {
                 let id = row.0.as_bytes().to_vec();
                 for image in inner.images_where(&table, false, "id = ?1", &[&id]).await? {
@@ -9808,7 +10337,9 @@ impl Db {
                     if !image.at.accepted() || image.at.seq > through || overlaid {
                         continue;
                     }
-                    if head.as_ref().is_none_or(|head| *head == image.key) {
+                    if ask_only {
+                        asked.push((table.clone(), *row.0.as_bytes(), image.key));
+                    } else if head.as_ref().is_none_or(|head| *head == image.key) {
                         evict.push((row, image.key));
                     } else if let (Some(head), Some(base)) = (&head, &base)
                         && *base == image.key
@@ -9834,6 +10365,12 @@ impl Db {
             }
             for named in ask {
                 inner.ask_whole(named, 0).await?;
+            }
+            if ask_only {
+                // Nothing left the view, so a second pass would judge the
+                // same rows.
+                inner.ask_whole_all(&asked).await?;
+                return Ok(asked);
             }
             previous = stale;
         }
@@ -10083,6 +10620,88 @@ impl Db {
                         on,
                     },
                 ));
+            }
+        }
+        // A branch-view write over a live base whose head row this replica
+        // held no version of copied the base's row: it was built on that
+        // version, which the authority merges its text over when the head
+        // has a version by then, or the base moved (SPEC 11 §11.4). A
+        // delete names it too: a serializable one is checked against it
+        // (INV-TX-20).
+        if relayed.is_none() {
+            for (index, op) in ops.iter().enumerate() {
+                let (name, row, target) = match op {
+                    StagedOp::Update(name, row, _, opts) => (name, row, &opts.target),
+                    StagedOp::Upsert(name, row, _, _, opts) => (name, row, &opts.target),
+                    StagedOp::Delete(name, row, opts) => (name, row, &opts.target),
+                    _ => continue,
+                };
+                let WriteTarget::BranchView {
+                    head,
+                    base: Some(BranchViewBase::Current(base)),
+                } = target
+                else {
+                    continue;
+                };
+                if by_row
+                    .get(&(name.clone(), *row))
+                    .and_then(|ops| ops.first())
+                    != Some(&index)
+                {
+                    continue;
+                }
+                // Stored-name ops key their selectors as the write layout
+                // does (`Store::write_layout`), by the source's branch columns.
+                let owner = inner.owner();
+                let Some(source) = owner.by_stored(name) else {
+                    continue;
+                };
+                let mut table = source.physical();
+                if table.branch_key_names.is_empty() {
+                    table.branch_key_names = source.branch_by.clone();
+                }
+                let (head_key, base_key) = (table.selector_key(head)?, table.selector_key(base)?);
+                if head_key == base_key
+                    || bases.iter().any(|(at, base): &(usize, WireBase)| {
+                        *at == index && (base.key == head_key || base.key == base_key)
+                    })
+                {
+                    continue;
+                }
+                let base_row = (table.stored.clone(), *row, base_key.clone());
+                let newest = inner
+                    .client()
+                    .expect("client")
+                    .pending
+                    .borrow()
+                    .newest(&base_row);
+                let on = match newest {
+                    Some(tx) => Some(BuiltOn::Own { back: seq - tx }),
+                    None => {
+                        let held = inner
+                            .client()
+                            .expect("client")
+                            .baselines
+                            .get(&base_row)
+                            .cloned();
+                        let image = match held {
+                            Some(image) => image,
+                            None => {
+                                inner
+                                    .upstream_baseline(&base_row.0, *row, &base_key)
+                                    .await?
+                            }
+                        };
+                        image.and_then(|image| match image.written {
+                            _ if image.at.accepted() => Some(BuiltOn::Seq(image.at.seq)),
+                            Some((_, node, tx)) => Some(BuiltOn::Commit { node, tx }),
+                            None => None,
+                        })
+                    }
+                };
+                if let Some(on) = on {
+                    bases.push((index, WireBase { key: base_key, on }));
+                }
             }
         }
         // A relayed commit is a session's, not this store's: its refusal is
@@ -10447,7 +11066,8 @@ impl Store {
 impl Db {
     /// Ask the server for one read and wait for its answer, unless the
     /// link cannot answer or `deadline` passes. Returns the server seq the
-    /// answer is complete through, if it answered, or why it refused.
+    /// answer is complete through and the rows it listed, if it answered,
+    /// or why it refused.
     /// `strict` (a Remote read): the read waits for an answer while the
     /// link is down or there is no server, asking again on each new
     /// connection, since an answer the last one owed is lost with it.
@@ -10466,7 +11086,7 @@ impl Db {
         coverage: Option<&dyn Fn() -> bool>,
         strict: bool,
         view: &ReadViewSourceSpec,
-    ) -> Result<Option<Pos>, Error> {
+    ) -> Result<Option<(Pos, Vec<[u8; 16]>)>, Error> {
         let tier = reach.tier;
         let lease = self.write_operation().await;
         // Held on a live link: leaving it (even for a new attempt) releases
@@ -10620,13 +11240,46 @@ impl Db {
                 }
             }
         };
-        // A current answer lists its result's rows: cached rows the
-        // replica's settled view of it holds and the answer lacks lost their
-        // listing (INV-SYNC-14), though no subscription saw them leave.
-        let Some((through, _listed)) = answer else {
-            return Ok(None);
-        };
-        Ok(Some(through))
+        // A read that admits its rows by other rows reports once the rows
+        // its answer left out, asked for whole, arrived (or their
+        // evictions did): until then the replica may hold them as it last
+        // had them (INV-SYNC-48). A read that could fall back to local data
+        // stops waiting as it would for its answer.
+        if answer.is_some()
+            && let Some((id, connection)) = request.asked
+        {
+            let waited = self
+                .poll_operation(|| {
+                    let inner = self.inner.without_overlay();
+                    let client = inner.client().expect("client");
+                    if !client.owes(id) {
+                        return Poll::Ready(Ok(()));
+                    }
+                    // As for its answer: a link this store refused answers
+                    // nothing, and a Remote read fails with why.
+                    if strict && let Some(error) = client.refused_link() {
+                        return Poll::Ready(Err(error.clone()));
+                    }
+                    let replaced = client.connection > connection;
+                    drop(client);
+                    if (!strict && (replaced || !answerable(inner)))
+                        || deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending
+                })
+                .await;
+            if let Some(mut client) = self.inner.without_overlay().client_mut() {
+                client.owed.remove(&id);
+            }
+            waited?;
+        }
+        // An answer lists its result's rows (as of `at`, for a pinned
+        // read): cached rows the replica's settled view of it holds and the
+        // answer lacks lost their listing (INV-SYNC-14), though no
+        // subscription saw them leave.
+        Ok(answer)
     }
 
     /// Observe only between SQL operations. A wait for a remote answer releases
@@ -10730,6 +11383,17 @@ impl Db {
             client.unreported_rejections.remove(&tx);
         }
         fate
+    }
+
+    /// A rejection of this local transaction was reported (a caller of
+    /// [`Db::observe_transaction`] heard it): a later [`Db::wait_for_sync`]
+    /// doesn't report it again.
+    /// Synchronous, so its caller decides it with nothing in between: the
+    /// set is in memory, outside the store's write operations.
+    pub fn mark_rejection_reported(&self, tx: u64) {
+        if let Some(mut client) = self.inner.client_mut() {
+            client.unreported_rejections.remove(&tx);
+        }
     }
 
     /// Like [`Db::wait_for_transaction`], but a rejection it sees stays
@@ -10910,6 +11574,24 @@ impl Db {
         self.inner.composite_scans.get()
     }
 
+    /// The tables this store scanned for its newest commit seq since it
+    /// opened, in order: those its `_jazz_meta` row did not cover yet
+    /// (see `commit_seq`). Empty once every table is covered.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn seq_scans_for_test(&self) -> Vec<String> {
+        self.inner.seq_scans.borrow().clone()
+    }
+
+    /// Make the next commit seq cover abort the process once it has
+    /// written its triggers and row, before its transaction commits: a
+    /// crash test's injection point.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn abort_in_seq_cover_for_test(&self) {
+        self.inner.abort_in_seq_cover.set(true);
+    }
+
     /// One-shot read records, answer slots, and queued one-shot requests.
     #[cfg(any(test, feature = "testing"))]
     pub fn pending_once_state_for_test(&self) -> (usize, usize, usize) {
@@ -11082,7 +11764,11 @@ impl Db {
     /// backend acts for, with its claims); wait with
     /// [`Db::permission_advice`]. Without a connected upstream the answer
     /// is `Unknown`: a replica's own policy evidence may be incomplete, so
-    /// it never decides locally.
+    /// it never decides locally. On a database with encryption hooks, an
+    /// insert or update goes up with its cells sealed, as the write would
+    /// carry them: it is sealed, then sent, once its answer is awaited
+    /// ([`Db::permission_advice`]), and one that cannot be sealed on its own
+    /// is `Unknown`, unsent.
     pub fn request_permission_advice(
         &self,
         action: PermissionAdviceAction,
@@ -11101,11 +11787,30 @@ impl Db {
             None => Acting::Own,
         };
         let port = self.inner.upstream.borrow().as_ref().map(Rc::downgrade);
+        // An insert or update on a database with encryption hooks goes up
+        // sealed, and sealing waits for the store: it is parked here and
+        // sealed by the wait for its answer (`permission_advice`).
+        #[cfg(feature = "e2ee-client")]
+        if self.inner.e2ee_hooks().is_some()
+            && matches!(
+                action,
+                PermissionAdviceAction::Insert { .. } | PermissionAdviceAction::Update { .. }
+            )
+        {
+            self.inner.session_control(SessionControl::ParkAdvice {
+                id,
+                port,
+                action: Box::new(action),
+                acting,
+            });
+            return id;
+        }
         self.inner.session_control(SessionControl::RequestAdvice {
             id,
             port,
-            action: Box::new(action),
+            action: Some(Box::new(action)),
             acting,
+            parked: false,
         });
         id
     }
@@ -11113,6 +11818,8 @@ impl Db {
     /// The answer to a [`Db::request_permission_advice`]; `Unknown` if the
     /// link fails or the request was cancelled first.
     pub async fn permission_advice(&self, id: u64) -> PermissionAdvice {
+        #[cfg(feature = "e2ee-client")]
+        self.send_parked_advice(id).await;
         self.poll_operation(|| {
             let inner = self.inner.without_overlay();
             let Some(mut client) = inner.client_mut() else {
@@ -11135,10 +11842,62 @@ impl Db {
         .await
     }
 
+    /// Seal and send the request `id` parked for sealing
+    /// ([`Db::request_permission_advice`]), if it still is: `Unknown`,
+    /// unsent, when it can't be sealed on its own ([`Db::sealed_advice`]).
+    #[cfg(feature = "e2ee-client")]
+    async fn send_parked_advice(&self, id: u64) {
+        let parked = {
+            let _operation = self.write_operation().await;
+            self.inner
+                .without_overlay()
+                .client_mut()
+                .and_then(|mut client| client.parked_advice.remove(&id))
+        };
+        let Some((port, action, acting)) = parked else {
+            return;
+        };
+        // Taken from the parked ones, the request is this wait's alone until
+        // it is sent: a wait dropped before then cancels it.
+        let unsent = UnsentAdvice {
+            inner: &self.inner,
+            id,
+        };
+        #[cfg(any(test, feature = "testing"))]
+        if self.inner.pausing_advice_seal.replace(false) {
+            let mut yielded = false;
+            poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        let action = self.sealed_advice(*action).await.map(Box::new);
+        self.inner.session_control(SessionControl::RequestAdvice {
+            id,
+            port,
+            action,
+            acting,
+            parked: true,
+        });
+        std::mem::forget(unsent);
+    }
+
     /// Resolve an outstanding request as `Unknown`: its waiter is removed,
     /// a request not yet sent is never sent, and a late answer is ignored.
     pub fn cancel_permission_advice_request(&self, id: u64) {
         self.inner.session_control(SessionControl::CancelAdvice(id));
+    }
+
+    /// How many permission advice requests this client still keeps: parked,
+    /// waiting for their answer, or answered and not yet taken.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn advice_requests_kept_for_test(&self) -> usize {
+        self.inner.client().map_or(0, |client| client.advice.len())
     }
 
     /// Dry-run `action` as `identity` (`None`: a trusted link) and roll it
@@ -11229,6 +11988,8 @@ impl Db {
             return Ok(());
         }
         // Everything one tick applies commits together.
+        // Not covered here (`Store::cover_commit_seq`): a replica ticks
+        // when it only reads, and must leave its file as it was.
         let conn = self.inner.without_overlay().conn.clone();
         conn.db_scope("sync_tick", async || self.client_apply().await)
             .await?;
@@ -11308,6 +12069,7 @@ impl Db {
                 matches!(
                     message,
                     SyncMessage::Rows { .. }
+                        | SyncMessage::MergeRows { .. }
                         | SyncMessage::AccessLost { .. }
                         | SyncMessage::Settled { .. }
                         | SyncMessage::ConnectionSettled { .. }
@@ -11343,6 +12105,27 @@ impl Db {
                     break;
                 };
                 match message {
+                    // Rows with merge annotations, and the fates they
+                    // settle: the rows install, then each fate, in this
+                    // same pass (SPEC 8 §8.3, §8.4.1). The annotations are
+                    // kept in memory: this store shows and passes on those
+                    // cells by them.
+                    SyncMessage::MergeRows {
+                        images,
+                        merges,
+                        tx_ids,
+                        fates,
+                    } => {
+                        inner.note_received_origins(&merges);
+                        for (id, outcome, global) in fates.into_iter().rev() {
+                            queue.push_front(SyncMessage::Fate {
+                                id,
+                                outcome,
+                                global,
+                            });
+                        }
+                        queue.push_front(SyncMessage::Rows { images, tx_ids });
+                    }
                     // Rows and evictions name stored tables and columns, as
                     // this store mirrors its upstream's.
                     SyncMessage::Rows { images, tx_ids } => {
@@ -11355,6 +12138,11 @@ impl Db {
                             .into_iter()
                             .filter_map(|image| inner.stored_image(image))
                             .collect();
+                        // Over a link with encrypted text merges, a cell
+                        // that came without an annotation is unmarked.
+                        if inner.merges_on_link(inner.upstream_features()) {
+                            inner.note_unmarked(&images);
+                        }
                         inner
                             .begin_current_batch(images.iter().map(|image| {
                                 (
@@ -11533,15 +12321,27 @@ impl Db {
                             let resumable = client.whole.is_empty();
                             let mut live_watermark = None;
                             let mut once = false;
+                            let mut asks = None;
                             if let Some(read) = client.reads.get_mut(&id) {
                                 let (listed, save_after) = match &mut read.lifetime {
-                                    ReadLifetime::Once { historical } => {
+                                    // A one-shot answer lists its result, as
+                                    // of its `at` too: a pinned read's
+                                    // listing judges the cached rows as of
+                                    // that position, so a row that left the
+                                    // result by then leaves the replica,
+                                    // though nothing else would say so
+                                    // (jazz#6399). Versions past it are not
+                                    // its to judge (`evict_unanswered`).
+                                    // One that admits its rows by other rows
+                                    // asks for the rows it leaves out whole
+                                    // ([`admits_by_other_rows`]); its read
+                                    // reports once they arrived.
+                                    ReadLifetime::Once { .. } => {
                                         once = true;
-                                        (
-                                            (!*historical)
-                                                .then(|| members.clone().unwrap_or_default()),
-                                            global,
-                                        )
+                                        if admits_by_other_rows(&read.query) {
+                                            asks = Some(id);
+                                        }
+                                        (Some(members.clone().unwrap_or_default()), global)
                                     }
                                     ReadLifetime::Live(live) => {
                                         // Answered, it is no longer refused: a
@@ -11588,11 +12388,16 @@ impl Db {
                                         listed,
                                         through,
                                         if save_after { read.watermark } else { None },
+                                        asks,
                                     ));
                                 }
                             }
                             if once {
                                 client.reads.remove(&id);
+                            }
+                            // Judged below, before the read may report.
+                            if let Some(id) = asks {
+                                client.owed.insert(id, None);
                             }
                             if let Some(slot) = client.answers.get_mut(&id) {
                                 *slot = Some(Ok((at, members.unwrap_or_default())));
@@ -11976,10 +12781,35 @@ impl Db {
         // replica's view of that result holds and the server's lacks lost
         // their listing (INV-SYNC-14), as rows a commit took away do. A
         // resumed opening lists its result too.
-        for (query, binding, include_deleted, view, listed, through, watermark) in answered_remotes
+        for (query, binding, include_deleted, view, listed, through, watermark, asks) in
+            answered_remotes
         {
-            self.evict_unanswered(query, binding, include_deleted, &view, &listed, through)
-                .await?;
+            let asked = self
+                .evict_unanswered(
+                    query,
+                    binding,
+                    include_deleted,
+                    &view,
+                    &listed,
+                    through,
+                    asks.is_some(),
+                )
+                .await;
+            if let Some(id) = asks {
+                let client = &mut *self.inner.without_overlay().client_mut().expect("client");
+                match &asked {
+                    // A read already dropped is owed nothing.
+                    Ok(rows) => {
+                        if let Some(slot) = client.owed.get_mut(&id) {
+                            *slot = Some(rows.clone());
+                        }
+                    }
+                    Err(_) => {
+                        client.owed.remove(&id);
+                    }
+                }
+            }
+            asked?;
             if let Some(watermark) = watermark {
                 let inner = self.inner.without_overlay();
                 if inner.client().expect("client").whole.is_empty() {
@@ -12054,6 +12884,14 @@ impl Db {
         let had_batch = inner
             .client()
             .is_some_and(|client| client.port.queues.owes());
+        // An app with an encrypted text column opens only on a link that
+        // takes part in its merges: it would otherwise read and write the
+        // column last-writer-wins (SPEC 8 §8.1.1). Hosts name a link's
+        // features as they attach it, before its first send.
+        if let Some(error) = inner.lacks_text_merges() {
+            inner.refuse_upstream(error);
+            return Ok(());
+        }
         let demand = inner.chunks.take_demand();
         let (mut out, mut reads, wanted) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -12525,6 +13363,40 @@ impl Store {
     /// The upstream sent what this store cannot follow (a catalogue it
     /// cannot mirror): drop the link, and fail every remote read with
     /// `error` until the next connection answers it afresh.
+    /// Why this store may not use its upstream link: its app declares an
+    /// encrypted text column and the link did not negotiate
+    /// `FEATURE_ENCRYPTED_TEXT_MERGE`. `None` when it may, or when no link
+    /// is up.
+    fn lacks_text_merges(&self) -> Option<Error> {
+        let features = {
+            let client = self.client()?;
+            if !client.port.connected() {
+                return None;
+            }
+            let transport = client.port.transport.borrow();
+            let transport = transport.as_ref()?;
+            transport.borrow().features()
+        };
+        if features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0 {
+            return None;
+        }
+        let owner = self.owner();
+        let column = owner.tables.values().find_map(|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| super::text_marks::sealed_text(column))
+                .map(|column| format!("{}.{}", table.name, column.name))
+        })?;
+        Some(Error::new(
+            ErrorCode::Protocol,
+            format!(
+                "this app's encrypted text column {column} needs a server that supports \
+                 encrypted text merges; this one does not: upgrade the server"
+            ),
+        ))
+    }
+
     fn refuse_upstream(&self, error: Error) {
         self.detach_upstream();
         if let Some(mut client) = self.client_mut() {
@@ -12665,6 +13537,7 @@ impl Store {
             return (Vec::new(), Vec::new());
         };
         let mut answers = Vec::new();
+        let mut listings = Vec::new();
         let can_wait = may_wait(client.hint.get());
         let now = Instant::now();
         let mut ready = Vec::new();
@@ -12688,7 +13561,10 @@ impl Store {
                 });
                 continue;
             }
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)));
+            // An answer whose left-out rows are owed whole is served once
+            // they arrived.
+            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
+                && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
@@ -12696,6 +13572,7 @@ impl Store {
                 continue;
             }
             let answer = client.answers.remove(&fetch.upstream).flatten();
+            client.owed.remove(&fetch.upstream);
             let SyncMessage::Read { id, .. } = &fetch.message else {
                 continue;
             };
@@ -12711,19 +13588,22 @@ impl Store {
                         binding,
                         include_deleted,
                         view,
-                        span: ReadSpan::Once { at },
+                        span: ReadSpan::Once { .. },
                         ..
                     } = &fetch.ask
-                        && at.is_none()
                     {
-                        answers.push((
-                            (**query).clone(),
-                            binding.clone(),
-                            *include_deleted,
-                            (**view).clone(),
-                            listed,
-                            through.seq,
-                        ));
+                        if admits_by_other_rows(query) {
+                            listings.push((*id, through.seq, listed));
+                        } else {
+                            answers.push((
+                                (**query).clone(),
+                                binding.clone(),
+                                *include_deleted,
+                                (**view).clone(),
+                                listed,
+                                through.seq,
+                            ));
+                        }
                     }
                     ready.push((*id, fetch.message));
                 }
@@ -12744,6 +13624,9 @@ impl Store {
         client.relayed_fetches = kept;
         let session = &mut self.sessions.borrow_mut()[index];
         session.outbox.extend(refused);
+        for (id, through, listed) in listings {
+            session.fetched_listed.insert(id, (through, listed));
+        }
         let ready = ready
             .into_iter()
             .map(|(id, message)| {
@@ -12814,16 +13697,57 @@ impl Store {
     /// result settled under the same one ([`Since::context`]).
     pub(crate) fn read_context(&self, index: usize) -> Option<[u8; 32]> {
         let session = &self.sessions.borrow()[index];
-        if session.bundle.is_none() && session.claims.is_none() {
-            return None;
-        }
-        let bytes =
-            postcard::to_allocvec(&(session.bundle.map(|bundle| bundle.0), &session.claims))
-                .expect("a session's bundle and claims encode");
-        Some(jazz_types::sha256::derive_key(
-            "jazz session read context v1",
-            &bytes,
-        ))
+        read_context_of(session.bundle, &session.claims)
+    }
+
+    /// The schema and policies a result session `index` settled under
+    /// `context` was read by, when `context` is not the session's now but
+    /// names another published bundle with the session's claims (see
+    /// [`Then`]): the session's version, governed by that bundle's
+    /// policies. `None` when no bundle matches (the claims changed, or the
+    /// result was read unpinned).
+    pub(crate) async fn settled_view(
+        &self,
+        index: usize,
+        context: [u8; 32],
+    ) -> Result<Option<(Rc<Schema>, Rc<Schema>)>, Error> {
+        let (bundle, claims, version) = {
+            let session = &self.sessions.borrow()[index];
+            (session.bundle, session.claims.clone(), session.version)
+        };
+        // Only a pinned session moves between bundles.
+        let Some(bundle) = bundle else {
+            return Ok(None);
+        };
+        // A cached bundle still has to name `context` with this session's
+        // own claims, as a scan would find it.
+        let known = self
+            .settled_bundles
+            .borrow()
+            .get(&context)
+            .copied()
+            .filter(|old| read_context_of(Some(*old), &claims) == Some(context));
+        let found = match known {
+            Some(old) => Some(old),
+            None => crate::catalogue::bundle_ids(&self.conn)
+                .await?
+                .into_iter()
+                .find(|old| read_context_of(Some(*old), &claims) == Some(context)),
+        };
+        let Some(old) = found.filter(|old| *old != bundle) else {
+            return Ok(None);
+        };
+        self.settled_bundles.borrow_mut().insert(context, old);
+        let (Some((written, _)), Some((_, governing))) =
+            (self.bundle(&bundle).await?, self.bundle(&old).await?)
+        else {
+            return Ok(None);
+        };
+        // Named as the session reads now (its declared version, else its
+        // bundle's write version), governed by the old bundle's policies.
+        Ok(self
+            .governed_by(version.unwrap_or(written), governing.clone())
+            .map(|view| (view, governing)))
     }
 
     /// The schema whose policies govern session `index`: its bundle's,
@@ -13096,16 +14020,43 @@ impl Store {
         version: crate::ids::SchemaVersionId,
         policies: Rc<Schema>,
     ) -> Option<Rc<Schema>> {
-        if policies.bundle.is_some() && policies.jazz.version_id() == version {
-            return Some(Rc::new((*policies).clone().with_policies_of(policies)));
-        }
-        let admitted = self.admitted();
-        let jazz = if version == self.owner_version.get() {
-            &self.owner().jazz
-        } else {
-            &admitted.iter().find(|(id, _)| *id == version)?.1
+        // Built once for what it is built from: a thin session resolves its
+        // view per request, and building one clones a whole schema.
+        let built = GovernedFrom {
+            policies,
+            names: self.names(),
+            admitted: self.admitted(),
+            owner: self.owner(),
+            owner_version: self.owner_version.get(),
         };
-        Some(Rc::new(self.named(jazz).with_policies_of(policies)))
+        let key = (version, built.policies.bundle);
+        if let Some((from, view)) = self.governed_views.borrow().get(&key)
+            && from.same_as(&built)
+        {
+            return Some(view.clone());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.governed_builds.set(self.governed_builds.get() + 1);
+        let view = Rc::new(
+            if built.policies.bundle.is_some() && built.policies.jazz.version_id() == version {
+                (*built.policies)
+                    .clone()
+                    .with_policies_of(built.policies.clone())
+            } else {
+                let jazz = if version == built.owner_version {
+                    &built.owner.jazz
+                } else {
+                    &built.admitted.iter().find(|(id, _)| *id == version)?.1
+                };
+                self.named(jazz).with_policies_of(built.policies.clone())
+            },
+        );
+        let mut cache = self.governed_views.borrow_mut();
+        if cache.len() >= GOVERNED_VIEWS_MAX && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, (built, view.clone()));
+        Some(view)
     }
 
     /// `image`'s deltas made whole over the versions they name (SPEC
@@ -13236,6 +14187,41 @@ impl Store {
     /// this store holds a stale version, so the watermarks that may count
     /// it as held are forgotten and none is stored (see `Client::whole`). `seq`: a version of the row
     /// an own commit produced, which this store must hold too (0 for none).
+    /// Ask for each of `rows` whole, in one `ResendWhole`: rows an answer
+    /// left out though this store's view of the read admits them
+    /// (`evict_unanswered`). Unlike [`Self::ask_whole`], no resume point is
+    /// forgotten (jazz#6459): the store still holds each row at a version
+    /// the server shipped, as the points that count it say. If the row
+    /// changed, the server ships its new version whole; if it is gone for
+    /// this reader, its eviction forgets the points that hold it, as any
+    /// eviction does. Results still settle no watermark while a row is
+    /// owed.
+    async fn ask_whole_all(&self, rows: &[WholeRow]) -> Result<(), Error> {
+        let client = &mut *self.client_mut().expect("client");
+        let asked: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                let owed = client.whole.entry((*row).clone()).or_default();
+                // Not already asked for, in a message still to go out.
+                *owed == 0 && !client.port.queues.outbox.borrow().iter().any(|message| {
+                    matches!(message, SyncMessage::ResendWhole { rows } if rows.iter().any(
+                        |held| held.0 == row.0 && held.1 == row.1 && held.2 == row.2 && held.3 == 0
+                    ))
+                })
+            })
+            .map(|(table, id, key)| (table.clone(), *id, key.clone(), 0))
+            .collect();
+        if !asked.is_empty() {
+            client
+                .port
+                .queues
+                .outbox
+                .borrow_mut()
+                .push(SyncMessage::ResendWhole { rows: asked });
+        }
+        Ok(())
+    }
+
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
         self.forget_watermarks_holding(&table, &[id]).await?;
         let client = &mut *self.client_mut().expect("client");
@@ -13733,11 +14719,20 @@ impl Db {
         // are served from this store first, in the order they came.
         self.inner.without_overlay().relayed_refusals(index);
         let (relayed, answers) = self.inner.without_overlay().relayed_fetches_ready(index);
-        // The upstream's answers list their results' rows: cached rows
-        // they left out are not served as the reader's (INV-SYNC-14).
+        // The upstream's answers list their results' rows (as of `at`, for
+        // a pinned read): cached rows they left out are not served as the
+        // reader's (INV-SYNC-14).
         for (query, binding, include_deleted, view, listed, through) in answers {
-            self.evict_unanswered(query, binding, include_deleted, &view, &listed, through)
-                .await?;
+            self.evict_unanswered(
+                query,
+                binding,
+                include_deleted,
+                &view,
+                &listed,
+                through,
+                false,
+            )
+            .await?;
         }
         for message in relayed.into_iter().rev() {
             inbound.push_front(message);
@@ -14130,6 +15125,11 @@ impl Db {
                     }
                 }
                 keys.extend(composite_keys(table, sets.iter(), &cells));
+                // A mark, copy or resolution row ships to whoever holds its
+                // target row (SPEC 8 §8.4): it matches the target's id watch.
+                if let Some(target) = inner.merge_row_target(&image).await? {
+                    keys.push(target);
+                }
             }
             written_keys.push(((table.clone(), *row, key.clone()), keys));
         }
@@ -14280,7 +15280,21 @@ impl Db {
                     touched.insert((table, row, key));
                 }
             }
+            let merges_here = inner.merges_on_link(self.session_features(index));
+            let merges_table = inner.merge_table().ok().map(|table| table.stored);
             for ((table, row, key), keys) in &written_keys {
+                // Merge rows travel only over a link that takes part in
+                // encrypted text merges.
+                if merges_table.as_ref() == Some(table)
+                    && (!merges_here
+                        || !(keys.iter().any(|k| watch.contains(k))
+                            && readable(inner, &policies, table, *row, key, policy).await?))
+                {
+                    // A merge row this reader may not read (R19) ships
+                    // nothing, not even an eviction: it would tell of a
+                    // merge on a row the reader no longer sees.
+                    continue;
+                }
                 if keys.iter().any(|k| watch.contains(k)) {
                     // A version the replica already knows it may not read
                     // (evicted, or hidden in a view) ships again only once
@@ -14389,6 +15403,7 @@ impl Db {
                     resume.as_ref().is_some_and(|resume| {
                         reset
                             && row.seq <= Pos::at(resume.since)
+                            && !resume.merged.contains(&row.id)
                             && resume
                                 .prior
                                 .as_ref()
@@ -14624,12 +15639,31 @@ impl Db {
                             prior.iter().filter(|row| !now.contains(row)).copied(),
                         )
                         .await?;
+                    // A prior read under another bundle's policies is the
+                    // one the client names (its read context): a client
+                    // may name any bundle. A deletion it learns of, so,
+                    // must be of a row the session's own policies read as
+                    // of `since`; the listing drops the others anyway.
+                    let then = resume.as_ref().is_some_and(|resume| resume.then.is_some());
+                    let policies = inner.session_policies(index);
                     for (row, images) in gone {
                         let watched = watched(&row);
                         for image in images {
                             // A deletion is a change the client learns of
                             // as such; it leaves the result by itself.
-                            if watched || image.deleted {
+                            let deleted = image.deleted
+                                && (!then
+                                    || readable_version(
+                                        inner,
+                                        &policies,
+                                        &table,
+                                        row,
+                                        &image.key,
+                                        Pos::at(resume.as_ref().map_or(0, |resume| resume.since)),
+                                        policy,
+                                    )
+                                    .await?);
+                            if watched || deleted {
                                 touched.insert((table.clone(), row, image.key));
                             }
                         }
@@ -14648,6 +15682,7 @@ impl Db {
                         owner: id,
                         identity: policy,
                         policies: inner.session_policies(index),
+                        then: resume.as_ref().and_then(|resume| resume.then.clone()),
                         out: &mut extra,
                         watch: &mut watch,
                         held: &mut held_rows,
@@ -15033,6 +16068,82 @@ impl Db {
                     SyncMessage::Catalogue(catalogue)
                 });
             }
+            // Encrypted text merges (SPEC 8 §8.3, §8.4): annotations and
+            // merge rows with the rows, and with each accepted fate its
+            // commit's marks and eager inputs. A relay ships a cell it
+            // cannot annotate `Unknown`, and the row again once it can.
+            // A row the reader lost takes its merge rows with it (R19): they
+            // read as their target row.
+            if inner.merges_on_link(self.session_features(index)) {
+                let mut lost = Vec::new();
+                for eviction in &evictions {
+                    if let SyncMessage::AccessLost { table, id, key, .. } = eviction {
+                        lost.extend(
+                            inner
+                                .merge_rows_of_target(table, RowUuid::from_bytes(*id), key)
+                                .await?,
+                        );
+                    }
+                }
+                evictions.extend(lost);
+            }
+            let mut merges = Vec::new();
+            let mut fate_extras: HashMap<TxId, MergeExtras> = HashMap::new();
+            if !inner.sessions.borrow()[index].merge_fetches.is_empty() {
+                self.retry_merge_fetches(index).await?;
+            }
+            if inner.merges_on_link(self.session_features(index)) {
+                let reader = (&*policies, policy);
+                // Rows shipped with a cell of unknown origin ship again once
+                // their annotations arrived.
+                let awaited = std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_awaited);
+                for (table, row, key) in awaited {
+                    let Some(image) = inner.current_image(&table, row, &key).await? else {
+                        continue;
+                    };
+                    if !inner.merge_known(&image).await? {
+                        inner.sessions.borrow_mut()[index]
+                            .merge_awaited
+                            .insert((table, row, key));
+                    } else if readable(inner, &policies, &table, row, &key, policy).await? {
+                        images.push(image);
+                    }
+                }
+                let (extras, unknown) = inner.merge_extras(&images, reader).await?;
+                for i in unknown {
+                    let image = &images[i];
+                    let named = (image.table.clone(), image.id, image.key.clone());
+                    inner.ask_annotated(named).await?;
+                    inner.sessions.borrow_mut()[index].merge_awaited.insert((
+                        image.table.clone(),
+                        RowUuid::from_bytes(image.id),
+                        image.key.clone(),
+                    ));
+                }
+                history_seqs.extend(extras.history.iter().copied());
+                merges = extras.merges;
+                images.extend(extras.images);
+                let fates: Vec<(TxId, u64)> = inner.sessions.borrow()[index]
+                    .outbox
+                    .iter()
+                    .filter_map(|message| match message {
+                        SyncMessage::Fate {
+                            id,
+                            outcome: Outcome::Accepted { at, .. },
+                            ..
+                        } => Some((*id, *at)),
+                        _ => None,
+                    })
+                    .collect();
+                for (id, at) in fates {
+                    let extras = inner
+                        .with_tx_ids(inner.fate_extras(at, reader).await?)
+                        .await?;
+                    if !extras.is_empty() {
+                        fate_extras.insert(id, extras);
+                    }
+                }
+            }
             let tx_ids = if history_seqs.is_empty() {
                 Vec::new()
             } else {
@@ -15126,7 +16237,19 @@ impl Db {
                 // What each read holds reaches the replica before any listing
                 // that would drop a row it holds.
                 out.extend(session.watch.take_holds());
-                out.extend(std::mem::take(&mut session.outbox));
+                // A fate's merge rows and inputs go as rows just ahead of it,
+                // joined with it into one message at the end.
+                for message in std::mem::take(&mut session.outbox) {
+                    if let SyncMessage::Fate { id, .. } = &message
+                        && let Some(extras) = fate_extras.get_mut(id)
+                    {
+                        out.push(SyncMessage::Rows {
+                            images: std::mem::take(&mut extras.images),
+                            tx_ids: std::mem::take(&mut extras.tx_ids),
+                        });
+                    }
+                    out.push(message);
+                }
                 out.extend(settled);
                 // The connection's position follows the tick's rows, settles
                 // and fates, when it moved: a read's settle no longer moves what
@@ -15136,6 +16259,7 @@ impl Db {
                     matches!(
                         message,
                         SyncMessage::Rows { .. }
+                            | SyncMessage::MergeRows { .. }
                             | SyncMessage::AccessLost { .. }
                             | SyncMessage::Settled { .. }
                             | SyncMessage::Fate { .. }
@@ -15180,7 +16304,9 @@ impl Db {
                 };
                 let mut shipped = HashSet::new();
                 for message in &mut out {
-                    let SyncMessage::Rows { images, .. } = message else {
+                    let (SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. }) =
+                        message
+                    else {
                         continue;
                     };
                     let mut bases = Vec::new();
@@ -15252,6 +16378,20 @@ impl Db {
                         }
                     }
                     images.retain(|image| !is_own(image));
+                    // The bases ship with their merge rows and annotations,
+                    // as any image does (SPEC 8 §8.4).
+                    if inner.merges_on_link(self.session_features(index)) && !bases.is_empty() {
+                        let (extras, unknown) =
+                            inner.merge_extras(&bases, (&*policies, policy)).await?;
+                        for i in unknown {
+                            let base = &bases[i];
+                            inner
+                                .ask_annotated((base.table.clone(), base.id, base.key.clone()))
+                                .await?;
+                        }
+                        merges.extend(extras.merges);
+                        bases.extend(extras.images);
+                    }
                     for base in bases {
                         if !images.iter().any(|image| {
                             image.table == base.table
@@ -15269,7 +16409,9 @@ impl Db {
                 });
             }
             for message in &mut out {
-                if let SyncMessage::Rows { images, .. } = message {
+                if let SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. } =
+                    message
+                {
                     inner.mark_written(images).await?;
                 }
             }
@@ -15280,7 +16422,7 @@ impl Db {
             let mut unreadable = std::mem::take(&mut inner.sessions.borrow_mut()[index].unreadable);
             for message in &mut out {
                 match message {
-                    SyncMessage::Rows { images, .. } => {
+                    SyncMessage::Rows { images, .. } | SyncMessage::MergeRows { images, .. } => {
                         for image in images.iter_mut() {
                             unreadable.remove(&(
                                 image.table.clone(),
@@ -15311,6 +16453,9 @@ impl Db {
                     generation: session.generation,
                 }
             };
+            // Rows with annotations, and fates with their marks, travel as
+            // `MergeRows` (SPEC 8 §8.3, §8.4.1).
+            let out = with_fate_extras(with_merges(out, merges), fate_extras);
             for message in out {
                 // A failed or backed-up client is dropped, never waited
                 // on: one slow client must not stall the others, and its
@@ -15459,6 +16604,44 @@ impl Db {
         schema.policies_from.clone().unwrap_or(schema)
     }
 
+    /// The read a session's result settled under another bundle ran as
+    /// (see [`Store::settled_view`]): `query` prepared as `prepare` prepares
+    /// it, on a handle that reads by that bundle's policies.
+    async fn settled_under(
+        &self,
+        index: usize,
+        since: Option<&Since>,
+        context: Option<[u8; 32]>,
+        prepare: impl FnOnce(&Db) -> Result<PreparedQuery, Error>,
+    ) -> Result<Option<Then>, Error> {
+        let Some(settled) = since
+            .and_then(|since| since.context)
+            .filter(|settled| Some(*settled) != context)
+        else {
+            return Ok(None);
+        };
+        let Some((view, policies)) = self
+            .inner
+            .without_overlay()
+            .settled_view(index, settled)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let db = Db {
+            inner: self.inner.clone(),
+            view: Some(view),
+            defer_fetches: self.defer_fetches,
+            origin: None,
+        };
+        // A query the old bundle's schema cannot prepare (a renamed table
+        // or column) opens fresh.
+        let Ok(prepared) = prepare(&db) else {
+            return Ok(None);
+        };
+        Ok(Some(Then { prepared, policies }))
+    }
+
     async fn session_db(&self, index: usize) -> Db {
         let view = self.inner.without_overlay().session_schema(index).await;
         Db {
@@ -15467,6 +16650,91 @@ impl Db {
             defer_fetches: self.defer_fetches,
             origin: None,
         }
+    }
+
+    /// Answer session `index`'s `FetchMergeInputs` from this store: a
+    /// `MergeRows` with what the reader may read of the inputs (SPEC 8
+    /// §8.4). `false`: this store lacks some of them (a relay), and nothing
+    /// was sent, unless `partial` (the relay's upstream has answered).
+    async fn answer_merge_fetch(
+        &self,
+        index: usize,
+        fetch: &MergeFetch,
+        partial: bool,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.without_overlay();
+        let row = RowUuid::from_bytes(fetch.row);
+        // Only an encrypted text cell has merge inputs.
+        if !inner.sealed_columns(&fetch.table).contains(&fetch.column) {
+            return Ok(true);
+        }
+        let policy = inner.session_policy(index);
+        let policies = inner.session_policies(index);
+        let mut extras = MergeExtras::default();
+        inner
+            .merge_inputs(
+                (&fetch.table, row, &fetch.branch),
+                &fetch.column,
+                fetch.at,
+                (&policies, policy),
+                false,
+                &mut extras,
+            )
+            .await?;
+        if extras.incomplete && !partial {
+            return Ok(false);
+        }
+        let extras = inner.with_tx_ids(extras).await?;
+        if !extras.is_empty() {
+            inner.sessions.borrow_mut()[index]
+                .outbox
+                .push(SyncMessage::MergeRows {
+                    images: extras.images,
+                    merges: extras.merges,
+                    tx_ids: extras.tx_ids,
+                    fates: Vec::new(),
+                });
+        }
+        Ok(true)
+    }
+
+    /// Session `index`'s parked `FetchMergeInputs` (a relay's), answered
+    /// once its store holds the inputs, or as they are once the upstream
+    /// has had `MERGE_FETCH_WAIT` to answer.
+    async fn retry_merge_fetches(&self, index: usize) -> Result<(), Error> {
+        let parked = std::mem::take(
+            &mut self.inner.without_overlay().sessions.borrow_mut()[index].merge_fetches,
+        );
+        let mut still = Vec::new();
+        for (fetch, since) in parked {
+            let partial = since.elapsed() >= MERGE_FETCH_WAIT;
+            if !self.answer_merge_fetch(index, &fetch, partial).await? {
+                still.push((fetch, since));
+            }
+        }
+        self.inner.without_overlay().sessions.borrow_mut()[index]
+            .merge_fetches
+            .extend(still);
+        Ok(())
+    }
+
+    /// The optional wire features session `index`'s link negotiated.
+    fn session_features(&self, index: usize) -> crate::wire::WireFeatures {
+        let subscriber = {
+            let inner = self.inner.without_overlay();
+            let sessions = inner.sessions.borrow();
+            SubscriberId {
+                slot: index,
+                generation: sessions[index].generation,
+            }
+        };
+        self.inner
+            .transports
+            .borrow()
+            .get(&subscriber)
+            .map_or(crate::wire::FEATURE_NONE, |port| {
+                port.transport.borrow().features()
+            })
     }
 
     async fn serve(&self, index: usize, message: SyncMessage) -> Result<(), Error> {
@@ -15682,15 +16950,30 @@ impl Db {
                 // A session reads by its bundle's policies and its claims: it
                 // resumes only from a result settled under the same ones
                 // (others may have shown other rows), else opens fresh.
+                // One settled under another bundle with the same claims (a
+                // deploy re-pins the session to a new one) resumes from what
+                // that bundle's policies showed.
                 let context = inner.read_context(index);
-                if let Some(since) = since.filter(|since| since.context == context) {
+                let then = db
+                    .settled_under(index, since.as_ref(), context, |db| {
+                        Ok(with_claims(
+                            db.prepare_query_bound(&query, prepared.binding.clone())?,
+                        ))
+                    })
+                    .await?;
+                if let Some(since) =
+                    since.filter(|since| since.context == context || then.is_some())
+                {
                     let resume = inner
                         .resume_from(
                             &prepared,
                             policy,
                             &resume_read,
                             &support,
-                            since.through,
+                            Settled {
+                                since: since.through,
+                                then: then.as_ref(),
+                            },
                             false,
                         )
                         .await?;
@@ -15701,6 +16984,42 @@ impl Db {
                 inner.sessions.borrow_mut()[index]
                     .support
                     .insert(id, support);
+            }
+            // A cell's merge inputs the replica lacks (SPEC 8 §8.4), under
+            // the row's read policy. A relay that cannot answer whole yet
+            // asks its upstream and answers once it can.
+            SyncMessage::FetchMergeInputs {
+                table,
+                branch,
+                row,
+                column,
+                at,
+            } => {
+                if !self
+                    .inner
+                    .without_overlay()
+                    .merges_on_link(self.session_features(index))
+                {
+                    return Err(unsupported(
+                        "FetchMergeInputs over a link that did not negotiate encrypted text merges",
+                    ));
+                }
+                let fetch = MergeFetch {
+                    table,
+                    branch,
+                    row,
+                    column,
+                    at,
+                };
+                if !self.answer_merge_fetch(index, &fetch, false).await? {
+                    let inner = self.inner.without_overlay();
+                    inner.fetch_merge_upstream(&fetch);
+                    let fetches = &mut inner.sessions.borrow_mut()[index].merge_fetches;
+                    if fetches.len() >= MAX_PARKED_MERGE_FETCHES {
+                        fetches.remove(0);
+                    }
+                    fetches.push((fetch, Instant::now()));
+                }
             }
             // Rows the replica could not apply a delta to: each ships
             // whole (or as an eviction), as the replica lacks the version
@@ -16028,7 +17347,14 @@ impl Db {
                     // Only from a result settled under this session's bundle
                     // and claims.
                     let context = inner.read_context(index);
-                    match since.filter(|since| since.context == context) {
+                    let then = db
+                        .settled_under(index, since.as_ref(), context, |db| {
+                            Ok(with_claims(
+                                db.prepare_query_bound(&query, prepared.binding.clone())?,
+                            ))
+                        })
+                        .await?;
+                    match since.filter(|since| since.context == context || then.is_some()) {
                         Some(since) => {
                             inner
                                 .resume_from(
@@ -16036,7 +17362,10 @@ impl Db {
                                     policy,
                                     &read,
                                     &support,
-                                    since.through,
+                                    Settled {
+                                        since: since.through,
+                                        then: then.as_ref(),
+                                    },
                                     prepared.request_claims.is_some(),
                                 )
                                 .await?
@@ -16054,16 +17383,35 @@ impl Db {
                 // store answers only later: there a missing chunk is what
                 // makes the read wait for the fetch before it answers.
                 let local = inner.client().is_none() && inner.chunks.never_fetches();
-                let rows = if local && !session_read_decodes_cells() {
-                    inner.run_without_cells(&prepared, policy, &read).await?
-                } else {
-                    inner.run(&prepared, policy, &read).await?
+                // A relayed read that admits its rows by other rows is
+                // served the rows its upstream listed, read without its
+                // window. Taken once the rows are read: a read still
+                // waiting for chunks fails before that, and is served again.
+                let listing = inner.sessions.borrow()[index]
+                    .fetched_listed
+                    .get(&id)
+                    .cloned();
+                let run = match &listing {
+                    Some(_) => listed_read(&prepared),
+                    None => std::borrow::Cow::Borrowed(&prepared),
                 };
+                let mut rows = if local && !session_read_decodes_cells() {
+                    inner.run_without_cells(&run, policy, &read).await?
+                } else {
+                    inner.run(&run, policy, &read).await?
+                };
+                inner.sessions.borrow_mut()[index]
+                    .fetched_listed
+                    .remove(&id);
+                if let Some((through, listed)) = &listing {
+                    listed_only(&query, &mut rows, *through, listed);
+                }
                 let unchanged: HashSet<RowUuid> = rows
                     .iter()
                     .filter(|row| {
                         resume.as_ref().is_some_and(|resume| {
                             row.seq <= Pos::at(resume.since)
+                                && !resume.merged.contains(&row.id)
                                 && resume
                                     .prior
                                     .as_ref()
@@ -16127,6 +17475,7 @@ impl Db {
                     owner: id,
                     identity: policy,
                     policies: inner.session_policies(index),
+                    then: resume.as_ref().and_then(|resume| resume.then.clone()),
                     out: &mut extra,
                     watch: &mut watch,
                     held: &mut held,
@@ -16203,6 +17552,25 @@ impl Db {
                         }
                     }
                 }
+                // Encrypted text merges: annotations and merge rows with the
+                // answer's rows; a relay ships a cell it cannot annotate
+                // `Unknown` and asks for the row whole (SPEC 8 §8.4, §8.13).
+                let mut merges = Vec::new();
+                if inner.merges_on_link(self.session_features(index)) {
+                    let (extras, unknown) =
+                        inner.merge_extras(&images, (&*policies, policy)).await?;
+                    // Shipped flagged `Unknown`: the replica treats the
+                    // cells as pending inputs and asks again (SPEC 8 §8.13).
+                    for i in unknown {
+                        let image = &images[i];
+                        inner
+                            .ask_annotated((image.table.clone(), image.id, image.key.clone()))
+                            .await?;
+                    }
+                    seqs.extend(extras.history.iter().copied());
+                    merges = extras.merges;
+                    images.extend(extras.images);
+                }
                 let mut tx_ids = inner.tx_ids(&seqs).await?;
                 tx_ids.extend(named);
                 let through = at.unwrap_or_else(|| inner.served_through());
@@ -16217,9 +17585,10 @@ impl Db {
                 }));
                 session.outbox.extend(lost);
                 session.outbox.extend(hidden);
-                session
-                    .outbox
-                    .extend(rows_messages(images, tx_ids, ROWS_MESSAGE_BYTES));
+                session.outbox.extend(with_merges(
+                    rows_messages(images, tx_ids, ROWS_MESSAGE_BYTES),
+                    merges,
+                ));
                 session.outbox.push(SyncMessage::Settled {
                     id,
                     through,
@@ -16352,6 +17721,20 @@ impl Db {
                             (result, rows, Vec::new())
                         }
                         None => match (async {
+                            // A writer that does not take part in encrypted
+                            // text merges would build on values as sent and
+                            // drop other writers' edits (E2EE §5.7).
+                            if let Some(column) =
+                                self.inner.without_overlay().authored_sealed_text(&ops)
+                                && self.session_features(index)
+                                    & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE
+                                    == 0
+                            {
+                                return Err((
+                                    encrypted_text_merge_unsupported(&column),
+                                    Vec::new(),
+                                ));
+                            }
                             let who =
                                 commit_who(policy, &acting).map_err(|error| (error, Vec::new()))?;
                             {
@@ -17223,6 +18606,23 @@ impl Db {
         // applied: a base on a rejected commit rejects the upload. A relay
         // renames the bases for its upstream; the authority resolves them.
         let by_row = self.inner.without_overlay().row_ops(&ops);
+        // What a serializable upload's latest-only writes were built on,
+        // which `built` keeps none of (INV-TX-20).
+        let latest = if matches!(kind, WireKind::Serializable { .. }) && !relay {
+            match self
+                .inner
+                .without_overlay()
+                .latest_only_bases(id, identity.as_ref(), &prepared, &bases)
+                .await
+            {
+                Ok(latest) => latest,
+                Err(error) => {
+                    return Err((error, mentioned(self.inner.without_overlay()).await));
+                }
+            }
+        } else {
+            HashMap::new()
+        };
         let (bases, mut built, landed) = {
             let inner = self.inner.without_overlay();
             let resolved = if let Err(error) = inner.check_bases(&prepared, &by_row, &bases) {
@@ -17334,6 +18734,15 @@ impl Db {
         // The unit lands in one scope: its writes, its fate and settlement,
         // its hold's release, the relay's upload record and the bases it
         // was built on. Any failure undoes all of it.
+        self.inner
+            .without_overlay()
+            .cover_commit_seq()
+            .await
+            .map_err(|e| (e, Vec::new()))?;
+        let inherit_policies = self.view_policies();
+        // A serializable upload is first-committer-wins against what each
+        // written row was built on (INV-TX-20), checked where it lands.
+        let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
@@ -17348,17 +18757,41 @@ impl Db {
                 inner.possession.replace(Some(Rc::new(possession)));
                 inner.merge_bases.replace(std::mem::take(&mut built));
                 inner.as_sent.borrow_mut().clear();
+                inner.forget_decisions();
+                inner.start_decision_log();
+                inner.deciding.set(!relay);
                 let applied = (async {
+                    inner.note_inherited_merge_bases(&prepared).await?;
+                    inner
+                        .check_inherited_merge_bases(&inherit_policies, identity)
+                        .await?;
                     for op in &prepared {
                         inner.apply_as(op, who, seq, None, Some(retention)).await?;
                     }
+                    // Encrypted text cells whose merge decision said
+                    // "merge" get their marks with the writes (E2EE §5.7).
+                    // Only the authority decides: a relay forwards and
+                    // never records marks.
+                    if relay {
+                        inner.forget_decisions();
+                    } else {
+                        inner.insert_marks(seq, Some(retention)).await?;
+                    }
                     inner.finish_checks(seq).await?;
+                    if serializable {
+                        inner
+                            .check_serializable_bases(&ops, &prepared, &latest, seq)
+                            .await?;
+                    }
                     inner.settle_possession().await
                 })
                 .await;
                 inner.possession.take();
                 inner.merging.set(false);
                 built = inner.merge_bases.take();
+                inner.inherited_merge_bases.take();
+                inner.forget_decisions();
+                inner.deciding.set(false);
                 // Rows a text merge changed are not as their writer sent them
                 // (an unmerged text write notes no value as sent).
                 merged = inner
@@ -17442,7 +18875,12 @@ impl Db {
             })
             .await;
         let rows = match landed_unit.map_err(|e| (e, Vec::new()))? {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                if !trial {
+                    self.inner.without_overlay().log_landed_decisions();
+                }
+                rows
+            }
             Err((error, true)) => {
                 return Err((error, mentioned(self.inner.without_overlay()).await));
             }
@@ -17643,6 +19081,50 @@ async fn readable_version(
 /// the commit rebases like any other (#5249). A version superseded before
 /// the grant stays unreadable. A relay judges "current" by its own store,
 /// which may lag; its upstream judges again.
+impl Store {
+    /// Check each inherited merge base noted for the upload being applied
+    /// ([`Store::note_inherited_merge_bases`]): it must be a version of the
+    /// base row this store holds and the writer may read (as an access proof
+    /// must, SPEC 19.4), or merging over it would disclose what it held.
+    /// Anything else rejects the commit, with one error whether the version
+    /// is absent or unreadable, and never falls back to writing the value as
+    /// sent: a store that cannot read the base's version (a shard that does
+    /// not hold the base key) fails the write closed. A trusted link
+    /// (`identity` `None`) is not checked.
+    pub(crate) async fn check_inherited_merge_bases(
+        &self,
+        policies: &Schema,
+        identity: Option<AuthorSubject>,
+    ) -> Result<(), Error> {
+        let inherited: Vec<_> = self
+            .inherited_merge_bases
+            .borrow()
+            .iter()
+            .map(|((table, row, _), (from, built, _))| (table.clone(), *row, from.clone(), *built))
+            .collect();
+        for (table, row, from, built) in inherited {
+            let (crate::db::sync::Built::Seq(seq) | crate::db::sync::Built::On(seq)) = built;
+            let at = Pos::at(seq);
+            let held = self.version_image(&table, row, &from, at).await?.is_some();
+            let readable = match identity {
+                None => true,
+                Some(identity) => {
+                    still_readable_version(self, policies, &table, row, &from, at, Some(identity))
+                        .await?
+                }
+            };
+            if !held || !readable {
+                return Err(Error::new(
+                    ErrorCode::WriteRejected,
+                    "a branch-view write names a base version of the row it copied that it cannot use: \
+                     another row's, on another branch than the view's base, or one it may not read or this store does not hold",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn still_readable_version(
     inner: &Store,
     policies: &Schema,
@@ -17922,14 +19404,21 @@ impl Db {
                 let mut spec = ReadSpec::of(&opts, inner).await?;
                 {
                     // It reads as far as the answer it fetched settled.
-                    if let Some(at) = fetched
+                    if let Some((at, _)) = &fetched
                         && spec.position == Position::Known
                     {
-                        spec.position = Position::At(at);
+                        spec.position = Position::At(*at);
                     }
-                    let (roots, left_out) = inner
-                        .run_for_reader_reporting(&prepared, identity, &spec, false)
+                    let run = match &fetched {
+                        Some(_) => listed_read(&prepared),
+                        None => std::borrow::Cow::Borrowed(&*prepared),
+                    };
+                    let (mut roots, left_out) = inner
+                        .run_for_reader_reporting(&run, identity, &spec, false)
                         .await?;
+                    if let Some((at, listed)) = &fetched {
+                        listed_only(&prepared.query, &mut roots, at.seq, listed);
+                    }
                     *unreadable.borrow_mut() = left_out;
                     inner
                         .nest_relations(&prepared, identity, &spec, roots)
@@ -19025,5 +20514,96 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(block_on(store.stored_namespace()).unwrap(), Some([8; 16]));
+    }
+
+    /// A store that read "no namespace" remembers that absence, so its
+    /// reads stop asking SQLite; when the namespace then arrives
+    /// (`persist_namespace`, its only writer), the next read returns it.
+    /// Lower-level: the cached absence lives in the store's facts, which
+    /// no public API shows apart from the reads it saves.
+    #[test]
+    fn a_namespace_persisted_after_reading_none_is_read_next() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use jazz_model::model::public_schema::SchemaBuilder;
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let alice = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = alice.inner.as_ref();
+        assert_eq!(block_on(store.stored_namespace()).unwrap(), None);
+        assert_eq!(
+            block_on(store.stored_namespace()).unwrap(),
+            None,
+            "the absence is read again from what the store knows"
+        );
+        block_on(store.persist_namespace([9; 16])).unwrap();
+        assert_eq!(block_on(store.stored_namespace()).unwrap(), Some([9; 16]));
+    }
+
+    /// Alice's store keeps each node's code in memory once it is
+    /// interned, and forgets one interned inside a savepoint that rolls
+    /// back: the code it held may go to another node, so a kept one would
+    /// name the wrong node.
+    ///
+    /// A unit test: node codes are internal to the store (no public call
+    /// shows them), and no public call rolls back right after interning
+    /// one, so this drives the store's own savepoint.
+    ///
+    /// ```text
+    /// savepoint: intern bob -> code c, roll back
+    /// intern carol -> may take c
+    /// intern bob   -> a code of its own, as `_jazz_nodes` says
+    /// ```
+    #[test]
+    fn a_rolled_back_savepoint_forgets_the_node_codes_it_interned() {
+        use crate::db::{Db, DbConfig, DbIdentity};
+        use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::options::block_on;
+        use crate::storage::Scoped;
+        use jazz_model::model::public_schema::SchemaBuilder;
+
+        let schema = crate::schema::JazzSchema::new(&SchemaBuilder::new().build()).unwrap();
+        let alice = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let store = alice.inner.as_ref();
+        let (bob, carol) = ([0xb0; 16], [0xca; 16]);
+        let stored = |node: [u8; 16]| -> Option<i64> {
+            block_on(store.conn.cached_row(
+                "SELECT n FROM _jazz_nodes WHERE node = ?1",
+                [node.to_vec()],
+                |r| r.get(0),
+            ))
+            .optional()
+            .unwrap()
+        };
+
+        block_on(store.conn.db_scope_then("node", async || {
+            let code = store.node_code(bob).await.unwrap();
+            assert_eq!(store.node_code(bob).await.unwrap(), code, "kept");
+            Scoped::Undo(())
+        }))
+        .unwrap();
+        assert_eq!(stored(bob), None, "the savepoint rolled bob's row back");
+
+        let carol_code = block_on(store.node_code(carol)).unwrap();
+        let bob_code = block_on(store.node_code(bob)).unwrap();
+        assert_ne!(bob_code, carol_code);
+        assert_eq!(stored(bob), Some(bob_code));
+        assert_eq!(stored(carol), Some(carol_code));
+        assert_eq!(block_on(store.node_code(bob)).unwrap(), bob_code);
     }
 }

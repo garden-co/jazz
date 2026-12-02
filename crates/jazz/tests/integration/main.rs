@@ -23,6 +23,8 @@ mod band_chat_room_list_plan;
 mod binding_host;
 #[path = "../branch_column_evolution.rs"]
 mod branch_column_evolution;
+#[path = "../branch_view_partial_updates.rs"]
+mod branch_view_partial_updates;
 #[path = "../branch_view_sync.rs"]
 mod branch_view_sync;
 #[path = "../branch_views.rs"]
@@ -47,6 +49,12 @@ mod column_operators;
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../created_by_index.rs"]
+mod created_by_index;
+#[path = "../created_by_seek.rs"]
+mod created_by_seek;
+#[path = "../created_by_wake.rs"]
+mod created_by_wake;
 #[path = "../deferred_durability_acks.rs"]
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
@@ -64,6 +72,14 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_marks.rs"]
+mod e2ee_text_merge_marks;
+#[path = "../e2ee_text_merge_schema.rs"]
+mod e2ee_text_merge_schema;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_wire.rs"]
+mod e2ee_text_merge_wire;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
@@ -88,6 +104,8 @@ mod follow_memo_policy;
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]
 mod gather_policy_double_ref;
+#[path = "../held_rows.rs"]
+mod held_rows;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../host_tables.rs"]
@@ -212,6 +230,8 @@ mod schema_renames;
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
 mod serializable_sqlite;
+#[path = "../serializable_stale_base.rs"]
+mod serializable_stale_base;
 #[path = "../serializable_sync.rs"]
 mod serializable_sync;
 #[path = "../serializable_windows.rs"]
@@ -325,3 +345,6 @@ mod write_receipt_owner;
 
 #[path = "../transaction_read_prefix.rs"]
 mod transaction_read_prefix;
+
+#[path = "../listed_view_required_relations.rs"]
+mod listed_view_required_relations;

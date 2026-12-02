@@ -32,7 +32,7 @@ export declare class EncryptionRuntime {
 
 export declare class JazzCore {
   /** Open the core's storage and serve it in this process. */
-  static open(options: { appId?: string; backendSecret: string; adminSecret: string; dataDir?: string; inMemory?: boolean; blobs?: "files" | "s3" | "sqlite"; blobsDir?: string; s3Bucket?: string; s3Region?: string; s3Endpoint?: string; s3Prefix?: string; telemetryCollectorUrl?: string }): Promise<JazzCore>
+  static open(options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }): Promise<JazzCore>
   /**
    * The app this core serves: the one its store keeps, or the one it was
    * opened with in memory.
@@ -102,7 +102,7 @@ export declare class NapiDb {
   requestUpdatePermissionAdvice(table: string, rowId: Uint8Array, patch: Uint8Array, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): string | PendingNativePermissionAdvice
   requestDeletePermissionAdvice(table: string, rowId: Uint8Array, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): string | PendingNativePermissionAdvice
   /** Admit a verified device account for this backend runtime only. */
-  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string): void
+  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): void
   insert(table: string, cells: Uint8Array, options?: InsertOptions | undefined | null): Write
   insertInTransaction(openTransactionId: string, table: string, cells: Uint8Array, options?: InsertOptions | undefined | null): Uint8Array
   update(table: string, rowId: Uint8Array, patch: Uint8Array, options?: UpdateOptions | undefined | null): Write
@@ -118,6 +118,16 @@ export declare class NapiDb {
    * reach this encoded boundary.
    */
   updateLargeValues(table: string, rowId: Uint8Array, patch: Uint8Array, mutations: JsonValue, updatedAtMs?: number | undefined | null): Write
+  /**
+   * Typed partial-value updates with `{ head?, base?, updatedAtMs? }`:
+   * through a branch view, the edits apply to the value the view shows.
+   */
+  updateLargeValuesWithOptions(table: string, rowId: Uint8Array, patch: Uint8Array, mutations: JsonValue, options?: UpdateOptions | undefined | null): Write
+  /**
+   * Typed partial-value updates staged inside an open transaction, with
+   * `{ head?, base?, updatedAtMs? }`.
+   */
+  updateLargeValuesInTransactionWithOptions(openTransactionId: string, table: string, rowId: Uint8Array, patch: Uint8Array, mutations: JsonValue, options?: UpdateOptions | undefined | null): void
   upsert(table: string, rowId: Uint8Array, cells: Uint8Array, options?: UpsertOptions | undefined | null): Write
   upsertInTransaction(openTransactionId: string, table: string, rowId: Uint8Array, cells: Uint8Array, options?: UpsertOptions | undefined | null): void
   delete(table: string, rowId: Uint8Array, options?: DeleteOptions | undefined | null): Write
@@ -156,7 +166,7 @@ export declare class NapiDb {
    * hand proof bytes to an old constructor, and an old client cannot enter
    * the proof-bearing path.
    */
-  static openMemoryWithSelfSignedProof(schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string): NapiDb
+  static openMemoryWithSelfSignedProof(schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): NapiDb
   /** Open the durable store in directory `data_path` (one SQLite file). */
   static openPersistent(dataPath: string, schema: Uint8Array, config: Uint8Array): NapiDb
   /**
@@ -164,7 +174,7 @@ export declare class NapiDb {
    * distinct ABI from the public raw-open entrypoint.
    */
   static openPersistentAsBackend(dataPath: string, schema: Uint8Array, config: Uint8Array): NapiDb
-  static openPersistentWithSelfSignedProof(dataPath: string, schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string): NapiDb
+  static openPersistentWithSelfSignedProof(dataPath: string, schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): NapiDb
   /**
    * Open an encrypted app's in-memory database with its runtime
    * installed (see [`EncryptionRuntime`]).
@@ -645,8 +655,17 @@ export interface DirOutcome {
 export interface EncryptionProof {
   token: string
   claimedAuthor: string
-  /** The session proof names its app. A device open always uses its runtime's app. */
+  /**
+   * The audience the token is signed for. A session proof names its app;
+   * a device open without one uses its runtime's app.
+   */
   appId?: string
+  /**
+   * The namespace the device account was founded in, when it is not the
+   * audience (a browser founds under its app's id and signs for its
+   * endpoint).
+   */
+  founding?: string
 }
 
 /** The Inspector's `explain`: how many clauses the read policy has, and the rows found. */
@@ -660,6 +679,14 @@ export interface ExplainedReadRow {
   id: string
   holds: Array<boolean>
 }
+
+/**
+ * The forward format this core serves on a Drive a handover moved (see
+ * `jazz_server::forward`): a `vercel()` handover installs a core on a
+ * retired Drive only if this says 1 or more, since any other core would
+ * open the stale store there.
+ */
+export declare function forwardSupported(): number
 
 /**
  * The bindings for `appJson` (a `jazz.app.json` text) in `lang` (`"ts"`):
@@ -802,7 +829,7 @@ export declare function schemaSourceHash(appJson: string): string
  * process at a time: the cores would share the process's storage cache
  * budget, so a second call fails until the first core has stopped.
  */
-export declare function serveCore(options: { appId: string; port: number; dataDir: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: "vercel-blob"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number }): ServedCore
+export declare function serveCore(options: { appId: string; port: number; dataDir: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; roleFromWorkload?: boolean; environment?: string } | { kind: "vercel-blob"; storeId?: string; prefix?: string; tokenFromWorkload?: boolean; environment?: string }; trustedWorkload?: { issuer: string; audience: string; subject: string }; backendSecret?: string; adminSecret?: string; shutdownTimeoutSecs?: number; maxConnections?: number; memoryLimitBytes?: number; memoryWarning?: { core: string; perVcpuBytes?: number; thresholdPercent?: number; everySecs?: number } }): ServedCore
 
 /**
  * Make the stopped store in `dataDir` serve `appId` from its next start. A

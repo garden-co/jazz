@@ -35,7 +35,7 @@ export async function serveEncryptedTestApp(
     app: config.app,
     permissions: config.permissions,
     authenticate: config.authenticate ?? acceptDeviceAccounts,
-    store: config.storage === "memory" ? memory() : sqlite({ path: storePath }),
+    store: config.storage === "memory" ? memory() : sqlite({ path: storePath, blobs: "sqlite" }),
   });
   await jazz.ready().catch(async (error) => {
     await jazz.close().catch(() => undefined);
@@ -88,12 +88,14 @@ export async function openEncryptedTestDevice(
     dataPath?: string;
     wait?: boolean;
     addCreatorAsMember?: boolean;
+    /** Name no app id, as the docs' Node example does: it learns it from the backend. */
+    withoutAppId?: boolean;
   },
   cleanups: Cleanups,
 ) {
   const session = await createJazzClient({
     serverUrl: host.serverUrl,
-    appId: host.jazz.appId,
+    ...(config.withoutAppId ? {} : { appId: host.jazz.appId }),
     app: config.app,
     permissions: config.permissions,
     store: config.accounts ?? memoryTestAccountStore(),

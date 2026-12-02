@@ -3706,7 +3706,7 @@ fn a_recovery_delivery_that_does_not_open_does_not_skip_the_registration() {
         assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
         drop(first);
         // The server alters the stored envelope: the row is there, nothing opens.
-        tamper(&path, "__e2ee_recovery_deliveries", "envelope", &[0xee; 64]);
+        tamper(&path, "__e2ee_recovery_deliveries", "envelope", [0xee; 64]);
         // The same device, opened afresh, reads what the server now shows.
         let again = device(&server, alice, store, 1, &settings);
         again.status(&server, &[]);

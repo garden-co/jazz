@@ -1494,6 +1494,8 @@ impl RelayWorker {
         self.claims = Some(claims.clone());
         let served = block_on(self.persistent.accept_subscriber(identity.author, claims))
             .map_err(RelayError::Host)?;
+        // Served in process: both ends run this build and its features.
+        served.set_features(jazz::wire::current_wire_features());
         let link = binding.connect_upstream();
         // The foreground store and this relay run the same build.
         link.set_features(jazz::wire::current_wire_features());
@@ -1747,6 +1749,9 @@ impl RelayWorker {
             client.authority = self.persistent.clone();
             client.served = block_on(self.persistent.accept_subscriber(author, claims.clone()))
                 .map_err(|error| error.to_string())?;
+            client
+                .served
+                .set_features(jazz::wire::current_wire_features());
             client.link = client.binding.connect_upstream();
             client
                 .link
@@ -2546,6 +2551,29 @@ fn foreground_command(
                 &patch,
                 mutations,
                 updated_at_ms.map(|ms| ms as f64),
+            )?;
+            let (tx_id, _) = client.track(write);
+            Response::TransactionCommitted {
+                tx_id: *tx_id.as_bytes(),
+            }
+        }
+        Request::UpdateLargeValuesWithOptions {
+            table,
+            row_id,
+            patch,
+            descriptors_json,
+            options_json,
+        } => {
+            let mutations: Vec<LargeValueUpdate> = serde_json::from_str(&descriptors_json)
+                .map_err(|error| {
+                    HostError::Argument(format!("invalid partial-value update descriptor: {error}"))
+                })?;
+            let write = binding.update_large_values_with_options(
+                &table,
+                &row_id,
+                &patch,
+                mutations,
+                &mutation_options(&options_json, None)?,
             )?;
             let (tx_id, _) = client.track(write);
             Response::TransactionCommitted {

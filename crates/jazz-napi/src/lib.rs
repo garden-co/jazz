@@ -550,6 +550,14 @@ pub fn test_wire_frame_corpus_features() -> String {
     jazz::wire::current_wire_features().to_string()
 }
 
+/// Test-only: whether this build takes encrypted text columns (the
+/// `e2ee-text-merge` gate), so the TypeScript tests know which of `main`'s
+/// refusal or the accepted column to expect.
+#[napi(js_name = "__testE2eeTextMerge", skip_typescript)]
+pub fn test_e2ee_text_merge() -> bool {
+    cfg!(feature = "e2ee-text-merge")
+}
+
 /// One row of the Inspector's `explain`: whether each read-policy clause holds.
 #[napi(object)]
 pub struct ExplainedReadRow {
@@ -981,8 +989,13 @@ enum Hooks<'a> {
 pub struct EncryptionProof {
     pub token: String,
     pub claimed_author: String,
-    /// The session proof names its app. A device open always uses its runtime's app.
+    /// The audience the token is signed for. A session proof names its app;
+    /// a device open without one uses its runtime's app.
     pub app_id: Option<String>,
+    /// The namespace the device account was founded in, when it is not the
+    /// audience (a browser founds under its app's id and signs for its
+    /// endpoint).
+    pub founding: Option<String>,
 }
 
 /// The end-to-end encryption runtime of an app, built over the private store
@@ -992,7 +1005,13 @@ pub struct EncryptionProof {
 #[napi]
 pub struct EncryptionRuntime {
     builder: encryption::RuntimeBuilder,
+    /// The store wake JavaScript set, if any. It is weak, so an idle runtime
+    /// lets Node exit, and holds the event loop only while the runtime waits
+    /// for the store to answer (see [`EncryptionRuntime::hold_loop_for_store`]).
+    store_wake: RefCell<Option<Rc<RefCell<StoreWakeCallback>>>>,
 }
+
+type StoreWakeCallback = ThreadsafeFunction<String, (), String, napi::Status, false, true>;
 
 #[napi]
 impl EncryptionRuntime {
@@ -1016,6 +1035,7 @@ impl EncryptionRuntime {
                 device_account_secret,
             )
             .map_err(napi::Error::from_reason)?,
+            store_wake: RefCell::default(),
         })
     }
 
@@ -1032,12 +1052,18 @@ impl EncryptionRuntime {
             .builder
             .start_build()
             .map_err(napi::Error::from_reason)?;
-        Ok(json_promise(env, future)?)
+        let promise = json_promise(env, future)?;
+        self.hold_loop_for_store(env)?;
+        Ok(promise)
     }
 
     /// Subscribe to new store requests and deadlines while serving the store.
     #[napi(js_name = "setStoreWake")]
-    pub fn set_store_wake(&self, callback: Option<Function<'_, String, ()>>) -> napi::Result<()> {
+    pub fn set_store_wake(
+        &self,
+        env: &Env,
+        callback: Option<Function<'_, String, ()>>,
+    ) -> napi::Result<()> {
         let callback = callback
             .map(|callback| {
                 callback
@@ -1045,31 +1071,84 @@ impl EncryptionRuntime {
                     .callee_handled::<false>()
                     .weak::<true>()
                     .build()
+                    .map(|callback| Rc::new(RefCell::new(callback)))
             })
             .transpose()?;
+        // The previous wake, if any, is released here and holds nothing.
+        self.store_wake.replace(callback.clone());
         self.builder.set_store_wake(callback.map(|callback| {
             Box::new(move |wake: jazz_e2ee_client::host::bridge::StoreWake| {
-                let _ = callback.call(wake.urgency(), ThreadsafeFunctionCallMode::NonBlocking);
+                let _ = callback
+                    .borrow()
+                    .call(wake.urgency(), ThreadsafeFunctionCallMode::NonBlocking);
             }) as Box<dyn Fn(_)>
         }));
-        Ok(())
+        self.hold_loop_for_store(env)
     }
 
     /// The store requests queued since the last call, each a JSON text.
     #[napi(js_name = "takeStoreRequests")]
-    pub fn take_store_requests(&self) -> Vec<String> {
-        let requests = self.builder.take_requests();
-        self.builder.drive(settle_promises);
-        requests
+    pub fn take_store_requests(&self, env: &Env) -> napi::Result<Vec<String>> {
+        let requests = self.take_requests_driven();
+        self.hold_loop_for_store(env)?;
+        Ok(requests)
     }
 
     /// The app's answer to a store request; `false` when no such request is
     /// outstanding (the answer is dropped).
     #[napi(js_name = "replyStore")]
-    pub fn reply_store(&self, id: String, ok: bool, payload: String) -> bool {
-        let accepted = self.builder.reply(&id, ok, &payload);
+    pub fn reply_store(
+        &self,
+        env: &Env,
+        id: String,
+        ok: bool,
+        payload: String,
+    ) -> napi::Result<bool> {
+        let accepted = self.reply_driven(&id, ok, &payload);
+        self.hold_loop_for_store(env)?;
+        Ok(accepted)
+    }
+}
+
+impl EncryptionRuntime {
+    /// `takeStoreRequests` without the event loop: what Rust tests call.
+    fn take_requests_driven(&self) -> Vec<String> {
+        let requests = self.builder.take_requests();
+        self.builder.drive(settle_promises);
+        requests
+    }
+
+    /// `replyStore` without the event loop: what Rust tests call.
+    fn reply_driven(&self, id: &str, ok: bool, payload: &str) -> bool {
+        let accepted = self.builder.reply(id, ok, payload);
         self.builder.drive(settle_promises);
         accepted
+    }
+
+    /// Refs the store wake while the runtime waits for the store's answer,
+    /// and unrefs it otherwise. The runtime asks for its next request through
+    /// the wake, often from inside `replyStore`, and Node delivers that call
+    /// on a later turn: if nothing else held the event loop (a script that
+    /// awaits `createJazzClient` before its database opens), Node would exit
+    /// with the call still queued and the caller's await unsettled. Before a
+    /// database opens, every request is issued or settled while JavaScript
+    /// calls into this runtime (`ready`, `takeStoreRequests`, `replyStore`),
+    /// so each call re-checks; once one opens, its tick scheduler holds the
+    /// loop until it closes. An idle runtime holds nothing, so a script that
+    /// never closes it can still exit.
+    // napi-rs deprecates manual ref counting in favour of clones, but a clone
+    // of a weak function holds no event loop: this needs the N-API ref.
+    #[allow(deprecated)]
+    fn hold_loop_for_store(&self, env: &Env) -> napi::Result<()> {
+        let Some(wake) = self.store_wake.borrow().clone() else {
+            return Ok(());
+        };
+        let mut wake = wake.borrow_mut();
+        if self.builder.awaiting_store() {
+            wake.refer(env)
+        } else {
+            wake.unref(env)
+        }
     }
 }
 
@@ -2083,7 +2162,8 @@ impl NapiDb {
     ) -> napi::Result<Self> {
         let how = proof.map_or(OpenAs::Untrusted, |proof| OpenAs::SelfSigned {
             token: &proof.token,
-            app_id: &runtime.builder.app_id,
+            app_id: proof.app_id.as_deref().unwrap_or(&runtime.builder.app_id),
+            founding: proof.founding.as_deref(),
             claimed_author: &proof.claimed_author,
         });
         Self::open_with(schema, config, path, how, Some(Hooks::Client(runtime)))
@@ -2328,10 +2408,16 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> js::Result<()> {
         Ok(self
             .binding()?
-            .admit_device_account_session(&token, &app_id, &claimed_author)
+            .admit_founded_device_account_session(
+                &token,
+                &app_id,
+                founding.as_deref(),
+                &claimed_author,
+            )
             .map_err(host_error)?)
     }
 
@@ -2457,6 +2543,58 @@ impl NapiDb {
                 .binding
                 .update_large_values(&table, &row_id, &patch, mutations, updated_at_ms);
         Ok(inner.write(&env, write)?)
+    }
+
+    /// Typed partial-value updates with `{ head?, base?, updatedAtMs? }`:
+    /// through a branch view, the edits apply to the value the view shows.
+    #[napi(js_name = "updateLargeValuesWithOptions")]
+    pub fn update_large_values_with_options(
+        &self,
+        env: Env,
+        table: String,
+        row_id: Uint8Array,
+        patch: Uint8Array,
+        mutations: JsonValue,
+        options: Option<UpdateOptions>,
+    ) -> js::Result<Write> {
+        let mutations = large_value_updates(mutations)?;
+        let inner = self.open_inner()?;
+        let write = inner.binding.update_large_values_with_options(
+            &table,
+            &row_id,
+            &patch,
+            mutations,
+            &update_options(options),
+        );
+        Ok(inner.write(&env, write)?)
+    }
+
+    /// Typed partial-value updates staged inside an open transaction, with
+    /// `{ head?, base?, updatedAtMs? }`.
+    #[napi(js_name = "updateLargeValuesInTransactionWithOptions")]
+    #[allow(clippy::too_many_arguments)] // The JS binding has six arguments plus the NAPI environment.
+    pub fn update_large_values_in_transaction_with_options(
+        &self,
+        env: &Env,
+        open_transaction_id: String,
+        table: String,
+        row_id: Uint8Array,
+        patch: Uint8Array,
+        mutations: JsonValue,
+        options: Option<UpdateOptions>,
+    ) -> js::Result<()> {
+        let mutations = large_value_updates(mutations)?;
+        Ok(self
+            .binding()?
+            .update_large_values_in_transaction_with_options(
+                &open_transaction_id,
+                &table,
+                &row_id,
+                &patch,
+                mutations,
+                &update_options(options),
+            )
+            .map_err(|error| sync_host_error(env, error))?)
     }
 
     #[napi(js_name = "upsert")]
@@ -2651,6 +2789,7 @@ impl NapiDb {
                     .app_id
                     .as_deref()
                     .ok_or_else(|| napi::Error::from_reason("missing proof appId"))?,
+                founding: proof.founding.as_deref(),
                 claimed_author: &proof.claimed_author,
             },
             None => OpenAs::Untrusted,
@@ -2711,10 +2850,12 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
         };
         Ok(Self::open_as(&schema, &config, None, how)?)
@@ -2759,10 +2900,12 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
         };
         Ok(Self::open_as(&schema, &config, Some(&data_path), how)?)
@@ -3919,7 +4062,7 @@ mod encryption_tests {
         let mut context = Context::from_waker(Waker::noop());
         let mut silent = runtime.builder.start_build().ok().unwrap();
         assert!(silent.as_mut().poll(&mut context).is_pending());
-        assert!(!runtime.take_store_requests().is_empty());
+        assert!(!runtime.take_requests_driven().is_empty());
         assert_eq!(
             runtime.builder.start_build().err(),
             Some(encryption::STILL_BUILDING)
@@ -3968,9 +4111,9 @@ mod encryption_tests {
                 .unwrap()
                 .to_owned()
         };
-        let requests = runtime.take_store_requests();
+        let requests = runtime.take_requests_driven();
         assert_eq!(requests.len(), 1);
-        assert!(runtime.reply_store(id(&requests[0]), false, "store unavailable".into()));
+        assert!(runtime.reply_driven(&id(&requests[0]), false, "store unavailable"));
         let Poll::Ready(Err(failure)) = failed.as_mut().poll(&mut context) else {
             panic!("readiness should report the failed store request");
         };
@@ -3986,13 +4129,13 @@ mod encryption_tests {
                 result.expect("the recovered store builds the runtime");
                 break;
             }
-            let requests = runtime.take_store_requests();
+            let requests = runtime.take_requests_driven();
             assert!(!requests.is_empty());
             for request in requests {
                 let request_id = id(&request);
                 let (ok, payload) = block_on(store(request));
                 assert!(ok, "{payload}");
-                assert!(runtime.reply_store(request_id, ok, payload));
+                assert!(runtime.reply_driven(&request_id, ok, &payload));
             }
         }
         assert!(runtime.builder.build_future().is_none(), "build completed");

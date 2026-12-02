@@ -134,7 +134,7 @@ import {
   type WebSocketNegotiation,
   type WireError,
 } from "./websocket.js";
-import { isRenewableAuthFailure, mapAuthReason } from "../auth-state.js";
+import { endsVerificationWait, isRenewableAuthFailure, mapAuthReason } from "../auth-state.js";
 import {
   createRecord,
   createRecordValueDecoder,
@@ -205,6 +205,7 @@ type NativeDbConstructor = {
     token: string,
     appId: string,
     claimedAuthor: string,
+    founding?: string,
   ): NativeDb;
   openPersistentWithSelfSignedProof?(
     dataPath: string,
@@ -213,6 +214,7 @@ type NativeDbConstructor = {
     token: string,
     appId: string,
     claimedAuthor: string,
+    founding?: string,
   ): NativeDb;
   openMemoryAsBackendKeyless?(
     schema: Uint8Array,
@@ -241,15 +243,27 @@ type NativeDbConstructor = {
     schema: Uint8Array,
     config: Uint8Array,
     runtime: unknown,
-    proof?: { token: string; claimedAuthor: string } | null,
+    proof?: EncryptedOpenProof | null,
   ): NativeDb;
   openPersistentEncrypted?(
     dataPath: string,
     schema: Uint8Array,
     config: Uint8Array,
     runtime: unknown,
-    proof?: { token: string; claimedAuthor: string } | null,
+    proof?: EncryptedOpenProof | null,
   ): NativeDb;
+};
+
+/**
+ * The device proof an encrypted open checks: `appId`, the audience the token
+ * is verified for (else the runtime's app id, its encryption domain), and
+ * `founding`, the app id the claimed author's account was founded under.
+ */
+type EncryptedOpenProof = {
+  token: string;
+  claimedAuthor: string;
+  appId?: string;
+  founding?: string;
 };
 
 /**
@@ -555,6 +569,23 @@ type NativeDb = {
     descriptors: unknown,
     updatedAtMs?: number | null,
   ): void;
+  /** `updateLargeValues` with `{ head?, base?, updatedAtMs? }`: a branch view. */
+  updateLargeValuesWithOptions?(
+    table: string,
+    rowId: Uint8Array,
+    patch: Uint8Array,
+    descriptors: unknown,
+    options?: LargeValueUpdateOptions,
+  ): Write;
+  /** `updateLargeValuesInTransaction` with `{ head?, base?, updatedAtMs? }`. */
+  updateLargeValuesInTransactionWithOptions?(
+    openTransactionId: string,
+    table: string,
+    rowId: Uint8Array,
+    patch: Uint8Array,
+    descriptors: unknown,
+    options?: LargeValueUpdateOptions,
+  ): void;
   connectUpstream(): Transport | Promise<Transport>;
   connectUpstreamWithSession?(
     protocolVersion: number,
@@ -575,6 +606,7 @@ type NativeDb = {
     appId: string,
     claimedAuthor: string,
     localEpoch?: bigint,
+    founding?: string,
   ): Transport | Promise<Transport>;
   tick(): void | Promise<void>;
   /** The slow-query report due now: one line per slow query shape. */
@@ -940,6 +972,8 @@ function openPersistentNativeDb(
       selfSignedClientProof.token,
       selfSignedClientProof.appId,
       selfSignedClientProof.claimedAuthor,
+      // Only when stated: an older artifact takes no trailing founding.
+      ...foundingArgument(selfSignedClientProof),
     );
   }
   if (!Runtime.openPersistent) {
@@ -978,7 +1012,13 @@ function openMemoryDb(
     selfSignedClientProof.token,
     selfSignedClientProof.appId,
     selfSignedClientProof.claimedAuthor,
+    ...foundingArgument(selfSignedClientProof),
   );
+}
+
+/** The trailing `founding` a self-signed open takes, when the proof states one. */
+function foundingArgument(proof: NativeSelfSignedClientProof): [] | [string] {
+  return proof.founding === undefined ? [] : [proof.founding];
 }
 
 /**
@@ -1087,7 +1127,7 @@ export class NativeRuntimeAdapter implements Runtime {
   private readonly pooledSubscriptions = new Map<number, number>();
   private drainingSubscriptionPool = false;
   private subscriptionPoolDirty = false;
-  private authFailureCallback: ((reason: string) => void) | null = null;
+  private authFailureCallback: ((reason: string, message?: string) => void) | null = null;
   private authRestoredCallback: (() => void) | null = null;
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
   private serverTransportErrorCallback:
@@ -1328,8 +1368,32 @@ export class NativeRuntimeAdapter implements Runtime {
     if (!state.handle) {
       state.handle = state.createHandle(state.native, state.serving.onStateChange);
       if (this.ownerRuntime.closed) state.handle.stop();
+      // A refusal that came before the handle did still ends its ready().
+      const refusal = this.ownerRuntime.authRefusal;
+      if (refusal !== undefined) state.handle.authRefused(refusal);
     }
     return state.handle;
+  }
+
+  /** Why the server refuses this runtime's credential for good, until it accepts one. */
+  private authRefusal: string | undefined;
+
+  /**
+   * @internal The server refused this runtime's credential for good: its
+   * encryption handle's `ready()` fails at once with `message`, now or once
+   * the handle exists, until {@link noteAuthRestored}.
+   */
+  noteAuthRefused(message: string): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.noteAuthRefused(message);
+    this.authRefusal = message;
+    this.encryptionState?.handle?.authRefused(message);
+  }
+
+  /** @internal The server accepts this runtime's credential again. */
+  noteAuthRestored(): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.noteAuthRestored();
+    this.authRefusal = undefined;
+    this.encryptionState?.handle?.authRestored();
   }
 
   /** The migrations this runtime's app ships (see {@link ClientMigrations}). */
@@ -1489,6 +1553,12 @@ export class NativeRuntimeAdapter implements Runtime {
         ? {
             token: opts.selfSignedClientProof.token,
             claimedAuthor: opts.selfSignedClientProof.claimedAuthor,
+            // The token's audience and the account's founding, where they
+            // aren't the runtime's app id (its encryption domain).
+            appId: opts.selfSignedClientProof.appId,
+            ...(opts.selfSignedClientProof.founding !== undefined
+              ? { founding: opts.selfSignedClientProof.founding }
+              : {}),
           }
         : null;
       if (opts.persistentPath) {
@@ -1840,6 +1910,7 @@ export class NativeRuntimeAdapter implements Runtime {
             proof.appId,
             proof.claimedAuthor,
             localEpoch,
+            ...foundingArgument(proof),
           );
         } else {
           if (!this.db.acceptSubscriber) {
@@ -2655,13 +2726,15 @@ export class NativeRuntimeAdapter implements Runtime {
     const branchView = branchViewFromWriteContext(writeContext);
     const tx = this.currentTx(writeContext, "Update");
 
-    // Branch views have no partial-value coordinate space yet (#2087). Do not
-    // silently read or stage through the root instead.
+    // Through a branch view the edits apply to the value the view shows,
+    // copying an inherited row into the head (SPEC 11 §11.4). A runtime
+    // without the view-aware entrypoints refuses rather than writing the root.
     if (branchView) {
-      throw new Error(
-        "Partial-value updates (applyDiffs, editedFrom) are not yet supported in branch views.",
-      );
+      rejectAttributedBranchWrite(this.backendAttribution(writeContext), branchView);
     }
+    const viewOptions = branchView
+      ? { head: branchView.head, base: branchView.base, updatedAtMs: updatedAtMs ?? undefined }
+      : undefined;
     if (tx) {
       // The transaction was opened with its identity, and the core stages the
       // splices against the transaction's own view of the row, so a session
@@ -2672,6 +2745,22 @@ export class NativeRuntimeAdapter implements Runtime {
       const attribution = this.backendAttribution(writeContext);
       this.assertTransactionAttribution(tx, attribution);
       this.assertTransactionWriteIdentity(tx, attribution ? undefined : writeIdentity);
+      const patch = encodeCellsForPatch(this.table(table), values);
+      if (viewOptions) {
+        const updateInView = this.db.updateLargeValuesInTransactionWithOptions;
+        if (!updateInView) {
+          throw writeError(
+            "Update",
+            "typed partial-value updates in branch views are not supported by this runtime",
+          );
+        }
+        updateInView.call(this.db, tx.id, table, rowId, patch, descriptors, viewOptions);
+        tx.hasStagedMutations = true;
+        return {
+          kind: "staged",
+          openTransactionId: txIdFromContext(writeContext)!,
+        };
+      }
       const updateInTransaction = this.db.updateLargeValuesInTransaction;
       if (!updateInTransaction) {
         throw writeError(
@@ -2679,7 +2768,6 @@ export class NativeRuntimeAdapter implements Runtime {
           "typed partial-value updates in transactions are not supported by this runtime",
         );
       }
-      const patch = encodeCellsForPatch(this.table(table), values);
       updateInTransaction.call(
         this.db,
         tx.id,
@@ -2702,11 +2790,23 @@ export class NativeRuntimeAdapter implements Runtime {
         "Partial-value updates (applyDiffs, editedFrom) do not yet support a session or attributed identity outside a transaction.",
       );
     }
+    const patch = encodeCellsForPatch(this.table(table), values);
+    if (viewOptions) {
+      const updateInView = this.db.updateLargeValuesWithOptions;
+      if (!updateInView) {
+        throw new Error(
+          "Partial-value updates (applyDiffs, editedFrom) in branch views are not supported by this runtime yet.",
+        );
+      }
+      const write = writeOrNormalizeRejection("Update", () =>
+        updateInView.call(this.db, table, rowId, patch, descriptors, viewOptions),
+      );
+      return this.finishMutation(write);
+    }
     const updateLargeValues = this.db.updateLargeValues;
     if (!updateLargeValues) {
       throw new Error("Native runtime does not support typed partial-value updates.");
     }
-    const patch = encodeCellsForPatch(this.table(table), values);
     const write = writeOrNormalizeRejection("Update", () =>
       updateLargeValues.call(this.db, table, rowId, patch, descriptors, updatedAtMs ?? undefined),
     );
@@ -3378,7 +3478,13 @@ export class NativeRuntimeAdapter implements Runtime {
         // The refusal is published before the app hears of it, so a client
         // with no renewer can end the waits it holds (#3923).
         for (const event of step.events) {
-          if (event.type === "authFailed") this.authFailureCallback?.(event.reason);
+          if (event.type === "authFailed") {
+            if (endsVerificationWait(mapAuthReason(event.reason)))
+              this.noteAuthRefused(event.message || event.reason);
+            this.authFailureCallback?.(event.reason, event.message);
+          } else if (event.type === "authRestored") {
+            this.noteAuthRestored();
+          }
         }
         this.linkChanged();
       }
@@ -3825,7 +3931,7 @@ export class NativeRuntimeAdapter implements Runtime {
     this.upstreamPrincipal = peerIdentityForWebSocketAuth(normalizedAuthJson, this.peerIdentity);
   }
 
-  onAuthFailure(callback: (reason: string) => void): void {
+  onAuthFailure(callback: (reason: string, message?: string) => void): void {
     if (this !== this.ownerRuntime) return this.ownerRuntime.onAuthFailure(callback);
     this.authFailureCallback = callback;
     // A native host's socket reports a refused credential as auth state, as
@@ -3836,6 +3942,7 @@ export class NativeRuntimeAdapter implements Runtime {
       // restarts it, so treat it as the web socket path does (#3923).
       this.nativeAuthRefusalRenewable = isRenewableAuthFailure(mapAuthReason(reason));
       this.nativeAuthRefused = true;
+      if (endsVerificationWait(mapAuthReason(reason))) this.noteAuthRefused(reason);
       this.authFailureCallback?.(reason);
     });
   }
@@ -3856,6 +3963,7 @@ export class NativeRuntimeAdapter implements Runtime {
     }
     if (!admitted) return;
     this.nativeAuthRefused = false;
+    this.noteAuthRestored();
     this.authRestoredCallback?.();
   }
 
@@ -5670,6 +5778,13 @@ export function txIdFromContext(writeContext?: string | null): OpenTransactionId
 
 export type EncodedBranchView = { head: unknown; base?: unknown };
 
+/** Options of a view-aware partial-value update (`updateLargeValuesWithOptions`). */
+export type LargeValueUpdateOptions = {
+  head?: unknown;
+  base?: unknown;
+  updatedAtMs?: number;
+};
+
 export function branchViewFromWriteContext(
   writeContext?: string | null,
 ): EncodedBranchView | undefined {
@@ -6620,6 +6735,9 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // never a write's fate once it is accepted.
   "key-pending": "write_rejected",
   "space-pending": "write_rejected",
+  // A write of an encrypted text column over a link without encrypted text
+  // merges: refused by the authority, a write's fate.
+  "encrypted-text-merge-unsupported": "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

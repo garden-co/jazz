@@ -188,6 +188,15 @@ export type DbConfig = {
   /** @internal Handle-derived enrollment authority, independent of active transport. */
   accountRegistryAuthority?: string;
   /**
+   * @internal Assigned by validated account-handle context creation: the app
+   * id a device account was founded under, when it wasn't its endpoint
+   * (`localFirstFoundingOf`). Its client states it beside its proof
+   * (`local_first_founding`), and it is the account's end-to-end encryption
+   * domain and private-store scope. For a user the app's backend signed in,
+   * only the encryption domain (the app id its backend named).
+   */
+  localFirstFounding?: string;
+  /**
    * Application identifier. Backend and test code only: a browser client
    * leaves it out, and its local data, secret and identity are scoped by the
    * endpoint it syncs with (see `clientScope`).
@@ -3511,6 +3520,9 @@ export class Db {
       if (!this.authStateStore.validateJwtToken(token, reserved ?? undefined)) return token;
       this.connection.refreshAccountAuth(token, reserved ?? undefined);
       this.publishAuthUpdate(token, reserved ?? undefined);
+      await this.renewFoundingProof(account).catch((error) =>
+        console.warn("jazz: couldn't renew the device account's proof for its backend", error),
+      );
       return token;
     } catch (error) {
       this.markUnauthenticated("invalid");
@@ -3545,7 +3557,10 @@ export class Db {
    */
   getDeviceAccountProof(options?: { ttlSeconds?: number; audience?: string }): string | null {
     if (!this._localFirstSecret) {
-      const token = this.config.jwtToken;
+      // A device account founded under the app's id proves itself to the
+      // backend for that id (the namespace it was founded in), not with its
+      // sync proof, which is for the endpoint (see `renewFoundingProof`).
+      const token = this.config.localFirstFounding ? this.foundingProof : this.config.jwtToken;
       const payload = token ? parseJwtPayload(token) : null;
       if (
         !token ||
@@ -3562,6 +3577,29 @@ export class Db {
     const ttl = options?.ttlSeconds ?? 60;
     const audience = options?.audience ?? clientScope(this.config);
     return this.mintLocalFirstToken(this._localFirstSecret, audience, ttl);
+  }
+
+  /** The device-account proof for the app id this Db's account was founded under. */
+  private foundingProof: string | undefined;
+
+  /**
+   * @internal Mint (again) the proof `getDeviceAccountProof()` returns for an
+   * account founded under the app's id: for that id, as the backend founds
+   * an account by its proof's audience. Its account context calls this as
+   * it opens the Db and with every renewal.
+   */
+  async renewFoundingProof(account: AccountHandle): Promise<void> {
+    const founding = this.config.localFirstFounding;
+    if (
+      !founding ||
+      account.id !== this.config.accountId ||
+      account.identity.issuer !== LOCAL_FIRST_JWT_ISSUER
+    )
+      return;
+    this.foundingProof = await accountToken(account, accountRegistry(account), {
+      fresh: true,
+      audience: founding,
+    });
   }
 
   /** @internal This Db's own runtime's auth state changes, which never move to a successor. */

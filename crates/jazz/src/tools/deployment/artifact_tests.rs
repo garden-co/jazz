@@ -1496,6 +1496,7 @@ fn derived_policy_nodes_are_not_written_to_the_file() {
                 table_column: "owner".into(),
                 id_column: "owner".into(),
                 tables: vec!["shares".into()],
+                branch_column: None,
             },
             "InheritsFrom",
         ),
@@ -3582,6 +3583,7 @@ fn a_retyped_encrypted_column_names_both_types_as_the_file_writes_them() {
             default: None,
         },
         sealed_type: None,
+        merge: None,
     };
     let refusal = |from: &EncryptedColumn, to: &EncryptedColumn| {
         encryption::check_stored_column_type("messages.text", from, to, false).unwrap_err()
@@ -3594,7 +3596,7 @@ fn a_retyped_encrypted_column_names_both_types_as_the_file_writes_them() {
         "messages.text: the encrypted column's type changes from \"string\", which its cells \
          were sealed under, to \"int\"; only append-only enum widening can pin the old type \
          with sealedType; to encrypt existing data, copy it into a new encrypted table \
-         (docs/e2ee/encrypting-existing-data)"
+         (docs/e2ee/limits#queries-and-schema)"
     );
     let retyped = refusal(
         &column(ColumnType::Text, true),

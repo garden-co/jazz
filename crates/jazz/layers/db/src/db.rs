@@ -34,11 +34,14 @@ use crate::tools::{CmpOp, PolicyExpr};
 
 #[path = "fanout.rs"]
 mod fanout;
-pub use fanout::FanoutStats;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use crate::compile::set_hoist_pinned_policies;
+pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
-    fail_rechecks_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
-    set_policy_pins_for_test,
+    fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
+    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
@@ -50,12 +53,18 @@ pub use large_ops::{
 };
 #[path = "sync.rs"]
 pub(crate) mod sync;
+#[path = "text_marks.rs"]
+mod text_marks;
+pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
     FollowMemoStats, FollowReadHook, follow_memo_stats_for_test, set_follow_memo_oracle_for_test,
     set_follow_read_hook_for_test,
 };
 pub use sync::{ORIGIN_ENTRY_RETENTION_MS, origin_node};
+pub use text_marks::{CellOrigin, copy_digest, decode_chain, encode_chain, inputs_digest};
+#[cfg(feature = "testing")]
+pub use text_marks::{DecisionRecord, branch_key_for_test};
 
 #[cfg(feature = "e2ee-client")]
 #[path = "e2ee_ledger.rs"]
@@ -80,12 +89,12 @@ use crate::values::{
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction, RelationSnapshot,
-    RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage, Transport,
-    TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase,
-    WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget,
-    WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message, duplex,
-    encode_frames, validate_frame_batch_for_corpus,
+    MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
+    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
+    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
+    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
+    WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
+    duplex, encode_frames, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -740,6 +749,10 @@ enum Decode {
 /// Large-value nodes one tick may reclaim.
 const RECLAIM_NODES_PER_TICK: usize = 256;
 
+/// The first and longest waits (ms) before a creator index step that did
+/// not complete is tried again ([`Store::claim_creator_step`]).
+const CREATOR_RETRY_MS: (i64, i64) = (1_000, 60_000);
+
 /// Leaves one tick may move to, or delete from, the chunk store.
 const CHUNK_STORE_NODES_PER_TICK: usize = 256;
 
@@ -1102,6 +1115,18 @@ pub(crate) fn plan_oracle() -> bool {
     {
         false
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_REFRESHES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Tests only: make the next `n` recomputations of the missing creator
+/// indexes on this thread fail, as a failed read of the catalogue would.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_refreshes_for_test(n: u32) {
+    FAIL_CREATOR_REFRESHES.with(|cell| cell.set(n));
 }
 
 /// Tests only: compare every kept statement (a relation's or a re-check's)
@@ -2140,35 +2165,16 @@ impl Db {
             .await.map_err(storage)?;
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
-        // `load_client`).
-        let mut seq = 0u64;
-        for table in physical.tables.keys() {
-            for name in [table.clone(), format!("{table}__h")] {
-                let max: Option<i64> = conn
-                    .cached_row(
-                        &format!(
-                            "SELECT MAX(_clock) FROM {} WHERE _clock >= 0 AND _clock < ?1",
-                            quote(&name)
-                        ),
-                        [sync::band_start(sync::PENDING)],
-                        |r| r.get(0),
-                    )
-                    .await
-                    .map_err(storage)?;
-                seq = seq.max(max.unwrap_or(0) as u64);
-            }
-        }
-        // An accepted upload that wrote no rows still took a seq: its
-        // dedupe entry records it.
-        let settled: Option<i64> = conn
-            .cached_row(
-                "SELECT MAX(t) FROM _jazz_transactions WHERE t < ?1",
-                [sync::band_start(sync::PENDING)],
-                |r| r.get(0),
-            )
-            .await
-            .map_err(storage)?;
-        seq = seq.max(settled.unwrap_or(0) as u64);
+        // `load_client`), read from its `_jazz_meta` row: only tables the
+        // row does not cover yet are scanned (`commit_seq`, jazz#6367).
+        let recovered = crate::commit_seq::recover(
+            &conn,
+            physical.tables.keys(),
+            crate::commit_seq::Cover::Read,
+        )
+        .await?;
+        let seq = recovered.seq;
+        let seq_uncovered = !recovered.scanned.is_empty();
         let version = config.schema.version_id();
         admitted.retain(|(id, _)| *id != version);
         admitted.push((version, config.schema.clone()));
@@ -2186,11 +2192,23 @@ impl Db {
 
                 #[cfg(any(test, feature = "testing"))]
                 composite_scans: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                seq_scans: RefCell::new(recovered.scanned),
+                #[cfg(any(test, feature = "testing"))]
+                abort_in_seq_cover: Cell::default(),
+                seq_uncovered: Cell::new(seq_uncovered),
+                creator_missing: RefCell::default(),
+                creator_armed: Cell::new(false),
+                creator_stale: Cell::new(true),
+                creator_failures: Cell::new(0),
+                creator_retry_at: Cell::new(None),
                 accepted: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 overlay_replays: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 failing_pulls: Default::default(),
+                #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
+                pausing_advice_seal: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 failing_ticks: Default::default(),
                 replayed_commits: Cell::default(),
@@ -2221,6 +2239,8 @@ impl Db {
                 ingress: Cell::default(),
                 #[cfg(any(test, feature = "testing"))]
                 reclaim_passes: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                governed_builds: Cell::default(),
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
                 unit_inserts: RefCell::default(),
@@ -2255,10 +2275,26 @@ impl Db {
                 derived: RefCell::new(Vec::new()),
                 since_tick: RefCell::new(Vec::new()),
                 merge_bases: RefCell::new(HashMap::new()),
+                inherited_merge_bases: RefCell::new(HashMap::new()),
+                decision_reads: Cell::new(0),
+                #[cfg(feature = "testing")]
+                blind_link_fast_paths: Cell::new(0),
+                decisions: RefCell::default(),
+                #[cfg(feature = "testing")]
+                decision_log: RefCell::default(),
+                #[cfg(feature = "testing")]
+                decision_log_pending: RefCell::default(),
+                origins: RefCell::default(),
+                origins_uncached: Cell::new(false),
+                copies: RefCell::default(),
+                authored_in_upload: RefCell::default(),
+                deciding: Cell::new(false),
+                origin_lookups: Cell::new(0),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
                 views: RefCell::new(BTreeMap::new()),
+                settled_bundles: RefCell::new(HashMap::new()),
                 overlay: RefCell::new(None),
                 seq: Cell::new(0),
                 merging: Cell::new(false),
@@ -2270,6 +2306,7 @@ impl Db {
                 retention: RefCell::default(),
                 retention_by_version: RefCell::default(),
                 bundle_views: RefCell::default(),
+                governed_views: RefCell::default(),
                 version_stored_views: RefCell::default(),
                 store_retry: RefCell::default(),
                 authors: RefCell::new(AuthorCodes::default()),
@@ -2290,6 +2327,7 @@ impl Db {
                 closed: Default::default(),
                 conn,
                 follow_memo: Rc::default(),
+                facts: RefCell::default(),
                 wakes: Rc::default(),
                 held_acks: Default::default(),
                 ids: RefCell::new(
@@ -2333,6 +2371,13 @@ impl Db {
             inner.load_shard().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
+            // An open does no creator index work, not even reading the
+            // catalogue for it: ticks after an existing store's first write
+            // find and build what is missing; a fresh store is being
+            // created, so its ticks may do that now.
+            if fresh {
+                inner.creator_armed.set(true);
+            }
         }
         Ok(db)
     }
@@ -2612,7 +2657,7 @@ impl Db {
         let Some(namespace) = inner.namespace().await? else {
             return Ok(None);
         };
-        if !inner.names_confirmed(&schema.jazz.version_id()) {
+        if !inner.names_confirmed(&schema.version) {
             return Ok(None);
         }
         Ok(Some(
@@ -2657,7 +2702,7 @@ impl Db {
         let active_schema = self.operation_schema();
         let inner = self.inner.without_overlay();
         let schema = active_schema.clone();
-        let version = schema.jazz.version_id();
+        let version = schema.version;
         let namespace = inner.namespace().await?;
         let (Some(namespace), true) = (namespace, inner.names_confirmed(&version)) else {
             return Err(Error::new(
@@ -2748,7 +2793,28 @@ impl Db {
         true
     }
 
+    /// Whether a tick has creator index work to do now (one table's index
+    /// to build, or which ones are missing to find): a host that ticks only
+    /// when there is work ticks for this too, or an idle store never builds
+    /// them.
+    pub fn creator_index_pending(&self) -> bool {
+        self.creator_index_due_in_ms() == Some(0)
+    }
+
+    /// When a tick next has creator index work to do: `None` when it has
+    /// none, `Some(0)` when it is due now, else the milliseconds until a
+    /// failed step's retry is due. A host that ticks only on demand ticks
+    /// then (a timer, a Durable Object's alarm), so an idle store retries
+    /// when the retry is due and never sooner.
+    pub fn creator_index_due_in_ms(&self) -> Option<u64> {
+        self.inner.creator_index_due_in_ms()
+    }
+
     pub async fn tick(&self) -> Result<(), Error> {
+        // A due creator step is claimed first: a tick that fails before it
+        // reaches the step backs it off as a failed step does, so a host
+        // that ticks while work is due does not retry the failure at once.
+        let claimed = self.inner.claim_creator_step();
         #[cfg(any(test, feature = "testing"))]
         if let Some(code) = {
             let _operation = self.write_operation().await;
@@ -2769,7 +2835,19 @@ impl Db {
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
         }
-        self.pump_chunk_store().await
+        let pumped = self.pump_chunk_store().await;
+        // Last, and never failing the tick: a creator index is an
+        // optimisation, so its failure is logged and retried later, and
+        // holds up no other work. A step that came due during this tick (a
+        // write it applied) runs too.
+        {
+            let _operation = self.write_operation().await;
+            let inner = self.inner.without_overlay();
+            if claimed || inner.claim_creator_step() {
+                inner.build_next_creator_index().await;
+            }
+        }
+        pumped
     }
 
     /// Fetch the offloaded nodes reads wait on, move settled leaves to the
@@ -3271,6 +3349,16 @@ impl Db {
         self.inner.failing_pulls.set(pulls);
     }
 
+    /// Make the next parked permission preflight a waiter seals
+    /// (`Db::permission_advice`) yield once mid-seal: taken from the parked
+    /// ones, not yet sealed or sent. Single-threaded storage never yields
+    /// there; a host whose storage does can drop or cancel the waiter then.
+    #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
+    #[doc(hidden)]
+    pub fn pause_next_advice_seal_for_test(&self) {
+        self.inner.pausing_advice_seal.set(true);
+    }
+
     /// Where the current schema stores `table`'s `column`: (stored table,
     /// stored column), the names a hand-built replicated write uses.
     #[cfg(any(test, feature = "testing"))]
@@ -3341,7 +3429,17 @@ impl Db {
             .map_err(storage)
     }
 
-    /// Diagnostics: large-value reclaim passes this store ran.
+    /// Diagnostics: views governed by a bundle or another schema's
+    /// policies this store built (each pinned or governed handle reuses
+    /// one built from the same inputs).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn governed_view_builds_for_test(&self) -> u64 {
+        self.inner.governed_builds.get()
+    }
+
+    /// Diagnostics: large-value reclaim passes this store ran (passes that
+    /// found work and opened their transaction).
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn large_value_reclaim_passes_for_test(&self) -> u64 {
@@ -3642,7 +3740,10 @@ impl Db {
         // validates, stores or uploads the query.
         let (physical, planned) = self.inner.plan_query(&schema, query)?;
         let query = physical.as_ref();
-        let mut shape = format!("{query:?}{:?}", schema.jazz.version_id());
+        // `schema.version` is `schema.jazz.version_id()`, kept when the
+        // schema was built: computing it hashes the whole schema.
+        debug_assert_eq!(schema.version, schema.jazz.version_id());
+        let mut shape = format!("{query:?}{:?}", schema.version);
         // The held epochs a rewritten query's tokens were computed for: a
         // new one is a new query, even offline, where its text is the same.
         // So is a new residual: its filter and window are not in the text.
@@ -4021,6 +4122,12 @@ impl Db {
         }
     }
 
+    /// Rows this store's live results hold, kept current as results change:
+    /// a gauge any thread may read. Shared results count once.
+    pub fn held_rows(&self) -> Arc<HeldRows> {
+        self.inner.fan.borrow().held.clone()
+    }
+
     pub fn fanout_stats(&self) -> fanout::FanoutStats {
         fanout::FanoutStats {
             coalesced: self.inner.coalesced.get(),
@@ -4171,9 +4278,11 @@ impl Db {
             let _operation = self.write_operation().await;
             self.prepare_write(op)?
         };
-        self.fetching_with(row.as_slice(), op, async |op| {
+        // Boxed, as a sealed write is: a write's state is large, and every
+        // caller's future (and `block_on`) would otherwise carry and move it.
+        Box::pin(self.fetching_with(row.as_slice(), op, async |op| {
             self.write_prepared(op, who).await
-        })
+        }))
         .await
     }
 
@@ -4185,21 +4294,32 @@ impl Db {
     }
 
     async fn write_prepared(&self, mut op: PreparedWrite, who: Who) -> Result<WriteHandle, Error> {
-        self.commit_prepared(op.op.row(), async |inner, seq, origin| {
-            let handle = inner.apply_authored(&mut op, who, seq, origin).await?;
-            Ok((handle, [op]))
-        })
+        let row = op.op.row();
+        self.commit_prepared(
+            row,
+            std::slice::from_mut(&mut op),
+            async |inner, seq, origin, ops| {
+                inner.apply_authored(&mut ops[0], who, seq, origin).await
+            },
+        )
         .await
     }
 
-    async fn commit_prepared<Ops: AsRef<[PreparedWrite]>>(
+    /// Commit the writes `apply` makes into `ops` (and records its upload).
+    /// The caller owns `ops` and the commit only borrows them: a
+    /// `PreparedWrite` is large, and moving it out through each scope the
+    /// commit runs in costs every local write (jazz#6407 did, about 17% of
+    /// `stage_plan_update_under_policy`).
+    async fn commit_prepared<Ops: AsRef<[PreparedWrite]> + ?Sized>(
         &self,
         row: Option<RowUuid>,
+        ops: &mut Ops,
         apply: impl AsyncFnOnce(
             &Store,
             u64,
             Option<([u8; 16], u64)>,
-        ) -> Result<(WriteHandle, Ops), Error>,
+            &mut Ops,
+        ) -> Result<WriteHandle, Error>,
     ) -> Result<WriteHandle, Error> {
         self.inner.without_overlay().require_mutation_admission()?;
         if let Some(row) = row {
@@ -4210,7 +4330,7 @@ impl Db {
                 let inner = self.inner.without_overlay();
                 (inner.seq.get(), inner.changed.borrow().len())
             };
-            let (notify, handle, ops) = self.write_unnotified(apply).await?;
+            let (notify, handle) = self.write_unnotified(&mut *ops, apply).await?;
             // A no-op handle names an existing version, so only record an
             // upload for a new commit. Its upload joins the transaction.
             if notify
@@ -4250,8 +4370,9 @@ impl Db {
         );
         let schema = self.operation_schema();
         let mut companions = Vec::new();
+        let mut ops = Vec::new();
         let written = self
-            .commit_prepared(op.row(), async |inner, seq, origin| {
+            .commit_prepared(op.row(), &mut ops, async |inner, seq, origin, ops| {
                 let staged = inner.seal_op(&schema, &mut op, streamed).await?;
                 companions = e2ee_write::companion_names(&staged);
                 let member = match &op {
@@ -4260,7 +4381,7 @@ impl Db {
                     }
                     _ => None,
                 };
-                let mut ops = Vec::with_capacity(staged.len() + 1);
+                ops.reserve(staged.len() + 1);
                 // Each apply clears its derived values and nodes. Save the
                 // caller's edits while applying the companions.
                 let given = (inner.derived.take(), inner.pending_nodes.take());
@@ -4281,7 +4402,7 @@ impl Db {
                     inner.apply_authored(&mut member, who, seq, origin).await?;
                     ops.push(member);
                 }
-                Ok((handle, ops))
+                Ok(handle)
             })
             .await;
         if written.is_err()
@@ -4309,14 +4430,16 @@ impl Db {
 
     /// Run one write atomically. Returns whether it committed a change;
     /// the caller notifies subscribers once its upload record is in.
-    async fn write_unnotified<Ops>(
+    async fn write_unnotified<Ops: ?Sized>(
         &self,
+        ops: &mut Ops,
         apply: impl AsyncFnOnce(
             &Store,
             u64,
             Option<([u8; 16], u64)>,
-        ) -> Result<(WriteHandle, Ops), Error>,
-    ) -> Result<(bool, WriteHandle, Ops), Error> {
+            &mut Ops,
+        ) -> Result<WriteHandle, Error>,
+    ) -> Result<(bool, WriteHandle), Error> {
         let standalone = {
             let inner = self.inner.without_overlay();
             let seq = inner.fresh_seq();
@@ -4339,9 +4462,12 @@ impl Db {
                     inner.own_order.borrow_mut().remove(&seq);
                 }
             };
+            inner.cover_commit_seq().await?;
             let applied = conn
                 .db_scope("w", async || {
-                    let (handle, ops) = apply(inner, seq, origin).await?;
+                    // Boxed: applying a write is a large future, and every
+                    // scope above would otherwise carry and move its state.
+                    let handle = Box::pin(apply(inner, seq, origin, ops)).await?;
                     // The authority records the fate of a commit made under a
                     // client's id in the commit itself.
                     {
@@ -4364,12 +4490,12 @@ impl Db {
                             };
                             inner.note_origin_entry(node, tx, prunable).await?;
                         }
-                        Ok((wrote, handle, ops))
+                        Ok((wrote, handle))
                     }
                 })
                 .await;
             match applied {
-                Ok((wrote, handle, ops)) => {
+                Ok((wrote, handle)) => {
                     if !wrote {
                         restore(inner);
                     } else if let Some(origin) = &self.origin {
@@ -4380,7 +4506,7 @@ impl Db {
                     if wrote {
                         inner.seq.set(inner.seq.get().max(seq));
                     }
-                    (wrote, handle, ops)
+                    (wrote, handle)
                 }
                 Err(error) => {
                     inner.changed.borrow_mut().truncate(mark);
@@ -4495,6 +4621,11 @@ impl Db {
                         ));
                     }
                 }
+                // A permissions revision or bundle may bring a creator
+                // policy without a new version: the ticks build its index.
+                let inner = self.inner.without_overlay();
+                inner.creator_stale.set(true);
+                inner.creator_armed.set(true);
                 Ok(())
             })
             .await;
@@ -4697,6 +4828,10 @@ impl Db {
             {
                 Rc::make_mut(&mut *inner.admitted.borrow_mut()).push((version, schema));
             }
+            // Admitting writes the file: the ticks build an index the
+            // version's policies call for.
+            inner.creator_stale.set(true);
+            inner.creator_armed.set(true);
         }
         let inner = self.inner.without_overlay();
         inner.reset_everything().await;
@@ -4844,6 +4979,11 @@ impl Store {
         }
         let owner = Rc::new(self.named(&self.owner().jazz));
         self.owner.replace(owner.clone());
+        // No creator index work: a mirrored version is structural (sync
+        // carries no policies or permissions), so it brings no creator
+        // check. This store's creator checks come from its own schema (an
+        // open) and from deploys applied to it (`apply_catalogue`), which
+        // mark the work.
         self.reset_everything().await;
         // This store's own sessions (a worker's tabs) are sent the versions
         // it just took.
@@ -5107,6 +5247,223 @@ impl Store {
         written
     }
 
+    /// Give every table the commit seq row does not cover yet its
+    /// triggers, and raise the row past what they hold (see
+    /// `commit_seq`), in a scope of its own. The scopes of the store's own
+    /// writes (`w`, `commit_batch`) and of the authority's accepted
+    /// uploads call this first; it does nothing once the store is covered.
+    /// Neither an open nor a replica's sync tick calls it: a store that is
+    /// opened, read and ticked but never written keeps its file. Missing a
+    /// write path only costs a scan at the next open, never a wrong seq:
+    /// an uncovered table is always scanned. Calling it also lets later
+    /// ticks build the creator indexes the store lacks
+    /// ([`Store::build_next_creator_index`]); the write itself builds none.
+    pub(crate) async fn cover_commit_seq(&self) -> Result<(), Error> {
+        self.creator_armed.set(true);
+        if !self.seq_uncovered.get() {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        conn.db_scope("jazz_seq_cover", async || self.cover_commit_seq_now().await)
+            .await
+    }
+
+    /// [`Store::cover_commit_seq`] inside the caller's write transaction.
+    /// It scans again rather than trust the open's scan: what was written
+    /// since is covered too. The in-memory seq is left alone: it already
+    /// counts every seq this store handed out, and a replica's counter is
+    /// its own (`load_client`).
+    async fn cover_commit_seq_now(&self) -> Result<(), Error> {
+        let recovered = crate::commit_seq::recover(
+            &self.conn,
+            self.physical().tables.keys(),
+            crate::commit_seq::Cover::Write,
+        )
+        .await?;
+        #[cfg(any(test, feature = "testing"))]
+        self.seq_scans.borrow_mut().extend(recovered.scanned);
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = recovered;
+        // A crash after covering wrote, before its scope commits.
+        #[cfg(any(test, feature = "testing"))]
+        if self.abort_in_seq_cover.get() {
+            std::process::abort();
+        }
+        // A scope that rolls back takes the triggers with it; the next
+        // open finds those tables uncovered and scans them again.
+        self.seq_uncovered.set(false);
+        Ok(())
+    }
+
+    /// Recompute which creator-code indexes the store lacks: a table gets
+    /// one when a policy checked on its rows compares the creator's account
+    /// (see [`crate::values::creator_checked`]), whether the policy comes
+    /// from the current schema, an admitted version, a permissions revision
+    /// or a published bundle. Only reads the file. A permissions revision or
+    /// bundle this build cannot decode is skipped: its tables keep scanning.
+    async fn refresh_creator_indexes(&self) -> Result<(), Error> {
+        #[cfg(any(test, feature = "testing"))]
+        if FAIL_CREATOR_REFRESHES.with(|cell| {
+            let left = cell.get();
+            cell.set(left.saturating_sub(1));
+            left > 0
+        }) {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                "creator index refresh failed (test)",
+            ));
+        }
+        let mut schemas = vec![(*self.owner()).clone()];
+        schemas.extend(
+            self.admitted()
+                .iter()
+                .map(|(_, admitted)| self.named(admitted)),
+        );
+        let mut wanted = BTreeSet::new();
+        for schema in &schemas {
+            wanted.extend(crate::values::creator_checked(
+                schema
+                    .tables
+                    .values()
+                    .map(|table| (table.name.as_str(), &table.policies)),
+            ));
+        }
+        for permissions in &crate::catalogue::granted_permissions(&self.conn).await? {
+            wanted.extend(crate::values::creator_checked(
+                permissions
+                    .iter()
+                    .map(|(name, policies)| (name.as_str(), policies)),
+            ));
+        }
+        let existing: BTreeSet<String> = {
+            let mut statement = self
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .map_err(storage)?;
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .await
+                .map_err(storage)?
+                .collect::<BTreeSet<String>>()
+                .await
+                .map_err(storage)?
+        };
+        let physical = self.physical();
+        let index = crate::values::CREATOR_INDEX.map(str::to_owned);
+        let mut missing = BTreeMap::new();
+        for name in &wanted {
+            for schema in &schemas {
+                let Ok(table) = schema.table(name) else {
+                    continue;
+                };
+                if physical.tables.contains_key(&table.stored)
+                    && !existing.contains(&table.index_name(&index))
+                {
+                    missing
+                        .entry(table.stored.clone())
+                        .or_insert_with(|| table.index_ddl(&index));
+                }
+            }
+        }
+        self.creator_missing.replace(missing);
+        Ok(())
+    }
+
+    /// When a tick next has creator index work: `None` when there is none
+    /// (the store was not written since it opened, or nothing is missing
+    /// and nothing is due a recomputation), `Some(0)` when it is due now,
+    /// else the milliseconds until a failed step's retry.
+    fn creator_index_due_in_ms(&self) -> Option<u64> {
+        if !self.creator_armed.get()
+            || (!self.creator_stale.get() && self.creator_missing.borrow().is_empty())
+        {
+            return None;
+        }
+        let Some(at) = self.creator_retry_at.get() else {
+            return Some(0);
+        };
+        let wait = at.saturating_sub(self.now_ms());
+        // A clock set back past the longest wait: due now, not stuck.
+        Some(if wait > CREATOR_RETRY_MS.1 {
+            0
+        } else {
+            wait.max(0) as u64
+        })
+    }
+
+    /// Claim this tick's creator step if one is due: its retry is pushed
+    /// back (doubling with each claim in a row, up to
+    /// [`CREATOR_RETRY_MS`]) until [`Self::build_next_creator_index`]
+    /// completes it. A tick that fails before the step, or a step that
+    /// fails, leaves the retry pushed back.
+    fn claim_creator_step(&self) -> bool {
+        if self.creator_index_due_in_ms() != Some(0) {
+            return false;
+        }
+        let failures = self.creator_failures.get();
+        let (first, longest) = CREATOR_RETRY_MS;
+        let wait = first.saturating_mul(1 << failures.min(20)).min(longest);
+        self.creator_failures.set(failures.saturating_add(1));
+        self.creator_retry_at
+            .set(Some(self.now_ms().saturating_add(wait)));
+        true
+    }
+
+    /// Build one missing creator-code index, in a scope of its own, once
+    /// the store has been written since it opened (by a write, its
+    /// creation, an admission or a deploy, which only mark the index
+    /// missing): each tick builds at most one table's, so the build stalls
+    /// no write, admission or deploy, and an index on a large table holds up
+    /// the writer for one table at a time. An open and a store that is
+    /// opened, read and ticked but never written keep the file. Until a
+    /// table has its index, its creator checks read the same rows and scan.
+    /// A build that fails is logged and given up until the store next opens,
+    /// admits a version or takes a deploy.
+    ///
+    /// It runs as a claimed step ([`Self::claim_creator_step`]): it first
+    /// recomputes the missing set if that is stale. A failed recomputation
+    /// is logged and leaves the claim's retry in place; once it succeeds
+    /// the retry is cleared.
+    async fn build_next_creator_index(&self) {
+        if self.creator_stale.get() {
+            if let Err(error) = self.refresh_creator_indexes().await {
+                tracing::warn!(
+                    failures = self.creator_failures.get(),
+                    "could not find which creator indexes are missing; retrying later: {error}"
+                );
+                return;
+            }
+            self.creator_stale.set(false);
+        }
+        self.creator_failures.set(0);
+        self.creator_retry_at.set(None);
+        let Some((table, ddl)) = self
+            .creator_missing
+            .borrow()
+            .first_key_value()
+            .map(|(table, ddl)| (table.clone(), ddl.clone()))
+        else {
+            return;
+        };
+        let conn = self.conn.clone();
+        let built = conn
+            .db_scope("jazz_creator_index", async || {
+                execute_script(&self.conn, &ddl).await
+            })
+            .await;
+        // Built or not, the table leaves the queue: a build that fails (a
+        // storage quota, a name in the way) is not retried on every tick
+        // nor holds up the tables behind it. Its creator checks keep
+        // scanning, and the next open, admission or deploy tries again.
+        self.creator_missing.borrow_mut().remove(&table);
+        if let Err(error) = built {
+            tracing::warn!(
+                table = %table,
+                "skipping the creator index of a table, which could not be built: {error}"
+            );
+        }
+    }
+
     async fn write_admission_steps(
         &self,
         target: &Schema,
@@ -5131,6 +5488,8 @@ impl Store {
         }
         let ddl = Rc::make_mut(&mut *self.physical.borrow_mut()).union(target)?;
         execute_script(&self.conn, &ddl).await?;
+        // New tables join the commit seq row before anything writes to them.
+        self.cover_commit_seq_now().await?;
         // A new copy holds its source's values, in every row version.
         for cell in &cells {
             if let crate::names::LensCellRule::Copy(source) = &cell.rule {
@@ -5492,10 +5851,11 @@ impl Store {
             created.extend(dropped.clone());
             created
         };
-        let created = match op {
+        let mut created = match op {
             StagedOp::Insert(_, cells, _) | StagedOp::Upsert(_, _, cells, _, _) => created(cells),
             _ => BTreeMap::new(),
         };
+        self.chunk_large_defaults(table, &mut created).await?;
         let mut stored = op.clone();
         match &mut stored {
             StagedOp::Insert(_, cells, _) => cells.extend(created),
@@ -5508,6 +5868,51 @@ impl Store {
             _ => {}
         }
         Ok(stored)
+    }
+
+    /// Chunk the defaults a creation write fills in above their column's
+    /// inline threshold, as [`Self::chunk_large_cells`] chunks the values a
+    /// write gives: each travels as a reference to its tree, whose nodes are
+    /// stored here and marked unpushed, so they go up as chunks ahead of the
+    /// op rather than whole inside it with every row created (jazz#6329).
+    /// Storing is idempotent: the row's own cell (see [`Self::bind_cell`])
+    /// usually stored the same tree already. A store that uploads nothing
+    /// (not a replica) and a latest-only table (which holds inline values
+    /// only, and refuses a value this large) keep the default as it is.
+    /// `created` is keyed by stored column; dropped columns' backwards
+    /// defaults, stored as the lens gave them, are left as they are.
+    async fn chunk_large_defaults(
+        &self,
+        table: &Table,
+        created: &mut BTreeMap<String, Value>,
+    ) -> Result<(), Error> {
+        if self.client().is_none() || self.latest_only(&table.stored) {
+            return Ok(());
+        }
+        for column in &table.columns {
+            if !crate::large::large_capable(column) {
+                continue;
+            }
+            let Some(mut value) = created.get_mut(&column.stored) else {
+                continue;
+            };
+            while let Value::Nullable(Some(inner)) = value {
+                value = inner;
+            }
+            let logical = match &*value {
+                Value::String(text) => text.as_bytes(),
+                Value::Bytes(bytes) => bytes.as_slice(),
+                _ => continue,
+            };
+            if logical.len() <= crate::large::inline_max(column) {
+                continue;
+            }
+            let prepared = jazz_types::large_values::prepare(crate::large::kind(column), logical)
+                .map_err(|e| rejected(format!("`{}`: {e}", column.name)))?;
+            crate::large::store(&self.conn, &self.chunks, &prepared, true).await?;
+            *value = Value::Large(Box::new(prepared.value_ref));
+        }
+        Ok(())
     }
 
     /// The lens cells the lenses into `target` make on this store: a copy
@@ -8735,6 +9140,17 @@ impl Store {
             };
             let merged = match column.merge {
                 MergeStrategy::Lww => continue,
+                // An encrypted text column's stored `bytes` (SPEC 4
+                // `INV-HIST-24`): Core cannot read its values, so it never
+                // merges them. Without the `e2ee-text-merge` gate its writes
+                // stand as sent, as an LWW column's do; with it, Core decides
+                // and records its merges as marks (E2EE §5.7, `text_merged`).
+                MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html
+                    if matches!(column.ty, ValueType::Bytes)
+                        && !text_marks::sealed_text(column) =>
+                {
+                    continue;
+                }
                 MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html => {
                     match self
                         .text_merged(table, row, held, at, column, value)
@@ -8846,12 +9262,33 @@ impl Store {
         let Some((key, seq)) = at else {
             return Ok(None);
         };
+        if text_marks::sealed_text(column) {
+            self.note_authored(table, row, key, &column.stored);
+        }
         let version = (table.stored.clone(), row, key.to_vec());
-        let Some(built) = self.merge_bases.borrow().get(&version).copied() else {
-            return Ok(None);
+        let built = self.merge_bases.borrow().get(&version).copied();
+        let source = match built {
+            Some(built) => MergeSource::Chain(built),
+            None => match self.inherited_merge_bases.borrow().get(&version).cloned() {
+                Some((from, built, frozen)) => MergeSource::Inherited {
+                    from,
+                    built,
+                    frozen,
+                },
+                None => return Ok(None),
+            },
         };
+        // Decide first, from metadata alone, for every text column.
+        self.decide_text(table, row, held, (key, seq), &source, column, value)
+            .await?;
+        // An encrypted column's write stands as sent: the decision is its
+        // mark (E2EE §5.7), and the version is the value as sent, so it
+        // keeps no as-sent version and stays as written (SPEC 8 §8.3).
+        if text_marks::sealed_text(column) {
+            return Ok(None);
+        }
         let merged = self
-            .text_merge(table, row, held, (key, seq), built, column, value)
+            .text_merge(table, row, held, key, column, value)
             .await?;
         let (merged, sent) = match merged {
             Some((merged, cell)) => (Some(merged), Some((value.clone(), cell))),
@@ -8863,6 +9300,93 @@ impl Store {
             .or_default()
             .insert(column.stored.clone(), sent);
         Ok(merged)
+    }
+
+    /// Note, for each branch-view write of an upload being applied whose
+    /// writer built the row on its base's version and not on a head
+    /// version, that base version as the head row's inherited merge base:
+    /// a copy into the head that lands over a head version another writer
+    /// made meanwhile, or over a base that moved, merges its text with
+    /// them as concurrent edits of one row do (SPEC 11 §11.4). A frozen
+    /// base's version is the one at its cut, which the writer copied.
+    pub(crate) async fn note_inherited_merge_bases(
+        &self,
+        ops: &[PreparedWrite],
+    ) -> Result<(), Error> {
+        let mut inherited = HashMap::new();
+        for prepared in ops {
+            let (row, target) = match &prepared.op {
+                StagedOp::Update(_, row, _, opts) => (*row, &opts.target),
+                StagedOp::Upsert(_, row, _, _, opts) => (*row, &opts.target),
+                // A delete names the copied version too: a serializable one
+                // is checked against it (INV-TX-20), so it is validated the
+                // same way.
+                StagedOp::Delete(_, row, opts) => (*row, &opts.target),
+                _ => continue,
+            };
+            let WriteTarget::BranchView {
+                head,
+                base: Some(base),
+            } = target
+            else {
+                continue;
+            };
+            let table = &prepared.layout.table;
+            let (branch, snapshot) = match base {
+                BranchViewBase::Current(branch) => (branch, None),
+                BranchViewBase::Snapshot { branch, snapshot } => (branch, Some(snapshot)),
+            };
+            let (head_key, base_key) = (table.selector_key(head)?, table.selector_key(branch)?);
+            // A row only this view writes in the commit was built on its
+            // head or base row: a base named for any other branch key would
+            // steer the merge to another branch's text, so it is malformed.
+            let only_this_view = ops.iter().all(|other| match &other.op {
+                StagedOp::Update(t, r, _, opts) if *r == row && *t == prepared.op.table() => {
+                    opts.target == *target
+                }
+                StagedOp::Upsert(t, r, _, _, opts) if *r == row && *t == prepared.op.table() => {
+                    opts.target == *target
+                }
+                StagedOp::Delete(t, r, opts) if *r == row && *t == prepared.op.table() => {
+                    opts.target == *target
+                }
+                other => other.row() != Some(row) || other.table() != prepared.op.table(),
+            });
+            if only_this_view
+                && self.merge_bases.borrow().keys().any(|(t, r, key)| {
+                    *t == table.stored && *r == row && *key != head_key && *key != base_key
+                })
+            {
+                return Err(Error::new(
+                    ErrorCode::WriteRejected,
+                    "a branch-view write names a base version of the row it copied that it cannot use: \
+                     another row's, on another branch than the view's base, or one it may not read or this store does not hold",
+                ));
+            }
+            let head_row = (table.stored.clone(), row, head_key);
+            if head_row.2 == base_key || self.merge_bases.borrow().contains_key(&head_row) {
+                continue;
+            }
+            let built = match snapshot {
+                None => self
+                    .merge_bases
+                    .borrow()
+                    .get(&(table.stored.clone(), row, base_key.clone()))
+                    .copied(),
+                Some(snapshot) => {
+                    let cut = self.resolve_snapshot(snapshot).await?;
+                    self.version_at(&table.stored, row, &base_key, &cut)
+                        .await?
+                        .filter(|(at, _)| at.accepted())
+                        .map(|(at, _)| sync::Built::Seq(at.seq))
+                }
+            };
+            if let Some(built) = built {
+                inherited.insert(head_row, (base_key, built, snapshot.is_some()));
+            }
+        }
+        self.inherited_merge_bases.replace(inherited);
+        Ok(())
     }
 
     /// [`Self::text_merged`]'s merge, with the write's value bound as its
@@ -8877,8 +9401,7 @@ impl Store {
         table: &Table,
         row: RowUuid,
         held: Option<&[u8]>,
-        (key, seq): (&[u8], u64),
-        built: sync::Built,
+        key: &[u8],
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<Option<(String, Sql)>, Error> {
@@ -8914,10 +9437,21 @@ impl Store {
                 }
             }
             None => {
-                let Some(base) = self
-                    .merge_base((&table.stored, row, key), built, seq, &column.stored)
-                    .await?
-                else {
+                // The decision's base, read as plaintext Core reads it.
+                let cell = (
+                    table.stored.clone(),
+                    row,
+                    key.to_vec(),
+                    column.stored.clone(),
+                );
+                let base = match self.decided_base(&cell) {
+                    Some(base) => {
+                        self.read_ref((&table.stored, row), &base, &column.stored)
+                            .await?
+                    }
+                    None => return Ok(None),
+                };
+                let Some(base) = base else {
                     return Ok(None);
                 };
                 // A NULL base merges as "": additions to an empty optional
@@ -9878,6 +10412,8 @@ impl Store {
                 let cells = self
                     .merged_cells(table, row, Some(&from), Some((&to, seq)), cells)
                     .await?;
+                self.note_copy(table, row, (&from, &to), at.as_ref(), &cells, seq)
+                    .await?;
                 self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
                     .await?;
                 self.set_cells(
@@ -10381,6 +10917,25 @@ fn relation_is_monotone(rel: &crate::query::RelationExpr) -> bool {
     }
 }
 
+/// [`Store::inherited_merge_bases`]: per head row, the base row's branch
+/// key, the version of it the write was built on, and whether the base is
+/// frozen.
+type InheritedMergeBases = HashMap<(String, RowUuid, Vec<u8>), (Vec<u8>, sync::Built, bool)>;
+
+/// Where a text merge's base comes from.
+enum MergeSource {
+    /// The writer's chain of versions of the written row (SPEC 4 §4.6).
+    Chain(sync::Built),
+    /// The version of the base row, by its branch key (`from`), that a
+    /// branch-view write copied into the head (SPEC 11 §11.4); `frozen` when
+    /// the view's base is a snapshot.
+    Inherited {
+        from: Vec<u8>,
+        built: sync::Built,
+        frozen: bool,
+    },
+}
+
 /// Which branch a write addresses.
 enum Target {
     Root,
@@ -10768,7 +11323,9 @@ fn check_direct_lens(source: &JazzSchema, target: &JazzSchema) -> Result<(), Err
                 "schema view changes references on {name} without an explicit lens"
             )));
         }
-        if source_table.merge_strategies != target_table.merge_strategies {
+        if source_table.merge_strategies != target_table.merge_strategies
+            || source_table.merge_fns != target_table.merge_fns
+        {
             return Err(schema_error(format!(
                 "schema view changes merge strategies on {name} without an explicit lens"
             )));
@@ -11057,6 +11614,51 @@ struct Store {
     /// built on (SPEC 4 §4.6), by (stored table, row, branch key): a text
     /// merge reads its base from it. Empty otherwise.
     merge_bases: RefCell<HashMap<(String, RowUuid, Vec<u8>), sync::Built>>,
+    /// On the authority, for each head row of the upload being applied that
+    /// a branch-view write copies from its base, the base row's branch key
+    /// and the version of it the write was built on: a text merge over the
+    /// head reads its base there (SPEC 11 §11.4). Empty otherwise.
+    ///
+    /// Deliberately never persisted (`_base` keeps head-key bases only): the
+    /// merge is computed within this one admission, and a merged version
+    /// keeps its as-sent copy (INV-HIST-24), so later chains resolve from
+    /// the head's own history. A cross-key base in `_base` would make the
+    /// head's history depend on the base's.
+    inherited_merge_bases: RefCell<InheritedMergeBases>,
+    /// How many history versions merge decisions have read (SPEC 4 §4.3):
+    /// what their cost is measured by.
+    pub(crate) decision_reads: Cell<u64>,
+    /// How many decisions the bounded read took the fast path on where the
+    /// whole-row read merged (a chain ending at a blind link, SPEC 4 §4.3).
+    #[cfg(feature = "testing")]
+    pub(crate) blind_link_fast_paths: Cell<u64>,
+    /// On the authority, the text merge decisions of the upload being
+    /// applied, by cell ([`text_marks`]). Empty otherwise.
+    decisions: RefCell<text_marks::Decisions>,
+    /// Every merge decision that said "merge", for tests to compare
+    /// plaintext and encrypted Core by.
+    #[cfg(feature = "testing")]
+    decision_log: RefCell<Vec<text_marks::DecisionRecord>>,
+    /// The decisions of the upload being applied, logged once it lands.
+    #[cfg(feature = "testing")]
+    decision_log_pending: RefCell<Vec<text_marks::DecisionRecord>>,
+    /// Cell origins by cell and image: found here ([`Store::cell_origin`])
+    /// or, on a replica, received with the image (SPEC 8 §8.4.1). Bounded.
+    origins: RefCell<text_marks::OriginCache>,
+    /// The authority's own commit is recording copy rows: origins found
+    /// meanwhile are not cached.
+    origins_uncached: Cell<bool>,
+    /// The rows the upload being applied copied into branch heads
+    /// ([`Store::note_copy`]).
+    copies: RefCell<Vec<text_marks::PendingCopy>>,
+    /// The encrypted text cells the upload being applied writes.
+    authored_in_upload: RefCell<BTreeSet<text_marks::CellKey>>,
+    /// Whether this store is admitting an upload as the authority, which
+    /// alone records marks and copies (E2EE §5.7).
+    pub(crate) deciding: Cell<bool>,
+    /// How many mark lookups cell origins have made.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) origin_lookups: Cell<u64>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
@@ -11070,6 +11672,10 @@ struct Store {
     bundles:
         RefCell<HashMap<crate::catalogue::BundleId, (crate::ids::SchemaVersionId, Rc<Schema>)>>,
     views: RefCell<BTreeMap<SchemaViewId, JazzSchema>>,
+    /// Read contexts found to name a published bundle (with the claims
+    /// they digest), so a resume under another bundle looks each up once
+    /// (see `Store::settled_view`). A published bundle stays published.
+    pub(crate) settled_bundles: RefCell<HashMap<[u8; 32], crate::catalogue::BundleId>>,
     /// A transaction handle's staged writes left applied between its
     /// stages (see [`Db::in_overlay`]); undone by [`Store`] before any
     /// other use of the store.
@@ -11116,6 +11722,19 @@ struct Store {
     /// Views governed by a bundle's policies (see `Store::governed_view`),
     /// by bundle, with the view each was built from.
     bundle_views: RefCell<HashMap<crate::catalogue::BundleId, (Rc<Schema>, Rc<Schema>)>>,
+    /// Views [`Store::governed_by`] built, by version and governing
+    /// bundle, with what each was built from: one is reused only while
+    /// every input is the same `Rc`, and cleared when it reaches
+    /// [`GOVERNED_VIEWS_MAX`].
+    pub(crate) governed_views: RefCell<
+        HashMap<
+            (
+                crate::ids::SchemaVersionId,
+                Option<crate::catalogue::BundleId>,
+            ),
+            (GovernedFrom, Rc<Schema>),
+        >,
+    >,
     /// The stored views sessions' commits apply under (see
     /// `Store::session_stored_view`), by bundle and written version, with
     /// the stored view each was built from.
@@ -11236,6 +11855,10 @@ struct Store {
     /// followed key found, read once for every session following it
     /// (see `sync::FollowMemo`).
     follow_memo: Rc<RefCell<Option<sync::FollowMemo>>>,
+    /// What this store's own tables say and never changes once written
+    /// (see [`sync::StoreFacts`]): kept in memory instead of read per
+    /// request.
+    pub(crate) facts: RefCell<sync::StoreFacts>,
     /// Limits on local streaming uploads and on pushed nodes awaiting
     /// their commit.
     staging_policy: Cell<LargeValueStagingPolicy>,
@@ -11249,12 +11872,43 @@ struct Store {
     /// Large-value reclaim passes run (diagnostics).
     #[cfg(any(test, feature = "testing"))]
     reclaim_passes: Cell<u64>,
+    /// Views `Store::governed_by` built (diagnostics).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) governed_builds: Cell<u64>,
     /// The staging ingress window: (start ms, encoded bytes admitted).
     ingress: Cell<(u64, u64)>,
     /// Ticks' gatherings of composite support column sets (see
     /// `Db::composite_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
     composite_scans: Cell<usize>,
+    /// The tables commit seq recovery scanned since the store opened (see
+    /// `Db::seq_scans_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    seq_scans: RefCell<Vec<String>>,
+    /// Abort the process inside the next commit seq cover, after it wrote
+    /// and before its scope commits (see `Db::abort_in_seq_cover_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    abort_in_seq_cover: Cell<bool>,
+    /// Whether some table may lack the commit seq row's triggers: the open
+    /// scanned it, and the next write scope covers it
+    /// ([`Store::cover_commit_seq`]).
+    seq_uncovered: Cell<bool>,
+    /// The creator-code indexes the store's policies call for and its file
+    /// lacks, by stored table: each one's DDL ([`Store::build_next_creator_index`]).
+    creator_missing: RefCell<BTreeMap<String, String>>,
+    /// Whether the store has been written since it opened, so a tick may
+    /// build a missing creator index ([`Store::build_next_creator_index`]).
+    creator_armed: Cell<bool>,
+    /// Whether `creator_missing` must be recomputed before a tick builds
+    /// from it: the store opened, or admitted a version or deploy, since.
+    creator_stale: Cell<bool>,
+    /// Creator steps claimed in a row without completing (see
+    /// [`Store::claim_creator_step`]), and when the next one is due (Unix
+    /// ms; `None`: now). Each such step doubles the wait, up to
+    /// [`CREATOR_RETRY_MS`], so a host that ticks while work is due does
+    /// not spin, and one that ticks on demand wakes when it is due.
+    creator_failures: Cell<u32>,
+    creator_retry_at: Cell<Option<i64>>,
     /// Subscribers accepted so far (each one's generation).
     accepted: Cell<u64>,
     /// Staged writes replayed into a transaction overlay so far: what tests
@@ -11265,6 +11919,11 @@ struct Store {
     /// read anything (see `Db::fail_next_pulls_for_test`).
     #[cfg(any(test, feature = "testing"))]
     failing_pulls: Cell<usize>,
+    /// The next permission preflight sealed for sending yields once
+    /// between taking it from the parked ones and sealing it (see
+    /// `Db::pause_next_advice_seal_for_test`).
+    #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
+    pub(crate) pausing_advice_seal: Cell<bool>,
     /// Errors the next ticks fail with, for tests of a tick driver.
     #[cfg(any(test, feature = "testing"))]
     failing_ticks: RefCell<VecDeque<ErrorCode>>,
@@ -11321,6 +11980,32 @@ struct Store {
     add_creator_as_member: bool,
 }
 
+/// Most views [`Store::governed_by`] keeps: a store has a few versions and
+/// bundles, so reaching this means they churn, and it starts over.
+pub(crate) const GOVERNED_VIEWS_MAX: usize = 64;
+
+/// What a view [`Store::governed_by`] built was built from. The cache holds
+/// these `Rc`s, so a later change to the store's names, admitted versions
+/// or owner replaces them (`Rc::make_mut` copies a shared value) and the
+/// view is built again.
+pub(crate) struct GovernedFrom {
+    pub(crate) policies: Rc<Schema>,
+    pub(crate) names: Rc<crate::names::Names>,
+    pub(crate) admitted: Rc<Vec<(crate::ids::SchemaVersionId, JazzSchema)>>,
+    pub(crate) owner: Rc<Schema>,
+    pub(crate) owner_version: crate::ids::SchemaVersionId,
+}
+
+impl GovernedFrom {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.policies, &other.policies)
+            && Rc::ptr_eq(&self.names, &other.names)
+            && Rc::ptr_eq(&self.admitted, &other.admitted)
+            && Rc::ptr_eq(&self.owner, &other.owner)
+            && self.owner_version == other.owner_version
+    }
+}
+
 impl Store {
     #[inline]
     fn e2ee_hooks(&self) -> Option<&Rc<dyn crate::e2ee::E2eeHooks>> {
@@ -11347,10 +12032,18 @@ impl Store {
         {
             return Ok(0);
         }
-        #[cfg(any(test, feature = "testing"))]
-        self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         self.reclaimed_at.set(None);
         self.release_dropped_uploads(conn).await?;
+        // Most changed rows hold no large value: then the pass would find
+        // nothing, so it doesn't open its transaction.
+        if !crate::large::reclaim_pending(conn).await? {
+            if conn.is_autocommit() {
+                self.reclaimed_at.set(conn.total_changes().await.ok());
+            }
+            return Ok(0);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         let deleted = conn
             .scope("reclaim", async |conn| {
                 crate::large::reclaim(conn, &self.chunks, budget).await
@@ -12662,6 +13355,7 @@ impl Db {
             // commits here exactly when the authority accepts it: a row the
             // unit deleted is no evidence, and rows can't ground each other
             // in a cycle.
+            inner.cover_commit_seq().await?;
             inner.start_unit_heads();
             let applied = conn
                 .db_scope("commit_batch", async || {
@@ -13245,10 +13939,20 @@ impl Db {
             ..
         }) = self.inner.batches.borrow_mut().get_mut(&id)
         {
+            // Only a read that succeeded pins its cut: one that failed or
+            // was cancelled after its fetch leaves the next read a fresh one.
             // Even a LocalOnly read observes this cut. Later remote coverage
             // must not move a snapshot whose results have already escaped.
-            *pinned_snapshot = snapshot;
-            *pinned = true;
+            // Only the head of the batch's read queue starts unpinned (a
+            // ledger read starts ahead of its turn only at a pinned cut), so
+            // one that found the batch unpinned is the only read that can
+            // pin it, and one that found it pinned read at the pinned cut.
+            if *pinned {
+                debug_assert_eq!(*pinned_snapshot, snapshot, "a read moved a pinned cut");
+            } else {
+                *pinned_snapshot = snapshot;
+                *pinned = true;
+            }
             reads.push(ReadRecord {
                 prepared: prepared.clone(),
                 include_deleted,
@@ -13645,7 +14349,7 @@ impl TxRef<'_> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
-        let answer = if let Some((snapshot, pinned)) = snapshot
+        let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
@@ -13684,7 +14388,7 @@ impl TxRef<'_> {
             if pinned {
                 snapshot
             } else {
-                answer.unwrap_or(snapshot)
+                answer.as_ref().map_or(snapshot, |(at, _)| *at)
             }
         });
         let non_durable = self.db.inner.non_durable.get();
@@ -13709,7 +14413,8 @@ impl TxRef<'_> {
             // rows visible, as a serializable read's overlay shows them.
             // As outside a transaction, the query must have a synced shape.
             self.db.remote_shape(&prepared.query)?;
-            self.db
+            answer = self
+                .db
                 .fetch(
                     prepared,
                     None,
@@ -13734,7 +14439,7 @@ impl TxRef<'_> {
         };
         // Relations nest inside the overlay, so they see staged rows too.
         // Offloaded leaves are fetched as for any read.
-        let (rows, prepared) = self
+        let (mut rows, prepared) = self
             .db
             .fetching_with(&[], (), async |()| {
                 // Both remote hydration and offloaded chunks may yield while
@@ -13757,9 +14462,13 @@ impl TxRef<'_> {
                             view: through.view.clone(),
                             ..ReadSpec::default()
                         };
-                        let roots = inner
-                            .run_for_reader(&prepared, identity, &read, true)
-                            .await?;
+                        // Judged by its answer's listing, it reads
+                        // without its window (`listed_only`).
+                        let run = match &answer {
+                            Some(_) => sync::listed_read(&prepared),
+                            None => std::borrow::Cow::Borrowed(&*prepared),
+                        };
+                        let roots = inner.run_for_reader(&run, identity, &read, true).await?;
                         inner
                             .nest_relations(&prepared, identity, &read, roots)
                             .await
@@ -13768,6 +14477,11 @@ impl TxRef<'_> {
                 Ok((rows, prepared))
             })
             .await?;
+        // Only the rows the answer lists are the server's result
+        // (INV-SYNC-48), for a read that admits them by other rows.
+        if let Some((at, listed)) = &answer {
+            sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
+        }
         if let Some(snapshot) = snapshot {
             if admission.ledger
                 && rows.iter().any(|row| {
@@ -14346,17 +15060,26 @@ mod check_plan_tests {
     }
 
     /// Rolling back Alice's first read of an already committed namespace preserves her grant.
-    /// The store-level test seeds the metadata independently and controls the read's savepoint.
+    /// The store-level test commits the namespace in its own scope and controls the read's
+    /// savepoint.
     #[test]
     fn rolling_back_a_read_keeps_the_committed_namespace() {
         block_on(async {
             let (db, row, alice) = namespace_replica().await;
             let store = db.inner.as_ref();
             store
-                .exec(
-                    "INSERT INTO _jazz_meta (k, v) VALUES (?1, ?2)",
-                    crate::storage::params![sync::NAMESPACE_META, vec![7u8; 16]],
-                )
+                .conn
+                .db_scope_then("seed", async || {
+                    store.persist_namespace([7; 16]).await.unwrap();
+                    crate::storage::Scoped::Keep(())
+                })
+                .await
+                .unwrap();
+            // An empty rolled-back scope forgets what the store knows, so
+            // the read below goes to the stored metadata.
+            store
+                .conn
+                .db_scope_then("forget", async || crate::storage::Scoped::Undo(()))
                 .await
                 .unwrap();
             store
