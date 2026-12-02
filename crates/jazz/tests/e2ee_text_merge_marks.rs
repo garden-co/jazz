@@ -1828,3 +1828,39 @@ fn randomized_schedules_are_equivalent() {
         "the schedules exercise marks and copies"
     );
 }
+
+/// E2EE §5.7, "Inherited cells": deleting an inherited row through a branch
+/// view copies it into the head as a tombstone carrying the base version's
+/// cells as stored, so an encrypted text cell whose origin on the base is
+/// a mark records a copy row, as an update's copy does.
+#[test]
+fn a_delete_through_a_live_view_records_a_copy_row() {
+    // The sealed app alone: through the draft view the row then reads
+    // deleted, which the equivalence helper's own derivation does not model.
+    let net = Net::with(Body::Sealed, ColumnMergeStrategy::Text, 2, "the cat sat");
+    net.write(0, on_main(), Some("the black cat sat"), None);
+    net.write(1, on_main(), Some("the cat sat down"), None);
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync(&[0, 1]);
+    assert!(net.copies().is_empty());
+    block_on(net.clients[0].delete(
+        "docs",
+        row(),
+        jazz::db::DeleteOptions {
+            target: live_draft(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    net.sync(&[0, 1]);
+    let copies = net.copies();
+    let marked = net.marks()[0].at;
+    assert!(
+        matches!(&copies[..], [(key, _, CellRef::Effective(from, at))]
+            if *key == branch_key(&draft())
+                && *from == branch_key(&main_branch())
+                && *at == marked),
+        "{copies:?}"
+    );
+}

@@ -79,6 +79,8 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::KeyPending => "key-pending",
         Reason::SpacePending => "space-pending",
         Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+        Reason::MergePending => "merge-pending",
+        Reason::UnsupportedMergeFunction => "unsupported_merge_function",
         Reason::NoSuchPending => "no-such-pending",
         Reason::AlreadyResolved => "already-resolved",
         Reason::StaleInputs => "stale-inputs",
@@ -161,12 +163,12 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
     );
 }
 
-/// Contract: builds recognise the same 20 refusal reasons, including the
+/// Contract: builds recognise the same 22 refusal reasons, including the
 /// names an encrypting client reports and the resolution refusals (E2EE
 /// R20), whether or not the build has the `e2ee-text-merge` gate.
 #[test]
 fn every_build_recognises_encryption_refusals() {
-    assert_eq!(Reason::ALL.len(), 20);
+    assert_eq!(Reason::ALL.len(), 22);
     for (name, reason) in [
         ("no-such-pending", Reason::NoSuchPending),
         ("already-resolved", Reason::AlreadyResolved),
@@ -183,5 +185,9 @@ fn every_build_recognises_encryption_refusals() {
     assert_eq!(
         Reason::from_name("encrypted-text-merge-unsupported"),
         Some(Reason::EncryptedTextMergeUnsupported)
+    );
+    assert_eq!(
+        Reason::from_name("merge-pending"),
+        Some(Reason::MergePending)
     );
 }

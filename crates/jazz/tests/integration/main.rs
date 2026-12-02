@@ -317,6 +317,8 @@ mod system_table_upgrade;
 mod text_affix_predicates;
 #[path = "../text_merge.rs"]
 mod text_merge;
+#[path = "../text_merge_fn_pinning.rs"]
+mod text_merge_fn_pinning;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]
