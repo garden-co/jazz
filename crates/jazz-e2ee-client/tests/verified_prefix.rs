@@ -1114,6 +1114,17 @@ fn a_runtime_with_a_shorter_lineage_never_replaces_a_deeper_record() {
 /// a second signature mechanism: the signing mechanisms it routes differ
 /// from those its held-chain record was verified with.
 fn reopen_with_another_signer(server: &Db, bob: &Device, node: u8) -> Device {
+    open_with_another_signer(server, bob.who, bob.store.clone(), node)
+}
+
+/// A device of `who` on `store`, with an application that also allows a
+/// second signature mechanism.
+fn open_with_another_signer(
+    server: &Db,
+    who: AuthorSubject,
+    store: MemoryStore,
+    node: u8,
+) -> Device {
     let mut registry = Registry::builtin();
     registry
         .register_signer(std::sync::Arc::new(mechanisms::RelabelledSigner))
@@ -1130,14 +1141,7 @@ fn reopen_with_another_signer(server: &Db, bob: &Device, node: u8) -> Device {
         })),
         ..EncryptionSettings::default()
     };
-    Device::open_with(
-        server,
-        bob.who,
-        bob.store.clone(),
-        node,
-        &settings,
-        registry,
-    )
+    Device::open_with(server, who, store, node, &settings, registry)
 }
 
 /// Contract: once the signing mechanisms a device routes change, its
@@ -1221,6 +1225,82 @@ fn a_fork_is_reported_after_the_signing_mechanisms_change() {
         );
         let (_, _, kept) = wider.record();
         assert_eq!(kept, record, "the record is kept");
+    });
+}
+
+/// Contract: a read verified with other signing mechanisms than the kept
+/// record replaces it only when it is at least as deep: a stale read that
+/// shows fewer versions keeps the deeper record, so the versions past the
+/// stale read stay pinned and a later read that still hides one is a fork.
+///
+/// ```text
+/// bob records R ── s1 ── s2 (built-in signers; cut moved one later)
+/// bob, another signer routed: read at an earlier cut without s2
+///   ──► held, no fork, record kept at depth 2
+/// a write moves the cut past the record's ── read without s2 ──► fork at 2
+/// ```
+#[test]
+fn a_shallower_read_with_other_signing_mechanisms_keeps_the_record() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, bytes) = bob.record();
+        let mut record = HeldChainRecord::decode(&bytes).unwrap();
+        assert_eq!(record.depth, 2);
+        record.through = Position(record.through.0 + 1);
+        let device = bob.client.device().unwrap().clone();
+        let registry = Registry::builtin();
+        let signer = registry
+            .signer(device.signing.public.mechanism.as_mechanism())
+            .unwrap();
+        record.signature = signer
+            .sign(&device.signing, &record.signed_bytes().unwrap())
+            .unwrap();
+        let later = record.encode().unwrap();
+        let store = MemoryStore::new();
+        for doc in block_on(bob.store.list(&scope)).unwrap() {
+            let stored = block_on(bob.store.load(&scope, &doc)).unwrap().unwrap();
+            let bytes = if doc == name {
+                later.clone()
+            } else {
+                stored.bytes
+            };
+            store.overwrite(&scope, &doc, bytes);
+        }
+
+        let wider = open_with_another_signer(&server, bob.who, store, 3);
+        let seen = observe_reports(&wider.client);
+        let tip = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, space))[0].successors()[1]
+                .id
+                .clone()
+        });
+        let without_tip: Rc<View> = Rc::new(move |_, successors| {
+            successors.retain(|row| row.row.id != tip);
+        });
+        wider.client.set_server_view_for_test(Some(without_tip));
+        let stale = wider.acquire(&server, space);
+        assert!(matches!(stale, Ok(SpaceKeyState::Held)), "{stale:?}");
+        assert_eq!(forks(&seen.borrow()), []);
+        assert_eq!(recorded_depth(&wider), 2, "the deeper record is kept");
+        assert_eq!(wider.record().2, later, "the record is not rewritten");
+
+        // A later write, so the next read's cut is past the record's.
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let refused = wider.acquire(&server, space);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 2, .. }]),
+            "{reported:?}"
+        );
     });
 }
 

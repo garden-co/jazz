@@ -565,9 +565,10 @@ impl E2eeClient {
 
     /// Records how far this device verified `chain`: as deep as the held
     /// lineage of its root that the chain shows (§6.2), signed by the
-    /// device. Written only when deeper than the record kept, or when that
-    /// record was verified with other signing mechanisms, so an acquisition
-    /// that verified nothing new writes nothing. A save that
+    /// device. Written only when deeper than the record kept, or as deep
+    /// when that record was verified with other signing mechanisms, so an
+    /// acquisition that verified nothing new writes nothing, and a record
+    /// is never replaced by a shallower one, whatever its mechanisms. A save that
     /// meets another writer's reads that record and keeps the deeper. A
     /// record deeper than this runtime's held lineage, which it cannot
     /// check yet, is never replaced: a record never goes back.
@@ -628,9 +629,12 @@ impl E2eeClient {
                 }
             }
             // A kept record verified with other signing mechanisms no
-            // longer resumes: it is replaced even at the same depth.
+            // longer resumes: it is replaced at the same depth, never by a
+            // shallower read, which would unpin the versions past it.
             if state.prefix.as_ref().is_some_and(|kept| {
-                kept.depth() >= depth && kept.signing_mechanisms() == prefix.signing_mechanisms()
+                kept.depth() > depth
+                    || (kept.depth() == depth
+                        && kept.signing_mechanisms() == prefix.signing_mechanisms())
             }) {
                 return Ok(());
             }

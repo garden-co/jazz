@@ -3723,8 +3723,10 @@ of each of them, `through` the cut of the read they were verified in, and
 `mechanisms` the signing mechanisms the reader routed, by ID then version.
 The device writes it after an acquisition, rotation or delivery pass, as
 deep as the held lineage the chain shows, and only when deeper than the
-record it keeps or when that record names other signing mechanisms than
-the reader routes (it no longer resumes). A record is used only if its binding is this device's,
+record it keeps, or as deep when that record names other signing
+mechanisms than the reader routes (it no longer resumes). A shallower read
+never replaces it, whatever mechanisms it names: the versions past that
+read stay pinned. A record is used only if its binding is this device's,
 its signature verifies, the held lineage has root `rootId` and its first
 `depth` successors hash to `prefix`, and its positions strictly increase,
 one per version, none after `through`. A longer held lineage is fine: a
