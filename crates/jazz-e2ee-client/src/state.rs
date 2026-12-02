@@ -550,11 +550,13 @@ pub(crate) struct KeyState {
     /// the client runs: the author's step after a pass stops compacting
     /// them; an explicit call always attempts.
     pub(crate) compaction_refused: BTreeSet<SpaceAddress>,
-    /// For each space, the current version (its epoch) whose author's step
-    /// completed while the client runs, after a pass or after a rotation's
-    /// deliveries were all sent: later passes skip the step until the space
-    /// has another current version. An explicit `compact` always runs.
-    pub(crate) compacted_at: BTreeMap<SpaceAddress, String>,
+    /// For each space, the depth in its chain (root = 0) of the current
+    /// version whose author's step completed while the client runs, after a
+    /// pass or after a rotation's deliveries were all sent: later passes
+    /// skip the step until the space has a later current version, and a
+    /// queued step is done once one completed at its rotation's version or
+    /// a later one. An explicit `compact` always runs.
+    pub(crate) compacted_at: BTreeMap<SpaceAddress, usize>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
 }
@@ -904,6 +906,10 @@ pub(crate) struct PendingRotation {
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+    /// The depth of the rotation's version in the space's chain (root = 0):
+    /// its author's step is done only once a step completed at it or at a
+    /// later version.
+    pub epoch: usize,
 }
 
 /// A space whose members this client changed, waiting for a pass over it

@@ -345,6 +345,7 @@ impl E2eeClient {
         members: &BTreeSet<String>,
     ) -> Result<(), ClientError> {
         let current = &chain.current()?.epoch_id;
+        let epoch = chain.current_depth()?;
         let device = self.shared.device()?.id.clone();
         let rotator = ledger
             .successors
@@ -373,6 +374,7 @@ impl E2eeClient {
                 .entry(space.clone())
                 .or_insert(PendingRotation {
                     accounts,
+                    epoch,
                     ..Default::default()
                 });
         }
@@ -829,7 +831,7 @@ impl E2eeClient {
             self.rotate_step(db, tx, space, kind, deadline).await
         })
         .await;
-        let (first, rest) = match rotated {
+        let (first, rest, epoch) = match rotated {
             Ok(Some(done)) => done,
             Ok(None) => return Ok(0),
             Err(ClientError::Database(error))
@@ -858,6 +860,7 @@ impl E2eeClient {
                     space.clone(),
                     PendingRotation {
                         accounts: rest.clone(),
+                        epoch,
                         ..Default::default()
                     },
                 );
@@ -913,12 +916,14 @@ impl E2eeClient {
         let mut written = 0;
         loop {
             let batch: Vec<String> = {
-                let mut watch = self.shared.member_watch.borrow_mut();
+                let watch = self.shared.member_watch.borrow();
                 let Some(pending) = watch.pending_deliveries.get(space) else {
                     return Ok(written);
                 };
+                // Every delivery is sent: the entry is left with only the
+                // author's step, for the caller to queue at the rotation's
+                // version.
                 if pending.accounts.is_empty() {
-                    watch.pending_deliveries.remove(space);
                     return Ok(written);
                 }
                 pending
@@ -1020,8 +1025,8 @@ impl E2eeClient {
     /// Leaves the author's step of this device's rotation of `space` for
     /// the next sync, once every delivery of it is sent; a newer rotation's
     /// rest is kept. A step that completed before is forgotten: the queued
-    /// step is done only once a step completes after this, whether a pass
-    /// or the sync runs it.
+    /// step is done only once a step completes after this at the rotation's
+    /// version or a later one, whether a pass or the sync runs it.
     pub(crate) fn queue_author_step(&self, space: &SpaceAddress) {
         self.shared.keys.borrow_mut().compacted_at.remove(space);
         self.shared
@@ -1319,7 +1324,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         kind: Rotation,
         deadline: Option<web_time::Instant>,
-    ) -> Result<Option<(usize, Vec<String>)>, ClientError> {
+    ) -> Result<Option<(usize, Vec<String>, usize)>, ClientError> {
         let purpose = match kind {
             Rotation::Ordinary => SpaceReadPurpose::Rotate,
             Rotation::Recovery => SpaceReadPurpose::RecoverRotation,
@@ -1430,7 +1435,11 @@ impl E2eeClient {
             return Err(ClientError::RotationTimedOut);
         }
         self.publish(db, tx).await?;
-        Ok(Some((records.deliveries.len(), recipients.rest)))
+        Ok(Some((
+            records.deliveries.len(),
+            recipients.rest,
+            chain.current_depth()? + 1,
+        )))
     }
 
     /// One batch of deliveries of the current version to `accounts`, each

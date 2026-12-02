@@ -248,16 +248,20 @@ impl E2eeClient {
         if !self.compaction_allowed() || !replaced_by(&verified, &self.shared.account_id) {
             return;
         }
-        // Once the step completed for the current version, later passes in
-        // this run skip it until the next rotation. What it could delete
-        // only later (a recipient it skipped, an older delivery sent again)
-        // waits for that rotation's step, which also looks at every older
-        // version, the next start, or an explicit `compact`.
-        let current = verified.last().epoch_id.clone();
+        // Once the step completed for the current version (or a later
+        // one), later passes in this run skip it until the next rotation.
+        // What it could delete only later (a recipient it skipped, an older
+        // delivery sent again) waits for that rotation's step, which also
+        // looks at every older version, the next start, or an explicit
+        // `compact`.
+        let current = verified.versions.len() - 1;
         {
             let keys = self.shared.keys.borrow();
             if keys.compaction_refused.contains(space)
-                || keys.compacted_at.get(space) == Some(&current)
+                || keys
+                    .compacted_at
+                    .get(space)
+                    .is_some_and(|&done| done >= current)
             {
                 return;
             }
@@ -286,13 +290,13 @@ impl E2eeClient {
         self.author_step_done(space, done.map(|done| (done, current)));
     }
 
-    /// Records an author's step that completed for the current version
-    /// `current`, so later passes skip it until the next rotation, or
-    /// reports its failure.
+    /// Records an author's step that completed for the current version at
+    /// depth `current`, so later passes skip it until the next rotation,
+    /// or reports its failure.
     fn author_step_done(
         &self,
         space: &SpaceAddress,
-        done: Result<(Compaction, Option<String>), ClientError>,
+        done: Result<(Compaction, Option<usize>), ClientError>,
     ) {
         match done {
             Ok((done, Some(current))) if done.complete => {
@@ -311,14 +315,14 @@ impl E2eeClient {
     }
 
     /// Runs `target`'s transactions until one deletes nothing. For the
-    /// author's step, `current` is then the current version (its epoch) at
+    /// author's step, `current` is then the depth of the current version at
     /// that last transaction's cut, when this account wrote its successor.
     async fn compact_with<G>(
         &self,
         db: &Db,
         space: &SpaceAddress,
         target: Target,
-        current: &mut Option<String>,
+        current: &mut Option<usize>,
         mut enter: impl AsyncFnMut(usize) -> G,
     ) -> Result<Compaction, ClientError> {
         let mut result = Compaction::default();
@@ -382,7 +386,7 @@ impl E2eeClient {
     /// first version of `target` with deliveries the rule allows deleting,
     /// and deletes at most [`COMPACTION_BATCH`] of them. How many it
     /// deleted; zero when nothing is left. For the author's step,
-    /// `authored` is set to the current version's epoch once the chain
+    /// `authored` is set to the current version's depth once the chain
     /// shows this account wrote its successor.
     async fn compact_step(
         &self,
@@ -391,7 +395,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         target: Target,
         recipients: &mut BTreeSet<SkippedRecipient>,
-        authored: &mut Option<String>,
+        authored: &mut Option<usize>,
     ) -> Result<usize, ClientError> {
         let skipped = Cell::new(0);
         // Member rows this client cannot decode (a newer client's): an
@@ -478,7 +482,7 @@ impl E2eeClient {
             if !replaced_by(&chain, &own) {
                 return Ok(0);
             }
-            *authored = Some(chain.versions[current].epoch_id.clone());
+            *authored = Some(current);
             if let Some(depth) =
                 first_live_depth_before(ledger_probe(db, tx, address, &chain), current - 1).await?
             {

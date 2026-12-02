@@ -2387,3 +2387,58 @@ fn a_rest_sent_by_a_watched_sync_runs_its_step_after_an_earlier_completion() {
         );
     });
 }
+
+/// Contract: the author's step of a rotation counts as done only once a
+/// step completed for that rotation's version or a later one. Alice rotates
+/// a space of ten members twice, each rotation delivering to all nine
+/// others at once. With no space in use, the sync after the first deletes
+/// the version-0 deliveries; the sync after the second deletes version 1's,
+/// though a step completed for version 1; a further sync changes nothing.
+///
+/// ```text
+/// alice ──successor v1 + 9 deliveries──► server
+/// alice sync ──delete v0→9 members──► server
+/// alice ──successor v2 + 9 deliveries──► server
+/// alice sync ──delete v1→9 members──► server
+/// ```
+#[test]
+fn a_second_rotations_step_runs_after_the_first_ones_completed() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 2..=10 {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 9);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        assert_eq!(alice.rotate(&server, space), 9);
+        sync();
+        assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+
+        assert_eq!(alice.rotate(&server, space), 9);
+        for _ in 0..2 {
+            sync();
+            assert_eq!(
+                live(&server, space),
+                [BTreeSet::new(), BTreeSet::new(), members.clone()],
+                "the second rotation's step did not run"
+            );
+        }
+    });
+}

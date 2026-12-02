@@ -842,25 +842,33 @@ impl E2eeClient {
             results.push((db_address(&space), state));
         }
         // Rotations with every delivery sent: the author's step, unless one
-        // completed since it was queued (a pass over the space may just have
-        // run it). A pass that served the space without completing it (it
-        // skipped, failed or stopped at its bound) does not count. It is not
-        // a delivery, so it is not in the results, and it runs once: a
-        // failure is reported and left to the next pass.
+        // completed since it was queued at the rotation's version or a later
+        // one (a pass over the space may just have run it). A pass that
+        // served the space without completing it (it skipped, failed or
+        // stopped at its bound) does not count, nor does a step completed
+        // for an earlier version. It is not a delivery, so it is not in the
+        // results, and it runs once: a failure is reported and left to the
+        // next pass.
         for space in author_steps {
-            {
+            let epoch = {
                 // A rotation since then has a rest of its own to keep.
                 let mut watch = self.shared.member_watch.borrow_mut();
-                if !watch
-                    .pending_deliveries
-                    .get(&space)
-                    .is_some_and(|pending| pending.accounts.is_empty())
-                {
-                    continue;
+                match watch.pending_deliveries.get(&space) {
+                    Some(pending) if pending.accounts.is_empty() => {}
+                    _ => continue,
                 }
-                watch.pending_deliveries.remove(&space);
-            }
-            let completed = self.shared.keys.borrow().compacted_at.contains_key(&space);
+                watch
+                    .pending_deliveries
+                    .remove(&space)
+                    .map_or(0, |pending| pending.epoch)
+            };
+            let completed = self
+                .shared
+                .keys
+                .borrow()
+                .compacted_at
+                .get(&space)
+                .is_some_and(|&done| done >= epoch);
             if !completed {
                 self.compact_after_rotation(db, &space).await;
             }
