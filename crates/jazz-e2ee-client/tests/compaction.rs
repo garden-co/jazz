@@ -1839,6 +1839,115 @@ fn startup_queues_an_author_step_after_finishing_a_rotations_rest() {
     });
 }
 
+/// Contract: the author's step queued after a rest runs whether or not the
+/// space is in use. In the fixture above, Alice's startup pass runs the step
+/// before it sends the rest, then queues the step. A delayed copy of Bob's
+/// version-0 delivery reaches the server before the queued turn. That turn
+/// deletes it, with or without a space watch opened on the space first, and
+/// when the pass over the watched space fails before its step: only a step
+/// that completed after the rest counts, not a pass that served the space.
+///
+/// ```text
+/// v0 → bob; alice rotates (v1 → bob), stops; bob delivers v1 → carol
+/// alice starts: pass ──delete v0→bob──► server; rest ──v1→carol──► server
+/// a delayed copy of v0→bob reaches the server; [alice opens the space]
+/// alice's queued turn [pass ✗] ──delete v0→bob──► server
+/// ```
+#[test]
+fn the_step_queued_after_a_rest_runs_even_for_a_space_in_use() {
+    for (in_use, failing_pass) in [(false, false), (true, false), (true, true)] {
+        within(move || {
+            let server = secure_authority_with(&compacting(), None);
+            let store: Rc<dyn PrivateStore> = Rc::new(MemoryStore::new());
+            let who = account(0xa1);
+            let alice = device_on(&server, who, store.clone(), 1);
+            assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+            let bob = active(&server, account(0xb0), 2);
+            let carol = active(&server, account(0xc0), 3);
+            let space = new_project(&server, &alice);
+            add_member(&server, &alice, space, &bob.id());
+            alice.write(&server, space, SECRET);
+            assert_eq!(alice.pass(&server, space).unwrap(), 1);
+            let first = all(
+                &server,
+                Query::from(SPACE_DELIVERIES)
+                    .filter(eq(col("identifier"), lit(Value::Uuid(space)))),
+            )
+            .unwrap();
+            assert_eq!(first.len(), 1);
+            let copy: BTreeMap<String, Value> = first[0]
+                .cells()
+                .filter(|(name, _)| {
+                    [
+                        "scopeId",
+                        "identifier",
+                        "keyEpochId",
+                        "senderAccountId",
+                        "recipientAccountId",
+                        "recipientAccountEpochId",
+                        "envelope",
+                    ]
+                    .contains(name)
+                })
+                .map(|(name, value)| (name.to_owned(), value.cloned().unwrap()))
+                .collect();
+            assert_eq!(copy.len(), 7);
+            let v0 = versions(&server, space).pop().unwrap();
+            let left = || {
+                all(
+                    &server,
+                    Query::from(SPACE_DELIVERIES).filter(eq(col("keyEpochId"), lit(v0.clone()))),
+                )
+                .unwrap()
+                .len()
+            };
+            assert_eq!(alice.rotate(&server, space), 1);
+            drop(alice);
+            add_member(&server, &bob, space, &carol.id());
+            assert!(bob.bodies(&server, space).contains(SECRET));
+            assert_eq!(bob.pass(&server, space).unwrap(), 1);
+
+            let alice = device_on(&server, who, store, 4);
+            let host = WakeHost::new(alice);
+            host.turn(&server);
+            assert!(
+                host.runtime.state()["error"].is_null(),
+                "{}",
+                host.runtime.state()
+            );
+            assert!(host.asked.get(), "startup queued no turn for the step");
+            assert_eq!(left(), 0);
+
+            block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+            pump(&server, &host.db);
+            assert_eq!(left(), 1);
+            if in_use {
+                host.runtime
+                    .use_space(true, "projects".into(), space.to_string());
+            }
+            if failing_pass {
+                host.client.fail_passes_for_test(1);
+            }
+            host.client.take_work_for_test();
+            host.turn(&server);
+            if in_use {
+                assert!(
+                    host.client
+                        .take_work_for_test()
+                        .iter()
+                        .any(|(kind, _)| *kind == "pass"),
+                    "the queued turn ran no pass over the space in use"
+                );
+            }
+            assert_eq!(
+                left(),
+                0,
+                "the queued step did not run (space in use: {in_use}, failing pass: {failing_pass})"
+            );
+        });
+    }
+}
+
 /// Alice's host leaves an author's step queued when sync fails, and waits for
 /// an external wake before retrying. A persistent sync failure must not spin.
 #[test]

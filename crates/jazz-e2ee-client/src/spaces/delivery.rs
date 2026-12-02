@@ -1019,8 +1019,11 @@ impl E2eeClient {
 
     /// Leaves the author's step of this device's rotation of `space` for
     /// the next sync, once every delivery of it is sent; a newer rotation's
-    /// rest is kept.
+    /// rest is kept. A step that completed before is forgotten: the queued
+    /// step is done only once a step completes after this, whether a pass
+    /// or the sync runs it.
     pub(crate) fn queue_author_step(&self, space: &SpaceAddress) {
+        self.shared.keys.borrow_mut().compacted_at.remove(space);
         self.shared
             .member_watch
             .borrow_mut()

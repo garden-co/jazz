@@ -682,7 +682,6 @@ impl E2eeClient {
         let retry_only: BTreeSet<SpaceAddress> =
             pending_deliveries.difference(&served).cloned().collect();
         served.extend(pending_deliveries.iter().cloned());
-        let served_now = served.clone();
         let mut results = Vec::new();
         for space in self.by_priority(served, watch) {
             // Interest may include malformed coordinates registered by a
@@ -841,10 +840,12 @@ impl E2eeClient {
             }
             results.push((db_address(&space), state));
         }
-        // Rotations with every delivery sent: the author's step, unless a
-        // pass over the space just ran it. It is not a delivery, so it is
-        // not in the results, and it runs once: a failure is reported and
-        // left to the next pass.
+        // Rotations with every delivery sent: the author's step, unless one
+        // completed since it was queued (a pass over the space may just have
+        // run it). A pass that served the space without completing it (it
+        // skipped, failed or stopped at its bound) does not count. It is not
+        // a delivery, so it is not in the results, and it runs once: a
+        // failure is reported and left to the next pass.
         for space in author_steps {
             {
                 // A rotation since then has a rest of its own to keep.
@@ -858,7 +859,8 @@ impl E2eeClient {
                 }
                 watch.pending_deliveries.remove(&space);
             }
-            if !served_now.contains(&space) {
+            let completed = self.shared.keys.borrow().compacted_at.contains_key(&space);
+            if !completed {
                 self.compact_after_rotation(db, &space).await;
             }
         }
