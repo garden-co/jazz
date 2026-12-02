@@ -543,6 +543,24 @@ describe("vercel() store following a handover", () => {
     }
   }, 60_000);
 
+  it("stops triggering a session once it saw that session's driver finish", async () => {
+    const base = await box();
+    base.trigger = `files ok\ndriver idle\nstate ${JSON.stringify({ phase: "gave-up", detail: "" })}\n`;
+    base.startedAt = new Date(Date.now() - 21 * 60 * 60_000);
+    const { core } = await open(new Map([[BASE, base]]), {});
+    try {
+      await sleep(11_000);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      // Past the next keepalive tick and the 30 s between triggers.
+      await sleep(31_000);
+      await core.handle("GET", "/health", [], new Uint8Array());
+      await sleep(1_000);
+      expect(triggers(base)).toEqual(["run jazz-trigger-handover"]);
+    } finally {
+      await core.close();
+    }
+  }, 60_000);
+
   it("triggers a due handover from a request, keeping the function alive only for the trigger", async () => {
     // As Vercel's runtime provides it to @vercel/functions' waitUntil.
     const kept: Promise<unknown>[] = [];

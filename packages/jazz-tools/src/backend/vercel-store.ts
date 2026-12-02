@@ -2148,6 +2148,8 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
    */
   let triggeredAt = 0;
   let reportedDriver = "";
+  /** A session whose driver this instance saw finish (`retired`, `gave-up`, `not-live`): nothing to trigger. */
+  let finishedSession: number | undefined;
   /**
    * Start the handover driver of `sbx`'s session, in `sbx` (see
    * vercel-handover-driver.ts), handing it this function's Vercel token.
@@ -2183,7 +2185,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
         `jazz: vercel(): core ${coreBase}'s handover driver in ${sourceName}: ${found.state.phase}${found.state.detail ? ` (${found.state.detail})` : ""}`,
       );
     }
-    if (found.running || (found.state && FINAL_DRIVER_PHASES.has(found.state.phase))) return;
+    if (found.state && FINAL_DRIVER_PHASES.has(found.state.phase)) {
+      finishedSession = session;
+      return;
+    }
+    if (found.running) return;
     if (!found.filesReady) {
       const config: DriverConfig = {
         format: DRIVER_FORMAT,
@@ -2235,6 +2241,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     if (rotateAfterMs <= 0) return;
     const session = sbx.currentSession().startedAt.getTime();
     if (Date.now() - session < rotateAfterMs) return;
+    if (session === finishedSession) return;
     if (Date.now() - triggeredAt < TRIGGER_EVERY_MS) return;
     triggeredAt = Date.now();
     const sourceName = name;
