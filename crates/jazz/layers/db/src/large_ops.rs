@@ -203,6 +203,7 @@ fn utf16_byte(text: &str, at: u64) -> Option<usize> {
 #[derive(Clone)]
 pub(super) struct PreparedCell {
     query: PreparedQuery,
+    row: RowUuid,
     column: crate::values::Column,
     /// The branch view the cell is read through: the root for reads, the
     /// write's own target for a partial edit (see [`Self::for_write`]).
@@ -281,6 +282,7 @@ impl PreparedCell {
         };
         Ok(Self {
             query: prepared,
+            row,
             column: col,
             target,
         })
@@ -2187,6 +2189,93 @@ fn prepare_mutations(
 }
 
 impl Store {
+    /// A text edit's value: `text` as made from `edited_from`, merged over
+    /// the column's current value (null reads as "") when that moved on
+    /// since, as the authority merges (SPEC 4 §4.3), by the column's pinned
+    /// merge-function version.
+    fn edit_text(
+        &self,
+        table: &str,
+        column: &crate::values::Column,
+        current: Option<String>,
+        edited_from: &str,
+        text: &str,
+    ) -> Result<String, Error> {
+        let Some(format) = column.merge.text_format() else {
+            return Err(Error::new(
+                ErrorCode::Schema,
+                format!("`{}` does not merge text", column.name),
+            ));
+        };
+        let current = current.unwrap_or_default();
+        Ok(if current == edited_from {
+            text.to_owned()
+        } else {
+            // The column's pinned merge-function version, never another
+            // (SPEC 4 `INV-HIST-24`); past the budget the edit stands as sent.
+            jazz_text::merge(
+                column.merge_fn,
+                format,
+                edited_from,
+                &current,
+                text,
+                self.merge_budget.get(),
+            )
+            .map_err(|unsupported| {
+                crate::db::unsupported_merge_fn(table, &column.name, unsupported)
+            })?
+            .unwrap_or_else(|| text.to_owned())
+        })
+    }
+
+    /// Whether `column` of `table` is an encrypted text column this
+    /// client's hooks open (E2EE §1.5), with the `e2ee-text-merge` gate.
+    pub(crate) fn sealed_text_column(&self, table: &str, column: &str) -> bool {
+        cfg!(feature = "e2ee-text-merge")
+            && self.e2ee_hooks().is_some_and(|hooks| {
+                hooks
+                    .declarations()
+                    .tables
+                    .get(table)
+                    .and_then(|entry| entry.columns.get(column))
+                    .is_some_and(|column| column.merge.is_some())
+            })
+    }
+
+    /// The effective value of an encrypted text cell, as text, read
+    /// strictly through the hooks: never a pending cell's value as sent;
+    /// `merge-pending` or `key-pending` when it cannot be established.
+    async fn effective_text(
+        &self,
+        cell: &PreparedCell,
+        identity: Option<AuthorSubject>,
+    ) -> Result<Option<String>, Error> {
+        let read = ReadSpec {
+            view: self.write_view(&cell.target).await?,
+            ..ReadSpec::default()
+        };
+        // The whole row: opening a cell needs its row's space.
+        let mut query = cell.query.clone();
+        query.query = Query::from(cell.query.query.table.as_str()).filter(crate::query::eq(
+            crate::query::col("id"),
+            crate::query::lit(Value::Uuid(cell.row.0)),
+        ));
+        let rows = self
+            .run_for_reader(&query, self.write_base_reader(identity), &read, true)
+            .await?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::new(ErrorCode::NotObserved, "the edited row is not observed"))?;
+        Ok(match row.cell(&cell.column.name) {
+            Some(Value::String(text)) => Some(text),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::String(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     /// Lower partial large-value updates into `patch` against the row as
     /// this store sees it now (inside a batch: with its staged writes).
     /// What the edits build is left in `derived` and `pending_nodes`.
@@ -2199,6 +2288,19 @@ impl Store {
         for (prepared, mutation) in mutations {
             let table = &prepared.query.query.table;
             let column = prepared.column.name.clone();
+            // A text edit of an encrypted text column merges over the
+            // cell's effective value, opened as a strict read opens it, and
+            // is sealed as a whole write (E2EE §5.7, `INV-E2EE-MERGE-3`).
+            if let LargeValueUpdate::TextEdit {
+                text, edited_from, ..
+            } = &mutation
+                && self.sealed_text_column(table, &column)
+            {
+                let current = self.effective_text(&prepared, identity).await?;
+                let value = self.edit_text(table, &prepared.column, current, edited_from, text)?;
+                patch.insert(column, nullable(&prepared.column, Value::String(value)));
+                continue;
+            }
             let (col, mut cell) = self
                 .physical_cell(&prepared, self.write_base_reader(identity))
                 .await?;
@@ -2262,25 +2364,14 @@ impl Store {
                     } else {
                         String::new()
                     };
-                    let value = if current == edited_from {
-                        text
-                    } else {
-                        // The column's pinned merge-function version; past
-                        // the budget the edit stands as sent.
-                        jazz_text::merge(
-                            col.merge_fn,
-                            format,
-                            &edited_from,
-                            &current,
-                            &text,
-                            self.merge_budget.get(),
-                        )
-                        .map_err(|unsupported| {
-                            crate::db::unsupported_merge_fn(table, &column, unsupported)
-                        })?
-                        .unwrap_or(text)
-                    };
-                    Value::String(value)
+                    let _ = format;
+                    Value::String(self.edit_text(
+                        table,
+                        &col,
+                        Some(current),
+                        &edited_from,
+                        &text,
+                    )?)
                 }
             };
             patch.insert(column, nullable(&col, value));

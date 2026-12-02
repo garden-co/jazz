@@ -149,10 +149,35 @@ public struct SpaceMember: Decodable, Sendable {
     public let accountId: ID
 }
 
-/// The deliveries written and the spaces whose delivery failed in one pass.
+/// A space a delivery pass failed over: its scope (table identity) and row.
+public struct DeliverySpace: Decodable, Sendable, Equatable {
+    public let scopeId: String
+    public let id: String
+}
+
+/// A space whose delivery pass failed, and why: `"<code>: <message>"`.
+public struct DeliveryFailure: Decodable, Sendable, Equatable {
+    public let space: DeliverySpace
+    public let reason: String
+}
+
+/// The deliveries written and the spaces whose delivery failed in one pass,
+/// each failed space in `failures` with its reason.
 public struct KeyDeliveryResult: Decodable, Sendable {
     public let delivered: UInt64
     public let failed: UInt64
+    public let failures: [DeliveryFailure]
+
+    private enum CodingKeys: String, CodingKey {
+        case delivered, failed, failures
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        delivered = try container.decode(UInt64.self, forKey: .delivered)
+        failed = try container.decode(UInt64.self, forKey: .failed)
+        failures = try container.decodeIfPresent([DeliveryFailure].self, forKey: .failures) ?? []
+    }
 }
 
 /// The app's end-to-end encryption: this device's account, its other devices,
@@ -280,7 +305,8 @@ public struct Encryption: Sendable {
     }
 
     /// Runs a delivery pass for new members, newly approved devices and
-    /// rotated spaces. Check the result's `failed` count for failures within the pass.
+    /// rotated spaces. Check the result's `failed` count for failures within
+    /// the pass, and `failures` for each failed space and its reason.
     @discardableResult
     public func keysDeliver() async throws -> KeyDeliveryResult {
         try await call("keysDeliver", as: KeyDeliveryResult.self)

@@ -18,7 +18,7 @@
 use jazz::e2ee::{PlainType, TextMerge};
 use jazz::records::{RecordDescriptor, Value, ValueType};
 use jazz::tools::deployment::artifact::encryption::{cell_type_integer, encrypted_value_type};
-use jazz::tools::{ColumnType, Value as DeclaredValue};
+use jazz::tools::{ColumnMergeStrategy, ColumnType, Value as DeclaredValue};
 use jazz_e2ee::protocol::json::{push_string, utf16_cmp};
 use jazz_e2ee::records::EqualityValue;
 use jazz_e2ee::records::{EqualityColumn, EqualityColumnType};
@@ -40,6 +40,9 @@ pub(crate) struct ColumnCodec {
     /// merge-function version this client does not implement: its cells
     /// read as `unsupported-format` (protocol §1.5).
     pub(crate) merge_unsupported: bool,
+    /// An encrypted text column's merge: its pinned `MERGE_FN` and the
+    /// format its strategy merges by (protocol §1.5, §5.7).
+    pub(crate) merge: Option<(u32, jazz_text::TextFormat)>,
     column_type: ColumnType,
     /// What a cell that was never written reads as (protocol §4.1): the
     /// declared default; else null for an optional column; else nothing
@@ -216,6 +219,14 @@ impl ColumnCodec {
             cell_type: cell_type(column, sealed, merge)?,
             merge_unsupported: merge
                 .is_some_and(|merge| !IMPLEMENTED_MERGE_FNS.contains(&merge.function)),
+            merge: merge.map(|merge| {
+                let format = match merge.strategy {
+                    ColumnMergeStrategy::Markdown => jazz_text::TextFormat::Markdown,
+                    ColumnMergeStrategy::Html => jazz_text::TextFormat::Html,
+                    _ => jazz_text::TextFormat::Plain,
+                };
+                (merge.function, format)
+            }),
             equality,
             is_bytes: plain.column_type == ColumnType::Bytea,
             column_type: plain.column_type.clone(),

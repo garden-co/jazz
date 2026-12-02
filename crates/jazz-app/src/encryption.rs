@@ -317,6 +317,10 @@ mod plan {
             self.0.stop();
             DEVICE.with(|device| device.borrow_mut().take());
         }
+
+        fn waiting_reader(&self) -> Option<Rc<dyn jazz::db::WaitingReader>> {
+            Some(self.0.waiting_reader())
+        }
     }
 
     /// The loop holds the runtime, so a client that is dropped (an open that
@@ -329,8 +333,17 @@ mod plan {
     }
 
     /// An operation's failure as this crate's error: the runtime names it
-    /// `code: message`.
+    /// `code: message`. A removal completion that a failure ended after
+    /// it tried some requests comes as `removals: {"error", "outcomes"}`:
+    /// its error is that failure's, as it is told alone. The outcomes are
+    /// not part of [`Error::Encryption`], so they are left out here.
     fn failure(text: String) -> Error {
+        if let Some(detail) = text.strip_prefix("removals: ")
+            && let Ok(serde_json::Value::Object(mut detail)) = serde_json::from_str(detail)
+            && let Some(serde_json::Value::String(source)) = detail.remove("error")
+        {
+            return failure(source);
+        }
         match text.split_once(": ") {
             Some((code, message)) => Error::Encryption {
                 code: code.to_owned(),
@@ -478,6 +491,54 @@ mod plan {
                 Ok(value) => return Ok(value),
                 Err(next) => error = next,
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Contract: a removal completion that a store failure ended after a
+        /// refusal fails with the store failure's own code and message, as
+        /// before the runtime sent the outcomes with it. The text is the
+        /// runtime's for that case.
+        #[test]
+        fn a_removal_completion_ended_by_a_failure_keeps_the_failures_code() {
+            let text = format!(
+                "removals: {}",
+                serde_json::json!({
+                    "error": "store: the private store failed: account read failed",
+                    "outcomes": [{
+                        "deviceId": "26b3d51b-3fd3-4d7f-a889-f2fdc5792b1e",
+                        "error": "device-not-active: E2EE operation refused",
+                    }],
+                }),
+            );
+            let error = failure(text);
+            assert!(
+                matches!(
+                    &error,
+                    Error::Encryption { code, message }
+                        if code == "store"
+                            && message == "the private store failed: account read failed"
+                ),
+                "{error:?}"
+            );
+        }
+
+        /// Contract: an operation's failure keeps the runtime's code and
+        /// message, and text with none is `error`.
+        #[test]
+        fn an_operations_failure_keeps_the_runtimes_code() {
+            assert!(matches!(
+                failure("store: the private store failed: a: b".to_owned()),
+                Error::Encryption { code, message }
+                    if code == "store" && message == "the private store failed: a: b"
+            ));
+            assert!(matches!(
+                failure("no code here".to_owned()),
+                Error::Encryption { code, message } if code == "error" && message == "no code here"
+            ));
         }
     }
 }

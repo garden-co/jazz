@@ -71,8 +71,11 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+#[path = "merge_read.rs"]
+mod merge_read;
 #[path = "merge_sync.rs"]
 mod merge_sync;
+pub(crate) use merge_read::FetchKey as MergeFetchKey;
 use merge_sync::{MergeExtras, MergeFetch, with_fate_extras, with_merges};
 
 #[path = "large_delta.rs"]
@@ -3239,6 +3242,32 @@ impl Gate {
                 open
             }
         }
+    }
+}
+
+impl Store {
+    /// [`Db::may_keep_waiting`].
+    pub(crate) fn may_keep_waiting(&self, deadline: Option<Instant>) -> bool {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        let Some(client) = self.client() else {
+            return false;
+        };
+        let link = client.hint.get();
+        let answerable = if self.non_durable.get() {
+            client.port.connected()
+        } else {
+            may_wait(link)
+        };
+        if !answerable {
+            return false;
+        }
+        if let Some(deadline) = deadline {
+            self.wakes.wake_at(deadline);
+        }
+        self.wakes.note_link(link);
+        true
     }
 }
 
@@ -12015,6 +12044,10 @@ impl Db {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
+        // The tables whose merge rows, inputs or annotations arrived: their
+        // reads of encrypted text cells may derive what they could not
+        // (E2EE §5.7).
+        let mut merge_tables: BTreeSet<String> = BTreeSet::new();
         {
             let inner = self.inner.without_overlay();
             let forget = {
@@ -12117,6 +12150,19 @@ impl Db {
                         fates,
                     } => {
                         inner.note_received_origins(&merges);
+                        merge_tables.extend(merges.iter().map(|merge| merge.table.clone()));
+                        // Inputs fetched for a cell are its own table's versions.
+                        merge_tables.extend(
+                            images
+                                .iter()
+                                .filter(|image| !inner.sealed_columns(&image.table).is_empty())
+                                .map(|image| image.table.clone()),
+                        );
+                        if !merges.is_empty()
+                            && let Some(hooks) = inner.e2ee_hooks()
+                        {
+                            hooks.merge_annotations_received(&merges);
+                        }
                         for (id, outcome, global) in fates.into_iter().rev() {
                             queue.push_front(SyncMessage::Fate {
                                 id,
@@ -12138,6 +12184,16 @@ impl Db {
                             .into_iter()
                             .filter_map(|image| inner.stored_image(image))
                             .collect();
+                        if let Ok(merge_table) = inner.merge_table() {
+                            for image in images
+                                .iter()
+                                .filter(|image| image.table == merge_table.stored)
+                            {
+                                if let Some(target) = inner.merge_image_target(image).await? {
+                                    merge_tables.insert(target);
+                                }
+                            }
+                        }
                         // Over a link with encrypted text merges, a cell
                         // that came without an annotation is unmarked.
                         if inner.merges_on_link(inner.upstream_features()) {
@@ -12769,6 +12825,12 @@ impl Db {
         if rebase {
             self.rebase(changed, None).await?;
             self.inner.without_overlay().reconcile_unsettled().await?;
+        }
+        if !merge_tables.is_empty() {
+            let inner = self.inner.without_overlay();
+            // Answers arrived: what is still missing may be asked again.
+            inner.forget_merge_fetches();
+            inner.refresh_merge_reads(merge_tables).await;
         }
         // Results whose position moved read as of the new one.
         {
@@ -15265,6 +15327,13 @@ impl Db {
             let mut touched = std::mem::take(&mut inner.sessions.borrow_mut()[index].touched);
             let refused = std::mem::take(&mut inner.sessions.borrow_mut()[index].refused);
             let committed = std::mem::take(&mut inner.sessions.borrow_mut()[index].committed);
+            // The rows each accepted commit wrote, by seq: its fate carries
+            // their merge annotations (the writer installs its own image).
+            let committed_rows: Vec<(u64, (String, RowUuid, Vec<u8>))> = committed
+                .iter()
+                .filter(|(.., at)| at.0.accepted())
+                .map(|(table, row, key, at)| (at.0.seq, (table.clone(), *row, key.clone())))
+                .collect();
             let mut echoes = std::mem::take(&mut inner.sessions.borrow_mut()[index].echoes);
             let asked_whole = std::mem::take(&mut inner.sessions.borrow_mut()[index].asked_whole);
             echoes.retain(|echo| {
@@ -16136,8 +16205,13 @@ impl Db {
                     })
                     .collect();
                 for (id, at) in fates {
+                    let written: Vec<(String, RowUuid, Vec<u8>)> = committed_rows
+                        .iter()
+                        .filter(|(seq, _)| *seq == at)
+                        .map(|(_, row)| row.clone())
+                        .collect();
                     let extras = inner
-                        .with_tx_ids(inner.fate_extras(at, reader).await?)
+                        .with_tx_ids(inner.fate_extras(at, &written, reader).await?)
                         .await?;
                     if !extras.is_empty() {
                         fate_extras.insert(id, extras);
@@ -17336,6 +17410,7 @@ impl Db {
                     settled_only: strict,
                     view: viewed.view,
                     splices: Vec::new(),
+                    local_only: false,
                 };
                 let owner = inner.owner();
                 let schema = prepared.source_schema(&owner);

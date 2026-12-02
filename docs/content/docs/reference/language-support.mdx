@@ -5,7 +5,8 @@ description: "What each language does in a Jazz app, and what it doesn't support
 
 Every language works from your app's TypeScript schema and permissions: `npx jazz-tools generate`
 writes each language's typed bindings from them. Your app's main backend runs in TypeScript
-([Vercel](/docs/setup/deployment/vercel) or [your own server](/docs/setup/deployment/own-server)).
+([Vercel](/docs/setup/deployment/vercel), [your own server](/docs/setup/deployment/own-server),
+[Cloudflare](/docs/setup/deployment/cloudflare-durable-objects) or [Rivet](/docs/setup/deployment/rivet)).
 
 Rust, Swift, Kotlin and Go are **experimental**: they are clients of that TypeScript backend. All
 four can be apps, signed in as one of your users; Rust and Go also run as

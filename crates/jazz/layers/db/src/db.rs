@@ -75,6 +75,9 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
+#[path = "waiting_read.rs"]
+mod waiting_read;
+pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -480,6 +483,9 @@ struct ReadSpec {
     /// Columns whose changes updated rows carry as splices
     /// ([`ReadOpts::splices`]).
     splices: Vec<String>,
+    /// A `LocalOnly` read: it answers from what the store holds and asks
+    /// the upstream for nothing, not even missing merge inputs (E2EE §4.6).
+    local_only: bool,
 }
 
 /// The upstream position a replica's read observes. Its upstream settles
@@ -543,6 +549,7 @@ impl ReadSpec {
                 Position::Current
             },
             splices: opts.splices.clone(),
+            local_only: opts.tier == ReadTier::LocalOnly,
         })
     }
 
@@ -558,6 +565,10 @@ pub struct SubscriptionStream {
     dropped: Rc<std::cell::Cell<usize>>,
     /// A withheld opening, released as one reset of the current rows.
     gate: Option<sync::Gate>,
+    /// Holds a withheld opening back after its gate opened, while the
+    /// runtime above establishes what it left out
+    /// ([`SubscriptionStream::hold_opening`]).
+    hold: Option<Box<dyn OpeningHold>>,
     group: Weak<fanout::GroupSlot>,
     /// The remote read it follows: why the server refused it, once it
     /// has, is reported once and ends the stream.
@@ -598,6 +609,7 @@ impl SubscriptionStream {
         if let Some((code, message, reason)) = refused {
             self.refused = None;
             self.gate = None;
+            self.hold = None;
             return Some(SubscriptionEvent::Rejected {
                 code,
                 message,
@@ -611,6 +623,22 @@ impl SubscriptionStream {
             // The opening lists rows whose large values are complete: while
             // their chunks may still arrive, it waits for them.
             let group = self.group.upgrade()?;
+            if let Some(hold) = &mut self.hold {
+                let unreadable = {
+                    let published = group.published()?;
+                    if gate.may_still_wait() && published.awaiting() {
+                        return None;
+                    }
+                    Arc::clone(&published.unreadable)
+                };
+                // Asked with the group released: what it drives may re-run
+                // the result (a key arrived), and the opening then lists
+                // the result as it is.
+                if hold.holds(&unreadable) {
+                    return None;
+                }
+                self.hold = None;
+            }
             let group = group.published()?;
             if gate.may_still_wait() && group.awaiting() {
                 return None;
@@ -2285,6 +2313,7 @@ impl Db {
                 #[cfg(feature = "testing")]
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
+                merge_fetches: RefCell::default(),
                 origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
@@ -4033,6 +4062,7 @@ impl Db {
             queue,
             dropped: inner.fan.borrow().dropped.clone(),
             gate,
+            hold: None,
             group,
             refused: remote.clone(),
             remote: remote.zip(reach).map(|(_, reach)| {
@@ -6178,7 +6208,9 @@ impl Store {
         strict: bool,
     ) -> Result<(Vec<CurrentRow>, Vec<UnreadableRow>), Error> {
         let mut rows = self.run(prepared, identity, read).await?;
-        let unreadable = self.open_read(prepared, read, strict, &mut rows, None)?;
+        // Boxed: opening rows (and gathering encrypted text merges) stays
+        // off the stack of every read's future.
+        let unreadable = Box::pin(self.open_read(prepared, read, strict, &mut rows, None)).await?;
         Ok((rows, unreadable))
     }
 
@@ -10607,6 +10639,11 @@ impl Store {
                 at,
             } => {
                 check(self, &from).await?;
+                // The tombstone carries the base version's cells as stored:
+                // an encrypted text cell whose origin there is a mark keeps
+                // it through a copy row (E2EE §5.7, "Inherited cells").
+                self.note_copy(table, row, (&from, &to), at.as_ref(), &BTreeMap::new(), seq)
+                    .await?;
                 self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
                     .await?;
                 self.set_cells(
@@ -11650,6 +11687,9 @@ struct Store {
     /// Cell origins by cell and image: found here ([`Store::cell_origin`])
     /// or, on a replica, received with the image (SPEC 8 §8.4.1). Bounded.
     origins: RefCell<text_marks::OriginCache>,
+    /// The merge inputs and annotated rows reads asked the upstream for,
+    /// and when: each is asked for again only once its answer is overdue.
+    merge_fetches: RefCell<HashMap<sync::MergeFetchKey, web_time::Instant>>,
     /// The authority's own commit is recording copy rows: origins found
     /// meanwhile are not cached.
     origins_uncached: Cell<bool>,

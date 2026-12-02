@@ -1924,7 +1924,14 @@ is one of two kinds:
   before). This is the case of a mechanism migration (§0).
 
 A record for an epoch that is not in the account's chain, or accepted before
-its epoch's creation, is not valid. A sender seals to the first valid record (position, then ID) of
+its epoch's creation, is not valid. Nor is a correctly signed record whose
+`publicKey` its mechanism can never seal to: the wrong length for the
+mechanism (32 bytes for `jazz.wrap.hpke-x25519`), or a point the mechanism
+refuses (an X25519 small-order point, whose shared secret is all zero).
+Sealing to it would fail every delivery to the account, so one member's bad
+key would stop every delivery and rotation of its spaces. A record of a
+mechanism this client does not have cannot be checked and stays valid; a
+sender only selects a record of the mechanism it seals with. A sender seals to the first valid record (position, then ID) of
 the account's current epoch and the selected mechanism; with none, sealing
 fails with "recipient unsupported" and the sender waits. A record that does
 not derive from `K` is reported as `conflicting-account-key` (§7); this does
@@ -2226,7 +2233,10 @@ applications and users never handle deliveries.
   held-key document (§6.2) only. It then reads the member's public account
   history (R10), finds its current account epoch and that epoch's valid
   sealing key (§2.12) (without one it waits, watching the member's
-  `__e2ee_account_keys` rows until one appears, §3.8), and inserts the delivery
+  `__e2ee_account_keys` rows until one appears, §3.8; when the record it
+  would select has a key that can never be sealed to, it reports
+  `undeliverable-member` `{space, account, reason}` once per space, account
+  and reason), and inserts the delivery
   `{scopeId, identifier, keyEpochId, senderAccountId, recipientAccountId,
   recipientAccountEpochId, envelope}`, with a random ID, sealed to that
   key, in a ledger transaction whose read set includes the member's public
@@ -2243,23 +2253,31 @@ applications and users never handle deliveries.
   costs a duplicate delivery at most.
 - **The pass, and when it runs.** A holder's **pass** over a space finds the
   members that lack a version it holds and delivers it. It covers the spaces
-  this device holds the current key of, and every pass reads the space and
-  its members' accounts from the authority, so a member the device's store
-  had not seen is seen; it compares the members with the deliveries and the
-  members' account generations (new members, and reset accounts whose
-  delivery is now stale). It runs at natural moments, never on a periodic
-  timer: once per session in the background (below); when the app
-  reconnects, once its subscriptions have caught up; right after this
-  device changes a space's members itself (so whoever adds a member
-  normally delivers at once), and that space stays due until a pass over
-  it succeeds with its root accepted: a pass that ran before the authority
-  accepted the root (a member added in the transaction that creates the
-  space) or that failed is tried again after 2 s, doubling to 32 s, and
-  the sixth in a row leaves the space to the other moments; when a watched space changes (§3.8), for the spaces in use; and
+  this device holds the current key of, and every pass reads the space and its
+  members' accounts from the authority, so a member the device's store had not
+  seen is seen; it compares the members with the deliveries and the members'
+  account generations (new members, and reset accounts whose delivery is now
+  stale). It runs at natural moments, never on a periodic timer: once per
+  session in the background (below); when the app reconnects, once its
+  subscriptions have caught up; right after this device changes a space's
+  members itself (so whoever adds a member normally delivers at once), and
+  that space stays due until a pass over it, at any of these moments, succeeds
+  with its root accepted: a pass that ran before the authority accepted the
+  root (a member added in the transaction that creates the space) or that
+  failed is tried again after 2 s, doubling to 32 s (a pass offline is not
+  counted, and waits 2 s), and the sixth in a row hands the space to the
+  session's background pass, which retries it with a back-off and never gives
+  up; a pass that stopped at its most batches with members still to serve is
+  not a failure, and the next runs at once, as long as each such pass finds
+  fewer members lacking than the one before; one that finds as many (a server
+  or read that keeps showing them) counts as a failed pass, with its wait and
+  give-up (a device that does not yet hold the space's key has nothing to
+  deliver and drops the space at once: the other holders' passes serve the new
+  member); when a watched space changes (§3.8), for the spaces in use; and
   whenever the app calls the public method that runs it, for every space or
-  for one. Applications should call it after adding members. A new member
-  of a space no holder is looking at gets its key at the next session or
-  reconnect of any holder, or when the app runs the pass.
+  for one. Applications should call it after adding members. A new member of a
+  space no holder is looking at gets its key at the next session or reconnect
+  of any holder, or when the app runs the pass.
 - **Opening the app.** The deliveries and member rows a watch opens with
   are not changes: an open acquires only what arrives or changes after
   them, and a space a read waits for (a report waiting for its key, or a
@@ -2287,8 +2305,20 @@ applications and users never handle deliveries.
   2 s, doubling to 32 s (told `delivery-failed` once per space and
   reason), and neither holds back the other spaces; a listing of the
   spaces that failed, and an opening of the key watch that failed (every
-  pass waits for the watch), are tried again the same way. The runtime
-  asks its host to wake it at the earliest time any of this work is due. The first connection of a session that
+  pass waits for the watch), are tried again the same way. A pass the
+  sync of watched spaces or the reconnect pass ran that failed joins the
+  background pass as a step that failed once, and so does a space whose
+  rotation's rest gave up (§3.5); a space whose members this client changed
+  keeps its own retry first. A background step, a reconnect pass or a pass
+  the app called that stopped at its most batches with members still to
+  serve keeps (or puts) its space in the background pass, due again at once
+  while each such pass finds fewer members lacking than the one before;
+  one that finds as many counts as a failed step, with its wait. A sync that fails before it serves anything
+  still runs the rest of each rotation whose retry is due, and is itself
+  tried again after 2 s, doubling to 32 s. The runtime
+  asks its host to wake it at the earliest time any of this work is due,
+  or at once when a wait set during a turn has already passed by the end
+  of it. The first connection of a session that
   started offline is not a reconnect: the steps waiting for it run. A
   connection that comes back after the session was online is a reconnect,
   and so is the first notice that the app is online when the session
@@ -2329,7 +2359,8 @@ applications and users never handle deliveries.
 - **A member this client cannot evaluate.** When a member's account history
   needs a capability this client lacks, the client skips that member,
   delivers to the others, and reports it as unsupported, never as invalid
-  (§7). It does not count such a member towards the needs-rotation mark
+  (§7): `undeliverable-member` `{space, account, reason}`, once per space,
+  account and reason, in a pass, a rotation's own batch and its rest alike. It does not count such a member towards the needs-rotation mark
   (§3.5): clients that can evaluate the member still do, and counting it
   would make an older client rotate on every write. One such member never
   stops deliveries or rotations for the rest of the space. A member whose
@@ -2351,7 +2382,12 @@ receives the current version again; a delivery whose recipient's account
 rotates between the holder's read and its commit is refused and redone
 against the new epoch; a member that receives a garbage delivery reports
 `invalid-delivery` naming the sender, writes nothing, and receives a working
-key after the next rotation; a delivery that fails with a provider error is
+key after the next rotation; a member whose sealing key record is signed
+correctly but is 31 bytes, or a small-order point, is skipped and reported
+`undeliverable-member`, and the other members' deliveries and a rotation
+after a removal still succeed; a sealer that cannot check a recipient's key
+in advance and fails to seal to it skips that member the same way, in a
+pass and in a rotation's own batch; a delivery that fails with a provider error is
 not reported; after a rotation, a member that already has a garbage
 delivery of the new version also receives the rotator's delivery; in an
 otherwise idle space, a member that resets after it was delivered the
@@ -2384,9 +2420,14 @@ rotation is accepted, the rotator's runtime delivers
 deliveries, whether or not a delivery to it already exists (another
 member's delivery may not open). This per-sender delivery is guaranteed
 only within the rotator's session: the runtime keeps the remaining members
-in memory, retries a failed batch after a wait and stores nothing. Members
-it does not reach (without a sealing key, the rotator went offline or
-restarted, or its retries ran out) receive `K'` from any holder through the
+in memory, retries a failed batch after a wait and stores nothing. A member
+of a batch this client cannot evaluate, or whose key cannot be sealed to, is
+skipped and reported, never a reason to fail the batch. When its retries run
+out, the space joins the session's background pass, whose step over it
+resumes the rest from what it reads, as at a restart, retrying with a
+back-off and never giving up. Members
+it does not reach (without a sealing key, or the rotator went offline or
+restarted) receive `K'` from any holder through the
 pass (§3.4), the first holder to commit winning. When the rotator's device
 starts again, its pass over a held space whose current version's successor
 that device signed also delivers `K'`, in the same batches, to every other
@@ -2627,6 +2668,18 @@ These are design figures, to be measured before landing ([core
 hooks](E2EE_CORE_HOOKS.md), Main risks). A later release may raise the
 limit once measured.
 
+**Costs by number of versions.** Opening a space costs a device time in
+proportion to the versions of its chain. Acquiring replays the chain from
+the root (§3.3): the device reads every successor and checks its signature
+and author activity. The held-key document holds the whole lineage, and a
+reopen checks it and derives the earlier keys from the stored ones (§6.2),
+so a document stores one key record for a chain of ordinary rotations.
+Measured natively in a release build, at 1,000 versions: a first
+acquisition about 130 ms, each later acquisition about 75 ms, a reopen 70
+to 100 ms, and a held-key document of about 2 MB. Each grows linearly, by
+about 0.13 ms, 0.075 ms, 0.1 ms and 2 kB per version. A browser takes
+about three times as long.
+
 ## 4. Reads
 
 ### 4.1 Stored cells
@@ -2740,9 +2793,9 @@ no `id` or `column`, and is deduplicated by `(table, space)`; it is not repeated
 each row. It is withdrawn when the key is obtained, and live queries then
 receive the space's rows as additions. A `merge-pending` row is left out
 until its effective value is derived (§5.7), and is then returned (as an
-addition to live queries) and the report withdrawn; a one-shot read first
-makes one fetch of the missing inputs, bounded by its own timeout (§4.6),
-before it reports the row. A `stale-space` row is returned (it decrypted)
+addition to live queries) and the report withdrawn. A read that waits for
+the server first acquires the keys and fetches the inputs it lacks, within
+its own bound (§4.6), and reports only what it still cannot open. A `stale-space` row is returned (it decrypted)
 and reported. A row whose space coordinate is not a string is
 reported against the space column as `invalid-ciphertext`. Any other error fails the read. Reports are
 deduplicated per account by `(table, id, column, code)` in a bounded
@@ -2765,8 +2818,7 @@ Reads inside a transaction, mutation pre-image reads and authority reads are
 strict: any outcome that would leave a row out fails the read, so a write
 never rests on skipped rows. Rows returned with a report (`empty-cell`,
 `stale-space`) are returned as in any read. A cell whose effective value
-(§5.7) cannot be established within the operation timeout (§4.6, 10 s by
-default) fails a strict
+(§5.7) cannot be established from what the device holds fails a strict
 read with `merge-pending`: it never returns the cell's value as sent and
 never skips the row.
 
@@ -2806,36 +2858,50 @@ versions, and the query reports the space once as `key-pending` (a member)
 or `key-unavailable` (not a member) so the result is not mistaken for
 complete.
 
-### 4.6 Subscriptions
+### 4.6 Reads that wait, and live reads
 
-A subscription whose space is `key-pending` waits without emitting, in one
-bounded episode (the operation timeout, 10 s by default). Delivery or
-authority changes trigger fresh reads; there is no polling and retries do not
-extend the deadline. On expiry it emits the rows its held keys decrypt,
-reports the space `key-pending`, and keeps watching; the rows arrive as
-additions once the key is obtained. The members who can deliver may be
-offline for much longer than one episode, so the wait is reported, not
-treated as an error. One-shot reads do not wait for keys.
+A read gives the most information that can be established at its own
+layer: the local store for a local read, the server for a read that waits
+for it. Both `key-pending` (§4.2) and `merge-pending` (§5.7) follow these
+rules.
 
-A row left out as `merge-pending` (§5.7) is waited for in the same bounded
-episode, with the same reset on its end: the subscription emits once the
-missing merge inputs arrive and the effective value is derived, or on expiry
-emits without the row, reports it `merge-pending` and keeps watching, and the
-row arrives as an addition once derived. A one-shot read does not wait for
-the episode: it makes one fetch of the missing inputs (SPEC 8 §8.4),
-bounded by the read's own timeout, and otherwise leaves the row out and
-reports it `merge-pending`. The resolution delay of §5.7 is only the
-fallback resolver's back-off and bounds no read.
-
-While it waits, the subscription delivers nothing, but core keeps computing
-deltas against its own baseline. The subscription wrapper therefore keeps a
-full copy of the latest result (applying each withheld delta to it) and, when
-the wait ends, emits that whole result as one reset (a snapshot replacing
-whatever the subscriber had), after which it forwards deltas unchanged.
-Boundaries: on key arrival or expiry it emits the reset; on stop, sign-out or
-account change it discards the copy and emits nothing; a held-key removal
-during the wait changes nothing until core's next refresh, whose delta the
-copy absorbs.
+- **Local reads.** A one-shot read that does not wait for the server
+  (`LocalOnly`, `LocalFirst`) answers from what the device holds: the rows
+  its held keys open, with effective values derived from the merge inputs
+  it holds. A row it cannot establish is left out and reported. It never
+  waits for a key or a merge input. A `LocalOnly` read starts no
+  acquisition and no fetch; a `LocalFirst` read may start them in the
+  background, so a later read finds what they bring, but never delays its
+  own answer.
+- **Live reads.** A subscription that does not wait for the server emits
+  at once the rows it can establish, leaves the others out and reports
+  them, and keeps watching. Delivery, key, mark, resolution and input
+  arrivals trigger fresh reads; there is no polling. When a key is
+  obtained or a row's effective value is derived, the rows arrive as
+  additions and the reports are withdrawn. The runtime acquires missing
+  keys (§4.2) and fetches missing merge inputs (SPEC 8 §8.4) without being
+  asked.
+- **Reads that wait.** A one-shot read that waits for the server (a
+  remote read tier, or a first-load wait) and a subscription opened with
+  such a wait establish what they can at that layer before they return or
+  first emit: they acquire the keys their rows need (§3.3), fetch the
+  merge inputs their cells need and derive the effective values (§5.7),
+  and read again, at most once after each wait. All of it is bounded by
+  the read's own bound (its timeout, or the subscription's remote-settle
+  bound; the operation timeout, 10 s by default, when it names none). What
+  still cannot be established when the bound runs out is left out and
+  reported, as a local read reports it; nothing waits past the bound. A
+  subscription then continues as a live read.
+- **What a read that waits leaves behind.** The keys it acquired are held
+  keys (§6.2), the merge inputs it fetched are rows of the replica's store,
+  and the merge annotations it received are kept in private local state
+  (§5.7). A device that completes a read that waits and then goes offline,
+  or restarts offline, reads exactly what that read returned. Derived
+  plaintexts may be kept in memory only: they are recomputed from what is
+  stored.
+- **No resolutions from one-shot reads.** A merge a one-shot read derives
+  is shown, never stored: one-shot reads insert no resolution (§5.7,
+  "Resolving").
 
 ## 5. Writes
 
@@ -3190,8 +3256,18 @@ established:
 - a key is missing: `key-pending` (§4.2, §4.6);
 - an input fails to decrypt: "Unreadable inputs" below;
 - an input is not held yet: the replica fetches it (SPEC 8 §8.4). Until it
-  arrives the row is left out and reported `merge-pending` (§4.3, §4.6); a
-  one-shot read makes one fetch, bounded by its own timeout, and no more.
+  arrives the row is left out and reported `merge-pending` (§4.3); a read
+  that waits for the server fetches it within its own bound first, and a
+  `LocalOnly` read does not fetch at all (§4.6). An `Effective` ref names
+  a version: a replica holding only an older version of the row lacks the
+  input.
+
+A replica keeps the annotations it receives in its private local state
+(§6), never in the shared store, so a restart, offline too, still knows
+which cells are pending; one it lacks it asks for again with the row. An
+image of its own accepted write that came without an annotation needs
+none: a mark at that version is the cell's origin, and a version that
+wrote the cell without one holds its effective value.
 
 **Resolving.** Only a local-first client that holds the keys needed and
 whose session may update the target row resolves, on two triggers only:
@@ -3316,8 +3392,8 @@ inputs instead.
 **Serializable transactions.**
 
 - Reads in a serializable transaction are strict (§4.4): a cell whose
-  effective value cannot be established within the operation timeout
-  (§4.6) fails the read with `merge-pending`.
+  effective value cannot be established from what the device holds
+  (§4.4) fails the read with `merge-pending`.
 - A resolution adds no version, so one accepted between a transaction's
   read and its commit never causes a `SerializationConflict` (SPEC 3 §3.7),
   as a plaintext merged value is fixed at accept time. Predicate and
@@ -3429,6 +3505,17 @@ held-key document (one per space root):
 
 ```
 
+A device of an app with encrypted text columns also keeps a
+`merge-annotations` document: the merge annotations its upstream sent
+(SPEC 8 §8.4.1), so after a restart, offline too, it knows which of its
+cells are pending (§5.7). It is the binary encoding
+`jazz-e2ee-merge-annotations-v1` (the magic `JE2A`, version `01`, a
+count, then per annotation its table, row, branch key, image seq, column
+and origin, as pinned in `jazz-e2ee-client`), kept only as the platform's
+protected blob like the private keys, and read with the scope's other
+documents. A document of another version is skipped and reported; the
+device then asks its upstream for the annotations again.
+
 `devices` holds at most one device, the one of the document's scope. An
 unknown format is refused and never overwritten. The document is canonical
 JSON (§6.2), bytes as arrays. `commitment` is the request's
@@ -3451,7 +3538,8 @@ Device private keys are never stored in the clear:
 ### 6.2 Held-key records
 
 Each held-key document stores the space's root and lineage once, and one
-small record per held version that refers to it by depth:
+small record, which refers to it by depth, per held version whose key the
+load cannot derive again from a deeper record (below):
 
 ```text
 lineage record:
@@ -3461,7 +3549,7 @@ lineage record:
   successors: [ <space successor row>, … ],
   signature: [..] }
 
-held-key record (one per epoch):
+held-key record (at most one per epoch):
 { format: "jazz-e2ee-held-key-v3",
   binding: { application: Dₐ(self), device: deviceId, keys: <device hash> },
   rootId, epochId, depth: "<decimal>",
@@ -3494,8 +3582,9 @@ arrays. The lineage record is signed by the device over `B(format, record
 without signature)`.
 A key is sealed to the device: `envelope = seal(device.pub, B(format, body),
 K)` with `body` the record without envelope and signature; then `signature =
-sign(device.signingKey, B(format, body + envelope))`. Storage grows linearly
-with the number of epochs, and the store may split documents further.
+sign(device.signingKey, B(format, body + envelope))`. The lineage grows
+linearly with the number of epochs; for a chain of ordinary rotations the
+records do not (below). The store may split documents further.
 
 On load, the lineage record is accepted only if its binding matches the
 current device, its signature verifies, the root decodes and is a root of
@@ -3517,8 +3606,26 @@ a held-key record skipped as unsupported is carried over unchanged, since it
 may hold a key only this device has, such as a `refused` key written by a
 newer client; a record that failed any other check may be dropped.
 
+**Derived keys.** After the records are checked, the load derives keys
+downwards. From each held key, deepest first, the `history` of the
+successor at that depth unwraps the key of its `historyEpochId` (§3.3),
+which is held as published if that version's marker is valid for it; the
+walk continues from the key it reaches. A key held from a record is kept,
+never replaced by a derived one. A link that does not unwrap, a marker that
+fails, or a mechanism this client lacks ends that walk only, and is not
+reported as a rejection. When the device writes the document, it leaves
+out the record of a key only if the same walk, from the records it writes
+that its own load holds, reproduces that exact key and the key is
+published. So a version no link reaches (skipped by a recovery rotation,
+§3.5), the keys below a link that does not open, the keys below a record
+whose marker is of a mechanism this client lacks, unpublished and refused
+keys, and the depth of a carried record keep their records. A runtime that does not derive holds the keys
+that have records, and obtains the others at its next acquisition: until
+it has been online, it cannot open cells under the versions left out.
+
 The optional `verification` field records the inclusive depth through
-which the device checked a consecutive run of published keys, starting at
+which the device checked a consecutive run of published keys, stored or
+derived, starting at
 the shallowest key held: a member who joined after rotations holds nothing
 below that key. For the built-in Ed25519 device signing mechanism, let `k`
 be BLAKE2b-256 keyed with the device's 32-byte signing seed over
@@ -3548,7 +3655,10 @@ keeps the held keys.
 format name. Once it ships, a further change to the document's encoding
 takes a new format name, as below. The lineage and held-key record bytes
 and the sync protocol are unchanged. Byte fixtures pin a document with the
-field (`content/store.rs`, `content/fixtures/`).
+field (`content/store.rs`, `content/fixtures/`). Leaving out derivable
+records changes which records a document holds, not its encoding, so it
+keeps the format name: a runtime that does not derive loads such a
+document, and a fixture pins one.
 
 Unsupported here means a record of this format whose envelope or signature
 uses a mechanism this client lacks. A newer client that changes the
@@ -3658,7 +3768,7 @@ the value stands as sent) and `merge-mismatch` (a stored resolution differs
 from the local recomputation) are diagnostics of text merges (§5.7), not
 data errors. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
-`conflicting-account-key` and `unsupported-account-key` (§2.12) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
+`conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
 `root-malformed`, `root-foreign-account`, `root-key-mismatch`,
 `root-device-keys-missing`, `root-signature-invalid`, `root-kind-mismatch`
 or `root-unchained` (§2.4 step 1); they never fail replay.
@@ -3674,7 +3784,7 @@ state the device already verified.
 | Outcome                     | Codes                                                                                                                                                                                            | Must                                                                                                                        | Must not                                                                                       |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | Device approval pending     | None                                                                                                                                                                                             | Show "waiting for approval or keys"; complete approval or recovery                                                          | Re-approve, or treat the account as signed out                                                 |
-| Key pending                 | `key-pending`                                                                                                                                                                                    | Report the space `key-pending`; subscriptions wait one bounded episode, then emit and keep watching                         | Poll, fail the read, or report each row `key-unavailable`                                      |
+| Key pending                 | `key-pending`                                                                                                                                                                                    | Report the space `key-pending`; acquire the key (reads that wait: within their bound first, §4.6) and add the rows          | Poll, fail the read, or report each row `key-unavailable`                                      |
 | Merge pending               | `merge-pending`                                                                                                                                                                                  | Leave the row out and fetch the inputs (ordinary reads), or fail (strict reads); derive and return the row once they arrive | Return the value as sent                                                                       |
 | Key unavailable             | `key-unavailable`                                                                                                                                                                                | Return what held keys decrypt; report the rest                                                                              | Write plaintext, or wait for a delivery                                                        |
 | Space pending               | `space-pending`                                                                                                                                                                                  | Refuse the write `space-pending`; report the read; watch for the root (§3.2)                                                | Retry a refused creation automatically in the same run, or write plaintext                     |

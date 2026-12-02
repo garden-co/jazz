@@ -405,7 +405,9 @@ impl E2eeClient {
             return Ok(());
         }
         for name in self.store.list(&self.scope).await? {
-            if (name.starts_with(HELD_PREFIX) || name.starts_with(FLOOR_PREFIX))
+            if (name.starts_with(HELD_PREFIX)
+                || name.starts_with(FLOOR_PREFIX)
+                || name == crate::merges::ANNOTATIONS_DOCUMENT)
                 && let Some(stored) = self.store.load(&self.scope, &name).await?
             {
                 self.accept_document(&mut documents, &name, stored, &mut floor_verifier)
@@ -431,6 +433,14 @@ impl E2eeClient {
             }
         } else if let Some(account_id) = name.strip_prefix(FLOOR_PREFIX) {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
+        } else if name == crate::merges::ANNOTATIONS_DOCUMENT {
+            // Read with the rest at open; given to the database by
+            // `restore_merge_annotations`, with no store call of its own.
+            let bytes = self.store.unprotect(&stored.bytes).await?;
+            match crate::merges::decode_annotations(&bytes) {
+                Some(merges) => self.shared.merges.borrow_mut().restored = merges,
+                None => self.skipped(name, "not a merge-annotations document"),
+            }
         }
         Ok(())
     }
@@ -806,6 +816,87 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Makes the next `count` completions of another device's removal
+    /// request refused (`device-not-active`) before they read.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn refuse_removal_completions_for_test(&self, count: u32) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .refuse_removal_completions
+            .0 = count;
+    }
+
+    /// How many completions of another device's removal request were
+    /// attempted.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn removal_completions_for_test(&self) -> u32 {
+        self.shared
+            .member_watch
+            .borrow()
+            .refuse_removal_completions
+            .1
+    }
+
+    /// Makes the next call completing removal requests fail its account
+    /// read, once, after it has `outcomes` outcomes, as a database that
+    /// fails between two completions would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_removal_read_after_for_test(&self, outcomes: usize) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .fail_removal_read_after = Some(outcomes);
+    }
+
+    /// The devices whose removal requests completions were attempted for,
+    /// in order.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn removal_completion_devices_for_test(&self) -> Vec<String> {
+        self.shared
+            .member_watch
+            .borrow()
+            .removal_completion_devices
+            .clone()
+    }
+
+    /// Lowers the bound of the member-change queue to `bound` (the queue of
+    /// member removals has none), so that a test passes it with a few rows.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn bound_member_queue_for_test(&self, bound: usize) {
+        self.shared.member_watch.borrow_mut().member_queue_bound = Some(bound);
+    }
+
+    /// Makes each rotation's own batch deliver to at most `recipients`
+    /// members, leaving the others to its rest, so that a test reaches a
+    /// later batch with a few members.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_rotation_first_batch_for_test(&self, recipients: usize) {
+        self.shared.member_watch.borrow_mut().rotation_first_batch = Some(recipients);
+    }
+
+    /// Makes the next rotation run past its deadline after staging its
+    /// rows, before it publishes them, as a slow one would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn expire_next_rotation_for_test(&self) {
+        self.shared.member_watch.borrow_mut().expire_next_rotation = true;
+    }
+
+    /// Makes every delivery pass drop its writes instead of publishing
+    /// them, as a server that hides them would make them look.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hide_pass_writes_for_test(&self, hide: bool) {
+        self.shared.member_watch.borrow_mut().hide_pass_writes = hide;
+    }
+
     /// Makes the next `count` full acquisitions of a space fail, as a
     /// failed read of the space would.
     #[doc(hidden)]
@@ -839,6 +930,25 @@ impl E2eeClient {
             }))
     }
 
+    /// The members the rest of this device's last rotation of `space` still
+    /// delivers to, in its order (empty: nothing pending).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_rest_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Vec<String>, ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .pending_deliveries
+            .get(&space)
+            .map(|pending| pending.accounts.clone())
+            .unwrap_or_default())
+    }
+
     /// When the runtime is next woken to retry the rest of a rotation:
     /// how long from now (`None`: no retry is scheduled).
     #[doc(hidden)]
@@ -855,6 +965,41 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_passes_for_test(&self, count: u32) {
         self.shared.member_watch.borrow_mut().fail_passes = count;
+    }
+
+    /// Moves the held clock ([`E2eeClient::advance_settle_clock`]) on by
+    /// `by` right after the next failed pass over a space whose members
+    /// this client changed, or failed attempt at the rest of a rotation,
+    /// once: the turn that ran it outlasts the retry's wait.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn outlast_next_retry_wait_for_test(&self, by: std::time::Duration) {
+        self.shared.member_watch.borrow_mut().outlast_retry_wait = Some(by);
+    }
+
+    /// Makes each delivery pass write at most `batches` batches of at most
+    /// `deliveries` deliveries, so that a test reaches the bounds with a
+    /// few members.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_passes_for_test(&self, batches: usize, deliveries: usize) {
+        self.shared.member_watch.borrow_mut().pass_limits = Some((batches, deliveries));
+    }
+
+    /// Makes delivery passes wait after their last read, before they settle
+    /// the queue of member changes, until called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_passes_after_read_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
+    }
+
+    /// Whether a delivery pass is waiting after its last read (see
+    /// [`E2eeClient::hold_passes_after_read_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pass_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().pass_held
     }
 
     /// The pass over `space` this client still owes after changing its
@@ -1072,6 +1217,125 @@ impl E2eeClient {
         let mut documents = self.documents.lock().await;
         self.close();
         *documents = Documents::default();
+    }
+
+    /// Keep the merge annotations received since the last call in the
+    /// private store (protocol §5.7, §6.1), protected at rest like the
+    /// device's secrets, so a restart, offline too, still knows which
+    /// cells are pending. At most [`crate::merges::KEPT_ANNOTATIONS`], the
+    /// newest. Nothing to keep: nothing is written.
+    pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
+        let new: Vec<_> = self.shared.merges.borrow_mut().unsaved.drain(..).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let saved = self.save_annotations(&new).await;
+        if saved.is_err() {
+            // Kept for the next pass, ahead of what arrived meanwhile.
+            let mut merges = self.shared.merges.borrow_mut();
+            let arrived: Vec<_> = merges.unsaved.drain(..).collect();
+            merges.note_received(&new);
+            merges.note_received(&arrived);
+        }
+        saved
+    }
+
+    async fn save_annotations(&self, new: &[jazz::db::MergeAnnotation]) -> Result<(), ClientError> {
+        use crate::merges::{
+            ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
+        };
+        let _documents = self.documents.lock().await;
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            let stored = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await?;
+            let kept = match &stored {
+                Some(stored) => {
+                    let bytes = self.store.unprotect(&stored.bytes).await?;
+                    decode_annotations(&bytes).unwrap_or_else(|| {
+                        self.skipped(ANNOTATIONS_DOCUMENT, "not a merge-annotations document");
+                        Vec::new()
+                    })
+                }
+                None => Vec::new(),
+            };
+            let all = merge_annotations(kept, new.iter().cloned());
+            let bytes = self.store.protect(&encode_annotations(&all)).await?;
+            match self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    ANNOTATIONS_DOCUMENT,
+                    &bytes,
+                    stored.as_ref().map(|stored| stored.revision),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Give `db` back the merge annotations kept in the private store
+    /// ([`Self::keep_merge_annotations`]), read when the runtime opened:
+    /// no store call of its own.
+    pub async fn restore_merge_annotations(&self, db: &Db) -> Result<(), ClientError> {
+        self.ensure_open()?;
+        let restored = std::mem::take(&mut self.shared.merges.borrow_mut().restored);
+        if !restored.is_empty() {
+            db.restore_merge_annotations(&restored);
+        }
+        Ok(())
+    }
+
+    /// `value` sealed as `table`'s row `row`, column `column` in space
+    /// row `space` would be written now (H2): a cell record a resolution
+    /// can carry (E2EE §5.7). Tests use it to store resolutions until the
+    /// runtime resolves (plan step 8).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn seal_cell_for_test(
+        &self,
+        table: &str,
+        row: jazz::ids::RowUuid,
+        column: &str,
+        space: &jazz::records::Value,
+        value: jazz::records::Value,
+    ) -> Vec<u8> {
+        let mut cells = BTreeMap::from([(column.to_owned(), value)]);
+        let mut insert_only = BTreeMap::new();
+        let mut companions = Vec::new();
+        let mut write = jazz::e2ee::WriteCells {
+            table,
+            row,
+            kind: jazz::e2ee::WriteKind::Update,
+            cells: &mut cells,
+            insert_only: &mut insert_only,
+            streamed_column: None,
+            stream_root: None,
+            stored_space: Some(space),
+            companion_rows: &mut companions,
+        };
+        self.hooks.seal_write(&mut write).expect("sealed");
+        match cells.remove(column) {
+            Some(jazz::records::Value::Bytes(bytes)) => bytes,
+            other => panic!("not sealed: {other:?}"),
+        }
+    }
+
+    /// The merge budget derivations use (`MERGE_WORK_BUDGET` by default):
+    /// a test sets Core's and the client's alike.
+    pub fn set_merge_budget(&self, budget: u64) {
+        self.shared.merges.borrow_mut().budget = budget;
+    }
+
+    /// Check every stored resolution against the derivation from its
+    /// mark's inputs, reporting `merge-mismatch` where they differ
+    /// (protocol §5.7). Off by default in apps; on in tests.
+    pub fn set_merge_mismatch_check(&self, on: bool) {
+        self.shared.merges.borrow_mut().check = on;
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), ClientError> {
