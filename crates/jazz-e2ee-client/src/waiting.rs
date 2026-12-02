@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::future::{Future, poll_fn};
 use std::rc::{Rc, Weak};
 use std::task::Poll;
+use std::time::Duration;
 
 use futures::future::LocalBoxFuture;
 use jazz::db::{Db, Error, OpeningHold, UnreadableRow, WaitingAnswer, WaitingReader, WaitingRun};
@@ -31,6 +32,23 @@ pub(crate) struct Lacking {
     /// (`key-pending`, `key-unavailable`, `space-pending`): the entries
     /// their run queued for the runtime, taken off its queue.
     keys: Vec<Missing>,
+    /// The same, for rows whose entries a settle already in flight took
+    /// (the runtime loop's): the read waits for that settle to end.
+    settling: Vec<Missing>,
+}
+
+/// The longest a read with no deadline of its own (a `Remote` read, or such
+/// a subscription's opening) waits between its runs for what it left out:
+/// as long as the runtime lets one of its own background steps run
+/// (`BACKGROUND_STEP_LIMIT`). A key fetch that takes longer (a private
+/// store that stalls, a fetch that never answers) must not hold the read
+/// forever: it answers then, with the rest named.
+pub const REMOTE_WAIT_LIMIT: Duration = Duration::from_secs(15);
+
+/// The deadline a waiting read waits by: its own, or, without one,
+/// [`REMOTE_WAIT_LIMIT`] from now.
+fn bounded(deadline: Option<Instant>) -> Instant {
+    deadline.unwrap_or_else(|| Instant::now() + REMOTE_WAIT_LIMIT)
 }
 
 /// The codes of rows left out for want of a key (protocol §4.3).
@@ -51,25 +69,45 @@ impl Lacking {
         if rows.is_empty() {
             return Self::default();
         }
-        // The entries the run queued: a settle already in flight that took
-        // them settles them itself, and refreshes the live reads they were
-        // left out of.
-        let mut queue = client.shared.missing.borrow_mut();
-        let (keys, kept): (std::collections::VecDeque<_>, _) = queue
-            .drain(..)
-            .partition(|entry| rows.contains(&(entry.table.as_str(), entry.id)));
-        *queue = kept;
-        Self { keys: keys.into() }
+        let ours = |entry: &Missing| rows.contains(&(entry.table.as_str(), entry.id));
+        // The entries the run queued, taken to settle here; those a settle
+        // in flight already took are waited for instead.
+        let keys: Vec<Missing> = {
+            let mut queue = client.shared.missing.borrow_mut();
+            let (keys, kept): (std::collections::VecDeque<_>, _) =
+                queue.drain(..).partition(|entry| ours(entry));
+            *queue = kept;
+            keys.into()
+        };
+        let settling = client
+            .shared
+            .settling
+            .borrow()
+            .iter()
+            .filter(|entry| ours(entry))
+            .cloned()
+            .collect();
+        Self { keys, settling }
     }
 
     fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.keys.is_empty() && self.settling.is_empty()
     }
 
     /// Establish every kind together: whether anything may read
     /// differently now. Dropped part-way, what was taken goes back.
     async fn establish(self, client: &E2eeClient, db: &Db) -> bool {
-        client.establish_keys(db, self.keys).await
+        let waited = !self.settling.is_empty();
+        let settled = poll_fn(|_| {
+            let settling = client.shared.settling.borrow();
+            if self.settling.iter().any(|entry| settling.contains(entry)) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        let (ours, ()) = futures::join!(client.establish_keys(db, self.keys), settled);
+        ours || waited
     }
 }
 
@@ -127,6 +165,7 @@ impl WaitingReader for WaitingReads {
             let Some((client, db)) = self.upgrade() else {
                 return Ok(answer);
             };
+            let deadline = Some(bounded(deadline));
             if !db.may_keep_waiting(deadline) {
                 return Ok(answer);
             }
@@ -190,6 +229,8 @@ impl OpeningHold for Hold {
             let Some((client, db)) = self.reads.upgrade() else {
                 return false;
             };
+            // Bounded from when the opening is ready, its server wait over.
+            self.deadline = Some(bounded(self.deadline));
             if !db.may_keep_waiting(self.deadline) {
                 return false;
             }

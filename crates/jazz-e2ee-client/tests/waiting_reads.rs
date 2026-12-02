@@ -21,7 +21,7 @@ use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz_e2ee_client::testing::StoreWithSaveHook;
-use jazz_e2ee_client::{AccountStatus, E2eeClient, MemoryStore, PrivateStore};
+use jazz_e2ee_client::{AccountStatus, E2eeClient, MemoryStore, PrivateStore, REMOTE_WAIT_LIMIT};
 use serde_json::json;
 
 const MEMBERS: &str = "__e2ee_members";
@@ -562,5 +562,101 @@ fn a_waiting_read_reads_the_same_offline_and_after_an_offline_restart() {
             link: None,
         };
         assert_eq!(read_offline(&restarted, &query, waits(30_000)), online);
+    });
+}
+
+/// Contract: a `Remote` read, which has no deadline of its own, waits for
+/// the keys it lacks at most [`REMOTE_WAIT_LIMIT`]: a key fetch that never
+/// ends (here, saving the key hangs) cannot hold it forever. It answers
+/// then, with the row left out and named.
+///
+/// ```text
+/// bob ──Remote read──► run: note left out
+///        └─ acquire: saving the key hangs ──✗ REMOTE_WAIT_LIMIT ──► [] + note (key-pending)
+/// ```
+#[test]
+fn a_remote_read_waits_for_keys_at_most_its_limit() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = alice(&server);
+        let blocked = Rc::new(Cell::new(false));
+        let bob = bob_on(&server, store_blocking_saves(blocked.clone()), None, true);
+        let (space, row) = shared_note(&server, &alice, &bob);
+
+        blocked.set(true);
+        let started = std::time::Instant::now();
+        let read = bob
+            .binding
+            .all_reporting(
+                notes_of(space),
+                &json!({ "tier": "remote" }),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut read = std::pin::pin!(read);
+        let (bytes, unreadable) = loop {
+            if let Some(result) = read.as_mut().now_or_never() {
+                break result.unwrap();
+            }
+            assert!(
+                started.elapsed() < REMOTE_WAIT_LIMIT + Duration::from_secs(10),
+                "a Remote read outlived its bound"
+            );
+            block_on(bob.binding.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(started.elapsed() >= REMOTE_WAIT_LIMIT);
+        let (rows, unreadable) = answer(&bytes, &unreadable);
+        assert!(rows.is_empty());
+        assert_eq!(unreadable, [(row, "key-pending")]);
+    });
+}
+
+/// Contract: a waiting subscription whose rows' key the runtime's own
+/// settle is already fetching (its loop settles at every turn, and may
+/// take the entries before the stream is tried) waits for that settle,
+/// and still opens with the row.
+///
+/// ```text
+/// bob subscribes (waits 30 s) ──► server answers: note left out
+/// runtime turn: settle_reads takes the note's entry, fetches the key
+/// host tries the stream: held until that settle ends ──► opening: [note]
+/// ```
+#[test]
+fn a_waiting_subscription_waits_for_a_settle_already_in_flight() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = alice(&server);
+        let bob = bob_on(&server, Rc::new(MemoryStore::new()), None, true);
+        let (space, row) = shared_note(&server, &alice, &bob);
+
+        let mut stream = bob
+            .binding
+            .subscribe(&notes_of(space), &waits(30_000), None, None)
+            .unwrap();
+        let mut settle: Option<futures::future::LocalBoxFuture<'_, _>> = None;
+        let mut opening = None;
+        for _ in 0..4_000 {
+            // The runtime's turn, before the host tries the stream.
+            let settled = settle
+                .get_or_insert_with(|| Box::pin(bob.client.settle_reads(&bob.binding.db)))
+                .as_mut()
+                .now_or_never();
+            if settled.is_some() {
+                settle = None;
+            }
+            if let Some(event) = stream.try_next_event() {
+                opening = Some(event);
+                break;
+            }
+            block_on(bob.binding.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        let opening = opening.expect("it opens");
+        assert_eq!(added(&opening), [row], "the opening carries the note");
+        assert!(left_out(&opening).is_empty());
     });
 }

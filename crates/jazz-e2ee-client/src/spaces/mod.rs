@@ -1095,6 +1095,7 @@ impl E2eeClient {
     /// (left out, reported `MissingKey` by the read, their entries kept).
     /// A success ends the wait.
     async fn settle_missing(&self, db: &Db, missing: Vec<Missing>) -> Result<bool, ClientError> {
+        let _settling = Settling::start(&self.shared, &missing);
         let mut by_space: BTreeMap<SpaceAddress, Vec<Missing>> = BTreeMap::new();
         for entry in missing {
             by_space.entry(entry.space.clone()).or_default().push(entry);
@@ -1636,6 +1637,34 @@ impl Drop for Requeue<'_> {
         };
         for entry in unsettled {
             self.shared.missing(entry);
+        }
+    }
+}
+
+/// The entries a settle in flight took ([`Shared::settling`]), withdrawn
+/// when it ends, however it ends.
+struct Settling<'a> {
+    shared: &'a Shared,
+    entries: Vec<Missing>,
+}
+
+impl<'a> Settling<'a> {
+    fn start(shared: &'a Shared, entries: &[Missing]) -> Self {
+        shared.settling.borrow_mut().extend(entries.iter().cloned());
+        Self {
+            shared,
+            entries: entries.to_vec(),
+        }
+    }
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        let mut settling = self.shared.settling.borrow_mut();
+        for entry in &self.entries {
+            if let Some(index) = settling.iter().position(|held| held == entry) {
+                settling.swap_remove(index);
+            }
         }
     }
 }

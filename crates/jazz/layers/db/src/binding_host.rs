@@ -1754,13 +1754,19 @@ impl Binding {
         // A Remote read must be covered by the server; its budget runs
         // from its first wait, and restarts as the commits ahead of it
         // settle.
+        // The one more run after a waiting reader's wait has a budget of its
+        // own: the wait between the runs is not a wait for coverage.
         let require_coverage = opts.tier == crate::db::ReadTier::Remote;
-        let budget = CoverageBudget::new(
-            db.clone(),
-            REMOTE_READ_COVERAGE_BUDGET,
-            web_time::Instant::now,
-        );
-        let expired = move || budget.spent();
+        let budget = || {
+            CoverageBudget::new(
+                db.clone(),
+                REMOTE_READ_COVERAGE_BUDGET,
+                web_time::Instant::now,
+            )
+        };
+        let (first, again) = (budget(), budget());
+        let expired = move || first.spent();
+        let expired_again = move || again.spent();
         let hooks = Rc::clone(&self.hooks);
         // A read that waits for the server runs through the waiting reader
         // (not one in a transaction, which is strict and answers at once).
@@ -1770,6 +1776,8 @@ impl Binding {
             .flatten();
         Ok(Box::pin(self.parked(async move {
             let coverage: Option<&dyn Fn() -> bool> = require_coverage.then_some(&expired);
+            let coverage_again: Option<&dyn Fn() -> bool> =
+                require_coverage.then_some(&expired_again);
             let run = |again: bool| {
                 let mut opts = opts.clone();
                 // Run once more after a wait: a first load waits for the
@@ -1786,7 +1794,7 @@ impl Binding {
                     opts,
                     open_tx,
                     admission.clone(),
-                    coverage,
+                    if again { coverage_again } else { coverage },
                 );
                 Box::pin(read) as futures::future::LocalBoxFuture<'_, _>
             };
