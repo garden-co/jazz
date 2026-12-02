@@ -21,8 +21,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriptionEvent,
-    SubscriptionStream, SyncMessage, Transport, TransportError, Upstream, block_on,
+    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriberId,
+    SubscriptionEvent, SubscriptionStream, SyncMessage, Transport, TransportError, Upstream,
+    block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::model::transaction::OpenTransactionId;
@@ -151,6 +152,8 @@ impl Transport for Up {
 
 struct Link {
     _upstream: Upstream,
+    /// The client's session at the server.
+    subscriber: SubscriberId,
     to_client: Rc<RefCell<VecDeque<SyncMessage>>>,
     log: Rc<RefCell<Vec<SyncMessage>>>,
     hold: Hold,
@@ -198,7 +201,7 @@ fn connect(server: &Db, client: &Db, identity: AuthorSubject) -> Link {
         to_server: up.clone(),
         from_server: down.clone(),
     })));
-    server
+    let subscriber = server
         .accept_subscriber(
             Box::new(Down {
                 to_client: down.clone(),
@@ -212,6 +215,7 @@ fn connect(server: &Db, client: &Db, identity: AuthorSubject) -> Link {
         .unwrap();
     Link {
         _upstream: upstream,
+        subscriber,
         to_client: down,
         log,
         hold,
@@ -736,6 +740,118 @@ fn a_relay_with_no_server_passes_on_the_fates_it_held() {
     block_on(relay.set_remote_link_hint(RemoteLinkHint::NoServer));
     pump3(&server, &relay, &tab);
     assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+}
+
+/// The upstream's position can lag where a commit landed (a sharded
+/// gateway's, or a cross-shard hold's): a relay whose ask for its position
+/// is answered below a fate it holds asks again after a wait, until the
+/// position covers it, rather than wait for unrelated traffic.
+#[test]
+fn a_relay_asks_again_for_its_position_while_it_lags_a_held_fate() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let relay = open(1, user(1));
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let _tab_link = connect(&relay, &tab, user(1));
+    pump3(&server, &relay, &tab);
+    link.hold_position();
+    insert(&tab, 1, "a", "mine");
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    pump3(&server, &relay, &tab);
+    assert!(poll(global.as_mut()).is_pending());
+    // The positions sent so far, its first ask's answer included, lagged
+    // the commit: they never cover it. Later ones get through.
+    *link.hold.borrow_mut() = None;
+    assert!(!link.held.borrow().is_empty(), "the first ask was answered");
+    link.held.borrow_mut().clear();
+    // The position moves on (the lagging shard caught up), but the link
+    // delivers nothing that would carry it.
+    insert(&server, 5, "b", "theirs");
+    pump3(&server, &relay, &tab);
+    assert!(
+        poll(global.as_mut()).is_pending(),
+        "asked again only after its wait"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    pump3(&server, &relay, &tab);
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+}
+
+/// A relay whose upstream turns out to serve another authority history
+/// learns no later position of the one that accepted its sessions'
+/// commits: it passes the fates it held on.
+#[test]
+fn a_relay_whose_upstream_changed_authority_passes_on_the_fates_it_held() {
+    let authority = |node| {
+        block_on(Db::open_history_complete(config(
+            node,
+            AuthorSubject::SYSTEM,
+        )))
+        .unwrap()
+    };
+    let server = authority(0);
+    let relay = open(1, user(1));
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let _tab_link = connect(&relay, &tab, user(1));
+    pump3(&server, &relay, &tab);
+    link.hold_position();
+    insert(&tab, 1, "a", "mine");
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    pump3(&server, &relay, &tab);
+    assert!(poll(global.as_mut()).is_pending());
+
+    assert!(relay.detach_connection(&link._upstream));
+    // Another authority history: a store with its own namespace.
+    let other = authority(9);
+    insert(&other, 7, "b", "elsewhere");
+    let other_link = connect(&other, &relay, user(1));
+    pump3(&other, &relay, &tab);
+    assert_eq!(
+        relay
+            .upstream_refusal(&other_link._upstream)
+            .map(|error| error.code),
+        Some(jazz::db::ErrorCode::AuthorityChanged)
+    );
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+}
+
+/// A session that closes takes the fates its relay held for it along: the
+/// next session the relay serves, in the same slot, is not handed them.
+#[test]
+fn a_closed_sessions_held_fates_go_with_it() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let relay = open(1, user(1));
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let tab_link = connect(&relay, &tab, user(1));
+    pump3(&server, &relay, &tab);
+    link.hold_position();
+    insert(&tab, 1, "a", "mine");
+    pump3(&server, &relay, &tab);
+    let fates = |link: &Link| {
+        link.log
+            .borrow()
+            .iter()
+            .filter(|m| matches!(m, SyncMessage::Fate { .. }))
+            .count()
+    };
+    assert_eq!(fates(&tab_link), 0, "held");
+
+    relay.disconnect_subscriber(tab_link.subscriber);
+    let next = open(3, user(1));
+    jazz::db::block_on(next.set_non_durable_client());
+    let next_link = connect(&relay, &next, user(1));
+    link.release();
+    pump3(&server, &relay, &next);
+    assert_eq!(
+        fates(&next_link),
+        0,
+        "the next session is not handed the closed one's fate"
+    );
 }
 
 /// Reopened, a replica still names its own commits accepted past what it

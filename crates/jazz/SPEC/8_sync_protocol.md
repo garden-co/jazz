@@ -71,7 +71,7 @@ source of truth and names each invariant's tests):
 - `INV-SYNC-53`: The authority MUST NOT name a writer's own row as written (instead of shipping it) unless the commit applied unmerged over the very version the writer built on and that version is still current (§8.3); every other row ships, and a writer whose image differs from the digest asks for the row whole. A pending mark on an encrypted text column (E2EE §5.7) leaves the commit unmerged; its mark rows MUST travel in the same message as the fate.
 - `INV-SYNC-54`: An authority MUST mint its namespace when it is opened as the authority and keep it in its store. A replica that keeps another namespace than its upstream's MUST refuse that link with `AuthorityChanged`, upload nothing to it, fail its remote reads and its `Global` waits on writes still pending with that error, and keep its local rows and pending writes; only a new link tries again (§8.10).
 - `INV-SYNC-55`: A store whose file writes complete after its commits return MUST NOT tell a session a commit is in the store (`Stored`, or its own acceptance) until a persist covering that commit succeeded.
-- `INV-SYNC-56`: A relay MUST NOT pass a session an accepted `Global` fate until the position it knows its upstream through (`known`) covers where the commit landed, so a session's `Global` means a read through its relay sees the write; it passes held fates on once no later position can come (no server, stranded, another authority), and asks a link that sends none for its position.
+- `INV-SYNC-56`: A relay MUST NOT pass a session an accepted `Global` fate until the position it knows its upstream through (`known`) covers where the commit landed, so a session's `Global` means a read through its relay sees the write; it passes held fates on once no later position can come (no server, stranded, another authority), and asks a link that sends none for its position, again while it lags them.
 - `INV-TX-2`, `INV-TX-11`, `INV-TX-23`: commit, seq and relay rules (ch. 3).
 - `INV-WIRE-1`, `INV-WIRE-2`: exact postcard frames and Hello version negotiation (§8.1.1).
 
@@ -1154,8 +1154,10 @@ its own write. The fate waits, with the rows that ship with it, for the
 `ConnectionSettled` that follows (normally in the same batch), and so does the
 answer to a resend of a commit it settled before a restart. Held fates outlive
 a detach. A link that delivers nothing sends no position, so a relay still
-holding fates after its tick asks the link once for one, with an empty
-one-shot read. A relay whose host says it has no server, that is stranded or
+holding fates after its tick asks the link for one, with an empty one-shot
+read, and asks again after a wait (doubling from 100 ms to 5 s) while the
+answer still lags the fates it holds (a sharded gateway's position, a
+cross-shard hold). A relay whose host says it has no server, that is stranded or
 whose upstream serves another authority history passes held fates on. A relay
 whose host says it has no server never numbers accepted positions: its
 sessions' commits stay pending (it answers `Stored`, and the `Fate` comes

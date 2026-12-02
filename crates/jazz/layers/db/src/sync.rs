@@ -2840,10 +2840,9 @@ pub(crate) struct Client {
     /// As a relay: sessions' Global fates held until `known` covers
     /// them, in the order they came (see [`HeldFate`]).
     held_fates: Vec<HeldFate>,
-    /// The link ([`Client::connection`]) this relay last asked for its
-    /// upstream's position while holding fates (`0`: none): a link that
-    /// delivers nothing sends no position by itself.
-    position_asked: u64,
+    /// As a relay holding fates: its last ask for its upstream's position
+    /// (see [`Db::ask_position_for_held_fates`]).
+    position_probe: Option<PositionProbe>,
     /// The server said it has not admitted this client's schema version.
     unadmitted: bool,
     /// This store committed writes before it became a replica (see
@@ -2922,6 +2921,25 @@ struct HeldFate {
     committed: Vec<(String, RowUuid, Vec<u8>, Rank)>,
     echoes: Vec<Echo>,
 }
+
+/// A relay's ask for its upstream's position while it holds sessions'
+/// fates: an empty one-shot read, whose settle the upstream follows with
+/// the connection's position.
+struct PositionProbe {
+    /// The link ([`Client::connection`]) it was asked on.
+    connection: u64,
+    /// The read asking.
+    read: u64,
+    /// The wait before asking again, once answered with fates still held.
+    wait: std::time::Duration,
+    /// When to ask again, once answered with fates still held.
+    again_at: Option<Instant>,
+}
+
+/// The first wait before a relay asks again for its upstream's position,
+/// doubling to [`POSITION_PROBE_LAST`] while its fates stay held.
+const POSITION_PROBE_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+const POSITION_PROBE_LAST: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What ships with a held fate, gathered before the fate is made.
 #[derive(Default)]
@@ -9869,7 +9887,7 @@ impl Client {
             relayed_fetches: Vec::new(),
             relay_ready: false,
             held_fates: Vec::new(),
-            position_asked: 0,
+            position_probe: None,
             unadmitted: false,
             stranded: false,
             uncatalogued: None,
@@ -18548,47 +18566,80 @@ impl Db {
     }
 
     /// A relay still holding sessions' fates (see [`HeldFate`]) after its
-    /// tick asks its upstream for its position, once per link: an empty
-    /// one-shot read of a held commit's table, whose settle the upstream
+    /// tick asks its upstream for its position: an empty one-shot read of a
+    /// held commit's table (else of any table), whose settle the upstream
     /// follows with the connection's position (`ConnectionSettled`). A
     /// link that delivers nothing sends none by itself, so a fate held
-    /// across a reconnect, or for a resend after a restart, would
-    /// otherwise wait for unrelated reads.
+    /// across a reconnect, or for a resend after a restart, would otherwise
+    /// wait for unrelated reads. Asked at once on each link; answered while
+    /// fates are still held (the upstream's position lags where they
+    /// landed: a sharded gateway, a cross-shard hold), asked again after a
+    /// wait doubling from [`POSITION_PROBE_FIRST`] to
+    /// [`POSITION_PROBE_LAST`], until the position covers them.
     async fn ask_position_for_held_fates(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
-        let table = {
-            let Some(client) = inner.client() else {
+        let (wait, table) = {
+            let Some(mut client) = inner.client_mut() else {
                 return Ok(());
             };
-            if client.held_fates.is_empty()
-                || client.position_asked == client.connection
-                || client.hint.get().detached
-            {
+            let client = &mut *client;
+            if client.held_fates.is_empty() {
+                client.position_probe = None;
                 return Ok(());
             }
+            if client.hint.get().detached {
+                return Ok(());
+            }
+            let wait = match client.position_probe.as_mut() {
+                Some(probe) if probe.connection == client.connection => {
+                    // Still asking.
+                    if client.reads.contains_key(&probe.read) {
+                        return Ok(());
+                    }
+                    let now = Instant::now();
+                    match probe.again_at {
+                        None => {
+                            let at = now + probe.wait;
+                            probe.again_at = Some(at);
+                            inner.wakes.wake_at(at);
+                            return Ok(());
+                        }
+                        Some(at) if now < at => return Ok(()),
+                        Some(_) => (probe.wait * 2).min(POSITION_PROBE_LAST),
+                    }
+                }
+                _ => POSITION_PROBE_FIRST,
+            };
             let stored = client
                 .held_fates
                 .iter()
                 .find_map(|held| held.touched.first().map(|(table, ..)| table.clone()));
-            let Some(table) = stored.and_then(|stored| {
-                inner
-                    .owner()
-                    .tables
-                    .values()
-                    .find(|table| table.stored == stored)
-                    .map(|table| table.name.clone())
-            }) else {
+            let tables = &inner.owner().tables;
+            let table = stored
+                .and_then(|stored| {
+                    tables
+                        .values()
+                        .find(|table| table.stored == stored)
+                        .map(|table| table.name.clone())
+                })
+                .or_else(|| tables.values().map(|table| table.name.clone()).min());
+            let Some(table) = table else {
                 return Ok(());
             };
-            table
+            (wait, table)
         };
         let query = Query::from(table.as_str()).limit(0);
         let binding = BTreeMap::new();
         let id = {
             let client = &mut *inner.client_mut().expect("client");
-            client.position_asked = client.connection;
             let id = client.next_id;
             client.next_id += 1;
+            client.position_probe = Some(PositionProbe {
+                connection: client.connection,
+                read: id,
+                wait,
+                again_at: None,
+            });
             id
         };
         let since = inner
