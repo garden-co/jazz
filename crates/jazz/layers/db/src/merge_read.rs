@@ -222,11 +222,15 @@ impl Store {
         // what its writer wrote (built on effective values); any other
         // shows the cell of the newest settled image it stands over (SPEC 4
         // `INV-REF-4`). What it authored is its own pending commits' ops.
+        let mut built_on = None;
         let authored = match self
             .pending_authored(&table.stored, row.id, &column.stored)
             .await?
         {
-            Some(authored) => authored,
+            Some((authored, base)) => {
+                built_on = base;
+                authored
+            }
             // Not this store's own commit (a relay's version it was
             // shipped): what the version records.
             None => {
@@ -255,35 +259,53 @@ impl Store {
         if authored {
             return Ok(None);
         }
+        // It stands over a settled image whose cell it carries unwritten:
+        // the version its writer built it on, the branch's newest, or (a
+        // first copy through a branch view) the base branch's version, live
+        // or at the frozen base's cut. The one holding these very bytes is
+        // it; with none, the first that exists.
+        let mut candidates: Vec<(Vec<u8>, u64)> = Vec::new();
+        candidates.extend(built_on);
         if let Some(settled) = self
             .version_at_or_before(&table.stored, row.id, &key, MAX_SEQ)
             .await?
         {
-            return Ok(Some((key, settled)));
+            candidates.push((key.clone(), settled));
         }
-        // The branch holds no settled version of the row yet: the unsettled
-        // one is a first copy through a branch view, standing over the
-        // base branch's version (at the frozen base's cut).
-        let Some(base) = view.and_then(|view| view.base.as_ref().map(|base| (base, view))) else {
-            return Ok(None);
-        };
-        let (base, view) = base;
-        let base_key = table.selector_key(base)?;
-        if base_key == key {
-            return Ok(None);
-        }
-        let settled = match &view.base_cut {
-            None => {
-                self.version_at_or_before(&table.stored, row.id, &base_key, MAX_SEQ)
+        if let Some(view) = view
+            && let Some(base) = &view.base
+        {
+            let base_key = table.selector_key(base)?;
+            let settled = match &view.base_cut {
+                None => {
+                    self.version_at_or_before(&table.stored, row.id, &base_key, MAX_SEQ)
+                        .await?
+                }
+                Some(cut) => self
+                    .version_at(&table.stored, row.id, &base_key, cut)
                     .await?
-            }
-            Some(cut) => self
-                .version_at(&table.stored, row.id, &base_key, cut)
+                    .filter(|(at, _)| at.accepted())
+                    .map(|(at, _)| at.seq),
+            };
+            candidates.extend(settled.map(|settled| (base_key, settled)));
+        }
+        for (candidate_key, seq) in &candidates {
+            let Some(sql) = self
+                .read_ref(
+                    (&table.stored, row.id),
+                    &CellRef::Sent(candidate_key.clone(), *seq),
+                    &column.stored,
+                )
                 .await?
-                .filter(|(at, _)| at.accepted())
-                .map(|(at, _)| at.seq),
-        };
-        Ok(settled.map(|settled| (base_key, settled)))
+            else {
+                continue;
+            };
+            let value = column_from_sql(column, sql.as_ref(), &self.chunks).await?;
+            if value.as_ref() == Some(cell) {
+                return Ok(Some((candidate_key.clone(), *seq)));
+            }
+        }
+        Ok(candidates.into_iter().next())
     }
 
     /// The origin of the cell of the image at `image`, as far as that
@@ -324,23 +346,23 @@ impl Store {
         stored: &str,
         row: RowUuid,
         column: &str,
-    ) -> Result<Option<bool>, Error> {
+    ) -> Result<Option<(bool, Option<(Vec<u8>, u64)>)>, Error> {
         let sql = "SELECT o.op, o.has_cells, \
              EXISTS (SELECT 1 FROM _jazz_pending_cells AS c WHERE c.tx = o.tx AND c.n = o.n AND c.col = ?3) \
-             OR EXISTS (SELECT 1 FROM _jazz_pending_deltas AS d WHERE d.tx = o.tx AND d.n = o.n AND d.col = ?3) \
-             FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2";
+             OR EXISTS (SELECT 1 FROM _jazz_pending_deltas AS d WHERE d.tx = o.tx AND d.n = o.n AND d.col = ?3), \
+             o.bases FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2 ORDER BY o.tx, o.n";
         let Ok(mut statement) = self.conn.prepare_cached(sql) else {
             // A store without pending tables (an authority) has none.
             return Ok(None);
         };
-        let ops: Vec<(String, i64, i64)> = statement
+        let ops: Vec<(String, i64, i64, String)> = statement
             .query_map(
                 crate::storage::params![
                     stored.to_owned(),
                     row.0.as_bytes().to_vec(),
                     column.to_owned()
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .await
             .map_err(storage)?
@@ -350,9 +372,19 @@ impl Store {
         if ops.is_empty() {
             return Ok(None);
         }
-        Ok(Some(ops.iter().any(|(op, has_cells, writes)| {
+        let authored = ops.iter().any(|(op, has_cells, writes, _)| {
             *writes != 0 || op == "insert" || (op == "restore" && *has_cells != 0)
-        })))
+        });
+        // The accepted version its oldest op that names one was built on:
+        // the image the unsettled version stands over.
+        let base = ops.iter().find_map(|(.., bases)| {
+            let bases: Vec<super::WireBase> = serde_json::from_str(bases).ok()?;
+            bases.into_iter().find_map(|base| match base.on {
+                super::BuiltOn::Seq(seq) => Some((base.key, seq)),
+                _ => None,
+            })
+        });
+        Ok(Some((authored, base)))
     }
 
     /// Where the cell of the image at `image` on branch `key` gets its

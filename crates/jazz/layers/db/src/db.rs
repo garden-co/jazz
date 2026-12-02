@@ -10609,6 +10609,11 @@ impl Store {
                 at,
             } => {
                 check(self, &from).await?;
+                // The tombstone carries the base version's cells as stored:
+                // an encrypted text cell whose origin there is a mark keeps
+                // it through a copy row (E2EE §5.7, "Inherited cells").
+                self.note_copy(table, row, (&from, &to), at.as_ref(), &BTreeMap::new(), seq)
+                    .await?;
                 self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
                     .await?;
                 self.set_cells(
