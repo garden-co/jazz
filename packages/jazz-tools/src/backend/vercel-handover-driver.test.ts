@@ -70,6 +70,10 @@ interface Harness {
   live: string | Error;
   settles: Array<Awaited<ReturnType<DriverDeps["settle"]>>>;
   attempts: Array<{ at: number; deadline?: number }>;
+  /** Whether the source's Drive has a fence. */
+  fence: boolean;
+  /** Core starts that fail before one works. */
+  startFailures: number;
   calls: string[];
   log: string[];
   /** Runs before each sleep: lets a test change the world as time passes. */
@@ -86,6 +90,8 @@ function harness(attempt: Attempt, init: Partial<Harness> = {}) {
     live: BASE,
     settles: [],
     attempts: [],
+    fence: false,
+    startFailures: 0,
     calls: [],
     log: [],
     ...init,
@@ -121,7 +127,12 @@ function harness(attempt: Attempt, init: Partial<Harness> = {}) {
     },
     startCore: async () => {
       h.calls.push("start core");
+      if (h.startFailures > 0) {
+        h.startFailures--;
+        throw new Error("HTTP 502");
+      }
     },
+    fenced: async () => h.fence,
     stopAgent: async () => {
       h.calls.push("stop agent");
     },
@@ -433,6 +444,44 @@ describe("vercel() handover driver", () => {
     ]);
   });
 
+  it("settles a fence written just before its driver was killed, though its phase says caught-up", async () => {
+    const first = harness(killedAt("caught-up"));
+    await runUntilKilled(first.drive);
+    // The fence is on the Drive; `fenced` never made it to the state.
+    const { h, drive } = harness(succeeds, {
+      state: first.h.state,
+      fence: true,
+      settles: ["fresh", "unfenced"],
+    });
+    expect((await drive()).phase).toBe("retired");
+    expect(h.calls).not.toContain("stop agent");
+    const p = phases(h);
+    expect(p.slice(p.indexOf("settling"), p.indexOf("settling") + 4)).toEqual([
+      "settling",
+      "aborted",
+      "backoff",
+      "claimed",
+    ]);
+    expect(h.calls).toContain("start core");
+  });
+
+  it("keeps settling until the source's core starts again", async () => {
+    const first = harness(killedAt("fenced"));
+    await runUntilKilled(first.drive);
+    const { h, drive } = harness(succeeds, {
+      state: first.h.state,
+      settles: ["unfenced", "none"],
+      startFailures: 1,
+    });
+    expect((await drive()).phase).toBe("retired");
+    // Unfenced, but the start failed: the next round finds no fence and the
+    // source still live, and starts its core.
+    expect(h.calls.filter((c) => c === "start core")).toHaveLength(2);
+    expect(h.log.join("\n")).toMatch(
+      /starting the source's core failed, trying again: Error: HTTP 502/,
+    );
+  });
+
   it("settles a commit whose outcome isn't known instead of trying again blindly", async () => {
     const { h, drive } = harness(
       async (params) => {
@@ -484,9 +533,20 @@ describe("vercel() handover driver's token", () => {
   const jwt = (exp: number) =>
     `${Buffer.from("{}").toString("base64url")}.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.sig`;
 
-  it("reads an OIDC token's expiry, and takes an access token as not expiring", () => {
+  it("reads an OIDC token's expiry, team and project, and takes an access token as not expiring", () => {
     expect(parseDriverToken(JSON.stringify({ token: jwt(1000) }))).toEqual({
       token: jwt(1000),
+      expiresAt: 1_000_000,
+    });
+    // @vercel/sandbox refuses a token without its team and project: an
+    // OIDC token names both.
+    const oidc = `${Buffer.from("{}").toString("base64url")}.${Buffer.from(
+      JSON.stringify({ exp: 1000, owner_id: "team_x", project_id: "prj_y" }),
+    ).toString("base64url")}.sig`;
+    expect(parseDriverToken(JSON.stringify({ token: oidc }))).toEqual({
+      token: oidc,
+      teamId: "team_x",
+      projectId: "prj_y",
       expiresAt: 1_000_000,
     });
     expect(
@@ -544,7 +604,7 @@ describe("vercel() handover driver's scripts", () => {
     // A stand-in driver: records that it ran, and runs for a while.
     writeFileSync(
       join(dir, "driver-x.js"),
-      `require("fs").appendFileSync(${JSON.stringify(starts)}, process.pid + "\\n"); setTimeout(() => {}, 3000);`,
+      `require("fs").appendFileSync(${JSON.stringify(starts)}, process.pid + "\\n"); setTimeout(() => {}, 9000);`,
     );
     writeFileSync(join(dir, "config-123.json"), "{}");
     const log = join(root, "data", "handover.log");
@@ -573,7 +633,8 @@ describe("vercel() handover driver's scripts", () => {
       filesReady: true,
       running: true,
     });
-    // Those that found the lock taken exited at once, successfully.
+    // Those that found the lock taken gave up after 5 s, successfully; the
+    // driver ran to its end.
     expect(await started).toEqual([0, 0, 0]);
     expect(readFileSync(starts, "utf8").trim().split("\n")).toHaveLength(1);
     // Once it ended, the next trigger may start one again.

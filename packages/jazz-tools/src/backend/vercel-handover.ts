@@ -283,11 +283,14 @@ export interface HandoverSandbox {
   writeFiles(files: { path: string; content: Buffer }[]): Promise<void>;
   readFileToBuffer(file: { path: string }): Promise<Buffer | null>;
   stop(): Promise<void>;
-  update?(params: {
-    tags?: Record<string, string>;
-    snapshotExpiration?: number;
-    keepLastSnapshots?: { count: number; expiration?: number };
-  }): Promise<void>;
+  update?(
+    params: {
+      tags?: Record<string, string>;
+      snapshotExpiration?: number;
+      keepLastSnapshots?: { count: number; expiration?: number };
+    },
+    opts?: { signal?: AbortSignal },
+  ): Promise<void>;
   delete?(): Promise<void>;
 }
 
@@ -591,13 +594,18 @@ export async function handOver(params: HandoverParams): Promise<string> {
     for (let g = Math.max(1, generation - 1 - RETIRED_SWEEP); g < generation - 1; g++) {
       const retired = generationName(base, g);
       if (retired === live || retired === sourceName || retired === base) continue;
-      const leftover = await sdk.Sandbox.get({
-        name: retired,
-        resume: false,
-        ...creds,
-      }).catch(() => null);
+      // Only what is verifiably there or gone: a lookup that failed for
+      // another reason leaves this generation to the next sweep.
+      const leftover = await sdk.Sandbox.get({ name: retired, resume: false, ...creds }).then(
+        (sbx) => ({ sbx }),
+        (error: unknown) =>
+          (error as { response?: { status?: unknown } })?.response?.status === 404
+            ? { sbx: null }
+            : undefined,
+      );
+      if (!leftover) continue;
       try {
-        if (leftover) await leftover.delete?.();
+        if (leftover.sbx) await leftover.sbx.delete?.();
         await deleteDrive(params.driveName(retired));
       } catch (error) {
         params.onPhase?.(
@@ -606,6 +614,11 @@ export async function handOver(params: HandoverParams): Promise<string> {
         );
       }
     }
+    // Nothing is created that the attempt has no time left to use.
+    if (params.deadline !== undefined && now() > params.deadline - CUTOVER_BUDGET_MS - 60_000) {
+      return await abort("too little time is left before the handover's deadline to start it");
+    }
+    if (blocked()) return await abort(blocked()!);
     await sdk.Drive.getOrCreate({
       name: successorDrive,
       region: params.region,
@@ -768,26 +781,35 @@ export async function handOver(params: HandoverParams): Promise<string> {
         `the cutover took ${now() - fencedAt} ms, past the ${FENCE_COMMIT_DEADLINE_MS} ms commit deadline`,
       );
     }
-    const update = baseSbx.update({
-      tags: {
-        ...baseSbx.tags,
-        [LIVE_TAG]: successorName,
-        [GENERATION_TAG]: String(generation),
+    // Aborted when it times out, so it can't land much later (the driver,
+    // unlike a frozen function, is still there to settle the fence after).
+    const commitCall = new AbortController();
+    const update = baseSbx.update(
+      {
+        tags: {
+          ...baseSbx.tags,
+          [LIVE_TAG]: successorName,
+          [GENERATION_TAG]: String(generation),
+        },
+        // The base is never resumed again, and Vercel removes a Sandbox whose
+        // snapshot expired: its snapshot never expires, so its tags, the
+        // core's address, stay.
+        snapshotExpiration: 0,
+        keepLastSnapshots: { count: 1, expiration: 0 },
       },
-      // The base is never resumed again, and Vercel removes a Sandbox whose
-      // snapshot expired: its snapshot never expires, so its tags, the
-      // core's address, stay.
-      snapshotExpiration: 0,
-      keepLastSnapshots: { count: 1, expiration: 0 },
-    });
+      { signal: commitCall.signal },
+    );
     const failed = await Promise.race([
       update.then(
         () => undefined,
         (error: unknown) => ({ error }),
       ),
-      sleep(COMMIT_CALL_TIMEOUT_MS).then(() => ({
-        error: new Error(`the commit's API call took over ${COMMIT_CALL_TIMEOUT_MS} ms`),
-      })),
+      sleep(COMMIT_CALL_TIMEOUT_MS).then(() => {
+        commitCall.abort();
+        return {
+          error: new Error(`the commit's API call took over ${COMMIT_CALL_TIMEOUT_MS} ms`),
+        };
+      }),
     ]);
     if (failed) {
       // A failed call may still have been applied (a timeout, a 5xx after

@@ -25,6 +25,7 @@ import {
 import {
   KEEP_AWAKE_MIN_LEFT_MS,
   KEEP_AWAKE_STEP_MS,
+  FENCE_FILE,
   clearStaleFence,
   describeError,
   driveName,
@@ -132,9 +133,12 @@ async function apiSandbox(
       const h = await fresh();
       await timed(`stop ${name}`, h.stop());
     },
-    update: async (params) => {
+    update: async (params, opts) => {
       const h = await fresh();
-      await timed(`update ${name}`, (h as unknown as Required<HandoverSandbox>).update(params));
+      await timed(
+        `update ${name}`,
+        (h as unknown as Required<HandoverSandbox>).update(params, opts),
+      );
     },
     delete: async () => {
       const h = await fresh();
@@ -196,7 +200,7 @@ function localSource(api: HandoverSandbox): HandoverSandbox {
       }
     },
     stop: () => api.stop(),
-    update: (params) => api.update!(params),
+    update: (params, opts) => api.update!(params, opts),
     delete: () => api.delete!(),
   };
 }
@@ -448,6 +452,7 @@ export async function main(argv: string[]): Promise<number> {
         deleteSandbox: removeSandbox("delete"),
       }),
     startCore: async () => startServer(await source()),
+    fenced: async () => fs.existsSync(FENCE_FILE),
     stopAgent: async () => {
       await runLocal({
         cmd: "bash",

@@ -202,6 +202,8 @@ export interface DriverDeps {
   startCore(): Promise<void>;
   /** Stops an abandoned attempt's agent in the source. */
   stopAgent(): Promise<void>;
+  /** Whether the source's Drive has a handover fence (`/data/handover-fence`). */
+  fenced(): Promise<boolean>;
   /** Keeps the source's session from ending (while settling); best effort. */
   keepSourceAwake(): Promise<void>;
   /** Ends the source once its core moved (stop, or delete for a later generation). */
@@ -282,16 +284,24 @@ export async function runDriver(d: DriverDeps): Promise<DriverState> {
         return "unknown" as const;
       });
       if (settled === "moved") return "moved";
-      if (settled === "unfenced") {
-        await d.startCore();
-        return "serves";
-      }
+      // The source serves on: its core is started (again: a start is a
+      // no-op on a core that runs), whatever stopped it.
+      const serves = async () => {
+        try {
+          await d.startCore();
+          return true;
+        } catch (error) {
+          d.log(`starting the source's core failed, trying again: ${describeError(error)}`);
+          return false;
+        }
+      };
+      if (settled === "unfenced" && (await serves())) return "serves";
       if (settled === "none") {
         // No fence: either it was settled already, or the commit retired the
         // source. The tags say which.
         const live = await d.live().catch(() => undefined);
-        if (live === config.sourceName) return "serves";
-        if (live !== undefined) return "moved";
+        if (live === config.sourceName && (await serves())) return "serves";
+        if (live !== undefined && live !== config.sourceName) return "moved";
       }
       // "fresh": a commit may still land; "unknown": the tags or the
       // successor can't be read or removed. Either way, later.
@@ -333,6 +343,11 @@ export async function runDriver(d: DriverDeps): Promise<DriverState> {
   try {
     // ---- after a restart -------------------------------------------------
     if (FINAL.has(state.phase)) return state;
+    // A driver that stopped between writing the fence and recording it
+    // left a fenced source in a phase before the fence: it settles too.
+    if (BEFORE_FENCE.has(state.phase) && (await d.fenced())) {
+      state = { ...state, phase: "fenced" };
+    }
     if (BEFORE_FENCE.has(state.phase)) {
       await d
         .stopAgent()
@@ -476,20 +491,29 @@ export function parseDriverToken(raw: string): DriverToken | undefined {
   if (typeof drop.token !== "string" || !drop.token) return undefined;
   const parts = drop.token.split(".");
   let expiresAt = Infinity;
+  // `@vercel/sandbox` takes a token only with its team and project: a
+  // Vercel OIDC token names both (`owner_id`, `project_id`).
+  let teamId = typeof drop.teamId === "string" ? drop.teamId : undefined;
+  let projectId = typeof drop.projectId === "string" ? drop.projectId : undefined;
   if (parts.length === 3) {
     try {
       const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as {
         exp?: unknown;
+        owner_id?: unknown;
+        project_id?: unknown;
       };
       if (typeof claims.exp === "number") expiresAt = claims.exp * 1000;
+      if (teamId === undefined && typeof claims.owner_id === "string") teamId = claims.owner_id;
+      if (projectId === undefined && typeof claims.project_id === "string")
+        projectId = claims.project_id;
     } catch {
       return undefined;
     }
   }
   return {
     token: drop.token,
-    ...(typeof drop.teamId === "string" && { teamId: drop.teamId }),
-    ...(typeof drop.projectId === "string" && { projectId: drop.projectId }),
+    ...(teamId !== undefined && { teamId }),
+    ...(projectId !== undefined && { projectId }),
     expiresAt,
   };
 }
@@ -549,7 +573,9 @@ exit 0
 export function driverStartScript(dir = DRIVER_DIR, log = "/data/handover.log"): string {
   return `set -u
 dir=${shellQuote(dir)}
-exec flock -n -E 0 "$dir/lock-$1" node "$dir/$2" drive "$dir/config-$1.json" >>${shellQuote(log)} 2>&1 </dev/null
+# A trigger's check holds the lock for an instant: wait that out. A driver
+# that runs holds it for good: then this exits, successfully.
+exec flock -w 5 -E 0 "$dir/lock-$1" node "$dir/$2" drive "$dir/config-$1.json" >>${shellQuote(log)} 2>&1 </dev/null
 `;
 }
 
