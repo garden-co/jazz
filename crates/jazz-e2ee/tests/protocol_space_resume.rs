@@ -17,6 +17,7 @@ use common::protocol::{Env, Ledger};
 use common::space::*;
 use jazz_e2ee::agility::MechanismConfig;
 use jazz_e2ee::protocol::account::build::LocalDevice;
+use jazz_e2ee::protocol::content::store::StoreOwner;
 use jazz_e2ee::protocol::error::ProtocolError;
 use jazz_e2ee::protocol::space::build::{self, Author};
 use jazz_e2ee::protocol::space::members::DeliveryChain;
@@ -644,6 +645,75 @@ fn a_prefix_resumes_only_in_the_domain_it_was_verified_in() {
             chain
         );
     }
+}
+
+/// Contract: a held-chain record never moves a prefix to another
+/// application domain. A store owner of another domain refuses to seal a
+/// prefix verified in this one, so no record of it loads there and resumes
+/// a read of that domain; in its own domain the record loads and resumes.
+///
+/// ```text
+/// verified in D ──seal (owner in D')──✗ InconsistentEvidence
+/// verified in D ──seal (owner in D)──► load ──► resume in D ✓, in D' ✗
+/// ```
+#[test]
+fn a_record_never_moves_a_prefix_to_another_domain() {
+    let mut world = World::new(28);
+    world.account(ALICE);
+    world.add_member(ALICE);
+    world.create(ALICE);
+    world.rotate(ALICE);
+    world.rotate(ALICE);
+    let read = world.read();
+    let chain = read.chain(&world).unwrap();
+    let verified = chain.verified_prefix(2).unwrap();
+    let root = chain.root().row.clone();
+    let successors: Vec<_> = verified
+        .successors()
+        .iter()
+        .map(|successor| successor.row.clone())
+        .collect();
+
+    let registry = Registry::builtin();
+    let other = jazz_e2ee::protocol::domain::AppDomain::new(
+        "00000000-0000-4000-8000-0000000000ff",
+        Some("test"),
+    )
+    .unwrap();
+    let elsewhere =
+        AccountDirectory::new(&read.ledgers, &other, &registry, read.space.through).unwrap();
+    let device = &world.accounts[ALICE].device;
+    let owner_in = |domain| StoreOwner {
+        registry: &registry,
+        domain,
+        account_id: ALICE,
+        device,
+    };
+    let resume_through = |owner: &StoreOwner<'_>, accounts: &AccountDirectory<'_>| {
+        let record = owner.seal_held_chain(&verified)?;
+        let loaded = owner
+            .load_held_chain(&record, &root, &successors)?
+            .expect("a record the owner just sealed loads");
+        SpaceChain::resume(&loaded, &read.space, accounts)
+    };
+
+    assert_eq!(
+        resume_through(&owner_in(&other), &elsewhere).err(),
+        Some(ProtocolError::InconsistentEvidence)
+    );
+    assert_eq!(
+        owner_in(&other).seal_held_chain(&verified).err(),
+        Some(ProtocolError::InconsistentEvidence)
+    );
+    let own = owner_in(&world.shared.domain);
+    assert_eq!(
+        chain_of(resume_through(&own, &read.directory(&world)).unwrap()),
+        chain
+    );
+    assert_eq!(
+        resume_through(&own, &elsewhere).err(),
+        Some(ProtocolError::InconsistentEvidence)
+    );
 }
 
 /// Contract: with every successor read, a resume runs the chain rule over

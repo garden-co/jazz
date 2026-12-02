@@ -594,8 +594,14 @@ impl HeldChainRecord {
 
 impl StoreOwner<'_> {
     /// The held-chain record of `prefix`, signed by the device and verified
-    /// again.
+    /// again. A prefix verified in another application domain than this
+    /// store's is [`ProtocolError::InconsistentEvidence`]: loading a record
+    /// gives it this store's domain, so a record carries only a prefix
+    /// verified in it.
     pub fn seal_held_chain(&self, prefix: &VerifiedPrefix) -> ProtocolResult<HeldChainRecord> {
+        if *prefix.application() != self.domain.account(&prefix.root().row.creator_account_id)? {
+            return Err(ProtocolError::InconsistentEvidence);
+        }
         let successors: Vec<_> = prefix
             .successors()
             .iter()
@@ -916,5 +922,24 @@ mod tests {
             resealed(&|record| record.positions.clear()),
             Err(Rejection::Malformed)
         );
+    }
+
+    /// Contract: a prefix verified in another application domain than the
+    /// store's is never sealed: loading a record gives it the store's
+    /// domain, so sealing it would relabel the prefix.
+    #[test]
+    fn a_prefix_from_another_domain_is_not_sealed() {
+        let alice = Alice::new(7);
+        let (root, successors) = lineage(2);
+        let elsewhere = Alice {
+            domain: AppDomain::new(&id(1), Some("prod")).unwrap(),
+            ..Alice::new(7)
+        };
+        let verified = prefix(&root, &successors, &elsewhere);
+        assert_eq!(
+            alice.owner().seal_held_chain(&verified).err(),
+            Some(ProtocolError::InconsistentEvidence)
+        );
+        assert!(elsewhere.owner().seal_held_chain(&verified).is_ok());
     }
 }

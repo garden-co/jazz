@@ -2212,7 +2212,9 @@ reader routed. A later read resumes from it only if the reader routes the
 same signing mechanisms and the read's cut is not earlier, and only in the
 application domain it was verified in: the record's binding (§6.3) names
 the application and environment, and a record bound elsewhere is skipped,
-reported and replaced after a full replay. The read then
+reported and replaced after a full replay. A device seals only a prefix
+verified in its own store's domain, so a record never carries a prefix
+from another one. The read then
 holds every root of the address, the recorded last successor (read by
 ID), and the successors that name as `predecessor` the last version's
 epoch or the epoch of one already read, in the reader's transaction, so a
