@@ -116,6 +116,8 @@ export interface EarlyDb {
   drain(): Promise<void>;
   /** Fail the writes still waiting with `error` (a close gave up on the open). */
   abandon(error: unknown): void;
+  /** Whether writes made before the store opened are still waiting for it. */
+  pending(): boolean;
 }
 
 /**
@@ -260,5 +262,6 @@ export function earlyDb(open: () => Promise<Db>, live: () => Db | undefined): Ea
       if (queue.length > 0 || flushing) await opened().catch(() => {});
     },
     abandon,
+    pending: () => queue.length > 0 || flushing !== undefined,
   };
 }
