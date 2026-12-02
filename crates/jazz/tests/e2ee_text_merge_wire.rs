@@ -1728,6 +1728,84 @@ fn an_inherited_row_through_a_view_ships_with_its_mark() {
     );
 }
 
+/// SPEC 8 §8.4 through a relay that was away for an edit: it holds the
+/// seed version and the newest, not the one in between that an `Effective`
+/// input names. It does not answer with its older version in its place: it
+/// asks its upstream, and every answer it ships carries the named version.
+#[test]
+fn a_relay_away_for_an_edit_answers_an_effective_input_with_the_version_it_names() {
+    let mut net = Net::new();
+    let a = net.join(0x51, "red");
+    let b = net.join(0x52, "red");
+    let all = current_wire_features();
+    let relay = open(0x60, true);
+    block_on(relay.set_identity_claims(author(0x60), claims("red")));
+    let (_, _, upstream) = link_kept(&net.core, &relay, author(0x60), "red", (all, all));
+    let _relay_sub = subscribe_doc(&relay);
+    let tick_relay = |net: &Net| {
+        for _ in 0..12 {
+            block_on(relay.tick()).unwrap();
+            net.sync();
+        }
+    };
+    tick_relay(&net);
+    // Away while the edits land; back, it catches up to the newest only.
+    assert!(relay.detach_connection(&upstream));
+    let at = net.concurrent_edit(a, b);
+    link_with(&net.core, &relay, author(0x60), "red", (all, all));
+    tick_relay(&net);
+    let decision = net
+        .core
+        .merge_decisions_for_test()
+        .into_iter()
+        .find(|d| d.at == at)
+        .unwrap();
+    let CellRef::Effective(_, held) = decision.held.clone() else {
+        panic!("held is an Effective ref: {decision:?}");
+    };
+    let effective = CellRef::Effective(MAIN.to_vec(), held);
+    let tab = open(0x61, true);
+    block_on(tab.set_identity_claims(author(0x60), claims("red")));
+    let (_, tab_received) = link_with(&relay, &tab, author(0x60), "red", (all, all));
+    assert!(
+        tab.fetch_merge_inputs("docs", doc(), MAIN, "body", at)
+            .unwrap()
+    );
+    for _ in 0..3 {
+        for _ in 0..12 {
+            block_on(tab.tick()).unwrap();
+            block_on(relay.tick()).unwrap();
+            net.sync();
+        }
+    }
+    let (docs, _) = stored_docs(&net.core);
+    let answers: Vec<Vec<u64>> = tab_received
+        .borrow()
+        .iter()
+        .filter_map(|message| match message {
+            SyncMessage::MergeRows { images, .. } => Some(
+                images
+                    .iter()
+                    .filter(|image| image.table == docs)
+                    .map(|image| image.at.seq)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .filter(|versions| versions.len() > 1)
+        .collect();
+    assert!(!answers.is_empty(), "the inputs were answered");
+    for versions in &answers {
+        assert!(
+            versions.contains(&held),
+            "answered {versions:?}; the ref names {held}"
+        );
+    }
+    let input =
+        |db: &Db| block_on(db.stored_by_ref_for_test("docs", doc(), "body", &effective)).unwrap();
+    assert_eq!(input(&tab), Some(Value::Bytes(seal("from a"))));
+}
+
 /// SPEC 8 §8.4 through a relay: an `Effective` input names a version. A
 /// relay that holds only an older version of the row, or none, cannot
 /// answer it from its store: it asks its upstream, and the reader receives
