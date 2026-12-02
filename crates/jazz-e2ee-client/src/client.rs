@@ -525,7 +525,9 @@ impl E2eeClient {
             let Some(state) = documents.chains.get_mut(&root_id) else {
                 continue;
             };
-            if let Some(record) = state.unchecked.take().or_else(|| state.deeper.take()) {
+            // The record stays until its check passes or fails: a provider
+            // failure leaves it, and the pin it holds, for the next attempt.
+            if let Some(record) = state.unchecked.as_ref().or(state.deeper.as_ref()) {
                 let checked = {
                     let keys = self.shared.keys.borrow();
                     let space = keys
@@ -534,11 +536,16 @@ impl E2eeClient {
                         .ok_or(ProtocolError::InconsistentEvidence)?;
                     let device = self.shared.device()?;
                     Self::owner_of(&self.shared, &device).load_held_chain(
-                        &record,
+                        record,
                         space.root(),
                         space.successors(),
                     )?
                 };
+                let record = state
+                    .unchecked
+                    .take()
+                    .or_else(|| state.deeper.take())
+                    .expect("the record just checked");
                 match checked {
                     Ok(prefix) => state.prefix = Some(prefix),
                     // Signed by this device, but deeper than this runtime's
@@ -596,7 +603,7 @@ impl E2eeClient {
                 return Ok(());
             }
             let state = documents.chains.entry(root_id.clone()).or_default();
-            if let Some(record) = state.deeper.take() {
+            if let Some(record) = state.deeper.as_ref() {
                 let checked = {
                     let keys = self.shared.keys.borrow();
                     let Some(space) = keys.held.space(&root_id) else {
@@ -604,11 +611,12 @@ impl E2eeClient {
                     };
                     let device = self.shared.device()?;
                     Self::owner_of(&self.shared, &device).load_held_chain(
-                        &record,
+                        record,
                         space.root(),
                         space.successors(),
                     )?
                 };
+                let record = state.deeper.take().expect("the record just checked");
                 match checked {
                     Ok(theirs) => state.prefix = Some(theirs),
                     // Deeper than the lineage, so deeper than `depth`.
@@ -662,8 +670,11 @@ impl E2eeClient {
                     // Another writer saved a record of this root: check it,
                     // and keep it if it is as deep, or if it is deeper than
                     // this runtime's lineage.
+                    // Load before dropping the pin this runtime holds: a
+                    // failed load leaves it in place.
+                    let stored = self.store.load(&self.scope, &name).await?;
                     documents.chains.remove(&root_id);
-                    match self.store.load(&self.scope, &name).await? {
+                    match stored {
                         Some(stored) => {
                             self.read_chain_record(&mut documents, &name, &root_id, stored);
                         }

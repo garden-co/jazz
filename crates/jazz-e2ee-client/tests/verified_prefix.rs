@@ -59,9 +59,35 @@ struct Device {
 
 impl Device {
     fn open(server: &Db, who: AuthorSubject, store: MemoryStore, node: u8) -> Self {
-        let settings = EncryptionSettings::default();
-        let client = open_account(Rc::new(store.clone()), who, settings.clone(), None);
-        let (db, link) = session(&client, server, who, &settings, node, None);
+        Self::open_with(
+            server,
+            who,
+            store,
+            node,
+            &EncryptionSettings::default(),
+            Registry::builtin(),
+        )
+    }
+
+    /// A device of an application with `settings`, on a host registry.
+    fn open_with(
+        server: &Db,
+        who: AuthorSubject,
+        store: MemoryStore,
+        node: u8,
+        settings: &EncryptionSettings,
+        registry: Registry,
+    ) -> Self {
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: Rc::new(store.clone()),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(who),
+            registry,
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, server, who, settings, node, None);
         let device = Self {
             who,
             client,
@@ -201,8 +227,18 @@ fn deliver(server: &Db, holder: &Device, others: &[&Device], space: uuid::Uuid) 
 
 /// Alice's space with one note, Bob a member holding its root key.
 fn shared_space(server: &Db) -> (Device, Device, uuid::Uuid) {
-    let alice = Device::open(server, account(0xa1), MemoryStore::new(), 1);
-    let bob = Device::open(server, account(0xb0), MemoryStore::new(), 2);
+    shared_space_with(server, &|who, store, node| {
+        Device::open(server, who, store, node)
+    })
+}
+
+/// [`shared_space`], with devices `open` makes.
+fn shared_space_with(
+    server: &Db,
+    open: &dyn Fn(AuthorSubject, MemoryStore, u8) -> Device,
+) -> (Device, Device, uuid::Uuid) {
+    let alice = open(account(0xa1), MemoryStore::new(), 1);
+    let bob = open(account(0xb0), MemoryStore::new(), 2);
     let space = project(&alice.db, "plans");
     pump(server, &alice.db);
     add_member(server, &alice, space, &alice.id());
@@ -380,7 +416,23 @@ fn another_valid_root(
     space: uuid::Uuid,
     position: Position,
 ) -> Accepted<SpaceRoot> {
-    let registry = Registry::builtin();
+    another_valid_root_with(
+        alice,
+        space,
+        position,
+        &Registry::builtin(),
+        &MechanismConfig::default(),
+    )
+}
+
+/// [`another_valid_root`], signed with the mechanisms `config` selects.
+fn another_valid_root_with(
+    alice: &Device,
+    space: uuid::Uuid,
+    position: Position,
+    registry: &Registry,
+    config: &MechanismConfig,
+) -> Accepted<SpaceRoot> {
     let domain = AppDomain::new(
         &app_id().as_object_id().uuid().to_string(),
         Some(ENVIRONMENT),
@@ -392,14 +444,13 @@ fn another_valid_root(
         .with_account(|account| {
             let ledgers = vec![account.public.clone()];
             let directory =
-                AccountDirectory::new(&ledgers, &domain, &registry, account.public.through)
-                    .unwrap();
+                AccountDirectory::new(&ledgers, &domain, registry, account.public.through).unwrap();
             let device = alice.client.device().unwrap().clone();
             let author =
                 Author::new(&directory, alice.client.account_id(), &account.key, &device).unwrap();
             let writer = SpaceWriter {
-                suite: registry.select(&MechanismConfig::default()).unwrap(),
-                registry: &registry,
+                suite: registry.select(config).unwrap(),
+                registry,
                 domain: &domain,
                 account_id: alice.client.account_id(),
             };
@@ -1058,25 +1109,14 @@ fn reopen_with_another_signer(server: &Db, bob: &Device, node: u8) -> Device {
         })),
         ..EncryptionSettings::default()
     };
-    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
-        store: Rc::new(bob.store.clone()),
-        declarations: declarations_with(settings.clone()),
-        account_id: account_id(bob.who),
+    Device::open_with(
+        server,
+        bob.who,
+        bob.store.clone(),
+        node,
+        &settings,
         registry,
-        random: Box::new(OsRandom),
-        device_account: None,
-    }))
-    .unwrap();
-    let (db, link) = session(&client, server, bob.who, &settings, node, None);
-    let device = Device {
-        who: bob.who,
-        client,
-        db,
-        store: bob.store.clone(),
-        _link: link,
-    };
-    device.activate(server);
-    device
+    )
 }
 
 /// Contract: once the signing mechanisms a device routes change, its
@@ -1216,5 +1256,280 @@ fn an_acquisition_that_saves_nothing_notices_a_wipe() {
                 }
             }
         }
+    });
+}
+
+/// An application whose devices sign with the flaky signer: with `fails`
+/// set, checking a held-chain record's signature is a provider failure
+/// (every other signature verifies).
+fn flaky_record_signer(
+    fails: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (EncryptionSettings, Registry, MechanismConfig) {
+    let signing = serde_json::json!({
+        "id": mechanisms::FLAKY_SIGN.id,
+        "version": mechanisms::FLAKY_SIGN.version,
+    });
+    let settings = EncryptionSettings {
+        mechanisms: Some(serde_json::json!({
+            "selected": { "signature": signing }, "allowed": { "signature": [signing] }
+        })),
+        ..EncryptionSettings::default()
+    };
+    let mut registry = Registry::builtin();
+    registry
+        .register_signer(std::sync::Arc::new(mechanisms::FlakySigner {
+            fails: fails.clone(),
+            record_marker: Some(b"jazz-e2ee-held-chain-v1"),
+        }))
+        .unwrap();
+    let config = MechanismConfig {
+        signature: mechanisms::FLAKY_SIGN.into(),
+        ..MechanismConfig::default()
+    };
+    (settings, registry, config)
+}
+
+/// Contract: a provider failure while checking the held-chain record fails
+/// that acquisition and leaves the record, and the pin it holds, in place:
+/// a retry against a server that now shows a valid root ordered before the
+/// recorded one reports `chain-fork` and refuses, rather than taking the
+/// other root as if nothing had been verified.
+///
+/// ```text
+/// bob verified R ── s1 ── s2; reopen (record not checked yet)
+/// acquire: checking the record fails (provider) ──► error
+/// server shows R' < R; acquire ──► fork at 0, refused
+/// ```
+#[test]
+fn a_provider_failure_checking_the_record_keeps_its_pin() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    within(|| {
+        let fails = std::sync::Arc::new(AtomicBool::new(false));
+        let (settings, registry, config) = flaky_record_signer(&fails);
+        let server = secure_authority_with(&settings, None);
+        let open = |who, store, node| {
+            Device::open_with(&server, who, store, node, &settings, registry.clone())
+        };
+        let (alice, bob, space) = shared_space_with(&server, &open);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, record) = bob.record();
+        let root_at = HeldChainRecord::decode(&record).unwrap().positions[0];
+        let earlier =
+            another_valid_root_with(&alice, space, Position(root_at.0 - 1), &registry, &config);
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+
+        let reopened = open(bob.who, bob.store.clone(), 3);
+        let seen = observe_reports(&reopened.client);
+        fails.store(true, Ordering::SeqCst);
+        let failed = reopened.acquire(&server, space);
+        assert!(
+            matches!(
+                failed,
+                Err(ClientError::Protocol(ProtocolError::ProviderFailure))
+            ),
+            "{failed:?}"
+        );
+        fails.store(false, Ordering::SeqCst);
+
+        let earlier_root: Rc<View> = Rc::new(move |roots, _| roots.push(earlier.clone()));
+        reopened.client.set_server_view_for_test(Some(earlier_root));
+        let refused = reopened.acquire(&server, space);
+        assert!(
+            matches!(
+                refused,
+                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
+            ),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 0, .. }]),
+            "{reported:?}"
+        );
+    });
+}
+
+/// A memory store whose next load of `doc` fails once `fail_next_load` is
+/// set, and that runs `before_save` before each save.
+struct FailingLoadStore {
+    inner: MemoryStore,
+    fail_next_load: Rc<RefCell<Option<String>>>,
+    before_save: Box<dyn Fn(&str, &str)>,
+}
+
+impl PrivateStore for FailingLoadStore {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        let failing = self.fail_next_load.borrow().as_deref() == Some(doc);
+        if failing {
+            self.fail_next_load.borrow_mut().take();
+            return Box::pin(async {
+                Err(jazz_e2ee_client::StoreError::Failed("injected".to_owned()))
+            });
+        }
+        self.inner.load(scope, doc)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        (self.before_save)(scope, doc);
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Contract: when a record save meets another writer's record and reading
+/// that record back fails, the runtime keeps the pin it held: a retry
+/// against a server that now shows a valid root ordered before the
+/// recorded one reports `chain-fork` and refuses.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 (record 2, checked)
+/// alice rotates; bob's record save conflicts, reading it back fails ──► error
+/// server shows R' < R; acquire ──► fork at 0, refused
+/// ```
+#[test]
+fn a_failed_read_after_a_record_conflict_keeps_the_pin() {
+    use futures::FutureExt;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, record) = bob.record();
+        let root_at = HeldChainRecord::decode(&record).unwrap().positions[0];
+        let earlier = another_valid_root(&alice, space, Position(root_at.0 - 1));
+
+        // A runtime on a store that, armed, lets another writer touch the
+        // record before this runtime's save and then fails reading it back.
+        let fail_next_load = Rc::new(RefCell::new(None::<String>));
+        let armed = Rc::new(std::cell::Cell::new(false));
+        let store = FailingLoadStore {
+            inner: bob.store.clone(),
+            fail_next_load: fail_next_load.clone(),
+            before_save: Box::new({
+                let (inner, armed, fail, record) = (
+                    bob.store.clone(),
+                    armed.clone(),
+                    fail_next_load.clone(),
+                    record.clone(),
+                );
+                move |scope, doc| {
+                    if doc.starts_with("chain-") && armed.replace(false) {
+                        let incarnation = inner.open_scope(scope).now_or_never().unwrap().unwrap();
+                        let current = inner.load(scope, doc).now_or_never().unwrap().unwrap();
+                        inner
+                            .save(
+                                scope,
+                                incarnation,
+                                doc,
+                                &record,
+                                current.map(|s| s.revision),
+                            )
+                            .now_or_never()
+                            .unwrap()
+                            .unwrap();
+                        *fail.borrow_mut() = Some(doc.to_owned());
+                    }
+                }
+            }),
+        };
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(store), bob.who, settings.clone(), None);
+        let (db, link) = session(&client, &server, bob.who, &settings, 3, None);
+        let runtime = Device {
+            who: bob.who,
+            client,
+            db,
+            store: bob.store.clone(),
+            _link: link,
+        };
+        runtime.activate(&server);
+        assert_eq!(
+            runtime.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        let seen = observe_reports(&runtime.client);
+
+        alice.rotate(&server, space);
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        armed.set(true);
+        let failed = runtime.acquire(&server, space);
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            fail_next_load.borrow().is_none(),
+            "the injected failure ran"
+        );
+
+        let earlier_root: Rc<View> = Rc::new(move |roots, _| roots.push(earlier.clone()));
+        runtime.client.set_server_view_for_test(Some(earlier_root));
+        let refused = runtime.acquire(&server, space);
+        assert!(
+            matches!(
+                refused,
+                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
+            ),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 0, .. }]),
+            "{reported:?}"
+        );
     });
 }
