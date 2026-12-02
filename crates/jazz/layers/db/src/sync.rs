@@ -2837,6 +2837,13 @@ pub(crate) struct Client {
     /// settlement: the serving half runs again in the same tick, so a
     /// relay's subscribers see it without waiting for another tick.
     relay_ready: bool,
+    /// As a relay: sessions' Global fates held until `known` covers
+    /// them, in the order they came (see [`HeldFate`]).
+    held_fates: Vec<HeldFate>,
+    /// The link ([`Client::connection`]) this relay last asked for its
+    /// upstream's position while holding fates (`0`: none): a link that
+    /// delivers nothing sends no position by itself.
+    position_asked: u64,
     /// The server said it has not admitted this client's schema version.
     unadmitted: bool,
     /// This store committed writes before it became a replica (see
@@ -2897,6 +2904,32 @@ pub(crate) struct Relayed {
 /// A session's commit a relay uploads: (session, the commit's id, the rows
 /// it wrote).
 type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
+
+/// As a relay: a session's Global `Fate` held back while the position its
+/// commit landed at is past what this relay knows (its `known`), with
+/// what ships with it. The session reads through this relay, which answers
+/// at `known`: told the commit is Global earlier, the session could read
+/// at a cut without it and find its own accepted row past that cut. So a
+/// session's Global means a read through its relay sees the write. Released
+/// once `known` covers it, or when no later position can come (see
+/// [`Client::holds_fates`]).
+struct HeldFate {
+    /// Where the commit landed at the authority.
+    at: u64,
+    session: usize,
+    fate: SyncMessage,
+    touched: Vec<(String, RowUuid, Vec<u8>)>,
+    committed: Vec<(String, RowUuid, Vec<u8>, Rank)>,
+    echoes: Vec<Echo>,
+}
+
+/// What ships with a held fate, gathered before the fate is made.
+#[derive(Default)]
+struct HeldShipping {
+    touched: Vec<(String, RowUuid, Vec<u8>)>,
+    committed: Vec<(String, RowUuid, Vec<u8>, Rank)>,
+    echoes: Vec<Echo>,
+}
 
 /// The relations among `arrays` that a row needs to be admitted, nested
 /// ones too, reduced to what admits it: no columns, no partial reads.
@@ -9784,6 +9817,14 @@ impl Client {
         link.reported && link.hint == RemoteLinkHint::NoServer
     }
 
+    /// Whether a session's Global fate landed `at` waits for this relay's
+    /// position to cover it ([`HeldFate`]). Not when one never will: its
+    /// host says there is no server, it is stranded, or its upstream
+    /// serves another authority history. Those release what is held.
+    fn holds_fates(&self, at: u64) -> bool {
+        at > self.known && !self.no_server() && !self.stranded && self.authority_changed().is_none()
+    }
+
     fn new(node: [u8; 16]) -> Self {
         let hint = Rc::new(StdCell::new(Link {
             hint: RemoteLinkHint::NoServer,
@@ -9827,6 +9868,8 @@ impl Client {
             arrived: false,
             relayed_fetches: Vec::new(),
             relay_ready: false,
+            held_fates: Vec::new(),
+            position_asked: 0,
             unadmitted: false,
             stranded: false,
             uncatalogued: None,
@@ -11871,6 +11914,10 @@ impl Db {
         let conn = self.inner.without_overlay().conn.clone();
         conn.db_scope("sync_tick", async || self.client_apply().await)
             .await?;
+        // What this tick's position (`ConnectionSettled`) or link now
+        // covers of the sessions' held Global fates goes out with it.
+        self.inner.without_overlay().release_held_fates();
+        self.ask_position_for_held_fates().await?;
         self.notify().await;
         let arrived = {
             let inner = self.inner.without_overlay();
@@ -12517,11 +12564,6 @@ impl Db {
                                 else {
                                     continue;
                                 };
-                                // Reconcile the writer at settlement even
-                                // without a live subscription. Acceptance may
-                                // have merged concurrent upstream changes;
-                                // refusal restores the upstream versions.
-                                session.touched.extend(rows);
                                 let outcome = match &fate {
                                     Ok(()) if accepted => {
                                         Outcome::accepted(landed.seq, accepted_at)
@@ -12536,11 +12578,31 @@ impl Db {
                                         error: wire_error(error),
                                     },
                                 };
-                                session.outbox.push(SyncMessage::Fate {
+                                let fate = SyncMessage::Fate {
                                     id: session_id,
                                     outcome,
                                     global,
-                                });
+                                };
+                                // A Global acceptance past what this relay
+                                // knows waits for its position, rows and
+                                // all (see `HeldFate`).
+                                if accepted && global && client.holds_fates(landed.seq) {
+                                    client.held_fates.push(HeldFate {
+                                        at: landed.seq,
+                                        session: index,
+                                        fate,
+                                        touched: rows,
+                                        committed: Vec::new(),
+                                        echoes: Vec::new(),
+                                    });
+                                    continue;
+                                }
+                                // Reconcile the writer at settlement even
+                                // without a live subscription. Acceptance may
+                                // have merged concurrent upstream changes;
+                                // refusal restores the upstream versions.
+                                session.touched.extend(rows);
+                                session.outbox.push(fate);
                             }
                         }
                     }
@@ -13273,6 +13335,39 @@ impl Store {
         client.reset_reads(None);
     }
 
+    /// Sends sessions the Global fates this relay held (see [`HeldFate`])
+    /// that its position now covers, or all of them once no later
+    /// position can come; the serving half runs again for them this tick.
+    fn release_held_fates(&self) {
+        let released = {
+            let Some(mut client) = self.client_mut() else {
+                return;
+            };
+            let client = &mut *client;
+            if client.held_fates.is_empty() {
+                return;
+            }
+            let (keep, released): (Vec<_>, Vec<_>) = std::mem::take(&mut client.held_fates)
+                .into_iter()
+                .partition(|held| client.holds_fates(held.at));
+            client.held_fates = keep;
+            client.relay_ready |= !released.is_empty();
+            released
+        };
+        let mut sessions = self.sessions.borrow_mut();
+        for held in released {
+            // A session that went away took its held fates with it
+            // (`forget_relayed`).
+            let Some(session) = sessions.get_mut(held.session).filter(|s| s.open) else {
+                continue;
+            };
+            session.committed.extend(held.committed);
+            session.touched.extend(held.touched);
+            session.echoes.extend(held.echoes);
+            session.outbox.push(held.fate);
+        }
+    }
+
     /// Session `index` closed: what this relay owed it is dropped, so a
     /// later session in its slot is not handed it.
     fn forget_relayed(&self, index: usize) {
@@ -13280,6 +13375,7 @@ impl Store {
             return;
         };
         let client = &mut *client;
+        client.held_fates.retain(|held| held.session != index);
         let answers = &mut client.answers;
         let reads = &mut client.reads;
         client.relayed_fetches.retain(|fetch| {
@@ -17353,27 +17449,44 @@ impl Db {
                     (seq, at) if seq == through && !resent && result.is_ok() => Some(at as u64),
                     _ => None,
                 };
+                // A resend of a commit this relay already settled upstream,
+                // past what the relay knows: its Global fate, and the rows
+                // that ship with it, wait for the relay's position (see
+                // `HeldFate`), as the first fate did.
+                let mut held = (result.is_ok()
+                    && landed.accepted()
+                    && inner
+                        .client()
+                        .is_some_and(|client| client.holds_fates(landed.seq)))
+                .then(HeldShipping::default);
                 {
                     let session = &mut inner.sessions.borrow_mut()[index];
+                    let holding = held.is_some();
+                    let (committed, touched) = match held.as_mut() {
+                        Some(held) => (&mut held.committed, &mut held.touched),
+                        None => (&mut Vec::new(), &mut Vec::new()),
+                    };
                     if result.is_ok() {
-                        session
-                            .committed
-                            .extend(rows.iter().map(|(table, row, key)| {
-                                (
-                                    table.clone(),
-                                    *row,
-                                    key.clone(),
-                                    versioned(landed, node, tx),
-                                )
-                            }));
+                        committed.extend(rows.iter().map(|(table, row, key)| {
+                            (
+                                table.clone(),
+                                *row,
+                                key.clone(),
+                                versioned(landed, node, tx),
+                            )
+                        }));
                     }
                     // An accepted commit's rows reconcile as any written row
                     // (and its write-only rows as written); a refused one's
                     // only refresh what the client may read.
                     if result.is_ok() {
-                        session.touched.extend(rows.iter().cloned());
+                        touched.extend(rows.iter().cloned());
                     } else {
                         session.refused.extend(rows.iter().cloned());
+                    }
+                    if !holding {
+                        session.committed.append(committed);
+                        session.touched.extend(touched.drain(..));
                     }
                 }
                 // A relay's accepted commit is final once its upstream
@@ -17412,9 +17525,13 @@ impl Db {
                     // A replica's last word ships its versions instead.
                     if result.is_ok() && global {
                         let session = &mut inner.sessions.borrow_mut()[index];
+                        let echoes = match held.as_mut() {
+                            Some(held) => &mut held.echoes,
+                            None => &mut session.echoes,
+                        };
                         for Echoable { row: row_key, op } in echoable {
                             let (table, row, key) = row_key;
-                            session.echoes.push(Echo {
+                            echoes.push(Echo {
                                 id,
                                 op,
                                 table,
@@ -17440,7 +17557,20 @@ impl Db {
                     // it goes at once, even ahead of held acceptances: a
                     // session settles each commit by its own fate, and a
                     // refusal must reach it while persisting keeps failing.
-                    if accepted && !global {
+                    if let Some(held) = held {
+                        inner
+                            .client_mut()
+                            .expect("a relay holds fates")
+                            .held_fates
+                            .push(HeldFate {
+                                at: landed.seq,
+                                session: index,
+                                fate,
+                                touched: held.touched,
+                                committed: held.committed,
+                                echoes: held.echoes,
+                            });
+                    } else if accepted && !global {
                         inner.push_durability_ack(index, fate);
                     } else {
                         inner.sessions.borrow_mut()[index].outbox.push(fate);
@@ -18415,6 +18545,80 @@ impl Db {
         let echoable = echoable(&ops, &by_row, &rows, &on, &previous, &merged);
         self.notify().await;
         Ok((rows, echoable))
+    }
+
+    /// A relay still holding sessions' fates (see [`HeldFate`]) after its
+    /// tick asks its upstream for its position, once per link: an empty
+    /// one-shot read of a held commit's table, whose settle the upstream
+    /// follows with the connection's position (`ConnectionSettled`). A
+    /// link that delivers nothing sends none by itself, so a fate held
+    /// across a reconnect, or for a resend after a restart, would
+    /// otherwise wait for unrelated reads.
+    async fn ask_position_for_held_fates(&self) -> Result<(), Error> {
+        let inner = self.inner.without_overlay();
+        let table = {
+            let Some(client) = inner.client() else {
+                return Ok(());
+            };
+            if client.held_fates.is_empty()
+                || client.position_asked == client.connection
+                || client.hint.get().detached
+            {
+                return Ok(());
+            }
+            let stored = client
+                .held_fates
+                .iter()
+                .find_map(|held| held.touched.first().map(|(table, ..)| table.clone()));
+            let Some(table) = stored.and_then(|stored| {
+                inner
+                    .owner()
+                    .tables
+                    .values()
+                    .find(|table| table.stored == stored)
+                    .map(|table| table.name.clone())
+            }) else {
+                return Ok(());
+            };
+            table
+        };
+        let query = Query::from(table.as_str()).limit(0);
+        let binding = BTreeMap::new();
+        let id = {
+            let client = &mut *inner.client_mut().expect("client");
+            client.position_asked = client.connection;
+            let id = client.next_id;
+            client.next_id += 1;
+            id
+        };
+        let since = inner
+            .register_once_read(
+                id,
+                &query,
+                &binding,
+                false,
+                &ReadViewSourceSpec::Current,
+                None,
+            )
+            .await;
+        let client = &mut *inner.client_mut().expect("client");
+        client
+            .port
+            .queues
+            .outbox
+            .borrow_mut()
+            .push(SyncMessage::Read {
+                id,
+                query: Box::new(query),
+                binding,
+                include_deleted: false,
+                tier: ReadTier::Remote,
+                wait: None,
+                view: Box::new(ReadViewSourceSpec::Current),
+                since,
+                span: ReadSpan::Once { at: None },
+            });
+        Ok(())
     }
 
     /// One tick for both roles.

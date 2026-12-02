@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, SubscriptionEvent,
+    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriptionEvent,
     SubscriptionStream, SyncMessage, Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -30,6 +30,10 @@ use jazz::protocol::{ReadViewSourceSpec, ReadViewSpec};
 use jazz::query::{ArraySubquery, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tx::DurabilityTier;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 use common::{allow_all_policies, compile_schema};
 
@@ -504,6 +508,11 @@ fn own_writes_show_through_a_lagging_position() {
     assert_eq!(a.titles(), titles(&["mine", "theirs"]));
 }
 
+/// Polls `future` once, without waiting.
+fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
 fn pump3(server: &Db, relay: &Db, tab: &Db) {
     for _ in 0..8 {
         block_on(tab.tick()).unwrap();
@@ -604,9 +613,14 @@ fn a_relay_passes_on_the_connection_position_alone() {
 }
 
 /// A tab with no live results still learns the upstream's position from
-/// its relay: its own commits, accepted past what it knew, are covered.
+/// its relay, and its Global commit only with it: the relay holds the
+/// tab's fate until its own position covers where the commit landed, so
+/// the tab is never told Global for a commit its relay's reads cannot yet
+/// show it (a read through the relay is answered at the relay's position).
+/// Until December 2026 the relay passed the fate on at once and the tab
+/// named the commit as accepted past what it knew.
 #[test]
-fn a_relay_passes_on_the_connection_position_with_no_results() {
+fn a_relay_holds_a_tabs_fate_until_its_position_arrives() {
     let server = open(0, AuthorSubject::SYSTEM);
     let relay = open(1, user(1));
     let tab = open(2, user(1));
@@ -616,13 +630,112 @@ fn a_relay_passes_on_the_connection_position_with_no_results() {
     pump3(&server, &relay, &tab);
     link.hold_position();
     insert(&tab, 1, "a", "mine");
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
     pump3(&server, &relay, &tab);
-    let held = block_on(tab.capture_snapshot()).unwrap();
-    assert_eq!(held.dots.len(), 1, "accepted past what the tab knows");
+    assert!(
+        poll(global.as_mut()).is_pending(),
+        "the relay holds the fate while its position is held"
+    );
     link.release();
     pump3(&server, &relay, &tab);
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
     let after = block_on(tab.capture_snapshot()).unwrap();
     assert!(after.dots.is_empty(), "the relay passed the position on");
+}
+
+/// A held fate outlives the relay's upstream link: detached and connected
+/// again, the relay passes the tab's fate on once the new connection's
+/// position covers it.
+#[test]
+fn a_relay_holds_a_tabs_fate_across_a_reconnect() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let relay = open(1, user(1));
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let _tab_link = connect(&relay, &tab, user(1));
+    pump3(&server, &relay, &tab);
+    link.hold_position();
+    insert(&tab, 1, "a", "mine");
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    pump3(&server, &relay, &tab);
+    assert!(poll(global.as_mut()).is_pending());
+
+    assert!(relay.detach_connection(&link._upstream));
+    pump3(&server, &relay, &tab);
+    assert!(
+        poll(global.as_mut()).is_pending(),
+        "still held while detached"
+    );
+    let _again = connect(&server, &relay, user(1));
+    pump3(&server, &relay, &tab);
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+    assert_eq!(local_titles(&tab), titles(&["mine"]));
+    let after = block_on(tab.capture_snapshot()).unwrap();
+    assert!(after.dots.is_empty());
+}
+
+/// A relay restarted with its upstream's fate for a tab's commit recorded
+/// but the position that covers it not yet learnt answers the tab's resend
+/// from its record: that fate waits for the position too.
+#[test]
+fn a_restarted_relay_holds_a_resent_commits_fate_until_its_position_arrives() {
+    let path = scratch("resend");
+    let server = open(0, AuthorSubject::SYSTEM);
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    {
+        let relay = open_file(&path, 1, user(1));
+        let link = connect(&server, &relay, user(1));
+        let tab_link = connect(&relay, &tab, user(1));
+        pump3(&server, &relay, &tab);
+        link.hold_position();
+        insert(&tab, 1, "a", "mine");
+        pump3(&server, &relay, &tab);
+        assert_eq!(
+            local_titles(&server),
+            titles(&["mine"]),
+            "the authority accepted the upload"
+        );
+        assert!(tab.detach_connection(&tab_link._upstream));
+    }
+    // Reopened, the relay knows where the commit landed but not a position
+    // that covers it; the tab resends its commit to it.
+    let relay = open_file(&path, 1, user(1));
+    let link = connect(&server, &relay, user(1));
+    link.hold_position();
+    let _tab_link = connect(&relay, &tab, user(1));
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    pump3(&server, &relay, &tab);
+    assert!(
+        poll(global.as_mut()).is_pending(),
+        "the resend's fate waits for the relay's position"
+    );
+    link.release();
+    pump3(&server, &relay, &tab);
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+    assert_eq!(local_titles(&tab), titles(&["mine"]));
+}
+
+/// A relay whose host says there is no server learns no later position:
+/// it passes on the fates it held rather than hold them forever.
+#[test]
+fn a_relay_with_no_server_passes_on_the_fates_it_held() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let relay = open(1, user(1));
+    let tab = open(2, user(1));
+    jazz::db::block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let _tab_link = connect(&relay, &tab, user(1));
+    pump3(&server, &relay, &tab);
+    link.hold_position();
+    insert(&tab, 1, "a", "mine");
+    let mut global = std::pin::pin!(tab.wait_for_pending_writes(DurabilityTier::Global));
+    pump3(&server, &relay, &tab);
+    assert!(poll(global.as_mut()).is_pending());
+    block_on(relay.set_remote_link_hint(RemoteLinkHint::NoServer));
+    pump3(&server, &relay, &tab);
+    assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
 }
 
 /// Reopened, a replica still names its own commits accepted past what it
