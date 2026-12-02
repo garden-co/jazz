@@ -135,30 +135,32 @@ delta's or an access proof's version, and a `BuiltOn::Seq`.
 
 Messages, with their postcard variant tags:
 
-| Tag | Message              | Direction       | Purpose                                                                                                                     |
-| --- | -------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| 0   | `Read`               | client → server | A read, live or once (§8.4)                                                                                                 |
-| 1   | `Unsubscribe`        | client → server | End a live read (§8.5)                                                                                                      |
-| 2   | `ResendWhole`        | client → server | Rows whose shipped deltas did not apply: ship them whole (§8.12)                                                            |
-| 3   | `Settled`            | server → client | A read is complete through positions (§8.4)                                                                                 |
-| 4   | `Commit`             | client → server | One transaction's writes (§8.2)                                                                                             |
-| 5   | `ChunkRequests`      | client → server | Pull large-value nodes (§8.12)                                                                                              |
-| 6   | `PushChunks`         | client → server | Large-value nodes ahead of a commit (§8.12)                                                                                 |
-| 7   | `Chunks`             | server → client | Pulled nodes, and the ones the server cannot answer                                                                         |
-| 8   | `Rows`               | server → client | Row images, with the tx ids of history versions                                                                             |
-| 9   | `AccessLost`         | server → client | Drop a row the reader may no longer read                                                                                    |
-| 10  | `Refused`            | server → client | A read the server cannot serve, with why                                                                                    |
-| 11  | `Fate`               | server → client | A commit's outcome (§8.3)                                                                                                   |
-| 12  | `CheckAllowed`       | client → server | Permission preflight                                                                                                        |
-| 13  | `CheckAllowedResult` | server → client | Its answer: `Allowed`, `Denied` or `Unknown`                                                                                |
-| 14  | `SchemaAdmission`    | server → client | That version's admission changed (§8.9)                                                                                     |
-| 15  | `Stored`             | relay → session | A relay holds the session's commit and uploads it (§8.3)                                                                    |
-| 16  | `Join`               | client → server | Open: the session's version and the catalogue it keeps (§8.9)                                                               |
-| 17  | `Catalogue`          | server → client | Admitted versions, stored names, lens cells, defaults (§8.10)                                                               |
-| 18  | `Welcome`            | server → client | The answer to `Join`: admission and catalogue (§8.9, §8.10)                                                                 |
-| 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                 |
-| 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                           |
-| 21  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `Rows` |
+| Tag | Message              | Direction       | Purpose                                                                                                                          |
+| --- | -------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 0   | `Read`               | client → server | A read, live or once (§8.4)                                                                                                      |
+| 1   | `Unsubscribe`        | client → server | End a live read (§8.5)                                                                                                           |
+| 2   | `ResendWhole`        | client → server | Rows whose shipped deltas did not apply: ship them whole (§8.12)                                                                 |
+| 3   | `Settled`            | server → client | A read is complete through positions (§8.4)                                                                                      |
+| 4   | `Commit`             | client → server | One transaction's writes (§8.2)                                                                                                  |
+| 5   | `ChunkRequests`      | client → server | Pull large-value nodes (§8.12)                                                                                                   |
+| 6   | `PushChunks`         | client → server | Large-value nodes ahead of a commit (§8.12)                                                                                      |
+| 7   | `Chunks`             | server → client | Pulled nodes, and the ones the server cannot answer                                                                              |
+| 8   | `Rows`               | server → client | Row images, with the tx ids of history versions                                                                                  |
+| 9   | `AccessLost`         | server → client | Drop a row the reader may no longer read                                                                                         |
+| 10  | `Refused`            | server → client | A read the server cannot serve, with why                                                                                         |
+| 11  | `Fate`               | server → client | A commit's outcome (§8.3)                                                                                                        |
+| 12  | `CheckAllowed`       | client → server | Permission preflight                                                                                                             |
+| 13  | `CheckAllowedResult` | server → client | Its answer: `Allowed`, `Denied` or `Unknown`                                                                                     |
+| 14  | `SchemaAdmission`    | server → client | That version's admission changed (§8.9)                                                                                          |
+| 15  | `Stored`             | relay → session | A relay holds the session's commit and uploads it (§8.3)                                                                         |
+| 16  | `Join`               | client → server | Open: the session's version and the catalogue it keeps (§8.9)                                                                    |
+| 17  | `Catalogue`          | server → client | Admitted versions, stored names, lens cells, defaults (§8.10)                                                                    |
+| 18  | `Welcome`            | server → client | The answer to `Join`: admission and catalogue (§8.9, §8.10)                                                                      |
+| 19  | `ConnectionSettled`  | server → client | The position the whole connection is settled through (§8.4)                                                                      |
+| 20  | `Holds`              | server → client | Rows a live read holds: all with its opening, then changes (§8.4)                                                                |
+| 21  | `ReplaceHolds`       | server → client | A reopened live read's whole held set on its surviving socket, only with `FEATURE_REPLACE_HOLDS`                                 |
+| 22  | `FetchMergeInputs`   | client → server | Merge inputs of an encrypted text cell a replica lacks (§8.4), only with `FEATURE_ENCRYPTED_TEXT_MERGE`; answered by `MergeRows` |
+| 23  | `MergeRows`          | server → client | `Rows` with merge annotations, and the fates they settle (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -249,7 +251,21 @@ directly (`sync::duplex`); a byte link frames them with postcard
 
 The frames and fields of encrypted text merges (E2EE §5.7; §8.3, §8.4) are
 behind a negotiated feature, `FEATURE_ENCRYPTED_TEXT_MERGE` (`1 << 17`). Both
-sides advertise it, and only a link that negotiated it carries them. A
+sides advertise it, and only a link that negotiated it carries them: rows of
+`__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22) and `MergeRows`
+(tag 23). Every other message keeps its bytes: `Rows` and `Image` are
+unchanged on every link, the annotations travel in `MergeRows` beside the
+images they describe, and a link without the feature sees no new tag. A
+build without encrypted text merges (the gate off, as every build before
+them) never admits a schema version with an encrypted text column: its
+loaders refuse the app, and a catalogue holding such a version fails to
+decode. So an old client cannot open such an app and never reads those
+columns as sent. Every link kind of a gated build negotiates the feature
+over the network (servers, native transports, the Durable Object host); a
+native relay serves its foregrounds, and a browser worker its tabs, in
+process with this build's own features. The bindings' other host links
+(a tab's link to its worker, a NAPI upstream) carry the feature once the
+bindings build with the gate (plan step 10). A
 client whose app declares an encrypted text column refuses to open on a link
 without it, rather than silently reading or writing that column as
 last-writer-wins. The authority enforces the same from its side: it refuses
@@ -453,7 +469,9 @@ only if all of these hold:
    and the row stays `as_written`. An `as_written` row does not ship, so
    the commit's mark rows (and the writer's eager merge inputs, §8.4)
    travel in the same message as the fate and are installed with it, whole
-   (`INV-SYNC-10`): the writer never shows or builds on the value as sent
+   (`INV-SYNC-10`): a `MergeRows` that carries the fate after its rows and
+   annotations, in the fate's place among the session's messages, applied
+   as its rows and then its fates: the writer never shows or builds on the value as sent
    of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
    `ResendWhole`.
 3. The version is still the row's current one when fan-out ships the
@@ -662,12 +680,14 @@ current connection's `Settled`. A node with no upstream settles locally
 `FEATURE_ENCRYPTED_TEXT_MERGE`):
 
 - **Marks and resolutions ship with their target row.** Whenever a row
-  ships with a cell whose origin has a mark, the server ships the cell's
-  mark and resolution rows of `__e2ee_merge_resolutions` in the same
-  message, installed atomically with the row (§8.4.2). The row's image
-  carries, per such cell, a transient annotation: the derived origin, its
-  mark and its refs. It is sync metadata only: never stored as history,
-  never part of the version digest. Rows with no marks carry nothing extra.
+  ships with a cell whose origin has a mark or a copy, the server ships the
+  origin's mark and resolution rows of `__e2ee_merge_resolutions` in the
+  same message, installed atomically with the row (§8.4.2), each as far as
+  the reader may read it (R19), and the cell's own newest mark or copy row
+  on the image's key always (admitted with the image, E2EE R19). The message is a `MergeRows`: the images,
+  and per such cell a transient annotation (§8.4.1), the derived origin. It
+  is sync metadata only: never stored as history, never part of the version
+  digest. Rows with no marks carry nothing extra and ship as `Rows`.
   Mark and resolution rows are watched, fanned out and resumed through
   their target row's watch, as supporting rows are: a read of the target
   table carries them though it does not name `__e2ee_merge_resolutions`.
@@ -681,10 +701,13 @@ current connection's `Settled`. A node with no upstream settles locally
   recursively, the inputs and resolution rows of those that are pending
   themselves, bounded by the cell's unresolved marks.
 - **Merge inputs, lazy for everyone else.** A replica that lacks an input
-  sends `FetchMergeInputs { table, branch, row, column, at }`. The server
-  answers in a `Rows` message with the referenced versions' cells and their
-  mark and resolution rows, recursively, under the same read policy as the row: a read of
-  history the replica could already ask for, scoped to what the merge needs.
+  sends `FetchMergeInputs { table, branch, row, column, at }` (stored names,
+  the target's branch key). The server answers in a `MergeRows` message with
+  the referenced versions and their annotations, and their mark and
+  resolution rows, recursively through unresolved marks, each version under
+  the row's read policy as of that version: a read of history the replica
+  could already ask for, scoped to what the merge needs. A resolved mark
+  needs nothing more, and a session that may read none of it gets nothing.
 - History is never changed, so no image is ever replaced at the same seq,
   and no same-seq replacement path is needed.
 
@@ -702,10 +725,29 @@ client reads a new server's rows through the same lenses the server would use.
 (seq, writer node, writer tx): a replica lists a history version only once it
 knows its `$transactionId`. It is empty for current rows.
 
-On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, an `Image` also carries,
-for each cell of an encrypted text column whose origin has a mark, the
-transient merge annotation of §8.4 (the derived origin, its mark and its
-refs). It is not stored as history and not part of the version digest.
+On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, a message whose images
+have cells of an encrypted text column whose origin has a mark or a copy is
+a `MergeRows { images, merges, tx_ids, fates }`: the `Rows` fields, then
+one `MergeAnnotation { table, id, key, at, column, origin }` per such cell,
+naming the image by (stored table, row, branch key, seq) and the cell by
+stored column, with its origin: `Pending(key, at)` or `Resolved(key, at)`,
+the mark the cell takes its value from, or `Stored(key, at)`, the stored
+value of that version (a later version wrote the cell after its newest
+mark), or `Unknown`: a relay that cannot tell (§8.13). A reader treats an
+`Unknown` cell as a missing merge input (E2EE §5.7): a lenient read leaves
+the row out and reports `merge-pending`, a strict one fails, until the row
+arrives again annotated. An annotation may name an image the writer installs from its fate
+instead (`as_written`). The replica keeps annotations in memory, bounded,
+never in its store and never in the version digest; `Image` itself is
+unchanged, and a message without annotations or fates is a `Rows`. A
+replica tells a cell without an annotation by its own store: a marked
+cell's image always ships with the cell's newest mark or copy row, which
+the replica keeps as long as it holds the row (E2EE `INV-E2EE-MERGE-7`), so
+a cell with no mark or copy row there is unmarked. One with such a row and
+no annotation (the cache dropped it, or the replica restarted) cannot be
+told until the row arrives again annotated. No store from before the
+feature holds a row of such a table: those builds refuse its schema
+(§8.1.1).
 
 The replica installs images into its own store and derives every result,
 include tree and count with its own compiled queries (`INV-SYNC-28`,
@@ -1159,6 +1201,24 @@ move on: a later settle of the upstream read, with no change to the result's
 rows here (they may have arrived through another read), goes out as a
 `Settled` without members, and a move of `served_through` as a
 `ConnectionSettled` to every session it has sent one before.
+
+With encrypted text merges (E2EE §5.7) a relay decides nothing and records
+no mark: it forwards its sessions' writes and resolutions upstream, and
+ships the authority's mark and resolution rows and annotations to its
+sessions as received, from its store and its bounded in-memory cache of
+annotations (a resolution that arrived since turns a pending origin
+resolved). A relay never derives an origin from its own history, which
+lacks versions. A cell with no mark or copy row in the relay's store is
+unmarked (§8.4.1). A row with an encrypted text cell that has one there but
+no annotation (the cache dropped it, or the relay restarted) never ships
+bare, since a
+bare image would show a session a pending cell's value as sent: it ships
+with the cell's origin `Unknown`, so the read's `Settled` and `members`
+stay true, and the relay asks its upstream for the row whole (`ResendWhole`)
+and ships it again once it arrives with its annotations.
+A `FetchMergeInputs` it cannot answer whole from its store goes upstream,
+and the relay answers its session once the inputs arrived, or after 5 s
+with what it holds.
 
 ### 8.14 Thin clients
 

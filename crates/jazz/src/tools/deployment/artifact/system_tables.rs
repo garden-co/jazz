@@ -841,6 +841,21 @@ fn inherits_from(operation: Operation, tables: &[String]) -> PolicyExpr {
         table_column: "scopeId".to_owned(),
         id_column: "identifier".to_owned(),
         tables: tables.to_vec(),
+        branch_column: None,
+    }
+}
+
+/// R19's read rule (protocol §1.3, §1.4): a row of
+/// `__e2ee_merge_resolutions` is readable iff the session may read its
+/// target row, the row `rowId` of the encrypted table whose catalogue
+/// identity is `tableId`, on the branch `branch` names.
+fn reads_target(tables: &[String]) -> PolicyExpr {
+    PolicyExpr::InheritsFrom {
+        operation: Operation::Select,
+        table_column: "tableId".to_owned(),
+        id_column: "rowId".to_owned(),
+        tables: tables.to_vec(),
+        branch_column: Some("branch".to_owned()),
     }
 }
 
@@ -1222,17 +1237,22 @@ pub fn derive_e2ee_policies(
     if schema.contains_key(&TableName::from(TEST_EVENTS)) {
         put(TEST_EVENTS, immutable(PolicyExpr::False, PolicyExpr::False));
     }
-    // Text merges (protocol §1.3, §5.7), closed to sessions for now. R19
-    // (read iff the session may read the target row) needs a read-side
-    // `InheritsFrom` over every encrypted table, with sync support, which
-    // comes with serving the rows; until then no session reads a row.
-    // Sessions insert none either: Core writes the marks as system writes,
-    // and the resolution insert rule (R20) is Core's, beside the write
-    // guard. No writer updates or deletes a row (the guard, H7).
+    // Text merges (protocol §1.3, §5.7). A session reads a row iff it may
+    // read the target row (R19), through every encrypted table. It inserts
+    // none through a policy: Core writes the marks as system writes, and
+    // the resolution insert rule (R20) is Core's, beside the write guard.
+    // No writer updates or deletes a row (the guard, H7).
     if has_merge_resolutions(schema) {
+        let encrypted: Vec<String> = entries
+            .keys()
+            .filter(|table| {
+                !is_system_table(table) && schema.contains_key(&TableName::new(table.as_str()))
+            })
+            .cloned()
+            .collect();
         put(
             MERGE_RESOLUTIONS,
-            immutable(PolicyExpr::False, PolicyExpr::False),
+            immutable(reads_target(&encrypted), PolicyExpr::False),
         );
     }
     debug_assert_eq!(

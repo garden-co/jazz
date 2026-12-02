@@ -89,12 +89,12 @@ use crate::values::{
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction, RelationSnapshot,
-    RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage, Transport,
-    TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase,
-    WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget,
-    WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message, duplex,
-    encode_frames, validate_frame_batch_for_corpus,
+    MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
+    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
+    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
+    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
+    WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
+    duplex, encode_frames, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -2285,6 +2285,7 @@ impl Db {
                 #[cfg(feature = "testing")]
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
+                origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
@@ -11641,9 +11642,12 @@ struct Store {
     /// The decisions of the upload being applied, logged once it lands.
     #[cfg(feature = "testing")]
     decision_log_pending: RefCell<Vec<text_marks::DecisionRecord>>,
-    /// Cell origins found, by cell and image ([`Store::cell_origin`]).
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
-    origins: RefCell<HashMap<(text_marks::CellKey, u64), text_marks::CellOrigin>>,
+    /// Cell origins by cell and image: found here ([`Store::cell_origin`])
+    /// or, on a replica, received with the image (SPEC 8 §8.4.1). Bounded.
+    origins: RefCell<text_marks::OriginCache>,
+    /// The authority's own commit is recording copy rows: origins found
+    /// meanwhile are not cached.
+    origins_uncached: Cell<bool>,
     /// The rows the upload being applied copied into branch heads
     /// ([`Store::note_copy`]).
     copies: RefCell<Vec<text_marks::PendingCopy>>,

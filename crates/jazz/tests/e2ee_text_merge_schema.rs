@@ -400,11 +400,12 @@ mod gate_on {
         }
     }
 
-    /// Jazz derives the table's policies closed: until the read rule (R19)
-    /// is built, no session reads a row, inserts one, updates or deletes
-    /// one.
+    /// Jazz derives the table's policies: a session reads a row iff it may
+    /// read the target row on the row's branch (R19), through every
+    /// encrypted table, and inserts, updates or deletes none through a
+    /// policy (marks are Core's, resolutions R20's).
     #[test]
-    fn the_merge_table_is_closed_to_sessions() {
+    fn the_merge_table_reads_as_its_target_row_and_is_closed_to_writes() {
         let app = text_app("text");
         let loaded = load(app.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
         let entries = loaded
@@ -417,11 +418,17 @@ mod gate_on {
             &loaded.encryption().settings,
         )
         .unwrap();
-        let closed = &policies[&TableName::from(MERGE_RESOLUTIONS)];
+        let derived = &policies[&TableName::from(MERGE_RESOLUTIONS)];
         assert_eq!(
-            *closed,
+            *derived,
             TablePolicies {
-                select: OperationPolicy::using(PolicyExpr::False),
+                select: OperationPolicy::using(PolicyExpr::InheritsFrom {
+                    operation: jazz::tools::Operation::Select,
+                    table_column: "tableId".to_owned(),
+                    id_column: "rowId".to_owned(),
+                    tables: entries.keys().cloned().collect(),
+                    branch_column: Some("branch".to_owned()),
+                }),
                 insert: OperationPolicy::with_check(PolicyExpr::False),
                 update: OperationPolicy::using_and_check(PolicyExpr::False, PolicyExpr::False),
                 delete: OperationPolicy::using(PolicyExpr::False),

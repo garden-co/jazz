@@ -103,10 +103,18 @@ impl Body {
             },
         )]);
         if self == Body::Sealed {
-            schema.insert(
-                TableName::from(MERGE_RESOLUTIONS),
-                merge_resolutions_table(),
+            // R19: a merge row reads as its target row, on its branch.
+            let mut merges = merge_resolutions_table();
+            merges.policies = jazz::tools::TablePolicies::new().with_select(
+                jazz::tools::PolicyExpr::InheritsFrom {
+                    operation: jazz::tools::Operation::Select,
+                    table_column: "tableId".to_owned(),
+                    id_column: "rowId".to_owned(),
+                    tables: vec!["docs".to_owned()],
+                    branch_column: Some("branch".to_owned()),
+                },
             );
+            schema.insert(TableName::from(MERGE_RESOLUTIONS), merges);
         }
         compile_schema(&schema)
     }
@@ -149,6 +157,11 @@ impl Transport for Pipe {
 
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
+    }
+
+    /// Both ends run this build, encrypted text merges included.
+    fn features(&self) -> jazz::wire::WireFeatures {
+        jazz::wire::current_wire_features()
     }
 }
 
@@ -321,6 +334,13 @@ impl Net {
                     outcome: Outcome::Accepted { as_written, .. },
                     ..
                 } => Some(as_written.len()),
+                // A fate that settles marks travels with them (SPEC 8 §8.3).
+                SyncMessage::MergeRows { fates, .. } => {
+                    fates.iter().find_map(|(_, outcome, _)| match outcome {
+                        Outcome::Accepted { as_written, .. } => Some(as_written.len()),
+                        _ => None,
+                    })
+                }
                 _ => None,
             })
             .collect();
@@ -720,6 +740,7 @@ impl Net {
                 );
                 stored
             }
+            CellOrigin::Unknown => unreachable!("the authority knows every origin"),
         }
     }
 
@@ -1282,7 +1303,18 @@ fn a_relay_records_no_mark() {
         ),
     )
     .unwrap();
-    assert_eq!(held.len(), 0, "the relay's store has no mark");
+    // It holds the authority's marks, received with the rows they target
+    // (SPEC 8 §8.13), and records none of its own.
+    let mut held: Vec<u64> = held
+        .iter()
+        .map(|row| match row.cell("at") {
+            Some(Value::I64(at)) => at as u64,
+            other => panic!("at: {other:?}"),
+        })
+        .collect();
+    held.sort_unstable();
+    let marks: Vec<u64> = net.marks().iter().map(|mark| mark.at).collect();
+    assert_eq!(held, marks, "the relay holds exactly the authority's marks");
 }
 
 /// A large document written twice in one commit: the mark's chain is
@@ -1510,6 +1542,63 @@ fn the_authority_s_own_copy_records_a_copy_row() {
         }
     });
     assert_eq!(copied.get(), 1);
+}
+
+/// SPEC 8 §8.4: a draft row whose body is inherited from a pending main
+/// cell ships to a draft reader with its annotation (the origin on main),
+/// its own copy row and main's mark: a relay or replica holds the evidence
+/// that the cell is marked even without the annotation.
+#[test]
+fn an_inherited_cell_ships_with_its_copy_row_and_the_base_mark() {
+    let net = Net::new(Body::Sealed, 2, "the cat sat");
+    net.write(0, on_main(), Some("the black cat sat"), None);
+    net.write(1, on_main(), Some("the cat sat down"), None);
+    net.sync(&[0]);
+    net.sync(&[1]);
+    let mark = net.marks().last().unwrap().at;
+    block_on(net.core.update(
+        "docs",
+        row(),
+        net.cells(None, Some("backend")),
+        UpdateOptions {
+            target: live_draft(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    net.sync(&[0, 1]);
+    let (head, at, _) = net.copies().pop().expect("a copy row");
+    assert_eq!(head, branch_key(&draft()));
+    let merges = net.core.stored_column_for_test(MERGE_RESOLUTIONS, "id").0;
+    let received = net.logs[0].1.borrow();
+    let carried = received.iter().any(|message| {
+        let SyncMessage::MergeRows {
+            images,
+            merges: annotations,
+            ..
+        } = message
+        else {
+            return false;
+        };
+        let roles: Vec<Option<jazz::db::SyncCell>> = images
+            .iter()
+            .filter(|image| image.table == merges)
+            .map(|image| {
+                image
+                    .cells
+                    .iter()
+                    .find(|(name, _)| name.starts_with("role"))
+                    .map(|(_, cell)| cell.clone())
+            })
+            .collect();
+        annotations.iter().any(|annotation| {
+            annotation.key == head
+                && annotation.at == at
+                && annotation.origin == CellOrigin::Pending(branch_key(&main_branch()), mark)
+        }) && roles.contains(&Some(jazz::db::SyncCell::Text(b"copy".to_vec())))
+            && roles.contains(&Some(jazz::db::SyncCell::Text(b"mark".to_vec())))
+    });
+    assert!(carried, "{received:#?}");
 }
 
 /// A copy of a cell whose origin has no mark needs nothing: no copy row.

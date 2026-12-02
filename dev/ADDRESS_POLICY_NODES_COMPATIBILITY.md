@@ -29,6 +29,13 @@ with the same bundle ID. The new variants are additive extensions of it.
   `Update` operation of this node means both clauses of the candidate's
   update policy (`USING`, and `WITH CHECK` or `USING` without one); that
   meaning is part of the variant.
+  An optional `"branch_column":…` (E2EE R19, the merge-resolutions table's
+  read rule) also requires the candidate row's branch key to equal that
+  column's value. It is left out of the JSON when unset, so every node
+  without it, and every bundle holding only such nodes, encodes byte for
+  byte as before, with the same bundle ID; a reader that predates the field
+  ignores it (serde's default), which only a build with the
+  `e2ee-text-merge` gate ever derives.
 - `{"type":"InsertedByThisTransaction"}`: no fields.
 - `{"type":"TableIdentity","table":…}` as a `PolicyValue`, written
   `table_id('T')` in `jazz.permissions.json`.
