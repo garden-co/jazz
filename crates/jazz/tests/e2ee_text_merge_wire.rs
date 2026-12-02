@@ -621,22 +621,18 @@ fn r19_reads_the_target_row_on_the_merge_row_s_branch() {
             .0,
     );
     for (byte, at) in [(0x10, 1_i64), (0x20, 2)] {
-        block_on(core.insert(
-            MERGE_RESOLUTIONS,
-            BTreeMap::from([
-                ("tableId".to_owned(), Value::Uuid(table_id)),
-                (
-                    "branch".to_owned(),
-                    Value::Bytes(branch_key_for_test(&branch(byte))),
-                ),
-                ("rowId".to_owned(), Value::Uuid(doc().0)),
-                ("columnId".to_owned(), Value::Uuid(column_id)),
-                ("at".to_owned(), Value::I64(at)),
-                ("role".to_owned(), Value::String("mark".to_owned())),
-                ("inputs".to_owned(), Value::Bytes(vec![0; 16])),
-            ]),
-            InsertOptions::default(),
-        ))
+        block_on(core.insert_core_merge_row_for_test(BTreeMap::from([
+            ("tableId".to_owned(), Value::Uuid(table_id)),
+            (
+                "branch".to_owned(),
+                Value::Bytes(branch_key_for_test(&branch(byte))),
+            ),
+            ("rowId".to_owned(), Value::Uuid(doc().0)),
+            ("columnId".to_owned(), Value::Uuid(column_id)),
+            ("at".to_owned(), Value::I64(at)),
+            ("role".to_owned(), Value::String("mark".to_owned())),
+            ("inputs".to_owned(), Value::Bytes(vec![0; 16])),
+        ])))
         .unwrap();
     }
     let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
@@ -1004,8 +1000,7 @@ fn a_merge_row_after_since_ships_its_row_on_resume() {
     let (_, received, link) = link_kept(&net.core, &reader, author(0x53), "red", (all, all));
     pump(&net);
     assert!(shipped(&received, &docs).is_empty(), "resumed, unchanged");
-    // Away while the mark is resolved (inserted here as Core would accept
-    // one, step 6's rule aside).
+    // Away while the mark is resolved (by a session, under R20).
     assert!(reader.detach_connection(&link));
     let query = net
         .core
@@ -1030,11 +1025,7 @@ fn a_merge_row_after_since_ships_its_row_on_resume() {
         "value".to_owned(),
         Value::Nullable(Some(Box::new(Value::Bytes(seal("merged"))))),
     );
-    block_on(
-        net.core
-            .insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()),
-    )
-    .unwrap();
+    insert_resolution(&net.core, cells);
     let (_, received, _link) = link_kept(&net.core, &reader, author(0x53), "red", (all, all));
     pump(&net);
     assert!(
@@ -1092,11 +1083,7 @@ fn a_later_resolution_reaches_the_row_s_live_readers() {
         "kind".to_owned(),
         Value::Nullable(Some(Box::new(Value::String("unreadable".to_owned())))),
     );
-    block_on(
-        net.core
-            .insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()),
-    )
-    .unwrap();
+    insert_resolution(&net.core, cells);
     net.sync();
     let mut rows = merge_rows(&net.peers[reader].db, ReadTier::LocalOnly);
     rows.sort();
@@ -1301,8 +1288,32 @@ fn a_relay_without_an_annotation_ships_the_cell_unknown_never_bare() {
     }
 }
 
-/// Insert a resolution of the mark at `at`, as Core accepts one (step 6's
-/// rule aside).
+/// A session of team red, which may update the doc, inserts a resolution
+/// with `cells` under R20, its `value` (if any) framed as a cell record.
+fn insert_resolution(core: &Db, mut cells: BTreeMap<String, Value>) {
+    let resolver = author(0x5e);
+    block_on(core.set_identity_claims(resolver, claims("red")));
+    if let Some(Value::Nullable(Some(value))) = cells.get_mut("value")
+        && let Value::Bytes(bytes) = value.as_mut()
+    {
+        let mut framed = b"JE2E\x01\x15jazz.e2ee.cell-record\x00\x00\x00\x01".to_vec();
+        framed.extend_from_slice(b"00000000-0000-4000-8000-000000000000");
+        framed.extend_from_slice(b"JE2E\x01\x04test\x00\x00\x00\x01");
+        framed.extend_from_slice(bytes);
+        *bytes = framed;
+    }
+    block_on(core.insert(
+        MERGE_RESOLUTIONS,
+        cells,
+        InsertOptions {
+            identity: jazz::db::WriteIdentity::Session(resolver),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+/// Insert a resolution of the mark at `at`, as a session would under R20.
 fn resolve(core: &Db, at: u64) {
     let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
     let mark = block_on(core.all(&query, ReadOpts::default()))
@@ -1327,7 +1338,7 @@ fn resolve(core: &Db, at: u64) {
         "value".to_owned(),
         Value::Nullable(Some(Box::new(Value::Bytes(seal("merged"))))),
     );
-    block_on(core.insert(MERGE_RESOLUTIONS, cells, InsertOptions::default())).unwrap();
+    insert_resolution(core, cells);
 }
 
 /// R19 as access changes: a reader that loses the doc loses its merge rows

@@ -161,6 +161,11 @@ impl Transport for Pipe {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    /// Every feature this build speaks, encrypted text merges included.
+    fn features(&self) -> jazz::wire::WireFeatures {
+        jazz::wire::current_wire_features()
+    }
 }
 
 /// Link `client` to `server`, which serves it as `author`: what the server

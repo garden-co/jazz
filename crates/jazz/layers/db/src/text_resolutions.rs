@@ -312,7 +312,7 @@ impl Store {
         stamp: &Stamp,
         seq: u64,
     ) -> Result<bool, Error> {
-        let Some(stored) = self.resolution_target(*table_id, *column_id).await? else {
+        let Some((stored, _)) = self.merge_target_cell(*table_id, *column_id).await? else {
             return Ok(false);
         };
         let Some(table) = policies.tables.values().find(|t| t.stored == stored) else {
@@ -339,26 +339,6 @@ impl Store {
             ctx.policy_clause(check, table, "a", &session)
         })
         .await
-    }
-
-    /// The stored table of the encrypted text cell `(table_id, column_id)`
-    /// names, by the owner's catalogue identities.
-    async fn resolution_target(
-        &self,
-        table_id: Uuid,
-        column_id: Uuid,
-    ) -> Result<Option<String>, Error> {
-        let owner = self.owner();
-        for table in owner.tables.values() {
-            for column in table.columns.iter().filter(|c| text_marks::sealed_text(c)) {
-                if self.cell_identities(&table.stored, &column.stored).await?
-                    == (table_id, column_id)
-                {
-                    return Ok(Some(table.stored.clone()));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// Whether `policy` holds for `row`'s live version on branch `key` as
@@ -570,18 +550,31 @@ impl Store {
         else {
             return Ok(own);
         };
-        let Some(namespace) = self.namespace().await? else {
-            return Ok(own);
-        };
-        let owner = self.owner();
-        Ok(owner
-            .tables
-            .values()
-            .find(|table| crate::names::identity(namespace, &table.stored, None) == *table_id)
+        Ok(self
+            .merge_target(*table_id)
+            .await?
             .map_or(own, |table| shard::HeldRow {
-                table: table.stored.clone(),
+                table: table.stored,
                 row: *row.as_bytes(),
             }))
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Db {
+    /// Insert `cells` into `__e2ee_merge_resolutions` as Core inserts its
+    /// own mark and copy rows, which no other writer may (R20): for tests
+    /// that need a merge row without making a merged write.
+    pub async fn insert_core_merge_row_for_test(
+        &self,
+        cells: BTreeMap<String, Value>,
+    ) -> Result<RowUuid, Error> {
+        let core = self.inner.without_overlay().core_merge_write.replace(true);
+        let inserted = self
+            .insert(MERGE_RESOLUTIONS_TABLE, cells, InsertOptions::default())
+            .await;
+        self.inner.without_overlay().core_merge_write.set(core);
+        inserted.map(|handle| handle.row)
     }
 }
 
