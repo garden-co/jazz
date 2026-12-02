@@ -909,6 +909,15 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().fail_rotation_batches = count;
     }
 
+    /// Makes the next `count` batches of a rotation's rest find, once they
+    /// have read the space, that this device can no longer serve it, as a
+    /// device no longer a member or without the current key would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn leave_rotation_batches_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().leave_rotation_batches = count;
+    }
+
     /// The rest of this device's last rotation of `space`, if any is
     /// pending: its failed attempts in a row, and how long until its next
     /// attempt may run (`None`: no wait).

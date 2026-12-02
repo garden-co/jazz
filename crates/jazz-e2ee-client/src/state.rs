@@ -869,6 +869,10 @@ pub(crate) struct MemberWatch {
     /// their read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_rotation_batches: u32,
+    /// Tests: how many of the next batches of a rotation's rest find, after
+    /// their read, that this device can no longer serve it.
+    #[cfg(any(test, feature = "testing"))]
+    pub leave_rotation_batches: u32,
     /// Tests: the full acquisitions and passes run, in order, each with
     /// its space.
     #[cfg(any(test, feature = "testing"))]

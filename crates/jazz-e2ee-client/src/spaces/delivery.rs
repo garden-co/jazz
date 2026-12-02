@@ -1489,6 +1489,10 @@ impl E2eeClient {
                     crate::StoreError::Failed("rotation batch failed for the test".into()).into(),
                 );
             }
+            if watch.leave_rotation_batches > 0 {
+                watch.leave_rotation_batches -= 1;
+                return Ok(None);
+            }
         }
         let (
             Replayed {
