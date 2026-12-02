@@ -2251,11 +2251,15 @@ heldEpochId, shownEpochId}` (`shownEpochId` null when nothing is shown at
 that depth), once per space, depth and shown version, and refuses the
 acquisition: nothing of the read is used, and the held keys and the record
 stay. A device stays on the chain it verified; only wiping its E2EE state
-(§6.4) lets it adopt another. A read at an earlier cut, a read by a
-non-member (which reads no chain rows, R13, R15) and a chain unresolved
-inside the prefix show less, not another chain: they are not forks. Other
-signing mechanisms can only leave a chain unresolved sooner, never choose
-another root or successor, so their replay is compared like any other.
+(§6.4) lets it adopt another. This holds for the recorded versions: what
+follows them is chosen by the chain rule over each read, and a device that
+has recorded no prefix of the space follows what it is shown (§8, "A
+space's chain is the one the server last showed"). A read at an earlier
+cut, a read by a non-member (which reads no chain rows, R13, R15) and a
+chain unresolved inside the prefix show less, not another chain: they are
+not forks. Other signing mechanisms can only leave a chain unresolved
+sooner, never choose another root or successor, so their replay is
+compared like any other.
 
 ### 3.4 Members and deliveries
 
@@ -4129,16 +4133,24 @@ Limits:
   that shows a prefix of it, or the same chain again, changes nothing. Only
   a read that names another root, shows versions that are not a prefix of
   the known ones (later versions, or a fork where both have a version), or
-  is newly unresolved replaces it. A server that leaves rows out of reads
-  can still withhold a later version, so that the device reports it as
-  invalid until a read shows it; can switch the device to another valid
-  root of the address, or another branch of a fork; and, where the device
-  holds keys of two roots of one address, so choose which of them it
-  writes under. Before its first read in a session, such a device reads
-  the chain before it writes (§5.2), so it never writes under a root no
-  read of the session showed. A device holding one root writes under it as
-  its last read showed. It cannot forge a chain: every root and
-  successor is signed and checked (§3.3).
+  is newly unresolved replaces it; once the device has recorded a
+  verified prefix of the space (§3.3, §6.2), only such a read that starts
+  with that prefix. A server that leaves rows out of reads can still
+  withhold a later version, so that the device reports it as invalid until
+  a read shows it, and, where the device holds keys of two roots of one
+  address, so choose which of them it writes under. Until the device
+  records a verified prefix, the server can also switch it to another
+  valid root of the address, or another branch of a fork. After that, a
+  read that names another root or another branch inside the recorded
+  versions is a fork, reported (`chain-fork`) and refused, and only wiping
+  the device's E2EE state (§6.4) adopts another chain (§3.3, "Forks"); the
+  server can still switch it to another branch after the recorded
+  versions, and change rows a resume does not read (above, "A device
+  checks only what follows the chain it verified"). Before its first read
+  in a session, such a device reads the chain before it writes (§5.2), so
+  it never writes under a root no read of the session showed. A device
+  holding one root writes under it as its last read showed. It cannot
+  forge a chain: every root and successor is signed and checked (§3.3).
 - **Any updater can add roots.** The server does not limit roots per space
   (R15). Roots after the first valid one are ignored by every client (§3.2);
   they cost storage only, and a creator whose root lost repairs its own rows.
