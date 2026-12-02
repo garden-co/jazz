@@ -6731,6 +6731,8 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   identity_mismatch: "write_rejected",
   // A skipped catalogue version, never a write's fate.
   schema_version_unsupported: "write_rejected",
+  // A text merge the server's build can't run: the write stays as it was.
+  unsupported_merge_function: "write_rejected",
   // Refused when the call is made (the key or the space's root is missing),
   // never a write's fate once it is accepted.
   "key-pending": "write_rejected",

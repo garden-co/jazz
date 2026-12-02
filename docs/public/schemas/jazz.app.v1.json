@@ -84,6 +84,11 @@
         "description": "e.g. { \"stored\": \"timestamp\", \"view\": \"string\" }"
       }
     },
+    "defaultMergeFn": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The merge-function version (MERGE_FN) a text-merging column takes when a deploy introduces it without its own `mergeFn`. Existing columns keep their version. Omitted means 1."
+    },
     "encryption": {
       "type": "object",
       "description": "App-wide end-to-end encryption settings, outside the schema hash.",

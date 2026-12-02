@@ -160,6 +160,11 @@ pub struct Codegen {
     /// hash covers them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption: Option<DeclaredEncryption>,
+    /// The file's `defaultMergeFn`: the merge-function version a text column
+    /// takes when a deploy introduces it without one (SPEC 4 §4.3). `None`
+    /// is version 1, and 1 is never stored, so it is written only when other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_merge_fn: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
