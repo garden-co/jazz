@@ -485,7 +485,8 @@ impl E2eeClient {
                             shown_epoch_id: fork.shown_epoch_id,
                         },
                     );
-                    return Err(ProtocolError::InconsistentEvidence.into());
+                    // Refuses this space only: the account stays verified.
+                    return Err(ClientError::ChainFork);
                 }
                 (ledger, named, accounts, chain)
             }

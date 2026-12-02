@@ -72,6 +72,12 @@ export class EncryptionError extends Error {
     | "secret-format-mismatch"
     /** A rotation before a write ran past the write's deadline before it was published. */
     | "rotation-timed-out"
+    /**
+     * The server showed a key history of the space that does not start with
+     * the one this device verified (reported as `chain-fork`): that space
+     * only is refused.
+     */
+    | "chain-fork"
     | (string & Record<never, never>);
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";

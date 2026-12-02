@@ -551,8 +551,6 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
         let position = root_position.borrow().unwrap();
         *earlier.borrow_mut() = Some(another_valid_root(&alice, space, Position(position.0 - 1)));
         bob.client.set_server_view_for_test(None);
-        // A refused read leaves the account to be verified again.
-        bob.activate(&server);
 
         // A later write, so a read's cut is past the last successor.
         project(&alice.db, "later");
@@ -565,10 +563,7 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
             for _ in 0..2 {
                 let refused = bob.acquire(&server, space);
                 assert!(
-                    matches!(
-                        refused,
-                        Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
-                    ),
+                    matches!(refused, Err(ClientError::ChainFork)),
                     "{case}: {refused:?}"
                 );
             }
@@ -590,8 +585,6 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
             assert_eq!(bob.held_depths(space), held, "{case}: nothing used");
             assert_eq!(bob.record().2, record, "{case}: the record is kept");
             bob.client.set_server_view_for_test(None);
-            // A refused read leaves the account to be verified again.
-            bob.activate(&server);
             assert_eq!(
                 bob.acquire(&server, space).unwrap(),
                 SpaceKeyState::Held,
@@ -630,8 +623,6 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
         );
         assert_eq!(bob.held_depths(space), held);
         bob.client.set_server_view_for_test(None);
-        // A refused read leaves the account to be verified again.
-        bob.activate(&server);
         assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
         assert_eq!(bob.held_depths(space).last(), Some(&20));
     });
@@ -1190,10 +1181,7 @@ fn a_fork_is_reported_after_the_signing_mechanisms_change() {
         wider.client.set_server_view_for_test(Some(earlier_root));
         let refused = wider.acquire(&server, space);
         assert!(
-            matches!(
-                refused,
-                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
-            ),
+            matches!(refused, Err(ClientError::ChainFork)),
             "{refused:?}"
         );
         let reported = forks(&seen.borrow());
@@ -1338,10 +1326,7 @@ fn a_provider_failure_checking_the_record_keeps_its_pin() {
         reopened.client.set_server_view_for_test(Some(earlier_root));
         let refused = reopened.acquire(&server, space);
         assert!(
-            matches!(
-                refused,
-                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
-            ),
+            matches!(refused, Err(ClientError::ChainFork)),
             "{refused:?}"
         );
         let reported = forks(&seen.borrow());
@@ -1520,10 +1505,7 @@ fn a_failed_read_after_a_record_conflict_keeps_the_pin() {
         runtime.client.set_server_view_for_test(Some(earlier_root));
         let refused = runtime.acquire(&server, space);
         assert!(
-            matches!(
-                refused,
-                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
-            ),
+            matches!(refused, Err(ClientError::ChainFork)),
             "{refused:?}"
         );
         let reported = forks(&seen.borrow());
@@ -1581,10 +1563,7 @@ fn a_read_of_every_successor_notices_an_earlier_sibling_of_a_recorded_version() 
         counts(&bob);
         let refused = bob.acquire(&server, space);
         assert!(
-            matches!(
-                refused,
-                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
-            ),
+            matches!(refused, Err(ClientError::ChainFork)),
             "{refused:?}"
         );
         let reported = forks(&seen.borrow());
@@ -1593,5 +1572,75 @@ fn a_read_of_every_successor_notices_an_earlier_sibling_of_a_recorded_version() 
             "{reported:?}"
         );
         assert_eq!(recorded_depth(&bob), 1, "the record is kept");
+    });
+}
+
+/// Contract: a fork refuses only its own space. Bob's account stays
+/// verified: after a fork in one space, he acquires another, untouched
+/// space without verifying his account again, and the forked space stays
+/// refused, reported once.
+///
+/// ```text
+/// bob verified space A; server shows A with an earlier root ──► fork, refused
+/// bob: acquire space B ──► held (no re-verification); A ──► refused again
+/// ```
+#[test]
+fn a_fork_refuses_only_its_own_space() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, forked) = shared_space(&server);
+        alice.rotate(&server, forked);
+        assert_eq!(bob.acquire(&server, forked).unwrap(), SpaceKeyState::Held);
+        let (_, _, record) = bob.record();
+        let root_at = HeldChainRecord::decode(&record).unwrap().positions[0];
+        let earlier = another_valid_root(&alice, forked, Position(root_at.0 - 1));
+        let forked_root = bob.client.with_held(|held| {
+            held.roots_of(&address(&bob.db, forked))[0]
+                .root()
+                .id
+                .clone()
+        });
+
+        let untouched = project(&alice.db, "notes");
+        pump(&server, &alice.db);
+        add_member(&server, &alice, untouched, &alice.id());
+        add_member(&server, &alice, untouched, &bob.id());
+        drive(
+            &server,
+            &[&alice.db],
+            host_write(&alice.client, &alice.db, async || {
+                alice
+                    .db
+                    .insert("notes", note(untouched, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        deliver(&server, &alice, &[&bob], untouched);
+
+        let seen = observe_reports(&bob.client);
+        let earlier_root: Rc<View> = Rc::new(move |roots, _| {
+            if roots.iter().any(|root| root.row.id == forked_root) {
+                roots.push(earlier.clone());
+            }
+        });
+        bob.client.set_server_view_for_test(Some(earlier_root));
+        let refused = bob.acquire(&server, forked);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        assert_eq!(forks(&seen.borrow()).len(), 1);
+
+        assert_eq!(
+            bob.acquire(&server, untouched).unwrap(),
+            SpaceKeyState::Held,
+            "the account stays verified"
+        );
+        let again = bob.acquire(&server, forked);
+        assert!(matches!(again, Err(ClientError::ChainFork)), "{again:?}");
+        assert_eq!(forks(&seen.borrow()).len(), 1, "reported once");
     });
 }

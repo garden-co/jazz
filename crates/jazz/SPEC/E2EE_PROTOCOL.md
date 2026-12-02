@@ -2248,10 +2248,11 @@ row or position, or, when the read shows the device's account as a member
 at a cut no earlier than the record's, no version where the record has
 one), the device emits a `chain-fork` encryption event `{space, depth,
 heldEpochId, shownEpochId}` (`shownEpochId` null when nothing is shown at
-that depth), once per space, depth and shown version, and refuses the
-acquisition: nothing of the read is used, and the held keys and the record
-stay. A device stays on the chain it verified; only wiping its E2EE state
-(§6.4) lets it adopt another. This holds for the recorded versions: what
+that depth), once per space, depth and shown version, and refuses that
+space's read: nothing of it is used, the held keys and the record stay,
+and the device's account stays verified, so its other spaces are
+unaffected. A device stays on the chain it verified; only wiping its E2EE
+state (§6.4) lets it adopt another. This holds for the recorded versions: what
 follows them is chosen by the chain rule over each read, and a device that
 has recorded no prefix of the space follows what it is shown (§8, "A
 space's chain is the one the server last showed"). A read at an earlier
@@ -3858,7 +3859,7 @@ state the device already verified.
 | Encryption failed           | `encryption-failed`                                                                                                                                                                              | Fail the write                                                                                                              | Submit plaintext                                                                               |
 | Provider failure            | The mechanism's `CryptoFailure` (distinct from `InvalidCiphertext`, `InvalidInput`, `NoKeyForMechanism` and a `false` verification), and a writer's failure to read back output it just produced | Fail the operation loudly; preserve the error                                                                               | Report it as key unavailable, corrupted ciphertext or an invalid proof; try the next candidate |
 | Unsupported capability      | `ledger-version`, `signing-mechanism`, `signing-version`, `account-key-envelope`                                                                                                                 | Leave the dependent state unresolved                                                                                        | Treat the record as invalid                                                                    |
-| Chain fork                  | `chain-fork`                                                                                                                                                                                     | Report once per space, depth and shown version; refuse; keep the held keys and the record                                   | Use the read, or adopt the shown chain without a wipe                                          |
+| Chain fork                  | `chain-fork`                                                                                                                                                                                     | Report once per space, depth and shown version; refuse that space only; keep the held keys, the record and the account      | Use the read, or adopt the shown chain without a wipe                                          |
 | Intrinsic contradiction     | `conflicting-roots`, `conflicting-device-keys`, `missing-root-key`, `missing-signer-key`                                                                                                         | Fail current replay; skip only a candidate decided at a fixed signed cutoff                                                 | Pick one of the conflicting rows                                                               |
 | Unknown publication outcome | Publication outcome `unknown`                                                                                                                                                                    | Reconcile the original operation by its record IDs                                                                          | Resubmit blindly or replay a callback or source                                                |
 | Recovery failures           | `recovery-root-mismatch`, `recovery-delivery-missing`, `recovery-delivery-unusable`                                                                                                              | Only candidate failures permit trying another delivery                                                                      | Attach private material to the error                                                           |

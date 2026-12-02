@@ -2597,6 +2597,7 @@ fn describe(error: ClientError) -> String {
         ClientError::Closed => "closed",
         ClientError::NoAccount => "no-account",
         ClientError::RotationTimedOut => "rotation-timed-out",
+        ClientError::ChainFork => "chain-fork",
         ClientError::Unsupported(_) => "unsupported",
         ClientError::Database(_) => "database",
         // The protocol's own code when it has one (`recovery-root-mismatch`,
@@ -2769,6 +2770,13 @@ mod zeroized_allocation;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork reaches the host with its own code, the report's name: a
+    /// caller tells a refused space from other protocol failures by it.
+    #[test]
+    fn a_fork_is_described_with_its_own_code() {
+        assert!(describe(ClientError::ChainFork).starts_with("chain-fork: "));
+    }
 
     /// A retry already due is never published as a deadline: the host
     /// drops a past one, and it would hide every later deadline with it.
