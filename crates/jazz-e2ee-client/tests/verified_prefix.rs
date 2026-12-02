@@ -1459,6 +1459,42 @@ fn an_acquisition_that_saves_nothing_notices_a_wipe() {
     });
 }
 
+/// Contract: an acquisition notices another runtime's wipe whatever it
+/// finds, not only when it keeps keys: a warm runtime that next acquires a
+/// space with no root fails closed and drops the device's secrets, and
+/// recreates nothing.
+///
+/// ```text
+/// bob: acquire (held) ── another runtime of bob's device: wipe
+/// bob: acquire a space with no root ──► Closed, secrets dropped
+/// ```
+#[test]
+fn an_acquisition_of_a_rootless_space_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let rootless = uuid::Uuid::new_v4();
+        assert_eq!(
+            bob.acquire(&server, rootless).unwrap(),
+            SpaceKeyState::NoRoot
+        );
+
+        let other = open_account(
+            Rc::new(bob.store.clone()),
+            bob.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        let closed = bob.acquire(&server, rootless);
+        assert!(matches!(closed, Err(ClientError::Closed)), "{closed:?}");
+        assert!(matches!(bob.client.device(), Err(ClientError::Closed)));
+        assert!(bob.store.scopes().is_empty(), "recreated");
+    });
+}
+
 /// An application whose devices sign with the flaky signer: with `fails`
 /// set, checking a held-chain record's signature is a provider failure
 /// (every other signature verifies).

@@ -1520,6 +1520,16 @@ impl E2eeClient {
     /// what is held (`HeldSpace::keep` reports the change); it still fails
     /// closed when another runtime wiped the store.
     pub async fn keep(&self, space: HeldSpace) -> Result<(), ClientError> {
+        self.keep_with(space, WipeCheck::OnKeep).await
+    }
+
+    /// [`Self::keep`], leaving the wipe check of a keep that saves nothing
+    /// to a caller that makes it for every outcome.
+    pub(crate) async fn keep_with(
+        &self,
+        space: HeldSpace,
+        wipe_check: WipeCheck,
+    ) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
         let root_id = space.root_id().to_owned();
@@ -1555,8 +1565,11 @@ impl E2eeClient {
                 .is_some_and(|state| state.stored_as_held)
         {
             // Nothing to save, but a wipe by another runtime is still
-            // noticed here, as the save would have noticed it.
-            return self.ensure_not_wiped().await;
+            // noticed, as the save would have noticed it.
+            return match wipe_check {
+                WipeCheck::OnKeep => self.ensure_not_wiped().await,
+                WipeCheck::ByCaller => Ok(()),
+            };
         }
         let mut merged = false;
         for _ in 0..SAVE_ATTEMPTS {
@@ -1633,7 +1646,7 @@ impl E2eeClient {
     /// perhaps opened a new device since. One read of the small device
     /// document; it never creates a scope. A device document this runtime
     /// cannot read is left to the next save.
-    async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
+    pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
         let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
         self.ensure_open()?;
         let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
@@ -1852,4 +1865,14 @@ impl E2eeClient {
         self.store.delete(&self.scope).await?;
         Ok(())
     }
+}
+
+/// Who checks, on a keep that saves nothing, that another runtime has not
+/// wiped the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WipeCheck {
+    /// The keep reads the device document itself.
+    OnKeep,
+    /// The caller checks once for every outcome, the keep's included.
+    ByCaller,
 }

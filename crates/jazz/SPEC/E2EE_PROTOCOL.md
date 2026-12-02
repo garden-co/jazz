@@ -3819,6 +3819,10 @@ before it, the device has nothing to compare with (§8).
   `device-no-longer-active` (§2.4, "Floors": the account's device record,
   held keys and floors) and explicit deletion. A refused or lost creation's
   key is kept (§3.2). A wiped store is never recreated by a late operation.
+  Every acquisition, whatever its outcome, reads the device document, and
+  a runtime that finds it gone or holding another device (another runtime
+  wiped the store) closes and drops its secrets, as a save into the wiped
+  store would.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local

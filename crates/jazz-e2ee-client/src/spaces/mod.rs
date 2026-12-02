@@ -33,7 +33,7 @@ use jazz_e2ee::protocol::{Position, ProtocolError};
 
 use crate::account::has_removed_devices;
 use crate::account::rows::{self, account_id_cell, uuid_cell};
-use crate::client::E2eeClient;
+use crate::client::{E2eeClient, WipeCheck};
 use crate::error::ClientError;
 use crate::hooks::code;
 use crate::state::{Missing, Report, SettleBackoff, Shared, db_address};
@@ -877,7 +877,7 @@ impl E2eeClient {
                     if read.skipped != 0 {
                         return Err(ProtocolError::InconsistentEvidence.into());
                     }
-                    let acquired = self.take_space(db, space, read).await?;
+                    let acquired = self.take_space(db, space, read, WipeCheck::OnKeep).await?;
                     let Some(chain) = acquired.chain else {
                         return Ok(false);
                     };
@@ -1141,7 +1141,28 @@ impl E2eeClient {
             .state)
     }
 
+    /// Every outcome, a failure included, first checks that another
+    /// runtime has not wiped the store since this one opened it: a wiped
+    /// store closes this runtime, as a save into it would (one read of the
+    /// device document; the keep inside does not read it again).
     pub(crate) async fn acquire_full(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+    ) -> Result<Acquired, ClientError> {
+        self.ensure_open()?;
+        let acquired = self.acquire_unchecked(db, space).await;
+        if matches!(acquired, Err(ClientError::Closed)) {
+            return acquired;
+        }
+        match self.ensure_not_wiped().await {
+            Ok(()) => acquired,
+            Err(ClientError::Closed) => Err(ClientError::Closed),
+            Err(error) => acquired.and(Err(error)),
+        }
+    }
+
+    async fn acquire_unchecked(
         &self,
         db: &Db,
         space: &SpaceAddress,
@@ -1176,7 +1197,7 @@ impl E2eeClient {
                 .map_err(|error| self.forget_account_on(error))
         })
         .await?;
-        self.take_space(db, space, read).await
+        self.take_space(db, space, read, WipeCheck::ByCaller).await
     }
 
     /// Takes what `read` shows of a space: the chain this device now knows,
@@ -1186,6 +1207,7 @@ impl E2eeClient {
         db: &Db,
         space: &SpaceAddress,
         mut read: SpaceRead,
+        wipe_check: WipeCheck,
     ) -> Result<Acquired, ClientError> {
         let (
             Replayed {
@@ -1261,7 +1283,7 @@ impl E2eeClient {
         let before = known(self);
         self.shared.keys.borrow_mut().held.observe_chain(&chain);
         if let Some(held) = held {
-            self.keep(held).await?;
+            self.keep_with(held, wipe_check).await?;
         }
         self.record_verified(&chain).await?;
         self.settle_creations(db, space, Some(&chain.root().row.id))
