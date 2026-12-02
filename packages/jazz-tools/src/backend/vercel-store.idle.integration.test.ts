@@ -68,6 +68,7 @@ async function backendOnVercel() {
     store: vercel({
       namespace: legacyNamespace,
       region: "iad1",
+      blobs: "sqlite",
       sdk: fake.sdk,
       backendCredential: core.credential,
     }),
@@ -107,6 +108,46 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     ]);
   }, 60_000);
 
+  it("wakes its stopped core for a write made with no request, and delivers it", async () => {
+    const { jazz, fake, cut } = await backendOnVercel();
+    fake.state.status = "stopped";
+    cut();
+    fake.calls.length = 0;
+    await sleep(2_000);
+    expect(asked(fake)).toEqual([]);
+
+    // A write the app doesn't wait for (say, from a timer) still has to
+    // reach the core: it wakes it.
+    jazz.db.insert(app.notes, { text: "later" });
+    const deadline = Date.now() + 30_000;
+    while (asked(fake).length < 2 && Date.now() < deadline) await sleep(200);
+    expect(asked(fake)).toEqual([
+      "resume jazz-prj-test-production",
+      expect.stringMatching(/^start /),
+    ]);
+    const delivered = await jazz.db.all(app.notes.where({ text: "later" }), { tier: "remote" });
+    expect(delivered.map((note) => note.text)).toEqual(["later"]);
+  }, 60_000);
+
+  it("keeps a live subscription on jazz.db served: it wakes the core when it stops", async () => {
+    const { jazz, fake, cut } = await backendOnVercel();
+    const seen: string[][] = [];
+    const stop = jazz.db.subscribe(app.notes, (rows) => seen.push(rows.map((note) => note.text)));
+    cleanups.push(async () => stop());
+    const until = Date.now() + 10_000;
+    while (!seen.some((texts) => texts.includes("kept")) && Date.now() < until) await sleep(100);
+
+    fake.state.status = "stopped";
+    cut();
+    fake.calls.length = 0;
+    const deadline = Date.now() + 30_000;
+    while (!asked(fake).length && Date.now() < deadline) await sleep(200);
+    expect(asked(fake)).toEqual([
+      "resume jazz-prj-test-production",
+      expect.stringMatching(/^start /),
+    ]);
+  }, 60_000);
+
   it("never recreates its core, or its Drive, after both are deleted", async () => {
     const { fake, cut } = await backendOnVercel();
 
@@ -122,5 +163,25 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     expect(asked(fake)).toEqual([]);
     expect(fake.state.exists).toBe(false);
     expect(fake.state.drive).toBe(false);
+  }, 60_000);
+
+  it("recreates a deleted core for app work that needs it, as a request would", async () => {
+    const { jazz, fake, cut } = await backendOnVercel();
+    fake.state.exists = false;
+    fake.state.status = "stopped";
+    fake.state.drive = false;
+    cut();
+    await sleep(2_000);
+    fake.calls.length = 0;
+
+    // A remote read asks for the core: it gets a fresh one, which the app
+    // asked for, rather than waiting forever.
+    const seen = await jazz.db.all(app.notes, { tier: "remote" });
+    expect(Array.isArray(seen)).toBe(true);
+    expect(asked(fake)).toEqual([
+      "drive jazz-prj-test-production-data in iad1",
+      "create jazz-prj-test-production in iad1",
+      expect.stringMatching(/^start /),
+    ]);
   }, 60_000);
 });
