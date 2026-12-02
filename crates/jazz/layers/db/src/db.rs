@@ -2270,6 +2270,7 @@ impl Db {
                 since_tick: RefCell::new(Vec::new()),
                 merge_bases: RefCell::new(HashMap::new()),
                 inherited_merge_bases: RefCell::new(HashMap::new()),
+                decision_reads: Cell::new(0),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -11602,6 +11603,9 @@ struct Store {
     /// the head's own history. A cross-key base in `_base` would make the
     /// head's history depend on the base's.
     inherited_merge_bases: RefCell<InheritedMergeBases>,
+    /// How many history versions merge decisions have read (SPEC 4 §4.3):
+    /// what their cost is measured by.
+    pub(crate) decision_reads: Cell<u64>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
