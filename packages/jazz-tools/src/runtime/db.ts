@@ -75,6 +75,7 @@ import {
   getOwnerPreparation,
   ownerPreparation,
   runAfterPreparation,
+  runInTransactionOrder,
   WritePreparation,
 } from "./write-preparation.js";
 import { nativeCoreErrorCode, unreadableTargetError } from "./native-runtime/native-error-code.js";
@@ -1980,12 +1981,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
+      const commitNow = () => ownerClient.commitTransaction(openTransactionId).txId;
+      const afterOperations = () =>
+        Promise.all([preparation.drain(), ...this.pendingReads]).then(commitNow);
       txId =
         preparation.pending || preparation.failed || this.pendingReads.size > 0
-          ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
-              () => ownerClient.commitTransaction(openTransactionId).txId,
-            )
-          : ownerClient.commitTransaction(openTransactionId).txId;
+          ? getOwnerPreparation(ownerClient)?.pending
+            ? // Its place among the runtime's writes is taken now, as its
+              // operations' are (`runInTransactionOrder`): a write made after
+              // `commit()` runs after the commit.
+              Promise.resolve(ownerPreparation(ownerClient).run(afterOperations))
+            : afterOperations()
+          : commitNow();
     }
     this.committing = true;
     const finishCommit = () => {
@@ -2134,8 +2141,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       );
     };
     return Promise.resolve(
-      preparation.run(() =>
-        runAfterPreparation(client, () => (preparation.cancelled ? undefined : stage())),
+      runInTransactionOrder(preparation, client, () =>
+        preparation.cancelled ? undefined : stage(),
       ),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
@@ -2169,11 +2176,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      runInTransactionOrder(preparation, client, () => {
+        if (!preparation.cancelled) stage();
+      });
     // Not staged yet (waiting for preparation, or for its space's key): the
     // later staging reads `id`, so it commits the row returned here.
     if (!row && !id) id = reserveRowId();
@@ -2220,11 +2225,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      runInTransactionOrder(preparation, client, () => {
+        if (!preparation.cancelled) stage();
+      });
     return value!;
   }
 
@@ -2365,20 +2368,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       stage({});
       return;
     }
-    preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
-        if (preparation.cancelled) return;
-        let record: Record<string, unknown>;
-        try {
-          record = transformInputColumns(table, data);
-        } catch (error) {
-          preparation.failure = error;
-          throw error;
-        }
-        if (preparation.failed) throw preparation.failure;
-        stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
-    );
+    runInTransactionOrder(preparation, ownerClient, () => {
+      if (preparation.cancelled) return;
+      let record: Record<string, unknown>;
+      try {
+        record = transformInputColumns(table, data);
+      } catch (error) {
+        preparation.failure = error;
+        throw error;
+      }
+      if (preparation.failed) throw preparation.failure;
+      stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
+    });
   }
 
   /**
@@ -2406,11 +2407,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      runInTransactionOrder(preparation, client, () => {
+        if (!preparation.cancelled) stage();
+      });
   }
 
   /**

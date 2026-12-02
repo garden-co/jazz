@@ -210,6 +210,41 @@ describe("thin to local-first upgrade", () => {
       await note.expectText("Bridg");
     }, 60_000);
 
+    it("a write made after an explicit transaction's commit runs after that commit", async () => {
+      const note = await thinSessionWithNote("Br");
+      note.hold();
+      const unanswered = type(note.db, note.id, "Br", "i");
+      await note.upgrade();
+      const [committed, after] = afterHandOver(note, () => {
+        const tx = note.db.beginTransaction();
+        tx.update(app.notes, note.id, { text: "A" });
+        const committed = tx.commit();
+        return [committed, note.db.update(app.notes, note.id, { text: "B" })] as const;
+      });
+      await unanswered.wait({ tier: "global" });
+      await committed.wait({ tier: "global" });
+      await after.wait({ tier: "global" });
+      await note.expectText("B");
+    }, 60_000);
+
+    it("a keystroke made after an explicit transaction's commit applies to the text it made", async () => {
+      const note = await thinSessionWithNote("Br");
+      note.hold();
+      const unanswered = type(note.db, note.id, "Br", "i");
+      await note.upgrade();
+      const [committed, after] = afterHandOver(note, () => {
+        const tx = note.db.beginTransaction();
+        tx.update(app.notes, note.id, {}, keystroke("Bri", "d"));
+        tx.update(app.notes, note.id, {}, keystroke("Brid", "g"));
+        const committed = tx.commit();
+        return [committed, type(note.db, note.id, "Bridg", "e")] as const;
+      });
+      await unanswered.wait({ tier: "global" });
+      await committed.wait({ tier: "global" });
+      await after.wait({ tier: "global" });
+      await note.expectText("Bridge");
+    }, 60_000);
+
     it("a stream starts only after the thin client's unanswered writes reached it", async () => {
       const note = await thinSessionWithNote("Br");
       note.hold();
