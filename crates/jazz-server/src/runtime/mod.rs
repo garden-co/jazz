@@ -575,6 +575,10 @@ struct SessionQueues {
     /// This tick took some of them.
     early_served: std::cell::Cell<bool>,
     slice: Rc<TickSlice>,
+    /// The optional wire features the session's link negotiated, which the
+    /// engine reads through [`Transport::features`]: none until the host
+    /// names them ([`Owner::set_session_features`]).
+    features: std::cell::Cell<jazz::wire::WireFeatures>,
 }
 
 /// How many sessions the tick in progress takes inbound messages from,
@@ -733,6 +737,7 @@ impl SessionQueues {
             early: std::cell::Cell::new(0),
             early_served: std::cell::Cell::new(false),
             slice,
+            features: std::cell::Cell::new(jazz::wire::FEATURE_NONE),
         }
     }
 
@@ -1102,6 +1107,10 @@ impl Transport for SessionTransport {
         }
         queues.budget.set(budget - 1);
         queues.take()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.0.features.get()
     }
 }
 
@@ -1626,6 +1635,20 @@ impl Owner {
             },
         );
         Ok(())
+    }
+
+    /// The wire features `session`'s link negotiated: the engine serves it
+    /// by them (an encrypted text write from a link without
+    /// `FEATURE_ENCRYPTED_TEXT_MERGE` is refused, say). Set before the
+    /// session's first message.
+    pub(super) fn set_session_features(
+        &mut self,
+        session: ServerSession,
+        features: jazz::wire::WireFeatures,
+    ) {
+        if let Some(owner_session) = self.sessions.get(&session) {
+            owner_session.queues.features.set(features);
+        }
     }
 
     /// Queue `frames`' messages for the engine. `ingress` stays held until

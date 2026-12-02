@@ -797,7 +797,7 @@ impl Store {
 
     /// The seq of a row's newest accepted version at or before `seq`: the
     /// version a chain floor names (SPEC 4 §4.3).
-    async fn version_at_or_before(
+    pub(crate) async fn version_at_or_before(
         &self,
         table: &str,
         row: RowUuid,

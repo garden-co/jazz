@@ -1496,6 +1496,7 @@ fn derived_policy_nodes_are_not_written_to_the_file() {
                 table_column: "owner".into(),
                 id_column: "owner".into(),
                 tables: vec!["shares".into()],
+                branch_column: None,
             },
             "InheritsFrom",
         ),

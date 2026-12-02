@@ -830,7 +830,14 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
 
 - R19. **Read.** A mark or resolution row is readable iff the session may
   read the target row: its table's read (`select`) policy passes for the
-  target row's image on `branch`, as a direct read of it would.
+  target row's image on `branch`, as a direct read of it would. One
+  exception, for what ships with a row (SPEC 8 §8.4): a cell's own newest
+  mark or copy row, on the key of an image the session receives, ships
+  with that image, admitted by the read that admitted the image (through a
+  branch view, the view's read). It holds only refs and a digest, of a row
+  the session already holds, and without it the replica could take the
+  value as sent as the effective one (`INV-E2EE-MERGE-7`). Resolutions,
+  other marks and every merge row asked for on its own stay under R19.
 - R20. **Insert.** A mark row only by Core, in the commit scope of the write
   it belongs to (§5.7, "Core at accept time"). A resolution row only under
   `INV-E2EE-MERGE-4`, checked by the authority in this order, refusing with
@@ -3110,6 +3117,14 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
 - `INV-E2EE-MERGE-6`: Every node that runs a merge for a column MUST run the
   column's pinned `MERGE_FN` on the reference `jazz-text` implementation,
   and MUST get the same bytes on every platform.
+- `INV-E2EE-MERGE-7`: A replica MUST NOT drop a mark or copy row while it
+  holds an image of the row it targets, and dropping the target row MUST
+  drop its mark, copy and resolution rows in the same step. Since every
+  shipped image of a marked cell carries the cell's newest mark or copy
+  row (SPEC 8 §8.4), a replica with no mark or copy row for a cell it holds
+  knows the cell is unmarked. No store from before encrypted text merges
+  holds such a row at all: those builds refuse a schema version with an
+  encrypted text column (SPEC 8 §8.1.1).
 
 **Core at accept time.** Core runs its text-merge decision for the column
 (SPEC 4 §4.3):
@@ -3148,8 +3163,20 @@ fan-out. Reads stay proportionate to what they touch:
   looks for them: it names `Effective` refs by version (Terms).
 
 Replicas receive the mark and resolution rows with the target row, and the
-derived origin as a transient annotation (SPEC 8 §8.4), so they read no
-history of their own.
+derived origin as a transient annotation carried beside the image in a
+`MergeRows` message (SPEC 8 §8.4, §8.4.1), so they read no history of their
+own. Only the authority derives origins; a relay passes on the annotations
+it received, and ships a cell it has none for as `Unknown` (SPEC 8 §8.13),
+which a reader treats as a missing input (`merge-pending`) until the row
+arrives annotated.
+
+Known limit (plan step 9): an inherited cell's origin is on the base
+branch, and R19 checks the base row on the base branch's key. A reader who
+may read the head row through a branch view but not the base row itself
+receives the origin without its mark or inputs, so the cell stays
+`merge-pending` where a plaintext app shows the merge. Step 9 makes R19 for
+a head cell's inherited origin check the head row through the view (SPEC
+11, the read policy over the effective branch view).
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
 order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and

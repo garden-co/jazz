@@ -1273,7 +1273,7 @@ impl ServerRuntimeHandle {
         claims: BTreeMap<String, Value>,
         bundle: Option<jazz::catalogue::BundleId>,
         trust: CommitUnitTrust,
-        _negotiated_features: jazz::wire::WireFeatures,
+        negotiated_features: jazz::wire::WireFeatures,
         _session_context: Option<ConnectionSessionContext>,
         link_admission: ServerLinkAdmission,
     ) -> Result<ServerSession, SessionOpenError> {
@@ -1299,7 +1299,9 @@ impl ServerRuntimeHandle {
         let opened = self
             .run(move |owner| {
                 Ok(owner.paced(paced).and_then(|()| {
-                    owner.open_session(session, served_as, claims, bundle, output, egress)
+                    owner.open_session(session, served_as, claims, bundle, output, egress)?;
+                    owner.set_session_features(session, negotiated_features);
+                    Ok(())
                 }))
             })
             .await;

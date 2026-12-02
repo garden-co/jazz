@@ -77,6 +77,9 @@ mod e2ee_system_tables;
 mod e2ee_text_merge_marks;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_wire.rs"]
+mod e2ee_text_merge_wire;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
