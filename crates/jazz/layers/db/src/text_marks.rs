@@ -76,7 +76,7 @@ pub struct DecisionRecord {
 /// Where a cell of an image gets its value (E2EE §5.7, "Origin"), as far as
 /// marks go: the cell's newest mark at or before the image, unless a later
 /// version wrote the column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CellOrigin {
     /// No mark or copy at or before the image: the stored value is the
     /// effective one. Almost every cell.
@@ -89,6 +89,12 @@ pub enum CellOrigin {
     Pending(Vec<u8>, u64),
     /// The mark at (branch key, seq), resolved.
     Resolved(Vec<u8>, u64),
+    /// On the wire only: a relay cannot tell where the cell gets its value
+    /// (it holds no annotation for it: dropped from its cache, or from
+    /// before a restart) and asked its upstream for the row again (SPEC 8
+    /// §8.13). A reader treats it as a missing merge input: the row is
+    /// `merge-pending` until it arrives annotated (E2EE §5.7).
+    Unknown,
 }
 
 impl CellOrigin {
@@ -96,6 +102,49 @@ impl CellOrigin {
     /// cell into a branch then needs a copy row to find it.
     fn marked(&self) -> bool {
         matches!(self, CellOrigin::Pending(..) | CellOrigin::Resolved(..))
+    }
+}
+
+/// How many cell origins a store keeps in memory ([`OriginCache`]).
+pub(crate) const ORIGIN_CACHE_ENTRIES: usize = 262_144;
+
+/// Cell origins by (cell, image seq), at most [`ORIGIN_CACHE_ENTRIES`] of
+/// them: the oldest entry goes first. An origin for an image never
+/// changes (a pending one only gains a resolution, which is looked up
+/// apart), so a dropped entry costs only finding it again: on the
+/// authority, the mark lookup and the walk after it; on a relay, asking
+/// its upstream for the row again.
+#[derive(Default)]
+pub(crate) struct OriginCache {
+    map: HashMap<(CellKey, u64), CellOrigin>,
+    order: std::collections::VecDeque<(CellKey, u64)>,
+}
+
+impl OriginCache {
+    pub(crate) fn get(&self, key: &(CellKey, u64)) -> Option<&CellOrigin> {
+        self.map.get(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: (CellKey, u64), origin: CellOrigin) {
+        if self.map.insert(key.clone(), origin).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > ORIGIN_CACHE_ENTRIES {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Store `origin` unless the cache already holds one for `key`.
+    pub(crate) fn insert_absent(&mut self, key: (CellKey, u64), origin: CellOrigin) {
+        if !self.map.contains_key(&key) {
+            self.insert(key, origin);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -188,6 +237,36 @@ pub fn inputs_digest(
 }
 
 impl Store {
+    /// The encrypted text column (`table.column`, by stored names) the
+    /// first of `ops` to author one writes, if any: such a commit needs a
+    /// link that negotiated `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
+    pub(crate) fn authored_sealed_text(&self, ops: &[super::sync::WireOp]) -> Option<String> {
+        use super::sync::WireWrite;
+        if !cfg!(feature = "e2ee-text-merge") {
+            return None;
+        }
+        let view = self.stored_view();
+        ops.iter().find_map(|op| {
+            let table = view.table(op.table()).ok()?;
+            let written: Vec<&String> = match &op.write {
+                WireWrite::Insert { cells, .. }
+                | WireWrite::Update { cells, .. }
+                | WireWrite::Restore {
+                    cells: Some(cells), ..
+                } => cells.keys().collect(),
+                WireWrite::Upsert { cells, created, .. } => {
+                    cells.keys().chain(created.keys()).collect()
+                }
+                _ => Vec::new(),
+            };
+            written
+                .into_iter()
+                .chain(op.deltas.iter().map(|delta| &delta.column))
+                .find(|name| table.column(name).is_some_and(sealed_text))
+                .map(|name| format!("{}.{name}", table.name))
+        })
+    }
+
     /// The base a text write landing at `seq` over branch `held`'s image
     /// merges over, as a ref (SPEC 4 §4.3): `None` takes the fast path.
     /// Metadata only; the same for a plaintext and an encrypted column.
@@ -445,7 +524,7 @@ impl Store {
     }
 
     /// The merge table, as the owner's schema declares it.
-    fn merge_table(&self) -> Result<Table, Error> {
+    pub(crate) fn merge_table(&self) -> Result<Table, Error> {
         self.owner()
             .table(MERGE_RESOLUTIONS_TABLE)
             .cloned()
@@ -459,7 +538,11 @@ impl Store {
 
     /// The catalogue identities of a stored table and column (E2EE §1.3,
     /// `tableId` and `columnId`).
-    async fn cell_identities(&self, stored: &str, column: &str) -> Result<(Uuid, Uuid), Error> {
+    pub(crate) async fn cell_identities(
+        &self,
+        stored: &str,
+        column: &str,
+    ) -> Result<(Uuid, Uuid), Error> {
         let namespace = self.namespace().await?.ok_or_else(|| {
             Error::new(
                 ErrorCode::NotObserved,
@@ -470,6 +553,24 @@ impl Store {
             crate::names::identity(namespace, stored, None),
             crate::names::identity(namespace, stored, Some(column)),
         ))
+    }
+
+    /// The table a merge row's `tableId` names (E2EE §1.3): the table with
+    /// encrypted text columns whose catalogue identity it is. `None` for any
+    /// other identity, or before this store knows its namespace.
+    pub(crate) async fn merge_target(&self, table_id: Uuid) -> Result<Option<Table>, Error> {
+        let Some(namespace) = self.namespace().await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .stored_view()
+            .tables
+            .values()
+            .find(|table| {
+                table.columns.iter().any(sealed_text)
+                    && crate::names::identity(namespace, &table.stored, None) == table_id
+            })
+            .cloned())
     }
 
     /// A Core row's id: a name-based UUID of its key and role, so each is
@@ -688,7 +789,12 @@ impl Store {
         );
         if own {
             // Boxed: a copy row is itself a write applied within this one.
-            return Box::pin(self.insert_copies(copy, seq, None)).await;
+            // Its origins are not cached: the commit may yet be undone and
+            // its seq reused.
+            let cached = self.origins_uncached.replace(true);
+            let inserted = Box::pin(self.insert_copies(copy, seq, None)).await;
+            self.origins_uncached.set(cached);
+            return inserted;
         }
         self.copies.borrow_mut().push(copy);
         Ok(())
@@ -707,8 +813,7 @@ impl Store {
     /// the base branch (E2EE §5.7, "Inherited cells"); following it there
     /// is step 5's, with the base version the copy was made from. Until
     /// then such a cell reads as its head's (`Unmarked` when the head has
-    /// no mark of its own). The cache is unbounded: only tests ask yet.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Step 5 serves it.
+    /// no mark of its own). The cache is bounded ([`OriginCache`]).
     pub(crate) async fn cell_origin(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
@@ -725,9 +830,12 @@ impl Store {
         let origin = self.find_origin((stored, row, key), column, image).await?;
         // A pending mark's resolution may arrive later; every other answer
         // is final for its image.
-        // Not during an admission, which may yet be undone and its seq
-        // reused.
-        if !matches!(origin, CellOrigin::Pending(..)) && !self.merging.get() {
+        // Not during an admission, or the authority's own commit, which may
+        // yet be undone and its seq reused.
+        if !matches!(origin, CellOrigin::Pending(..))
+            && !self.merging.get()
+            && !self.origins_uncached.get()
+        {
             self.origins.borrow_mut().insert(cached, origin.clone());
         }
         Ok(origin)
@@ -954,5 +1062,32 @@ mod tests {
         ] {
             assert_eq!(decode_chain(bad), None, "{bad:?}");
         }
+    }
+
+    /// The origin cache keeps at most [`ORIGIN_CACHE_ENTRIES`] answers,
+    /// dropping the oldest first; an answer stored again keeps its place.
+    #[test]
+    fn the_origin_cache_is_bounded_oldest_first() {
+        let key = |n: usize| {
+            (
+                (
+                    "t".to_owned(),
+                    RowUuid(Uuid::nil()),
+                    Vec::new(),
+                    "c".to_owned(),
+                ),
+                n as u64,
+            )
+        };
+        let mut cache = OriginCache::default();
+        for n in 0..ORIGIN_CACHE_ENTRIES + 10 {
+            cache.insert(key(n), CellOrigin::Unmarked);
+            // Stored again: no second place in the order.
+            cache.insert(key(n), CellOrigin::Unmarked);
+        }
+        assert_eq!(cache.len(), ORIGIN_CACHE_ENTRIES);
+        assert!(cache.get(&key(9)).is_none(), "the oldest went first");
+        assert!(cache.get(&key(10)).is_some());
+        assert!(cache.get(&key(ORIGIN_CACHE_ENTRIES + 9)).is_some());
     }
 }

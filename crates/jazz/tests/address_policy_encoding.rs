@@ -35,6 +35,7 @@ fn the_canonical_bundle_form_of_each_address_node_is_pinned() {
                 table_column: "scopeId".into(),
                 id_column: "identifier".into(),
                 tables: vec!["projects".into()],
+                branch_column: None,
             },
             r#"{"id_column":"identifier","operation":"Select","table_column":"scopeId","tables":["projects"],"type":"InheritsFrom"}"#,
             116,
