@@ -8,6 +8,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { HANDOVER_AGENT } from "./vercel-handover-agent.js";
 
@@ -142,7 +144,11 @@ function startNode(script: string, args: string[], env: Record<string, string> =
 }
 
 /** Everything a store holds, as a digest of its rows in order. */
-function contentDigest(file: string): { digest: string; rows: number; log: number } {
+function contentDigest(file: string): {
+  digest: string;
+  rows: number;
+  log: number;
+} {
   const db = new DatabaseSync(file, { readOnly: true });
   const hash = createHash("sha256");
   let rows = 0;
@@ -167,7 +173,9 @@ function contentDigest(file: string): { digest: string; rows: number; log: numbe
       log++;
     }
   }
-  const check = db.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
+  const check = db.prepare("PRAGMA integrity_check").get() as {
+    integrity_check: string;
+  };
   db.close();
   expect(check.integrity_check).toBe("ok");
   return { digest: hash.digest("hex"), rows, log };
@@ -403,7 +411,12 @@ describe("vercel() handover agent", () => {
       body: JSON.stringify({
         mainBytes: 0,
         files: [],
-        wal: { generation: "0011223344556677", bytes: 4_128, frames: 1, checksum: [1, 2] },
+        wal: {
+          generation: "0011223344556677",
+          bytes: 4_128,
+          frames: 1,
+          checksum: [1, 2],
+        },
       }),
     });
     expect(finish.status).toBe(409);
@@ -459,6 +472,50 @@ describe("vercel() handover agent", () => {
     const [busy] = Object.values(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as object);
     db.close();
     expect(busy).toBe(0);
+  }, 30_000);
+
+  it("says what answered when the successor refuses WAL bytes: its HTTP status and body", async () => {
+    const source = sourceDataDir(10);
+    // A core with commits in its WAL (left open, so they stay there).
+    const core = new DatabaseSync(join(source, "store", "jazz.sqlite"));
+    core.exec("PRAGMA wal_autocheckpoint=0");
+    core.exec("INSERT INTO rows(k, v) VALUES (randomblob(16), randomblob(100))");
+    // A successor that stopped: what answers in its place is Vercel's proxy,
+    // with a page that isn't JSON.
+    const gone = createServer((request, response) => {
+      request.resume();
+      request.on("end", () => {
+        if (request.url?.startsWith("/handover/wal")) {
+          response.statusCode = 410;
+          response.end("<html>SANDBOX_STOPPED</html>");
+        } else {
+          response.setHeader("content-type", "application/json");
+          response.end("{}");
+        }
+      });
+    });
+    await new Promise<void>((r) => gone.listen(0, "127.0.0.1", r));
+    try {
+      const status = join(source, "status.json");
+      const sender = startNode(HANDOVER_AGENT, [
+        "send",
+        source,
+        `http://127.0.0.1:${(gone.address() as AddressInfo).port}`,
+        status,
+        join(source, "finalize"),
+      ]);
+      expect(await sender.exited).toBe(2);
+      const { state, error } = readJson(status) as {
+        state: string;
+        error: string;
+      };
+      expect(state).toBe("failed");
+      expect(error).toMatch(/^the successor refused WAL bytes at 0: HTTP 410 /);
+      expect(error).toContain("SANDBOX_STOPPED");
+    } finally {
+      core.close();
+      await new Promise((r) => gone.close(r));
+    }
   }, 30_000);
 
   it("refuses to hand over a store holding files it doesn't copy", async () => {

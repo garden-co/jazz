@@ -354,15 +354,23 @@ For a store that needs more, run the core on your own server with
 
 Vercel ends a Sandbox session after 24 hours (Pro). A core that is busy all day would then restart
 cold, and a store of several GB reads slowly from its Drive until it is warm again. So once a busy
-core's session is `rotateAfterMs` old (20 hours by default; `0` turns it off), the backend hands the
-core over to a fresh Sandbox: the new Sandbox copies the store from the running core while it keeps
+core's session is `rotateAfterMs` old (20 hours by default; `0` turns it off), the core is handed
+over to a fresh Sandbox: the new Sandbox copies the store from the running core while it keeps
 serving, the running core stops, the new one takes over with the copy, warm, and clients reconnect
 to it. Writes pause for a few seconds during the switch (2.5–4 s in our tests, up to about 7 s for an older deployment following it); nothing that was acknowledged is lost. If
 anything goes wrong before the switch, the old core starts again and the new Sandbox is deleted.
 
+The handover runs inside the core's own Sandbox, not in your functions: the first request that finds
+the session due starts it there, with that request's Vercel OIDC token, and from then on it needs no
+function at all. A failed attempt is retried, a little later each time, until shortly before the
+session limit; if none succeeds, the core restarts cold at the limit, as it would without handovers.
+A core that gets no requests gets no token and doesn't hand over: it stops when idle and starts fresh
+on its next request anyway. The Sandbox logs each step to `/data/handover.log`.
+
 The new Sandbox is named after the first, `jazz-<project>-<namespace>-g1`, then `-g2`, and so on,
 each with a Drive of its own. The first Sandbox stays and points to the one that serves the core now
-(its `jazz-live` tag); later ones are deleted once they've handed over.
+(its `jazz-live` tag); later ones are deleted once they've handed over, and their Drives at the next
+handover.
 
 Deployments of earlier `jazz-tools` versions, such as one you roll back to, only know the first
 Sandbox. It forwards them: its newest core, installed by the handover, starts there as a forwarder
