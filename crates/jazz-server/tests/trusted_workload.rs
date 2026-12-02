@@ -67,7 +67,7 @@ async fn admits_only_the_trusted_workload() {
         .start()
         .await
         .expect("server starts");
-    let http = reqwest::Client::new();
+    let http = jazz_server::http_client();
     let app = format!("{}/apps/{}", server.base_url(), server.app_id());
     let good = token(&issuer, SUBJECT);
     let other = token(&issuer, "owner:garden-co:project:app:environment:preview");
@@ -256,7 +256,7 @@ async fn hands_the_workload_one_backend_signing_key_that_outlives_the_core() {
             .with_data_dir(directory.path())
             .start()
     };
-    let http = reqwest::Client::new();
+    let http = jazz_server::http_client();
     let good = token(&issuer, SUBJECT);
     let server = start().await.expect("server starts");
 

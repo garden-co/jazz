@@ -159,6 +159,18 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// A member of `space` the runtime skipped when delivering the space's
+    /// key, for `reason`: its sealing key can never be sealed to (protocol
+    /// §2.12), or its account history needs a capability this client lacks
+    /// or contradicts itself (§3.4, "A member this client cannot
+    /// evaluate"). The others are served; the member gets the key from a
+    /// later delivery once that changes, or from a holder that can read it.
+    /// Once per space, account and reason.
+    UndeliverableMember {
+        space: DbSpaceAddress,
+        account: String,
+        reason: String,
+    },
     /// A rotation the runtime tried before a write to `space`, which failed
     /// or was refused, with its reason. The write is sealed under the
     /// space's current version all the same (protocol §3.5), which a
@@ -605,6 +617,15 @@ pub(crate) struct WatchedMembers {
 pub(crate) struct WatchedRows<K> {
     pub stream: jazz::db::SubscriptionStream,
     pub rows: BTreeMap<RowUuid, (K, jazz::db::Pos)>,
+    /// The next delta is the stream's opening, kept as the rows already
+    /// seen rather than reported as changes.
+    baseline: bool,
+    /// Keep the rows of a baseline opening for [`Self::opening`].
+    keep_opening: bool,
+    /// The rows of the baseline opening, kept until forgotten.
+    opening: Option<Vec<jazz::db::CurrentRow>>,
+    /// The stream ended (rejected or closed).
+    ended: bool,
 }
 
 impl<K: Ord + Clone> WatchedRows<K> {
@@ -612,7 +633,48 @@ impl<K: Ord + Clone> WatchedRows<K> {
         Self {
             stream,
             rows: BTreeMap::new(),
+            baseline: false,
+            keep_opening: false,
+            opening: None,
+            ended: false,
         }
+    }
+
+    /// A stream whose opening is a baseline: the rows it opens with are
+    /// not changes, only what later deltas add, update or remove is.
+    pub fn from_baseline(stream: jazz::db::SubscriptionStream) -> Self {
+        Self {
+            baseline: true,
+            ..Self::new(stream)
+        }
+    }
+
+    /// A baseline stream whose opening's rows are kept: what the opening
+    /// holds is not a change, but may still need work the caller does
+    /// once (see [`Self::opening`]).
+    pub fn from_baseline_keeping_opening(stream: jazz::db::SubscriptionStream) -> Self {
+        Self {
+            keep_opening: true,
+            ..Self::from_baseline(stream)
+        }
+    }
+
+    /// The rows the baseline opening held, once [`Self::changes`] read it
+    /// (none when the opening was not a baseline, so its rows were
+    /// changes, or the stream ended without one); `None` while the opening
+    /// has not been read yet. A browser tab's opening comes from its
+    /// worker some turns after the stream opens.
+    pub fn opening(&self) -> Option<&[jazz::db::CurrentRow]> {
+        if self.baseline && !self.ended {
+            return None;
+        }
+        Some(self.opening.as_deref().unwrap_or_default())
+    }
+
+    /// Drops the kept opening: the caller did its work.
+    pub fn forget_opening(&mut self) {
+        self.keep_opening = false;
+        self.opening = None;
     }
 
     /// The changed owners, and whether this stream must be opened again.
@@ -630,8 +692,28 @@ impl<K: Ord + Clone> WatchedRows<K> {
                     updated,
                     removed,
                     reset,
+                    coalesced,
                     ..
                 } => {
+                    // A coalesced opening also stands for the deltas that
+                    // followed it, which the reader fell too far behind to
+                    // be told one by one: not a baseline, so its rows are
+                    // changes, as every row was before baselines.
+                    if std::mem::take(&mut self.baseline) && !coalesced {
+                        let opened: Vec<_> = added
+                            .into_iter()
+                            .chain(updated)
+                            .map(|row| row.row)
+                            .collect();
+                        self.rows = opened
+                            .iter()
+                            .filter_map(|row| Some((row.row_uuid(), (owner(row)?, row.seq()))))
+                            .collect();
+                        if self.keep_opening {
+                            self.opening = Some(opened);
+                        }
+                        continue;
+                    }
                     let mut previous = if reset {
                         std::mem::take(&mut self.rows)
                     } else {
@@ -659,6 +741,7 @@ impl<K: Ord + Clone> WatchedRows<K> {
                 }
                 SubscriptionEvent::Rejected { .. } | SubscriptionEvent::Closed => {
                     closed = true;
+                    self.ended = true;
                 }
             }
         }
@@ -705,15 +788,108 @@ pub(crate) struct MemberWatch {
     /// Rotations this device made with deliveries still to send, including
     /// in unwatched spaces (protocol §3.5).
     pub pending_deliveries: BTreeMap<SpaceAddress, PendingRotation>,
+    /// Spaces whose members this client changed, kept until a pass over
+    /// the space succeeds with its root accepted (protocol §3.4): a pass
+    /// that ran before the authority accepted the root, or that failed, is
+    /// tried again after [`crate::spaces::retry_delay`]; one that wrote its
+    /// most batches with members left is tried again at once.
+    pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
+    /// The last [`PendingPass::queued`] given out.
+    pub member_pass_seq: u64,
+    /// Spaces whose members a failed attempt left unserved, for the
+    /// runtime's background pass, which retries each with a back-off and
+    /// never gives up (protocol §3.4): the rest of a rotation of this
+    /// device that gave up, a pass a sync ran that failed, a failed pass
+    /// after a member removal this client wrote, and the passes over a
+    /// space whose members this client changed that gave up. The runtime
+    /// takes them at each turn.
+    pub background_requests: BTreeSet<SpaceAddress>,
+    /// Spaces whose last pass outside the watch (a reconnect pass, a
+    /// background step or a pass the app called), or watch-driven pass over
+    /// a space whose members this client did not change, wrote its most
+    /// batches with members left, with how many it found lacking when it
+    /// began. The
+    /// runtime keeps each in its background pass, due again at once while
+    /// each such pass finds fewer lacking than the one before (protocol
+    /// §3.4). Taken by the runtime.
+    pub capped_passes: BTreeMap<SpaceAddress, usize>,
     /// Spaces told `delivery-failed` in the current round: one sync and the
     /// startup or reconnect sweep that follows it.
     pub delivery_failures_told: BTreeSet<SpaceAddress>,
+    /// While the session's background pass runs, over several turns of the
+    /// loop, the round lasts until it ends: a space is told once.
+    pub failure_round_held: bool,
     /// Tests: the next sync fails before it serves anything.
     #[cfg(any(test, feature = "testing"))]
     pub fail_next_sync: bool,
+    /// Tests: how many of the next openings of the key watch fail.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_watch_opens: u32,
+    /// Tests: how many of the next listings of the background pass's
+    /// spaces fail.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_background_lists: u32,
+    /// Tests: the background pass's steps wait forever.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_background: bool,
+    /// Tests: the background pass's step of this space waits forever.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_background_space: Option<SpaceAddress>,
+    /// Tests: how many of the next delivery passes fail before they read.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_passes: u32,
+    /// Tests: a delivery pass waits after its last read, before it settles
+    /// the queue, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_passes_after_read: bool,
+    /// Tests: a pass is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub pass_held: bool,
+    /// Tests: the held clock moves on by this right after the next failed
+    /// pass over a space whose members this client changed, or failed
+    /// attempt at the rest of a rotation, as when the rest of its turn
+    /// outlasts the retry's wait.
+    #[cfg(any(test, feature = "testing"))]
+    pub outlast_retry_wait: Option<std::time::Duration>,
+    /// Tests: the most batches one delivery pass writes, and the most
+    /// deliveries in each, in place of the release's bounds.
+    #[cfg(any(test, feature = "testing"))]
+    pub pass_limits: Option<(usize, usize)>,
+    /// Tests: how many of the next completions of another device's removal
+    /// request are refused before they read, and how many were attempted.
+    #[cfg(any(test, feature = "testing"))]
+    pub refuse_removal_completions: (u32, u32),
+    /// Tests: the devices whose removal requests completions were
+    /// attempted for, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub removal_completion_devices: Vec<String>,
+    /// Tests: a call completing removal requests fails its next account
+    /// read, once, when it has this many outcomes.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_removal_read_after: Option<usize>,
+    /// Tests: the bound of the member-change queue, in place of
+    /// [`MAX_REPORTS`].
+    #[cfg(any(test, feature = "testing"))]
+    pub member_queue_bound: Option<usize>,
+    /// Tests: the most recipients a rotation's own batch delivers to; the
+    /// others are left to its rest, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_first_batch: Option<usize>,
+    /// Tests: the next rotation is past its deadline once it has staged
+    /// its rows, before it publishes them.
+    #[cfg(any(test, feature = "testing"))]
+    pub expire_next_rotation: bool,
+    /// Tests: a pass's deliveries are dropped instead of published, as a
+    /// server that hides them would make them look.
+    #[cfg(any(test, feature = "testing"))]
+    pub hide_pass_writes: bool,
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: the full acquisitions and passes run, in order, each with
+    /// its space.
+    #[cfg(any(test, feature = "testing"))]
+    pub work: Vec<(&'static str, SpaceAddress)>,
     pub by_account: BTreeMap<(&'static str, String), BTreeSet<SpaceAddress>>,
 }
 
@@ -728,6 +904,26 @@ pub(crate) struct PendingRotation {
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+}
+
+/// A space whose members this client changed, waiting for a pass over it
+/// that succeeds with its root accepted (protocol §3.4).
+#[derive(Debug, Default)]
+pub(crate) struct PendingPass {
+    /// When the change was queued, in the order of
+    /// [`MemberWatch::member_pass_seq`]: only a pass that began after it
+    /// can serve it.
+    pub queued: u64,
+    /// Failed or premature passes in a row, offline attempts not counted.
+    pub failures: u32,
+    /// No attempt before this, after a failed or premature pass.
+    pub retry_at: Option<web_time::Instant>,
+    /// The last pass served part of the space: the runtime owes it a turn
+    /// now. Taken by the runtime at the end of the turn that asks for it.
+    pub wake: bool,
+    /// How many members the last pass that served part of the space found
+    /// lacking when it began: the next must find fewer to go on at once.
+    pub lacking: Option<usize>,
 }
 
 impl MemberWatch {
@@ -782,6 +978,9 @@ pub(crate) struct Shared {
     /// Reports waiting for the runtime to deliver them to listeners: a
     /// hook never calls out while the database is busy.
     pub(crate) outbox: RefCell<VecDeque<Report>>,
+    /// The missing keys (table, space, version) the outbox holds a report
+    /// of: one report each, however many rows or evictions name it.
+    pub(crate) queued_missing: RefCell<BTreeSet<(String, SpaceAddress, String)>>,
     /// Test observation: every report a hook made since the test last
     /// took them, before delivery and de-duplication.
     #[cfg(any(test, feature = "testing"))]
@@ -853,6 +1052,7 @@ impl Shared {
             .into(),
             random: RefCell::new(random),
             outbox: Default::default(),
+            queued_missing: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             taken: Default::default(),
             published: Default::default(),
@@ -869,6 +1069,16 @@ impl Shared {
             member_watch: Default::default(),
             written: Default::default(),
         }
+    }
+
+    /// The most entries the member-change queue keeps: [`MAX_REPORTS`], or
+    /// fewer in a test. The queue of member removals has no bound.
+    pub(crate) fn member_queue_bound(&self) -> usize {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(bound) = self.member_watch.borrow().member_queue_bound {
+            return bound;
+        }
+        MAX_REPORTS
     }
 
     pub(crate) fn recent_writes(&self) -> BTreeSet<SpaceAddress> {
@@ -951,9 +1161,11 @@ impl Shared {
 /// entry of a space that is not backed off: a backed-off space's entries
 /// are the rows its reads are unresolved for (re-queued ahead of newer
 /// ones), so they go last. When every entry is backed off, `missing` itself
-/// is dropped, never silently: the report a row left out for want of a key
-/// gets is returned for it (a later read queues it again). That covers an
-/// entry the settle loop re-queues, which no read reports again.
+/// is dropped. A dropped entry is never dropped silently: it will not be
+/// fetched, and a read reports a missing key only once its fetch settles,
+/// so the report a row left out for want of a key gets is returned for it
+/// (a later read queues it again). That covers an entry the settle loop
+/// re-queues, which no read reports again.
 #[must_use]
 fn enqueue_missing(
     queue: &mut VecDeque<Missing>,
@@ -970,7 +1182,13 @@ fn enqueue_missing(
             .position(|entry| !backoff.contains_key(&entry.space))
         {
             Some(oldest) => {
-                queue.remove(oldest);
+                let evicted = queue.remove(oldest).expect("a queued entry");
+                queue.push_back(missing);
+                return Some(Report::MissingKey {
+                    table: evicted.table,
+                    space: db_address(&evicted.space),
+                    epoch_id: evicted.epoch_id,
+                });
             }
             None => {
                 return Some(Report::MissingKey {
@@ -1003,8 +1221,25 @@ impl Shared {
     pub(crate) fn report(&self, report: Report) {
         #[cfg(any(test, feature = "testing"))]
         push_bounded(&mut self.taken.borrow_mut(), report.clone(), MAX_REPORTS);
+        let mut queued = self.queued_missing.borrow_mut();
+        if let Report::MissingKey {
+            table,
+            space,
+            epoch_id,
+        } = &report
+            && !queued.insert((table.clone(), unchecked_address(space), epoch_id.clone()))
+        {
+            return;
+        }
         let mut outbox = self.outbox.borrow_mut();
-        push_bounded(&mut outbox, report, MAX_REPORTS);
+        if let Some(Report::MissingKey {
+            table,
+            space,
+            epoch_id,
+        }) = push_bounded(&mut outbox, report, MAX_REPORTS)
+        {
+            queued.remove(&(table, unchecked_address(&space), epoch_id));
+        }
     }
 
     /// Notes that `column` of the row opened under a refused creation's key
@@ -1051,6 +1286,7 @@ impl Shared {
     /// listeners, each distinct report once, and `extra` too.
     pub(crate) fn flush(&self, extra: Vec<Report>) {
         let mut outbox = std::mem::take(&mut *self.outbox.borrow_mut());
+        self.queued_missing.borrow_mut().clear();
         outbox.extend(extra);
         let mut deliver = Vec::new();
         let listeners = {
@@ -1107,6 +1343,7 @@ impl Shared {
     pub(crate) fn reset_reports(&self) {
         let withdrawn = self.published.borrow_mut().reset();
         *self.outbox.borrow_mut() = withdrawn.into();
+        self.queued_missing.borrow_mut().clear();
     }
 
     /// Withdraws the reports of `space` with one of `codes`.
@@ -1325,13 +1562,37 @@ mod missing_queue_tests {
         let backoff = BTreeMap::from([backed_off("held")]);
         let mut queue = VecDeque::new();
         for (space, n) in [("held", 1), ("other", 2), ("other", 3), ("other", 4)] {
-            assert_eq!(
-                enqueue_missing(&mut queue, &backoff, entry(space, n), 3),
-                None
-            );
+            // The fourth evicts the second, which is reported (see
+            // `an_evicted_entry_is_reported`).
+            let _ = enqueue_missing(&mut queue, &backoff, entry(space, n), 3);
         }
         let ids: Vec<u8> = queue.iter().map(|e| e.id.as_bytes()[0]).collect();
         assert_eq!(ids, [1, 3, 4]);
+    }
+
+    /// An entry a full queue evicts is never dropped silently: it will not
+    /// be fetched, and its read reports a missing key only once a fetch
+    /// settles, so the report it would get is returned for it. A unit test:
+    /// filling the queue through reads takes 10,000 rows.
+    #[test]
+    fn an_evicted_entry_is_reported() {
+        let backoff = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        for n in 1..=3 {
+            assert_eq!(
+                enqueue_missing(&mut queue, &backoff, entry("first", n), 3),
+                None
+            );
+        }
+        let evicted = entry("first", 1);
+        assert_eq!(
+            enqueue_missing(&mut queue, &backoff, entry("second", 4), 3),
+            Some(Report::MissingKey {
+                table: evicted.table.clone(),
+                space: db_address(&evicted.space),
+                epoch_id: evicted.epoch_id,
+            })
+        );
     }
 
     /// When every queued entry is backed off, the newcomer is dropped.

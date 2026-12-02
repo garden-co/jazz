@@ -20,6 +20,9 @@
 //!   delivering input, and after taking output that brought a session back
 //!   under its egress budget (output held back past the budget then moves
 //!   on, as the native store thread is woken to tick).
+//! - **Tick when work comes due** ([`ServerCore::next_tick_in_ms`]), even
+//!   with no session open (a Durable Object alarm): a failed creator index
+//!   step is retried then.
 //! - **Tick periodically** while sessions are open, at least every
 //!   [`ServerCore::IDLE_TICK`] (a Durable Object alarm): time-based engine work runs
 //!   then (expiring staged large-value chunks, the slow-reader check).
@@ -258,6 +261,16 @@ impl ServerCore {
         self.settle(session, opened)
     }
 
+    /// The wire features `session`'s link negotiated, before its first
+    /// message: the engine serves it by them (SPEC 8 §8.1.1).
+    pub fn set_session_features(
+        &mut self,
+        session: ServerSession,
+        features: jazz::wire::WireFeatures,
+    ) {
+        self.owner.set_session_features(session, features);
+    }
+
     /// Observe accepted query registrations on a sync session whose host can hibernate.
     pub fn observe_registrations(
         &self,
@@ -418,10 +431,20 @@ impl ServerCore {
     }
 
     /// Whether the core wants a tick now: input was accepted since the last
-    /// tick (a thin write's effects on other sessions move at a tick), or
-    /// output taken brought a session back under its egress budget.
+    /// tick (a thin write's effects on other sessions move at a tick),
+    /// output taken brought a session back under its egress budget, or the
+    /// store has a creator index to build ([`Db::creator_index_pending`]).
     pub fn wants_tick(&self) -> bool {
-        self.tick_wanted || self.inbound_pending()
+        self.tick_wanted || self.inbound_pending() || self.db().creator_index_pending()
+    }
+
+    /// How long an idle core can wait before it wants a tick for work that
+    /// comes due later (a creator index step retried after a failure, see
+    /// [`Db::creator_index_due_in_ms`]): `None` when it has none. A host
+    /// that ticks only on demand wakes then (a Durable Object, by its
+    /// alarm), as well as whenever [`Self::wants_tick`] says so.
+    pub fn next_tick_in_ms(&self) -> Option<u64> {
+        self.db().creator_index_due_in_ms()
     }
 
     /// `session`'s output so far, in order: frame batches to send, or the
@@ -573,6 +596,198 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// A core on `notes`, which only its creator's account reads, whose
+    /// store was just created: its ticks have a creator index to build.
+    fn creator_core() -> ServerCore {
+        let own = TablePolicies::new()
+            .with_select(PolicyExpr::eq_session(
+                "$createdBy.account",
+                vec!["user".to_owned()],
+            ))
+            .with_insert(PolicyExpr::True);
+        let source = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("notes")
+                    .column("body", ColumnType::Bytea)
+                    .policies(own),
+            )
+            .build();
+        ServerCore::open(
+            JazzSchema::new(&source).unwrap(),
+            jazz::db::block_on(StoreFile::memory()).unwrap(),
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Whether a read of `notes` by its creator seeks the creator index.
+    fn creator_indexed(core: &ServerCore) -> bool {
+        let alice = AuthorSubject::authenticated("urn:jazz:test", "alice")
+            .unwrap()
+            .with_account(jazz::account_registry::AccountId(uuid::Uuid::from_u128(
+                0xa,
+            )));
+        let prepared = core
+            .db()
+            .prepare_query(&jazz::query::Query::from("notes"))
+            .unwrap();
+        jazz::db::block_on(core.db().explain_query_plan(&prepared, Some(alice)))
+            .unwrap()
+            .1
+            .contains("notes__ix($createdBy)")
+    }
+
+    /// Tick while the core wants a tick, as a host that ticks on demand
+    /// does between wake-ups: how many ticks that took.
+    fn tick_while_wanted(core: &mut ServerCore) -> usize {
+        let mut ticks = 0;
+        while core.wants_tick() {
+            assert!(ticks < 8, "still wants a tick after {ticks}: it spins");
+            core.tick();
+            ticks += 1;
+        }
+        ticks
+    }
+
+    /// A wall clock for the tests that step it (Unix ms).
+    const T0: i64 = 1_800_000_000_000;
+
+    /// An idle core whose store has a creator index to build wants a tick
+    /// until it is built, so a host that ticks only on demand (a Durable
+    /// Object with nothing else to do) still builds it; then it is idle.
+    ///
+    /// ```
+    /// open (notes read by creator) ──wants_tick──► tick ... ──► index used, idle
+    /// ```
+    #[test]
+    fn an_idle_core_ticks_until_its_creator_indexes_are_built() {
+        let mut core = creator_core();
+        assert!(!creator_indexed(&core));
+        assert!(tick_while_wanted(&mut core) > 0);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// A failed creator step is retried by time: the idle core wants no
+    /// tick until the retry is due (so a host that ticks on demand does
+    /// not spin), then wants one, and that tick builds the index.
+    ///
+    /// ```
+    /// T0       tick: refresh fails ──► idle
+    /// T0+999   idle
+    /// T0+1000  wants a tick ──tick──► index built, idle
+    /// ```
+    #[test]
+    fn an_idle_core_retries_a_failed_creator_step_when_it_is_due() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        jazz::db::fail_creator_refreshes_for_test(1);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 + 999));
+        assert!(!core.wants_tick(), "wants a tick before the retry is due");
+
+        core.db().set_clock_for_test(Some(T0 + 1_000));
+        assert!(tick_while_wanted(&mut core) > 0, "never retried");
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// Alice's creator index is built on the next tick when a clock set back
+    /// would otherwise leave a failed step waiting longer than the retry cap.
+    ///
+    /// ```
+    /// T0       tick: refresh fails ──► retry in 1 s
+    /// T0−60 s  clock set back ──tick──► Alice's index is built
+    /// ```
+    #[test]
+    fn the_creator_index_retry_is_due_after_the_clock_is_set_back() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        jazz::db::fail_creator_refreshes_for_test(1);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert_eq!(core.next_tick_in_ms(), Some(1_000));
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 - 60_000));
+        assert_eq!(core.next_tick_in_ms(), Some(0));
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// A tick that fails before its creator step (here every tick, at its
+    /// start) backs the step off as a failed step does: the core wants no
+    /// tick again until the retry is due, so the failure is not retried in
+    /// a tight loop. Once ticks succeed, the index is built.
+    ///
+    /// ```
+    /// T0       tick fails early ──► idle (no immediate tick)
+    /// T0+1000  tick fails early ──► idle
+    /// T0+3000  tick ok ──► index built
+    /// ```
+    #[test]
+    fn a_tick_that_fails_before_its_creator_step_backs_off() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        core.db()
+            .fail_next_ticks_for_test([jazz::db::ErrorCode::Storage; 2]);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+
+        core.db().set_clock_for_test(Some(T0 + 1_000));
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 + 2_999));
+        assert!(!core.wants_tick(), "the wait did not grow");
+        core.db().set_clock_for_test(Some(T0 + 3_000));
+        assert!(tick_while_wanted(&mut core) > 0);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// A host that ticks only on demand (a Durable Object: it ticks while
+    /// the core wants a tick, then sets its alarm for
+    /// [`ServerCore::next_tick_in_ms`] and sleeps) retries a creator step
+    /// that keeps failing at growing intervals, up to the longest wait, and
+    /// builds the index once the failures stop. No sockets are open.
+    ///
+    /// ```
+    /// tick ✗ ─alarm 1s─► tick ✗ ─alarm 2s─► … ─alarm 60s─► tick ✓ index built, no alarm
+    /// ```
+    #[test]
+    fn an_on_demand_host_sets_its_alarm_for_each_creator_retry() {
+        let mut core = creator_core();
+        let mut now = T0;
+        core.db().set_clock_for_test(Some(now));
+        jazz::db::fail_creator_refreshes_for_test(8);
+        let mut alarms = Vec::new();
+        loop {
+            tick_while_wanted(&mut core);
+            let Some(delay) = core.next_tick_in_ms() else {
+                break;
+            };
+            assert!(delay > 0, "an alarm for now: the core spins");
+            alarms.push(delay);
+            assert!(alarms.len() <= 9, "alarms {alarms:?}");
+            // The alarm fires.
+            now += delay as i64;
+            core.db().set_clock_for_test(Some(now));
+        }
+        assert_eq!(
+            alarms,
+            [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        );
+        assert!(creator_indexed(&core));
+        core.close();
     }
 
     /// Alice initializes a managed store, then Bob's table blocks a later

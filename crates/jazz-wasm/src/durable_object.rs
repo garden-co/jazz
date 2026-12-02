@@ -15,6 +15,39 @@ use jazz::storage::{self, Backend, Cursor, SqlError, SqlResult, Storage, Value};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+/// Sign the headers the Worker sends with its S3 fetch, using the native core's signer.
+#[wasm_bindgen(js_name = signS3Request)]
+pub fn sign_s3_request(
+    method: &str,
+    path: &str,
+    headers: JsValue,
+    payload_hash: &str,
+    keys: JsValue,
+    region: &str,
+) -> Result<String, JsValue> {
+    let mut headers: Vec<(String, String)> = serde_wasm_bindgen::from_value(headers)
+        .map_err(|_| JsValue::from_str("invalid S3 request headers"))?;
+    let mut dates = headers.iter().filter(|(name, _)| name == "x-amz-date");
+    let valid_date = dates
+        .next()
+        .and_then(|(_, value)| value.get(..8))
+        .is_some_and(|date| date.bytes().all(|b| b.is_ascii_digit()));
+    if !valid_date || dates.next().is_some() {
+        return Err(JsValue::from_str("invalid S3 request date"));
+    }
+    let keys = serde_wasm_bindgen::from_value(keys)
+        .map_err(|_| JsValue::from_str("invalid S3 credentials"))?;
+    Ok(jazz_server::s3_signing::sign(
+        method,
+        path,
+        "",
+        &mut headers,
+        payload_hash,
+        &keys,
+        region,
+    ))
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[derive(Clone)]
@@ -1506,6 +1539,12 @@ mod core_host {
                 admission.trust,
             )
             .map_err(js)?;
+            // A restored socket's link negotiated what its client offered
+            // and this build serves.
+            core.set_session_features(
+                session,
+                admission.client_features & jazz::wire::current_wire_features(),
+            );
             let replay = match frames {
                 SavedReads::Thin { version, requests } => {
                     core.restore_thin(session, version, requests)
@@ -1708,6 +1747,7 @@ mod core_host {
                     ));
                 }
             };
+            core.set_session_features(session, hello.features);
             let socket = self.install_socket(
                 session,
                 link.thin,
@@ -1767,6 +1807,17 @@ mod core_host {
         #[wasm_bindgen(js_name = wantsTick)]
         pub fn wants_tick(&self) -> bool {
             !self.paused && self.core.as_ref().is_some_and(ServerCore::wants_tick)
+        }
+
+        /// How long an idle core can wait before it wants a tick for work
+        /// that comes due later (see `ServerCore::next_tick_in_ms`), or
+        /// `undefined`: the host sets its alarm for then, sockets or not.
+        #[wasm_bindgen(js_name = nextTickMs)]
+        pub fn next_tick_ms(&self) -> Option<f64> {
+            if self.paused {
+                return None;
+            }
+            Some(self.core.as_ref()?.next_tick_in_ms()? as f64)
         }
 
         #[wasm_bindgen(js_name = nextChunkPullTickMs)]

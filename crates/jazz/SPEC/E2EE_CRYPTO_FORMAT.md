@@ -123,9 +123,55 @@ and `{"element":<column type>,"type":"Array"}`. Strings are written as
 ECMAScript `JSON.stringify` writes them. A JSON schema keeps its values,
 objects with sorted keys and integers in decimal; a schema with any other
 number cannot be encrypted. Other column types cannot be encrypted.
+An encrypted text column ([protocol](E2EE_PROTOCOL.md) §1.5, §5.7) adds
+its merge strategy and merge-function version as a `merge` key, which no
+other column has, so every other cell type is unchanged:
+`{"column_type":<column type>,"merge":{"function":<MERGE_FN>,"strategy":"<strategy>"},"nullable":<true|false>}`,
+where `<strategy>` is `text`, `markdown` or `html` and `<MERGE_FN>` is the
+unsigned decimal version. A cell sealed under one strategy or version
+therefore does not open under another. Its byte fixtures are pinned when
+encrypted text columns are built.
 Fixtures: `{"column_type":{"type":"Text"},"nullable":false}` and
 `{"column_type":{"element":{"type":"Enum","variants":["x"]},"type":"Array"},"nullable":false}`,
 asserted by the `jazz-e2ee-client` tests.
+
+### Merge-input refs, version 1
+
+A text merge's inputs ([protocol](E2EE_PROTOCOL.md) §5.7) are named by
+refs, stored in the mark row's `base`, `held` and `sent` columns of
+`__e2ee_merge_resolutions` (protocol §1.3). Encoding
+`jazz-e2ee-merge-ref-v1`, integers unsigned big-endian:
+
+| Field      | Encoding                                         |
+| ---------- | ------------------------------------------------ |
+| Kind       | One byte: `01` for `Sent`, `02` for `Effective`  |
+| Branch key | Four-byte byte length, then the branch key bytes |
+| Seq        | Eight bytes                                      |
+
+Any other kind byte, or trailing bytes, makes the ref malformed.
+
+A mark's `chain` (the values its commit sent for the cell before its
+last, protocol §5.7) is encoded as a four-byte count, at least 1, then
+each value as a four-byte byte length and its bytes, oldest first; a mark
+with no chain stores null. A short field or trailing bytes make it
+malformed.
+
+The inputs digest is the first 16 bytes of
+`SHA-256(4a 45 32 4d 01 ‖ base ‖ held ‖ sent)`: the prefix `JE2M`, version
+1, then the three refs in that order, each in the encoding above. For a
+mark with a chain, the chain's encoding follows `sent`. The refs are
+self-delimiting, so the two forms never collide. A copy row's digest is the first 16
+bytes of `SHA-256(4a 45 32 4d 01 ‖ 03 ‖ base)`: the prefix, the byte `03`
+(which no ref starts with), then its one ref.
+
+Fixture, on the empty branch key: `base` = `Effective(1)` is
+`02000000000000000000000001`, `held` = `Effective(2)` is
+`02000000000000000000000002` and `sent` = `Sent(3)` is
+`01000000000000000000000003`; their digest is
+`37b1ca0bb887e7aaec816dc1852e03c9`. With the chain `["a"]`, encoded
+`000000010000000161`, it is `619f10082c83970d1809173bb9db4bad`. A copy
+row naming `Effective(1)` has the digest `a12005f64c6106837327be69fd584df6`. The
+[Rust test](../layers/db/src/text_marks.rs) checks both.
 
 ## Built-in key wrapping, version 1
 

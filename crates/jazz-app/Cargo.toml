@@ -51,7 +51,7 @@ futures-core = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 hmac = { version = "0.12", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }

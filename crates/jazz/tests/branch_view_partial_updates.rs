@@ -827,7 +827,11 @@ fn queued_bases(up: &Rc<RefCell<VecDeque<SyncMessage>>>) -> Vec<WireBase> {
 /// another branch key she may read. Either would steer the text merge to
 /// the wrong ancestor, so the authority rejects the commit and the draft
 /// stays without a version of the row.
-fn a_tampered_inherited_base_is_rejected(tamper: impl Fn(&mut WireBase, &Tampering)) {
+///
+/// With `delete`, her write is a delete through the view instead: it names
+/// the copied version too, which decides whether a serializable delete
+/// conflicts (SPEC 3 §3.7), so it is validated the same way.
+fn a_tampered_inherited_base_is_rejected(delete: bool, tamper: impl Fn(&mut WireBase, &Tampering)) {
     let server = open(0x70);
     block_on(server.set_authority()).unwrap();
     let notes = format!("{}\n\nalpha\n", text(LARGE, 31));
@@ -894,7 +898,19 @@ fn a_tampered_inherited_base_is_rejected(tamper: impl Fn(&mut WireBase, &Tamperi
         .expect("the copy over the other branch names its base");
     pump(&server, &[&mallory]);
 
-    let write = edit(on(live()));
+    let write = if delete {
+        block_on(mallory.delete(
+            "docs",
+            row(),
+            DeleteOptions {
+                target: live(),
+                ..Default::default()
+            },
+        ))
+        .unwrap()
+    } else {
+        edit(on(live()))
+    };
     block_on(mallory.tick()).unwrap();
     let tampering = Tampering {
         other_row,
@@ -920,14 +936,12 @@ fn a_tampered_inherited_base_is_rejected(tamper: impl Fn(&mut WireBase, &Tamperi
         Err(jazz::db::ErrorCode::WriteRejected),
         "the tampered commit is rejected: {fate:?}"
     );
+    let mut draft_only = ReadOpts::default().branch_view(draft(), None);
+    draft_only.read_view.include_deleted = true;
     assert_eq!(
-        cell(
-            &server,
-            "notes",
-            ReadOpts::default().branch_view(draft(), None)
-        ),
+        cell(&server, "notes", draft_only),
         None,
-        "the draft has no version of the row"
+        "the draft has no version of the row, not even a tombstone"
     );
     assert_eq!(string(&server, "notes", main_view()), notes);
 }
@@ -940,14 +954,29 @@ struct Tampering {
 
 #[test]
 fn an_inherited_base_naming_another_rows_version_is_rejected() {
-    a_tampered_inherited_base_is_rejected(|base, tampering| {
+    a_tampered_inherited_base_is_rejected(false, |base, tampering| {
         base.on = jazz::db::BuiltOn::Seq(tampering.other_row);
     });
 }
 
 #[test]
 fn an_inherited_base_on_another_branch_key_is_rejected() {
-    a_tampered_inherited_base_is_rejected(|base, tampering| {
+    a_tampered_inherited_base_is_rejected(false, |base, tampering| {
+        base.key = tampering.other_key.clone();
+        base.on = jazz::db::BuiltOn::Seq(tampering.other_key_version);
+    });
+}
+
+#[test]
+fn an_inherited_delete_base_naming_another_rows_version_is_rejected() {
+    a_tampered_inherited_base_is_rejected(true, |base, tampering| {
+        base.on = jazz::db::BuiltOn::Seq(tampering.other_row);
+    });
+}
+
+#[test]
+fn an_inherited_delete_base_on_another_branch_key_is_rejected() {
+    a_tampered_inherited_base_is_rejected(true, |base, tampering| {
         base.key = tampering.other_key.clone();
         base.on = jazz::db::BuiltOn::Seq(tampering.other_key_version);
     });
@@ -1238,4 +1267,61 @@ fn an_inherited_base_the_writer_may_not_read_is_rejected() {
         ),
         None
     );
+}
+
+/// As `a_first_head_edit_merges_with_a_concurrent_base_edit`, but Bob's
+/// first draft edit is one transaction that writes `body` first (the copy)
+/// and then `notes`: the second write holds the copied notes, so it merges
+/// with Carol's concurrent main edit.
+#[test]
+fn a_first_head_transaction_merges_its_later_write_with_a_concurrent_base_edit() {
+    let server = open(0x48);
+    block_on(server.set_authority()).unwrap();
+    let notes = format!("{}\n\nalpha\n\nomega\n", text(LARGE, 23));
+    seed(&server, &text(LARGE, 25), &notes);
+    let bob = open(0x49);
+    let carol = open(0x4a);
+    connect(&server, &bob);
+    connect(&server, &carol);
+    let _b = subscribe(&bob, view_of(&live()));
+    let _c = subscribe(&carol, main_view());
+    pump(&server, &[&bob, &carol]);
+
+    block_on(carol.update(
+        "docs",
+        row(),
+        BTreeMap::from([(
+            "notes".to_owned(),
+            Value::String(notes.replace("alpha", "alpha carol")),
+        )]),
+        on_main(),
+    ))
+    .unwrap();
+    let tx = block_on(bob.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row(),
+        BTreeMap::from([("body".to_owned(), Value::String("short".to_owned()))]),
+        on(live()),
+    ))
+    .unwrap();
+    block_on(tx.update(
+        "docs",
+        row(),
+        BTreeMap::from([(
+            "notes".to_owned(),
+            Value::String(notes.replace("omega", "omega bob")),
+        )]),
+        on(live()),
+    ))
+    .unwrap();
+    block_on(tx.commit()).unwrap();
+    for _ in 0..4 {
+        block_on(carol.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    pump(&server, &[&bob, &carol]);
+    let draft_only = ReadOpts::default().branch_view(draft(), None);
+    let held = string(&server, "notes", draft_only);
+    assert!(held.contains("alpha carol") && held.contains("omega bob"));
 }

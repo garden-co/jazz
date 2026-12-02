@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalogue::Permissions;
 use crate::records::ValueType;
 use crate::tools::public_schema::{
-    CmpOp, ColumnDescriptor, ColumnType, EncryptedColumn, EncryptionEntry, EncryptionSettings,
-    PolicyExpr, PolicyValue, Schema, TableName, TablePolicies, Value,
+    CmpOp, ColumnDescriptor, ColumnMergeStrategy, ColumnType, EncryptedColumn, EncryptionEntry,
+    EncryptionSettings, PolicyExpr, PolicyValue, Schema, TableName, TablePolicies, Value,
 };
 
 use super::super::published::{PublishLensOp, PublishMigrationRequest, PublishTableLens};
@@ -231,12 +231,17 @@ pub fn check_version_entry(
                 ),
             ));
         }
-        if stored.merge_strategy.is_some() {
+        if let Some(strategy) = stored.merge_strategy {
+            check_encrypted_merge(table, name, strategy, &plain.column_type)
+                .map_err(|message| (format!("{at}.merge"), message))?;
+        }
+        if declared.merge != stored.text_merge() {
             return Err((
                 at,
-                "encrypted columns are last-writer-wins: the server can't merge ciphertext, so \
-                 a merge strategy is refused"
-                    .into(),
+                format!(
+                    "{table}.{name}: the entry's merge strategy and merge-function version must \
+                     be its stored column's"
+                ),
             ));
         }
     }
@@ -250,6 +255,15 @@ pub fn check_version_entry(
             return Err((
                 at,
                 format!("`{name}` is not an encrypted column of the entry"),
+            ));
+        }
+        if column(schema, table, name).is_some_and(ColumnDescriptor::is_sealed_text) {
+            return Err((
+                at,
+                format!(
+                    "{table}.{name}: an encrypted text column takes no equality index: a token \
+                     computed before a merge would not match the merged value"
+                ),
             ));
         }
         if let Some(declared) = entry.columns.get(name)
@@ -293,6 +307,86 @@ pub fn check_version_entry(
             if let Some(sealed) = &declared.sealed_type {
                 encrypted_value_type(&sealed.column_type)
                     .map_err(|reason| (format!("{at}.sealedType"), reason.to_owned()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether this build accepts encrypted text columns (E2EE §1.5): the
+/// `e2ee-text-merge` gate, until they ship.
+pub const TEXT_MERGES_ON_ENCRYPTED_COLUMNS: bool = cfg!(feature = "e2ee-text-merge");
+
+/// Check a merge strategy declared on an encrypted column's stored `bytes`
+/// (E2EE §1.5): only a text strategy, on an encrypted `string` column, and
+/// only with the `e2ee-text-merge` gate on. The server can't merge
+/// ciphertext, so `counter` and `g-set` stay refused.
+fn check_encrypted_merge(
+    table: &str,
+    name: &str,
+    strategy: ColumnMergeStrategy,
+    plain: &ColumnType,
+) -> Result<(), String> {
+    let last_writer_wins = || {
+        format!(
+            "{table}.{name}: an encrypted column takes no merge strategy: the server can't \
+             merge ciphertext, so its writes are last-writer-wins."
+        )
+    };
+    if !TEXT_MERGES_ON_ENCRYPTED_COLUMNS || !strategy.is_text() {
+        return Err(last_writer_wins());
+    }
+    if *plain != ColumnType::Text {
+        return Err(format!(
+            "{table}.{name}: a text merge strategy needs an encrypted string column; this one \
+             is not a string"
+        ));
+    }
+    Ok(())
+}
+
+/// Copy each encrypted text column's strategy and merge-function version
+/// from its stored `bytes` column into its entry, where the client reads
+/// them (E2EE §1.5). The app file declares them on the stored column only.
+pub fn copy_text_merges(schema: &Schema, entries: &mut Entries) {
+    for (table, entry) in entries.iter_mut() {
+        for (name, declared) in entry.columns.iter_mut() {
+            declared.merge = column(schema, table, name).and_then(ColumnDescriptor::text_merge);
+        }
+    }
+}
+
+/// Check that every stored `bytes` column carrying a text strategy is an
+/// encrypted text column: an encrypted column of its table's entry (SPEC 4
+/// `INV-HIST-24`'s one exception). Core never merges such a column, so on
+/// any other `bytes` column a text strategy would promise merges nobody
+/// computes.
+/// A refusal names the table and the path below it
+/// (`notes`, `.columns.body.merge`).
+pub fn check_sealed_text_columns(
+    schema: &Schema,
+    entries: Option<&Entries>,
+) -> Result<(), (String, EntryRefusal)> {
+    for (table, descriptor) in schema.iter() {
+        for column in &descriptor.columns.columns {
+            if !column.is_sealed_text() {
+                continue;
+            }
+            let encrypted = entries
+                .and_then(|entries| entries.get(table.as_str()))
+                .is_some_and(|entry| entry.columns.contains_key(column.name_str()));
+            if !encrypted {
+                return Err((
+                    table.as_str().to_owned(),
+                    (
+                        format!(".columns.{}.merge", column.name_str()),
+                        format!(
+                            "{table}.{}: a text merge strategy on a `bytes` column is only for an \
+                             encrypted text column; declare the column encrypted as a string",
+                            column.name_str()
+                        ),
+                    ),
+                ));
             }
         }
     }
@@ -812,6 +906,15 @@ pub fn check_stored_column_type(
              sealedType; to encrypt existing data, copy it {COPY_GUIDE}",
             plain_type_text(previous.cell_type()),
             plain_type_text(declared.cell_type())
+        ));
+    }
+    // An encrypted text column's strategy and merge-function version are
+    // in its sealed type: cells sealed under one don't open under another
+    // (E2EE_SCHEMA_CHANGES.md §3.2).
+    if declared.merge != previous.merge {
+        return Err(format!(
+            "{path}: the encrypted column's merge strategy or merge-function version changes, \
+             and both are part of its sealed type; declare a new column instead"
         ));
     }
     // Rows older than the column read its default: another

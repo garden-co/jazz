@@ -80,7 +80,10 @@ export type NativeCoreErrorReason =
   // read needs the key of an encrypted space this device does not hold yet, or
   // writes to a space that has no valid root.
   | "key-pending"
-  | "space-pending";
+  | "space-pending"
+  // A commit that authors an encrypted text column over a link that did not
+  // negotiate encrypted text merges (E2EE §5.7).
+  | "encrypted-text-merge-unsupported";
 
 /** Every reason this build knows; a test checks it against the engine's `Reason::ALL`. */
 export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCoreErrorReason>([
@@ -99,6 +102,7 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "schema_version_unsupported",
   "key-pending",
   "space-pending",
+  "encrypted-text-merge-unsupported",
 ]);
 
 /** The core `Reason` a thrown value carries, or `undefined` when it has none this build knows. */

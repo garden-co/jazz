@@ -70,10 +70,18 @@ export class EncryptionError extends Error {
     | "device-account-secret-required"
     | "no-account"
     | "secret-format-mismatch"
+    /** A rotation before a write ran past the write's deadline before it was published. */
+    | "rotation-timed-out"
     | (string & Record<never, never>);
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";
   declare readonly recordIds?: readonly [string, string, string];
+  /**
+   * For `devices.completeRemovals()` ended by a failure after it had tried
+   * some requests: their outcomes, in the order tried (a refusal among them
+   * included). `code` and `message` are the failure's, as without them.
+   */
+  declare readonly outcomes?: readonly RemovalOutcome[];
   constructor(code: string, message: string) {
     super(message);
     this.name = "EncryptionError";
@@ -122,6 +130,17 @@ export type EncryptionReport =
    * per failed attempt; the next write tries again.
    */
   | { type: "rotation-failed"; space: ReportSpace; reason: string }
+  /**
+   * Jazz skipped `account`, a member of `space`, when delivering the space's
+   * key, for `reason`: its published sealing key can never be sealed to, or
+   * this client's sealer does not support it; its account history needs a
+   * capability this client lacks; or its account history contradicts
+   * itself. The other members are served; this one gets the key from a later
+   * delivery once that changes (its account publishes a usable key, or this
+   * client is updated), or from a member whose client can deliver to it.
+   * Told once per space, account and reason.
+   */
+  | { type: "undeliverable-member"; space: ReportSpace; account: string; reason: string }
   /** A background pass could not deliver keys to members of the space. */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /** Compaction retained deliveries for this reason, reported once per space and reason. */
@@ -201,6 +220,10 @@ function failure(error: unknown, operation?: string): EncryptionError {
   if (operation === "resetAccount" && code === "publication") {
     const { code, message, stage, outcome, recordIds } = JSON.parse(detail!);
     return Object.assign(new EncryptionError(code, message), { stage, outcome, recordIds });
+  }
+  if (operation === "completeRemovals" && code === "removals") {
+    const { error, outcomes } = JSON.parse(detail!);
+    return Object.assign(failure(error, operation), { outcomes });
   }
   // For a protocol refusal, the runtime gives its reason in the code.
   return new EncryptionError(code!, detail === "E2EE operation refused" ? message : detail!);
@@ -686,7 +709,11 @@ export class Devices {
     await this.call("requestRemoval");
   }
 
-  /** Completes pending removal requests. */
+  /**
+   * Completes pending removal requests, one outcome per request tried. A
+   * failure of the account rejects; one that came after some requests were
+   * tried carries their outcomes in `EncryptionError.outcomes`.
+   */
   completeRemovals(): Promise<RemovalOutcome[]> {
     return this.call("completeRemovals");
   }

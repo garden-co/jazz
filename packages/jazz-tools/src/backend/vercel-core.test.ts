@@ -62,4 +62,42 @@ describe("vercel() core launcher", () => {
       child.kill("SIGKILL");
     }
   }, 40_000);
+
+  it("logs a memory warning naming the app and the core once it is over its threshold", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "jazz-vercel-core-"));
+    dirs.push(dataDir);
+    // A 0% threshold: any core is over it, so the first check warns.
+    const options = {
+      port: 0,
+      dataDir,
+      blobs: { kind: "sqlite" },
+      memoryWarning: { core: "jazz-prj-test-production", thresholdPercent: 0 },
+    };
+    const appId = "00000000-0000-4000-8000-000000000002";
+    const child = spawn(
+      process.execPath,
+      ["-e", CORE_LAUNCHER, addon, appId, JSON.stringify(options)],
+      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "production" } },
+    );
+    let log = "";
+    child.stdout.on("data", (chunk) => (log += chunk));
+    child.stderr.on("data", (chunk) => (log += chunk));
+    const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!/memory warning/.test(log)) {
+        if (Date.now() > deadline || child.exitCode !== null) {
+          throw new Error(`core never warned: ${log}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(log).toMatch(
+        new RegExp(`app ${appId} \\(core jazz-prj-test-production\\) is running low on memory`),
+      );
+      child.kill("SIGTERM");
+      expect(await exited).toBe(0);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  }, 40_000);
 });

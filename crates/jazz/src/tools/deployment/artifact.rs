@@ -558,6 +558,18 @@ pub fn load_backend(bound: &[u8], permissions: &[u8]) -> Result<LoadedApp, Artif
             carries.then(|| parse_schema_hash(&migration.to_hash).ok())?
         })
         .collect();
+    let follows_merges: Vec<SchemaHash> = bound
+        .schema
+        .migrations
+        .iter()
+        .filter_map(|migration| {
+            let source = parse_schema_hash(&migration.from_hash).ok()?;
+            let carries = schemas.iter().any(|(hash, schema)| {
+                *hash == source && system_tables::has_merge_resolutions(schema)
+            });
+            carries.then(|| parse_schema_hash(&migration.to_hash).ok())?
+        })
+        .collect();
     for (hash, schema) in &schemas {
         let has_fragment = system_tables::check_e2ee_fragment(schema).map_err(&refuse)?;
         check_declared_version(
@@ -567,6 +579,7 @@ pub fn load_backend(bound: &[u8], permissions: &[u8]) -> Result<LoadedApp, Artif
             &encryption,
             has_fragment,
             follows_carrier.contains(hash),
+            follows_merges.contains(hash),
             || {
                 format!(
                     "schema {hash} {} Jazz's system tables but {} encryption",
@@ -658,16 +671,37 @@ pub(super) fn check_declared_version(
     encryption: &DeclaredEncryption,
     has_fragment: bool,
     follows_carrier: bool,
+    follows_merges: bool,
     fragment_refusal: impl FnOnce() -> String,
 ) -> Result<(), String> {
     let entries = encryption.entries(&hash.to_string());
     if has_fragment != (entries.is_some() || follows_carrier) {
         return Err(fragment_refusal());
     }
+    // `__e2ee_merge_resolutions` comes with the first version that declares
+    // an encrypted text column and stays (protocol §1.5).
+    let has_merges = system_tables::has_merge_resolutions(schema);
+    if has_merges != (system_tables::declares_text_merges(schema) || follows_merges) {
+        return Err(if has_merges {
+            format!(
+                "the schema has {} but neither declares an encrypted text column nor follows a \
+                 version that has it",
+                system_tables::MERGE_RESOLUTIONS
+            )
+        } else {
+            format!(
+                "the schema declares an encrypted text column or follows a version with {} but \
+                 lacks it: once added, the system tables stay",
+                system_tables::MERGE_RESOLUTIONS
+            )
+        });
+    }
     for (table, entry) in entries.into_iter().flatten() {
         encryption::check_version_entry(table, entry, schema, hash == current)
             .map_err(|(at, message)| format!("tables.{table}.encryption{at}: {message}"))?;
     }
+    encryption::check_sealed_text_columns(schema, entries)
+        .map_err(|(table, (at, message))| format!("tables.{table}{at}: {message}"))?;
     Ok(())
 }
 
@@ -1132,8 +1166,12 @@ pub fn migration_target_schema(
 ) -> Result<(Schema, Option<usize>), ArtifactError> {
     let file = read_app(json)?;
     if has_system_tables(previous) || !file.current_encryption.is_empty() {
+        let merges = system_tables::has_merge_resolutions(previous)
+            || system_tables::declares_text_merges(&file.current);
         Ok((
-            file.current_fragment.add_to(&file.current),
+            file.current_fragment
+                .with_merges(merges)
+                .add_to(&file.current),
             Some(system_tables::FragmentVersion::latest().number()),
         ))
     } else {
@@ -1488,36 +1526,45 @@ fn version_schemas(file: &app_file::AppFile) -> (Vec<Schema>, Schema) {
         .map(|((name, _), entries)| (name.as_str(), !entries.is_empty()))
         .collect();
     has.insert(CURRENT, !file.current_encryption.is_empty());
-    loop {
-        let mut changed = false;
-        for (from, to, _) in &file.migrations {
-            let to = to.as_deref().unwrap_or(CURRENT);
-            if has.get(from.as_str()).copied().unwrap_or(false)
-                && !has.get(to).copied().unwrap_or(false)
-            {
-                has.insert(to, true);
-                changed = true;
+    // `__e2ee_merge_resolutions` follows the same rule, from the first
+    // version that declares an encrypted text column (protocol §1.5).
+    let mut merges: BTreeMap<&str, bool> = file
+        .history
+        .iter()
+        .map(|(name, schema)| (name.as_str(), system_tables::declares_text_merges(schema)))
+        .collect();
+    merges.insert(CURRENT, system_tables::declares_text_merges(&file.current));
+    for carried in [&mut has, &mut merges] {
+        loop {
+            let mut changed = false;
+            for (from, to, _) in &file.migrations {
+                let to = to.as_deref().unwrap_or(CURRENT);
+                if carried.get(from.as_str()).copied().unwrap_or(false)
+                    && !carried.get(to).copied().unwrap_or(false)
+                {
+                    carried.insert(to, true);
+                    changed = true;
+                }
             }
-        }
-        if !changed {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
-    let with_fragment =
-        |schema: &Schema, carries: bool, version: system_tables::FragmentVersion| {
-            if carries {
-                version.add_to(schema)
-            } else {
-                schema.clone()
-            }
-        };
+    let with_fragment = |schema: &Schema, name: &str, version: system_tables::FragmentVersion| {
+        if has[name] {
+            version.with_merges(merges[name]).add_to(schema)
+        } else {
+            schema.clone()
+        }
+    };
     let history_schemas: Vec<Schema> = file
         .history
         .iter()
         .zip(&file.history_fragments)
-        .map(|((name, schema), version)| with_fragment(schema, has[name.as_str()], *version))
+        .map(|((name, schema), version)| with_fragment(schema, name, *version))
         .collect();
-    let current_schema = with_fragment(&file.current, has[CURRENT], file.current_fragment);
+    let current_schema = with_fragment(&file.current, CURRENT, file.current_fragment);
     (history_schemas, current_schema)
 }
 
@@ -1546,11 +1593,18 @@ fn check_history(file: &app_file::AppFile) -> Result<History, ArtifactError> {
         }
         by_name.insert(
             name.clone(),
-            (hash, has_system_tables(schema).then_some(*version)),
+            (
+                hash,
+                has_system_tables(schema)
+                    .then(|| version.with_merges(system_tables::has_merge_resolutions(schema))),
+            ),
         );
         schemas.push((hash, schema.clone()));
     }
-    let current_fragment = has_system_tables(&current_schema).then_some(file.current_fragment);
+    let current_fragment = has_system_tables(&current_schema).then(|| {
+        file.current_fragment
+            .with_merges(system_tables::has_merge_resolutions(&current_schema))
+    });
     schemas.push((current, current_schema));
     let encryption = declarations_for_versions(file, schemas.iter().map(|(hash, _)| *hash));
     let migrations = file
@@ -1562,7 +1616,8 @@ fn check_history(file: &app_file::AppFile) -> Result<History, ArtifactError> {
                 .as_ref()
                 .map_or((current, current_fragment), |to| by_name[to]);
             let mut forward = forward.clone();
-            if source > target {
+            // Dropping `__e2ee_merge_resolutions` is a downgrade too.
+            if !system_tables::keeps(source, target) {
                 return Err(ArtifactError::new(
                     "a migration cannot downgrade Jazz's system tables",
                 ));

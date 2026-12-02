@@ -15,6 +15,7 @@ export const {
   compileApp,
   detachStore,
   EncryptionRuntime,
+  forwardSupported,
   generate,
   generateForDir,
   JazzCore,

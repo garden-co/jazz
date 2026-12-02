@@ -410,6 +410,31 @@ pub fn fail_rechecks_for_test(n: u32) {
     FAIL_RECHECKS.with(|cell| cell.set(n));
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_LOOKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every lookup of a changed row's creator account on this thread
+/// fail, as a failed read of the author table would. For tests of the
+/// wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_lookups_for_test(on: bool) {
+    FAIL_CREATOR_LOOKUPS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_ROW_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every read of a changed row's stored images on this thread fail,
+/// as a failed read of the table would. For tests of the wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_row_images_for_test(on: bool) {
+    FAIL_ROW_IMAGES.with(|cell| cell.set(on));
+}
+
 fn policy_pins_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
     {
@@ -627,17 +652,132 @@ fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
 
 type SortKey = Vec<(Sql, bool)>;
 
+/// Rows the store's live results hold, kept up to date as they change, for
+/// gauges and the memory warning: [`crate::db::Db::held_rows`].
+///
+/// Results are shared, so a row many subscriptions hold counts once. A
+/// result's rows count from when its edit ends ([`EditingGroup`]) until the
+/// store forgets it, at its next collection after its last subscription
+/// closed. Keeping it costs a few rows' sizes per edit, never a walk of the
+/// whole result: `bytes` estimates a result's size from at most
+/// [`HELD_BYTES_SAMPLE`] of its rows.
+#[derive(Debug, Default)]
+pub struct HeldRows {
+    rows: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl HeldRows {
+    /// Rows held by live results.
+    pub fn rows(&self) -> u64 {
+        self.rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An estimate of the memory those rows take: their cells' sizes, read
+    /// from a sample of each result's rows.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Move the totals from a result's last count to its new one.
+    fn recount(&self, from: (u64, u64), to: (u64, u64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Each result adds what it last counted and subtracts only that, so
+        // the totals never go below zero.
+        self.rows.fetch_add(to.0.wrapping_sub(from.0), Relaxed);
+        self.bytes.fetch_add(to.1.wrapping_sub(from.1), Relaxed);
+    }
+}
+
+/// Rows of a result whose sizes estimate its bytes.
+pub(super) const HELD_BYTES_SAMPLE: usize = 8;
+
+/// A result's held rows and their estimated bytes, from up to
+/// [`HELD_BYTES_SAMPLE`] rows spread over it.
+fn held_count(rows: &[CurrentRow]) -> (u64, u64) {
+    let len = rows.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let picks = len.min(HELD_BYTES_SAMPLE);
+    let sampled: u64 = (0..picks)
+        .map(|i| row_bytes(&rows[i * (len - 1) / picks.saturating_sub(1).max(1)]))
+        .sum();
+    (len as u64, sampled / picks as u64 * len as u64)
+}
+
+/// About the memory one held row takes: the row itself, its cells and what
+/// they own. Shared parts (types, the table name) count in full, so this
+/// errs high.
+fn row_bytes(row: &CurrentRow) -> u64 {
+    let cells: usize = row
+        .cells
+        .iter()
+        .map(|(name, value)| {
+            std::mem::size_of::<(String, Option<Value>)>()
+                + name.len()
+                + value.as_ref().map_or(0, value_heap_bytes)
+        })
+        .sum();
+    let joined = row.joined.len() * std::mem::size_of::<crate::values::JoinedRow>();
+    (std::mem::size_of::<CurrentRow>()
+        + cells
+        + joined
+        + row.writer.as_ref().map_or(0, |w| w.len())
+        + row.types.len() * std::mem::size_of::<ValueType>()) as u64
+}
+
+/// The heap bytes a value owns beyond its own size.
+fn value_heap_bytes(value: &Value) -> usize {
+    let values = |values: &[Value]| {
+        std::mem::size_of_val(values) + values.iter().map(value_heap_bytes).sum::<usize>()
+    };
+    match value {
+        Value::String(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::Large(large) => std::mem::size_of_val(large.as_ref()),
+        Value::Tuple(items) | Value::Array(items) => values(items),
+        Value::Nullable(Some(inner)) => std::mem::size_of::<Value>() + value_heap_bytes(inner),
+        Value::Record(record) => record.raw().len(),
+        Value::Enum(e) => e.record().raw().len(),
+        _ => 0,
+    }
+}
+
 /// The running refresh owns the group across SQL awaits. A stream polling its
 /// opening sees the published group again when that refresh finishes.
-pub(super) struct GroupSlot(RefCell<Option<Box<Group>>>);
+pub(super) struct GroupSlot {
+    group: RefCell<Option<Box<Group>>>,
+    /// The rows and bytes this result last added to `held`.
+    counted: std::cell::Cell<(u64, u64)>,
+    held: Arc<HeldRows>,
+}
 
 impl GroupSlot {
-    fn new(group: Group) -> Self {
-        Self(RefCell::new(Some(Box::new(group))))
+    fn new(group: Group, held: Arc<HeldRows>) -> Self {
+        let slot = Self {
+            group: RefCell::new(Some(Box::new(group))),
+            counted: std::cell::Cell::new((0, 0)),
+            held,
+        };
+        slot.recount();
+        slot
+    }
+
+    /// Bring `held` up to this result's rows.
+    fn recount(&self) {
+        let Ok(group) = self.group.try_borrow() else {
+            return;
+        };
+        let Some(group) = group.as_deref() else {
+            return;
+        };
+        let now = held_count(&group.rows);
+        self.held.recount(self.counted.replace(now), now);
     }
 
     pub(super) fn published(&self) -> Option<std::cell::Ref<'_, Group>> {
-        std::cell::Ref::filter_map(self.0.try_borrow().ok()?, |group| group.as_deref()).ok()
+        std::cell::Ref::filter_map(self.group.try_borrow().ok()?, |group| group.as_deref()).ok()
     }
 
     pub(super) fn borrow(&self) -> std::cell::Ref<'_, Group> {
@@ -645,7 +785,7 @@ impl GroupSlot {
     }
 
     fn edit(&self) -> EditingGroup<'_> {
-        let group = self.0.take().expect("the store owns group execution");
+        let group = self.group.take().expect("the store owns group execution");
         EditingGroup {
             slot: self,
             group: Some(group),
@@ -673,7 +813,15 @@ impl std::ops::DerefMut for EditingGroup<'_> {
 }
 impl Drop for EditingGroup<'_> {
     fn drop(&mut self) {
-        self.slot.0.replace(self.group.take());
+        self.slot.group.replace(self.group.take());
+        // Every change to a result's rows happens in an edit.
+        self.slot.recount();
+    }
+}
+
+impl Drop for GroupSlot {
+    fn drop(&mut self) {
+        self.held.recount(self.counted.replace((0, 0)), (0, 0));
     }
 }
 
@@ -764,7 +912,14 @@ pub(super) struct Fanout {
     pub(super) coalesced: Rc<std::cell::Cell<u64>>,
     /// A local reader's backlog limit when its read sets none.
     pub(super) backlog_limit: Rc<std::cell::Cell<Option<NonZeroUsize>>>,
+    /// Rows the live results hold, readable from any thread.
+    pub(super) held: Arc<HeldRows>,
 }
+
+/// The stored column a creator-account key watches. Its value is the
+/// creator's account, not the stored code: a reader may have no code when
+/// it subscribes, and an account has one code per login identity.
+const CREATOR_KEY: &str = "$createdBy";
 
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
@@ -1136,44 +1291,48 @@ impl Store {
         self.fan.borrow_mut().index(gid, &watches);
         self.fan.borrow_mut().by_key.insert(key.clone(), gid);
         let unreadable = Arc::default();
-        let handle = Rc::new(GroupSlot::new(Group {
-            key,
-            prepared: prepared.clone(),
-            root,
-            identity,
-            read,
-            rows: Vec::new(),
-            members: Vec::new(),
-            told_unreadable: Arc::clone(&unreadable),
-            unreadable,
-            missing_read_keys: MissingReadKeys::new(),
-            watches,
-            evidence,
-            recheck,
-            projected,
-            keys: Vec::new(),
-            includes,
-            awaiting: false,
-            opened: false,
-            branches,
-            masks,
-            tables,
-            applied: None,
-            correlations,
-            held: Vec::new(),
-            by_root: HashMap::new(),
-            shares_stale: true,
-            deferred: None,
-            #[cfg(any(test, feature = "testing"))]
-            oracle_before: None,
-            #[cfg(any(test, feature = "testing"))]
-            oracle_pushed: Vec::new(),
-            #[cfg(any(test, feature = "testing"))]
-            renest_follows: false,
-            root_held: None,
-            plans: crate::db::RelationPlans::default(),
-            root_plans: RootPlans::default(),
-        }));
+        let held = self.fan.borrow().held.clone();
+        let handle = Rc::new(GroupSlot::new(
+            Group {
+                key,
+                prepared: prepared.clone(),
+                root,
+                identity,
+                read,
+                rows: Vec::new(),
+                members: Vec::new(),
+                told_unreadable: Arc::clone(&unreadable),
+                unreadable,
+                missing_read_keys: MissingReadKeys::new(),
+                watches,
+                evidence,
+                recheck,
+                projected,
+                keys: Vec::new(),
+                includes,
+                awaiting: false,
+                opened: false,
+                branches,
+                masks,
+                tables,
+                applied: None,
+                correlations,
+                held: Vec::new(),
+                by_root: HashMap::new(),
+                shares_stale: true,
+                deferred: None,
+                #[cfg(any(test, feature = "testing"))]
+                oracle_before: None,
+                #[cfg(any(test, feature = "testing"))]
+                oracle_pushed: Vec::new(),
+                #[cfg(any(test, feature = "testing"))]
+                renest_follows: false,
+                root_held: None,
+                plans: crate::db::RelationPlans::default(),
+                root_plans: RootPlans::default(),
+            },
+            held,
+        ));
         self.fan.borrow_mut().groups.insert(gid, handle.clone());
         Ok((gid, handle))
     }
@@ -1467,10 +1626,20 @@ impl Store {
                     root.policy(Operation::Select)
                         .and_then(|p| row_pin(governing, p, &session))
                 })
-                .and_then(|(column, value)| {
+                .and_then(|(column, value, user)| {
                     let governing = policies.by_stored(&root.stored)?;
+                    // The creator's account, or the whole creator record,
+                    // against `session.user` compares by account, and keys
+                    // by the account, which a changed row's stored creator
+                    // code is read as (see `Store::images`): a row's creator
+                    // never changes, so a row by another account is never
+                    // in the result. Against anything else (a claim) the
+                    // record compares by its text: no key.
+                    if column == "$createdBy.account" || column == "$createdBy" {
+                        return user.then(|| (CREATOR_KEY.to_owned(), value));
+                    }
                     // As for a query key: only an application column is in
-                    // a changed row's image (`$createdBy.account` is not).
+                    // a changed row's image.
                     if !governing.columns.iter().any(|c| c.name == column) {
                         return None;
                     }
@@ -1822,10 +1991,22 @@ impl Store {
             };
             for image in self.images(table, *row, key, &columns).await {
                 for (column, value) in image {
-                    if let Some(groups) =
-                        self.fan.borrow().keys.get(&(table.clone(), column, value))
-                    {
-                        wake(groups, table, *row, key);
+                    let fan = self.fan.borrow();
+                    match value {
+                        Some(value) => {
+                            if let Some(groups) = fan.keys.get(&(table.clone(), column, value)) {
+                                wake(groups, table, *row, key);
+                            }
+                        }
+                        // The creator's account is unknown: every live
+                        // query keyed by a creator of the table wakes.
+                        None => {
+                            for ((t, c, _), groups) in &fan.keys {
+                                if t == table && *c == column {
+                                    wake(groups, table, *row, key);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1836,18 +2017,24 @@ impl Store {
             if let Some(groups) = self.fan.borrow().tables.get(&image.table) {
                 wake(groups, &image.table, row, &image.key);
             }
-            let fan = self.fan.borrow();
-            let Some(columns) = fan.key_columns.get(&image.table) else {
+            let Some(columns) = self.fan.borrow().key_columns.get(&image.table).cloned() else {
                 continue;
             };
             for (column, cell) in &image.cells {
-                if columns.contains(column)
-                    && let Some(groups) = self.fan.borrow().keys.get(&(
-                        image.table.clone(),
-                        column.clone(),
-                        canon(&Sql::from(cell)),
-                    ))
-                {
+                // A dropped image carries its authors resolved: the creator
+                // key matches its account cell.
+                let column = match column.as_str() {
+                    "$createdBy.account" => CREATOR_KEY,
+                    column => column,
+                };
+                if !columns.contains(column) {
+                    continue;
+                }
+                if let Some(groups) = self.fan.borrow().keys.get(&(
+                    image.table.clone(),
+                    column.to_owned(),
+                    canon(&Sql::from(cell)),
+                )) {
                     wake(groups, &image.table, row, &image.key);
                 }
             }
@@ -2207,7 +2394,7 @@ impl Store {
             if reset
                 && let Some(pinned) = &group.prepared.schema
                 && let Some(policies) = &pinned.policies_from
-                && let Some(governed) = self.regoverned(pinned.jazz.version_id(), policies)
+                && let Some(governed) = self.regoverned(pinned.version, policies)
             {
                 group.prepared.schema = Some(governed);
             }
@@ -2282,25 +2469,59 @@ impl Store {
     /// Old (pre-commit, from history) and new (current) values of the
     /// watched key columns of one changed row. "New" covers the row on every
     /// branch: a copy-on-write head row replaces, in a branch view, the base
-    /// row a subscription saw, so the base image must wake it too.
+    /// row a subscription saw, so the base image must wake it too. A value
+    /// is `None` when it could not be known (see [`Self::key_canon`]); when
+    /// the row could not be read at all, its creator is unknown.
     pub(super) async fn images(
         &self,
         table: &str,
         row: RowUuid,
         key: &[u8],
         columns: &BTreeSet<String>,
-    ) -> Vec<Vec<(String, String)>> {
-        self.stored_images(table, row, key, columns)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|image| {
-                image
-                    .into_iter()
-                    .map(|(column, cell)| (column, canon(&cell)))
-                    .collect()
-            })
-            .collect()
+    ) -> Vec<Vec<(String, Option<String>)>> {
+        let mut images = Vec::new();
+        #[cfg(any(test, feature = "testing"))]
+        let failed = FAIL_ROW_IMAGES.with(std::cell::Cell::get);
+        #[cfg(not(any(test, feature = "testing")))]
+        let failed = false;
+        let stored = if failed {
+            None
+        } else {
+            self.stored_images(table, row, key, columns).await
+        };
+        let Some(stored) = stored else {
+            if columns.contains(CREATOR_KEY) {
+                images.push(vec![(CREATOR_KEY.to_owned(), None)]);
+            }
+            return images;
+        };
+        for image in stored {
+            let mut canons = Vec::with_capacity(image.len());
+            for (column, cell) in image {
+                let value = self.key_canon(&column, &cell).await;
+                canons.push((column, value));
+            }
+            images.push(canons);
+        }
+        images
+    }
+
+    /// A stored cell's canonical form as a key on `column` matches it: the
+    /// creator code as its account ([`CREATOR_KEY`]), anything else as
+    /// stored. `None` when the code's account could not be read: no key
+    /// can be named, so the caller wakes every creator key of the table.
+    async fn key_canon(&self, column: &str, cell: &Sql) -> Option<String> {
+        if column == CREATOR_KEY
+            && let Sql::Integer(code) = cell
+        {
+            #[cfg(any(test, feature = "testing"))]
+            if FAIL_CREATOR_LOOKUPS.with(std::cell::Cell::get) {
+                return None;
+            }
+            let (account, _, _) = self.author_parts(*code).await.ok()?;
+            return Some(canon(&Sql::Blob(account.as_bytes().to_vec())));
+        }
+        Some(canon(cell))
     }
 
     /// [`Self::images`] as stored cells; `None` when they could not be read.
@@ -4777,8 +4998,14 @@ impl EvidenceWalk<'_> {
                 table_column,
                 id_column,
                 tables,
+                branch_column,
             } => {
-                if !column(table_column, own) || !column(id_column, own) {
+                if !column(table_column, own)
+                    || !column(id_column, own)
+                    || branch_column
+                        .as_deref()
+                        .is_some_and(|branch| !column(branch, own))
+                {
                     return false;
                 }
                 for name in tables {
@@ -4970,7 +5197,12 @@ pub(super) fn stored_pins(
 
 /// `column = session value` required of the protected row itself: the
 /// policy is that comparison, or a conjunction containing it.
-fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(String, String)> {
+/// Also whether the value is `session.user` itself.
+fn row_pin(
+    table: &Table,
+    policy: &PolicyExpr,
+    session: &Session,
+) -> Option<(String, String, bool)> {
     use crate::tools::PolicyValue;
     match policy {
         PolicyExpr::Cmp {
@@ -4981,7 +5213,7 @@ fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(Str
             session_value_for(path, table.column_type(column), session)
                 .as_ref()
                 .and_then(canon_value)
-                .map(|value| (column.clone(), value))
+                .map(|value| (column.clone(), value, path.as_slice() == ["user"]))
         }
         PolicyExpr::And(list) => list.iter().find_map(|p| row_pin(table, p, session)),
         _ => None,

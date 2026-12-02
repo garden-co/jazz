@@ -897,3 +897,62 @@ fn a_merge_past_its_budget_is_reported_to_the_host() {
         "taken once"
     );
 }
+
+/// A merge decision reads only the row's versions from what the write was
+/// built on up to the write (SPEC 4 §4.3), never the row's whole history:
+/// on the fast path, and when it merges.
+#[test]
+fn a_merge_decision_reads_only_the_versions_since_the_write_s_base() {
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "The cat sat."), ("title", "0")]);
+    // A long history the decisions below must not read.
+    for n in 1..=40 {
+        let tx = net.edit(1, row, &[("title", &n.to_string())]);
+        net.settle(1, tx);
+    }
+    // Nothing concurrent: the base and nothing else.
+    let before = net.core.decision_reads_for_test();
+    let fast = net.edit(0, row, &[("body", "The cat sat down.")]);
+    net.settle(0, fast);
+    assert_eq!(net.core.decision_reads_for_test() - before, 1);
+    // Concurrent edits to the body: the base, the two versions alice
+    // missed, and nothing older.
+    net.offline(0);
+    let alice = net.edit(0, row, &[("body", "The black cat sat down.")]);
+    let bob = net.edit(1, row, &[("title", "bob")]);
+    net.settle(1, bob);
+    let carol = net.edit(1, row, &[("body", "The cat sat down!")]);
+    net.settle(1, carol);
+    let before = net.core.decision_reads_for_test();
+    net.online(0);
+    net.settle(0, alice);
+    assert_eq!(net.core.decision_reads_for_test() - before, 3);
+    net.assert_everywhere(row, "body", "The black cat sat down!");
+}
+
+/// An offline chain's decision reads down to its floor, link by link, and
+/// no further.
+#[test]
+fn a_chain_s_merge_decision_reads_down_to_its_floor_only() {
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "one two three"), ("title", "0")]);
+    for n in 1..=40 {
+        let tx = net.edit(1, row, &[("title", &n.to_string())]);
+        net.settle(1, tx);
+    }
+    net.offline(0);
+    let first = net.edit(0, row, &[("body", "one two three four")]);
+    let second = net.edit(0, row, &[("title", "alice")]);
+    let third = net.edit(0, row, &[("body", "zero one two three four")]);
+    let bob = net.edit(1, row, &[("body", "one TWO three")]);
+    net.settle(1, bob);
+    let before = net.core.decision_reads_for_test();
+    net.online(0);
+    net.settle(0, first);
+    net.settle(0, second);
+    net.settle(0, third);
+    // first: its floor and bob's; third: its floor, bob's and its two
+    // links (second's title-only write merges nothing and reads nothing).
+    assert_eq!(net.core.decision_reads_for_test() - before, 2 + 4);
+    net.assert_everywhere(row, "body", "zero one TWO three four");
+}

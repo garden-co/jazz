@@ -90,6 +90,7 @@ pub const COLUMN_KEYS: &[&str] = &[
     "optional",
     "default",
     "merge",
+    "mergeFn",
     "references",
     "transform",
 ];
@@ -635,10 +636,13 @@ fn read_tables(
             descriptor.references = Some(TableName::from(target.as_str()));
         }
     }
+    super::encryption::copy_text_merges(&schema, &mut entries);
     for (table, entry) in &entries {
         super::encryption::check_version_entry(table, entry, &schema, codegen.is_some())
             .map_err(|(at, message)| refuse(format!("{path}.{table}.encryption{at}"), message))?;
     }
+    super::encryption::check_sealed_text_columns(&schema, Some(&entries))
+        .map_err(|(table, (at, message))| refuse(format!("{path}.{table}{at}"), message))?;
     Ok((schema, entries))
 }
 
@@ -804,6 +808,7 @@ fn read_encrypted_column(spec: &Json, path: &str) -> Result<EncryptedColumn, Ref
         return Ok(EncryptedColumn {
             plain: read_plain(spec, path, true)?,
             sealed_type: None,
+            merge: None,
         });
     }
     only_keys(object(spec, path)?, ENCRYPTED_COLUMN_KEYS, path)?;
@@ -820,6 +825,7 @@ fn read_encrypted_column(spec: &Json, path: &str) -> Result<EncryptedColumn, Ref
         sealed_type: sealed
             .map(|ty| read_plain(ty, &format!("{path}.sealedType"), false))
             .transpose()?,
+        merge: None,
     })
 }
 
@@ -832,6 +838,8 @@ fn plain_type(column: &ColumnDescriptor, spec: &Json, path: &str) -> Result<(), 
         Some("default")
     } else if column.merge_strategy.is_some() {
         Some("merge")
+    } else if column.merge_fn.is_some() {
+        Some("mergeFn")
     } else if column.references.is_some() {
         Some("references")
     } else {
@@ -904,6 +912,29 @@ fn read_column(name: &str, spec: &Json, path: &str) -> Result<ColumnDescriptor, 
                     ));
                 }
             });
+        }
+        if let Some(version) = spec.get("mergeFn") {
+            let at = format!("{path}.mergeFn");
+            let version = match version {
+                Json::Number(number) => number.parse::<u32>().ok(),
+                _ => None,
+            }
+            .filter(|version| *version >= 1)
+            .ok_or_else(|| refuse(&at, "must be a merge-function version: an integer from 1"))?;
+            if !descriptor
+                .merge_strategy
+                .is_some_and(ColumnMergeStrategy::is_text)
+            {
+                return Err(refuse(
+                    at,
+                    "a merge-function version is only for a column with a text merge strategy \
+                     (\"text\", \"markdown\" or \"html\")",
+                ));
+            }
+            // Version 1 is the default: naming it changes nothing.
+            descriptor.merge_fn = crate::tools::public_schema::normalized_merge_fn(Some(version));
+            crate::tools::public_schema::check_supported_merge_fn(&descriptor)
+                .map_err(|message| refuse(&at, message))?;
         }
         if let Some(target) = spec.get("references") {
             descriptor.references = Some(TableName::from(string(
@@ -1632,7 +1663,10 @@ fn with_transform(spec: Json, transform: &str) -> Json {
 
 fn write_column(column: &ColumnDescriptor, references: Option<&TableName>) -> Result<Json, String> {
     let ty = write_type(&column.column_type)?;
-    let plain = column.default.is_none() && column.merge_strategy.is_none() && references.is_none();
+    let plain = column.default.is_none()
+        && column.merge_strategy.is_none()
+        && column.merge_fn.is_none()
+        && references.is_none();
     if plain && let Json::String(name) = &ty {
         return Ok(Json::String(if column.nullable {
             format!("{name}?")
@@ -1662,6 +1696,9 @@ fn write_column(column: &ColumnDescriptor, references: Option<&TableName>) -> Re
                 ColumnMergeStrategy::Html => "html",
             }),
         ));
+    }
+    if let Some(version) = column.merge_fn {
+        fields.push(("mergeFn".into(), Json::Number(version.to_string())));
     }
     if let Some(target) = references {
         fields.push(("references".into(), Json::string(target.as_str())));

@@ -15,6 +15,7 @@ import {
 } from "../dev/codegen-napi.js";
 import { createAppMigration, generateApp } from "../dev/project.js";
 import { printTs } from "../printer/cli.js";
+import { loadNapiModule } from "../runtime/testing/napi-runtime-test-utils.js";
 
 const { createWorkspace } = createCliFixtures(import.meta.url);
 
@@ -47,6 +48,12 @@ async function generated(root: string): Promise<{ app: string; permissions: stri
 async function written(handWritten: string, files: { app: string; permissions: string }) {
   const by = (JSON.parse(files.app) as { $generated: { by: string } }).$generated.by;
   return (await writeAppFiles(handWritten, files.permissions, { generated: { by } })).app;
+}
+
+/** Whether the jazz-napi under test takes encrypted text columns (the `e2ee-text-merge` gate). */
+async function textMergeGate(): Promise<boolean> {
+  const napi = (await loadNapiModule()) as { __testE2eeTextMerge?: () => boolean };
+  return napi.__testE2eeTextMerge?.() === true;
 }
 
 function withoutMarker(text: string): unknown {
@@ -665,20 +672,77 @@ messages: s.table(
     ).toMatch(/messages: encrypted columns \(text\) need the table's space/);
   });
 
-  it("a merge strategy on an encrypted column, declared before or after", async () => {
-    for (const text of [
-      's.string().merge("text").encrypted()',
-      's.string().encrypted().merge("text")',
+  it("counter and g-set on an encrypted column", async () => {
+    for (const column of [
+      's.int().merge("counter").encrypted()',
+      's.array(s.string()).encrypted().merge("g-set")',
     ]) {
       expect(
         await refusal(`${ROOMS}
 messages: s.table(
-  { roomId: s.uuid(), text: ${text} },
+  { roomId: s.uuid(), text: ${column} },
   { room: s.rel("rooms", "roomId") },
   { space: "room" },
 ),`),
       ).toMatch(/messages\.text: an encrypted column takes no merge strategy/);
     }
+  });
+
+  // A text strategy on an encrypted string column makes an encrypted text
+  // column (E2EE §1.5), behind the `e2ee-text-merge` gate: without it the
+  // column is refused as before; with it, the strategy goes on the stored
+  // `bytes` column and the entry declares the string.
+  it("a text strategy on an encrypted string column, declared before or after", async () => {
+    const gated = await textMergeGate();
+    for (const text of [
+      's.string().merge("text").encrypted()',
+      's.string().encrypted().merge("markdown")',
+      's.string().optional().merge("html").encrypted()',
+    ]) {
+      const tables = `${ROOMS}
+messages: s.table(
+  { roomId: s.uuid(), text: ${text} },
+  { room: s.rel("rooms", "roomId") },
+  { space: "room" },
+),`;
+      if (!gated) {
+        expect(await refusal(tables)).toMatch(
+          /messages\.text: an encrypted column takes no merge strategy/,
+        );
+        continue;
+      }
+      const root = await project(`
+import { schema as s } from "jazz-tools";
+
+export const schema = s.defineSchema({
+${tables}
+});
+`);
+      const app = JSON.parse((await generated(root)).app) as {
+        tables: { messages: { columns: { text: unknown }; encryption: { columns: unknown } } };
+      };
+      const strategy = /merge\("(\w+)"\)/.exec(text)![1];
+      expect(app.tables.messages.columns.text).toEqual({ type: "bytes", merge: strategy });
+      expect(app.tables.messages.encryption.columns).toEqual({
+        text: text.includes("optional") ? "string?" : "string",
+      });
+    }
+  });
+
+  it("an equality index on an encrypted text column, where the gate takes them", async () => {
+    const gated = await textMergeGate();
+    expect(
+      await refusal(`${ROOMS}
+messages: s.table(
+  { roomId: s.uuid(), text: s.string().merge("text").encrypted({ equality: true }) },
+  { room: s.rel("rooms", "roomId") },
+  { space: "room" },
+),`),
+    ).toMatch(
+      gated
+        ? /an encrypted text column takes no equality index/
+        : /messages\.text: an encrypted column takes no merge strategy/,
+    );
   });
 });
 

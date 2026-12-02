@@ -1141,6 +1141,62 @@ fn a_rotation_that_leaves_a_rest_compacts_once_the_rest_is_sent() {
     });
 }
 
+/// Contract: the rest of a rotation that a failing sync sends still leads
+/// to the author's step. Alice rotates a space of 101 other members, so one
+/// is left. Her next sync fails before it serves anything, and still sends
+/// that last delivery, with no pass after it; it deletes nothing. Her next
+/// sync deletes every delivery of the replaced version.
+///
+/// ```text
+/// alice ──successor + 100 deliveries──► server
+/// alice sync ✗ early ──batch: 1 delivery──► server     (no pass)
+/// alice sync ──delete 100, then 1 of the old version──► server
+/// ```
+#[test]
+fn a_rest_sent_by_a_failing_sync_compacts_on_the_next_sync() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 0xa1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 1..=u8::try_from(DELIVERY_BATCH + 1).unwrap() {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), DELIVERY_BATCH + 1);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+        };
+        sync().unwrap();
+
+        assert_eq!(alice.rotate(&server, space), DELIVERY_BATCH);
+        let current = versions(&server, space).pop().unwrap();
+        let delivered = || {
+            all(
+                &server,
+                Query::from(SPACE_DELIVERIES).filter(eq(col("keyEpochId"), lit(current.clone()))),
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(delivered(), DELIVERY_BATCH);
+        alice.client.fail_next_sync_for_test();
+        assert!(sync().is_err());
+        assert_eq!(delivered(), DELIVERY_BATCH + 1);
+        assert_eq!(live(&server, space), [members.clone(), members.clone()]);
+        sync().unwrap();
+        assert_eq!(live(&server, space), [BTreeSet::new(), members]);
+    });
+}
+
 /// Alice may compact her empty space. Bob cannot compact it even when the
 /// membership policy hides its root from him.
 #[test]

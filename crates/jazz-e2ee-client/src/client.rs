@@ -845,6 +845,171 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// The full acquisitions (`"acquire"`), passes (`"pass"`) and steps of
+    /// the session's background pass (`"background"`, before that step's
+    /// own work) run since the last call, in order, each with its space.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn take_work_for_test(&self) -> Vec<(&'static str, jazz::e2ee::SpaceAddress)> {
+        std::mem::take(&mut self.shared.member_watch.borrow_mut().work)
+            .into_iter()
+            .map(|(kind, space)| (kind, crate::state::db_address(&space)))
+            .collect()
+    }
+
+    /// Makes the background pass's step of `space` wait forever (`None`:
+    /// none), as one held up by a slow server would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_background_step_of_for_test(&self, space: Option<&jazz::e2ee::SpaceAddress>) {
+        self.shared.member_watch.borrow_mut().hold_background_space =
+            space.map(crate::state::unchecked_address);
+    }
+
+    /// Queues `rows` rows of `table` in `space` left out for want of
+    /// version `epoch_id`, as reads would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queue_missing_for_test(
+        &self,
+        table: &str,
+        space: &jazz::e2ee::SpaceAddress,
+        epoch_id: &str,
+        rows: usize,
+    ) {
+        for _ in 0..rows {
+            self.shared.missing(crate::state::Missing {
+                table: table.to_owned(),
+                id: jazz::ids::RowUuid(uuid::Uuid::new_v4()),
+                column: "body".to_owned(),
+                space: crate::state::unchecked_address(space),
+                epoch_id: epoch_id.to_owned(),
+            });
+        }
+    }
+
+    /// Makes the next `count` listings of the background pass's spaces
+    /// fail, as a failed read of the local store would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_background_lists_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_background_lists = count;
+    }
+
+    /// Makes the steps of the session's background pass wait forever, as
+    /// one held up by a slow server would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_background_steps_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_background = hold;
+    }
+
+    /// Leaves the rest of a rotation of `space` pending, its retry due
+    /// `after` from now: what a failed batch leaves.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_retry_in_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+        after: std::time::Duration,
+    ) -> Result<(), ClientError> {
+        let now = self.shared.now();
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .pending_deliveries
+            .insert(
+                crate::spaces::protocol_address(space)?,
+                crate::state::PendingRotation {
+                    accounts: vec![uuid::Uuid::new_v4().to_string()],
+                    failures: 1,
+                    retry_at: Some(now + after),
+                },
+            );
+        Ok(())
+    }
+
+    /// Makes the next `count` completions of another device's removal
+    /// request refused (`device-not-active`) before they read.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn refuse_removal_completions_for_test(&self, count: u32) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .refuse_removal_completions
+            .0 = count;
+    }
+
+    /// How many completions of another device's removal request were
+    /// attempted.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn removal_completions_for_test(&self) -> u32 {
+        self.shared
+            .member_watch
+            .borrow()
+            .refuse_removal_completions
+            .1
+    }
+
+    /// Makes the next call completing removal requests fail its account
+    /// read, once, after it has `outcomes` outcomes, as a database that
+    /// fails between two completions would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_removal_read_after_for_test(&self, outcomes: usize) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .fail_removal_read_after = Some(outcomes);
+    }
+
+    /// The devices whose removal requests completions were attempted for,
+    /// in order.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn removal_completion_devices_for_test(&self) -> Vec<String> {
+        self.shared
+            .member_watch
+            .borrow()
+            .removal_completion_devices
+            .clone()
+    }
+
+    /// Lowers the bound of the member-change queue to `bound` (the queue of
+    /// member removals has none), so that a test passes it with a few rows.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn bound_member_queue_for_test(&self, bound: usize) {
+        self.shared.member_watch.borrow_mut().member_queue_bound = Some(bound);
+    }
+
+    /// Makes each rotation's own batch deliver to at most `recipients`
+    /// members, leaving the others to its rest, so that a test reaches a
+    /// later batch with a few members.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_rotation_first_batch_for_test(&self, recipients: usize) {
+        self.shared.member_watch.borrow_mut().rotation_first_batch = Some(recipients);
+    }
+
+    /// Makes the next rotation run past its deadline after staging its
+    /// rows, before it publishes them, as a slow one would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn expire_next_rotation_for_test(&self) {
+        self.shared.member_watch.borrow_mut().expire_next_rotation = true;
+    }
+
+    /// Makes every delivery pass drop its writes instead of publishing
+    /// them, as a server that hides them would make them look.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hide_pass_writes_for_test(&self, hide: bool) {
+        self.shared.member_watch.borrow_mut().hide_pass_writes = hide;
+    }
+
     /// Makes the next `count` full acquisitions of a space fail, as a
     /// failed read of the space would.
     #[doc(hidden)]
@@ -855,7 +1020,8 @@ impl E2eeClient {
 
     /// The rest of this device's last rotation of `space`, if any is
     /// pending: its failed attempts in a row, and how long until its next
-    /// attempt may run (`None`: no wait).
+    /// attempt may run (`None`: no wait). A rotation with every delivery
+    /// sent and only its author's step queued has no rest.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn pending_rotation_for_test(
@@ -870,12 +1036,32 @@ impl E2eeClient {
             .borrow()
             .pending_deliveries
             .get(&space)
+            .filter(|pending| !pending.accounts.is_empty())
             .map(|pending| {
                 (
                     pending.failures,
                     pending.retry_at.map(|at| at.saturating_duration_since(now)),
                 )
             }))
+    }
+
+    /// The members the rest of this device's last rotation of `space` still
+    /// delivers to, in its order (empty: nothing pending).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_rest_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Vec<String>, ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .pending_deliveries
+            .get(&space)
+            .map(|pending| pending.accounts.clone())
+            .unwrap_or_default())
     }
 
     /// When the runtime is next woken to retry the rest of a rotation:
@@ -886,6 +1072,92 @@ impl E2eeClient {
         let now = self.shared.now();
         self.next_rotation_retry()
             .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Makes the next `count` delivery passes fail before they read, as a
+    /// failed read of the space would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_passes_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_passes = count;
+    }
+
+    /// Moves the held clock ([`E2eeClient::advance_settle_clock`]) on by
+    /// `by` right after the next failed pass over a space whose members
+    /// this client changed, or failed attempt at the rest of a rotation,
+    /// once: the turn that ran it outlasts the retry's wait.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn outlast_next_retry_wait_for_test(&self, by: std::time::Duration) {
+        self.shared.member_watch.borrow_mut().outlast_retry_wait = Some(by);
+    }
+
+    /// Makes each delivery pass write at most `batches` batches of at most
+    /// `deliveries` deliveries, so that a test reaches the bounds with a
+    /// few members.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn limit_passes_for_test(&self, batches: usize, deliveries: usize) {
+        self.shared.member_watch.borrow_mut().pass_limits = Some((batches, deliveries));
+    }
+
+    /// Makes delivery passes wait after their last read, before they settle
+    /// the queue of member changes, until called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_passes_after_read_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
+    }
+
+    /// Whether a delivery pass is waiting after its last read (see
+    /// [`E2eeClient::hold_passes_after_read_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pass_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().pass_held
+    }
+
+    /// The pass over `space` this client still owes after changing its
+    /// members, if any: its failed or premature passes in a row, and how
+    /// long until the next may run (`None`: no wait).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pending_member_pass_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Option<(u32, Option<std::time::Duration>)>, ClientError> {
+        let now = self.shared.now();
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .member_passes
+            .get(&space)
+            .map(|pending| {
+                (
+                    pending.failures,
+                    pending.retry_at.map(|at| at.saturating_duration_since(now)),
+                )
+            }))
+    }
+
+    /// When the runtime is next woken to retry a pass over a space whose
+    /// members this client changed: how long from now (`None`: none).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn next_member_pass_retry_for_test(&self) -> Option<std::time::Duration> {
+        let now = self.shared.now();
+        self.next_member_pass_retry()
+            .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Makes the next `count` openings of the key watch fail, as a failed
+    /// subscription would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_watch_opens_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_watch_opens = count;
     }
 
     /// Makes the next [`E2eeClient::sync_spaces`] fail before it serves
