@@ -1228,7 +1228,12 @@ impl E2eeClient {
     /// Cancel-safe: the annotations stay unsaved until their save is done,
     /// so a call dropped part-way (a waiting read cut at its deadline)
     /// loses nothing, and the next call saves them.
+    ///
+    /// Saves are serialized, each taking its snapshot under the documents
+    /// lock: a later save always holds what an earlier one did, so an older
+    /// annotation never overwrites a newer one (`Pending` over `Resolved`).
     pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
+        let _documents = self.documents.lock().await;
         let (new, through) = self.shared.merges.borrow().to_save();
         if new.is_empty() {
             return Ok(());
@@ -1238,11 +1243,11 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Under the documents lock ([`Self::keep_merge_annotations`]).
     async fn save_annotations(&self, new: &[jazz::db::MergeAnnotation]) -> Result<(), ClientError> {
         use crate::merges::{
             ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
         };
-        let _documents = self.documents.lock().await;
         for _ in 0..SAVE_ATTEMPTS {
             self.ensure_open()?;
             let stored = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await?;

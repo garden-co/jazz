@@ -1800,3 +1800,93 @@ fn a_waiting_subscription_waits_again_for_a_mark_its_result_finds() {
         .and_then(|r| r.row.cell("body"));
     assert_eq!(body, expected);
 }
+
+/// Contract: two saves of merge annotations that overlap (a waiting read's
+/// and the runtime's pass) keep the newer annotation of a cell, whichever
+/// gets the documents lock first: the older snapshot never overwrites it,
+/// so a restart offline does not read a resolved mark as pending again.
+///
+/// ```text
+/// key save holds the lock (stalled)
+/// pass:  note Pending ─ keep ──────────── waits for the lock ──┐ (woken, polled last)
+/// read:  note Resolved ─ keep ── takes the lock first, saves ──┘
+/// ```
+#[test]
+fn overlapping_annotation_saves_keep_the_newer_annotation() {
+    use jazz::db::{CellOrigin, MergeAnnotation};
+    use std::task::{Context, Poll, Waker};
+    let net = Net::new(1, ColumnMergeStrategy::Text, false);
+    let memory = MemoryStore::new();
+    // A key save holds the documents lock until released.
+    let released = Rc::new(std::cell::Cell::new(true));
+    let store = {
+        let released = Rc::clone(&released);
+        Rc::new(jazz_e2ee_client::testing::StoreWithSaveHook::new(
+            memory.clone(),
+            move |_, doc, _, _| {
+                let stalls = doc != "merge-annotations";
+                let released = Rc::clone(&released);
+                Box::pin(std::future::poll_fn(move |_| {
+                    if !stalls || released.get() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            },
+        ))
+    };
+    let (client, db) = net.device(store, None, 9);
+    let (docs, body) = db.stored_column_for_test("docs", "body");
+    let row = RowUuid::from_bytes([0xd0; 16]);
+    let annotation = |origin: CellOrigin| MergeAnnotation {
+        table: docs.clone(),
+        id: *row.0.as_bytes(),
+        key: Vec::new(),
+        at: 100,
+        column: body.clone(),
+        origin,
+    };
+    let hooks = client.hooks();
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        released.set(false);
+        let held = net.key.clone().unwrap();
+        client.record_fixture_rotation_check(held.address());
+        let mut key_save = std::pin::pin!(client.keep(held));
+        assert!(
+            key_save.as_mut().poll(&mut cx).is_pending(),
+            "the key save holds the lock"
+        );
+        // The runtime's pass: the mark as pending, waiting for the lock.
+        hooks.merge_annotations_received(&[annotation(CellOrigin::Pending(Vec::new(), 100))]);
+        let mut older = std::pin::pin!(client.keep_merge_annotations());
+        assert!(older.as_mut().poll(&mut cx).is_pending());
+        // It is resolved meanwhile.
+        hooks.merge_annotations_received(&[annotation(CellOrigin::Resolved(Vec::new(), 100))]);
+        released.set(true);
+        assert!(key_save.as_mut().poll(&mut cx).is_ready());
+        // A waiting read's keep takes the free lock before the woken pass.
+        let mut newer = std::pin::pin!(client.keep_merge_annotations());
+        let mut newer_done = newer.as_mut().poll(&mut cx).is_ready();
+        let mut older_done = false;
+        for _ in 0..100 {
+            if !older_done {
+                older_done = older.as_mut().poll(&mut cx).is_ready();
+            }
+            if !newer_done {
+                newer_done = newer.as_mut().poll(&mut cx).is_ready();
+            }
+        }
+        assert!(older_done && newer_done);
+    }
+    drop((hooks, client, db));
+
+    let (client, db) = net.device(Rc::new(memory), None, 9);
+    block_on(client.restore_merge_annotations(&db)).unwrap();
+    assert_eq!(
+        db.received_origin_for_test("docs", row, &[], "body", 100)
+            .unwrap(),
+        Some(CellOrigin::Resolved(Vec::new(), 100))
+    );
+}
