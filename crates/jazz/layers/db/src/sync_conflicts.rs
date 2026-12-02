@@ -77,6 +77,52 @@ impl Built {
     }
 }
 
+/// A text merge input named by version, from metadata alone (E2EE §5.7,
+/// "Cell refs"): what a plaintext merge reads, and what an encrypted
+/// column's mark records.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CellRef {
+    /// The value the version at (branch key, seq) stored for the column,
+    /// exactly as its writer sent it.
+    Sent(Vec<u8>, u64),
+    /// The column's effective value in the image of the version at
+    /// (branch key, seq).
+    Effective(Vec<u8>, u64),
+}
+
+impl CellRef {
+    /// The ref in the merge-input refs encoding, version 1
+    /// (E2EE_CRYPTO_FORMAT, "Merge-input refs"): kind, then the branch key
+    /// with its four-byte length, then the seq, big-endian.
+    pub fn encode(&self) -> Vec<u8> {
+        let (kind, key, seq) = match self {
+            CellRef::Sent(key, seq) => (1u8, key, *seq),
+            CellRef::Effective(key, seq) => (2u8, key, *seq),
+        };
+        let mut out = Vec::with_capacity(13 + key.len());
+        out.push(kind);
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out
+    }
+
+    /// A ref in that encoding; `None` when it is malformed (another kind
+    /// byte, a short field or trailing bytes).
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&kind, rest) = bytes.split_first()?;
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let key = rest.get(4..4 + len)?.to_vec();
+        let seq = rest.get(4 + len..)?;
+        let seq = u64::from_be_bytes(seq.try_into().ok()?);
+        match kind {
+            1 => Some(CellRef::Sent(key, seq)),
+            2 => Some(CellRef::Effective(key, seq)),
+            _ => None,
+        }
+    }
+}
+
 /// One accepted version of a row, as the conflict walk reads it.
 struct Version {
     seq: u64,
@@ -839,22 +885,22 @@ impl Store {
         built: Built,
         before: u64,
         column: &str,
-    ) -> Result<Option<Sql>, Error> {
+    ) -> Result<Option<CellRef>, Error> {
         let (knew, window) = self.chain_window((table, row, key), built, before).await?;
         let code = self.column_code(table, column).await?;
         let missed = window
             .iter()
             .any(|v| !knew.saw(v.seq) && authors(v.cols.as_deref(), code));
-        let cell = if missed {
-            self.built_cell((table, row, key), built, column, &window)
+        let base = if missed {
+            self.built_ref((table, row, key), built, column, &window)
                 .await?
         } else {
             None
         };
         #[cfg(feature = "testing")]
-        self.check_whole_row_merge_base((table, row, key), built, before, column, &cell)
+        self.check_whole_row_merge_base((table, row, key), built, before, column, &base)
             .await?;
-        Ok(cell)
+        Ok(base)
     }
 
     /// The value stored column `column` of a row had in the version
@@ -867,12 +913,12 @@ impl Store {
         (table, row, key): (&str, RowUuid, &[u8]),
         built: Built,
         column: &str,
-    ) -> Result<Option<Sql>, Error> {
+    ) -> Result<Option<CellRef>, Error> {
         let (Built::Seq(top) | Built::On(top)) = built;
         let (_, window) = self
             .chain_window((table, row, key), built, top.saturating_add(1))
             .await?;
-        self.built_cell((table, row, key), built, column, &window)
+        self.built_ref((table, row, key), built, column, &window)
             .await
     }
 
@@ -892,7 +938,7 @@ impl Store {
         built: Built,
         before: u64,
         column: &str,
-        bounded: &Option<Sql>,
+        bounded: &Option<CellRef>,
     ) -> Result<(), Error> {
         let history = self.accepted_versions(table, row, key).await?;
         let knew = Knowledge::of(built, &history);
@@ -905,7 +951,7 @@ impl Store {
         };
         let reads = self.decision_reads.get();
         let whole = if missed(0) {
-            self.built_cell((table, row, key), built, column, &history)
+            self.built_ref((table, row, key), built, column, &history)
                 .await?
         } else {
             None
@@ -920,20 +966,27 @@ impl Store {
                     && !missed(lowest_link),
                 "the bounded merge decision for {table} row {row:?} at {before} differs from the whole-row read",
             );
+            self.blind_link_fast_paths
+                .set(self.blind_link_fast_paths.get() + 1);
         }
         Ok(())
     }
 
-    async fn built_cell(
+    /// The merge input `built` names for column `column` (E2EE §5.7, "Cell
+    /// refs"), from metadata alone: the newest link of the writer's chain
+    /// that authored the column, as the link sent it, or else the version
+    /// the chain's floor names, as stored. `None` when the chain ends at a
+    /// link with no base before any link authored the column.
+    async fn built_ref(
         &self,
         (table, row, key): (&str, RowUuid, &[u8]),
         built: Built,
         column: &str,
         history: &[Version],
-    ) -> Result<Option<Sql>, Error> {
+    ) -> Result<Option<CellRef>, Error> {
         let code = self.column_code(table, column).await?;
         let mut link = built;
-        let (at, sent) = loop {
+        loop {
             match link {
                 Built::Seq(floor) => {
                     // `history` starts at the floor: the version at or just
@@ -947,28 +1000,39 @@ impl Store {
                             at
                         }
                     };
-                    break (at, None);
+                    return Ok(at.map(|at| CellRef::Effective(key.to_vec(), at)));
                 }
                 Built::On(on) => {
                     let version = history.iter().find(|v| v.seq == on);
                     if version.is_none_or(|v| authors(v.cols.as_deref(), code)) {
-                        break (Some(on), Some(on));
+                        return Ok(Some(CellRef::Sent(key.to_vec(), on)));
                     }
                     // As in [`Knowledge::of`], a chain only runs back. A
                     // link with no base (a blind write) saw nothing before
                     // it: no base, so the write's value stands as sent.
                     match version.and_then(|v| v.built) {
                         Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => link = next,
-                        _ => break (None, None),
+                        _ => return Ok(None),
                     }
                 }
             }
-        };
-        let Some(at) = at else {
-            return Ok(None);
-        };
+        }
+    }
+
+    /// The stored cell of column `column` a ref names, on a plaintext
+    /// column: a `Sent` link's as-sent version when a text merge changed
+    /// it ([`STATE_AS_SENT`]), else the version itself.
+    pub(crate) async fn read_ref(
+        &self,
+        (table, row): (&str, RowUuid),
+        cell: &CellRef,
+        column: &str,
+    ) -> Result<Option<Sql>, Error> {
         let id = row.0.as_bytes().to_vec();
-        if let Some(on) = sent {
+        let (key, at) = match cell {
+            CellRef::Sent(key, at) | CellRef::Effective(key, at) => (key, *at),
+        };
+        if let CellRef::Sent(..) = cell {
             let sql = format!(
                 "SELECT {} FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3",
                 quote(column),
@@ -976,7 +1040,7 @@ impl Store {
             );
             let cell = self
                 .conn
-                .cached_row(&sql, crate::storage::params![id, key, -(on as i64)], |r| {
+                .cached_row(&sql, crate::storage::params![id, key, -(at as i64)], |r| {
                     r.get::<_, Sql>(0)
                 })
                 .await
@@ -993,15 +1057,48 @@ impl Store {
             quote(&format!("{table}__h")),
             column = quote(column),
         );
-        let cell = self
-            .conn
+        self.conn
             .cached_row(&sql, crate::storage::params![id, key, at as i64], |r| {
                 r.get::<_, Sql>(0)
             })
             .await
             .optional()
-            .map_err(storage)?;
-        Ok(cell)
+            .map_err(storage)
+    }
+
+    /// The first accepted version of a row on branch `key` after `after`
+    /// and at or before `upto` that authored column `column` (E2EE §5.7,
+    /// "Is a cell pending?"): one range read.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Step 5 serves origins.
+    pub(crate) async fn first_writer_after(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        column: &str,
+        after: u64,
+        upto: u64,
+    ) -> Result<Option<u64>, Error> {
+        let code = self.column_code(table, column).await?;
+        let versions = self
+            .versions_between(table, row, key, (after + 1, upto.saturating_add(1)))
+            .await?;
+        Ok(versions
+            .iter()
+            .find(|v| authors(v.cols.as_deref(), code))
+            .map(|v| v.seq))
+    }
+
+    /// The seq of the row's newest accepted version on branch `key` before
+    /// `seq`: the version a write landing at `seq` over that branch's image
+    /// holds (E2EE §5.7, `held`).
+    pub(crate) async fn held_seq(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        seq: u64,
+    ) -> Result<Option<u64>, Error> {
+        match seq.checked_sub(1) {
+            Some(below) => self.version_at_or_before(table, row, key, below).await,
+            None => Ok(None),
+        }
     }
 }
 
@@ -1286,8 +1383,14 @@ impl Db {
         let Some(built) = built else {
             return Ok(None);
         };
-        let Some(cell) = inner
+        let Some(base) = inner
             .merge_base((&stored, row, &[]), built, seq, &stored_column)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(cell) = inner
+            .read_ref((&stored, row), &base, &stored_column)
             .await?
         else {
             return Ok(None);
@@ -1303,6 +1406,14 @@ impl Db {
     #[cfg(feature = "testing")]
     pub fn decision_reads_for_test(&self) -> u64 {
         self.inner.without_overlay().decision_reads.get()
+    }
+
+    /// How many merge decisions took the fast path only because the read
+    /// is bounded: a chain ending at a blind link with a missed version
+    /// below it (SPEC 4 §4.3).
+    #[cfg(feature = "testing")]
+    pub fn blind_link_fast_paths_for_test(&self) -> u64 {
+        self.inner.without_overlay().blind_link_fast_paths.get()
     }
 
     /// How many as-sent versions of merged text writes this store keeps
