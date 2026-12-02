@@ -183,7 +183,7 @@ fn authored_overlap(left: Option<&[u8]>, right: Option<&[u8]>) -> bool {
 }
 
 /// Whether a bitmask authors column `code`; `None` authors every column.
-fn authors(cols: Option<&[u8]>, code: u32) -> bool {
+pub(crate) fn authors(cols: Option<&[u8]>, code: u32) -> bool {
     cols.is_none_or(|cols| {
         cols.get(code as usize / 8)
             .is_some_and(|byte| byte & (1 << (code % 8)) != 0)
@@ -273,7 +273,7 @@ impl Store {
     /// The code authored-column bitmasks give stored column `name` of
     /// `table`: its position in the row table, which only ever grows by
     /// `ADD COLUMN`, so a code never moves or is reused.
-    async fn column_code(&self, table: &str, name: &str) -> Result<u32, Error> {
+    pub(crate) async fn column_code(&self, table: &str, name: &str) -> Result<u32, Error> {
         if let Some(code) = self
             .column_codes
             .borrow()

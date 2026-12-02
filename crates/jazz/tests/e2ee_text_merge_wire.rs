@@ -1727,3 +1727,82 @@ fn an_inherited_row_through_a_view_ships_with_its_mark() {
         vec![("mark".to_owned(), at)]
     );
 }
+
+/// SPEC 8 §8.4 through a relay: an `Effective` input names a version. A
+/// relay that holds only an older version of the row, or none, cannot
+/// answer it from its store: it asks its upstream, and the reader receives
+/// the very version the ref names, never the relay's older one.
+#[test]
+fn a_relay_answers_an_effective_input_with_the_version_it_names() {
+    for relay_held_an_older_version in [true, false] {
+        let mut net = Net::new();
+        let a = net.join(0x51, "red");
+        let b = net.join(0x52, "red");
+        let all = current_wire_features();
+        let relay = open(0x60, true);
+        block_on(relay.set_identity_claims(author(0x60), claims("red")));
+        let tick_relay = |net: &Net| {
+            for _ in 0..12 {
+                block_on(relay.tick()).unwrap();
+                net.sync();
+            }
+        };
+        let _relay_sub = if relay_held_an_older_version {
+            // The relay holds the seed version, then misses the edits.
+            link_with(&net.core, &relay, author(0x60), "red", (all, all));
+            let sub = subscribe_doc(&relay);
+            tick_relay(&net);
+            Some(sub)
+        } else {
+            None
+        };
+        let at = net.concurrent_edit(a, b);
+        let decision = net
+            .core
+            .merge_decisions_for_test()
+            .into_iter()
+            .find(|d| d.at == at)
+            .unwrap();
+        let CellRef::Effective(_, held) = decision.held.clone() else {
+            panic!("held is an Effective ref: {decision:?}");
+        };
+        if !relay_held_an_older_version {
+            link_with(&net.core, &relay, author(0x60), "red", (all, all));
+        }
+        // The relay catches up to the newest image only: no edit between.
+        let tab = open(0x61, true);
+        block_on(tab.set_identity_claims(author(0x60), claims("red")));
+        link_with(&relay, &tab, author(0x60), "red", (all, all));
+        let _tab_sub = subscribe_doc(&tab);
+        let pump = |net: &Net| {
+            for _ in 0..12 {
+                block_on(tab.tick()).unwrap();
+                block_on(relay.tick()).unwrap();
+                net.sync();
+            }
+            block_on(tab.tick()).unwrap();
+        };
+        pump(&net);
+        assert!(
+            tab.fetch_merge_inputs("docs", doc(), MAIN, "body", at)
+                .unwrap()
+        );
+        pump(&net);
+        pump(&net);
+        let input = |db: &Db| {
+            block_on(db.stored_by_ref_for_test(
+                "docs",
+                doc(),
+                "body",
+                &CellRef::Effective(MAIN.to_vec(), held),
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            input(&tab),
+            Some(Value::Bytes(seal("from a"))),
+            "relay held an older version: {relay_held_an_older_version}"
+        );
+        assert_eq!(input(&tab), input(&net.core));
+    }
+}
