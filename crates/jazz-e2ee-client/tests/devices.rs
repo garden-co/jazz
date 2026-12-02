@@ -4888,3 +4888,541 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
         assert_eq!(count(&server, "__e2ee_commitments"), 0);
     });
 }
+
+/// Contract: when the runtime's completion of another device's removal
+/// request fails (here the random source refuses once, so its rotation
+/// fails), the runtime reports it and tries again after a wait, with no
+/// other change to the account: the device asking to leave is removed in
+/// the same session instead of keeping its keys until the next one.
+///
+/// ```text
+/// second ──request removal──► authority
+/// first's runtime ──complete ✗ (random)──► error reported, retry in 250 ms
+///                 ──complete ✓──► second removed
+/// ```
+#[test]
+fn a_failed_removal_completion_is_retried_by_the_runtime() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let fail_next = Rc::new(std::cell::Cell::new(false));
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(alice),
+            registry: jazz_e2ee::registry::Registry::builtin(),
+            random: Box::new(FlakyRandom {
+                fail_next: fail_next.clone(),
+            }),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, alice, &settings, 1, None);
+        let first = Device {
+            client,
+            db,
+            notes: None,
+            _link: link,
+        };
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let requester = second.id();
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        fail_next.set(true);
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        let removed = || {
+            client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
+        };
+        // The retry waits on the real clock: turn the runtime until then.
+        let mut reported = false;
+        let started = std::time::Instant::now();
+        while !removed() {
+            runtime.drive();
+            reported |= runtime.state()["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("random"));
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "not removed: {}",
+                runtime.state()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!fail_next.get(), "the first completion failed");
+        assert!(reported, "the failed completion was reported");
+        runtime.stop();
+    });
+}
+
+/// Contract: a completion of another device's removal request that is
+/// refused for good is reported once and not tried again on its own: only
+/// a failure that may pass is retried after a wait. Here the completion is
+/// refused (`device-not-active`) once; over the next 1.5 s, in which a
+/// failure that may pass would be retried at 250 ms, 750 ms and 1.75 s, the
+/// runtime attempts nothing more and the requester stays active.
+///
+/// ```text
+/// second ──request removal──► authority
+/// first's runtime ──complete ✗ (refused)──► reported; no retry
+/// ```
+#[test]
+fn a_refused_removal_completion_is_reported_and_not_retried() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        assert_eq!(second.status(&server, &[&first]), AccountStatus::Active);
+        let requester = second.id();
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        client.refuse_removal_completions_for_test(1);
+        drive(
+            &server,
+            &[&second.db, &db],
+            second.client.request_removal(&second.db),
+        )
+        .unwrap();
+        let removed = || {
+            client.with_account(|account| account.state.removed.contains(&requester)) == Some(true)
+        };
+        // A retry would wait on the real clock: turn the runtime meanwhile.
+        let mut reported = false;
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_millis(1500) {
+            runtime.drive();
+            reported |= runtime.state()["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("device-not-active"));
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reported, "the refusal was reported: {}", runtime.state());
+        assert_eq!(client.removal_completions_for_test(), 1, "tried again");
+        assert!(!removed());
+        runtime.stop();
+    });
+}
+
+/// Contract: when one call completes two devices' removal requests and one
+/// is refused for good while the other fails in a way that may pass, each
+/// outcome stays with its device: the refusal is reported, naming its
+/// device, and that device is left out while the account is unchanged;
+/// only the other is retried after the wait. Once that retry removes its
+/// device, the account has changed and the refused request is tried again.
+///
+/// ```text
+/// second, third ──request removal──► authority
+/// first's runtime ──complete A ✗ (refused), B ✗ (random)──► both reported
+///                 ──wait──► complete B ✓ (A left out)
+///                 ──account changed──► complete A ✓
+/// ```
+#[test]
+fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let fail_next = Rc::new(std::cell::Cell::new(false));
+        let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store: memory(),
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(alice),
+            registry: jazz_e2ee::registry::Registry::builtin(),
+            random: Box::new(FlakyRandom {
+                fail_next: fail_next.clone(),
+            }),
+            device_account: None,
+        }))
+        .unwrap();
+        let (db, link) = session(&client, &server, alice, &settings, 1, None);
+        let first = Device {
+            client,
+            db,
+            notes: None,
+            _link: link,
+        };
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        second.status(&server, &[&first]);
+        let third = device(&server, alice, memory(), 3, &settings);
+        third.status(&server, &[&first, &second]);
+        approve(&server, &first, &third);
+        third.status(&server, &[&first, &second]);
+        first.status(&server, &[&second, &third]);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        let all = [&second.db, &third.db, &db];
+        drive(&server, &all, second.client.request_removal(&second.db)).unwrap();
+        drive(&server, &all, third.client.request_removal(&third.db)).unwrap();
+        client.refuse_removal_completions_for_test(1);
+        fail_next.set(true);
+        let removed = |device: &str| {
+            client.with_account(|account| account.state.removed.contains(device)) == Some(true)
+        };
+        let (second_id, third_id) = (second.id(), third.id());
+        // The retry waits on the real clock: turn the runtime until then.
+        let mut errors: Vec<String> = Vec::new();
+        let started = std::time::Instant::now();
+        while !(removed(&second_id) && removed(&third_id)) {
+            runtime.drive();
+            if let Some(error) = runtime.state()["error"].as_str()
+                && errors.last().is_none_or(|last| last != error)
+            {
+                errors.push(error.to_owned());
+            }
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "not removed: {} {:?}",
+                runtime.state(),
+                client.removal_completion_devices_for_test()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let attempts = client.removal_completion_devices_for_test();
+        let (refused, failed) = (attempts[0].clone(), attempts[1].clone());
+        assert_ne!(refused, failed, "{attempts:?}");
+        // The refused device is left out of the retry; only once the
+        // retried completion changed the account is it tried again.
+        assert_eq!(
+            attempts,
+            vec![
+                refused.clone(),
+                failed.clone(),
+                failed.clone(),
+                refused.clone()
+            ],
+            "attempts by device"
+        );
+        let told = |error: &String| error.contains("device-not-active") && error.contains(&refused);
+        assert_eq!(
+            errors.iter().filter(|error| told(error)).count(),
+            1,
+            "the refusal was told once, naming its device: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("random") && error.contains(&failed)),
+            "the retryable failure was told, naming its device: {errors:?}"
+        );
+        runtime.stop();
+    });
+}
+
+/// Contract: a refusal one call collected stays reported and left out when
+/// a later failure of the account ends the call: the outcomes collected
+/// before it come back with it. Here the first device's completion is
+/// refused, then the call's next account read fails (a failure that may
+/// pass). The refusal is told once, naming its device, and that device is
+/// left out of the retry after the wait, which completes the other; once
+/// that changed the account, the refused request is tried again.
+///
+/// ```text
+/// second, third ──request removal──► authority
+/// first's runtime ──complete A ✗ (refused), next read ✗──► both reported
+///                 ──wait──► complete B ✓ (A left out)
+///                 ──account changed──► complete A ✓
+/// ```
+#[test]
+fn a_refusal_before_a_later_read_failure_is_reported_and_left_out() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        second.status(&server, &[&first]);
+        let third = device(&server, alice, memory(), 3, &settings);
+        third.status(&server, &[&first, &second]);
+        approve(&server, &first, &third);
+        third.status(&server, &[&first, &second]);
+        first.status(&server, &[&second, &third]);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    break;
+                }
+                futures::pending!();
+            }
+        });
+
+        let all = [&second.db, &third.db, &db];
+        drive(&server, &all, second.client.request_removal(&second.db)).unwrap();
+        drive(&server, &all, third.client.request_removal(&third.db)).unwrap();
+        client.refuse_removal_completions_for_test(1);
+        client.fail_removal_read_after_for_test(1);
+        let removed = |device: &str| {
+            client.with_account(|account| account.state.removed.contains(device)) == Some(true)
+        };
+        let (second_id, third_id) = (second.id(), third.id());
+        // The retry waits on the real clock: turn the runtime until then.
+        let mut errors: Vec<String> = Vec::new();
+        let started = std::time::Instant::now();
+        while !(removed(&second_id) && removed(&third_id)) {
+            runtime.drive();
+            if let Some(error) = runtime.state()["error"].as_str()
+                && errors.last().is_none_or(|last| last != error)
+            {
+                errors.push(error.to_owned());
+            }
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "not removed: {} {:?}",
+                runtime.state(),
+                client.removal_completion_devices_for_test()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let attempts = client.removal_completion_devices_for_test();
+        let (refused, other) = (attempts[0].clone(), attempts[1].clone());
+        assert_eq!(
+            attempts,
+            vec![refused.clone(), other.clone(), refused.clone()],
+            "attempts by device"
+        );
+        let told = |error: &String| error.contains("device-not-active") && error.contains(&refused);
+        assert_eq!(
+            errors.iter().filter(|error| told(error)).count(),
+            1,
+            "the refusal was told once, naming its device: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("account read failed for the test")),
+            "the read failure was told: {errors:?}"
+        );
+        runtime.stop();
+    });
+}
+
+/// Contract: an app's own call completing removal requests that a failure
+/// of the account ends after it tried some requests rejects with that
+/// failure, as it is told alone, and the outcomes of the requests tried
+/// before it: a refusal among them is not lost. Here the first request's
+/// completion is refused, then the call's next account read fails.
+///
+/// ```text
+/// second, third ──request removal──► authority
+/// app ──completeRemovals: complete A ✗ (refused), next read ✗──►
+///     rejected with the read failure and A's refusal
+/// ```
+#[test]
+fn an_apps_completion_call_ended_by_a_failure_keeps_the_refusal_before_it() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        second.status(&server, &[&first]);
+        let third = device(&server, alice, memory(), 3, &settings);
+        third.status(&server, &[&first, &second]);
+        approve(&server, &first, &third);
+        third.status(&server, &[&first, &second]);
+        first.status(&server, &[&second, &third]);
+        let all = [&second.db, &third.db, &first.db];
+        drive(&server, &all, second.client.request_removal(&second.db)).unwrap();
+        drive(&server, &all, third.client.request_removal(&third.db)).unwrap();
+        first.status(&server, &[&second, &third]);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        client.refuse_removal_completions_for_test(1);
+        client.fail_removal_read_after_for_test(1);
+
+        let error = drive(
+            &server,
+            &[&second.db, &third.db, &db],
+            runtime.call("completeRemovals".to_owned(), serde_json::json!({})),
+        )
+        .expect_err("the failure of the account rejects the call");
+        let refused = client.removal_completion_devices_for_test();
+        assert_eq!(refused.len(), 1, "one request tried: {refused:?}");
+        let detail = error
+            .strip_prefix("removals: ")
+            .unwrap_or_else(|| panic!("the outcomes come with the failure: {error}"));
+        let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(
+            detail["error"], "store: the private store failed: account read failed for the test",
+            "the failure, as it is told alone: {detail}"
+        );
+        let outcomes = detail["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 1, "{detail}");
+        assert_eq!(outcomes[0]["deviceId"], refused[0].as_str(), "{detail}");
+        assert!(
+            outcomes[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("device-not-active")),
+            "the refusal, as a completed call tells it: {detail}"
+        );
+        runtime.stop();
+    });
+}
+
+/// Contract: an app's own call completing removal requests that a failure
+/// of the account ends before it tried any request rejects with that
+/// failure alone, unchanged: same code and message, and no outcomes. Here
+/// the call's first account read fails while a request is pending.
+///
+/// ```text
+/// second ──request removal──► authority
+/// app ──completeRemovals: first read ✗──► rejected with the read failure
+/// ```
+#[test]
+fn an_apps_completion_call_failing_before_any_request_is_the_failure_alone() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let second = device(&server, alice, memory(), 2, &settings);
+        second.status(&server, &[&first]);
+        approve(&server, &first, &second);
+        second.status(&server, &[&first]);
+        first.status(&server, &[&second]);
+        let all = [&second.db, &first.db];
+        drive(&server, &all, second.client.request_removal(&second.db)).unwrap();
+        first.status(&server, &[&second]);
+        let client = Rc::new(first.client);
+        let db = Rc::new(first.db);
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        client.fail_removal_read_after_for_test(0);
+
+        let error = drive(
+            &server,
+            &[&second.db, &db],
+            runtime.call("completeRemovals".to_owned(), serde_json::json!({})),
+        )
+        .expect_err("the failure of the account rejects the call");
+        assert!(
+            client.removal_completion_devices_for_test().is_empty(),
+            "no request tried"
+        );
+        assert_eq!(
+            error, "store: the private store failed: account read failed for the test",
+            "the failure as it is told alone, with no outcomes"
+        );
+        runtime.stop();
+    });
+}
