@@ -48,6 +48,7 @@
 //! format is unchanged ([`crate::format::STORAGE_FORMAT`]); it ignores the
 //! row and the triggers, and still recovers its seq by the scan.
 
+use crate::storage::SqlConnection;
 use std::collections::BTreeMap;
 
 use crate::db::sync::{PENDING, band_start};
@@ -147,8 +148,8 @@ pub(crate) enum Cover {
 
 /// The seq this store resumes after: its row, raised by scans of only the
 /// tables the row does not cover yet (all of them without the row).
-pub(crate) async fn recover<'a>(
-    conn: &Storage,
+pub(crate) async fn recover<'a, Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     tables: impl IntoIterator<Item = &'a String>,
     cover: Cover,
 ) -> Result<Recovered, Error> {
@@ -210,7 +211,7 @@ pub(crate) async fn recover<'a>(
 /// The row's seq, if the store has one. Anything but a non-negative
 /// accepted INTEGER is a store this build cannot trust to resume from, and
 /// fails the open rather than reuse a seq.
-async fn read(conn: &Storage) -> Result<Option<u64>, Error> {
+async fn read<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<Option<u64>, Error> {
     let value: Option<crate::storage::Value> = {
         use crate::storage::OptionalExtension;
         conn.query_row("SELECT v FROM _jazz_meta WHERE k = ?1", [SEQ_META], |r| {
@@ -239,11 +240,14 @@ async fn read(conn: &Storage) -> Result<Option<u64>, Error> {
 
 /// Every trigger whose name ends in one of this encoding's suffixes: its
 /// name, its table and its stored SQL.
-async fn existing(conn: &Storage) -> Result<BTreeMap<String, (String, String)>, Error> {
+async fn existing(
+    conn: &Storage<impl SqlConnection + Send>,
+) -> Result<BTreeMap<String, (String, String)>, Error> {
     let triggers: Vec<(String, String, Option<String>)> = (async {
         let mut statement = conn.prepare(
             "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' \
              AND (name GLOB ('*' || ?1) OR name GLOB ('*' || ?2))",
+            false,
         )?;
         {
             statement

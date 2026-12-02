@@ -23,7 +23,8 @@ mod shutdown;
 #[cfg(feature = "embedded-server")]
 mod testing;
 
-pub use builder::{BlobStore, BuiltServer, PreparedServer, ServerBuilder, StorageBackend};
+pub use crate::runtime::StorageBackend;
+pub use builder::{BlobStore, BuiltServer, PreparedServer, ServerBuilder};
 pub(crate) use catalogue::{ServerCatalogue, StoredCatalogue};
 pub(crate) use catalogue_storage::CatalogueStorage;
 #[cfg(feature = "embedded-server")]
@@ -322,7 +323,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::server::builder::{ServerBuilder, StorageBackend};
+    use crate::server::{ServerBuilder, StorageBackend};
     use jazz::tools::AppId;
 
     async fn build_test_state_with_shutdown_timeout(timeout: Duration) -> Arc<ServerState> {

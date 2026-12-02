@@ -1,6 +1,7 @@
 //! Opening rows with the client's encryption hooks ([`crate::e2ee`])
 //! before they reach a reader.
 
+use crate::storage::SqlConnection;
 use std::collections::BTreeMap;
 
 use super::{Db, PreparedQuery, ReadSpec, Store, UnreadableRow};
@@ -15,7 +16,7 @@ use crate::values::{CurrentRow, Schema};
 /// The missing keys behind a subscription's unreadable rows, by space and row.
 pub(super) type MissingReadKeys = BTreeMap<SpaceAddress, BTreeMap<RowUuid, EpochId>>;
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Update the reasons already reported for `space` in live results.
     #[cfg(feature = "e2ee-client")]
     pub async fn update_unreadable_reasons(
@@ -45,7 +46,7 @@ impl Db {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The columns of `table` that a schema migration added to rows stored
     /// before them, each read as the migration's value until written: the
     /// columns [`ReadSite::is_lens_default`] can hold. A column created
@@ -66,7 +67,7 @@ impl Db {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Open `rows`, which `prepared` read under `read`, before they leave
     /// toward a reader, then apply a rewritten query's residual. A strict
     /// read fails rather than leave a row out (protocol §4.4); any other
