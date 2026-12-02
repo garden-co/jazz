@@ -151,7 +151,7 @@ fn resign(world: &World, account: &str, successor: &mut SpaceSuccessor) {
     let chain = world.read().chain(world).unwrap();
     let device = &world.accounts[account].device;
     let bytes = successor
-        .signed_bytes(&chain.application, &chain.scope)
+        .signed_bytes(chain.application(), &chain.scope)
         .unwrap();
     let signer = world
         .shared
@@ -169,7 +169,7 @@ fn rotate_with_a_wrong_history(world: &mut World) -> String {
     let key = *rotation.records.key;
     let successor = &mut rotation.records.successor;
     let context = successor
-        .history_context(&chain.application, &chain.scope)
+        .history_context(chain.application(), &chain.scope)
         .unwrap();
     successor.history = key_envelope::Builtin
         .wrap(&key, &context, &[7; 32], &mut TestRandom(5))
@@ -212,7 +212,7 @@ fn deliver_another_key(world: &mut World, from: &str, to: &str, epoch_id: &str) 
     )
     .unwrap();
     let context = delivery
-        .seal_context(&chain.application, &chain.scope)
+        .seal_context(chain.application(), &chain.scope)
         .unwrap();
     delivery.envelope = key_seal::Builtin
         .seal(&pair.public, &context, &[9; 32], &mut TestRandom(6))

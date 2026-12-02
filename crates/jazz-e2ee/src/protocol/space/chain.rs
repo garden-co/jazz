@@ -345,13 +345,20 @@ pub enum Divergence {
 /// every function that takes the chain together with a space ledger or an
 /// account directory refuses evidence from another read.
 ///
-/// The root and versions are read-only outside this crate, because
-/// [`SpaceChain::verified_prefix`] trusts them as verified:
+/// The root, versions and application domain are read-only outside this
+/// crate, because [`SpaceChain::verified_prefix`] trusts them as verified:
 ///
 /// ```
 /// # use jazz_e2ee::protocol::space::SpaceChain;
 /// fn tip(chain: &SpaceChain) -> (&str, usize) {
 ///     (&chain.root().row.id, chain.versions().len())
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use jazz_e2ee::protocol::space::SpaceChain;
+/// fn relabel(chain: &mut SpaceChain, other: &SpaceChain) {
+///     chain.application = other.application().clone();
 /// }
 /// ```
 ///
@@ -371,8 +378,10 @@ pub enum Divergence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceChain {
     /// The domain of the root's creator, `Dₐ(creatorAccountId)`, in which
-    /// every record of the space is signed, sealed and wrapped.
-    pub application: AccountDomain,
+    /// every record of the space is signed, sealed and wrapped. Read-only
+    /// outside this crate, like `root` and `versions`:
+    /// [`SpaceChain::verified_prefix`] trusts it as verified.
+    pub(crate) application: AccountDomain,
     /// The address and root ID every record's context binds.
     pub scope: SpaceScope,
     /// Read-only outside this crate, like `versions`:
@@ -714,6 +723,12 @@ impl SpaceChain {
 
     pub fn address(&self) -> &SpaceAddress {
         &self.scope.address
+    }
+
+    /// The domain of the root's creator, `Dₐ(creatorAccountId)`, in which
+    /// every record of the space is signed, sealed and wrapped.
+    pub fn application(&self) -> &AccountDomain {
+        &self.application
     }
 
     /// The chosen root, as the replay accepted it.

@@ -221,7 +221,10 @@ fn the_first_valid_root_is_the_space_root() {
     assert_eq!(chain.lost[0].creator_account_id, ALICE);
     assert_eq!(chain.lost[0].invalid, None);
     // Each creator's domain is its own: the space's records use Bob's.
-    assert_eq!(chain.application, world.shared.domain.account(BOB).unwrap());
+    assert_eq!(
+        *chain.application(),
+        world.shared.domain.account(BOB).unwrap()
+    );
     // Alice's own envelope of her lost root opens nothing in this chain.
     assert!(!world.acquire(ALICE).has_current(&chain));
     assert!(world.acquire(BOB).has_current(&chain));
@@ -356,7 +359,7 @@ fn resign(
     let chain = world.read().chain(world).unwrap();
     let device = &world.accounts[account].device;
     let bytes = successor
-        .signed_bytes(&chain.application, &chain.scope)
+        .signed_bytes(chain.application(), &chain.scope)
         .unwrap();
     let signer = world
         .shared
@@ -1932,7 +1935,7 @@ fn a_signed_successor_with_a_wrong_history_or_marker_gives_no_key() {
             }
             Damage::HistoryOpensAnotherKey => {
                 let context = successor
-                    .history_context(&chain.application, &chain.scope)
+                    .history_context(chain.application(), &chain.scope)
                     .unwrap();
                 successor.history = key_envelope::Builtin
                     .wrap(&k1, &context, &[7; 32], &mut rng)
@@ -1940,7 +1943,7 @@ fn a_signed_successor_with_a_wrong_history_or_marker_gives_no_key() {
             }
             Damage::MarkerNotZero => {
                 let context = successor
-                    .marker_context(&chain.application, &chain.scope)
+                    .marker_context(chain.application(), &chain.scope)
                     .unwrap();
                 successor.verification = key_envelope::Builtin
                     .wrap(&k1, &context, &[1; 32], &mut rng)
@@ -2094,12 +2097,12 @@ fn provider_failures_at_markers_history_and_signatures_fail_the_operation() {
         let mut rng = TestRandom(seed);
         if history {
             let context = successor
-                .history_context(&chain.application, &chain.scope)
+                .history_context(chain.application(), &chain.scope)
                 .unwrap();
             successor.history = flaky.wrap(&k1, &context, &k0, &mut rng).unwrap();
         } else {
             let context = successor
-                .marker_context(&chain.application, &chain.scope)
+                .marker_context(chain.application(), &chain.scope)
                 .unwrap();
             successor.verification = flaky.wrap(&k1, &context, &[0; 32], &mut rng).unwrap();
         }
