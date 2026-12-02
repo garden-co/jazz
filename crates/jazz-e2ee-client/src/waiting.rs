@@ -35,6 +35,10 @@ pub(crate) struct Lacking {
     /// The same, for rows whose entries a settle already in flight took
     /// (the runtime loop's): the read waits for that settle to end.
     settling: Vec<Missing>,
+    /// Rows left out `merge-pending` while the inputs their run asked the
+    /// upstream for are on the way: the read waits for the next answers
+    /// after this many (`Db::merge_answers_received`).
+    merges: Option<u64>,
 }
 
 /// The longest a read with no deadline of its own (a `Remote` read, or such
@@ -59,15 +63,30 @@ const KEY_CODES: [UnreadableCode; 3] = [
 ];
 
 impl Lacking {
-    /// What the rows `left_out` lack.
-    fn gather(client: &E2eeClient, left_out: &[UnreadableRow]) -> Self {
+    /// What the rows `left_out` lack: their keys only on a read's first
+    /// wait (`keys`), their merge inputs on every wait.
+    fn gather(client: &E2eeClient, db: &Db, left_out: &[UnreadableRow], keys: bool) -> Self {
+        let merges = (left_out
+            .iter()
+            .any(|row| row.code == UnreadableCode::MergePending.as_str())
+            && db.awaits_merge_answers())
+        .then(|| db.merge_answers_received());
+        if !keys {
+            return Self {
+                merges,
+                ..Self::default()
+            };
+        }
         let rows: BTreeSet<(&str, RowUuid)> = left_out
             .iter()
             .filter(|row| KEY_CODES.iter().any(|code| code.as_str() == row.code))
             .map(|row| (row.table.as_str(), row.id))
             .collect();
         if rows.is_empty() {
-            return Self::default();
+            return Self {
+                merges,
+                ..Self::default()
+            };
         }
         let ours = |entry: &Missing| rows.contains(&(entry.table.as_str(), entry.id));
         // The entries the run queued, taken to settle here; those a settle
@@ -87,11 +106,15 @@ impl Lacking {
             .filter(|entry| ours(entry))
             .cloned()
             .collect();
-        Self { keys, settling }
+        Self {
+            keys,
+            settling,
+            merges,
+        }
     }
 
     fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.settling.is_empty()
+        self.keys.is_empty() && self.settling.is_empty() && self.merges.is_none()
     }
 
     /// Establish every kind together: whether anything may read
@@ -106,8 +129,30 @@ impl Lacking {
                 Poll::Ready(())
             }
         });
-        let (ours, ()) = futures::join!(client.establish_keys(db, self.keys), settled);
-        ours || waited
+        // Merge answers: the next ones to arrive, kept in the private
+        // store before the read runs again, so the same read answers the
+        // same offline and after a restart.
+        let merges = self.merges;
+        let answered = async {
+            let Some(seen) = merges else {
+                return false;
+            };
+            poll_fn(|_| {
+                if db.merge_answers_received() == seen {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            // Kept as the runtime keeps them after its own pass; a save
+            // that fails leaves them in memory for its next one.
+            let _ = client.keep_merge_annotations().await;
+            true
+        };
+        let (ours, (), answered) =
+            futures::join!(client.establish_keys(db, self.keys), settled, answered);
+        ours || waited || answered
     }
 }
 
@@ -161,36 +206,43 @@ impl WaitingReader for WaitingReads {
         run: &'a WaitingRun<'a>,
     ) -> LocalBoxFuture<'a, Result<WaitingAnswer, Error>> {
         Box::pin(async move {
-            let answer = run(false).await?;
+            let mut answer = run(false).await?;
             let Some((client, db)) = self.upgrade() else {
                 return Ok(answer);
             };
             let deadline = Some(bounded(deadline));
-            if !db.may_keep_waiting(deadline) {
-                return Ok(answer);
-            }
-            let lacking = Lacking::gather(&client, &answer.1);
-            if lacking.is_empty() {
-                return Ok(answer);
-            }
-            let mut establish = std::pin::pin!(lacking.establish(&client, &db));
-            let changed = poll_fn(|cx| {
-                if let Poll::Ready(changed) = establish.as_mut().poll(cx) {
-                    return Poll::Ready(changed);
+            // Keys are acquired on the first wait; merge inputs on each,
+            // since a derivation's inputs are found a mark at a time (a
+            // pending input names the marks below it only once it is here).
+            let mut first = true;
+            loop {
+                if !db.may_keep_waiting(deadline) {
+                    return Ok(answer);
                 }
-                tick_if_owed(&db, self.wake.as_ref());
-                if db.may_keep_waiting(deadline) {
-                    Poll::Pending
-                } else {
-                    // Cut at its deadline: a key may have arrived on the way.
-                    Poll::Ready(true)
+                let lacking = Lacking::gather(&client, &db, &answer.1, first);
+                first = false;
+                if lacking.is_empty() {
+                    return Ok(answer);
                 }
-            })
-            .await;
-            if !changed {
-                return Ok(answer);
+                let mut establish = std::pin::pin!(lacking.establish(&client, &db));
+                let changed = poll_fn(|cx| {
+                    if let Poll::Ready(changed) = establish.as_mut().poll(cx) {
+                        return Poll::Ready(changed);
+                    }
+                    tick_if_owed(&db, self.wake.as_ref());
+                    if db.may_keep_waiting(deadline) {
+                        Poll::Pending
+                    } else {
+                        // Cut at its deadline: a key may have arrived on the way.
+                        Poll::Ready(true)
+                    }
+                })
+                .await;
+                if !changed {
+                    return Ok(answer);
+                }
+                answer = run(true).await?;
             }
-            run(true).await
         })
     }
 
@@ -231,30 +283,64 @@ impl OpeningHold for Hold {
             };
             // Bounded from when the opening is ready, its server wait over.
             self.deadline = Some(bounded(self.deadline));
-            if !db.may_keep_waiting(self.deadline) {
+            if !self.establish(client, db, unreadable, true) {
                 return false;
             }
-            let lacking = Lacking::gather(&client, unreadable);
-            if lacking.is_empty() {
-                return false;
-            }
-            let on = Rc::clone(&db);
-            let establish = Box::pin(async move { lacking.establish(&client, &on).await });
-            self.state = HoldState::Establishing(db, establish);
         }
-        let HoldState::Establishing(db, establish) = &mut self.state else {
+        loop {
+            let HoldState::Establishing(db, establish) = &mut self.state else {
+                return false;
+            };
+            // Polled each time the host tries the stream (after every tick),
+            // like the opening's own wait for the server.
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match establish.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    tick_if_owed(db, self.reads.wake.as_ref());
+                    if db.may_keep_waiting(self.deadline) {
+                        return true;
+                    }
+                    self.state = HoldState::Over;
+                    return false;
+                }
+                // Established: merge inputs found a mark at a time may
+                // leave rows `merge-pending` still, whose next inputs the
+                // live read just asked for.
+                Poll::Ready(_) => {
+                    let db = Rc::clone(db);
+                    self.state = HoldState::Over;
+                    let Some(client) = self.reads.client.upgrade() else {
+                        return false;
+                    };
+                    if !self.establish(client, db, unreadable, false) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Hold {
+    /// Start establishing what `unreadable` lacks (its keys too on the
+    /// first wait): whether there is anything to wait for.
+    fn establish(
+        &mut self,
+        client: Rc<E2eeClient>,
+        db: Rc<Db>,
+        unreadable: &[UnreadableRow],
+        keys: bool,
+    ) -> bool {
+        if !db.may_keep_waiting(self.deadline) {
             return false;
-        };
-        // Polled each time the host tries the stream (after every tick),
-        // like the opening's own wait for the server.
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        if establish.as_mut().poll(&mut cx).is_pending() {
-            tick_if_owed(db, self.reads.wake.as_ref());
-            if db.may_keep_waiting(self.deadline) {
-                return true;
-            }
         }
-        self.state = HoldState::Over;
-        false
+        let lacking = Lacking::gather(&client, &db, unreadable, keys);
+        if lacking.is_empty() {
+            return false;
+        }
+        let on = Rc::clone(&db);
+        let establish = Box::pin(async move { lacking.establish(&client, &on).await });
+        self.state = HoldState::Establishing(db, establish);
+        true
     }
 }

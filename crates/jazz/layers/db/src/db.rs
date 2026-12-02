@@ -2314,6 +2314,9 @@ impl Db {
                 decision_log_pending: RefCell::default(),
                 origins: RefCell::default(),
                 merge_fetches: RefCell::default(),
+                merge_answers: Cell::new(0),
+                #[cfg(feature = "testing")]
+                unnameable_merge_images: Cell::new(false),
                 origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
@@ -11685,6 +11688,13 @@ struct Store {
     /// The merge inputs and annotated rows reads asked the upstream for,
     /// and when: each is asked for again only once its answer is overdue.
     merge_fetches: RefCell<HashMap<sync::MergeFetchKey, web_time::Instant>>,
+    /// How many times merge answers (inputs, merge rows, annotations)
+    /// arrived from the upstream: what a waiting read watches for.
+    merge_answers: Cell<u64>,
+    /// Testing: no settled image matches a local unsettled version's cell
+    /// ([`Db::unnameable_merge_images_for_test`]).
+    #[cfg(feature = "testing")]
+    unnameable_merge_images: Cell<bool>,
     /// The authority's own commit is recording copy rows: origins found
     /// meanwhile are not cached.
     origins_uncached: Cell<bool>,
