@@ -33,7 +33,23 @@ export async function bundleHandoverDriver() {
     );
   }
   const result = await build({
-    entryPoints: [entry],
+    // The program: `main`, exiting with its code; a crash is logged, and a
+    // trigger starts the driver again, which resumes from its state.
+    stdin: {
+      contents: `import { main } from ${JSON.stringify(entry)};
+import { describeError } from ${JSON.stringify(resolve(dirname(entry), "vercel-handover.ts"))};
+main(process.argv.slice(2)).then(
+  (code) => process.exit(code),
+  (error) => {
+    console.error(new Date().toISOString() + " jazz handover-driver: crashed (a trigger starts it again, and it resumes from its state): " + describeError(error) + "\\n" + (error?.stack ?? ""));
+    process.exit(1);
+  },
+);
+`,
+      resolveDir: dirname(entry),
+      sourcefile: "handover-driver-entry.ts",
+      loader: "ts",
+    },
     bundle: true,
     platform: "node",
     format: "cjs",

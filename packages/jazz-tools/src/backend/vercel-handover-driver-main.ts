@@ -5,6 +5,9 @@
 // one script for the Sandbox's Node; a function writes it into the source
 // when it triggers the driver. Nothing here runs in a function.
 //
+// The bundle runs `main` (see scripts/bundle-handover-driver.mjs); this
+// module itself runs nothing on import.
+//
 // Run as: node <script> drive <config.json>   (see `driverStartScript`)
 //         node <script> check                (prints what it was built with)
 
@@ -479,17 +482,4 @@ export async function main(argv: string[]): Promise<number> {
   });
   log(`done: ${state.phase}${state.detail ? ` (${state.detail})` : ""}`);
   return 0;
-}
-
-// Run as the bundled script; importing it (tests) runs nothing.
-if (typeof JAZZ_DRIVER_SDK_VERSION === "string") {
-  main(process.argv.slice(2)).then(
-    (code) => process.exit(code),
-    (error: unknown) => {
-      console.error(
-        `${new Date().toISOString()} jazz handover-driver: crashed (a trigger starts it again, and it resumes from its state): ${describeError(error)}\n${(error as Error)?.stack ?? ""}`,
-      );
-      process.exit(1);
-    },
-  );
 }
