@@ -2253,32 +2253,31 @@ applications and users never handle deliveries.
   costs a duplicate delivery at most.
 - **The pass, and when it runs.** A holder's **pass** over a space finds the
   members that lack a version it holds and delivers it. It covers the spaces
-  this device holds the current key of, and every pass reads the space and
-  its members' accounts from the authority, so a member the device's store
-  had not seen is seen; it compares the members with the deliveries and the
-  members' account generations (new members, and reset accounts whose
-  delivery is now stale). It runs at natural moments, never on a periodic
-  timer: once per session in the background (below); when the app
-  reconnects, once its subscriptions have caught up; right after this
-  device changes a space's members itself (so whoever adds a member
-  normally delivers at once), and that space stays due until a pass over
-  it succeeds with its root accepted: a pass that ran before the authority
-  accepted the root (a member added in the transaction that creates the
-  space) or that failed is tried again after 2 s, doubling to 32 s, and
-  the sixth in a row hands the space to the session's background pass,
-  which retries it with a back-off and never gives up; a pass that
-  stopped at its most batches with members still to serve is not a
-  failure, and the next runs at once, as long as each such pass finds
-  fewer members lacking than the one before; one that finds as many (a
-  server or read that keeps showing them) counts as a failed pass, with
-  its wait and give-up (a device that does not yet hold the
-  space's key has nothing to deliver and drops the space at once: the
-  other holders' passes serve the new member); when a watched space
-  changes (§3.8), for the spaces in use; and
+  this device holds the current key of, and every pass reads the space and its
+  members' accounts from the authority, so a member the device's store had not
+  seen is seen; it compares the members with the deliveries and the members'
+  account generations (new members, and reset accounts whose delivery is now
+  stale). It runs at natural moments, never on a periodic timer: once per
+  session in the background (below); when the app reconnects, once its
+  subscriptions have caught up; right after this device changes a space's
+  members itself (so whoever adds a member normally delivers at once), and
+  that space stays due until a pass over it, at any of these moments, succeeds
+  with its root accepted: a pass that ran before the authority accepted the
+  root (a member added in the transaction that creates the space) or that
+  failed is tried again after 2 s, doubling to 32 s (a pass offline is not
+  counted, and waits 2 s), and the sixth in a row hands the space to the
+  session's background pass, which retries it with a back-off and never gives
+  up; a pass that stopped at its most batches with members still to serve is
+  not a failure, and the next runs at once, as long as each such pass finds
+  fewer members lacking than the one before; one that finds as many (a server
+  or read that keeps showing them) counts as a failed pass, with its wait and
+  give-up (a device that does not yet hold the space's key has nothing to
+  deliver and drops the space at once: the other holders' passes serve the new
+  member); when a watched space changes (§3.8), for the spaces in use; and
   whenever the app calls the public method that runs it, for every space or
-  for one. Applications should call it after adding members. A new member
-  of a space no holder is looking at gets its key at the next session or
-  reconnect of any holder, or when the app runs the pass.
+  for one. Applications should call it after adding members. A new member of a
+  space no holder is looking at gets its key at the next session or reconnect
+  of any holder, or when the app runs the pass.
 - **Opening the app.** The deliveries and member rows a watch opens with
   are not changes: an open acquires only what arrives or changes after
   them, and a space a read waits for (a report waiting for its key, or a
