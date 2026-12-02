@@ -15,7 +15,6 @@ import {
   type SandboxCommandResult,
   type SandboxSdk,
 } from "./vercel-store.js";
-// @ts-expect-error: a build script, without types.
 import { bundleHandoverDriver } from "../../scripts/bundle-handover-driver.mjs";
 
 const env = process.env;

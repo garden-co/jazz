@@ -8,7 +8,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-// @ts-expect-error: a build script, without types.
 import {
   DRIVER_SANDBOX_SDK_VERSION,
   bundleHandoverDriver,

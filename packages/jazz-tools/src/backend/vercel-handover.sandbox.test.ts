@@ -39,7 +39,6 @@ import {
   type SandboxSdk,
 } from "./vercel-store.js";
 import type { JazzCore } from "./core-provider.js";
-// @ts-expect-error: a build script, without types.
 import { bundleHandoverDriver } from "../../scripts/bundle-handover-driver.mjs";
 
 /** The handover driver every core here starts: this source's, bundled as a build bundles it. */
