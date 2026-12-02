@@ -78,6 +78,9 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::SchemaVersionUnsupported => "schema_version_unsupported",
         Reason::KeyPending => "key-pending",
         Reason::SpacePending => "space-pending",
+        Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+        Reason::MergePending => "merge-pending",
+        Reason::UnsupportedMergeFunction => "unsupported_merge_function",
     }
 }
 
@@ -156,14 +159,22 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
     );
 }
 
-/// Contract: builds recognise the same 15 refusal reasons, including the
+/// Contract: builds recognise the same 18 refusal reasons, including the
 /// names an encrypting client reports.
 #[test]
 fn every_build_recognises_encryption_refusals() {
-    assert_eq!(Reason::ALL.len(), 15);
+    assert_eq!(Reason::ALL.len(), 18);
     assert_eq!(Reason::from_name("key-pending"), Some(Reason::KeyPending));
     assert_eq!(
         Reason::from_name("space-pending"),
         Some(Reason::SpacePending)
+    );
+    assert_eq!(
+        Reason::from_name("encrypted-text-merge-unsupported"),
+        Some(Reason::EncryptedTextMergeUnsupported)
+    );
+    assert_eq!(
+        Reason::from_name("merge-pending"),
+        Some(Reason::MergePending)
     );
 }

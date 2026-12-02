@@ -148,7 +148,8 @@ mark "AAR ready"
   fi
 ) &
 host_build_pid=$!
-gradle --no-daemon --console=plain -p "$app" \
+# --stacktrace: a packaging failure otherwise shows no cause.
+gradle --no-daemon --console=plain --stacktrace -p "$app" \
   -PjazzRepository="$work/repository" -PjazzVersion="$version" assembleRelease
 mark "app built"
 wait "$host_build_pid" || fail "the server or the relay didn't build"

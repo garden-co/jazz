@@ -53,12 +53,18 @@ pub use large_ops::{
 };
 #[path = "sync.rs"]
 pub(crate) mod sync;
+#[path = "text_marks.rs"]
+mod text_marks;
+pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
     FollowMemoStats, FollowReadHook, follow_memo_stats_for_test, set_follow_memo_oracle_for_test,
     set_follow_read_hook_for_test,
 };
 pub use sync::{ORIGIN_ENTRY_RETENTION_MS, origin_node};
+pub use text_marks::{CellOrigin, copy_digest, decode_chain, encode_chain, inputs_digest};
+#[cfg(feature = "testing")]
+pub use text_marks::{DecisionRecord, branch_key_for_test};
 
 #[cfg(feature = "e2ee-client")]
 #[path = "e2ee_ledger.rs"]
@@ -69,6 +75,9 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
+#[path = "waiting_read.rs"]
+mod waiting_read;
+pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -83,12 +92,12 @@ use crate::values::{
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction, RelationSnapshot,
-    RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage, Transport,
-    TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase,
-    WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget,
-    WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message, duplex,
-    encode_frames, validate_frame_batch_for_corpus,
+    MAX_SEQ, MergeAnnotation, Outcome, PENDING, Pos, ReadSpan, RejectedTransaction,
+    RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage,
+    Transport, TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream,
+    WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull,
+    WireTarget, WireTransport, WireTransportAdapter, WireWrite, WriteConflict, decode_message,
+    duplex, encode_frames, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -474,6 +483,9 @@ struct ReadSpec {
     /// Columns whose changes updated rows carry as splices
     /// ([`ReadOpts::splices`]).
     splices: Vec<String>,
+    /// A `LocalOnly` read: it answers from what the store holds and asks
+    /// the upstream for nothing, not even missing merge inputs (E2EE §4.6).
+    local_only: bool,
 }
 
 /// The upstream position a replica's read observes. Its upstream settles
@@ -537,6 +549,7 @@ impl ReadSpec {
                 Position::Current
             },
             splices: opts.splices.clone(),
+            local_only: opts.tier == ReadTier::LocalOnly,
         })
     }
 
@@ -552,6 +565,10 @@ pub struct SubscriptionStream {
     dropped: Rc<std::cell::Cell<usize>>,
     /// A withheld opening, released as one reset of the current rows.
     gate: Option<sync::Gate>,
+    /// Holds a withheld opening back after its gate opened, while the
+    /// runtime above establishes what it left out
+    /// ([`SubscriptionStream::hold_opening`]).
+    hold: Option<Box<dyn OpeningHold>>,
     group: Weak<fanout::GroupSlot>,
     /// The remote read it follows: why the server refused it, once it
     /// has, is reported once and ends the stream.
@@ -592,6 +609,7 @@ impl SubscriptionStream {
         if let Some((code, message, reason)) = refused {
             self.refused = None;
             self.gate = None;
+            self.hold = None;
             return Some(SubscriptionEvent::Rejected {
                 code,
                 message,
@@ -605,6 +623,22 @@ impl SubscriptionStream {
             // The opening lists rows whose large values are complete: while
             // their chunks may still arrive, it waits for them.
             let group = self.group.upgrade()?;
+            if let Some(hold) = &mut self.hold {
+                let unreadable = {
+                    let published = group.published()?;
+                    if gate.may_still_wait() && published.awaiting() {
+                        return None;
+                    }
+                    Arc::clone(&published.unreadable)
+                };
+                // Asked with the group released: what it drives may re-run
+                // the result (a key arrived), and the opening then lists
+                // the result as it is.
+                if hold.holds(&unreadable) {
+                    return None;
+                }
+                self.hold = None;
+            }
             let group = group.published()?;
             if gate.may_still_wait() && group.awaiting() {
                 return None;
@@ -2270,6 +2304,24 @@ impl Db {
                 since_tick: RefCell::new(Vec::new()),
                 merge_bases: RefCell::new(HashMap::new()),
                 inherited_merge_bases: RefCell::new(HashMap::new()),
+                decision_reads: Cell::new(0),
+                #[cfg(feature = "testing")]
+                blind_link_fast_paths: Cell::new(0),
+                decisions: RefCell::default(),
+                #[cfg(feature = "testing")]
+                decision_log: RefCell::default(),
+                #[cfg(feature = "testing")]
+                decision_log_pending: RefCell::default(),
+                origins: RefCell::default(),
+                merge_fetches: RefCell::default(),
+                merge_answers: Cell::new(0),
+                #[cfg(feature = "testing")]
+                unnameable_merge_images: Cell::new(false),
+                origins_uncached: Cell::new(false),
+                copies: RefCell::default(),
+                authored_in_upload: RefCell::default(),
+                deciding: Cell::new(false),
+                origin_lookups: Cell::new(0),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -4013,6 +4065,7 @@ impl Db {
             queue,
             dropped: inner.fan.borrow().dropped.clone(),
             gate,
+            hold: None,
             group,
             refused: remote.clone(),
             remote: remote.zip(reach).map(|(_, reach)| {
@@ -6158,7 +6211,9 @@ impl Store {
         strict: bool,
     ) -> Result<(Vec<CurrentRow>, Vec<UnreadableRow>), Error> {
         let mut rows = self.run(prepared, identity, read).await?;
-        let unreadable = self.open_read(prepared, read, strict, &mut rows, None)?;
+        // Boxed: opening rows (and gathering encrypted text merges) stays
+        // off the stack of every read's future.
+        let unreadable = Box::pin(self.open_read(prepared, read, strict, &mut rows, None)).await?;
         Ok((rows, unreadable))
     }
 
@@ -9122,10 +9177,12 @@ impl Store {
                 MergeStrategy::Lww => continue,
                 // An encrypted text column's stored `bytes` (SPEC 4
                 // `INV-HIST-24`): Core cannot read its values, so it never
-                // merges them. Until Core decides and records its merges
-                // (E2EE §5.7), its writes stand as sent, as an LWW column's do.
+                // merges them. Without the `e2ee-text-merge` gate its writes
+                // stand as sent, as an LWW column's do; with it, Core decides
+                // and records its merges as marks (E2EE §5.7, `text_merged`).
                 MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html
-                    if matches!(column.ty, ValueType::Bytes) =>
+                    if matches!(column.ty, ValueType::Bytes)
+                        && !text_marks::sealed_text(column) =>
                 {
                     continue;
                 }
@@ -9240,6 +9297,9 @@ impl Store {
         let Some((key, seq)) = at else {
             return Ok(None);
         };
+        if text_marks::sealed_text(column) {
+            self.note_authored(table, row, key, &column.stored);
+        }
         let version = (table.stored.clone(), row, key.to_vec());
         let built = self.merge_bases.borrow().get(&version).copied();
         let source = match built {
@@ -9253,8 +9313,17 @@ impl Store {
                 None => return Ok(None),
             },
         };
+        // Decide first, from metadata alone, for every text column.
+        self.decide_text(table, row, held, (key, seq), &source, column, value)
+            .await?;
+        // An encrypted column's write stands as sent: the decision is its
+        // mark (E2EE §5.7), and the version is the value as sent, so it
+        // keeps no as-sent version and stays as written (SPEC 8 §8.3).
+        if text_marks::sealed_text(column) {
+            return Ok(None);
+        }
         let merged = self
-            .text_merge(table, row, held, (key, seq), source, column, value)
+            .text_merge(table, row, held, key, column, value)
             .await?;
         let (merged, sent) = match merged {
             Some((merged, cell)) => (Some(merged), Some((value.clone(), cell))),
@@ -9367,8 +9436,7 @@ impl Store {
         table: &Table,
         row: RowUuid,
         held: Option<&[u8]>,
-        (key, seq): (&[u8], u64),
-        source: MergeSource,
+        key: &[u8],
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<Option<(String, Sql)>, Error> {
@@ -9404,31 +9472,19 @@ impl Store {
                 }
             }
             None => {
-                let base = match source {
-                    MergeSource::Chain(built) => {
-                        self.merge_base((&table.stored, row, key), built, seq, &column.stored)
+                // The decision's base, read as plaintext Core reads it.
+                let cell = (
+                    table.stored.clone(),
+                    row,
+                    key.to_vec(),
+                    column.stored.clone(),
+                );
+                let base = match self.decided_base(&cell) {
+                    Some(base) => {
+                        self.read_ref((&table.stored, row), &base, &column.stored)
                             .await?
                     }
-                    // The copy lands as the head's first version over a
-                    // frozen base: the authority copies the base as of the
-                    // cut, which is the version the writer edited, so there
-                    // is nothing to merge with. Merging over the held base
-                    // row would pull in its edits after the cut.
-                    MergeSource::Inherited {
-                        from, frozen: true, ..
-                    } if held == from.as_slice() => {
-                        return Ok(None);
-                    }
-                    // The head's first version, built on the base's: its
-                    // value is the merge base, whatever the head holds now.
-                    MergeSource::Inherited { from, built, .. } => {
-                        self.inherited_merge_base(
-                            (&table.stored, row, &from),
-                            built,
-                            &column.stored,
-                        )
-                        .await?
-                    }
+                    None => return Ok(None),
                 };
                 let Some(base) = base else {
                     return Ok(None);
@@ -9454,13 +9510,18 @@ impl Store {
             .await?;
         let incoming = self.logical_text(&column.name, value).await?;
         let format = column.merge.text_format().expect("a text strategy");
-        let Some(merged) = jazz_text::try_merge3_within(
+        // The column's pinned merge-function version (SPEC 4 INV-HIST-24),
+        // never this build's newest: every Core merges a column alike.
+        let Some(merged) = jazz_text::merge(
+            column.merge_fn,
             format,
             &base,
             &current,
             &incoming,
             self.merge_budget.get(),
-        ) else {
+        )
+        .map_err(|unsupported| unsupported_merge_fn(&table.name, &column.name, unsupported))?
+        else {
             // Past the work budget the write stands as sent: the held
             // value's concurrent edits leave the current text (history
             // keeps them). The host is told, so it can say so.
@@ -10391,6 +10452,8 @@ impl Store {
                 let cells = self
                     .merged_cells(table, row, Some(&from), Some((&to, seq)), cells)
                     .await?;
+                self.note_copy(table, row, (&from, &to), at.as_ref(), &cells, seq)
+                    .await?;
                 self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
                     .await?;
                 self.set_cells(
@@ -10579,6 +10642,11 @@ impl Store {
                 at,
             } => {
                 check(self, &from).await?;
+                // The tombstone carries the base version's cells as stored:
+                // an encrypted text cell whose origin there is a mark keeps
+                // it through a copy row (E2EE §5.7, "Inherited cells").
+                self.note_copy(table, row, (&from, &to), at.as_ref(), &BTreeMap::new(), seq)
+                    .await?;
                 self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
                     .await?;
                 self.set_cells(
@@ -11602,6 +11670,50 @@ struct Store {
     /// the head's own history. A cross-key base in `_base` would make the
     /// head's history depend on the base's.
     inherited_merge_bases: RefCell<InheritedMergeBases>,
+    /// How many history versions merge decisions have read (SPEC 4 §4.3):
+    /// what their cost is measured by.
+    pub(crate) decision_reads: Cell<u64>,
+    /// How many decisions the bounded read took the fast path on where the
+    /// whole-row read merged (a chain ending at a blind link, SPEC 4 §4.3).
+    #[cfg(feature = "testing")]
+    pub(crate) blind_link_fast_paths: Cell<u64>,
+    /// On the authority, the text merge decisions of the upload being
+    /// applied, by cell ([`text_marks`]). Empty otherwise.
+    decisions: RefCell<text_marks::Decisions>,
+    /// Every merge decision that said "merge", for tests to compare
+    /// plaintext and encrypted Core by.
+    #[cfg(feature = "testing")]
+    decision_log: RefCell<Vec<text_marks::DecisionRecord>>,
+    /// The decisions of the upload being applied, logged once it lands.
+    #[cfg(feature = "testing")]
+    decision_log_pending: RefCell<Vec<text_marks::DecisionRecord>>,
+    /// Cell origins by cell and image: found here ([`Store::cell_origin`])
+    /// or, on a replica, received with the image (SPEC 8 §8.4.1). Bounded.
+    origins: RefCell<text_marks::OriginCache>,
+    /// The merge inputs and annotated rows reads asked the upstream for,
+    /// and when: each is asked for again only once its answer is overdue.
+    merge_fetches: RefCell<HashMap<sync::MergeFetchKey, web_time::Instant>>,
+    /// How many times merge answers (inputs, merge rows, annotations)
+    /// arrived from the upstream: what a waiting read watches for.
+    merge_answers: Cell<u64>,
+    /// Testing: no settled image matches a local unsettled version's cell
+    /// ([`Db::unnameable_merge_images_for_test`]).
+    #[cfg(feature = "testing")]
+    unnameable_merge_images: Cell<bool>,
+    /// The authority's own commit is recording copy rows: origins found
+    /// meanwhile are not cached.
+    origins_uncached: Cell<bool>,
+    /// The rows the upload being applied copied into branch heads
+    /// ([`Store::note_copy`]).
+    copies: RefCell<Vec<text_marks::PendingCopy>>,
+    /// The encrypted text cells the upload being applied writes.
+    authored_in_upload: RefCell<BTreeSet<text_marks::CellKey>>,
+    /// Whether this store is admitting an upload as the authority, which
+    /// alone records marks and copies (E2EE §5.7).
+    pub(crate) deciding: Cell<bool>,
+    /// How many mark lookups cell origins have made.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    pub(crate) origin_lookups: Cell<u64>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
@@ -15272,4 +15384,18 @@ mod independent_state_tests {
         assert!(db.take_closed_subscribers().is_empty());
         assert_eq!(db.chunk_fetches_answered(), execution.chunks.answered());
     }
+}
+
+/// A text-merging column pinned to a merge-function version this build does
+/// not implement: refused, never merged by another version (E2EE §5.7).
+pub(crate) fn unsupported_merge_fn(
+    table: &str,
+    column: &str,
+    unsupported: jazz_text::Unsupported,
+) -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        crate::options::Reason::UnsupportedMergeFunction,
+        format!("{table}.{column}: {unsupported}"),
+    )
 }

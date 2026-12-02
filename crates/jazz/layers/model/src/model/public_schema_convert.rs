@@ -225,7 +225,19 @@ pub fn check_deployable_policies(schema: &Schema) -> Result<(), SchemaConversion
                 }
             }
         }
-        if let Some(read) = table.policies.select.using.as_ref() {
+        // The one read-side `InheritsFrom`: the merge-resolutions table's
+        // read rule, a row readable iff its target row is (E2EE R19). Jazz
+        // derives it, compiles it in SQL and ships its rows with their
+        // target rows, never through a replica's own policy check.
+        let merge_read = name.as_str() == crate::schema::MERGE_RESOLUTIONS_TABLE
+            && matches!(
+                table.policies.select.using.as_ref(),
+                Some(PolicyExpr::InheritsFrom {
+                    branch_column: Some(_),
+                    ..
+                })
+            );
+        if let Some(read) = table.policies.select.using.as_ref().filter(|_| !merge_read) {
             walk_policy(
                 schema,
                 Some(table),
@@ -1726,11 +1738,16 @@ fn append_policy_clause(
         PolicyExpr::ExistsRel { rel } => {
             append_exists_rel_policy_clause(schema, table, path, query, rel)
         }
+        // A `branch_column` is left out of the lowered form: no engine
+        // enforces a policy from it (SQLite compiles the node itself and
+        // refuses lowered policy branches), and dropping a conjunct only
+        // widens it.
         PolicyExpr::InheritsFrom {
             operation,
             table_column,
             id_column,
             tables,
+            branch_column: _,
         } => append_inherits_from_clause(
             schema,
             table,
@@ -6936,6 +6953,7 @@ mod tests {
             table_column: table_column.to_owned(),
             id_column: id_column.to_owned(),
             tables: vec!["projects".to_owned()],
+            branch_column: None,
         };
         let members = |check: PolicyExpr| {
             SchemaBuilder::new()
