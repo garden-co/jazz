@@ -41,7 +41,7 @@
 //! device that may read few rows does not learn that it synced past a cut.
 //!
 //! Deletes through branch views are left out of branched seeds until plan
-//! step 9 (`step9_delete_through_a_live_view_over_a_pending_mark`, ignored).
+//! step 9 (`tests/e2ee_text_merge_step9.rs`, ignored).
 //!
 //! **Known difference (E2EE §5.7, step 9).** A draft-only reader of a
 //! copied row whose cell's inputs sit on main, which it may not read, stays
@@ -758,6 +758,19 @@ impl World {
         }
     }
 
+    /// One tick of the relay. On main, a relay serving a masked read over a
+    /// row whose large-value chunks it lacks fails its whole tick with
+    /// `MissingChunks` after asking upstream for them (both twins alike;
+    /// described in jazz#6530's body). Only that error is
+    /// retried, by the next tick. Remove this once the relay's fix lands.
+    fn relay_tick(&self) {
+        if let Err(error) = block_on(self.relay.borrow().0.tick())
+            && error.reason.map(|r| r.as_str()) != Some("missing_chunks")
+        {
+            panic!("the relay's tick failed: {error:?}");
+        }
+    }
+
     fn sync(&self, online: &[usize]) {
         self.sync_rounds(online, 12);
     }
@@ -770,11 +783,11 @@ impl World {
                 block_on(self.db(i).tick()).unwrap();
             }
             if relayed {
-                block_on(self.relay.borrow().0.tick()).unwrap();
+                self.relay_tick();
             }
             block_on(self.server.tick()).unwrap();
             if relayed {
-                block_on(self.relay.borrow().0.tick()).unwrap();
+                self.relay_tick();
             }
         }
         for &i in online {
@@ -925,11 +938,11 @@ impl World {
                 tick = None;
             }
             if i == RELAYED {
-                block_on(self.relay.borrow().0.tick()).unwrap();
+                self.relay_tick();
             }
             block_on(self.server.tick()).unwrap();
             if i == RELAYED {
-                block_on(self.relay.borrow().0.tick()).unwrap();
+                self.relay_tick();
             }
         }
         panic!("device {i}: no answer from upstream after 2000 rounds")
@@ -1860,7 +1873,7 @@ impl Run {
                     team: rng.choose(&TEAMS),
                 },
                 // Deletes through branch views: step 9 (see
-                // `step9_delete_through_a_live_view_over_a_pending_mark`).
+                // `tests/e2ee_text_merge_step9.rs`).
                 5 if !self.config.branched || self.branched_deletes => {
                     Step::Delete { device, view, row }
                 }
@@ -1892,7 +1905,7 @@ fn run_seed(seed: u64, steps: usize) -> (usize, usize) {
     run_seed_with(seed, steps, false)
 }
 
-fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> (usize, usize) {
+pub(crate) fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> (usize, usize) {
     let mut run = Run::new(seed);
     run.branched_deletes = branched_deletes;
     let mut rng = Lcg::new(seed ^ 0x9e37_79b9_7f4a_7c15);
@@ -1955,15 +1968,11 @@ fn encrypted_text_merges_read_as_the_plaintext_app_reads() {
     eprintln!("merge rows: {marks}, reads that waited on inputs: {pending}");
 }
 
-/// Known divergence, closed by plan step 9 (branches and serializable
-/// hardening): a row deleted through a live draft view while main's text
-/// cell has a pending mark (a head tombstone over the inherited row), then
-/// another column of it written through the view. The plaintext app shows
-/// main's merged text through the draft and frozen views; the encrypted
-/// app shows the marked write's value as sent. Deletes through branch
-/// views stay out of the gate's schedule until this passes.
+/// Seed 69: an offline device writes a row on main while the draft holds
+/// its own copy of it; its pending main write must not count as writing
+/// the draft copy's cell (pending ops name their branch by stored column
+/// names), or the draft shows the marked write's value as sent.
 #[test]
-#[ignore = "step 9: delete through a branch view over a pending mark"]
-fn step9_delete_through_a_live_view_over_a_pending_mark() {
-    run_seed_with(11, 60, true);
+fn a_pending_main_write_leaves_the_draft_copy_derived() {
+    run_seed_with(69, 40, false);
 }

@@ -224,7 +224,13 @@ impl Store {
                 keys.sort_by(|a, b| a.0.cmp(&b.0));
                 let mut matching = None;
                 for (key, stored) in keys {
-                    let value = column_from_sql(column, stored.as_ref(), &self.chunks).await?;
+                    // A chunked cell whose chunks are not here yet cannot be
+                    // compared (they were asked for; their arrival re-runs).
+                    let value = match column_from_sql(column, stored.as_ref(), &self.chunks).await {
+                        Ok(value) => value,
+                        Err(error) if crate::large::is_missing(&error) => continue,
+                        Err(error) => return Err(error),
+                    };
                     if value.as_ref() == Some(cell) {
                         matching = Some(key);
                         break;
@@ -245,7 +251,7 @@ impl Store {
         // `INV-REF-4`). What it authored is its own pending commits' ops.
         let mut built_on = None;
         let authored = match self
-            .pending_authored(&table.stored, row.id, &column.stored)
+            .pending_authored(table, (row.id, &key), &column.stored)
             .await?
         {
             Some((authored, base)) => {
@@ -321,7 +327,11 @@ impl Store {
             else {
                 continue;
             };
-            let value = column_from_sql(column, sql.as_ref(), &self.chunks).await?;
+            let value = match column_from_sql(column, sql.as_ref(), &self.chunks).await {
+                Ok(value) => value,
+                Err(error) if crate::large::is_missing(&error) => continue,
+                Err(error) => return Err(error),
+            };
             if value.as_ref() == Some(cell) {
                 return Ok(ImageOf::At(candidate_key.clone(), *seq));
             }
@@ -370,41 +380,77 @@ impl Store {
     /// column); `None` when none of them writes the row.
     async fn pending_authored(
         &self,
-        stored: &str,
-        row: RowUuid,
+        table: &Table,
+        (row, key): (RowUuid, &[u8]),
         column: &str,
     ) -> Result<Option<(bool, Option<(Vec<u8>, u64)>)>, Error> {
+        let stored = table.stored.as_str();
         let sql = "SELECT o.op, o.has_cells, \
              EXISTS (SELECT 1 FROM _jazz_pending_cells AS c WHERE c.tx = o.tx AND c.n = o.n AND c.col = ?3) \
              OR EXISTS (SELECT 1 FROM _jazz_pending_deltas AS d WHERE d.tx = o.tx AND d.n = o.n AND d.col = ?3), \
-             o.bases FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2 ORDER BY o.tx, o.n";
+             o.bases, o.target FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2 ORDER BY o.tx, o.n";
         let Ok(mut statement) = self.conn.prepare_cached(sql) else {
             // A store without pending tables (an authority) has none.
             return Ok(None);
         };
-        let ops: Vec<(String, i64, i64, String)> = statement
+        let ops: Vec<(String, i64, i64, String, Option<String>)> = statement
             .query_map(
                 crate::storage::params![
                     stored.to_owned(),
                     row.0.as_bytes().to_vec(),
                     column.to_owned()
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .await
             .map_err(storage)?
             .collect::<Vec<_>>()
             .await
             .map_err(storage)?;
+        // Only the ops that write the row on this branch key: a pending
+        // write of the row on another branch says nothing about this one.
+        let on_key = |target: &Option<String>| -> bool {
+            let Some(target) = target else {
+                return true;
+            };
+            let Ok(target) = serde_json::from_str::<super::WireTarget>(target) else {
+                return true;
+            };
+            let head = match &target {
+                super::WireTarget::Root => return true,
+                super::WireTarget::Exact(head)
+                | super::WireTarget::View { head, .. }
+                | super::WireTarget::FrozenView { head, .. } => head,
+            };
+            // Pending ops hold selectors by stored column names; the
+            // table reads them by the names this schema uses.
+            let head = crate::protocol::BranchSelector {
+                values: head
+                    .values
+                    .iter()
+                    .map(|(stored, value)| {
+                        let name = table
+                            .by_stored(stored)
+                            .map_or(stored.as_str(), |column| column.name.as_str());
+                        (name.to_owned(), value.clone())
+                    })
+                    .collect(),
+            };
+            table.selector_key(&head).map_or(true, |head| head == key)
+        };
+        let ops: Vec<_> = ops
+            .into_iter()
+            .filter(|(.., target)| on_key(target))
+            .collect();
         if ops.is_empty() {
             return Ok(None);
         }
-        let authored = ops.iter().any(|(op, has_cells, writes, _)| {
+        let authored = ops.iter().any(|(op, has_cells, writes, ..)| {
             *writes != 0 || op == "insert" || (op == "restore" && *has_cells != 0)
         });
         // The accepted version its oldest op that names one was built on:
         // the image the unsettled version stands over.
-        let base = ops.iter().find_map(|(.., bases)| {
+        let base = ops.iter().find_map(|(_, _, _, bases, _)| {
             let bases: Vec<super::WireBase> = serde_json::from_str(bases).ok()?;
             bases.into_iter().find_map(|base| match base.on {
                 super::BuiltOn::Seq(seq) => Some((base.key, seq)),
