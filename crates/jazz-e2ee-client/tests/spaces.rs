@@ -8081,3 +8081,68 @@ fn an_older_rotation_keeps_a_mark_set_while_it_ran() {
         );
     });
 }
+
+/// Contract: a finisher of a rotation's rest that is dropped while its
+/// batch is in flight gives up its claim on the rest, so a later finisher
+/// serves the rest's members. Alice rotates a space with Bob, leaving Bob
+/// to the rest; a finisher starts Bob's batch and is dropped (cancelled)
+/// before it commits, and the next finisher delivers to Bob.
+///
+/// ```text
+/// alice ──successor v2, no deliveries──► server     (rest: bob)
+/// finisher 1 ──v2→bob, in flight── dropped
+/// finisher 2 ──v2→bob──► server
+/// ```
+#[test]
+fn a_dropped_finisher_leaves_the_rest_to_the_next() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    let address = space_address(&alice, space);
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &bob.id());
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+    let deliveries = || {
+        all(&server, Query::from("__e2ee_space_deliveries"))
+            .unwrap()
+            .len()
+    };
+    let before = deliveries();
+
+    // Finisher 1 starts Bob's batch and is dropped before it commits.
+    {
+        let mut first = std::pin::pin!(alice.client.finish_rotation_for_test(&alice.db, &address));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+    }
+    pump(&server, &alice.db);
+    assert_eq!(deliveries(), before, "the dropped batch committed");
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+
+    assert_eq!(
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.finish_rotation_for_test(&alice.db, &address)
+        )
+        .unwrap(),
+        1,
+        "the dropped finisher still holds the rest"
+    );
+    assert_eq!(deliveries() - before, 1);
+    assert_eq!(
+        bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+        SpaceKeyState::Held
+    );
+}
