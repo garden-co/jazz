@@ -194,21 +194,19 @@ impl Store {
             0 => return Ok(None),
             1 => keys.pop().expect("one").0,
             // One commit wrote the row on several branches at this
-            // clock: the image read is the one holding these bytes.
+            // clock: the image read is the one holding these bytes, the
+            // first by branch key if several hold the same ones.
             _ => {
-                let mut matching = Vec::new();
+                keys.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut matching = None;
                 for (key, stored) in keys {
                     let value = column_from_sql(column, stored.as_ref(), &self.chunks).await?;
                     if value.as_ref() == Some(cell) {
-                        matching.push(key);
+                        matching = Some(key);
+                        break;
                     }
                 }
-                debug_assert_eq!(
-                    matching.len(),
-                    1,
-                    "the bytes a read returned identify exactly one image of the row at its clock"
-                );
-                match matching.into_iter().next() {
+                match matching {
                     Some(key) => key,
                     None => return Ok(None),
                 }
@@ -218,24 +216,40 @@ impl Store {
             return Ok(Some((key, row.seq.seq)));
         }
         // A local unsettled version: one that authored the column shows
-        // what its writer wrote; any other shows the cell of the newest
-        // settled image it stands over (SPEC 4 `INV-REF-4`).
-        let touched: Option<Vec<u8>> = self
-            .conn
-            .cached_row(
-                &format!(
-                    "SELECT _touched FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3",
-                    quote(&table.stored)
-                ),
-                crate::storage::params![row.id.0.as_bytes().to_vec(), key.clone(), row.seq.t()],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
-            )
-            .await
-            .optional()
-            .map_err(storage)?
-            .flatten();
-        let code = self.column_code(&table.stored, &column.stored).await?;
-        if conflicts::authors(touched.as_deref(), code) {
+        // what its writer wrote (built on effective values); any other
+        // shows the cell of the newest settled image it stands over (SPEC 4
+        // `INV-REF-4`). What it authored is its own pending commits' ops.
+        let authored = match self
+            .pending_authored(&table.stored, row.id, &column.stored)
+            .await?
+        {
+            Some(authored) => authored,
+            // Not this store's own commit (a relay's version it was
+            // shipped): what the version records.
+            None => {
+                let touched: Option<Vec<u8>> = self
+                    .conn
+                    .cached_row(
+                        &format!(
+                            "SELECT _touched FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3",
+                            quote(&table.stored)
+                        ),
+                        crate::storage::params![
+                            row.id.0.as_bytes().to_vec(),
+                            key.clone(),
+                            row.seq.t()
+                        ],
+                        |r| r.get::<_, Option<Vec<u8>>>(0),
+                    )
+                    .await
+                    .optional()
+                    .map_err(storage)?
+                    .flatten();
+                let code = self.column_code(&table.stored, &column.stored).await?;
+                conflicts::authors(touched.as_deref(), code)
+            }
+        };
+        if authored {
             return Ok(None);
         }
         Ok(self
@@ -246,10 +260,8 @@ impl Store {
 
     /// The origin of the cell of the image at `image`, as far as that
     /// version alone tells it, for an image that came without an
-    /// annotation (a replica's own write, accepted by its fate): a mark at
-    /// the version is its origin; a version that wrote the column without
-    /// one holds its effective value. `None` for any other: its origin is
-    /// at an earlier version only the upstream can tell.
+    /// annotation: a mark at the version is its origin. `None` for any
+    /// other: only the upstream can tell, and the row is asked for again.
     async fn own_origin(
         &self,
         (stored, row, key): (&str, RowUuid, &[u8]),
@@ -271,20 +283,48 @@ impl Store {
                 CellOrigin::Pending(key.to_vec(), image)
             }));
         }
-        let wrote = self
-            .first_writer_after(
-                (stored, row, key),
-                &column.stored,
-                image.saturating_sub(1),
-                image,
+        // Anything else needs the annotation: a replica keeps no record of
+        // which columns a version wrote (`_touched` is the authority's).
+        Ok(None)
+    }
+
+    /// Whether this store's own unsettled commits write `column` of
+    /// `stored`'s row (an insert, or a restore with content, writes every
+    /// column); `None` when none of them writes the row.
+    async fn pending_authored(
+        &self,
+        stored: &str,
+        row: RowUuid,
+        column: &str,
+    ) -> Result<Option<bool>, Error> {
+        let sql = "SELECT o.op, o.has_cells, \
+             EXISTS (SELECT 1 FROM _jazz_pending_cells AS c WHERE c.tx = o.tx AND c.n = o.n AND c.col = ?3) \
+             OR EXISTS (SELECT 1 FROM _jazz_pending_deltas AS d WHERE d.tx = o.tx AND d.n = o.n AND d.col = ?3) \
+             FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2";
+        let Ok(mut statement) = self.conn.prepare_cached(sql) else {
+            // A store without pending tables (an authority) has none.
+            return Ok(None);
+        };
+        let ops: Vec<(String, i64, i64)> = statement
+            .query_map(
+                crate::storage::params![
+                    stored.to_owned(),
+                    row.0.as_bytes().to_vec(),
+                    column.to_owned()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .await?
-            == Some(image);
-        let copied = !self
-            .merge_rows_at((stored, row, key), &column.stored, image, &["copy"])
-            .await?
-            .is_empty();
-        Ok((wrote && !copied).then(|| CellOrigin::Stored(key.to_vec(), image)))
+            .await
+            .map_err(storage)?
+            .collect::<Vec<_>>()
+            .await
+            .map_err(storage)?;
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ops.iter().any(|(op, has_cells, writes)| {
+            *writes != 0 || op == "insert" || (op == "restore" && *has_cells != 0)
+        })))
     }
 
     /// Where the cell of the image at `image` on branch `key` gets its
@@ -708,6 +748,16 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The stored table a merge row's `tableId` names, if it is one with
+    /// encrypted text columns here.
+    pub(crate) async fn merge_image_target(&self, image: &Image) -> Result<Option<String>, Error> {
+        let merges = self.merge_table()?;
+        let Some(Value::Uuid(table_id)) = self.merge_value(&merges, image, "tableId").await? else {
+            return Ok(None);
+        };
+        Ok(self.merge_target(table_id).await?.map(|table| table.stored))
     }
 
     /// Forget which fetches were sent: answers arrived, so what is still

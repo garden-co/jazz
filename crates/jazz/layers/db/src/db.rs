@@ -6183,9 +6183,9 @@ impl Store {
         strict: bool,
     ) -> Result<(Vec<CurrentRow>, Vec<UnreadableRow>), Error> {
         let mut rows = self.run(prepared, identity, read).await?;
-        let unreadable = self
-            .open_read(prepared, read, strict, &mut rows, None)
-            .await?;
+        // Boxed: opening rows (and gathering encrypted text merges) stays
+        // off the stack of every read's future.
+        let unreadable = Box::pin(self.open_read(prepared, read, strict, &mut rows, None)).await?;
         Ok((rows, unreadable))
     }
 

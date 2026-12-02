@@ -2765,8 +2765,7 @@ Reads inside a transaction, mutation pre-image reads and authority reads are
 strict: any outcome that would leave a row out fails the read, so a write
 never rests on skipped rows. Rows returned with a report (`empty-cell`,
 `stale-space`) are returned as in any read. A cell whose effective value
-(§5.7) cannot be established within the operation timeout (10 s by
-default) fails a strict
+(§5.7) cannot be established from what the device holds fails a strict
 read with `merge-pending`: it never returns the cell's value as sent and
 never skips the row.
 
@@ -3340,7 +3339,7 @@ inputs instead.
 **Serializable transactions.**
 
 - Reads in a serializable transaction are strict (§4.4): a cell whose
-  effective value cannot be established within the operation timeout
+  effective value cannot be established from what the device holds
   (§4.4) fails the read with `merge-pending`.
 - A resolution adds no version, so one accepted between a transaction's
   read and its commit never causes a `SerializationConflict` (SPEC 3 §3.7),
@@ -3452,6 +3451,17 @@ held-key document (one per space root):
   "verification"?: [depth, tag] }
 
 ```
+
+A device of an app with encrypted text columns also keeps a
+`merge-annotations` document: the merge annotations its upstream sent
+(SPEC 8 §8.4.1), so after a restart, offline too, it knows which of its
+cells are pending (§5.7). It is the binary encoding
+`jazz-e2ee-merge-annotations-v1` (the magic `JE2A`, version `01`, a
+count, then per annotation its table, row, branch key, image seq, column
+and origin, as pinned in `jazz-e2ee-client`), kept only as the platform's
+protected blob like the private keys, and read with the scope's other
+documents. A document of another version is skipped and reported; the
+device then asks its upstream for the annotations again.
 
 `devices` holds at most one device, the one of the document's scope. An
 unknown format is refused and never overwritten. The document is canonical

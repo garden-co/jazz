@@ -12018,9 +12018,10 @@ impl Db {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
-        // Merge rows, inputs or annotations arrived: reads of encrypted
-        // text cells may derive what they could not (E2EE §5.7).
-        let mut merges_arrived = false;
+        // The tables whose merge rows, inputs or annotations arrived: their
+        // reads of encrypted text cells may derive what they could not
+        // (E2EE §5.7).
+        let mut merge_tables: BTreeSet<String> = BTreeSet::new();
         {
             let inner = self.inner.without_overlay();
             let forget = {
@@ -12123,7 +12124,14 @@ impl Db {
                         fates,
                     } => {
                         inner.note_received_origins(&merges);
-                        merges_arrived = true;
+                        merge_tables.extend(merges.iter().map(|merge| merge.table.clone()));
+                        // Inputs fetched for a cell are its own table's versions.
+                        merge_tables.extend(
+                            images
+                                .iter()
+                                .filter(|image| !inner.sealed_columns(&image.table).is_empty())
+                                .map(|image| image.table.clone()),
+                        );
                         if !merges.is_empty()
                             && let Some(hooks) = inner.e2ee_hooks()
                         {
@@ -12150,9 +12158,15 @@ impl Db {
                             .into_iter()
                             .filter_map(|image| inner.stored_image(image))
                             .collect();
-                        if !merges_arrived && let Ok(merge_table) = inner.merge_table() {
-                            merges_arrived =
-                                images.iter().any(|image| image.table == merge_table.stored);
+                        if let Ok(merge_table) = inner.merge_table() {
+                            for image in images
+                                .iter()
+                                .filter(|image| image.table == merge_table.stored)
+                            {
+                                if let Some(target) = inner.merge_image_target(image).await? {
+                                    merge_tables.insert(target);
+                                }
+                            }
                         }
                         // Over a link with encrypted text merges, a cell
                         // that came without an annotation is unmarked.
@@ -12786,18 +12800,11 @@ impl Db {
             self.rebase(changed, None).await?;
             self.inner.without_overlay().reconcile_unsettled().await?;
         }
-        if merges_arrived {
+        if !merge_tables.is_empty() {
             let inner = self.inner.without_overlay();
             // Answers arrived: what is still missing may be asked again.
             inner.forget_merge_fetches();
-            let tables = inner
-                .stored_view()
-                .tables
-                .keys()
-                .filter(|stored| !inner.sealed_columns(stored).is_empty())
-                .cloned()
-                .collect();
-            inner.refresh_merge_reads(tables).await;
+            inner.refresh_merge_reads(merge_tables).await;
         }
         // Results whose position moved read as of the new one.
         {
@@ -15294,6 +15301,13 @@ impl Db {
             let mut touched = std::mem::take(&mut inner.sessions.borrow_mut()[index].touched);
             let refused = std::mem::take(&mut inner.sessions.borrow_mut()[index].refused);
             let committed = std::mem::take(&mut inner.sessions.borrow_mut()[index].committed);
+            // The rows each accepted commit wrote, by seq: its fate carries
+            // their merge annotations (the writer installs its own image).
+            let committed_rows: Vec<(u64, (String, RowUuid, Vec<u8>))> = committed
+                .iter()
+                .filter(|(.., at)| at.0.accepted())
+                .map(|(table, row, key, at)| (at.0.seq, (table.clone(), *row, key.clone())))
+                .collect();
             let mut echoes = std::mem::take(&mut inner.sessions.borrow_mut()[index].echoes);
             let asked_whole = std::mem::take(&mut inner.sessions.borrow_mut()[index].asked_whole);
             echoes.retain(|echo| {
@@ -16165,8 +16179,13 @@ impl Db {
                     })
                     .collect();
                 for (id, at) in fates {
+                    let written: Vec<(String, RowUuid, Vec<u8>)> = committed_rows
+                        .iter()
+                        .filter(|(seq, _)| *seq == at)
+                        .map(|(_, row)| row.clone())
+                        .collect();
                     let extras = inner
-                        .with_tx_ids(inner.fate_extras(at, reader).await?)
+                        .with_tx_ids(inner.fate_extras(at, &written, reader).await?)
                         .await?;
                     if !extras.is_empty() {
                         fate_extras.insert(id, extras);

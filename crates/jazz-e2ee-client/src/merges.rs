@@ -60,6 +60,8 @@ pub(crate) struct MergeState {
     reported: std::collections::BTreeSet<(MarkKey, bool)>,
     /// Annotations received and not yet kept in the private store.
     pub(crate) unsaved: VecDeque<MergeAnnotation>,
+    /// Annotations the private store held at open, for the database.
+    pub(crate) restored: Vec<MergeAnnotation>,
 }
 
 impl Default for MergeState {
@@ -71,6 +73,7 @@ impl Default for MergeState {
             check: cfg!(any(test, feature = "testing")),
             reported: Default::default(),
             unsaved: VecDeque::new(),
+            restored: Vec::new(),
         }
     }
 }
@@ -309,17 +312,12 @@ impl Deriver<'_> {
     /// Plaintext Core's merge rule over opened inputs (SPEC 4 §4.3,
     /// `INV-HIST-24`).
     fn merge(&mut self, key: &MarkKey, base: &Input, held: &Input, sent: Input) -> Input {
-        // An input blocked on a key or a format leaves the mark pending.
-        for input in [base, held] {
-            match input {
-                Input::Blocked(opened) => return Input::Blocked(clone_opened(opened)),
-                Input::Pending => return Input::Pending,
-                _ => {}
-            }
-        }
+        // In plaintext Core's order: a null `sent` or `held` decides
+        // without reading `base`, so a missing key there changes nothing.
         let sent_text = match sent {
             Input::Value(Some(text)) => text,
-            // A null write, or one that does not decrypt, stands as sent.
+            // A null write, or one that does not decrypt (or is not
+            // established yet), stands as sent.
             other => return other,
         };
         let held = match held {
@@ -329,7 +327,9 @@ impl Deriver<'_> {
                 self.notices.push(Notice::UnreadableInput);
                 return Input::Value(Some(sent_text));
             }
-            Input::Blocked(_) | Input::Pending => unreachable!("returned above"),
+            // A key or a format not held leaves the mark pending.
+            Input::Blocked(opened) => return Input::Blocked(clone_opened(opened)),
+            Input::Pending => return Input::Pending,
         };
         let base = match base {
             Input::Value(Some(text)) => text.as_str(),
@@ -339,14 +339,14 @@ impl Deriver<'_> {
                 self.notices.push(Notice::UnreadableInput);
                 ""
             }
-            Input::Blocked(_) | Input::Pending => unreachable!("returned above"),
+            Input::Blocked(opened) => return Input::Blocked(clone_opened(opened)),
+            Input::Pending => return Input::Pending,
         };
         let Some((function, format)) = self.codec.merge else {
             return Input::Value(Some(sent_text));
         };
         let budget = self.state.borrow().budget;
-        let traced = jazz_text::merge(function, format, base, held, &sent_text, budget);
-        match traced {
+        match jazz_text::merge(function, format, base, held, &sent_text, budget) {
             Ok(Some(merged)) => Input::Value(Some(merged)),
             Ok(None) => {
                 self.notices.push(Notice::Fallback(key.clone()));
@@ -561,4 +561,102 @@ pub(crate) fn merge_annotations(
     all.sort_by_key(|(n, _)| *n);
     let skip = all.len().saturating_sub(KEPT_ANNOTATIONS);
     all.into_iter().skip(skip).map(|(_, merge)| merge).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jazz::db::CellOrigin;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn annotation(origin: CellOrigin) -> MergeAnnotation {
+        MergeAnnotation {
+            table: "docs".to_owned(),
+            id: [0xd0; 16],
+            key: vec![0x01, 0x02],
+            at: 7,
+            column: "body".to_owned(),
+            origin,
+        }
+    }
+
+    /// The `jazz-e2ee-merge-annotations-v1` document, byte for byte: a
+    /// change to any of these bytes is a new encoding (a new name), never
+    /// an edit of this one.
+    #[test]
+    fn the_annotations_document_has_its_pinned_encoding() {
+        let merges = [
+            annotation(CellOrigin::Unmarked),
+            annotation(CellOrigin::Stored(vec![], 5)),
+            annotation(CellOrigin::Pending(vec![0x01, 0x02], 6)),
+            annotation(CellOrigin::Resolved(vec![0xaa], 0x0102_0304_0506_0708)),
+        ];
+        let encoded = encode_annotations(&merges);
+        let entry = |tail: &str| {
+            format!(
+                "{table}{id}{key}{at}{column}{tail}",
+                table = "00000004646f6373",
+                id = "d0".repeat(16),
+                key = "000000020102",
+                at = "0000000000000007",
+                column = "00000004626f6479",
+            )
+        };
+        let expected = [
+            "4a45324101".to_owned(),
+            "00000004".to_owned(),
+            entry("00"),
+            entry("01000000000000000000000005"),
+            entry("020000000201020000000000000006"),
+            entry("0300000001aa0102030405060708"),
+        ]
+        .concat();
+        assert_eq!(hex(&encoded), expected);
+        assert_eq!(decode_annotations(&encoded).unwrap(), merges.to_vec());
+    }
+
+    /// Anything else is not this document: another magic or version,
+    /// trailing bytes, an unknown origin tag, a short read.
+    #[test]
+    fn only_the_exact_encoding_decodes() {
+        let encoded = encode_annotations(&[annotation(CellOrigin::Pending(vec![], 1))]);
+        assert!(decode_annotations(&encoded).is_some());
+        let mut other_version = encoded.clone();
+        other_version[4] = 2;
+        assert!(decode_annotations(&other_version).is_none());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_annotations(&trailing).is_none());
+        assert!(decode_annotations(&encoded[..encoded.len() - 1]).is_none());
+        let mut tag = encoded.clone();
+        // magic, count, table, id, key (2 bytes), image seq, column.
+        let at = 5 + 4 + 8 + 16 + 6 + 8 + 8;
+        tag[at] = 9;
+        assert!(decode_annotations(&tag).is_none());
+    }
+
+    /// The newest annotation of a cell and image wins, `Unknown` is never
+    /// kept, and the oldest go past the limit.
+    #[test]
+    fn kept_annotations_merge_newest_first_and_are_bounded() {
+        let kept = vec![annotation(CellOrigin::Pending(vec![], 1))];
+        let merged = merge_annotations(
+            kept,
+            [
+                annotation(CellOrigin::Resolved(vec![], 1)),
+                annotation(CellOrigin::Unknown),
+            ],
+        );
+        assert_eq!(merged, vec![annotation(CellOrigin::Resolved(vec![], 1))]);
+        let many = (0..KEPT_ANNOTATIONS as u64 + 3).map(|at| MergeAnnotation {
+            at,
+            ..annotation(CellOrigin::Unmarked)
+        });
+        let merged = merge_annotations(Vec::new(), many);
+        assert_eq!(merged.len(), KEPT_ANNOTATIONS);
+        assert_eq!(merged[0].at, 3);
+    }
 }

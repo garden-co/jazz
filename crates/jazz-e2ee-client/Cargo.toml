@@ -36,7 +36,7 @@ uuid = { version = "1.18.1", features = ["v4", "js"] }
 
 [dev-dependencies]
 jazz-e2ee-client = { path = ".", features = ["testing"] }
-jazz = { workspace = true, features = ["e2ee-client", "e2ee-text-merge", "testing"] }
+jazz = { workspace = true, features = ["e2ee-client", "testing"] }
 # Lets tests wrap a built-in mechanism (`Registry::replace_key_sealer`).
 jazz-e2ee = { workspace = true, features = ["conformance"] }
 postcard = { version = "1.1", features = ["alloc"] }

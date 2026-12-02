@@ -1366,15 +1366,14 @@ impl Store {
         let mut unreadable = Vec::new();
         let (rows, awaiting) = match (async {
             let mut rows = run?;
-            unreadable = self
-                .open_read(
-                    prepared,
-                    &visible,
-                    false,
-                    &mut rows,
-                    Some(&mut group.missing_read_keys),
-                )
-                .await?;
+            unreadable = Box::pin(self.open_read(
+                prepared,
+                &visible,
+                false,
+                &mut rows,
+                Some(&mut group.missing_read_keys),
+            ))
+            .await?;
             self.nest_relations(prepared, identity, &visible, rows)
                 .await
         })
@@ -2793,15 +2792,14 @@ impl Store {
         // as a full run's are.
         if self.e2ee_hooks().is_some() {
             let mut missing_read_keys = MissingReadKeys::new();
-            let left_out = match self
-                .open_read(
-                    &group.prepared,
-                    &read,
-                    false,
-                    &mut fresh,
-                    Some(&mut missing_read_keys),
-                )
-                .await
+            let left_out = match Box::pin(self.open_read(
+                &group.prepared,
+                &read,
+                false,
+                &mut fresh,
+                Some(&mut missing_read_keys),
+            ))
+            .await
             {
                 Ok(left_out) => left_out,
                 Err(error) => return Some(Err(error)),
@@ -3156,15 +3154,14 @@ impl Store {
         group.applied = cut_of(&read);
         let mut rows = self.run(&group.prepared, group.identity, &read).await?;
         let mut missing_read_keys = MissingReadKeys::new();
-        let unreadable = self
-            .open_read(
-                &group.prepared,
-                &read,
-                false,
-                &mut rows,
-                Some(&mut missing_read_keys),
-            )
-            .await?;
+        let unreadable = Box::pin(self.open_read(
+            &group.prepared,
+            &read,
+            false,
+            &mut rows,
+            Some(&mut missing_read_keys),
+        ))
+        .await?;
         let rows = self
             .nest_relations_kept(
                 &group.prepared,

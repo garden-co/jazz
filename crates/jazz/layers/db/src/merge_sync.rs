@@ -765,6 +765,7 @@ impl Store {
     pub(crate) async fn fate_extras(
         &self,
         seq: u64,
+        written: &[(String, RowUuid, Vec<u8>)],
         reader: Reader<'_>,
     ) -> Result<MergeExtras, Error> {
         let mut extras = MergeExtras::default();
@@ -815,6 +816,14 @@ impl Store {
                 .await?;
             }
             targets.insert((stored, row, key));
+        }
+        // Every row it wrote with encrypted text columns, not only those it
+        // marked: a cell it did not write keeps an earlier mark as its
+        // origin, which the writer cannot tell from its own image.
+        for (stored, row, key) in written {
+            if !self.sealed_columns(stored).is_empty() {
+                targets.insert((stored.clone(), *row, key.clone()));
+            }
         }
         // The rows it wrote, as of the commit: their annotations, whether
         // they ship or the writer installs its own image.

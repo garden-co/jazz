@@ -405,7 +405,9 @@ impl E2eeClient {
             return Ok(());
         }
         for name in self.store.list(&self.scope).await? {
-            if (name.starts_with(HELD_PREFIX) || name.starts_with(FLOOR_PREFIX))
+            if (name.starts_with(HELD_PREFIX)
+                || name.starts_with(FLOOR_PREFIX)
+                || name == crate::merges::ANNOTATIONS_DOCUMENT)
                 && let Some(stored) = self.store.load(&self.scope, &name).await?
             {
                 self.accept_document(&mut documents, &name, stored, &mut floor_verifier)
@@ -431,6 +433,14 @@ impl E2eeClient {
             }
         } else if let Some(account_id) = name.strip_prefix(FLOOR_PREFIX) {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
+        } else if name == crate::merges::ANNOTATIONS_DOCUMENT {
+            // Read with the rest at open; given to the database by
+            // `restore_merge_annotations`, with no store call of its own.
+            let bytes = self.store.unprotect(&stored.bytes).await?;
+            match crate::merges::decode_annotations(&bytes) {
+                Some(merges) => self.shared.merges.borrow_mut().restored = merges,
+                None => self.skipped(name, "not a merge-annotations document"),
+            }
         }
         Ok(())
     }
@@ -1080,13 +1090,25 @@ impl E2eeClient {
     /// cells are pending. At most [`crate::merges::KEPT_ANNOTATIONS`], the
     /// newest. Nothing to keep: nothing is written.
     pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
-        use crate::merges::{
-            ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
-        };
         let new: Vec<_> = self.shared.merges.borrow_mut().unsaved.drain(..).collect();
         if new.is_empty() {
             return Ok(());
         }
+        let saved = self.save_annotations(&new).await;
+        if saved.is_err() {
+            // Kept for the next pass, ahead of what arrived meanwhile.
+            let mut merges = self.shared.merges.borrow_mut();
+            let arrived: Vec<_> = merges.unsaved.drain(..).collect();
+            merges.note_received(&new);
+            merges.note_received(&arrived);
+        }
+        saved
+    }
+
+    async fn save_annotations(&self, new: &[jazz::db::MergeAnnotation]) -> Result<(), ClientError> {
+        use crate::merges::{
+            ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
+        };
         let _documents = self.documents.lock().await;
         for _ in 0..SAVE_ATTEMPTS {
             self.ensure_open()?;
@@ -1123,17 +1145,13 @@ impl E2eeClient {
     }
 
     /// Give `db` back the merge annotations kept in the private store
-    /// ([`Self::keep_merge_annotations`]), as when the runtime opens it.
+    /// ([`Self::keep_merge_annotations`]), read when the runtime opened:
+    /// no store call of its own.
     pub async fn restore_merge_annotations(&self, db: &Db) -> Result<(), ClientError> {
-        use crate::merges::{ANNOTATIONS_DOCUMENT, decode_annotations};
         self.ensure_open()?;
-        let Some(stored) = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await? else {
-            return Ok(());
-        };
-        let bytes = self.store.unprotect(&stored.bytes).await?;
-        match decode_annotations(&bytes) {
-            Some(merges) => db.restore_merge_annotations(&merges),
-            None => self.skipped(ANNOTATIONS_DOCUMENT, "not a merge-annotations document"),
+        let restored = std::mem::take(&mut self.shared.merges.borrow_mut().restored);
+        if !restored.is_empty() {
+            db.restore_merge_annotations(&restored);
         }
         Ok(())
     }
