@@ -2191,9 +2191,11 @@ fn prepare_mutations(
 impl Store {
     /// A text edit's value: `text` as made from `edited_from`, merged over
     /// the column's current value (null reads as "") when that moved on
-    /// since, as the authority merges (SPEC 4 §4.3).
+    /// since, as the authority merges (SPEC 4 §4.3), by the column's pinned
+    /// merge-function version.
     fn edit_text(
         &self,
+        table: &str,
         column: &crate::values::Column,
         current: Option<String>,
         edited_from: &str,
@@ -2209,7 +2211,20 @@ impl Store {
         Ok(if current == edited_from {
             text.to_owned()
         } else {
-            jazz_text::merge3_within(format, edited_from, &current, text, self.merge_budget.get())
+            // The column's pinned merge-function version, never another
+            // (SPEC 4 `INV-HIST-24`); past the budget the edit stands as sent.
+            jazz_text::merge(
+                column.merge_fn,
+                format,
+                edited_from,
+                &current,
+                text,
+                self.merge_budget.get(),
+            )
+            .map_err(|unsupported| {
+                crate::db::unsupported_merge_fn(table, &column.name, unsupported)
+            })?
+            .unwrap_or_else(|| text.to_owned())
         })
     }
 
@@ -2282,7 +2297,7 @@ impl Store {
                 && self.sealed_text_column(table, &column)
             {
                 let current = self.effective_text(&prepared, identity).await?;
-                let value = self.edit_text(&prepared.column, current, edited_from, text)?;
+                let value = self.edit_text(table, &prepared.column, current, edited_from, text)?;
                 patch.insert(column, nullable(&prepared.column, Value::String(value)));
                 continue;
             }
@@ -2350,7 +2365,13 @@ impl Store {
                         String::new()
                     };
                     let _ = format;
-                    Value::String(self.edit_text(&col, Some(current), &edited_from, &text)?)
+                    Value::String(self.edit_text(
+                        table,
+                        &col,
+                        Some(current),
+                        &edited_from,
+                        &text,
+                    )?)
                 }
             };
             patch.insert(column, nullable(&col, value));

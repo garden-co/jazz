@@ -590,11 +590,16 @@ pub enum Reason {
     /// never returns the value as sent and never skips the row.
     #[serde(rename = "merge-pending")]
     MergePending,
+    /// The write needs a text merge by a merge-function version (`MERGE_FN`)
+    /// this build does not implement: its column is pinned to a newer one
+    /// than the server runs. The merge is refused, never run by another
+    /// version (code `WriteRejected`, E2EE §5.7, SPEC 4 `INV-HIST-24`).
+    UnsupportedMergeFunction,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 17] = [
+    pub const ALL: [Reason; 18] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -612,6 +617,7 @@ impl Reason {
         Reason::SpacePending,
         Reason::EncryptedTextMergeUnsupported,
         Reason::MergePending,
+        Reason::UnsupportedMergeFunction,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -642,6 +648,7 @@ impl Reason {
             Reason::SpacePending => "space-pending",
             Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
             Reason::MergePending => "merge-pending",
+            Reason::UnsupportedMergeFunction => "unsupported_merge_function",
         }
     }
 

@@ -71,6 +71,7 @@ pub const TOP_KEYS: &[&str] = &[
     "transforms",
     "slices",
     "encryption",
+    "defaultMergeFn",
 ];
 pub const TABLE_KEYS: &[&str] = &[
     "columns",
@@ -214,8 +215,13 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         .get("tables")
         .ok_or_else(|| refuse("(top)", "no `tables`"))?;
     let mut codegen = Codegen::default();
-    let (current, current_encryption) =
+    let (mut current, current_encryption) =
         read_tables(tables_json, "tables", Some((&mut codegen, &mut warnings)))?;
+    codegen.default_merge_fn = root
+        .get("defaultMergeFn")
+        .map(|value| read_default_merge_fn(value, "defaultMergeFn"))
+        .transpose()?
+        .flatten();
     let settings = root
         .get("encryption")
         .map(|value| read_settings(value, "encryption"))
@@ -297,6 +303,18 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         }
     }
 
+    let into_current: Vec<&PublishTableLens> = migrations
+        .iter()
+        .filter(|(_, to, _)| to.is_none())
+        .flat_map(|(_, _, lenses)| lenses)
+        .collect();
+    pin_introduced_text_columns(
+        &mut current,
+        history.iter().map(|(_, schema)| schema),
+        &into_current,
+        codegen.default_merge_fn,
+    );
+
     if root.get("slices").is_some() {
         warnings.push(
             "slices: schema slicing is gone in alpha.66, so `slices` is ignored; \
@@ -316,6 +334,117 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         codegen,
         warnings,
     })
+}
+
+/// The file's `defaultMergeFn`: a merge-function version this build
+/// implements. 1 is the default already, so it reads as `None`.
+fn read_default_merge_fn(value: &Json, path: &str) -> Result<Option<u32>, Refusal> {
+    let version = match value {
+        Json::Number(number) => number.parse::<u32>().ok(),
+        _ => None,
+    }
+    .filter(|version| *version >= 1)
+    .ok_or_else(|| refuse(path, "must be a merge-function version: an integer from 1"))?;
+    if !jazz_text::supports_merge_fn(version) {
+        return Err(refuse(
+            path,
+            format!(
+                "text merge function version {version} is not implemented by this build \
+                 (it implements {:?})",
+                jazz_text::SUPPORTED_MERGE_FNS
+            ),
+        ));
+    }
+    Ok((version != 1).then_some(version))
+}
+
+/// Pin the text columns `current` introduces to the app's default
+/// merge-function version (SPEC 4 §4.3: a column's `MERGE_FN` is "set from
+/// the app's default when the deploy introduces the column").
+///
+/// A column is not introduced when any earlier version in `history` has it
+/// as a text column, under its name or, through a migration into `current`
+/// (`into_current`), under the table and column names it was renamed from:
+/// it keeps the newest such version's pin (none: version 1), so raising the
+/// default never re-pins it, and a rename never changes its version (which
+/// on an encrypted column would change its sealed type). A rename's source
+/// wins over an older column that had the new name. "Newest" is `history`'s
+/// order, oldest first. A column re-added after a version that dropped it
+/// counts as existing too, and keeps its old pin; one that gains a text
+/// strategy only now is introduced. A column naming its own version keeps
+/// it. With the default at 1 nothing changes: 1 is
+/// never stored, so schemas and hashes stay as before.
+///
+/// TODO(MERGE_FN 2): with no `history` (an app whose first version was
+/// deployed without `migrations create` recording it), every column reads
+/// as introduced. Before a version other than 1 is accepted, judge
+/// "introduced" against the deployed catalogue too.
+pub(crate) fn pin_introduced_text_columns<'a>(
+    current: &mut Schema,
+    history: impl IntoIterator<Item = &'a Schema>,
+    into_current: &[&PublishTableLens],
+    default: Option<u32>,
+) {
+    let Some(default) = default.filter(|version| *version != 1) else {
+        return;
+    };
+    let text = |column: &ColumnDescriptor| {
+        column
+            .merge_strategy
+            .is_some_and(ColumnMergeStrategy::is_text)
+    };
+    // (table, column) → the newest earlier version's pin of that text column.
+    let mut earlier: BTreeMap<(String, String), Option<u32>> = BTreeMap::new();
+    for schema in history {
+        for (table, definition) in schema.iter() {
+            for column in definition.columns.columns.iter().filter(|c| text(c)) {
+                earlier.insert(
+                    (table.as_str().to_owned(), column.name_str().to_owned()),
+                    column.merge_fn,
+                );
+            }
+        }
+    }
+    // The (table, column) a current column was renamed from.
+    let renamed_from = |table: &str, column: &str| -> Option<(String, String)> {
+        into_current
+            .iter()
+            .filter(|lens| lens.table == table)
+            .find_map(|lens| {
+                let old_table = lens
+                    .renamed_from
+                    .clone()
+                    .unwrap_or_else(|| table.to_owned());
+                let old_column = lens.operations.iter().find_map(|op| match op {
+                    PublishLensOp::Rename { column: was, value } if value == column => {
+                        Some(was.clone())
+                    }
+                    _ => None,
+                });
+                match (old_column, lens.renamed_from.is_some()) {
+                    (Some(old_column), _) => Some((old_table, old_column)),
+                    (None, true) => Some((old_table, column.to_owned())),
+                    (None, false) => None,
+                }
+            })
+    };
+    for (table, definition) in current.iter_mut() {
+        for column in definition.columns.columns.iter_mut() {
+            if column.merge_fn.is_some() || !text(column) {
+                continue;
+            }
+            let key = (table.as_str().to_owned(), column.name_str().to_owned());
+            // A rename's source first: the column holds its data, even when
+            // an older version had another column of the new name.
+            let existing = renamed_from(&key.0, &key.1)
+                .and_then(|old| earlier.get(&old).copied())
+                .or_else(|| earlier.get(&key).copied());
+            column.merge_fn = match existing {
+                Some(pin) => pin,
+                None => Some(default),
+            };
+        }
+    }
 }
 
 /// Whether JavaScript treats `key` as an array index (a canonical integer
@@ -1318,6 +1447,9 @@ pub fn write(
             fields.push(("mechanisms".to_string(), from_serde(mechanisms)));
         }
         top.push(("encryption".into(), Json::Object(fields)));
+    }
+    if let Some(version) = codegen.default_merge_fn.filter(|version| *version != 1) {
+        top.push(("defaultMergeFn".into(), Json::Number(version.to_string())));
     }
     Ok(Json::Object(top))
 }
