@@ -556,7 +556,9 @@ pub(crate) struct KeyState {
     /// were all sent: later passes skip the step until the space has a
     /// later current version or another chain, and a queued step is done
     /// once one completed at its rotation's version or a later one of the
-    /// same chain. An explicit `compact` always runs.
+    /// same chain. An explicit `compact` always runs. Skipping only saves
+    /// reads: a racing or repeated step may still delete what the rule
+    /// allows at its own transaction's cut.
     pub(crate) compacted_at: BTreeMap<SpaceAddress, ChainVersion>,
     /// For each space, how many times a committed batch of this device's
     /// rest made its author's step due again. A step records its

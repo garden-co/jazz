@@ -2217,8 +2217,11 @@ fn closing_the_client_between_compaction_transactions_stops_it() {
 /// Contract: the author's step after a rotation also removes a superseded
 /// delivery of an older version than the one the rotation replaced. Bob's
 /// version-0 delivery arrives again, delayed, after Alice's step for
-/// version 1 completed: her later passes leave it, and her next rotation's
-/// step deletes it with the version-1 deliveries.
+/// version 1 completed: her later passes, which skip the completed step,
+/// leave it, and her next rotation's step deletes it with the version-1
+/// deliveries. The later passes leaving it only shows that they skip the
+/// step, which saves reads; the protocol lets any later step delete it
+/// (§3.5).
 ///
 /// ```text
 /// v0 → bob; alice rotates (v1 → bob); pass ──delete v0→bob──► server
@@ -2574,6 +2577,10 @@ fn a_batchs_acknowledgement_leaves_a_newer_rotations_rest_alone() {
 /// of a version-0 delivery then reaches the server: the step of version 2
 /// completed, so Alice's next syncs leave it.
 ///
+/// The copy is a probe for whether a completed step runs again, which this
+/// client avoids to save reads. Its survival is not a protocol guarantee:
+/// any later step may delete an eligible copy (protocol §3.5).
+///
 /// ```text
 /// alice ──successor v1 + 3 deliveries──► server
 /// alice pass ── reads v1, nothing to deliver ── step held ┐
@@ -2644,6 +2651,10 @@ fn a_passs_step_counts_at_the_version_it_compacted_at() {
 /// pass over the space runs the step, then finds the rotation's rest with
 /// nothing to send. A delayed copy of a version-0 delivery then reaches the
 /// server: the step completed, so Alice's next syncs leave it.
+///
+/// The copy is a probe for whether a completed step runs again, which this
+/// client avoids to save reads. Its survival is not a protocol guarantee:
+/// any later step may delete an eligible copy (protocol §3.5).
 ///
 /// ```text
 /// alice ──successor v1 + 9 deliveries──► server        (step queued)
@@ -2871,6 +2882,12 @@ fn alice_and_three(server: &Db) -> (Device, BTreeSet<String>, uuid::Uuid) {
 /// completes. A delayed copy of a version-0 delivery then reaches the
 /// server; the pass's step, resumed, leaves it.
 ///
+/// The check that stops the pass's step saves reads and is not a protocol
+/// guarantee: a step already inside its transaction when the other one
+/// completes may still delete the copy, which the protocol allows (§3.5).
+/// What a racing step may delete is in
+/// `a_racing_step_deletes_only_what_its_own_read_allows`.
+///
 /// ```text
 /// alice ──successor v1 + 3 deliveries──► server      (step queued)
 /// alice pass ── reads v1, nothing to deliver ── step held ┐
@@ -2919,6 +2936,95 @@ fn a_passs_step_stops_once_another_step_completed_at_its_version() {
     });
 }
 
+/// Contract: an author's step that races another for the same version
+/// deletes only what the rule allows at its own transaction's cut, never
+/// a recipient's only route to a key. Alice rotates a space of four members
+/// to version 1, delivering to all three others at once, so the step is
+/// queued. Her pass reads version 1, passes its last check and waits on
+/// its transaction's reads while her sync runs the queued step, which
+/// completes. Delayed copies of Bob's and Carol's version-0 deliveries then
+/// reach the server, and Carol's version-1 delivery is gone from it. The
+/// pass's step resumes: it deletes Bob's copy (he holds version 1, which
+/// opens version 0), and keeps Carol's, her only delivery of the space.
+///
+/// ```text
+/// alice ──successor v1 + 3 deliveries──► server      (step queued)
+/// alice pass ── reads v1 ── step past its check, reads waiting ┐
+/// alice sync ──delete v0→3 members──► server: step done at v1   │
+/// copies of v0→bob, v0→carol reach the server; v1→carol gone    │
+///                step resumed ──delete v0→bob──► server; v0→carol stays ┘
+/// ```
+#[test]
+fn a_racing_step_deletes_only_what_its_own_read_allows() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let (alice, members, space) = alice_and_three(&server);
+        let v0 = versions(&server, space)[0].clone();
+        let old = deliveries_of(&server, space, &v0);
+        let (holding, lacking) = (delayed_copy(&old[0]), delayed_copy(&old[1]));
+        let recipient = |copy: &BTreeMap<String, Value>| copy["recipientAccountId"].clone();
+        let reports = observe_reports(&alice.client);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        assert_eq!(alice.rotate(&server, space), 3);
+        let address = alice.address(space);
+        alice.client.hold_pass_author_steps_for_test(true);
+        let mut pass = std::pin::pin!(deliver_for(&alice.client, &alice.db, &address));
+        drive_until_held(&server, &alice.db, pass.as_mut(), || {
+            alice.client.pass_author_step_held_for_test()
+        });
+        alice.client.hold_pass_author_steps_for_test(false);
+        // One poll with no database turn: the step passes its check and
+        // its transaction waits for the server.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pass.as_mut().poll(&mut cx).is_pending());
+        sync();
+        assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+
+        let v1 = versions(&server, space)[1].clone();
+        let carols = deliveries_of(&server, space, &v1)
+            .into_iter()
+            .find(|row| row.cell("recipientAccountId") == Some(recipient(&lacking)))
+            .unwrap()
+            .row_uuid();
+        block_on(server.delete(SPACE_DELIVERIES, carols, Default::default())).unwrap();
+        for copy in [holding, lacking.clone()] {
+            block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        }
+        pump(&server, &alice.db);
+        assert_eq!(deliveries_of(&server, space, &v0).len(), 2);
+
+        assert_eq!(drive(&server, &[&alice.db], pass).unwrap(), 0);
+        let left: Vec<_> = deliveries_of(&server, space, &v0)
+            .iter()
+            .map(|row| row.cell("recipientAccountId"))
+            .collect();
+        assert_eq!(
+            left,
+            [Some(recipient(&lacking))],
+            "the racing step deleted a delivery its own read did not allow, or \
+             left the one it allowed"
+        );
+        assert!(
+            !reports
+                .borrow()
+                .iter()
+                .any(|report| matches!(report, Report::CompactionFailed { .. })),
+            "{:?}",
+            reports.borrow()
+        );
+    });
+}
+
 /// Contract: a late batch of an older rotation's rest leaves a newer
 /// rotation's completed step completed. Alice rotates a space of four
 /// members to version 1 with no deliveries of her own, so all three are
@@ -2927,6 +3033,10 @@ fn a_passs_step_stops_once_another_step_completed_at_its_version() {
 /// and her pass runs version 2's step, which completes. A delayed copy of
 /// a version-0 delivery then reaches the server. The sync resumes, having
 /// sent three deliveries of version 1; her next syncs leave the copy.
+///
+/// The copy is a probe for whether a completed step runs again, which this
+/// client avoids to save reads. Its survival is not a protocol guarantee:
+/// any later step may delete an eligible copy (protocol §3.5).
 ///
 /// ```text
 /// alice ──successor v1, no deliveries──► server       (rest: 3 members)

@@ -2664,10 +2664,16 @@ moments:
   version's deliveries. Authorship comes from the chain, so an author that
   went offline finishes on a later pass. Only one account acts, so members
   do not race. Once the step has run to completion for a version, later
-  passes in the same run skip it until the next rotation. So a member still
-  waiting for the new version keeps its older delivery, and an older
-  delivery that reaches the server again after the step stays, until the
-  author's next rotation, its next start or an explicit `compact`;
+  passes in the same run usually skip it until the next rotation, to save
+  reads. Skipping is not a promise: any later step or pass of the author,
+  including one for a version whose step already ran or one racing it,
+  may delete what the rule allows at its own cut. So an older delivery
+  that reaches the server again after the step may be deleted by any such
+  step once its recipient holds a newer version of the same ordinary run;
+  otherwise it waits for the author's next rotation, its next start or an
+  explicit `compact`. A member still waiting for the new version keeps
+  its older delivery: every transaction decides what it deletes from its
+  own read, never from an earlier step's;
 - **`db.encryption.keys.compact(space)`**, by any member, for the versions
   its keys let it check. It takes superseded versions oldest first, at most
   100 transactions per call, and returns `{deleted, complete}`; `complete` is

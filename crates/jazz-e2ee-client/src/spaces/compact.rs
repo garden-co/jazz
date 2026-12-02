@@ -250,15 +250,19 @@ impl E2eeClient {
             return;
         }
         // Once the step completed for the current version (or a later
-        // one of the same chain), later passes in this run skip it until
-        // the next rotation. What it could delete only later (a recipient
-        // it skipped, an older delivery sent again) waits for that
-        // rotation's step, which also looks at every older version, the
-        // next start, or an explicit `compact`. The pass's chain only
-        // decides whether to skip, here and again before each of the
-        // step's transactions, since another step (a sync's) may complete
-        // meanwhile: what the step records is the version its own last
-        // transaction read, which may be a later one.
+        // one of the same chain), later passes in this run usually skip it
+        // until the next rotation, to save the reads. Skipping is a
+        // saving, not a promise: a step that races it (a sync's), or runs
+        // again for a version whose step already ran, may delete whatever
+        // the rule allows at its own transaction's cut, an older delivery
+        // that reached the server again included. What a skipped step
+        // could have deleted otherwise waits for the next rotation's step,
+        // which also looks at every older version, the next start, or an
+        // explicit `compact`. The pass's chain only decides whether to
+        // skip, here and again before each of the step's transactions;
+        // what may be deleted is decided only inside each transaction,
+        // from what it reads. What the step records is the version its own
+        // last transaction read, which may be a later one.
         let Ok(current) = ChainVersion::current(&verified) else {
             return;
         };
@@ -325,9 +329,10 @@ impl E2eeClient {
 
     /// Records an author's step that completed for `current`, the current
     /// version its last transaction read, so later passes skip it until the
-    /// next rotation, unless a batch of this device's rest committed since
-    /// `seen` or a step completed at that version or a later one meanwhile;
-    /// or reports its failure.
+    /// next rotation (a saving of reads, not a promise that nothing more is
+    /// deleted before then), unless a batch of this device's rest committed
+    /// since `seen` or a step completed at that version or a later one
+    /// meanwhile; or reports its failure.
     fn author_step_done(
         &self,
         space: &SpaceAddress,
