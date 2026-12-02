@@ -27,8 +27,7 @@ use jazz_e2ee::protocol::records::space::{SpaceRoot, SpaceSuccessor};
 use jazz_e2ee::protocol::space::build::SpaceWriter;
 use jazz_e2ee::protocol::space::members::{CurrentVersion, DeliveryChain, ReplayedSpaceChain};
 use jazz_e2ee::protocol::space::{
-    AccountDirectory, Acquisition, Divergence, SpaceChain, SpaceLedger, VerifiedPrefix,
-    acquire_seeded,
+    AccountDirectory, Acquisition, SpaceChain, SpaceLedger, VerifiedPrefix, acquire_seeded,
 };
 use jazz_e2ee::protocol::{Position, ProtocolError};
 
@@ -459,8 +458,11 @@ impl E2eeClient {
                     ReplayedSpaceChain::replay(&ledger, &directory)?
                 };
                 drop(directory);
-                if let (Some(prefix), Some(divergence)) = (&resume_from, divergence)
-                    && divergence != Divergence::Mechanisms
+                // Whatever stopped the resume, a replay is still compared
+                // with the verified prefix: other signing mechanisms can
+                // only leave the chain unresolved sooner, never choose
+                // another root or successor.
+                if let (Some(prefix), Some(_)) = (&resume_from, divergence)
                     && let Some(fork) = fork_point(
                         prefix,
                         chain.as_deref(),

@@ -2231,8 +2231,9 @@ key walk of acquiring may end at a key the device holds when the root and
 successors up to it are the chain's and the links behind it are of routed
 mechanisms; the keys obtained are the same.
 
-**Forks.** A read that does not hold the recorded prefix as verified is
-replayed in full, in the same transaction. If that chain does not start
+**Forks.** A read that does not hold the recorded prefix as verified, or
+that a reader routing other signing mechanisms makes, is replayed in full,
+in the same transaction. If that chain does not start
 with the recorded prefix (another root, a recorded version with another
 row or position, or, when the read shows the device's account as a member
 at a cut no earlier than the record's, no version where the record has
@@ -2243,7 +2244,9 @@ acquisition: nothing of the read is used, and the held keys and the record
 stay. A device stays on the chain it verified; only wiping its E2EE state
 (§6.4) lets it adopt another. A read at an earlier cut, a read by a
 non-member (which reads no chain rows, R13, R15) and a chain unresolved
-inside the prefix show less, not another chain: they are not forks.
+inside the prefix show less, not another chain: they are not forks. Other
+signing mechanisms can only leave a chain unresolved sooner, never choose
+another root or successor, so their replay is compared like any other.
 
 ### 3.4 Members and deliveries
 
@@ -3703,7 +3706,8 @@ of each of them, `through` the cut of the read they were verified in, and
 `mechanisms` the signing mechanisms the reader routed, by ID then version.
 The device writes it after an acquisition, rotation or delivery pass, as
 deep as the held lineage the chain shows, and only when deeper than the
-record it keeps. A record is used only if its binding is this device's,
+record it keeps or when that record names other signing mechanisms than
+the reader routes (it no longer resumes). A record is used only if its binding is this device's,
 its signature verifies, the held lineage has root `rootId` and its first
 `depth` successors hash to `prefix`, and its positions strictly increase,
 one per version, none after `through`. A longer held lineage is fine: a

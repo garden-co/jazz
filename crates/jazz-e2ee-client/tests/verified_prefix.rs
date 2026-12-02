@@ -5,6 +5,9 @@
 //! through the runtime's test view of the rows it reads.
 
 mod common;
+#[allow(dead_code)]
+#[path = "../../jazz-e2ee/tests/common/mechanisms.rs"]
+mod mechanisms;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1032,5 +1035,133 @@ fn a_runtime_with_a_shorter_lineage_never_replaces_a_deeper_record() {
         assert_eq!(stale.acquire(&server, space).unwrap(), SpaceKeyState::Held);
         let resumed = counts(&stale);
         assert_eq!((resumed.resumed, resumed.successor_rows), (1, 1));
+    });
+}
+
+/// Bob's device again on his store, with an application that also allows
+/// a second signature mechanism: the signing mechanisms it routes differ
+/// from those its held-chain record was verified with.
+fn reopen_with_another_signer(server: &Db, bob: &Device, node: u8) -> Device {
+    let mut registry = Registry::builtin();
+    registry
+        .register_signer(std::sync::Arc::new(mechanisms::RelabelledSigner))
+        .unwrap();
+    let mechanism = |id: &str| serde_json::json!({ "id": id, "version": 1 });
+    let settings = EncryptionSettings {
+        mechanisms: Some(serde_json::json!({
+            "allowed": {
+                "signature": [
+                    mechanism("jazz.sodium.sign"),
+                    mechanism(mechanisms::OTHER_SIGN.id),
+                ],
+            },
+        })),
+        ..EncryptionSettings::default()
+    };
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(bob.store.clone()),
+        declarations: declarations_with(settings.clone()),
+        account_id: account_id(bob.who),
+        registry,
+        random: Box::new(OsRandom),
+        device_account: None,
+    }))
+    .unwrap();
+    let (db, link) = session(&client, server, bob.who, &settings, node, None);
+    let device = Device {
+        who: bob.who,
+        client,
+        db,
+        store: bob.store.clone(),
+        _link: link,
+    };
+    device.activate(server);
+    device
+}
+
+/// Contract: once the signing mechanisms a device routes change, its
+/// held-chain record no longer resumes, so the next acquisition replays the
+/// chain in full and records it again under the new mechanisms; the
+/// acquisitions after it resume.
+///
+/// ```text
+/// bob: acquire, record (built-in signers)
+/// bob, another signer routed: acquire (full replay, record again)
+///   ──► acquire ──► acquire (both resumed)
+/// ```
+#[test]
+fn a_record_from_other_signing_mechanisms_is_recorded_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, before) = bob.record();
+
+        let wider = reopen_with_another_signer(&server, &bob, 3);
+        counts(&wider);
+        for _ in 0..3 {
+            assert_eq!(wider.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        }
+        let after = counts(&wider);
+        assert_eq!(
+            (after.replayed, after.resumed, after.records_written),
+            (1, 2, 1)
+        );
+        let (_, _, rewritten) = wider.record();
+        let (before, rewritten) = (
+            HeldChainRecord::decode(&before).unwrap(),
+            HeldChainRecord::decode(&rewritten).unwrap(),
+        );
+        assert_eq!(rewritten.depth, before.depth);
+        assert_ne!(rewritten.mechanisms, before.mechanisms);
+    });
+}
+
+/// Contract: a device that routes other signing mechanisms than its
+/// held-chain record was verified with replays the chain in full, and that
+/// replay is still compared with the record: a server that now shows a
+/// valid root ordered before the recorded one is reported as `chain-fork`
+/// at depth 0 and refused.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 (built-in signers)
+/// bob, another signer routed; server shows R' < R ──► fork at 0
+/// ```
+#[test]
+fn a_fork_is_reported_after_the_signing_mechanisms_change() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, record) = bob.record();
+        let root_at = HeldChainRecord::decode(&record).unwrap().positions[0];
+        let earlier = another_valid_root(&alice, space, Position(root_at.0 - 1));
+        // A later write, so a read's cut is past the last successor.
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+
+        let wider = reopen_with_another_signer(&server, &bob, 3);
+        let seen = observe_reports(&wider.client);
+        let earlier_root: Rc<View> = Rc::new(move |roots, _| roots.push(earlier.clone()));
+        wider.client.set_server_view_for_test(Some(earlier_root));
+        let refused = wider.acquire(&server, space);
+        assert!(
+            matches!(
+                refused,
+                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
+            ),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 0, .. }]),
+            "{reported:?}"
+        );
+        let (_, _, kept) = wider.record();
+        assert_eq!(kept, record, "the record is kept");
     });
 }
