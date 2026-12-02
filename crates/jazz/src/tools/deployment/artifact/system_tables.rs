@@ -52,7 +52,7 @@ pub const COMMITMENTS: &str = "__e2ee_commitments";
 /// Text merges on encrypted columns (protocol §1.3, §5.7): Core's pending
 /// marks and the clients' resolutions. Only an app that declares an
 /// encrypted text column has it.
-pub const MERGE_RESOLUTIONS: &str = "__e2ee_merge_resolutions";
+pub const MERGE_RESOLUTIONS: &str = crate::schema::MERGE_RESOLUTIONS_TABLE;
 
 /// The only system table an app touches directly: its generated code reads
 /// it and inserts and deletes its rows, and an app policy may test it with
@@ -472,6 +472,7 @@ pub fn merge_resolutions_table() -> TableSchema {
             opt("base", Bytes),
             opt("held", Bytes),
             opt("sent", Bytes),
+            opt("chain", Bytes),
             req("inputs", Bytes),
             opt("kind", Text),
             opt("value", Bytes),

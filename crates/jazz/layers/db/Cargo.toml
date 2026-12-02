@@ -53,6 +53,7 @@ rusqlite = { optional = true, version = "0.40", features = [
   "limits",
 ] }
 uuid = { version = "1.18.1", features = ["serde", "v4", "v5", "v7"] }
+sha2 = "0.10"
 web-time = "1.1"
 bytes = "1"
 serde_bytes = "0.11"
