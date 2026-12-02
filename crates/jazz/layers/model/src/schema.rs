@@ -87,6 +87,10 @@ pub fn is_system_table(name: &str) -> bool {
 /// deleted (rows of every system table are never updated).
 pub const MEMBERS_TABLE: &str = "__e2ee_members";
 
+/// The system table of text merges on encrypted columns (E2EE protocol
+/// §1.3, §5.7): Core's marks and the clients' resolutions.
+pub const MERGE_RESOLUTIONS_TABLE: &str = "__e2ee_merge_resolutions";
+
 /// Optional, null-defaulted columns added by Jazz, by fragment version
 /// and table. Schema construction and runtime lens admission share the
 /// full descriptor so that a different type or default cannot be admitted.
@@ -499,7 +503,9 @@ impl RuntimeSchema {
                     }
                     MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html => {
                         assert!(
-                            is_text_column_type(&column.column_type),
+                            is_text_column_type(&column.column_type)
+                                || cfg!(feature = "e2ee-text-merge")
+                                    && matches!(column.column_type, StorageColumnType::Bytes),
                             "text merge strategies require a string column: {}.{}",
                             table.name,
                             column.name
@@ -514,6 +520,15 @@ impl RuntimeSchema {
                         );
                     }
                 }
+            }
+            for (column_name, version) in &table.merge_fns {
+                // Version 1 is the default, kept as none.
+                assert!(
+                    *version > 1 && table.merge_strategy(column_name).text_format().is_some(),
+                    "a merge-function version needs a text-merging column: {}.{}",
+                    table.name,
+                    column_name
+                );
             }
             if let Some(policy) = &table.read_policy {
                 assert_eq!(policy.table, table.name, "read policy table must match");
@@ -559,6 +574,7 @@ impl RuntimeSchema {
         for table in &mut schema.tables {
             table.columns.sort_by(|a, b| a.name.cmp(&b.name));
             table.merge_strategies.clear();
+            table.merge_fns.clear();
             table.composite_indexes.clear();
             table.history = HistoryRetention::Full;
         }
@@ -922,6 +938,11 @@ pub struct TableSchema {
     /// Per-column merge strategy. Columns omitted here use [`MergeStrategy::Lww`].
     #[serde(default)]
     pub merge_strategies: BTreeMap<String, MergeStrategy>,
+    /// Per-column merge-function version (`MERGE_FN`, SPEC 4 §4.3) of a
+    /// text-merging column that names one; one that names none merges with
+    /// version 1. Part of the version id only when present.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merge_fns: BTreeMap<String, u32>,
     /// How much of each row's history nodes keep (SPEC 4 §4.9). Part of
     /// the version id, as merge strategies are, so a store admits a change
     /// to it as a version of its own; it does not change how rows are
@@ -946,6 +967,7 @@ impl TableSchema {
             indexed_columns: BTreeSet::new(),
             composite_indexes: BTreeSet::new(),
             merge_strategies: BTreeMap::new(),
+            merge_fns: BTreeMap::new(),
             history: HistoryRetention::Full,
         }
     }
@@ -990,6 +1012,15 @@ impl TableSchema {
             .get(column)
             .copied()
             .unwrap_or_default()
+    }
+
+    /// The merge-function version a text-merging column merges with: its
+    /// own, or version 1 when it names none; `None` for any other column.
+    /// Core reads a column's version here only.
+    pub fn effective_merge_fn(&self, column: &str) -> Option<u32> {
+        self.merge_strategy(column)
+            .text_format()
+            .map(|_| self.merge_fns.get(column).copied().unwrap_or(1))
     }
 
     /// Set the table read policy.
@@ -1627,8 +1658,45 @@ const SCHEMA_ID_DOMAIN_V3_ENUM_VARIANTS: &str = "jazz-schema-v3-enum-variants";
 /// order, then the encoding the schema would have without it. Every
 /// schema with full-history tables only keeps its id.
 const SCHEMA_ID_DOMAIN_LATEST_ONLY: &str = "jazz-schema-latest-only-tables";
+/// Domain tag used exactly when some column names its merge-function
+/// version (SPEC 4 §4.3): a `u64` count and, per such column in (table,
+/// column) order, the length-prefixed table and column names and the
+/// version as a `u64`, then the encoding the schema would have without
+/// them. Every schema whose columns name none (or name version 1, kept as
+/// none) keeps its id, so the section is backward compatible: no stored
+/// schema changes id, and only a schema that pins another version, which
+/// no earlier Jazz could express, is addressed through it. Pinned by
+/// `merge_fn_versions_change_hashes_only_when_pinned`.
+const SCHEMA_ID_DOMAIN_MERGE_FNS: &str = "jazz-schema-merge-fn-versions";
 
 fn canonical_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {
+    let mut merge_fns = schema
+        .tables
+        .iter()
+        .flat_map(|table| {
+            table
+                .merge_fns
+                .iter()
+                .map(|(column, version)| (table.name.as_str(), column.as_str(), *version))
+        })
+        .collect::<Vec<_>>();
+    if merge_fns.is_empty() {
+        return history_schema_bytes(schema);
+    }
+    merge_fns.sort();
+    let mut bytes = Vec::new();
+    put_str(&mut bytes, SCHEMA_ID_DOMAIN_MERGE_FNS);
+    put_u64(&mut bytes, merge_fns.len() as u64);
+    for (table, column, version) in merge_fns {
+        put_str(&mut bytes, table);
+        put_str(&mut bytes, column);
+        put_u64(&mut bytes, u64::from(version));
+    }
+    bytes.extend(history_schema_bytes(schema));
+    bytes
+}
+
+fn history_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {
     let mut latest = schema
         .tables
         .iter()

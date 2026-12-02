@@ -1309,6 +1309,20 @@ export class JazzClient {
     this.activeSubscriptionReleases.set(handle, release);
   }
 
+  /**
+   * @internal Whether the app still holds work on this client: a live
+   * subscription, a transaction not yet committed or rolled back, or a
+   * committed write the server hasn't accepted or rejected yet. A backend
+   * that closes when idle (`jazzBackend`) stays open while it does.
+   */
+  holdsLiveWork(): boolean {
+    return (
+      this.activeSubscriptionReleases.size > 0 ||
+      this.transactionPreparations.size > 0 ||
+      (this.runtime.uploadStatus?.().pending ?? 0) > 0
+    );
+  }
+
   private releaseSubscription(handle: number): void {
     const release = this.activeSubscriptionReleases.get(handle);
     // Subscription ids are opaque facade results. Once their owner is gone,

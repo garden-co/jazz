@@ -229,7 +229,7 @@ impl Store {
             return Ok(None);
         };
         let row = options.row_id.expect("authored inserts have a row id");
-        let version = schema.jazz.version_id();
+        let version = schema.version;
         let namespace = self.namespace().await?;
         let (Some(namespace), true) = (namespace, self.names_confirmed(&version)) else {
             return Err(Error::new(

@@ -317,6 +317,7 @@ impl E2eeHooks for Hooks {
             && let (Some(Value::Uuid(scope)), Some(Value::Uuid(id))) =
                 (write.cells.get("scopeId"), write.cells.get("identifier"))
         {
+            let bound = self.shared.member_queue_bound();
             let mut changes = self.shared.member_changes.borrow_mut();
             push_bounded(
                 &mut changes,
@@ -328,23 +329,23 @@ impl E2eeHooks for Hooks {
                     },
                     self.shared.now(),
                 ),
-                crate::state::MAX_REPORTS,
+                bound,
             );
         }
         // A member row this client deletes, a removal: the space is served
         // before the next encrypted write, so the pass sets the
         // needs-rotation mark and that write rotates first (protocol §3.4,
         // §3.5). A delete names no cells: the runtime finds the space from
-        // the deleted row.
+        // the deleted row. The queue has no cap: a removal dropped from it
+        // would lose its space's rotation, and each entry is served (and
+        // leaves the queue) before the next encrypted write.
         if write.table == crate::account::rows::SPACE_MEMBERS
             && matches!(write.kind, WriteKind::Delete)
         {
-            let mut removals = self.shared.member_removals.borrow_mut();
-            push_bounded(
-                &mut removals,
-                (write.row, self.shared.now()),
-                crate::state::MAX_REPORTS,
-            );
+            self.shared
+                .member_removals
+                .borrow_mut()
+                .push_back((write.row, self.shared.now()));
         }
         let Some(plan) = self.plan(write.table) else {
             return Ok(());
@@ -623,6 +624,12 @@ impl E2eeHooks for Hooks {
                 let opened = match stored {
                     Err(()) => Opened::Unreadable(DataError::InvalidCiphertext),
                     Ok(None) => Opened::Empty,
+                    // A merge-function version this client does not
+                    // implement: it can neither derive nor trust the
+                    // column's values (protocol §1.5).
+                    Ok(Some(_)) if codec.merge_unsupported => {
+                        Opened::Unreadable(DataError::UnsupportedFormat)
+                    }
                     Ok(Some(stored)) => {
                         open_cell(&self.shared.registry, &keys.held, &target, &column, stored)
                             .map_err(failed)?
@@ -664,11 +671,9 @@ impl E2eeHooks for Hooks {
                     },
                     Opened::Missing { epoch_id } => {
                         let space = db_address(&address);
-                        self.shared.report(Report::MissingKey {
-                            table: site.table.to_owned(),
-                            space: space.clone(),
-                            epoch_id: epoch_id.clone(),
-                        });
+                        // Reported once the runtime's fetch of the key has
+                        // finished or failed and the version is still not
+                        // held (see `E2eeClient::settle_reads`).
                         self.shared.missing(Missing {
                             table: site.table.to_owned(),
                             id: row_uuid,
@@ -993,6 +998,7 @@ pub(crate) fn plans(
                     name,
                     &column.plain,
                     column.cell_type(),
+                    column.merge.as_ref(),
                     entry.equality.contains(name),
                 )?,
             );

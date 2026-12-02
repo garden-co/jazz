@@ -77,6 +77,52 @@ impl Built {
     }
 }
 
+/// A text merge input named by version, from metadata alone (E2EE §5.7,
+/// "Cell refs"): what a plaintext merge reads, and what an encrypted
+/// column's mark records.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CellRef {
+    /// The value the version at (branch key, seq) stored for the column,
+    /// exactly as its writer sent it.
+    Sent(Vec<u8>, u64),
+    /// The column's effective value in the image of the version at
+    /// (branch key, seq).
+    Effective(Vec<u8>, u64),
+}
+
+impl CellRef {
+    /// The ref in the merge-input refs encoding, version 1
+    /// (E2EE_CRYPTO_FORMAT, "Merge-input refs"): kind, then the branch key
+    /// with its four-byte length, then the seq, big-endian.
+    pub fn encode(&self) -> Vec<u8> {
+        let (kind, key, seq) = match self {
+            CellRef::Sent(key, seq) => (1u8, key, *seq),
+            CellRef::Effective(key, seq) => (2u8, key, *seq),
+        };
+        let mut out = Vec::with_capacity(13 + key.len());
+        out.push(kind);
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out
+    }
+
+    /// A ref in that encoding; `None` when it is malformed (another kind
+    /// byte, a short field or trailing bytes).
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&kind, rest) = bytes.split_first()?;
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let key = rest.get(4..4 + len)?.to_vec();
+        let seq = rest.get(4 + len..)?;
+        let seq = u64::from_be_bytes(seq.try_into().ok()?);
+        match kind {
+            1 => Some(CellRef::Sent(key, seq)),
+            2 => Some(CellRef::Effective(key, seq)),
+            _ => None,
+        }
+    }
+}
+
 /// One accepted version of a row, as the conflict walk reads it.
 struct Version {
     seq: u64,
@@ -441,13 +487,8 @@ impl Store {
         row: RowUuid,
         key: &[u8],
     ) -> Result<Option<u64>, Error> {
-        Ok(self
-            .accepted_versions(table, row, key)
-            .await?
-            .iter()
-            .rev()
-            .map(|v| v.seq)
-            .next())
+        self.version_at_or_before(table, row, key, u64::MAX >> 1)
+            .await
     }
 
     /// What each based row of an upload was built on, in this authority's
@@ -616,7 +657,10 @@ impl Store {
         Ok(versions)
     }
 
-    /// The accepted versions of a row, in seq order.
+    /// The accepted versions of a row, in seq order: its whole history,
+    /// for conflict analysis in tests. A merge decision never reads this
+    /// ([`Self::merge_base`]).
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     async fn accepted_versions(
         &self,
         table: &str,
@@ -708,6 +752,116 @@ impl Store {
         Ok(conflicts)
     }
 
+    /// The accepted versions of a row with seq in `from..to`, in seq
+    /// order: one range read per history table, keyed by branch, row and
+    /// seq (SPEC 4 §4.3). As-sent and pending versions are never versions.
+    async fn versions_between(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        (from, to): (u64, u64),
+    ) -> Result<Vec<Version>, Error> {
+        let to = to.min(super::band_start(super::PENDING) as u64);
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT _clock, _base, _touched FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock >= ?3 AND _clock < ?4 \
+             UNION ALL SELECT _clock, _base, _touched FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock >= ?3 \
+             AND _clock < ?4 AND (_state & {STATE_AS_SENT}) = 0 ORDER BY 1",
+            quote(table),
+            quote(&format!("{table}__h")),
+        );
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let versions: Vec<Version> = statement
+            .query_map(
+                crate::storage::params![row.0.as_bytes().to_vec(), key, from as i64, to as i64],
+                |r| {
+                    Ok(Version {
+                        seq: r.get::<_, i64>(0)? as u64,
+                        built: r.get::<_, Option<i64>>(1)?.map(Built::from_stored),
+                        cols: r.get(2)?,
+                    })
+                },
+            )
+            .await
+            .map_err(storage)?
+            .collect::<Vec<_>>()
+            .await
+            .map_err(storage)?;
+        self.decision_reads
+            .set(self.decision_reads.get() + versions.len() as u64);
+        Ok(versions)
+    }
+
+    /// The seq of a row's newest accepted version at or before `seq`: the
+    /// version a chain floor names (SPEC 4 §4.3).
+    pub(crate) async fn version_at_or_before(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<Option<u64>, Error> {
+        let sql = format!(
+            "SELECT max(at) FROM (SELECT max(_clock) AS at FROM {} WHERE id = ?1 AND _branch = ?2 \
+             AND _clock >= 0 AND _clock <= ?3 AND _clock < {upstream} \
+             UNION ALL SELECT max(_clock) AS at FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock >= 0 \
+             AND _clock <= ?3 AND _clock < {upstream} AND (_state & {STATE_AS_SENT}) = 0)",
+            quote(table),
+            quote(&format!("{table}__h")),
+            upstream = super::band_start(super::PENDING),
+        );
+        let at = self
+            .conn
+            .cached_row(
+                &sql,
+                crate::storage::params![row.0.as_bytes().to_vec(), key, seq as i64],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .await
+            .map_err(storage)?;
+        Ok(at.map(|at| at as u64))
+    }
+
+    /// What a write built on `built` saw ([`Knowledge::of`]), and the
+    /// row's versions it needs to tell: from the lowest version its chain
+    /// names up to `before`. Read downwards in ranges as the chain walks
+    /// back, so it never reads a version below the chain's floor.
+    async fn chain_window(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        built: Built,
+        before: u64,
+    ) -> Result<(Knowledge, Vec<Version>), Error> {
+        let mut window: Vec<Version> = Vec::new();
+        let mut lo = before;
+        let mut also = BTreeSet::new();
+        let mut at = built;
+        let floor = loop {
+            let (Built::Seq(seq) | Built::On(seq)) = at;
+            if seq < lo {
+                let mut below = self.versions_between(table, row, key, (seq, lo)).await?;
+                below.append(&mut window);
+                window = below;
+                lo = seq;
+            }
+            match at {
+                Built::Seq(floor) => break floor,
+                Built::On(on) => {
+                    also.insert(on);
+                    // As in [`Knowledge::of`], a chain only runs back.
+                    match window.iter().find(|v| v.seq == on).and_then(|v| v.built) {
+                        Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => at = next,
+                        _ => break 0,
+                    }
+                }
+            }
+        };
+        Ok((Knowledge { floor, also }, window))
+    }
+
     /// The value stored column `column` of a row had in the version a write
     /// landing after `before` was built on, when merging the write needs it
     /// (SPEC 4 §4.6): a version before `before` the writer never saw
@@ -721,25 +875,32 @@ impl Store {
     /// version as accepted), or else the version the chain's floor names.
     /// A link that left the column alone holds whatever the authority held,
     /// which its writer never saw, so the walk passes it by.
+    ///
+    /// The decision reads only the versions between the chain's lowest
+    /// version and `before` ([`Self::chain_window`]), and the floor's
+    /// version itself, never the row's whole history (SPEC 4 §4.3).
     pub(crate) async fn merge_base(
         &self,
         (table, row, key): (&str, RowUuid, &[u8]),
         built: Built,
         before: u64,
         column: &str,
-    ) -> Result<Option<Sql>, Error> {
-        let history = self.accepted_versions(table, row, key).await?;
-        let knew = Knowledge::of(built, &history);
+    ) -> Result<Option<CellRef>, Error> {
+        let (knew, window) = self.chain_window((table, row, key), built, before).await?;
         let code = self.column_code(table, column).await?;
-        let missed = history
+        let missed = window
             .iter()
-            .take_while(|v| v.seq < before)
             .any(|v| !knew.saw(v.seq) && authors(v.cols.as_deref(), code));
-        if !missed {
-            return Ok(None);
-        }
-        self.built_cell((table, row, key), built, column, &history)
-            .await
+        let base = if missed {
+            self.built_ref((table, row, key), built, column, &window)
+                .await?
+        } else {
+            None
+        };
+        #[cfg(feature = "testing")]
+        self.check_whole_row_merge_base((table, row, key), built, before, column, &base)
+            .await?;
+        Ok(base)
     }
 
     /// The value stored column `column` of a row had in the version
@@ -752,49 +913,126 @@ impl Store {
         (table, row, key): (&str, RowUuid, &[u8]),
         built: Built,
         column: &str,
-    ) -> Result<Option<Sql>, Error> {
-        let history = self.accepted_versions(table, row, key).await?;
-        self.built_cell((table, row, key), built, column, &history)
+    ) -> Result<Option<CellRef>, Error> {
+        let (Built::Seq(top) | Built::On(top)) = built;
+        let (_, window) = self
+            .chain_window((table, row, key), built, top.saturating_add(1))
+            .await?;
+        self.built_ref((table, row, key), built, column, &window)
             .await
     }
 
-    async fn built_cell(
+    /// The decision as the whole-row read made it before the bounded read
+    /// replaced it (SPEC 4 §4.3), checked against the bounded one on every
+    /// merge decision a test build makes: a differential test over every
+    /// schedule the suites run. Both read the same history, so they agree,
+    /// with one difference the bounded read makes on purpose: a chain that
+    /// ends at a blind link saw nothing before that link, and a version
+    /// below it no longer counts as missed. The whole-row read then merged
+    /// over the newest chain link that authored the column, which is the
+    /// value held, so its merge left the write as sent anyway.
+    #[cfg(feature = "testing")]
+    async fn check_whole_row_merge_base(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        built: Built,
+        before: u64,
+        column: &str,
+        bounded: &Option<CellRef>,
+    ) -> Result<(), Error> {
+        let history = self.accepted_versions(table, row, key).await?;
+        let knew = Knowledge::of(built, &history);
+        let code = self.column_code(table, column).await?;
+        let missed = |from: u64| {
+            history
+                .iter()
+                .take_while(|v| v.seq < before)
+                .any(|v| v.seq >= from && !knew.saw(v.seq) && authors(v.cols.as_deref(), code))
+        };
+        let reads = self.decision_reads.get();
+        let whole = if missed(0) {
+            self.built_ref((table, row, key), built, column, &history)
+                .await?
+        } else {
+            None
+        };
+        self.decision_reads.set(reads);
+        if whole != *bounded {
+            let lowest_link = knew.also.first().copied().unwrap_or(before);
+            assert!(
+                bounded.is_none()
+                    && knew.floor == 0
+                    && lowest_link < before
+                    && !missed(lowest_link),
+                "the bounded merge decision for {table} row {row:?} at {before} differs from the whole-row read",
+            );
+            self.blind_link_fast_paths
+                .set(self.blind_link_fast_paths.get() + 1);
+        }
+        Ok(())
+    }
+
+    /// The merge input `built` names for column `column` (E2EE §5.7, "Cell
+    /// refs"), from metadata alone: the newest link of the writer's chain
+    /// that authored the column, as the link sent it, or else the version
+    /// the chain's floor names, as stored. `None` when the chain ends at a
+    /// link with no base before any link authored the column.
+    async fn built_ref(
         &self,
         (table, row, key): (&str, RowUuid, &[u8]),
         built: Built,
         column: &str,
         history: &[Version],
-    ) -> Result<Option<Sql>, Error> {
+    ) -> Result<Option<CellRef>, Error> {
         let code = self.column_code(table, column).await?;
         let mut link = built;
-        let (at, sent) = loop {
+        loop {
             match link {
                 Built::Seq(floor) => {
-                    break (
-                        history.iter().rev().find(|v| v.seq <= floor).map(|v| v.seq),
-                        None,
-                    );
+                    // `history` starts at the floor: the version at or just
+                    // before it is the floor's own or the one below.
+                    let at = match history.iter().rev().find(|v| v.seq <= floor) {
+                        Some(v) => Some(v.seq),
+                        None => {
+                            let at = self.version_at_or_before(table, row, key, floor).await?;
+                            self.decision_reads
+                                .set(self.decision_reads.get() + u64::from(at.is_some()));
+                            at
+                        }
+                    };
+                    return Ok(at.map(|at| CellRef::Effective(key.to_vec(), at)));
                 }
                 Built::On(on) => {
                     let version = history.iter().find(|v| v.seq == on);
                     if version.is_none_or(|v| authors(v.cols.as_deref(), code)) {
-                        break (Some(on), Some(on));
+                        return Ok(Some(CellRef::Sent(key.to_vec(), on)));
                     }
                     // As in [`Knowledge::of`], a chain only runs back. A
                     // link with no base (a blind write) saw nothing before
                     // it: no base, so the write's value stands as sent.
                     match version.and_then(|v| v.built) {
                         Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => link = next,
-                        _ => break (None, None),
+                        _ => return Ok(None),
                     }
                 }
             }
-        };
-        let Some(at) = at else {
-            return Ok(None);
-        };
+        }
+    }
+
+    /// The stored cell of column `column` a ref names, on a plaintext
+    /// column: a `Sent` link's as-sent version when a text merge changed
+    /// it ([`STATE_AS_SENT`]), else the version itself.
+    pub(crate) async fn read_ref(
+        &self,
+        (table, row): (&str, RowUuid),
+        cell: &CellRef,
+        column: &str,
+    ) -> Result<Option<Sql>, Error> {
         let id = row.0.as_bytes().to_vec();
-        if let Some(on) = sent {
+        let (key, at) = match cell {
+            CellRef::Sent(key, at) | CellRef::Effective(key, at) => (key, *at),
+        };
+        if let CellRef::Sent(..) = cell {
             let sql = format!(
                 "SELECT {} FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3",
                 quote(column),
@@ -802,7 +1040,7 @@ impl Store {
             );
             let cell = self
                 .conn
-                .cached_row(&sql, crate::storage::params![id, key, -(on as i64)], |r| {
+                .cached_row(&sql, crate::storage::params![id, key, -(at as i64)], |r| {
                     r.get::<_, Sql>(0)
                 })
                 .await
@@ -819,16 +1057,285 @@ impl Store {
             quote(&format!("{table}__h")),
             column = quote(column),
         );
-        let cell = self
-            .conn
+        self.conn
             .cached_row(&sql, crate::storage::params![id, key, at as i64], |r| {
                 r.get::<_, Sql>(0)
             })
             .await
             .optional()
-            .map_err(storage)?;
-        Ok(cell)
+            .map_err(storage)
     }
+
+    /// The first accepted version of a row on branch `key` after `after`
+    /// and at or before `upto` that authored column `column` (E2EE §5.7,
+    /// "Is a cell pending?"): one range read.
+    #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Step 5 serves origins.
+    pub(crate) async fn first_writer_after(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        column: &str,
+        after: u64,
+        upto: u64,
+    ) -> Result<Option<u64>, Error> {
+        let code = self.column_code(table, column).await?;
+        let versions = self
+            .versions_between(table, row, key, (after + 1, upto.saturating_add(1)))
+            .await?;
+        Ok(versions
+            .iter()
+            .find(|v| authors(v.cols.as_deref(), code))
+            .map(|v| v.seq))
+    }
+
+    /// The seq of the row's newest accepted version on branch `key` before
+    /// `seq`: the version a write landing at `seq` over that branch's image
+    /// holds (E2EE §5.7, `held`).
+    pub(crate) async fn held_seq(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        seq: u64,
+    ) -> Result<Option<u64>, Error> {
+        match seq.checked_sub(1) {
+            Some(below) => self.version_at_or_before(table, row, key, below).await,
+            None => Ok(None),
+        }
+    }
+}
+
+impl Store {
+    /// First-committer-wins for a serializable upload (SPEC 3 §3.7,
+    /// `INV-TX-20`), checked once its writes are applied at `seq` and
+    /// before they are kept: every accepted version of a row it wrote that
+    /// its writer's view showed must be one its writer saw. Otherwise the
+    /// write maybe conflicts (§4.6, `INV-HIST-21`), whatever columns either
+    /// side authored, and the upload is refused as a serialization
+    /// conflict rather than merged or written over the version it missed.
+    ///
+    /// What the writer saw of each branch key it wrote is its base there
+    /// ([`Knowledge::of`]); with no base there it held no image of the row
+    /// and saw none of its versions. A branch-view write whose writer held
+    /// no head version showed the base's row: over a live base it saw what
+    /// its base on the base's key names (none without one), and a frozen
+    /// base shows its version at the cut, which no later write moves.
+    ///
+    /// A latest-only table keeps only each row's newest version (§4.9),
+    /// which a writer saw when it built on it: `latest` holds what its
+    /// writes were built on ([`Self::latest_only_bases`]).
+    ///
+    /// Run after the unit's write checks, so a write its writer may not
+    /// make fails as it always did, never as a conflict that would tell it
+    /// the row exists.
+    pub(super) async fn check_serializable_bases(
+        &self,
+        staged: &[StagedOp],
+        ops: &[PreparedWrite],
+        latest: &HashMap<RowKey, Built>,
+        seq: u64,
+    ) -> Result<(), Error> {
+        for (table, row, key) in self.written_rows(staged, seq).await? {
+            let named = |key: &[u8]| {
+                let row_key = (table.clone(), row, key.to_vec());
+                if self.latest_only(&table) {
+                    latest.get(&row_key).copied()
+                } else {
+                    self.merge_bases.borrow().get(&row_key).copied()
+                }
+            };
+            // No base: the writer saw no version there.
+            let built = |key: &[u8]| named(key).unwrap_or(Built::Seq(0));
+            if self.missed(&table, row, &key, built(&key), seq).await? {
+                return Err(Error::serialization_conflict());
+            }
+            if named(&key).is_some() {
+                // The head masks its base.
+                continue;
+            }
+            if let Some((base_key, update)) = live_view_base(ops, &table, row, &key)?
+                && self
+                    .missed(&table, row, &base_key, built(&base_key), seq)
+                    .await?
+            {
+                // An update is staged only over a row its writer holds, so
+                // a current client always names the base row it copied:
+                // only a client too old to name it sends one without.
+                // An upsert or delete may be blind, which a retry fixes.
+                return Err(match (named(&base_key), update) {
+                    (None, true) => unnamed_view_base(),
+                    _ => Error::serialization_conflict(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// What a serializable upload's writes to latest-only tables were built
+    /// on, by row: an accepted seq, or where the sender's own commit it
+    /// names landed. [`Self::resolve_bases`] keeps none (§4.9: the dedupe
+    /// entry of a commit may be gone); a base it cannot resolve here is
+    /// left out, so the write counts as built on no version.
+    pub(super) async fn latest_only_bases(
+        &self,
+        sender: ([u8; 16], u64),
+        identity: Option<&AuthorSubject>,
+        ops: &[PreparedWrite],
+        bases: &[(usize, WireBase)],
+    ) -> Result<HashMap<RowKey, Built>, Error> {
+        let mut built = HashMap::new();
+        for (op, base) in bases {
+            let (table, row) = self.based_row(ops, *op)?;
+            if !self.latest_only(table) {
+                continue;
+            }
+            let commit = match base.on {
+                BuiltOn::Seq(seq) => {
+                    built.insert((table.to_owned(), row, base.key.clone()), Built::Seq(seq));
+                    continue;
+                }
+                BuiltOn::Own { back } => sender.1.checked_sub(back).map(|tx| (sender.0, tx)),
+                BuiltOn::Commit { node, tx } if node == sender.0 => Some((sender.0, tx)),
+                // Another node's commit (a tab building on another tab's
+                // write its worker holds) counts as `resolve_bases` counts
+                // it: over a trusted link, or for a node the link's identity
+                // writes as. Any other names no version, so a base cannot
+                // probe for another identity's commits.
+                BuiltOn::Commit { node, tx } => match identity {
+                    Some(identity) if !self.writes_as(node, identity).await? => None,
+                    _ => Some((node, tx)),
+                },
+            };
+            if let Some((node, tx)) = commit
+                && let Some(Some(at)) = self.settled(node, tx).await?
+            {
+                built.insert((table.to_owned(), row, base.key.clone()), Built::On(at.seq));
+            }
+        }
+        Ok(built)
+    }
+
+    /// Whether row `row` of `table` has, on branch key `key`, an accepted
+    /// version before `before` that a writer built on `built` never saw.
+    /// Reads the versions the chain names and those after its floor, never
+    /// the row's whole history.
+    async fn missed(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        built: Built,
+        before: u64,
+    ) -> Result<bool, Error> {
+        let id = row.0.as_bytes().to_vec();
+        // The chain, as [`Knowledge::of`] walks it.
+        let mut also = BTreeSet::new();
+        let mut at = built;
+        let floor = loop {
+            match at {
+                Built::Seq(floor) => break floor,
+                Built::On(on) => {
+                    also.insert(on);
+                    let sql = format!(
+                        "SELECT _base FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3 \
+                         UNION ALL SELECT _base FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock = ?3 \
+                         AND (_state & {STATE_AS_SENT}) = 0",
+                        quote(table),
+                        quote(&format!("{table}__h")),
+                    );
+                    let next = self
+                        .conn
+                        .cached_row(&sql, crate::storage::params![id, key, on as i64], |r| {
+                            r.get::<_, Option<i64>>(0)
+                        })
+                        .await
+                        .optional()
+                        .map_err(storage)?
+                        .flatten()
+                        .map(Built::from_stored);
+                    match next {
+                        Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => at = next,
+                        // Deliberate: a link whose base cannot be read (a
+                        // blind write, a pruned or absent version, or one
+                        // newer than its write) ends the chain having seen
+                        // nothing before it, so any older version not in the
+                        // chain conflicts. Never assume more was seen.
+                        _ => break 0,
+                    }
+                }
+            }
+        };
+        let sql = format!(
+            "SELECT _clock FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock > ?3 AND _clock < ?4 \
+             UNION ALL SELECT _clock FROM {} WHERE id = ?1 AND _branch = ?2 AND _clock > ?3 \
+             AND _clock < ?4 AND (_state & {STATE_AS_SENT}) = 0",
+            quote(table),
+            quote(&format!("{table}__h")),
+        );
+        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let after: Vec<i64> = statement
+            .query_map(
+                crate::storage::params![id, key, floor as i64, before as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .map_err(storage)?
+            .collect::<Vec<_>>()
+            .await
+            .map_err(storage)?;
+        Ok(after.into_iter().any(|seq| !also.contains(&(seq as u64))))
+    }
+}
+
+/// A serializable branch-view update that copied the base's row named no
+/// version of it. A current client always names it (an update is staged
+/// only over a row its writer holds); a client before 2.0.0-beta.6 never
+/// does, so its retries conflict too.
+fn unnamed_view_base() -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::SerializationConflict,
+        "SerializationConflict (reason: Serializable transaction conflicted with another write; \
+         a serializable branch-view update named no version of the base row it copied, \
+         which clients before 2.0.0-beta.6 never name: upgrade the client)",
+    )
+}
+
+/// The base key a branch-view write of `table`'s row `row` into head key
+/// `head` showed the row from, when that base is live, and whether the
+/// write is an update; `None` for any other write, and for a frozen base,
+/// whose cut no later write moves.
+fn live_view_base(
+    ops: &[PreparedWrite],
+    table: &str,
+    row: RowUuid,
+    head: &[u8],
+) -> Result<Option<(Vec<u8>, bool)>, Error> {
+    for prepared in ops {
+        if prepared.op.table() != table || prepared.op.row() != Some(row) {
+            continue;
+        }
+        let target = match &prepared.op {
+            StagedOp::Update(.., opts) => &opts.target,
+            StagedOp::Upsert(.., opts) => &opts.target,
+            StagedOp::Delete(.., opts) => &opts.target,
+            _ => continue,
+        };
+        let WriteTarget::BranchView {
+            head: view_head,
+            base: Some(BranchViewBase::Current(base)),
+        } = target
+        else {
+            continue;
+        };
+        let layout = &prepared.layout.table;
+        if layout.selector_key(view_head)? != head {
+            continue;
+        }
+        let base = layout.selector_key(base)?;
+        if base != head {
+            let update = matches!(prepared.op, StagedOp::Update(..));
+            return Ok(Some((base, update)));
+        }
+    }
+    Ok(None)
 }
 
 impl Db {
@@ -876,8 +1383,14 @@ impl Db {
         let Some(built) = built else {
             return Ok(None);
         };
-        let Some(cell) = inner
+        let Some(base) = inner
             .merge_base((&stored, row, &[]), built, seq, &stored_column)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(cell) = inner
+            .read_ref((&stored, row), &base, &stored_column)
             .await?
         else {
             return Ok(None);
@@ -886,6 +1399,21 @@ impl Db {
             .column(column)
             .ok_or_else(|| unknown_base("a column"))?;
         crate::values::column_from_sql(column, cell.as_ref(), &inner.chunks).await
+    }
+
+    /// How many history versions this store's merge decisions have read
+    /// (SPEC 4 §4.3), for cost assertions.
+    #[cfg(feature = "testing")]
+    pub fn decision_reads_for_test(&self) -> u64 {
+        self.inner.without_overlay().decision_reads.get()
+    }
+
+    /// How many merge decisions took the fast path only because the read
+    /// is bounded: a chain ending at a blind link with a missed version
+    /// below it (SPEC 4 §4.3).
+    #[cfg(feature = "testing")]
+    pub fn blind_link_fast_paths_for_test(&self) -> u64 {
+        self.inner.without_overlay().blind_link_fast_paths.get()
     }
 
     /// How many as-sent versions of merged text writes this store keeps

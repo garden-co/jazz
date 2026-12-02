@@ -25,6 +25,7 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 jazz-app-support = { workspace = true, features = ["e2ee-client"] }
+jazz-text.workspace = true
 base64 = "0.22"
 futures-executor = "0.3"
 futures-util = "0.3"
@@ -40,9 +41,10 @@ uniffi = { version = "=0.32.2", default-features = false }
 
 [dev-dependencies]
 jazz-e2ee-client = { workspace = true, features = ["testing"] }
+# The HTTP client of the relay its tests share with jazz-app-support's.
+jazz-native-transport.workspace = true
 jazz-server = { path = "../jazz-server", features = ["test"] }
 futures = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = [
   "connect",

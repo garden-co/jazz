@@ -366,6 +366,65 @@ fn senders_seal_to_the_first_valid_record() {
     );
 }
 
+/// A correctly signed record whose key the mechanism can never seal to is
+/// not valid, so no sender selects it and one member's bad key cannot fail
+/// every delivery to its spaces: a key of 31 bytes, and a small-order
+/// point, which every seal refuses. A later valid record is selected
+/// instead. A record of a sealing mechanism this registry lacks cannot be
+/// checked and stays valid (see
+/// `a_record_of_an_unsupported_sealing_mechanism_is_skipped`).
+#[test]
+fn a_record_whose_key_cannot_be_sealed_to_is_not_valid() {
+    // An X25519 point of order 8.
+    let small_order: Vec<u8> = (0..32)
+        .map(|at| {
+            u8::from_str_radix(
+                &"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+                    [at * 2..at * 2 + 2],
+                16,
+            )
+            .unwrap()
+        })
+        .collect();
+    for (seed, bad) in [(31, vec![7; 31]), (32, small_order)] {
+        let env = Env::new(ALICE);
+        let mut rng = TestRandom(seed);
+        let laptop = env.device(&mut rng);
+        let mut ledger = Ledger::new(ALICE);
+        ledger.request(&laptop, &mut rng);
+        ledger.root(&env, &laptop, 0, &mut rng);
+        let key = *ledger.acquire(&env, &laptop).unwrap().key();
+        // The co-published record carries the bad key, signed by its device.
+        let epoch = ledger.state(&env).epoch_id().to_owned();
+        let at = ledger.public.account_keys[0].position;
+        let bad_record = crafted(&env, &laptop, &epoch, bad, &mut rng);
+        ledger.public.account_keys[0] = Accepted::new(at, bad_record.clone());
+        let sealing = ledger.replay(&env).sealing_keys().unwrap().unwrap();
+        assert!(!sealing.is_valid(&bad_record.id));
+        assert!(sealing.current(BUILTIN).is_none());
+        assert_eq!(
+            sealing
+                .unsealable()
+                .iter()
+                .map(|record| &record.row.id)
+                .collect::<Vec<_>>(),
+            [&bad_record.id]
+        );
+
+        let good = crafted(&env, &laptop, &epoch, derived(&key), &mut rng);
+        let at = ledger.next();
+        ledger
+            .public
+            .account_keys
+            .push(Accepted::new(at, good.clone()));
+        let sealing = ledger.replay(&env).sealing_keys().unwrap().unwrap();
+        assert_eq!(
+            sealing.current(BUILTIN).map(|record| &record.row.id),
+            Some(&good.id)
+        );
+    }
+}
+
 /// A device of the account checks that every valid record of an epoch it
 /// holds derives from that epoch's key; a valid record that does not is
 /// reported (`conflicting-account-key`) with its epoch, mechanism and

@@ -480,7 +480,7 @@ impl JazzServer {
     }
 
     async fn wait_ready(&self) {
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
         let health_url = format!("{}/health", self.base_url());
         for _ in 0..80 {
             if client.get(&health_url).send().await.is_ok() {
@@ -603,7 +603,7 @@ mod tests {
         let server = JazzServer::start().await.expect("start test server");
         let base_url = server.base_url();
         let admin_secret = server.admin_secret().to_string();
-        let client = reqwest::Client::new();
+        let client = crate::http_client();
 
         let response = client
             .post(format!("{base_url}/internal/shutdown"))

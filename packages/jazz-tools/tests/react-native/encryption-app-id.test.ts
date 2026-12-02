@@ -113,7 +113,8 @@ it("an RN client with no scope founds under the app id and shares a Node client'
   await node.db.insert(app.tasks, { projectId: project, title: "from node" }).wait({
     tier: "global",
   });
-  await node.db.encryption.keys.deliver();
+  // A failed pass fails here, not later as a timeout of the read.
+  expect(await node.db.encryption.keys.deliver()).toMatchObject({ failed: 0 });
   await expect
     .poll(() => titles(db, project), { timeout: 40_000, interval: 250 })
     .toContain("from node");
@@ -122,7 +123,8 @@ it("an RN client with no scope founds under the app id and shares a Node client'
   await db.insert(app.tasks, { projectId: project, title: "from react native" }).wait({
     tier: "global",
   });
-  await db.encryption.keys.deliver();
+  // A failed pass fails here, not later as a timeout of the read.
+  expect(await db.encryption.keys.deliver()).toMatchObject({ failed: 0 });
   await expect
     .poll(() => titles(node.db, project), { timeout: 40_000, interval: 250 })
     .toEqual(["from node", "from react native"]);
@@ -143,7 +145,8 @@ it("the RN client's own space opens for a Node member it adds", async () => {
   await db.insert(app.tasks, { projectId: project, title: "react native secret" }).wait({
     tier: "global",
   });
-  await db.encryption.keys.deliver();
+  // A failed pass fails here, not later as a timeout of the read.
+  expect(await db.encryption.keys.deliver()).toMatchObject({ failed: 0 });
   await expect
     .poll(() => titles(node.db, project), { timeout: 40_000, interval: 250 })
     .toEqual(["react native secret"]);

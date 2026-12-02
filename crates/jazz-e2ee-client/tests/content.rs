@@ -396,19 +396,23 @@ fn a_version_alice_does_not_hold_leaves_her_rows_out() {
         block_on(db.subscribe(&db.prepare_query(&query).unwrap(), Default::default())).unwrap();
     pump(&server, &db);
 
-    // Each read reports the missing version itself; the listener hears it once.
+    // Each read leaves the rows out; nothing is reported while the key may
+    // still be fetched. Once the fetch has finished without it, the listener
+    // hears the missing version once.
     alice.take_reports();
     for _ in 0..2 {
         assert!(all(&db, query.clone()).unwrap().is_empty());
         let taken = alice.take_reports();
         assert!(
-            taken.iter().any(|report| matches!(
-                report,
-                Report::MissingKey { table, space: missing, .. }
-                    if table == "notes" && missing.identifier == space.to_string()
-            )),
+            !taken
+                .iter()
+                .any(|report| matches!(report, Report::MissingKey { .. })),
             "{taken:?}"
         );
+        // This fixture has no space tables: the fetch fails (then waits out
+        // its back-off), and a failed fetch reports the version missing.
+        let _ = drive(&server, &[&db], alice.settle_reads(&db));
+        alice.take_reports();
     }
     alice.flush_reports();
     let reports = seen.borrow();
@@ -1473,4 +1477,49 @@ fn a_self_space_upsert_that_creates_its_row_seals_what_it_omits() {
     );
     client.flush_reports();
     assert!(seen.borrow().is_empty());
+}
+
+/// Contract: a client that does not implement an encrypted text column's
+/// merge-function version reports its cells `unsupported-format` and
+/// leaves the row out (protocol §1.5), rather than reading values it
+/// could neither derive nor trust. Here alice's runtime implements
+/// version 1 only, and `body` is pinned to version 2.
+#[test]
+fn an_unknown_merge_function_reads_as_unsupported_format() {
+    use jazz::tools::public_schema::{ColumnMergeStrategy, TextMerge};
+    let mut declared = declarations();
+    declared
+        .tables
+        .get_mut("notes")
+        .unwrap()
+        .columns
+        .get_mut("body")
+        .unwrap()
+        .merge = Some(TextMerge {
+        strategy: ColumnMergeStrategy::Text,
+        function: 2,
+    });
+    let server = authority();
+    let client = open_client_with(Rc::new(MemoryStore::new()), declared);
+    let (db, _link, _) = online(&client, &server, None);
+    let space = project(&db, "plans");
+    hold_new_space(&client, &db, space);
+    let row = block_on(db.insert("notes", note(space, SECRET), Default::default()))
+        .unwrap()
+        .row_uuid();
+    pump(&server, &db);
+    let seen = observe_reports(&client);
+    let query = Query::from("notes");
+    let _live =
+        block_on(db.subscribe(&db.prepare_query(&query).unwrap(), Default::default())).unwrap();
+    pump(&server, &db);
+    assert!(all(&db, query).unwrap().is_empty(), "the row is left out");
+    client.flush_reports();
+    let reports = unreadable(std::mem::take(&mut *seen.borrow_mut()));
+    assert!(
+        reports.iter().any(|(id, column, code, _)| *id == row
+            && column.as_deref() == Some("body")
+            && *code == UnreadableCode::UnsupportedFormat),
+        "{reports:?}"
+    );
 }

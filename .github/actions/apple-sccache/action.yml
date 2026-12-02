@@ -77,7 +77,15 @@ runs:
         name=sccache-v0.15.0-aarch64-apple-darwin
         dir="$RUNNER_TEMP/sccache-bin"
         mkdir -p "$dir"
-        curl -sSfL --retry 3 -o "$dir/$name.tar.gz" "https://github.com/mozilla/sccache/releases/download/v0.15.0/$name.tar.gz"
+        # A download read, not a test: retry any failure, bounded and logged (curl's --retry skips
+        # non-standard statuses such as GitHub's 618).
+        url="https://github.com/mozilla/sccache/releases/download/v0.15.0/$name.tar.gz"
+        for attempt in 1 2 3 4; do
+          curl -sSfL -o "$dir/$name.tar.gz" "$url" && break
+          [ "$attempt" -lt 4 ] || { echo "::error::download of $url failed 4 times" >&2; exit 1; }
+          echo "::warning::download read retry $attempt/3 for $url (a download retry, not a test retry)" >&2
+          sleep $((attempt * 5))
+        done
         echo "430ef7b5f54256d3ed5bfe77e8b0afc51aa209aeebe4f95b69c3a52ce3acc6e9  $dir/$name.tar.gz" | shasum -a 256 -c -
         tar -xzf "$dir/$name.tar.gz" -C "$dir" --strip-components 1 "$name/sccache"
         "$dir/sccache" --version | grep -Fx "sccache 0.15.0"

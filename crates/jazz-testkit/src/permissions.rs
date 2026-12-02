@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use jazz::tools::{PolicyExpr, Schema, SchemaHash, TableName, TablePolicies};
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use serde_json::{Value as JsonValue, json};
 use std::collections::HashMap;
 
@@ -73,7 +73,7 @@ pub async fn publish_permissions(
     schema: &Schema,
     permissions: impl IntoIterator<Item = (TableName, TablePolicies)>,
 ) -> PublishedBundle {
-    let client = Client::new();
+    let client = jazz_server::http_client();
     let body = schema_deployment(schema, permissions);
     let deadline = Instant::now() + PUBLISH_RETRY_TIMEOUT;
     loop {

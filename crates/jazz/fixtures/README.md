@@ -24,6 +24,9 @@ code that defines its format.
   labels, and a nested union filled innermost first.
 - `result-key.json`: result-key sidecar addresses (`jazz-types` `object.rs`).
 - `snapshot_ref_v1.json`: snapshot reference codec.
+- `../../jazz-text/fixtures/text_merge_vectors_v1.json`: the text merge
+  conformance corpus of merge-function version 1 (`jazz-text-conformance`),
+  frozen: a change to any result is a new `MERGE_FN`.
 - `sqlite_sync_wire_v1.json`: the sync wire corpus (`sync_wire_corpus.rs`,
   `wire-frame-artifact-corpus.test.ts`).
 - `thin_wire_v1.json`: thin client request and response frames (`jazz-protocol`

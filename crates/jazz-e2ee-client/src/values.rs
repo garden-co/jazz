@@ -10,10 +10,12 @@
 //! - `cellType` is `{"column_type": <type>, "nullable": <bool>}`, keys
 //!   sorted by UTF-16 code unit at every level and no whitespace, `<type>`
 //!   being the column type as app files serialise it (`{"type":"Text"}`).
+//!   An encrypted text column adds its merge strategy and merge-function
+//!   version between them: `"merge":{"function":1,"strategy":"text"}`.
 //! - A streamed value's plaintext is its raw bytes: only non-indexed
 //!   `bytes` columns stream.
 
-use jazz::e2ee::PlainType;
+use jazz::e2ee::{PlainType, TextMerge};
 use jazz::records::{RecordDescriptor, Value, ValueType};
 use jazz::tools::deployment::artifact::encryption::{cell_type_integer, encrypted_value_type};
 use jazz::tools::{ColumnType, Value as DeclaredValue};
@@ -34,6 +36,10 @@ pub(crate) struct ColumnCodec {
     pub(crate) cell_type: Vec<u8>,
     pub(crate) equality: Option<EqualityColumn>,
     pub(crate) is_bytes: bool,
+    /// Whether the column is an encrypted text column pinned to a
+    /// merge-function version this client does not implement: its cells
+    /// read as `unsupported-format` (protocol §1.5).
+    pub(crate) merge_unsupported: bool,
     column_type: ColumnType,
     /// What a cell that was never written reads as (protocol §4.1): the
     /// declared default; else null for an optional column; else nothing
@@ -151,11 +157,29 @@ fn push_column_type(
     Ok(())
 }
 
+/// The merge-function versions this client implements (E2EE §5.7). A
+/// column pinned to another reads as `unsupported-format`.
+pub(crate) const IMPLEMENTED_MERGE_FNS: &[u32] = &[1];
+
 /// The `cellType` of a sealed type, in the `jazz-e2ee-cell-type-v1`
-/// encoding: `{"column_type":<column type>,"nullable":<bool>}`.
-pub(crate) fn cell_type(column: &str, plain: &PlainType) -> Result<Vec<u8>, ClientError> {
+/// encoding: `{"column_type":<column type>,"nullable":<bool>}`, and for an
+/// encrypted text column
+/// `{"column_type":<column type>,"merge":{"function":<MERGE_FN>,"strategy":"<strategy>"},"nullable":<bool>}`
+/// (E2EE_CRYPTO_FORMAT.md, cell type).
+pub(crate) fn cell_type(
+    column: &str,
+    plain: &PlainType,
+    merge: Option<&TextMerge>,
+) -> Result<Vec<u8>, ClientError> {
     let mut out = String::from(r#"{"column_type":"#);
     push_column_type(&mut out, column, &plain.column_type)?;
+    if let Some(merge) = merge {
+        out.push_str(&format!(
+            r#","merge":{{"function":{},"strategy":"{}"}}"#,
+            merge.function,
+            merge.strategy_name()
+        ));
+    }
     out.push_str(if plain.nullable {
         r#","nullable":true}"#
     } else {
@@ -171,6 +195,7 @@ impl ColumnCodec {
         column: &str,
         plain: &PlainType,
         sealed: &PlainType,
+        merge: Option<&TextMerge>,
         indexed: bool,
     ) -> Result<Self, ClientError> {
         let mut value_type = encrypted_value_type(&plain.column_type).map_err(|reason| {
@@ -188,7 +213,9 @@ impl ColumnCodec {
             descriptor: RecordDescriptor::new([("value", value_type.clone())]),
             value_type,
             nullable: plain.nullable,
-            cell_type: cell_type(column, sealed)?,
+            cell_type: cell_type(column, sealed, merge)?,
+            merge_unsupported: merge
+                .is_some_and(|merge| !IMPLEMENTED_MERGE_FNS.contains(&merge.function)),
             equality,
             is_bytes: plain.column_type == ColumnType::Bytea,
             column_type: plain.column_type.clone(),
@@ -332,11 +359,90 @@ mod tests {
             nullable,
             default: None,
         };
-        ColumnCodec::new("c", &plain, &plain, indexed).unwrap()
+        ColumnCodec::new("c", &plain, &plain, None, indexed).unwrap()
     }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// An encrypted text column's `cellType` adds `merge` between
+    /// `column_type` and `nullable` (keys in UTF-16 order at every level),
+    /// with `function` before `strategy`: pinned strings and bytes
+    /// (crypto format, cell type; protocol §1.5). A unit test because the
+    /// sealed type is a byte encoding no public API shows.
+    #[test]
+    fn an_encrypted_text_columns_cell_type_has_its_pinned_encoding() {
+        use jazz::tools::public_schema::{ColumnMergeStrategy, TextMerge};
+        let encoded = |strategy, function, nullable| {
+            String::from_utf8(
+                cell_type(
+                    "c",
+                    &PlainType {
+                        column_type: ColumnType::Text,
+                        nullable,
+                        default: None,
+                    },
+                    Some(&TextMerge { strategy, function }),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            encoded(ColumnMergeStrategy::Text, 1, false),
+            r#"{"column_type":{"type":"Text"},"merge":{"function":1,"strategy":"text"},"nullable":false}"#
+        );
+        assert_eq!(
+            encoded(ColumnMergeStrategy::Markdown, 1, true),
+            r#"{"column_type":{"type":"Text"},"merge":{"function":1,"strategy":"markdown"},"nullable":true}"#
+        );
+        assert_eq!(
+            encoded(ColumnMergeStrategy::Html, 12, false),
+            r#"{"column_type":{"type":"Text"},"merge":{"function":12,"strategy":"html"},"nullable":false}"#
+        );
+        assert_eq!(
+            hex(encoded(ColumnMergeStrategy::Text, 1, false).as_bytes()),
+            "7b22636f6c756d6e5f74797065223a7b2274797065223a2254657874227d2c226d65726765223a7b2266756e6374696f6e223a312c227374726174656779223a2274657874227d2c226e756c6c61626c65223a66616c73657d"
+        );
+        // A column without a strategy keeps its cell type, byte for byte.
+        assert_eq!(
+            String::from_utf8(
+                cell_type("c", &PlainType::new(ColumnType::Text, false), None).unwrap()
+            )
+            .unwrap(),
+            r#"{"column_type":{"type":"Text"},"nullable":false}"#
+        );
+    }
+
+    /// A column pinned to a merge-function version this client does not
+    /// implement is marked so its cells read as `unsupported-format`. The
+    /// read itself is exercised end to end in `tests/content.rs`
+    /// (`an_unknown_merge_function_reads_as_unsupported_format`).
+    #[test]
+    fn an_unknown_merge_function_is_unsupported() {
+        use jazz::tools::public_schema::{ColumnMergeStrategy, TextMerge};
+        let plain = PlainType::new(ColumnType::Text, false);
+        let codec = |function| {
+            ColumnCodec::new(
+                "c",
+                &plain,
+                &plain,
+                Some(&TextMerge {
+                    strategy: ColumnMergeStrategy::Text,
+                    function,
+                }),
+                false,
+            )
+            .unwrap()
+        };
+        assert!(!codec(1).merge_unsupported);
+        assert!(codec(2).merge_unsupported);
+        assert!(
+            !ColumnCodec::new("c", &plain, &plain, None, false)
+                .unwrap()
+                .merge_unsupported
+        );
     }
 
     #[test]
@@ -350,6 +456,7 @@ mod tests {
                         nullable,
                         default: None,
                     },
+                    None,
                 )
                 .unwrap(),
             )
@@ -417,7 +524,7 @@ mod tests {
             nullable: false,
             default: None,
         };
-        assert!(cell_type("c", &fraction).is_err());
+        assert!(cell_type("c", &fraction, None).is_err());
     }
 
     // These tests guard stored encrypted cells across schema changes. The native
@@ -569,7 +676,7 @@ mod tests {
         for (old, value, _, _) in &examples {
             for nullable in [false, true] {
                 let before = PlainType::new(old.clone(), nullable);
-                let writer = ColumnCodec::new("value", &before, &before, false).unwrap();
+                let writer = ColumnCodec::new("value", &before, &before, None, false).unwrap();
                 let mut values = vec![value.clone()];
                 if nullable {
                     values.push(Value::Nullable(None));
@@ -587,7 +694,8 @@ mod tests {
                         if accepted.is_err() {
                             continue;
                         }
-                        let reader = ColumnCodec::new("value", &after, &before, false).unwrap();
+                        let reader =
+                            ColumnCodec::new("value", &after, &before, None, false).unwrap();
                         assert_eq!(writer.cell_type, reader.cell_type);
                         for value in &values {
                             let bytes = writer.encode(value).unwrap();
@@ -615,9 +723,9 @@ mod tests {
             let error = transition(&first, &second, &first).unwrap_err();
             assert!(error.contains("appending enum variants"), "{error}");
 
-            let latest = ColumnCodec::new("value", &third, &first, false).unwrap();
+            let latest = ColumnCodec::new("value", &third, &first, None, false).unwrap();
             for (declared, name) in [(&first, "a"), (&second, "b"), (&third, "c")] {
-                let writer = ColumnCodec::new("value", declared, &first, false).unwrap();
+                let writer = ColumnCodec::new("value", declared, &first, None, false).unwrap();
                 let name = Value::String(name.into());
                 let bytes = writer.encode(&name).unwrap();
                 assert_eq!(latest.decode(&bytes), writer.typed(&name));
@@ -633,7 +741,7 @@ mod tests {
                 nullable,
                 default,
             };
-            ColumnCodec::new("c", &plain, &plain, false)
+            ColumnCodec::new("c", &plain, &plain, None, false)
         };
         let declared = with(ColumnType::Integer, false, Some(DeclaredValue::Integer(7)));
         assert_eq!(declared.unwrap().empty, Some(Value::I32(7)));
@@ -705,6 +813,6 @@ mod tests {
             nullable: false,
             default: None,
         };
-        assert!(ColumnCodec::new("c", &rows, &rows, true).is_ok());
+        assert!(ColumnCodec::new("c", &rows, &rows, None, true).is_ok());
     }
 }

@@ -49,6 +49,10 @@ pub const RECOVERY_DELIVERIES: &str = "__e2ee_recovery_deliveries";
 pub const DEVICE_REMOVAL_REQUESTS: &str = "__e2ee_device_removal_requests";
 pub const ACCOUNT_KEYS: &str = "__e2ee_account_keys";
 pub const COMMITMENTS: &str = "__e2ee_commitments";
+/// Text merges on encrypted columns (protocol §1.3, §5.7): Core's pending
+/// marks and the clients' resolutions. Only an app that declares an
+/// encrypted text column has it.
+pub const MERGE_RESOLUTIONS: &str = crate::schema::MERGE_RESOLUTIONS_TABLE;
 
 /// The only system table an app touches directly: its generated code reads
 /// it and inserts and deletes its rows, and an app policy may test it with
@@ -443,19 +447,156 @@ static FRAGMENTS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
     ]
 });
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::tools::deployment) struct FragmentVersion(usize);
+/// `__e2ee_merge_resolutions` (protocol §1.3). `at` is a seq, which the
+/// protocol keeps unsigned and Jazz stores as a signed 64-bit integer like
+/// the fragment's other numbers.
+///
+/// - **Index.** Protocol §1.3 indexes `(tableId, branch, rowId, columnId,
+///   at)` to find a cell's newest mark. A `bytes` column cannot order a
+///   composite index, so `branch` is left out: the index narrows to one
+///   cell's rows on every branch, and the lookup filters `branch` among
+///   them (a row has few branches).
+/// - **Unique key.** Schemas declare no unique constraints. The key
+///   [`MERGE_RESOLUTIONS_KEY`] holds because nothing but Core inserts a
+///   mark, once per merged write, and the resolution insert rule (R20)
+///   refuses a second resolution (`already-resolved`).
+pub fn merge_resolutions_table() -> TableSchema {
+    table(
+        &[
+            req("tableId", Id),
+            req("branch", Bytes),
+            req("rowId", Id),
+            req("columnId", Id),
+            req("at", Number),
+            req("role", Text),
+            opt("base", Bytes),
+            opt("held", Bytes),
+            opt("sent", Bytes),
+            opt("chain", Bytes),
+            req("inputs", Bytes),
+            opt("kind", Text),
+            opt("value", Bytes),
+        ],
+        &[],
+        &[&["tableId", "rowId", "columnId", "at"]],
+    )
+}
+
+/// The columns of `__e2ee_merge_resolutions` that make a row unique: one
+/// mark and at most one resolution per merged write (protocol §1.3).
+pub const MERGE_RESOLUTIONS_KEY: [&str; 6] =
+    ["tableId", "branch", "rowId", "columnId", "at", "role"];
+
+// The versions of `__e2ee_merge_resolutions`, append-only like
+// [`FRAGMENTS`]: each successor may add optional columns or indexes to its
+// predecessor (an ordered branch digest, say), and position + 1 is its
+// version. A version that carries the table keeps it at its version or a
+// later one. The loaders add version 1; a later version will need its
+// number recorded in the app file, as `systemTablesVersion` records the
+// fragment's.
+static MERGE_TABLES: LazyLock<Vec<TableSchema>> = LazyLock::new(|| vec![merge_resolutions_table()]);
+
+/// Whether this build knows encrypted text columns and their system table:
+/// the `e2ee-text-merge` gate, until they ship.
+const TEXT_MERGES: bool = super::encryption::TEXT_MERGES_ON_ENCRYPTED_COLUMNS;
+
+/// Whether an app schema declares an encrypted text column: a stored
+/// `bytes` column with a text strategy (the loaders and deploy check that
+/// it is one of an entry's encrypted columns). Such a version carries
+/// `__e2ee_merge_resolutions`, and so does every version after it.
+pub fn declares_text_merges(schema: &Schema) -> bool {
+    TEXT_MERGES
+        && schema.iter().any(|(name, table)| {
+            !is_system_table(name.as_str())
+                && table
+                    .columns
+                    .columns
+                    .iter()
+                    .any(ColumnDescriptor::is_sealed_text)
+        })
+}
+
+/// Whether `schema` holds `__e2ee_merge_resolutions`.
+pub fn has_merge_resolutions(schema: &Schema) -> bool {
+    schema.contains_key(&TableName::from(MERGE_RESOLUTIONS))
+}
+
+/// The system tables a version carries: a fragment of [`FRAGMENTS`] and,
+/// once the app has declared an encrypted text column, a version of
+/// `__e2ee_merge_resolutions` ([`MERGE_TABLES`]; 0 for none). Ordered as a
+/// product: a version is at least another when it has at least its
+/// fragment and at least its merge table, so a step that drops the merge
+/// table, or goes to an older one, is a downgrade like one that goes to an
+/// older fragment, and the rule that the system tables stay once added
+/// covers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tools::deployment) struct FragmentVersion {
+    number: usize,
+    merges: usize,
+}
+
+impl PartialOrd for FragmentVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering::*;
+        match (
+            self.number.cmp(&other.number),
+            self.merges.cmp(&other.merges),
+        ) {
+            (Equal, Equal) => Some(Equal),
+            (Less | Equal, Less | Equal) => Some(Less),
+            (Greater | Equal, Greater | Equal) => Some(Greater),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `to` keeps everything `from` has: no older fragment, no dropped
+/// merge table. Incomparable versions (an older fragment that gains the
+/// merge table) do not.
+pub(in crate::tools::deployment) fn keeps(
+    from: Option<FragmentVersion>,
+    to: Option<FragmentVersion>,
+) -> bool {
+    matches!(
+        from.partial_cmp(&to),
+        Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+    )
+}
 
 impl FragmentVersion {
-    pub(super) const V1: Self = Self(1);
+    pub(super) const V1: Self = Self {
+        number: 1,
+        merges: 0,
+    };
 
     pub(super) fn latest() -> Self {
-        Self(FRAGMENTS.len())
+        Self {
+            number: FRAGMENTS.len(),
+            merges: 0,
+        }
+    }
+
+    /// This fragment, with version 1 of `__e2ee_merge_resolutions` when
+    /// `merges` and the fragment has none yet; a version it has stays.
+    pub(super) fn with_merges(self, merges: bool) -> Self {
+        Self {
+            merges: match (TEXT_MERGES && merges, self.merges) {
+                (false, _) => 0,
+                (true, 0) => 1,
+                (true, version) => version,
+            },
+            ..self
+        }
+    }
+
+    /// Whether this version carries `__e2ee_merge_resolutions`.
+    pub(in crate::tools::deployment) fn merges(self) -> bool {
+        self.merges > 0
     }
 
     pub(super) fn known(number: usize) -> Result<Self, String> {
         if (1..=FRAGMENTS.len()).contains(&number) {
-            Ok(Self(number))
+            Ok(Self { number, merges: 0 })
         } else {
             Err(format!(
                 "unknown system tables version {number}; upgrade the loader"
@@ -464,12 +605,24 @@ impl FragmentVersion {
     }
 
     pub(super) fn number(self) -> usize {
-        self.0
+        self.number
+    }
+
+    /// The system tables of this version.
+    fn tables(self) -> Schema {
+        let mut tables = FRAGMENTS[self.number - 1].clone();
+        if self.merges > 0 {
+            tables.insert(
+                TableName::from(MERGE_RESOLUTIONS),
+                MERGE_TABLES[self.merges - 1].clone(),
+            );
+        }
+        tables
     }
 
     pub(super) fn add_to(self, schema: &Schema) -> Schema {
         let mut schema = schema.clone();
-        schema.extend(FRAGMENTS[self.0 - 1].clone());
+        schema.extend(self.tables());
         schema
     }
 }
@@ -518,8 +671,26 @@ pub(in crate::tools::deployment) fn fragment_version(
             (*name, table)
         })
         .collect();
+    // `__e2ee_merge_resolutions` rides on any fragment, in a build that
+    // knows it; a build without the gate refuses it as an unknown table.
+    let mut system = system;
+    let mut merges = 0;
+    if TEXT_MERGES && let Some(table) = system.remove(&TableName::from(MERGE_RESOLUTIONS)) {
+        merges = 1 + MERGE_TABLES
+            .iter()
+            .position(|known| *known == table)
+            .ok_or_else(|| {
+                format!(
+                    "table {MERGE_RESOLUTIONS} is not a definition of Jazz's system table; \
+                     unknown system table fragment: upgrade the server"
+                )
+            })?;
+    }
     if let Some(index) = FRAGMENTS.iter().position(|tables| *tables == system) {
-        return Ok(Some(FragmentVersion(index + 1)));
+        return Ok(Some(FragmentVersion {
+            number: index + 1,
+            merges,
+        }));
     }
     let closest = FRAGMENTS
         .iter()
@@ -553,8 +724,9 @@ pub(in crate::tools::deployment) fn upgrade_lenses(
     let Some(to) = to else {
         return Vec::new();
     };
-    let before = from.map(|v| &FRAGMENTS[v.0 - 1]);
-    FRAGMENTS[to.0 - 1]
+    let before = from.map(FragmentVersion::tables);
+    let before = before.as_ref();
+    to.tables()
         .iter()
         .filter_map(|(name, table)| {
             let old = before.and_then(|s| s.get(name));
@@ -669,6 +841,21 @@ fn inherits_from(operation: Operation, tables: &[String]) -> PolicyExpr {
         table_column: "scopeId".to_owned(),
         id_column: "identifier".to_owned(),
         tables: tables.to_vec(),
+        branch_column: None,
+    }
+}
+
+/// R19's read rule (protocol §1.3, §1.4): a row of
+/// `__e2ee_merge_resolutions` is readable iff the session may read its
+/// target row, the row `rowId` of the encrypted table whose catalogue
+/// identity is `tableId`, on the branch `branch` names.
+fn reads_target(tables: &[String]) -> PolicyExpr {
+    PolicyExpr::InheritsFrom {
+        operation: Operation::Select,
+        table_column: "tableId".to_owned(),
+        id_column: "rowId".to_owned(),
+        tables: tables.to_vec(),
+        branch_column: Some("branch".to_owned()),
     }
 }
 
@@ -1049,6 +1236,24 @@ pub fn derive_e2ee_policies(
     #[cfg(feature = "testing")]
     if schema.contains_key(&TableName::from(TEST_EVENTS)) {
         put(TEST_EVENTS, immutable(PolicyExpr::False, PolicyExpr::False));
+    }
+    // Text merges (protocol §1.3, §5.7). A session reads a row iff it may
+    // read the target row (R19), through every encrypted table. It inserts
+    // none through a policy: Core writes the marks as system writes, and
+    // the resolution insert rule (R20) is Core's, beside the write guard.
+    // No writer updates or deletes a row (the guard, H7).
+    if has_merge_resolutions(schema) {
+        let encrypted: Vec<String> = entries
+            .keys()
+            .filter(|table| {
+                !is_system_table(table) && schema.contains_key(&TableName::new(table.as_str()))
+            })
+            .cloned()
+            .collect();
+        put(
+            MERGE_RESOLUTIONS,
+            immutable(reads_target(&encrypted), PolicyExpr::False),
+        );
     }
     debug_assert_eq!(
         policies.keys().collect::<BTreeSet<_>>(),

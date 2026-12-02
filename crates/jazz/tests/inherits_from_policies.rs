@@ -86,6 +86,7 @@ fn inherits_from(operation: Operation) -> PolicyExpr {
         table_column: "scopeId".to_owned(),
         id_column: "identifier".to_owned(),
         tables: vec!["projects".to_owned()],
+        branch_column: None,
     }
 }
 

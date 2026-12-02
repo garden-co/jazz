@@ -1,5 +1,58 @@
 # jazz-tools
 
+## 2.0.0-beta.7
+
+### Patch Changes
+
+- e7ca7d1: Applications can supply a `JazzProvider` to connect `createJazz` to their core and accept incoming WebSockets on their hosting platform.
+- dfdeb0b: Stores keep their namespace, node codes and lazily created tables' existence in memory instead of reading them with a SQL statement on every query and write, which mostly helps Durable Objects, where each statement crosses into the host.
+- c6cc54f: Encryption: opening the app no longer acquires the keys of, and delivers for, every space the device holds before the app's first reads. Deliveries already stored are not treated as new, a space a read is waiting for is served first, and the once-per-session pass over every held space runs in the background, one space at a time and behind the app's reads (under steady reads it still gets a short share every few seconds). A browser tab also picks up deliveries made while the app was closed. The first connection after the app opens is no longer treated as a reconnect.
+- fd89b5b: **Breaking change.** Persistent Jazz cores require an explicit `blobs` destination for large values. On upgrade, select the destination your core already uses.
+
+  - **Native SQLite.** Use `sqlite({ path, blobs: files() })` to keep existing blobs in `<path>/blobs`.
+  - **Vercel Sandbox.** Set `blobs` on `vercel({ ... })`. If you relied on automatic selection, use `vercelBlob()` for a connected Vercel Blob store or `"sqlite"` if the Sandbox kept blobs in its database.
+  - **Cloudflare Durable Objects.** Pass `{ blobs: … }` as the second argument to `jazzWorker(make, options)`. For a separately deployed core, replace the direct `JazzCore` re-export in the core Worker with `export const JazzCore = createJazzCore({ blobs: … })`. Use `blobs: (env) => r2(env.JAZZ_BLOBS)` for an existing R2 binding or `blobs: "sqlite"` for inline storage.
+
+  All three cores support `"sqlite"`, `s3(...)` for S3-compatible buckets, and `vercelBlob(...)`. Native SQLite and Vercel Sandbox also support `files()` on persistent disk. Cloudflare supports `r2(...)` for direct bucket access.
+
+- 78abb73: Faster policy-checked reads: when a query filters a column by equality (for example `where({ organizationId })`), its read policy uses the filter's value for that column, so a check like "the viewer is a member of this organization" runs once per query instead of once per row. Results are unchanged. Ordering by a key that already ends with `id` no longer adds a second `id` tie-break.
+- 3e2fc93: Native clients and the server now use reqwest 0.13. They trust the same certificate authorities as before: native clients trust the operating system's roots that parse beside the webpki roots, and still open when the OS store is empty, missing or holds nothing usable; the server trusts the webpki roots. A Rust program that also depends on a crate turning on reqwest 0.12's native-roots feature (such as rivetkit) no longer changes which roots Jazz's clients trust or makes them fail to build.
+- 1a99d69: Servers reuse the view a pinned session reads and writes through instead of rebuilding it (a whole schema clone) on every thin request, cutting fixed CPU per query and write.
+- 0893cfc: Add `rivet()` to host the Jazz core in a Rivet actor. Rows live in the actor’s SQLite database. Set the required `blobs` option to `"sqlite"`, `s3()`, or `vercelBlob()` to choose where large values live.
+- e1f0cc3: Serializable transactions are now first-committer-wins against the row a write was made over, not only against the transaction's snapshot. Before, a client that still held an old copy of a row it no longer watched could commit a serializable `update`, `upsert` or `delete` over that copy after another writer's edit. The other writer's edit was then silently overwritten (plain columns) or merged (text-merge columns).
+
+  Such a commit is now refused, and the row keeps the other writer's edit. The client sees the same rejection any serializable conflict gives: in TypeScript, a `PersistedWriteRejectedError` with code `"serialization_conflict"` (`"transaction_conflict"` on a thin client; treat both as "read again and retry"); in Rust, an error whose `is_conflict()` is true. The rejection sends the client the current row, so retrying the transaction builds on it and commits. This also applies to:
+
+  - an `upsert` or `delete` of a row the client never loaded that another writer created meanwhile;
+  - writes on branches;
+  - writes through branch views, live or frozen;
+  - latest-only tables.
+
+  Clients whose copy of the row is current commit exactly as before. Mergeable writes are unchanged.
+
+  **Breaking:** upgrade clients that write serializably through live branch views. A client now names the base row it copied when it writes a row the view inherits, and an upgraded server checks it. Released clients don't name it for these serializable writes of an inherited row:
+
+  - clients before 2.0.0-beta.6: `update`, `upsert` and `delete`;
+  - beta.6 clients: `delete`.
+
+  Against an upgraded server, those writes conflict every time, and retrying doesn't help until the client is upgraded:
+
+  - An `update` fails with a message saying to upgrade the client.
+  - A serializable `delete` of an inherited row through a live branch view, from any client from 2.0.0-beta.0 through 2.0.0-beta.6, fails with the ordinary serialization conflict on every retry, with no hint why. The fix is upgrading the client. The server can't add a hint here, because a current client's blind delete looks the same and does succeed on retry.
+  - A serializable `upsert` of an inherited row through a live branch view, from clients before 2.0.0-beta.6, fails the same way, and is fixed the same way.
+
+  Mergeable writes from these clients, and writes through frozen views, keep working. Thin clients aren't affected: their transactions are built on the server, which names the base row, so a beta.6 thin client's `delete` of an inherited row commits.
+
+  Only what a transaction reads through `tx` is validated. A value the app read earlier through `db` is not, and a local-first read can return the device's older copy while the newer one syncs in. If a write depends on a row's current value, read it with `tx.one(...)` inside the transaction.
+
+- fe348a5: A tick after writes that hold no large values no longer opens a large-value reclaim transaction: one probe statement says whether there is anything to reclaim.
+- 2a1965e: Preparing a query, and the identity checks on writes, no longer rehash the whole schema to get its version id; they use the one kept when the schema was built.
+- be2294d: `vercel()`: a busy core now hands over to a fresh, warm Sandbox before Vercel's 24-hour session limit, instead of restarting cold. The new Sandbox copies the store while the core keeps serving; writes pause for a few seconds at the switch (2.5–4 s in our tests, up to about 7 s for an older deployment following it), and nothing acknowledged is lost. Set `rotateAfterMs` to change when (20 hours by default), or `0` to turn it off. Deployments of earlier versions (one you roll back to, say) keep working: the core's first Sandbox forwards them to the Sandbox that serves it now.
+- c0c372f: `vercel()` warns when a core is running low on memory. Each core now counts the rows its live subscriptions hold, and estimates their size, at little cost. When the store's memory plus those rows pass 70% of the core's memory, the core logs a warning naming the app, the core and both numbers. Its memory is the cgroup limit, or 2 GB per vCPU when there is none. The function's log repeats the warning, within 5 minutes while the app is in use (the backend asks the core every 5 minutes, so it arrives even when all traffic is over sockets) and at most every 10 minutes, with what to do: more `vcpus` (`vercel sandbox config vcpus`, then a stop), fewer or narrower subscriptions, or self-hosting. Nothing is resized.
+- Updated dependencies [3e2fc93]
+  - jazz-rn@2.0.0-beta.7
+  - jazz-wasm@2.0.0-beta.7
+
 ## 2.0.0-beta.6
 
 ### Minor Changes

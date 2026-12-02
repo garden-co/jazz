@@ -1,6 +1,6 @@
 {
   "name": "jazz-tools",
-  "version": "2.0.0-beta.6",
+  "version": "2.0.0-beta.7",
   "description": "Jazz TypeScript SDK, React/Vue/Svelte bindings, and CLI tools",
   "license": "MIT",
   "repository": {
@@ -244,6 +244,7 @@
   },
   "devDependencies": {
     "@better-auth/test-utils": "^1.7.22",
+    "@rivetkit/engine-cli": "3.1.1",
     "@sveltejs/package": "^2.0.0",
     "@sveltejs/vite-plugin-svelte": "catalog:default",
     "@testing-library/react": "^16.3.2",

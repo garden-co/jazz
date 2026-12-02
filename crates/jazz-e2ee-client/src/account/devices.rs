@@ -29,6 +29,8 @@
 //! this device with it. The secret and the keys derived from it live in
 //! memory for the call only and are never stored.
 
+use std::collections::BTreeSet;
+
 use jazz::db::Db;
 use jazz::query::{Query, col, eq, lit};
 use jazz::tools::OpenTransactionId;
@@ -623,17 +625,59 @@ impl E2eeClient {
     /// order tried, with its outcome; the account is verified again after
     /// each rotation. A failure of the account itself (this device is not
     /// active, the evidence is refused, the database fails) is the call's
-    /// error. Call it after verifying the account, and when
+    /// error; when it comes after some requests were tried, it is
+    /// [`ClientError::RemovalsIncomplete`], carrying their outcomes with it.
+    /// Call it after verifying the account, and when
     /// [`E2eeClient::watch_account`] reports a change.
     pub async fn complete_removal_requests(
         &self,
         db: &Db,
     ) -> Result<Vec<(String, Result<(), ClientError>)>, ClientError> {
-        let mut tried: Vec<String> = Vec::new();
+        let (outcomes, ended) = self
+            .complete_removal_requests_except(db, &BTreeSet::new())
+            .await;
+        match ended {
+            Ok(()) => Ok(outcomes),
+            Err(source) if outcomes.is_empty() => Err(source),
+            Err(source) => Err(ClientError::RemovalsIncomplete {
+                outcomes,
+                source: Box::new(source),
+            }),
+        }
+    }
+
+    /// [`E2eeClient::complete_removal_requests`], leaving out the requests
+    /// of the devices in `skipped`: the runtime's, for completions refused
+    /// while the account has not changed since. The outcomes of the
+    /// requests tried are kept when a later failure of the account ends
+    /// the call: they come with that failure, so that a refusal among them
+    /// is still reported and left out.
+    pub(crate) async fn complete_removal_requests_except(
+        &self,
+        db: &Db,
+        skipped: &BTreeSet<String>,
+    ) -> (
+        Vec<(String, Result<(), ClientError>)>,
+        Result<(), ClientError>,
+    ) {
+        let mut tried: Vec<String> = skipped.iter().cloned().collect();
         let mut outcomes = Vec::new();
         loop {
             let next = self
                 .serializable(db, async |tx| {
+                    // The account read fails, in the transaction, as a real
+                    // one does.
+                    #[cfg(any(test, feature = "testing"))]
+                    {
+                        let mut watch = self.shared.member_watch.borrow_mut();
+                        if watch.fail_removal_read_after == Some(outcomes.len()) {
+                            watch.fail_removal_read_after = None;
+                            let error = crate::StoreError::Failed(
+                                "account read failed for the test".into(),
+                            );
+                            return Err(error.into());
+                        }
+                    }
                     let read = self.read_account(db, tx).await?;
                     let view = self.view(&read).await?;
                     let Some(device) = view
@@ -646,6 +690,19 @@ impl E2eeClient {
                         return Ok(None);
                     };
                     let item = async {
+                        #[cfg(any(test, feature = "testing"))]
+                        {
+                            let mut watch = self.shared.member_watch.borrow_mut();
+                            watch.removal_completion_devices.push(device.clone());
+                            let (refused, attempts) = &mut watch.refuse_removal_completions;
+                            *attempts += 1;
+                            if *refused > 0 {
+                                *refused -= 1;
+                                return Err(
+                                    ProtocolError::Refused(RefusalCode::DeviceNotActive).into()
+                                );
+                            }
+                        }
                         let records = rotate(
                             &self.writer()?,
                             &view.state,
@@ -667,15 +724,19 @@ impl E2eeClient {
                         other => Ok(Some((device, other))),
                     }
                 })
-                .await?;
-            let Some((device, outcome)) = next else {
-                return Ok(outcomes);
+                .await;
+            let (device, outcome) = match next {
+                Ok(Some(next)) => next,
+                Ok(None) => return (outcomes, Ok(())),
+                Err(error) => return (outcomes, Err(error)),
             };
             tried.push(device.clone());
             let done = outcome.is_ok();
             outcomes.push((device, outcome));
             if done {
-                self.ensure_account(db).await?;
+                if let Err(error) = self.ensure_account(db).await {
+                    return (outcomes, Err(error));
+                }
                 self.mark_after_device_removal(db).await;
             }
         }

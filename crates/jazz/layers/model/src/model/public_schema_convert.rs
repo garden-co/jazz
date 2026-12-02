@@ -225,7 +225,19 @@ pub fn check_deployable_policies(schema: &Schema) -> Result<(), SchemaConversion
                 }
             }
         }
-        if let Some(read) = table.policies.select.using.as_ref() {
+        // The one read-side `InheritsFrom`: the merge-resolutions table's
+        // read rule, a row readable iff its target row is (E2EE R19). Jazz
+        // derives it, compiles it in SQL and ships its rows with their
+        // target rows, never through a replica's own policy check.
+        let merge_read = name.as_str() == crate::schema::MERGE_RESOLUTIONS_TABLE
+            && matches!(
+                table.policies.select.using.as_ref(),
+                Some(PolicyExpr::InheritsFrom {
+                    branch_column: Some(_),
+                    ..
+                })
+            );
+        if let Some(read) = table.policies.select.using.as_ref().filter(|_| !merge_read) {
             walk_policy(
                 schema,
                 Some(table),
@@ -1115,6 +1127,7 @@ fn convert_table(
     let mut references = BTreeMap::new();
     let mut columns = Vec::with_capacity(table.columns.columns.len());
     let mut merge_strategies = BTreeMap::new();
+    let mut merge_fns = BTreeMap::new();
     let mut column_names = BTreeSet::new();
     for column in &table.columns.columns {
         if column.name.as_str() == "id" {
@@ -1146,6 +1159,9 @@ fn convert_table(
             ));
         }
         let converted = convert_column(name, column)?;
+        column
+            .validate_merge_strategy()
+            .map_err(|message| column_err(name, column.name.as_str(), message))?;
         let strategy = column
             .merge_strategy
             .map(|strategy| convert_merge_strategy(name, column, strategy))
@@ -1164,6 +1180,10 @@ fn convert_table(
         }
         if let Some(strategy) = strategy {
             merge_strategies.insert(column.name.as_str().to_owned(), strategy);
+        }
+        if let Some(version) = crate::model::public_api::types::normalized_merge_fn(column.merge_fn)
+        {
+            merge_fns.insert(column.name.as_str().to_owned(), version);
         }
         columns.push(converted);
     }
@@ -1236,6 +1256,7 @@ fn convert_table(
         }
     }
     converted.merge_strategies = merge_strategies;
+    converted.merge_fns = merge_fns;
     converted.history = table.history;
     if table.history == HistoryRetention::Latest {
         validate_latest_only(name, table)?;
@@ -1495,10 +1516,8 @@ fn convert_merge_strategy(
     column: &ColumnDescriptor,
     strategy: ColumnMergeStrategy,
 ) -> Result<MergeStrategy, SchemaConversionError> {
-    column
-        .validate_merge_strategy()
-        .map_err(|message| column_err(table, column.name.as_str(), message))?;
-
+    // `convert_table` has validated the column's strategy.
+    let _ = (table, column);
     match strategy {
         ColumnMergeStrategy::Counter => Ok(MergeStrategy::Counter),
         ColumnMergeStrategy::GSet => Ok(MergeStrategy::GSet),
@@ -1719,11 +1738,16 @@ fn append_policy_clause(
         PolicyExpr::ExistsRel { rel } => {
             append_exists_rel_policy_clause(schema, table, path, query, rel)
         }
+        // A `branch_column` is left out of the lowered form: no engine
+        // enforces a policy from it (SQLite compiles the node itself and
+        // refuses lowered policy branches), and dropping a conjunct only
+        // widens it.
         PolicyExpr::InheritsFrom {
             operation,
             table_column,
             id_column,
             tables,
+            branch_column: _,
         } => append_inherits_from_clause(
             schema,
             table,
@@ -6929,6 +6953,7 @@ mod tests {
             table_column: table_column.to_owned(),
             id_column: id_column.to_owned(),
             tables: vec!["projects".to_owned()],
+            branch_column: None,
         };
         let members = |check: PolicyExpr| {
             SchemaBuilder::new()

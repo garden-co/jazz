@@ -382,6 +382,31 @@ impl<'a> AccountDirectory<'a> {
             .map(|record| self.stamp(account_id, &keys, record)))
     }
 
+    /// When [`AccountDirectory::recipient`] gives none for `account_id`
+    /// because the first record of its current epoch and `mechanism` has a
+    /// key no seal can succeed with (§2.12): that record's ID, so the
+    /// sender can say why it skips the account. `None` otherwise.
+    pub fn unsealable(
+        &self,
+        account_id: &str,
+        mechanism: Mechanism<'_>,
+    ) -> ProtocolResult<Option<String>> {
+        let Some(keys) = self.sealing_keys(account_id)? else {
+            return Ok(None);
+        };
+        if keys.current(mechanism).is_some() {
+            return Ok(None);
+        }
+        Ok(keys
+            .unsealable()
+            .iter()
+            .find(|record| {
+                record.row.epoch_id == keys.current_epoch_id()
+                    && record.row.mechanism() == mechanism
+            })
+            .map(|record| record.row.id.clone()))
+    }
+
     fn stamp(
         &self,
         account_id: &str,
