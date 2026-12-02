@@ -711,6 +711,8 @@ impl E2eeClient {
             .insert(
                 crate::spaces::protocol_address(space)?,
                 crate::state::PendingRotation {
+                    epoch_id: String::new(),
+                    depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
                     retry_at: Some(
@@ -798,6 +800,8 @@ impl E2eeClient {
             .insert(
                 crate::spaces::protocol_address(space)?,
                 crate::state::PendingRotation {
+                    epoch_id: String::new(),
+                    depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
                     retry_at: Some(now + after),
@@ -893,6 +897,14 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_acquisitions_for_test(&self, count: u32) {
         self.shared.member_watch.borrow_mut().fail_acquisitions = count;
+    }
+
+    /// Makes the next `count` batches of a rotation's rest fail once they
+    /// have read the space, as a failed write of the batch would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_rotation_batches_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_rotation_batches = count;
     }
 
     /// The rest of this device's last rotation of `space`, if any is

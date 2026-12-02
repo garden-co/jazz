@@ -863,6 +863,10 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: how many of the next batches of a rotation's rest fail, after
+    /// their read.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_rotation_batches: u32,
     /// Tests: the full acquisitions and passes run, in order, each with
     /// its space.
     #[cfg(any(test, feature = "testing"))]
@@ -873,8 +877,15 @@ pub(crate) struct MemberWatch {
 /// The rest of a rotation this device made: the members it still delivers
 /// the new version to, each whether or not a delivery to it exists, since
 /// another member's delivery may not open (protocol §3.5).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PendingRotation {
+    /// The epoch of the version this rest delivers: which rotation it
+    /// belongs to, so that a batch of an older rotation, finishing after a
+    /// newer one replaced its rest, does not drain the newer one.
+    pub epoch_id: String,
+    /// The depth of that version in the space's chain (root = 0): a rest is
+    /// never replaced by an older rotation's, stored after a newer one's.
+    pub depth: usize,
     /// Members not yet delivered to, in the rotation's order.
     pub accounts: Vec<String>,
     /// Failed attempts in a row, offline attempts not counted.
