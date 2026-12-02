@@ -86,20 +86,11 @@ pub struct Vector {
 }
 
 pub fn format_name(format: TextFormat) -> &'static str {
-    match format {
-        TextFormat::Plain => "plain",
-        TextFormat::Markdown => "markdown",
-        TextFormat::Html => "html",
-    }
+    format.name()
 }
 
 pub fn parse_format(name: &str) -> Option<TextFormat> {
-    match name {
-        "plain" => Some(TextFormat::Plain),
-        "markdown" => Some(TextFormat::Markdown),
-        "html" => Some(TextFormat::Html),
-        _ => None,
-    }
+    TextFormat::from_name(name)
 }
 
 impl Vector {

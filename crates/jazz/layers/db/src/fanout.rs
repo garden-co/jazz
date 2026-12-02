@@ -4997,8 +4997,14 @@ impl EvidenceWalk<'_> {
                 table_column,
                 id_column,
                 tables,
+                branch_column,
             } => {
-                if !column(table_column, own) || !column(id_column, own) {
+                if !column(table_column, own)
+                    || !column(id_column, own)
+                    || branch_column
+                        .as_deref()
+                        .is_some_and(|branch| !column(branch, own))
+                {
                     return false;
                 }
                 for name in tables {

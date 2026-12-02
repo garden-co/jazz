@@ -24,7 +24,7 @@ prepare() {
     && perl -0pi -e 's/\.binaryTarget\(\s*name: "jazz_ffiFFI", url: "[^"]*", checksum: "[^"]*"\)/.binaryTarget(name: "jazz_ffiFFI", path: "JazzFFI.xcframework")/' Package.swift)
   grep -q 'path: "JazzFFI.xcframework"' "$verify/Package.swift" || { echo "::error::Package.swift's binary target wasn't swapped for the local XCFramework"; exit 1; }
   cp -R "$root/packages/jazz-swift/Tests" "$verify/Tests"
-  perl -0pi -e 's/(\n        jazzFFI,\n    \])/\n        jazzFFI,\n        .testTarget(name: "JazzTests", dependencies: ["Jazz"], path: "Tests\/JazzTests"),\n    ]/' "$verify/Package.swift"
+  perl -0pi -e 's/(\n        jazzFFI,\n    \])/\n        jazzFFI,\n        .testTarget(name: "JazzTests", dependencies: ["Jazz", "JazzFFI"], path: "Tests\/JazzTests"),\n    ]/' "$verify/Package.swift"
   grep -q testTarget "$verify/Package.swift" || { echo "::error::no test target added to Package.swift"; exit 1; }
 }
 
@@ -53,6 +53,7 @@ example() {
   (cd "$example" && xcodegen generate)
 }
 
+corpus="$root/crates/jazz-text/fixtures/text_merge_vectors_v1.json"
 prepare
 for check in "$@"; do
   echo "::group::$check"
@@ -72,11 +73,14 @@ let package = Package(
 SWIFT
       cp "$root/packages/jazz-swift/mirror/Smoke.swift" "$consumer/Sources/Smoke/Smoke.swift"
       (cd "$consumer" && swift run Smoke) ;;
+    # The tests are copied out of the repository, so TextMergeCorpusTests is
+    # told where the text merge corpus is; xcodebuild passes TEST_RUNNER_*
+    # variables to the simulator's test process without the prefix.
     test-macos)
-      (cd "$verify" && swift test) ;;
+      (cd "$verify" && JAZZ_TEXT_MERGE_CORPUS="$corpus" swift test) ;;
     test-ios)
       udid=$(simulator); echo "iOS simulator: $udid"
-      (cd "$verify" && xcodebuild test -scheme jazz-swift -destination "platform=iOS Simulator,id=$udid" -quiet) ;;
+      (cd "$verify" && TEST_RUNNER_JAZZ_TEXT_MERGE_CORPUS="$corpus" xcodebuild test -scheme jazz-swift -destination "platform=iOS Simulator,id=$udid" -quiet) ;;
     example-macos)
       example
       (cd "$example" && xcodebuild build -scheme StagePlanUI -destination 'platform=macOS' -quiet CODE_SIGNING_ALLOWED=NO) ;;

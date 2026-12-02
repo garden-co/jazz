@@ -261,6 +261,16 @@ impl ServerCore {
         self.settle(session, opened)
     }
 
+    /// The wire features `session`'s link negotiated, before its first
+    /// message: the engine serves it by them (SPEC 8 §8.1.1).
+    pub fn set_session_features(
+        &mut self,
+        session: ServerSession,
+        features: jazz::wire::WireFeatures,
+    ) {
+        self.owner.set_session_features(session, features);
+    }
+
     /// Observe accepted query registrations on a sync session whose host can hibernate.
     pub fn observe_registrations(
         &self,

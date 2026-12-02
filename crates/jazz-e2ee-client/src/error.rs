@@ -35,6 +35,17 @@ pub enum ClientError {
         #[source]
         source: Box<ClientError>,
     },
+    /// A failure of the account that ended
+    /// [`E2eeClient::complete_removal_requests`](crate::E2eeClient::complete_removal_requests)
+    /// after it had tried some requests: the outcomes of those, in the order
+    /// tried, so that a refusal among them is not lost, and the failure,
+    /// whose message it shows.
+    #[error("{source}")]
+    RemovalsIncomplete {
+        outcomes: Vec<(String, Result<(), ClientError>)>,
+        #[source]
+        source: Box<ClientError>,
+    },
     /// This device already answered a challenge (its approval nonce is
     /// spent), or the server shows a proof of its own that it did not make
     /// in this run: it answers no other challenge (protocol §2.5). It
@@ -54,6 +65,11 @@ pub enum ClientError {
     /// its keys for spaces cannot be acquired or made without it.
     #[error("the account is not verified on this device: verify it first")]
     NoAccount,
+    /// A rotation made before a write ran past the write's deadline before
+    /// it was published: nothing was written, and the space still needs
+    /// rotation. Unlike a space with no key to rotate, which is no failure.
+    #[error("the rotation ran past the write's deadline before it was published")]
+    RotationTimedOut,
     /// The store was wiped: nothing more is read or written through this
     /// runtime, so a late operation never recreates it (§6.4).
     #[error("the encryption runtime was closed")]
@@ -67,8 +83,30 @@ impl ClientError {
     /// it has one (`stale-state`, ...), else the error's kind (`database`,
     /// `store`, `no-account`, ...). A failed account-reset publication is
     /// `"publication: <JSON>"` with its stage, outcome, code, record ids and
-    /// message.
+    /// message, and a removal pass a failure ended
+    /// (`RemovalsIncomplete`) is `"removals: <JSON>"` with that failure
+    /// and each request's outcome.
     pub fn describe(&self) -> String {
+        // The failure that ended the call as it would be told alone, with the
+        // outcomes of the requests tried before it.
+        if let ClientError::RemovalsIncomplete { outcomes, source } = self {
+            let outcomes: Vec<_> = outcomes
+                .iter()
+                .map(|(device, outcome)| {
+                    serde_json::json!({
+                        "deviceId": device,
+                        "error": outcome.as_ref().err().map(ClientError::describe),
+                    })
+                })
+                .collect();
+            return format!(
+                "removals: {}",
+                serde_json::json!({
+                    "error": source.describe(),
+                    "outcomes": outcomes,
+                }),
+            );
+        }
         if let ClientError::AccountResetPublication {
             record_ids,
             refused,
@@ -100,6 +138,7 @@ impl ClientError {
             ClientError::Store(_) => "store",
             ClientError::Closed => "closed",
             ClientError::NoAccount => "no-account",
+            ClientError::RotationTimedOut => "rotation-timed-out",
             ClientError::Unsupported(_) => "unsupported",
             ClientError::Database(_) => "database",
             // The protocol's own code when it has one (`recovery-root-mismatch`,

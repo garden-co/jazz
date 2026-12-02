@@ -20,6 +20,7 @@ fn inherits_from(operation: Operation, table: &str) -> PolicyExpr {
         table_column: "scopeId".to_owned(),
         id_column: "identifier".to_owned(),
         tables: vec![table.to_owned()],
+        branch_column: None,
     }
 }
 
@@ -395,6 +396,7 @@ fn an_inherits_from_with_a_non_scalar_address_column_is_refused() {
         table_column: table_column.to_owned(),
         id_column: id_column.to_owned(),
         tables: vec!["projects".to_owned()],
+        branch_column: None,
     };
     let members = |check| {
         fixture([(

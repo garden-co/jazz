@@ -66,6 +66,7 @@ import type { SessionCore } from "../session/state.js";
 import {
   backendDbAttributedTo,
   backendDbForSession,
+  backendHoldsLiveWork,
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
@@ -1124,6 +1125,8 @@ interface OpenedJazz extends Omit<Jazz, "ready" | "db" | "attach"> {
   markAttached(): void;
   /** Apply a later `createJazz` call's app, permissions and options to this open store. */
   reload(options: CreateJazzOptions): Promise<void>;
+  /** What keeps this Jazz from closing as idle now, or undefined when nothing does. */
+  busy(): string | undefined;
 }
 
 /**
@@ -3490,6 +3493,14 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return backend.db;
     },
     linkIdentity,
+    busy() {
+      if (liveSessions.size > 0 || clientSockets.size > 0 || streams.size > 0 || thinClients > 0)
+        return "client sessions are open";
+      if (retiring.size > 0) return "a session a reload replaced is still closing";
+      if (backendHoldsLiveWork(backend))
+        return "the app holds a subscription, an open transaction or an unsent write on jazz.db";
+      return undefined;
+    },
     async forReqUser(request) {
       const who = await requestSession(request, "forReqUser", true);
       if (!who) throw signedOut("forReqUser");
@@ -4115,6 +4126,24 @@ const storeUnavailableUpgrade = (retryAfter: number) =>
 
 const BAD_UPGRADE = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 
+/** Each facade's {@link jazzBusy}. */
+const busyOf = new WeakMap<Jazz, () => string | undefined>();
+
+/**
+ * What keeps `jazz` from closing as idle now (a client session, an app
+ * subscription or open transaction on `jazz.db`, writes not yet at the core,
+ * the store opening), or undefined when nothing does. For hosts that close
+ * an idle Jazz and open a new one on the next request (`jazzBackend`).
+ * Requests in flight are the host's to count.
+ *
+ * @internal
+ */
+export function jazzBusy(jazz: Jazz): string | undefined {
+  const busy = busyOf.get(jazz);
+  if (!busy) throw new Error("jazzBusy: not a Jazz that createJazz returned");
+  return busy();
+}
+
 /** The `Jazz` every `createJazz` for one store returns. */
 function facade(entry: Entry): Jazz {
   const use = () => settled(entry);
@@ -4267,6 +4296,15 @@ function facade(entry: Entry): Jazz {
       return (entry.closing ??= closeEntry(entry, early));
     },
   } as Omit<Jazz, "appId"> as Jazz;
+  busyOf.set(jazz, () => {
+    if (entry.closing) return "it is closing";
+    // A failed open clears `opening`; a later try sets it again.
+    if (entry.opening && !entry.opened) return "its store is opening";
+    if (entry.reloading) return "it is applying a later createJazz call";
+    if (early.pending()) return "writes made before the store opened are waiting for it";
+    if (heldSockets > 0) return "sockets are waiting for the store to open";
+    return entry.opened?.busy();
+  });
   // Not enumerable, so printing or comparing a Jazz before it opens reads it not.
   Object.defineProperty(jazz, "appId", {
     get() {

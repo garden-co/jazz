@@ -25,6 +25,7 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 jazz-app-support = { workspace = true, features = ["e2ee-client"] }
+jazz-text.workspace = true
 base64 = "0.22"
 futures-executor = "0.3"
 futures-util = "0.3"

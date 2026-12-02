@@ -1043,6 +1043,171 @@ fn carol_added_by_a_dead_adder(
     carol
 }
 
+/// Alice adds three members to `space` and her app dies before it delivers.
+fn three_added_by_a_dead_adder(
+    server: &Db,
+    dir: &Path,
+    alice: &Returning,
+    space: uuid::Uuid,
+) -> Vec<Returning> {
+    let added: Vec<_> = [(0xc0, 3), (0xd0, 4), (0xe0, 5)]
+        .into_iter()
+        .map(|(seed, node)| {
+            let member = Returning::new(dir, account(seed), node);
+            member.open(server).close();
+            member
+        })
+        .collect();
+    let adder = alice.open_quiet(server);
+    for member in &added {
+        adder.add_member(server, space, &member.id());
+    }
+    adder.close();
+    added
+}
+
+/// Contract: a background step whose pass stops at its most batches with
+/// members still owed the key stays queued, due again at once while each
+/// pass finds fewer members lacking, until every one is served, with no
+/// other trigger (protocol §3.4). Here each pass writes one delivery.
+///
+/// ```text
+/// alice adds carol, dave and erin and dies
+/// bob ──open: background step (1 delivery)──► still queued ──► step ──► step ──► all served
+/// ```
+#[test]
+fn a_capped_background_step_stays_queued_until_every_member_is_served() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let added = three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let session = bob.open_quiet(&server);
+        session.client.limit_passes_for_test(1, 1);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.drive_until(&server, |_| {
+            added
+                .iter()
+                .all(|member| deliveries_to(&server, spaces[0], &member.id()) == 1)
+        });
+        session.close();
+    });
+}
+
+/// Contract: a background step whose pass stops at its most batches and
+/// finds as many members lacking as the one before (a server that keeps
+/// hiding the deliveries) counts as a failure: it waits its back-off
+/// instead of running again back to back (protocol §3.4).
+///
+/// ```text
+/// bob ──step: 3 lacking (1 written, hidden)──► at once ──step: 3 lacking──► wait 2 s ──► step
+/// ```
+#[test]
+fn a_capped_background_step_without_progress_backs_off() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let session = bob.open_quiet(&server);
+        let address = session.address(spaces[0]);
+        session.client.limit_passes_for_test(1, 1);
+        session.client.hide_pass_writes_for_test(true);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        let steps = |work: &[(&'static str, SpaceAddress)]| {
+            work.iter()
+                .filter(|entry| **entry == ("background", address.clone()))
+                .count()
+        };
+        let work = session.turn(&server, 300);
+        assert_eq!(steps(&work), 2, "{work:?}");
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        let work = session.turn(&server, 300);
+        assert_eq!(steps(&work), 1, "{work:?}");
+        session.close();
+    });
+}
+
+/// Contract: a reconnect pass that stops at its most batches with members
+/// left is continued by the background pass until every member is served,
+/// with no other trigger: a host that ticks only when the runtime asks (a
+/// wake, or a deadline of now) serves all three members added (protocol
+/// §3.4).
+///
+/// ```text
+/// bob offline ──► alice adds carol, dave and erin and dies
+/// bob reconnects ──reconnect pass (1 delivery)──► step ──► step ──► all served
+/// ```
+#[test]
+fn a_capped_reconnect_pass_is_continued_until_every_member_is_served() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let session = bob.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        session.runtime.set_online(false);
+        session.settle(&server);
+        let added = three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        session.client.limit_passes_for_test(1, 1);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.work();
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        session.runtime.set_online(true);
+        session.runtime.drive();
+        // A host that ticks only when asked.
+        let served = || {
+            added
+                .iter()
+                .map(|member| deliveries_to(&server, spaces[0], &member.id()))
+                .collect::<Vec<_>>()
+        };
+        let mut ticks = 0;
+        while served() != [1, 1, 1] {
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(
+                asked,
+                "the host was not asked to tick after {ticks} ticks: {:?}",
+                served()
+            );
+            ticks += 1;
+            assert!(ticks < 5_000, "not served: {:?}", served());
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            block_on(session.db.tick()).unwrap();
+            session.runtime.drive();
+        }
+        let (blocking, _) = split(session.work());
+        assert!(
+            blocking.iter().any(|(kind, _)| *kind == "pass"),
+            "a reconnect pass ran: {blocking:?}"
+        );
+        session.close();
+    });
+}
+
 /// Contract: the background pass counts as started only once its spaces
 /// are listed: a listing that failed is tried again after its wait, in the
 /// same session.
@@ -2369,6 +2534,1198 @@ fn a_failed_watch_opening_is_retried_and_the_background_pass_runs() {
         session.drive_until(&server, |_| {
             deliveries_to(&server, spaces[1], &carol.id()) == 1
         });
+        session.close();
+    });
+}
+
+/// Contract: when the rest of a rotation gives up in a session (here, six
+/// failed acquisitions in a row before its batch), the members it left are
+/// not left to the next session: the runtime's background pass takes the
+/// space, after its first retry wait, and its step delivers the new
+/// version to them. The rotation's own batch is cut to two deliveries
+/// here, so three other members leave one for the rest, as 101 would at
+/// the release's batch of 100.
+///
+/// ```text
+/// alice ──rotate: successor + 2──► authority          rest: 1 member
+/// rest: acquire ✗ ×6 (2, 4, 8, 16, 32 s apart) ──► given up, nothing sent
+/// background step over the space (2 s later) ──1 delivery──► authority
+/// ```
+#[test]
+fn a_rotation_rest_that_gives_up_is_served_in_the_session() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let mut members = vec![alice.id()];
+        for seed in 1..=3 {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            members.push(account_id(who));
+        }
+        let session = alice.open(&server);
+        let space = session.space_of(&server, &members);
+        session.settle(&server);
+        let address = session.address(space);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.limit_rotation_first_batch_for_test(2);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            2
+        );
+        let [left] =
+            <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
+                .unwrap();
+        let epoch = all(&server, Query::from("__e2ee_space_successors"))
+            .unwrap()
+            .remove(0)
+            .cell("epochId")
+            .unwrap();
+        let sent_to_left = || {
+            all(
+                &server,
+                Query::from(DELIVERIES)
+                    .filter(eq(col("keyEpochId"), lit(epoch.clone())))
+                    .filter(eq(
+                        col("recipientAccountId"),
+                        lit(Value::Uuid(left.parse().unwrap())),
+                    )),
+            )
+            .unwrap()
+            .len()
+        };
+
+        session.client.fail_acquisitions_for_test(6);
+        let pending = || session.client.pending_rotation_for_test(&address).unwrap();
+        for attempt in 1..=6 {
+            let before = pending();
+            assert!(before.is_some(), "given up before attempt {attempt}");
+            session.drive_until(&server, |_| pending() != before);
+            session
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(33));
+        }
+        assert_eq!(pending(), None, "the rest gave up");
+        assert_eq!(sent_to_left(), 0, "nothing sent before the give-up");
+
+        session.drive_until(&server, |_| sent_to_left() == 1);
+        session.close();
+    });
+}
+
+/// Contract: a pass that the reconnect pass runs and that fails is tried
+/// again in the same session, after its wait, with no other trigger: Carol,
+/// added while Bob's session ran, is served.
+///
+/// ```text
+/// bob ──open, sweep done──► alice adds carol and dies
+/// bob ──reconnect pass: ✗ for every space──► wait ──► background step ──► carol served
+/// ```
+#[test]
+fn a_failed_reconnect_pass_is_retried_in_the_session() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let session = bob.open_quiet(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        let carol = carol_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[1]);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_passes_for_test(3);
+        session.runtime.set_online(false);
+        session.runtime.set_online(true);
+        session.drive_until(&server, |work| {
+            work.iter().filter(|(kind, _)| *kind == "pass").count() == 3
+        });
+        for _ in 0..200 {
+            session.runtime.drive();
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 0);
+
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.drive_until(&server, |_| {
+            deliveries_to(&server, spaces[1], &carol.id()) == 1
+        });
+        session.close();
+    });
+}
+
+/// Contract: a pass that a sync of the watched spaces runs and that fails
+/// is tried again in the same session, after its wait, with no other
+/// trigger: Carol, added to a space Bob's app has open, is served.
+///
+/// ```text
+/// bob ──uses S2──► alice adds carol and dies
+/// bob ──watch: S2's members changed──► pass ✗ ──► wait ──► background step ──► carol served
+/// ```
+#[test]
+fn a_failed_pass_of_a_watched_space_is_retried_in_the_session() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let session = bob.open_quiet(&server);
+        session.runtime.set_online(true);
+        session
+            .runtime
+            .use_space(true, "projects".into(), spaces[1].to_string());
+        session.settle(&server);
+        session.work();
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_passes_for_test(1);
+        let carol = carol_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[1]);
+        let used = session.address(spaces[1]);
+        session.drive_until(&server, |work| {
+            work.iter().any(|entry| *entry == ("pass", used.clone()))
+        });
+        for _ in 0..200 {
+            session.runtime.drive();
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 0);
+
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.drive_until(&server, |_| {
+            deliveries_to(&server, spaces[1], &carol.id()) == 1
+        });
+        session.close();
+    });
+}
+
+/// Contract: an acquisition that fails just before the pass a sync of the
+/// watched spaces owes is a failed pass: it is told `delivery-failed` and
+/// tried again in the same session, after its wait, with no other trigger.
+/// Carol, added to a space Bob's app has open, is served.
+///
+/// ```text
+/// bob ──uses S2──► alice adds carol and dies
+/// bob ──watch: S2's members changed──► acquire ✗ (no pass) ──► told ──► wait ──► background step ──► carol served
+/// ```
+#[test]
+fn a_failed_acquisition_before_a_watched_pass_is_retried_in_the_session() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let session = bob.open_quiet(&server);
+        session.runtime.set_online(true);
+        session
+            .runtime
+            .use_space(true, "projects".into(), spaces[1].to_string());
+        session.settle(&server);
+        session.work();
+        let heard = observe_reports(&session.client);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_acquisitions_for_test(1);
+        let carol = carol_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[1]);
+        let used = session.address(spaces[1]);
+        session.drive_until(&server, |work| {
+            work.iter().any(|entry| *entry == ("acquire", used.clone()))
+        });
+        for _ in 0..200 {
+            session.runtime.drive();
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert_eq!(deliveries_to(&server, spaces[1], &carol.id()), 0);
+        assert_eq!(delivery_failures(&heard, &used).len(), 1);
+
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.drive_until(&server, |_| {
+            deliveries_to(&server, spaces[1], &carol.id()) == 1
+        });
+        session.close();
+    });
+}
+
+/// Contract: a sync of the watched spaces that fails asks the host to wake
+/// the runtime again after a wait, 2 s after a first failure: with nothing
+/// else pending, no other deadline would stand for the work it did not
+/// reach. A sync that succeeds withdraws it.
+///
+/// ```text
+/// bob ──idle, no deadline──► sync ✗ ──► host told: wake in 2 s
+/// ```
+#[test]
+fn a_failed_sync_publishes_its_retry_deadline() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_alice, bob, _spaces) = bob_holding(&server, dir.path(), 1);
+        let session = bob.open(&server);
+        let told = Rc::new(std::cell::RefCell::new(Vec::new()));
+        session.bridge.set_store_wake(Some(Box::new({
+            let told = told.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    told.borrow_mut().push(delay);
+                }
+            }
+        })));
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.turn(&server, 20);
+        assert_eq!(told.borrow().last().copied().flatten(), None);
+
+        told.borrow_mut().clear();
+        session.client.fail_next_sync_for_test();
+        session.turn(&server, 20);
+        // The next turn's sync succeeds and withdraws it.
+        assert!(
+            told.borrow().iter().flatten().any(|delay| {
+                *delay > std::time::Duration::from_secs(1)
+                    && *delay <= std::time::Duration::from_secs(2)
+            }),
+            "{:?}",
+            told.borrow()
+        );
+        session.close();
+    });
+}
+
+/// Contract: a member removal whose pass fails, served by the runtime's own
+/// sync, marks its space anyway, is told `delivery-failed`, and joins the
+/// background pass, which runs the pass again: nothing waits for a later
+/// write to find it.
+///
+/// ```text
+/// alice removes bob ──sync: pass ✗──► marked, told ──► background step over the space
+/// ```
+#[test]
+fn a_failed_pass_after_a_removal_is_marked_told_and_retried_in_the_session() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let session = alice.open(&server);
+        let heard = observe_reports(&session.client);
+        let address = session.address(spaces[0]);
+        session.work();
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_passes_for_test(1);
+        block_on(session.db.delete(
+            MEMBERS,
+            member_row(&server, spaces[0], &bob.id()),
+            Default::default(),
+        ))
+        .unwrap();
+        pump(&server, &session.db);
+        session.drive_until(&server, |work| {
+            work.iter().any(|entry| *entry == ("pass", address.clone()))
+        });
+        session.turn(&server, 50);
+        assert!(session.client.needs_rotation(&address).unwrap());
+        assert_eq!(session.client.pending_member_removals(), 0);
+        assert_eq!(delivery_failures(&heard, &address).len(), 1);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.drive_until(&server, |work| {
+            work.iter()
+                .any(|entry| *entry == ("background", address.clone()))
+        });
+        session.close();
+    });
+}
+
+/// Runs `session` as an idle host does until `done`: it serves its network
+/// traffic as it arrives, and runs the runtime only at a wake, or when the
+/// last deadline it was told comes due; a deadline already due when told
+/// is dropped, as a host's timer drops one in the past. Panics when the
+/// host is idle with nothing due. Returns how long the host waited.
+fn run_as_idle_host(
+    session: &Opened,
+    server: &Db,
+    mut done: impl FnMut() -> bool,
+) -> std::time::Duration {
+    let wakes = Rc::new(std::cell::Cell::new(0_usize));
+    session.bridge.set_wake(Box::new({
+        let wakes = wakes.clone();
+        move || wakes.set(wakes.get() + 1)
+    }));
+    let clock = Rc::new(std::cell::Cell::new(std::time::Duration::ZERO));
+    let due = Rc::new(std::cell::Cell::new(None));
+    session.bridge.set_store_wake(Some(Box::new({
+        let (clock, due) = (clock.clone(), due.clone());
+        move |wake| {
+            if let StoreWake::Deadline(delay) = wake {
+                due.set(
+                    delay
+                        .filter(|delay| !delay.is_zero())
+                        .map(|delay| clock.get() + delay),
+                );
+            }
+        }
+    })));
+    session.runtime.drive();
+    let mut turns = 0;
+    loop {
+        pump(server, &session.db);
+        if done() {
+            return clock.get();
+        }
+        if wakes.replace(0) == 0 {
+            let at = due
+                .take()
+                .unwrap_or_else(|| panic!("idle with nothing due after {turns} turns"));
+            // Its timer fires a little after the deadline, as a real one
+            // does (the runtime measures the deadline on the real clock,
+            // which runs on while the test holds the runtime's).
+            let delay = at.saturating_sub(clock.get()) + std::time::Duration::from_millis(200);
+            session.client.advance_settle_clock(delay);
+            clock.set(clock.get() + delay);
+        }
+        turns += 1;
+        assert!(turns < 5_000, "not done after {turns} turns");
+        session.runtime.drive();
+    }
+}
+
+/// Contract: a watch-driven pass over a space another member changed that
+/// stops at its most batches with members left joins the background pass,
+/// as a capped pass outside the watch does (protocol §3.4): due again at
+/// once, then, while each pass finds as many members lacking as the one
+/// before, after a back-off, never dropped. Here each pass writes one
+/// delivery and a server hides it, so no pass makes progress.
+///
+/// ```text
+/// bob uses the space ──► alice adds carol, dave and erin and dies
+/// bob's watch ──pass: 3 lacking (1 written, hidden)──► step at once: 3 lacking ──► back-off ──► step
+/// ```
+#[test]
+fn a_capped_watch_pass_over_a_space_another_member_changed_joins_the_background_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let session = bob.open_quiet(&server);
+        session.runtime.set_online(true);
+        session
+            .runtime
+            .use_space(true, "projects".into(), spaces[0].to_string());
+        session.settle(&server);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.work();
+        session.client.limit_passes_for_test(1, 1);
+        session.client.hide_pass_writes_for_test(true);
+        three_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[0]);
+        let address = session.address(spaces[0]);
+        let count = |work: &[(&'static str, SpaceAddress)], kind: &str| {
+            work.iter()
+                .filter(|entry| **entry == (kind, address.clone()))
+                .count()
+        };
+        let mut work = session.drive_until(&server, |work| count(work, "pass") > 0);
+        work.extend(session.turn(&server, 300));
+        assert_eq!(count(&work, "background"), 1, "{work:?}");
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(5));
+        let work = session.turn(&server, 300);
+        assert_eq!(count(&work, "background"), 1, "{work:?}");
+        session.close();
+    });
+}
+
+/// Contract: a pass over a space whose members this client changed that
+/// stops at its most batches with progress is continued with no other
+/// trigger: the runtime asks its host for another turn at once (a deadline
+/// of now would be dropped), and an idle host serves every member added.
+/// Here each pass writes one delivery.
+///
+/// ```text
+/// alice adds carol, dave and erin ──pass (1)──► wake ──pass (1)──► wake ──pass (1)──► all served
+/// ```
+#[test]
+fn a_capped_member_pass_with_progress_wakes_an_idle_host() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let added: Vec<_> = [(0xc0, 3), (0xd0, 4), (0xe0, 5)]
+            .into_iter()
+            .map(|(seed, node)| {
+                let member = Returning::new(dir.path(), account(seed), node);
+                member.open(&server).close();
+                member
+            })
+            .collect();
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.limit_passes_for_test(1, 1);
+        for member in &added {
+            session.add_member(&server, spaces[0], &member.id());
+        }
+        let waited = run_as_idle_host(&session, &server, || {
+            added
+                .iter()
+                .all(|member| deliveries_to(&server, spaces[0], &member.id()) == 1)
+        });
+        assert_eq!(
+            waited,
+            std::time::Duration::ZERO,
+            "a pass waited for a retry"
+        );
+        session.close();
+    });
+}
+
+/// Contract: a pass over a space whose members this client changed that
+/// gives up (here six capped passes in a row that find the same member
+/// lacking, as when a server keeps hiding the deliveries) hands the space to
+/// the background pass, as the rest of a rotation that gives up does: it is
+/// not dropped.
+///
+/// ```text
+/// alice adds carol ──pass ✗ (no progress) ×6, 2..32 s apart──► given up ──► background step
+/// ```
+#[test]
+fn a_member_pass_that_gives_up_joins_the_background_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        let address = session.address(spaces[0]);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.limit_passes_for_test(1, 1);
+        session.client.hide_pass_writes_for_test(true);
+        session.add_member(&server, spaces[0], &carol.id());
+        session.work();
+        let mut work = session.turn(&server, 100);
+        for _ in 0..8 {
+            if session
+                .client
+                .pending_member_pass_for_test(&address)
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            session
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(40));
+            work.extend(session.turn(&server, 100));
+        }
+        assert_eq!(
+            session
+                .client
+                .pending_member_pass_for_test(&address)
+                .unwrap(),
+            None,
+            "given up"
+        );
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        work.extend(session.turn(&server, 100));
+        assert!(
+            work.iter()
+                .any(|entry| *entry == ("background", address.clone())),
+            "{work:?}"
+        );
+        session.close();
+    });
+}
+
+/// Contract: a background step whose pass runs before the authority
+/// accepted the space's root has served nothing: the space stays queued,
+/// retried with the back-off and never given up, until a pass serves it
+/// (protocol §3.4). Here the project and its member rows exist before any
+/// root: six member passes find no root and hand the space to the
+/// background pass, whose step finds none either; the app's first write
+/// then stages the root, the authority accepts it, and an idle host serves
+/// Carol with no other trigger.
+///
+/// ```text
+/// alice: project + members alice, carol ──pass (no root) ×6──► given up
+///   ──► background step (no root): still queued
+/// alice writes: root accepted ──back-off──► background step ──► carol served
+/// ```
+#[test]
+fn a_pre_root_background_step_keeps_its_space_queued() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        let space = pre_root_space_in_background(&session, &server, &alice.id(), &carol.id());
+
+        session.write_note(&server, space);
+        run_as_idle_host(&session, &server, || {
+            deliveries_to(&server, space, &carol.id()) == 1
+        });
+        session.close();
+    });
+}
+
+/// Alice opens online, creates a project whose member rows (hers and
+/// `carol`'s) the authority accepts before any root, and runs turns 40 s
+/// apart until six member passes that find no root have handed the space
+/// to the background pass and a background step of it has run. Nothing
+/// has been delivered to Carol.
+fn pre_root_space_in_background(
+    session: &Opened,
+    server: &Db,
+    alice: &str,
+    carol: &str,
+) -> uuid::Uuid {
+    session.runtime.set_online(true);
+    session.settle(server);
+    session
+        .client
+        .advance_settle_clock(std::time::Duration::ZERO);
+    let space = project(&session.db, "plans");
+    pump(server, &session.db);
+    session.add_member(server, space, alice);
+    session.add_member(server, space, carol);
+    let address = session.address(space);
+    session.work();
+    let stepped = |work: &[(&str, SpaceAddress)]| {
+        work.iter()
+            .any(|entry| *entry == ("background", address.clone()))
+    };
+    let mut work = session.turn(server, 100);
+    for _ in 0..12 {
+        let given_up = session
+            .client
+            .pending_member_pass_for_test(&address)
+            .unwrap()
+            .is_none();
+        if given_up && stepped(&work) {
+            break;
+        }
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(40));
+        work.extend(session.turn(server, 100));
+    }
+    assert_eq!(
+        session
+            .client
+            .pending_member_pass_for_test(&address)
+            .unwrap(),
+        None,
+        "given up"
+    );
+    assert!(stepped(&work), "a background step ran: {work:?}");
+    assert_eq!(deliveries_to(server, space, carol), 0);
+    space
+}
+
+/// Contract: a version this device holds but the authority refused is no
+/// accepted root: a background step over a space whose first write was
+/// refused still finds no root at the authority, so the space stays
+/// queued, and once a later write's root is accepted an idle host serves
+/// Carol with no other trigger.
+///
+/// ```text
+/// alice: project + members alice, carol ──pass (no root) ×6──► background
+/// alice's first write refused (refused + unpublished keys) ──40 s ×2──► still queued
+/// alice writes: root accepted ──back-off──► background step ──► carol served
+/// ```
+#[test]
+fn a_background_step_after_a_refused_first_write_keeps_its_space_queued() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        let space = pre_root_space_in_background(&session, &server, &alice.id(), &carol.id());
+        let address = session.address(space);
+
+        // A write whose row the schema rejects: the root staged for it is
+        // refused.
+        let mut invalid = note(space, SECRET);
+        invalid.insert("title".to_owned(), Value::I32(1));
+        assert!(
+            drive(
+                &server,
+                &[&session.db],
+                session
+                    .client
+                    .prepare_host_write(&session.db, &address, None)
+            )
+            .unwrap()
+        );
+        assert!(block_on(session.db.insert("notes", invalid, Default::default())).is_err());
+        assert!(
+            drive(
+                &server,
+                &[&session.db],
+                session
+                    .client
+                    .prepare_host_write(&session.db, &address, None)
+            )
+            .unwrap()
+        );
+        let held_address = jazz_e2ee::protocol::records::space::SpaceAddress::new(
+            &address.scope_id,
+            &address.identifier,
+        )
+        .unwrap();
+        let marks = session.client.with_held(|held| {
+            held.roots_of(&held_address)
+                .into_iter()
+                .flat_map(|root| root.held().map(|(_, mark)| format!("{mark:?}")))
+                .collect::<Vec<_>>()
+        });
+        assert!(marks.iter().any(|mark| mark == "Refused"), "{marks:?}");
+        assert!(!marks.iter().any(|mark| mark == "Published"), "{marks:?}");
+        for _ in 0..2 {
+            session
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(40));
+            session.turn(&server, 100);
+        }
+        assert_eq!(deliveries_to(&server, space, &carol.id()), 0);
+
+        session.write_note(&server, space);
+        run_as_idle_host(&session, &server, || {
+            deliveries_to(&server, space, &carol.id()) == 1
+        });
+        session.close();
+    });
+}
+
+/// Contract: whether a background step is done with a space is decided by
+/// this account's member row at the authority, not by the keys this
+/// device holds. Alice leaves a space before its first root was accepted,
+/// so she holds no accepted version of it; once the authority has
+/// accepted the deletion of her member row, her background step over it
+/// is done and is not retried on later turns.
+///
+/// ```text
+/// alice: project + members alice, carol ──pass (no root) ×6──► background, still queued
+/// alice deletes her member row ──accepted──► background step (not a member) ──► done
+///   ──40 s ×6──► no further steps
+/// ```
+#[test]
+fn a_background_step_over_a_space_left_before_its_root_is_not_retried() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        let space = pre_root_space_in_background(&session, &server, &alice.id(), &carol.id());
+        let address = session.address(space);
+
+        let row = member_row(&server, space, &alice.id());
+        block_on(session.db.delete(MEMBERS, row, Default::default())).unwrap();
+        pump(&server, &session.db);
+        assert!(
+            all(&server, Query::from(MEMBERS))
+                .unwrap()
+                .iter()
+                .all(|member| member.row_uuid() != row),
+            "the authority accepted the deletion"
+        );
+        // The step due next finds her no longer a member.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(40));
+        session.turn(&server, 100);
+        session.work();
+        let mut steps = 0;
+        for _ in 0..6 {
+            session
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(40));
+            steps += session
+                .turn(&server, 100)
+                .iter()
+                .filter(|entry| **entry == ("background", address.clone()))
+                .count();
+        }
+        assert_eq!(steps, 0, "a space she left is retried");
+        assert_eq!(deliveries_to(&server, space, &carol.id()), 0);
+        session.close();
+    });
+}
+
+/// Contract: a background step over a space whose accepted root shows no
+/// member row of this account (it was removed) has nothing to deliver: the
+/// space leaves the queue, and is not retried for the rest of the session
+/// as a step that ran before the root was accepted would be.
+///
+/// ```text
+/// alice removes bob ──► bob opens: background step (not a member) ──► done; no retries
+/// ```
+#[test]
+fn a_background_step_over_a_space_left_is_not_retried() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let holder = alice.open(&server);
+        holder.settle(&server);
+        let row = member_row(&server, spaces[0], &bob.id());
+        block_on(holder.db.delete(MEMBERS, row, Default::default())).unwrap();
+        pump(&server, &holder.db);
+        holder.settle(&server);
+        holder.close();
+
+        let session = bob.open(&server);
+        session.runtime.set_online(true);
+        let address = session.address(spaces[0]);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        let mut work = session.turn(&server, 100);
+        for _ in 0..6 {
+            session
+                .client
+                .advance_settle_clock(std::time::Duration::from_secs(40));
+            work.extend(session.turn(&server, 100));
+        }
+        let steps = work
+            .iter()
+            .filter(|entry| **entry == ("background", address.clone()))
+            .count();
+        assert_eq!(steps, 1, "{work:?}");
+        session.close();
+    });
+}
+
+/// Contract: a retry queued for the background pass before its spaces are
+/// listed stays queued when the listing arrives, even for a space the
+/// listing leaves out: Carol uses a space she holds no key of and has no
+/// delivery for, her first listing fails, and meanwhile her acquisition of
+/// that space fails; when the listing succeeds, the space's retry still
+/// runs.
+///
+/// ```text
+/// carol ──listing ✗ (retry in 2 s)──► sync: acquire S2 ✗ ──► S2 queued
+/// 3 s later ──listing ✓ (no S2)──► background step over S2
+/// ```
+#[test]
+fn a_retry_queued_before_the_background_listing_stays_queued() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 3);
+        let carol = carol_added_by_a_dead_adder(&server, dir.path(), &alice, spaces[1]);
+        let session = carol.open_quiet(&server);
+        let used = session.address(spaces[1]);
+        session.runtime.set_online(true);
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::ZERO);
+        session.client.fail_background_lists_for_test(1);
+        session.client.fail_acquisitions_for_test(1);
+        session
+            .runtime
+            .use_space(true, "projects".into(), spaces[1].to_string());
+        let work = session.turn(&server, 300);
+        assert!(
+            work.iter().any(|entry| *entry == ("acquire", used.clone())),
+            "{work:?}"
+        );
+        assert!(
+            !work
+                .iter()
+                .any(|entry| *entry == ("background", used.clone())),
+            "{work:?}"
+        );
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        let work = session.turn(&server, 300);
+        assert!(
+            work.iter()
+                .any(|entry| *entry == ("background", used.clone())),
+            "{work:?}"
+        );
+        session.close();
+    });
+}
+
+/// Contract: an idle host retries a failed pass over a space whose members
+/// this client changed with no other trigger: the runtime publishes the
+/// retry's deadline, and a host that ticks only when asked (a wake, or that
+/// deadline coming due) serves the member added.
+///
+/// ```text
+/// alice adds carol ──pass ✗──► deadline in 2 s ──host waits it out──► pass ──► carol served
+/// ```
+#[test]
+fn an_idle_host_is_woken_to_retry_a_failed_member_pass() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        // The host's clock (time it let pass) and the deadline it was last
+        // told, on that clock: kept until it fires or is replaced.
+        let clock = Rc::new(std::cell::Cell::new(std::time::Duration::ZERO));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let (clock, due) = (clock.clone(), due.clone());
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay.map(|delay| clock.get() + delay));
+                }
+            }
+        })));
+        session.client.fail_passes_for_test(1);
+        session.add_member(&server, spaces[0], &carol.id());
+        // The runtime's clock is held from here, after the setup, and a
+        // minute ahead of the real clock the bridge measures deadlines on:
+        // however long a loaded machine takes to reach the failing pass,
+        // its retry is still ahead when the host is told it.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        session.runtime.drive();
+
+        // A host that runs the runtime only when asked: at a wake, or when
+        // the deadline it was told comes due. Its network traffic is served
+        // as it arrives.
+        let mut turns = 0;
+        loop {
+            pump(&server, &session.db);
+            if deliveries_to(&server, spaces[0], &carol.id()) == 1 {
+                break;
+            }
+            if wakes.replace(0) == 0 {
+                let at = due
+                    .take()
+                    .unwrap_or_else(|| panic!("idle with nothing due after {turns} turns"));
+                // Its timer fires a little after the deadline, as a real
+                // one does (the runtime measures the deadline on the real
+                // clock, which runs on while the test holds the runtime's).
+                let delay = at.saturating_sub(clock.get()) + std::time::Duration::from_millis(200);
+                session.client.advance_settle_clock(delay);
+                clock.set(clock.get() + delay);
+            }
+            turns += 1;
+            assert!(turns < 5_000, "carol was not served");
+            session.runtime.drive();
+        }
+        let waited = clock.get();
+        assert!(waited >= std::time::Duration::from_secs(2), "{waited:?}");
+        session.close();
+    });
+}
+
+/// Contract: a failed pass over a space whose members this client changed
+/// whose turn runs on past the retry's wait is still retried, with nothing
+/// else waking the runtime. Its retry, already due when the turn ends, is
+/// no deadline the host could be told: the runtime asks for the next tick
+/// itself, and a host that ticks only when asked, with no time passing,
+/// serves the member added.
+///
+/// ```text
+/// alice adds carol ──pass ✗ (retry in 2 s)──► turn runs on 3 s ──► wake ──► pass ──► carol served
+/// ```
+#[test]
+fn a_failed_member_pass_whose_turn_outlasts_its_wait_is_retried() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (alice, _bob, spaces) = bob_holding(&server, dir.path(), 1);
+        let carol = Returning::new(dir.path(), account(0xc0), 3);
+        carol.open(&server).close();
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        session.settle(&server);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        session.client.fail_passes_for_test(1);
+        session
+            .client
+            .outlast_next_retry_wait_for_test(std::time::Duration::from_secs(3));
+        session.add_member(&server, spaces[0], &carol.id());
+        // Held a minute ahead of the bridge's real clock: no deadline comes
+        // due on its own while the test runs.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        session.runtime.drive();
+
+        // A host that ticks only when asked, and never lets time pass.
+        let address = session.address(spaces[0]);
+        let mut failed = false;
+        let mut ticks = 0;
+        loop {
+            pump(&server, &session.db);
+            let pending = session
+                .client
+                .pending_member_pass_for_test(&address)
+                .unwrap();
+            failed |= matches!(pending, Some((1, _)));
+            if pending.is_none() && deliveries_to(&server, spaces[0], &carol.id()) == 1 {
+                break;
+            }
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "carol was not served");
+            session.runtime.drive();
+        }
+        assert!(failed, "the first pass did not fail");
+        session.close();
+    });
+}
+
+/// Contract: a failed attempt at the rest of a rotation whose turn runs on
+/// past the retry's wait is still retried, with nothing else waking the
+/// runtime, as for a member pass: a host that ticks only when asked, with
+/// no time passing, sees the member left for the rest served.
+///
+/// ```text
+/// alice ──rotate: successor + 2──► authority          rest: 1 member
+/// rest: acquire ✗ ──► 3 s later: acquire ✗ (retry in 4 s) ──► turn runs on 5 s
+///     ──► wake ──► rest: 1 delivery
+/// ```
+#[test]
+fn a_failed_rotation_rest_whose_turn_outlasts_its_wait_is_retried() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let mut members = vec![alice.id()];
+        for seed in 1..=3 {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            members.push(account_id(who));
+        }
+        let session = alice.open(&server);
+        session.runtime.set_online(true);
+        let space = session.space_of(&server, &members);
+        session.settle(&server);
+        let address = session.address(space);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        // Held a minute ahead of the bridge's real clock: no deadline comes
+        // due on its own while the test runs.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        session.client.limit_rotation_first_batch_for_test(2);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            2
+        );
+        let [left] =
+            <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
+                .unwrap();
+        // A first attempt fails, and the rotation's own traffic settles
+        // while the rest waits out its retry.
+        session.client.fail_acquisitions_for_test(1);
+        session.turn(&server, 100);
+        assert!(
+            matches!(
+                session.client.pending_rotation_for_test(&address).unwrap(),
+                Some((1, Some(wait))) if wait > std::time::Duration::ZERO
+            ),
+            "the rest's first attempt did not fail"
+        );
+        // Its retry fails too, in a turn that runs on past the next wait.
+        session
+            .client
+            .advance_settle_clock(std::time::Duration::from_secs(3));
+        session.client.fail_acquisitions_for_test(1);
+        session
+            .client
+            .outlast_next_retry_wait_for_test(std::time::Duration::from_secs(5));
+        wakes.set(0);
+        session.runtime.drive();
+
+        // A host that ticks only when asked, and never lets time pass.
+        let mut failed = false;
+        let mut ticks = 0;
+        loop {
+            pump(&server, &session.db);
+            let pending = session.client.pending_rotation_for_test(&address).unwrap();
+            failed |= matches!(pending, Some((2, _)));
+            if pending.is_none() {
+                break;
+            }
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "the rest was not served");
+            session.runtime.drive();
+        }
+        assert!(failed, "the rest's retry did not fail");
+        assert_eq!(deliveries_to(&server, space, &left), 2);
+        session.close();
+    });
+}
+
+/// Contract: the rest of a fresh rotation needs no unrelated wake. The app
+/// rotates a space with three other members through the runtime's own
+/// call, its own batch cut to two deliveries (as 101 members would leave
+/// one at the release's batch of 100); a host that ticks only when the
+/// runtime asks (a wake, or a deadline that comes due) still sees the
+/// member left for the rest served, with nothing else happening.
+///
+/// ```text
+/// app ──keysRotate (3 members)──► successor + 2 deliveries
+/// host ticks only on the runtime's wakes ──► rest: 1 delivery
+/// ```
+#[test]
+fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let mut members = vec![alice.id()];
+        for seed in 1..=3 {
+            let who = account(seed);
+            let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+            let (db, _link) = session(&client, &server, who, &settings, 0x10 + seed, None);
+            drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+            members.push(account_id(who));
+        }
+        let session = alice.open(&server);
+        let space = session.space_of(&server, &members);
+        session.settle(&server);
+        let address = session.address(space);
+
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+        session.client.limit_rotation_first_batch_for_test(2);
+        // The app's call, as a host makes it: driven to its end, then one
+        // drive of the runtime.
+        let mut call = session.runtime.call_driven(
+            "keysRotate".into(),
+            serde_json::json!({ "table": "projects", "id": space.to_string() }),
+        );
+        let delivered = drive(&server, &[&session.db], async {
+            loop {
+                if let std::task::Poll::Ready(result) = futures::poll!(call.as_mut()) {
+                    break result;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        assert_eq!(delivered["delivered"], 2);
+        let [left] =
+            <[String; 1]>::try_from(session.client.rotation_rest_for_test(&address).unwrap())
+                .unwrap();
+
+        // A host that ticks only when asked.
+        let mut ticks = 0;
+        while !session
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+        {
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "the rest was not served");
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            block_on(session.db.tick()).unwrap();
+            session.runtime.drive();
+        }
+        assert_eq!(deliveries_to(&server, space, &left), 2);
         session.close();
     });
 }
