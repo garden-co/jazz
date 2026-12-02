@@ -29,6 +29,15 @@ const titles = async (jazz: ReturnType<typeof open>) =>
     .map((n: any) => n.title)
     .sort()
     .join(",");
+// Anything thrown (a store that never opens, a rejected write) is a FAIL line, not only an exit code.
+process.on("uncaughtException", (error) => {
+  console.log(`FAIL rivet smoke (${PHASE}) threw: ${error?.message ?? error}`);
+  process.exit(1);
+});
+process.on("unhandledRejection", (error: any) => {
+  console.log(`FAIL rivet smoke (${PHASE}) threw: ${error?.message ?? error}`);
+  process.exit(1);
+});
 if (PHASE === "write") {
   const alice = open(),
     bob = open();

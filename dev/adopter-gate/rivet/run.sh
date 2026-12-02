@@ -20,10 +20,12 @@ stop() { [ -n "$runner" ] || return 0; kill -TERM -- "-$runner" 2>/dev/null || k
 trap stop EXIT
 engine_logs() { tail -n 20 runner*.log; find "$STORAGE" -path '*logs*' -type f -exec tail -n 20 {} + 2>/dev/null; }
 rc=0
+# smoke.ts prints a FAIL line for what it catches; a crash or a hang must too (the verdict reads lines, not exit codes).
+smoke_failed() { [ "$2" = 124 ] && echo "FAIL rivet smoke ($1) timed out after 120 s" || echo "FAIL rivet smoke ($1) exited $2"; rc=1; }
 start runner.log && echo "PASS jazz-rivet starts the engine and registers the jazz actor" || { echo "FAIL jazz-rivet didn't register the jazz actor in 120 s"; engine_logs; exit 1; }
-PHASE=write timeout 120 npx tsx smoke.ts || rc=1
+PHASE=write timeout 120 npx tsx smoke.ts || smoke_failed write $?
 stop
 start runner2.log && echo "PASS jazz-rivet restarts on the same storage" || { echo "FAIL jazz-rivet didn't come back on the same storage"; engine_logs; exit 1; }
-PHASE=reopen timeout 120 npx tsx smoke.ts || rc=1
+PHASE=reopen timeout 120 npx tsx smoke.ts || smoke_failed reopen $?
 [ $rc = 0 ] || engine_logs
 exit $rc
