@@ -1533,3 +1533,65 @@ fn a_failed_read_after_a_record_conflict_keeps_the_pin() {
         );
     });
 }
+
+/// Contract: a device far enough behind to read every successor runs the
+/// chain rule over its recorded versions too. Bob recorded version 1 while
+/// the server hid an earlier valid successor of the root; once the server
+/// shows it, bob's read of every successor (17 versions behind) does not
+/// resume past it: the full replay takes it, bob reports `chain-fork` at
+/// depth 1 and refuses.
+///
+/// ```text
+/// server: R ── a (alice)          R ── b ── … ── b17 (carol, a hidden)
+/// bob, a hidden: acquire ──► records R ── b
+/// bob, a shown, 17 behind: reads every successor ──► fork at 1, refused
+/// ```
+#[test]
+fn a_read_of_every_successor_notices_an_earlier_sibling_of_a_recorded_version() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        let carol = Device::open(&server, account(0xc0), MemoryStore::new(), 3);
+        add_member(&server, &alice, space, &carol.id());
+        deliver(&server, &alice, &[&bob, &carol], space);
+        assert_eq!(carol.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+
+        alice.rotate(&server, space);
+        let earlier = alice.client.with_held(|held| {
+            held.roots_of(&address(&alice.db, space))[0].successors()[0]
+                .id
+                .clone()
+        });
+        let hide: Rc<View> = Rc::new(move |_, successors| {
+            successors.retain(|row| row.row.id != earlier);
+        });
+        carol.client.set_server_view_for_test(Some(hide.clone()));
+        bob.client.set_server_view_for_test(Some(hide));
+        carol.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.held_depths(space).last(), Some(&1));
+        assert_eq!(recorded_depth(&bob), 1);
+        for _ in 0..16 {
+            carol.rotate(&server, space);
+        }
+
+        bob.client.set_server_view_for_test(None);
+        let seen = observe_reports(&bob.client);
+        counts(&bob);
+        let refused = bob.acquire(&server, space);
+        assert!(
+            matches!(
+                refused,
+                Err(ClientError::Protocol(ProtocolError::InconsistentEvidence))
+            ),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 1, .. }]),
+            "{reported:?}"
+        );
+        assert_eq!(recorded_depth(&bob), 1, "the record is kept");
+    });
+}

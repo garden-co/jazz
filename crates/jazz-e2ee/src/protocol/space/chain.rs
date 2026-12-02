@@ -332,6 +332,11 @@ pub enum Divergence {
     /// Another successor of the prefix is missing, or its row or position
     /// changed (seen only in a read of every successor).
     Prefix,
+    /// A successor ordered before a recorded one names the same version and
+    /// is valid, or needs a capability this reader lacks: a replay would
+    /// not follow the recorded versions (seen only in a read of every
+    /// successor).
+    Sibling,
 }
 
 /// A space's root and its authenticated chain at one cut (§3.3). Built
@@ -436,7 +441,11 @@ impl SpaceChain {
     /// still be invalid, and the prefix's last successor must be there with
     /// the same row and position (with a read of every successor, every
     /// successor of the prefix). Then the chain rule runs from the prefix's
-    /// last version, unchanged. Any other read, a read at an earlier cut,
+    /// last version, unchanged. With a read of every successor it also runs
+    /// over the prefix: each recorded successor is taken without checking
+    /// it again, every successor ordered before it that names the same
+    /// version is checked, and one that is valid or unsupported diverges
+    /// ([`Divergence::Sibling`]). Any other read, a read at an earlier cut,
     /// or a reader routing other signing mechanisms than the verifier is
     /// [`Resumed::Diverged`]: the caller replays in full. A read of another
     /// address, or whose account directory is of another application
@@ -529,11 +538,21 @@ impl SpaceChain {
             position: prefix.root.position,
             successor: None,
         });
-        versions.extend(prefix.successors.iter().map(|successor| SpaceVersion {
-            epoch_id: successor.row.epoch_id.clone(),
-            position: successor.position,
-            successor: Some(successor.clone()),
-        }));
+        // With only the suffix read, the recorded versions are taken as
+        // they are. With every successor read, the chain rule runs over the
+        // recorded versions too: each recorded successor is taken without
+        // checking it again, but every successor ordered before it that
+        // names the same version is checked, as a replay checks it.
+        let pinned: &[Accepted<SpaceSuccessor>] = if suffix_only {
+            versions.extend(prefix.successors.iter().map(|successor| SpaceVersion {
+                epoch_id: successor.row.epoch_id.clone(),
+                position: successor.position,
+                successor: Some(successor.clone()),
+            }));
+            &[]
+        } else {
+            &prefix.successors
+        };
         let mut chain = Self {
             application: accounts
                 .domain()
@@ -549,7 +568,15 @@ impl SpaceChain {
                 signers,
             },
         };
-        chain.extend(ledger, accounts)?;
+        chain.extend_from(ledger, accounts, pinned)?;
+        let followed = chain
+            .versions
+            .iter()
+            .skip(1)
+            .map(|version| version.successor.as_ref());
+        if !pinned.iter().map(Some).eq(followed.take(pinned.len())) {
+            return Ok(Resumed::Diverged(Divergence::Sibling));
+        }
         Ok(Resumed::Chain(Box::new(chain)))
     }
 
@@ -569,6 +596,18 @@ impl SpaceChain {
         &mut self,
         ledger: &SpaceLedger,
         accounts: &AccountDirectory<'_>,
+    ) -> ProtocolResult<()> {
+        self.extend_from(ledger, accounts, &[])
+    }
+
+    /// [`SpaceChain::extend`], taking `pinned[d - 1]` as version `d` without
+    /// checking it again once every successor ordered before it was found
+    /// not to be next. Stops where the chain leaves `pinned`.
+    fn extend_from(
+        &mut self,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+        pinned: &[Accepted<SpaceSuccessor>],
     ) -> ProtocolResult<()> {
         let mut by_predecessor: BTreeMap<&str, Vec<&Accepted<SpaceSuccessor>>> = BTreeMap::new();
         for candidate in ledger.address_successors() {
@@ -591,8 +630,13 @@ impl SpaceChain {
                 return Ok(());
             };
             let tip_position = tip.position;
+            let trusted = pinned.get(self.versions.len() - 1);
             let mut next = None;
             for candidate in candidates {
+                if trusted.is_some_and(|trusted| *candidate == trusted) {
+                    next = Some(*candidate);
+                    break;
+                }
                 let successor = &candidate.row;
                 if candidate.position <= tip_position
                     || used.contains(&successor.epoch_id)
@@ -632,6 +676,15 @@ impl SpaceChain {
             let Some(next) = next else {
                 return Ok(());
             };
+            if trusted.is_some_and(|trusted| next != trusted) {
+                // The chain leaves the recorded versions: the caller sees it.
+                self.versions.push(SpaceVersion {
+                    epoch_id: next.row.epoch_id.clone(),
+                    position: next.position,
+                    successor: Some(next.clone()),
+                });
+                return Ok(());
+            }
             used.insert(next.row.epoch_id.clone());
             self.versions.push(SpaceVersion {
                 epoch_id: next.row.epoch_id.clone(),

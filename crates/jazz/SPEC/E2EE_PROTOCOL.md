@@ -2226,13 +2226,19 @@ successor must be there with the same row and position. The chain rule
 then runs from the last recorded version, unchanged; the result is the
 chain a full replay of the same rows gives. A device that is more than 16
 predecessor reads behind reads every successor instead, and then every
-recorded successor must be there with the same row and position. Rows the
-record covers and their authors' histories are not read again, so a server
-that changes successors strictly inside the recorded prefix, leaving its
-root and last successor in place, is not noticed by this device (§8). The
-key walk of acquiring may end at a key the device holds when the root and
-successors up to it are the chain's and the links behind it are of routed
-mechanisms; the keys obtained are the same.
+recorded successor must be there with the same row and position, and the
+chain rule runs over the recorded versions too: each recorded successor is
+taken without checking it again, but every successor ordered before it
+that names the same version is checked as a replay checks it, and if one
+is valid, or needs a capability the reader lacks, the read diverges and is
+replayed in full (below, "Forks"). The recorded rows and their authors'
+histories are not checked again. A read of only the suffix does not hold
+the successors that name a recorded version other than the last, so a
+server that changes or adds such successors, leaving the root and the
+last recorded successor in place, is not noticed by this device until it
+reads every successor (§8). The key walk of acquiring may end at a key the
+device holds when the root and successors up to it are the chain's and the
+links behind it are of routed mechanisms; the keys obtained are the same.
 
 **Forks.** A read that does not hold the recorded prefix as verified, or
 that a reader routing other signing mechanisms makes, is replayed in full,
@@ -3979,11 +3985,15 @@ Limits:
 
 - **A device checks only what follows the chain it verified.** Once a
   device has verified a space's chain to a version, it reads and checks
-  only the rows after it (§3.3). A server that changes rows strictly
-  inside that prefix, keeping the root and the last verified successor,
-  is not noticed by this device, though a device verifying from scratch
-  sees the changed chain. A chain that does not start with the verified
-  prefix is reported (`chain-fork`) and refused.
+  only the rows after it (§3.3). Only rows that a resume does not read go
+  unnoticed: while the device follows the chain by predecessor, it does
+  not read successors that name a recorded version other than the last,
+  so a server that changes or adds such a successor, keeping the root and
+  the last verified successor, is not noticed by this device, though a
+  device verifying from scratch sees the changed chain. A device that
+  reads every successor (more than 16 versions behind) checks each
+  successor ordered before a recorded one. A chain that does not start
+  with the verified prefix is reported (`chain-fork`) and refused.
 - **A bad sealing key record works until its signer is removed.** Senders
   cannot check derivation (§2.12), so while a non-derived record of an
   account is the first valid one, they keep sealing to it, and a correct

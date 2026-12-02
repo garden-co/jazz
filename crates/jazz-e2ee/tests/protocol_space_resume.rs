@@ -643,3 +643,68 @@ fn a_prefix_resumes_only_in_the_domain_it_was_verified_in() {
         );
     }
 }
+
+/// Contract: with every successor read, a resume runs the chain rule over
+/// the recorded versions too, so it never follows a recorded successor
+/// past a valid successor ordered before it that names the same version.
+/// The device verified a read that hid that earlier successor; a read of
+/// every successor that shows it diverges, and the full replay takes it.
+/// A read of only the suffix does not hold it: that change goes unnoticed
+/// (§8).
+///
+/// ```text
+/// server:     R ── a (position 1)      R ── b (position 2)
+/// verified:   R ── b                    (a hidden)
+/// read of every successor ──► diverged (sibling); replay: R ── a
+/// ```
+#[test]
+fn a_valid_earlier_sibling_of_a_recorded_successor_is_not_skipped() {
+    let mut world = World::new(27);
+    world.account(ALICE);
+    world.account(BOB);
+    world.add_member(ALICE);
+    world.add_member(BOB);
+    world.create(ALICE);
+    let root_epoch = world
+        .read()
+        .chain(&world)
+        .unwrap()
+        .root()
+        .row
+        .epoch_id
+        .clone();
+    world.deliver(ALICE, BOB, &root_epoch);
+    let earlier = world.build_rotation(ALICE, false).unwrap();
+    let recorded = world.build_rotation(BOB, false).unwrap();
+    let earlier_epoch = world.accept_rotation(earlier);
+    world.accept_rotation(recorded);
+
+    let read = world.read();
+    let mut hidden = Read {
+        ledgers: read.ledgers.clone(),
+        space: read.space.clone(),
+    };
+    hidden
+        .space
+        .successors
+        .retain(|row| row.row.epoch_id != earlier_epoch);
+    let shown = hidden.chain(&world).unwrap();
+    assert_eq!(shown.versions().len(), 2);
+    let verified = shown.verified_prefix(1).unwrap();
+
+    let accounts = read.directory(&world);
+    let full = SpaceChain::replay(&read.space, &accounts).unwrap().unwrap();
+    assert_eq!(full.versions()[1].epoch_id, earlier_epoch);
+    assert_eq!(
+        SpaceChain::resume(&verified, &read.space, &accounts).unwrap(),
+        Resumed::Diverged(Divergence::Sibling)
+    );
+    // The suffix read holds only what names the recorded tip.
+    let suffix = suffix_read(&read.space, &verified);
+    assert!(
+        chain_of(SpaceChain::resume(&verified, &suffix, &accounts).unwrap())
+            .versions()
+            .len()
+            == 2
+    );
+}
