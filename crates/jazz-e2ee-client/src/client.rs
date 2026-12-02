@@ -1066,6 +1066,46 @@ impl E2eeClient {
             .unwrap_or_default())
     }
 
+    /// The version of this device's last rotation of `space` still queued
+    /// (its rest or its author's step): the root record's ID and the
+    /// epochs from the root through it.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queued_rotation_version_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Option<(String, Vec<String>)>, ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .pending_deliveries
+            .get(&space)
+            .and_then(|pending| pending.version.clone())
+            .map(|version| (version.root, version.epochs)))
+    }
+
+    /// Records that an author's step of `space` completed at the version
+    /// whose root record is `root` and whose epochs from the root are
+    /// `epochs`, as a step that read that chain would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn record_author_step_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+        root: String,
+        epochs: Vec<String>,
+    ) -> Result<(), ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        self.shared
+            .keys
+            .borrow_mut()
+            .compacted_at
+            .insert(space, crate::state::ChainVersion { root, epochs });
+        Ok(())
+    }
+
     /// When the runtime is next woken to retry the rest of a rotation:
     /// how long from now (`None`: no retry is scheduled).
     #[doc(hidden)]
@@ -1126,6 +1166,23 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn rotation_batch_held_for_test(&self) -> bool {
         self.shared.member_watch.borrow().rotation_batch_held
+    }
+
+    /// Makes the author's step of a delivery pass wait once the pass has
+    /// decided to run it, before the step's first transaction, until called
+    /// again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_pass_author_steps_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_pass_author_steps = hold;
+    }
+
+    /// Whether a delivery pass's author's step is waiting (see
+    /// [`E2eeClient::hold_pass_author_steps_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pass_author_step_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().author_step_held
     }
 
     /// Whether a delivery pass is waiting after its last read (see

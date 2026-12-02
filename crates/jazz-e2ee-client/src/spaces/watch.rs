@@ -846,11 +846,11 @@ impl E2eeClient {
         // one (a pass over the space may just have run it). A pass that
         // served the space without completing it (it skipped, failed or
         // stopped at its bound) does not count, nor does a step completed
-        // for an earlier version. It is not a delivery, so it is not in the
-        // results, and it runs once: a failure is reported and left to the
-        // next pass.
+        // for an earlier version or on another root or branch. It is not a
+        // delivery, so it is not in the results, and it runs once: a
+        // failure is reported and left to the next pass.
         for space in author_steps {
-            let epoch = {
+            let version = {
                 // A rotation since then has a rest of its own to keep.
                 let mut watch = self.shared.member_watch.borrow_mut();
                 match watch.pending_deliveries.get(&space) {
@@ -861,15 +861,17 @@ impl E2eeClient {
                     .pending_deliveries
                     .remove(&space)
                     .and_then(|pending| pending.version)
-                    .map_or(0, |version| version.epochs.len() - 1)
             };
-            let completed = self
-                .shared
-                .keys
-                .borrow()
-                .compacted_at
-                .get(&space)
-                .is_some_and(|&done| done >= epoch);
+            // A completion on another root or branch of the space never
+            // counts, nor one when the rotation's version is not known.
+            let completed = version.is_some_and(|version| {
+                self.shared
+                    .keys
+                    .borrow()
+                    .compacted_at
+                    .get(&space)
+                    .is_some_and(|done| done.covers(&version))
+            });
             if !completed {
                 self.compact_after_rotation(db, &space).await;
             }

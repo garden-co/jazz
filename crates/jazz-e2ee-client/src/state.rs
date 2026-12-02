@@ -550,13 +550,14 @@ pub(crate) struct KeyState {
     /// the client runs: the author's step after a pass stops compacting
     /// them; an explicit call always attempts.
     pub(crate) compaction_refused: BTreeSet<SpaceAddress>,
-    /// For each space, the depth in its chain (root = 0) of the current
-    /// version whose author's step completed while the client runs, after a
-    /// pass or after a rotation's deliveries were all sent: later passes
-    /// skip the step until the space has a later current version, and a
-    /// queued step is done once one completed at its rotation's version or
-    /// a later one. An explicit `compact` always runs.
-    pub(crate) compacted_at: BTreeMap<SpaceAddress, usize>,
+    /// For each space, the chain through the current version whose
+    /// author's step completed while the client runs, as the step's last
+    /// transaction read it, after a pass or after a rotation's deliveries
+    /// were all sent: later passes skip the step until the space has a
+    /// later current version or another chain, and a queued step is done
+    /// once one completed at its rotation's version or a later one of the
+    /// same chain. An explicit `compact` always runs.
+    pub(crate) compacted_at: BTreeMap<SpaceAddress, ChainVersion>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
 }
@@ -855,6 +856,13 @@ pub(crate) struct MemberWatch {
     /// Tests: a batch of a rotation's rest is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub rotation_batch_held: bool,
+    /// Tests: a delivery pass's author's step waits after the pass decided
+    /// to run it, before its first transaction, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_pass_author_steps: bool,
+    /// Tests: a pass's author's step is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub author_step_held: bool,
     /// Tests: the held clock moves on by this right after the next failed
     /// pass over a space whose members this client changed, or failed
     /// attempt at the rest of a rotation, as when the rest of its turn
@@ -915,8 +923,8 @@ pub(crate) struct PendingRotation {
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
     /// The rotation's version: its author's step is done only once a step
-    /// completed at its depth or a later one. `None` when not known: any
-    /// completion counts.
+    /// completed at it or at a later version of the same chain. `None`
+    /// when not known: no completion counts.
     pub version: Option<ChainVersion>,
 }
 
@@ -946,6 +954,11 @@ impl ChainVersion {
                 .map(|version| version.epoch_id.clone())
                 .collect(),
         })
+    }
+
+    /// Whether this is `version` or a later version of its chain.
+    pub fn covers(&self, version: &ChainVersion) -> bool {
+        self.root == version.root && self.epochs.starts_with(&version.epochs)
     }
 }
 

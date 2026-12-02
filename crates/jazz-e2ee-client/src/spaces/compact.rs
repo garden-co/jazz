@@ -66,7 +66,7 @@ use super::{
 use crate::account::rows::{self, account_id_cell};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
-use crate::state::{Report, db_address};
+use crate::state::{ChainVersion, Report, db_address};
 
 /// Deliveries one compaction transaction deletes at most: a rotation's
 /// delivery batch, so a rotation of 1,000 members adds ten transactions.
@@ -226,8 +226,9 @@ impl E2eeClient {
                 self.system_policies().number()
             )));
         }
-        self.compact_with(db, &protocol_address(space)?, Target::All, &mut None, enter)
+        self.compact_with(db, &protocol_address(space)?, Target::All, enter)
             .await
+            .map(|(done, _)| done)
     }
 
     /// The author's step after a delivery pass over `space` that ended with
@@ -249,27 +250,42 @@ impl E2eeClient {
             return;
         }
         // Once the step completed for the current version (or a later
-        // one), later passes in this run skip it until the next rotation.
-        // What it could delete only later (a recipient it skipped, an older
-        // delivery sent again) waits for that rotation's step, which also
-        // looks at every older version, the next start, or an explicit
-        // `compact`.
-        let current = verified.versions.len() - 1;
+        // one of the same chain), later passes in this run skip it until
+        // the next rotation. What it could delete only later (a recipient
+        // it skipped, an older delivery sent again) waits for that
+        // rotation's step, which also looks at every older version, the
+        // next start, or an explicit `compact`. The pass's chain only
+        // decides whether to skip: what the step records is the version
+        // its own last transaction read, which may be a later one.
+        let Ok(current) = ChainVersion::current(&verified) else {
+            return;
+        };
         {
             let keys = self.shared.keys.borrow();
             if keys.compaction_refused.contains(space)
                 || keys
                     .compacted_at
                     .get(space)
-                    .is_some_and(|&done| done >= current)
+                    .is_some_and(|done| done.covers(&current))
             {
                 return;
             }
         }
+        #[cfg(any(test, feature = "testing"))]
+        std::future::poll_fn(|_| {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.author_step_held = watch.hold_pass_author_steps;
+            if watch.author_step_held {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
         let done = self
-            .compact_with(db, space, Target::Replaced, &mut None, async |_| ())
+            .compact_with(db, space, Target::Replaced, async |_| ())
             .await;
-        self.author_step_done(space, done.map(|done| (done, Some(current))));
+        self.author_step_done(space, done);
     }
 
     /// The author's step for `space` after a rotation by this device whose
@@ -283,20 +299,19 @@ impl E2eeClient {
         {
             return;
         }
-        let mut current = None;
         let done = self
-            .compact_with(db, space, Target::Replaced, &mut current, async |_| ())
+            .compact_with(db, space, Target::Replaced, async |_| ())
             .await;
-        self.author_step_done(space, done.map(|done| (done, current)));
+        self.author_step_done(space, done);
     }
 
-    /// Records an author's step that completed for the current version at
-    /// depth `current`, so later passes skip it until the next rotation,
-    /// or reports its failure.
+    /// Records an author's step that completed for `current`, the current
+    /// version its last transaction read, so later passes skip it until the
+    /// next rotation, or reports its failure.
     fn author_step_done(
         &self,
         space: &SpaceAddress,
-        done: Result<(Compaction, Option<usize>), ClientError>,
+        done: Result<(Compaction, Option<ChainVersion>), ClientError>,
     ) {
         match done {
             Ok((done, Some(current))) if done.complete => {
@@ -315,17 +330,18 @@ impl E2eeClient {
     }
 
     /// Runs `target`'s transactions until one deletes nothing. For the
-    /// author's step, `current` is then the depth of the current version at
-    /// that last transaction's cut, when this account wrote its successor.
+    /// author's step, also the current version at the cut of the last
+    /// transaction, when this account wrote its successor: the version the
+    /// step completed for, never one read before it.
     async fn compact_with<G>(
         &self,
         db: &Db,
         space: &SpaceAddress,
         target: Target,
-        current: &mut Option<usize>,
         mut enter: impl AsyncFnMut(usize) -> G,
-    ) -> Result<Compaction, ClientError> {
+    ) -> Result<(Compaction, Option<ChainVersion>), ClientError> {
         let mut result = Compaction::default();
+        let mut current = None;
         for batch in 0..MAX_COMPACTION_BATCHES {
             let _turn = enter(batch).await;
             self.ensure_open()?;
@@ -343,7 +359,7 @@ impl E2eeClient {
             .await;
             match outcome {
                 Ok((count, recipients, authored)) => {
-                    *current = authored;
+                    current = authored;
                     for recipient in recipients {
                         let reason = recipient.reason;
                         self.shared.event(
@@ -379,15 +395,15 @@ impl E2eeClient {
                 Err(error) => return Err(self.forget_account_on(error)),
             }
         }
-        Ok(result)
+        Ok((result, current))
     }
 
     /// One compaction transaction: reads the space at one cut, finds the
     /// first version of `target` with deliveries the rule allows deleting,
     /// and deletes at most [`COMPACTION_BATCH`] of them. How many it
     /// deleted; zero when nothing is left. For the author's step,
-    /// `authored` is set to the current version's depth once the chain
-    /// shows this account wrote its successor.
+    /// `authored` is set to the current version once the chain shows this
+    /// account wrote its successor.
     async fn compact_step(
         &self,
         db: &Db,
@@ -395,7 +411,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         target: Target,
         recipients: &mut BTreeSet<SkippedRecipient>,
-        authored: &mut Option<usize>,
+        authored: &mut Option<ChainVersion>,
     ) -> Result<usize, ClientError> {
         let skipped = Cell::new(0);
         // Member rows this client cannot decode (a newer client's): an
@@ -482,7 +498,7 @@ impl E2eeClient {
             if !replaced_by(&chain, &own) {
                 return Ok(0);
             }
-            *authored = Some(current);
+            *authored = Some(ChainVersion::current(&chain)?);
             if let Some(depth) =
                 first_live_depth_before(ledger_probe(db, tx, address, &chain), current - 1).await?
             {

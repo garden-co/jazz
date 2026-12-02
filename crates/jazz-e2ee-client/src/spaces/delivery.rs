@@ -1046,7 +1046,8 @@ impl E2eeClient {
     /// the next sync, once every delivery of it is sent; a newer rotation's
     /// rest is kept. A step that completed before is forgotten: the queued
     /// step is done only once a step completes after this at the rotation's
-    /// version or a later one, whether a pass or the sync runs it.
+    /// version or a later one of the same chain, whether a pass or the sync
+    /// runs it.
     pub(crate) fn queue_author_step(&self, space: &SpaceAddress) {
         self.shared.keys.borrow_mut().compacted_at.remove(space);
         self.shared

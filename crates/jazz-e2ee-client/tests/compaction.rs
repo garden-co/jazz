@@ -2443,6 +2443,40 @@ fn a_second_rotations_step_runs_after_the_first_ones_completed() {
     });
 }
 
+/// The cells of `delivery` a server would store again for a delayed copy of
+/// it: everything but its row ID.
+fn delayed_copy(delivery: &jazz::db::CurrentRow) -> BTreeMap<String, Value> {
+    let copy: BTreeMap<String, Value> = delivery
+        .cells()
+        .filter(|(name, _)| {
+            [
+                "scopeId",
+                "identifier",
+                "keyEpochId",
+                "senderAccountId",
+                "recipientAccountId",
+                "recipientAccountEpochId",
+                "envelope",
+            ]
+            .contains(name)
+        })
+        .map(|(name, value)| (name.to_owned(), value.cloned().unwrap()))
+        .collect();
+    assert_eq!(copy.len(), 7);
+    copy
+}
+
+/// The deliveries of `space` of the version `epoch` on the authority.
+fn deliveries_of(server: &Db, space: uuid::Uuid, epoch: &Value) -> Vec<jazz::db::CurrentRow> {
+    all(
+        server,
+        Query::from(SPACE_DELIVERIES)
+            .filter(eq(col("identifier"), lit(Value::Uuid(space))))
+            .filter(eq(col("keyEpochId"), lit(epoch.clone()))),
+    )
+    .unwrap()
+}
+
 /// Polls `future` until `held` says it waits at a test hold point.
 fn drive_until_held<F: std::future::Future>(
     server: &Db,
@@ -2529,5 +2563,155 @@ fn a_batchs_acknowledgement_leaves_a_newer_rotations_rest_alone() {
             live(&server, space)[2].contains(&bob.id()),
             "bob got no delivery of version 2"
         );
+    });
+}
+
+/// Contract: a pass's author's step counts as done at the version its own
+/// last transaction read, not at the one the pass read before it. Alice
+/// rotates a space of four members to version 1; her pass reads version 1
+/// and, before its step runs, she rotates to version 2. The step reads
+/// version 2 and deletes every delivery of versions 0 and 1. A delayed copy
+/// of a version-0 delivery then reaches the server: the step of version 2
+/// completed, so Alice's next syncs leave it.
+///
+/// ```text
+/// alice ──successor v1 + 3 deliveries──► server
+/// alice pass ── reads v1, nothing to deliver ── step held ┐
+/// alice ──successor v2 + 3 deliveries──► server            │
+///                     step reads v2 ──delete v0, v1──► server ┘
+/// a delayed copy of a v0 delivery reaches the server
+/// alice sync, sync ── the copy stays
+/// ```
+#[test]
+fn a_passs_step_counts_at_the_version_it_compacted_at() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 2..=4 {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 3);
+        let v0 = versions(&server, space)[0].clone();
+        let copy = delayed_copy(&deliveries_of(&server, space, &v0)[0]);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        assert_eq!(alice.rotate(&server, space), 3);
+        let address = alice.address(space);
+        alice.client.hold_pass_author_steps_for_test(true);
+        let mut pass = std::pin::pin!(deliver_for(&alice.client, &alice.db, &address));
+        drive_until_held(&server, &alice.db, pass.as_mut(), || {
+            alice.client.pass_author_step_held_for_test()
+        });
+        assert_eq!(alice.rotate(&server, space), 3);
+        alice.client.hold_pass_author_steps_for_test(false);
+        assert_eq!(drive(&server, &[&alice.db], pass).unwrap(), 0);
+        assert_eq!(
+            live(&server, space),
+            [BTreeSet::new(), BTreeSet::new(), members.clone()]
+        );
+
+        block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliveries_of(&server, space, &v0).len(), 1);
+        sync();
+        sync();
+        assert_eq!(
+            deliveries_of(&server, space, &v0).len(),
+            1,
+            "version 2's step ran again after it completed"
+        );
+    });
+}
+
+/// Contract: an author's step completed on one chain of a space never
+/// counts for a step on another chain at the same depth: another branch of
+/// a fork, or another root of the address, which a server can switch a
+/// device to. Alice rotates two spaces of four members to version 1, each
+/// delivering to all three others at once. Her client then holds, for
+/// each, a completed step at depth 1 of another chain: for the first, the
+/// same root with another version 1; for the second, another root. Her
+/// next sync runs both queued steps.
+///
+/// A completion on another chain is recorded through a test hook: making a
+/// real server switch a device to a fork or a second root takes a server
+/// that leaves rows out of reads, which this suite has no harness for.
+///
+/// ```text
+/// alice ──successor v1 + 3 deliveries──► server     (each space)
+/// alice holds: step done at [root, v0, v1'] / at [root', v0, v1]
+/// alice sync ──delete v0→3 members──► server         (each space)
+/// ```
+#[test]
+fn a_step_completed_on_another_chain_does_not_count() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let spaces = [new_project(&server, &alice), new_project(&server, &alice)];
+        let mut members = BTreeSet::new();
+        for seed in 2..=4 {
+            let member = active(&server, account(seed), seed);
+            for space in spaces {
+                add_member(&server, &alice, space, &member.id());
+            }
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        for space in spaces {
+            alice.write(&server, space, SECRET);
+            assert_eq!(alice.pass(&server, space).unwrap(), 3);
+        }
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        for (at, space) in spaces.into_iter().enumerate() {
+            assert_eq!(alice.rotate(&server, space), 3);
+            let address = alice.address(space);
+            let (mut root, mut epochs) = alice
+                .client
+                .queued_rotation_version_for_test(&address)
+                .unwrap()
+                .unwrap();
+            assert_eq!(epochs.len(), 2);
+            if at == 0 {
+                epochs[1] = uuid::Uuid::new_v4().to_string();
+            } else {
+                root = uuid::Uuid::new_v4().to_string();
+            }
+            alice
+                .client
+                .record_author_step_for_test(&address, root, epochs)
+                .unwrap();
+        }
+        sync();
+        for space in spaces {
+            assert_eq!(
+                live(&server, space),
+                [BTreeSet::new(), members.clone()],
+                "a step completed on another chain counted"
+            );
+        }
     });
 }
