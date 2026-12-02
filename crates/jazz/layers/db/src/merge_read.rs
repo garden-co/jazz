@@ -71,6 +71,18 @@ struct Loaded {
     inputs: Option<([Ref; 3], Vec<Vec<u8>>)>,
 }
 
+/// The image a row read stands for, as far as its encrypted text cell goes.
+enum ImageOf {
+    /// The row's own stored cell is the effective value (a version that
+    /// wrote it, or one with nothing under it).
+    Stored,
+    /// The cell is as in the accepted image at (branch key, seq).
+    At(Vec<u8>, u64),
+    /// An unsettled version whose cell came from an image this store
+    /// cannot identify.
+    Unknown,
+}
+
 /// The fetches one read needs.
 #[derive(Default)]
 struct Fetches {
@@ -124,9 +136,18 @@ impl Store {
                 let Some(cell) = row.cell(&column.name) else {
                     continue;
                 };
-                let Some((key, image)) = self.read_image(table, column, row, &cell, view).await?
-                else {
-                    continue;
+                let (key, image) = match self.read_image(table, column, row, &cell, view).await? {
+                    ImageOf::Stored => continue,
+                    ImageOf::At(key, image) => (key, image),
+                    // An unsettled version over an image this store cannot
+                    // identify: never a guess, never its bytes as sent.
+                    ImageOf::Unknown => {
+                        out.insert(
+                            (row.id, row.seq.t(), column.name.clone()),
+                            MergeCell::Pending,
+                        );
+                        continue;
+                    }
                 };
                 let slot = (row.id, row.seq.t(), column.name.clone());
                 let cell = Cell {
@@ -166,7 +187,7 @@ impl Store {
         row: &CurrentRow,
         cell: &Value,
         view: Option<&crate::compile::View>,
-    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+    ) -> Result<ImageOf, Error> {
         let sql = format!(
             "SELECT _branch, {col} FROM {current} WHERE id = ?1 AND _clock = ?2 \
              UNION ALL SELECT _branch, {col} FROM {history} WHERE id = ?1 AND _clock = ?2 \
@@ -194,7 +215,7 @@ impl Store {
             }
         }
         let key = match keys.len() {
-            0 => return Ok(None),
+            0 => return Ok(ImageOf::Stored),
             1 => keys.pop().expect("one").0,
             // One commit wrote the row on several branches at this
             // clock: the image read is the one holding these bytes, the
@@ -211,12 +232,12 @@ impl Store {
                 }
                 match matching {
                     Some(key) => key,
-                    None => return Ok(None),
+                    None => return Ok(ImageOf::Stored),
                 }
             }
         };
         if row.seq.accepted() {
-            return Ok(Some((key, row.seq.seq)));
+            return Ok(ImageOf::At(key, row.seq.seq));
         }
         // A local unsettled version: one that authored the column shows
         // what its writer wrote (built on effective values); any other
@@ -257,7 +278,7 @@ impl Store {
             }
         };
         if authored {
-            return Ok(None);
+            return Ok(ImageOf::Stored);
         }
         // It stands over a settled image whose cell it carries unwritten:
         // the version its writer built it on, the branch's newest, or (a
@@ -265,13 +286,13 @@ impl Store {
         // or at the frozen base's cut. The one holding these very bytes is
         // it; with none, the first that exists.
         let mut candidates: Vec<(Vec<u8>, u64)> = Vec::new();
-        candidates.extend(built_on);
         if let Some(settled) = self
             .version_at_or_before(&table.stored, row.id, &key, MAX_SEQ)
             .await?
         {
             candidates.push((key.clone(), settled));
         }
+        candidates.extend(built_on);
         if let Some(view) = view
             && let Some(base) = &view.base
         {
@@ -302,10 +323,16 @@ impl Store {
             };
             let value = column_from_sql(column, sql.as_ref(), &self.chunks).await?;
             if value.as_ref() == Some(cell) {
-                return Ok(Some((candidate_key.clone(), *seq)));
+                return Ok(ImageOf::At(candidate_key.clone(), *seq));
             }
         }
-        Ok(candidates.into_iter().next())
+        // None holds these bytes: the image it stands over is not one this
+        // store can name, so the cell is not established.
+        Ok(if candidates.is_empty() {
+            ImageOf::Stored
+        } else {
+            ImageOf::Unknown
+        })
     }
 
     /// The origin of the cell of the image at `image`, as far as that
@@ -837,6 +864,20 @@ impl Store {
         }
         #[cfg(not(feature = "e2ee-client"))]
         let _ = tables;
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Db {
+    /// How many merge-input and row fetches this store sent that no answer
+    /// has arrived for yet.
+    pub fn merge_fetches_in_flight_for_test(&self) -> usize {
+        self.inner.without_overlay().merge_fetches.borrow().len()
+    }
+
+    /// Forget the fetches this store sent, as an arrival does.
+    pub fn forget_merge_fetches_for_test(&self) {
+        self.inner.without_overlay().forget_merge_fetches();
     }
 }
 

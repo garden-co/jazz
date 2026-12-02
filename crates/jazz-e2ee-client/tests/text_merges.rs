@@ -1082,3 +1082,257 @@ fn a_merge_past_the_budget_stands_as_sent_and_is_reported() {
         told.borrow()
     );
 }
+
+// ---- one test per fix the review's revert-checks found unpinned ----
+
+impl Net {
+    /// Holder `i` writes `row`'s body twice in one commit (a chain).
+    fn write_twice(&self, i: usize, row: RowUuid, first: &str, second: &str) {
+        let db = &self.holders[i].db;
+        let tx = block_on(db.mergeable_tx()).unwrap();
+        for text in [first, second] {
+            block_on(tx.update(
+                "docs",
+                row,
+                BTreeMap::from([("body".to_owned(), self.body(Some(text)))]),
+                Default::default(),
+            ))
+            .unwrap();
+        }
+        block_on(tx.commit()).unwrap();
+    }
+
+    /// One round of ticks: holder `i`, then the authority, then `i` again.
+    fn round(&self, i: usize) {
+        block_on(self.holders[i].db.tick()).unwrap();
+        block_on(self.server.tick()).unwrap();
+        block_on(self.holders[i].db.tick()).unwrap();
+    }
+}
+
+/// Contract: a commit that writes the cell twice is folded as plaintext
+/// Core folds it (E2EE §5.7, "Chain"): merge(base, held, c1), then
+/// merge(c1, m1, sent) — which here differs from merge(base, held, sent).
+#[test]
+fn a_chained_commit_is_folded_as_plaintext_core_folds_it() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, false);
+    // Found by search: the fold keeps one inserted "X" fewer than a single merge.
+    let (base, held, c1, sent) = ("a b c d", "X a b c d", "X a b c d", "X X a b c d");
+    let row = net.insert(0, Some(base));
+    net.sync_all();
+    net.write(0, row, Some(held));
+    net.write_twice(1, row, c1, sent);
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync_all();
+    let format = net.format();
+    let m1 = jazz_text::merge3(format, base, held, c1);
+    let folded = jazz_text::merge3(format, c1, &m1, sent);
+    assert_ne!(
+        folded,
+        jazz_text::merge3(format, base, held, sent),
+        "the schedule must make the chain matter"
+    );
+    for i in 0..3 {
+        assert_eq!(net.read(i, row), Ok(Some(folded.clone())), "holder {i}");
+    }
+}
+
+/// Contract: a device restarted offline restores the annotation of an
+/// image whose origin is an earlier mark (a later version wrote another
+/// column): without it the cell could only read `merge-pending`.
+#[test]
+fn an_offline_restart_restores_an_origin_at_an_earlier_mark() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.concurrent(row, Some("zero one two three"), Some("one two three four"));
+    // A later version that does not write the body: the cell's origin
+    // stays the mark.
+    block_on(net.holders[0].db.update(
+        "docs",
+        row,
+        BTreeMap::from([("title".to_owned(), text("renamed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    net.sync_all();
+    let expected = jazz_text::merge3(
+        net.format(),
+        "one two three",
+        "zero one two three",
+        "one two three four",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader.db");
+    let store = Rc::new(MemoryStore::new());
+    let read = |db: &Db| {
+        let rows = block_on(db.all(
+            &db.prepare_query(&Query::from("docs")).unwrap(),
+            common::local(),
+        ))
+        .unwrap();
+        rows.iter()
+            .find(|r| r.row_uuid() == row)
+            .map(|r| r.cell("body"))
+    };
+    {
+        let (client, db) = net.device(store.clone(), Some(&path), 9);
+        let upstream = link(&net.server, &db);
+        let _docs = block_on(db.subscribe(
+            &db.prepare_query(&Query::from("docs")).unwrap(),
+            Default::default(),
+        ))
+        .unwrap();
+        for _ in 0..24 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        assert!(block_on(client.prepare(&db)).unwrap());
+        let held = net.key.clone().unwrap();
+        client.record_fixture_rotation_check(held.address());
+        block_on(client.keep(held)).unwrap();
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        assert_eq!(read(&db), Some(Some(text(&expected))), "online");
+        block_on(client.keep_merge_annotations()).unwrap();
+        assert!(db.detach_connection(&upstream));
+    }
+    let (client, db) = net.device(store, Some(&path), 9);
+    block_on(client.restore_merge_annotations(&db)).unwrap();
+    assert!(block_on(client.prepare(&db)).unwrap());
+    assert_eq!(read(&db), Some(Some(text(&expected))), "restarted offline");
+}
+
+/// Contract: a null `held` decides the merge before `base` is read, as in
+/// plaintext Core: a reader without the key of `base` still reads the
+/// write as sent, never `key-pending`.
+#[test]
+fn a_null_held_decides_without_the_base_key() {
+    let net = Net::new(3, ColumnMergeStrategy::Text, true);
+    let row = net.insert(0, Some("seed"));
+    net.sync_all();
+    // The base is written under another key of the space, which the
+    // holders lack.
+    let other = {
+        let address = common::address(&net.holders[1].db, net.space);
+        new_space_key(&net.holders[1].client.device().unwrap(), &address)
+    };
+    let (writer, writer_db) = net.device(Rc::new(MemoryStore::new()), None, 5);
+    let _writer_link = link(&net.server, &writer_db);
+    let _writer_docs = block_on(writer_db.subscribe(
+        &writer_db.prepare_query(&Query::from("docs")).unwrap(),
+        Default::default(),
+    ))
+    .unwrap();
+    let tick = |db: &Db| {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    tick(&writer_db);
+    assert!(block_on(writer.prepare(&writer_db)).unwrap());
+    writer.record_fixture_rotation_check(other.address());
+    block_on(writer.keep(other)).unwrap();
+    tick(&writer_db);
+    block_on(writer_db.update(
+        "docs",
+        row,
+        BTreeMap::from([(
+            "body".to_owned(),
+            net.body(Some("written under the other key")),
+        )]),
+        Default::default(),
+    ))
+    .unwrap();
+    tick(&writer_db);
+    net.sync_all();
+    // Concurrently: a clear, then an edit over the other key's base.
+    net.write(0, row, None);
+    net.write(1, row, Some("edited"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync_all();
+    assert_eq!(net.read(2, row), Ok(Some("edited".to_owned())));
+}
+
+/// Contract: a writer's accepted commit carries the annotation of every
+/// marked cell of the rows it wrote, not only the cells it marked: right
+/// after its fate, its own image of the row reads the merged body.
+#[test]
+fn a_writer_reads_the_merge_right_after_writing_another_column() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.concurrent(row, Some("zero one two three"), Some("one two three four"));
+    let expected = jazz_text::merge3(
+        net.format(),
+        "one two three",
+        "zero one two three",
+        "one two three four",
+    );
+    assert_eq!(net.read(0, row), Ok(Some(expected.clone())));
+    block_on(net.holders[0].db.update(
+        "docs",
+        row,
+        BTreeMap::from([("title".to_owned(), text("renamed"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    // One round: the write goes up and its fate comes back, nothing more.
+    net.round(0);
+    assert_eq!(net.read(0, row), Ok(Some(expected)));
+}
+
+/// Contract: a `LocalOnly` read asks the upstream for nothing (E2EE §4.6);
+/// a `LocalFirst` read asks for the missing inputs; and once answers
+/// arrive, what is still missing may be asked for again.
+#[test]
+fn local_only_reads_fetch_nothing_and_answers_clear_the_fetches() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.concurrent(row, Some("one 2 three"), Some("one two 3"));
+    let (client, db) = net.device(Rc::new(MemoryStore::new()), None, 7);
+    let _upstream = link(&net.server, &db);
+    for _ in 0..12 {
+        block_on(db.tick()).unwrap();
+        block_on(net.server.tick()).unwrap();
+    }
+    assert!(block_on(client.prepare(&db)).unwrap());
+    let held = net.key.clone().unwrap();
+    client.record_fixture_rotation_check(held.address());
+    block_on(client.keep(held)).unwrap();
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let docs = block_on(db.subscribe(&query, Default::default())).unwrap();
+    block_on(db.tick()).unwrap();
+    block_on(net.server.tick()).unwrap();
+    block_on(db.tick()).unwrap();
+    drop(docs);
+    db.forget_merge_fetches_for_test();
+    let rows = block_on(db.all(&query, ReadOpts::for_read_tier(ReadTier::LocalOnly))).unwrap();
+    assert!(rows.iter().all(|r| r.row_uuid() != row), "merge-pending");
+    assert_eq!(
+        db.merge_fetches_in_flight_for_test(),
+        0,
+        "LocalOnly asks for nothing"
+    );
+    let _ = block_on(db.all(&query, ReadOpts::for_read_tier(ReadTier::LocalFirst)));
+    assert!(
+        db.merge_fetches_in_flight_for_test() > 0,
+        "LocalFirst asks for the inputs"
+    );
+    for _ in 0..12 {
+        block_on(db.tick()).unwrap();
+        block_on(net.server.tick()).unwrap();
+    }
+    assert_eq!(
+        db.merge_fetches_in_flight_for_test(),
+        0,
+        "answers arrived: nothing is held back from asking again"
+    );
+}

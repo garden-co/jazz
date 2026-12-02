@@ -366,6 +366,9 @@ struct Stores {
 }
 
 struct World {
+    /// Rounds of ticks `drive` ran: a step one twin skips gives the other
+    /// as many, so both sync alike.
+    driven: std::cell::Cell<usize>,
     encrypted: bool,
     config: Config,
     /// The newest capture of the authority, which frozen views are at.
@@ -403,6 +406,7 @@ impl World {
         };
         let relay = Self::open_relay(&server, encrypted, config, &stores.relay);
         let world = World {
+            driven: std::cell::Cell::new(0),
             encrypted,
             config,
             snapshot: RefCell::new(None),
@@ -914,6 +918,7 @@ impl World {
                 }
                 return out;
             }
+            self.driven.set(self.driven.get() + 1);
             let running = tick.get_or_insert_with(|| Box::pin(db.tick()));
             if let std::task::Poll::Ready(done) = running.as_mut().poll(&mut context) {
                 done.unwrap();
@@ -1304,6 +1309,8 @@ struct Run {
     pending_seen: usize,
     /// Whether branched seeds delete through views (off until step 9).
     branched_deletes: bool,
+    /// Steps drawn so far (skipped ones included): what a replay needs.
+    drawn: usize,
 }
 
 impl Run {
@@ -1339,6 +1346,7 @@ impl Run {
             log: Vec::new(),
             pending_seen: 0,
             branched_deletes: false,
+            drawn: 0,
         }
     }
 
@@ -1348,7 +1356,7 @@ impl Run {
             self.seed,
             self.config,
             self.seed,
-            self.log.len().max(1),
+            self.drawn.max(1),
             self.log
                 .iter()
                 .enumerate()
@@ -1430,9 +1438,21 @@ impl Run {
                 row,
                 column,
                 append,
-            } => both(self, &|w| {
-                w.serializable(*device, *view, *row, column, append)
-            }),
+            } => {
+                // Synced alike first; an attempt one twin skips gives the
+                // other the rounds of ticks it drove.
+                self.encrypted.sync(&[*device]);
+                self.plain.sync(&[*device]);
+                self.encrypted.driven.set(0);
+                let applied = both(self, &|w| {
+                    w.serializable(*device, *view, *row, column, append)
+                });
+                if !applied {
+                    self.plain
+                        .sync_rounds(&[*device], self.encrypted.driven.get());
+                }
+                applied
+            }
             Step::Team {
                 device,
                 view,
@@ -1684,6 +1704,7 @@ impl Run {
     /// One random step, built on what the plaintext device shows (which the
     /// checks make the encrypted device's too).
     fn step(&mut self, rng: &mut Lcg, n: usize) {
+        self.drawn = n + 1;
         let device = rng.usize(DEVICES);
         let views = self.plain.views();
         let view = views[rng.usize(views.len())];
