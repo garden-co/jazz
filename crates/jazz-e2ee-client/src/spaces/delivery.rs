@@ -610,14 +610,11 @@ impl E2eeClient {
                 .pending_deliveries
                 .contains_key(space)
         {
-            outcome = self
-                .finish_rotation(db, space)
-                .await
-                .map(|rest| written + rest);
-            // The pass ran before the rest was sent.
-            if outcome.is_ok() {
-                self.queue_author_step(space);
-            }
+            outcome = self.finish_rotation(db, space).await.map(|rest| {
+                // The pass ran before the rest was sent.
+                self.queue_author_step(space, rest);
+                written + rest
+            });
         }
         if outcome.is_ok()
             && self.holds_refused_key(space)
@@ -1043,12 +1040,18 @@ impl E2eeClient {
     }
 
     /// Leaves the author's step of this device's rotation of `space` for
-    /// the next sync, once every delivery of it is sent; a newer rotation's
-    /// rest is kept. A step that completed before is forgotten: the queued
+    /// the next sync, once every delivery of it is sent, after a rest that
+    /// sent `sent` deliveries; a newer rotation's rest is kept. When the
+    /// rest sent any, a step that completed before is forgotten: the queued
     /// step is done only once a step completes after this at the rotation's
     /// version or a later one of the same chain, whether a pass or the sync
-    /// runs it.
-    pub(crate) fn queue_author_step(&self, space: &SpaceAddress) {
+    /// runs it. A rest that sent none (an entry left with only the step, or
+    /// a batch whose members were all skipped) changes nothing: what a
+    /// completed step could delete is the same.
+    pub(crate) fn queue_author_step(&self, space: &SpaceAddress, sent: usize) {
+        if sent == 0 {
+            return;
+        }
         self.shared.keys.borrow_mut().compacted_at.remove(space);
         self.shared
             .member_watch

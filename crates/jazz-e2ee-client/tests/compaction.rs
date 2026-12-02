@@ -2638,6 +2638,74 @@ fn a_passs_step_counts_at_the_version_it_compacted_at() {
     });
 }
 
+/// Contract: a rest that sent nothing leaves a completed author's step
+/// completed. Alice rotates a space of ten members, delivering to all nine
+/// others at once, so only the step is queued. The runtime's background
+/// pass over the space runs the step, then finds the rotation's rest with
+/// nothing to send. A delayed copy of a version-0 delivery then reaches the
+/// server: the step completed, so Alice's next syncs leave it.
+///
+/// ```text
+/// alice ──successor v1 + 9 deliveries──► server        (step queued)
+/// alice background ── pass: step ──delete v0→9 members──► server
+///                  ── rest: nothing to send
+/// a delayed copy of a v0 delivery reaches the server
+/// alice sync, sync ── the copy stays
+/// ```
+#[test]
+fn a_background_pass_over_a_queued_step_leaves_it_completed() {
+    within(|| {
+        let server = secure_authority_with(&compacting(), None);
+        let alice = active(&server, account(0xa1), 1);
+        let space = new_project(&server, &alice);
+        let mut members = BTreeSet::new();
+        for seed in 2..=10 {
+            let member = active(&server, account(seed), seed);
+            add_member(&server, &alice, space, &member.id());
+            members.insert(member.id());
+        }
+        pump(&server, &alice.db);
+        alice.write(&server, space, SECRET);
+        assert_eq!(alice.pass(&server, space).unwrap(), 9);
+        let v0 = versions(&server, space)[0].clone();
+        let copy = delayed_copy(&deliveries_of(&server, space, &v0)[0]);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        let mut sync = || {
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.sync_spaces(&alice.db, &mut watch),
+            )
+            .unwrap()
+        };
+        sync();
+
+        assert_eq!(alice.rotate(&server, space), 9);
+        assert!(
+            drive(
+                &server,
+                &[&alice.db],
+                alice
+                    .client
+                    .background_step_for_test(&alice.db, &alice.address(space)),
+            )
+            .unwrap()
+        );
+        assert_eq!(live(&server, space), [BTreeSet::new(), members.clone()]);
+
+        block_on(server.insert(SPACE_DELIVERIES, copy, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliveries_of(&server, space, &v0).len(), 1);
+        sync();
+        sync();
+        assert_eq!(
+            deliveries_of(&server, space, &v0).len(),
+            1,
+            "the step ran again after the background pass completed it"
+        );
+    });
+}
+
 /// Contract: an author's step completed on one chain of a space never
 /// counts for a step on another chain at the same depth: another branch of
 /// a fork, or another root of the address, which a server can switch a

@@ -1106,6 +1106,27 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// One step of the runtime's background pass over `space`, which this
+    /// device holds keys of: its pass, then the rest of its last rotation
+    /// of it. Whether the step is done with the space.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn background_step_for_test(
+        &self,
+        db: &jazz::db::Db,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<bool, ClientError> {
+        self.background_step(
+            db,
+            &crate::spaces::BackgroundSpace {
+                space: crate::spaces::protocol_address(space)?,
+                held: true,
+                newer: false,
+            },
+        )
+        .await
+    }
+
     /// When the runtime is next woken to retry the rest of a rotation:
     /// how long from now (`None`: no retry is scheduled).
     #[doc(hidden)]

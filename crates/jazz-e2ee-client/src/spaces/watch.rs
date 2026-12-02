@@ -553,9 +553,10 @@ impl E2eeClient {
             .collect();
         for space in due {
             let served = match self.acquire_full(db, &space).await {
-                Ok(_) => self.finish_rotation(db, &space).await.map(|_| {
-                    self.queue_author_step(&space);
-                }),
+                Ok(_) => self
+                    .finish_rotation(db, &space)
+                    .await
+                    .map(|sent| self.queue_author_step(&space, sent)),
                 Err(error) => {
                     self.rotation_attempt_failed(&space);
                     Err(error)
@@ -734,12 +735,12 @@ impl E2eeClient {
             if pending_deliveries.contains(&space) {
                 if state.is_ok() {
                     // The rest is sent: its author's step is queued, so a
-                    // step that completed before it does not count. A pass
-                    // that follows may run it; one that ran alone leaves
-                    // it to the next sync.
+                    // step that completed before it does not count once the
+                    // rest sent a delivery. A pass that follows may run it;
+                    // one that ran alone leaves it to the next sync.
                     match self.finish_rotation(db, &space).await {
                         Err(error) => state = Err(error),
-                        Ok(_) => self.queue_author_step(&space),
+                        Ok(sent) => self.queue_author_step(&space, sent),
                     }
                 } else {
                     self.rotation_attempt_failed(&space);
