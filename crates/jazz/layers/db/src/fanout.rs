@@ -435,6 +435,39 @@ pub fn fail_row_images_for_test(on: bool) {
     FAIL_ROW_IMAGES.with(|cell| cell.set(on));
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_SESSION_FANOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make the next fan-out to session slot `slot` on this thread fail, as a
+/// storage failure while fanning out to it would. For tests that one
+/// session's failure ends that session alone, never the tick.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_session_fanout_for_test(slot: usize) {
+    FAIL_SESSION_FANOUT.with(|cell| cell.set(Some(slot)));
+}
+
+/// Whether the fan-out to `slot` is to fail now (see
+/// [`fail_session_fanout_for_test`]); once.
+pub(super) fn session_fanout_fails(slot: usize) -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        FAIL_SESSION_FANOUT.with(|cell| {
+            let fails = cell.get() == Some(slot);
+            if fails {
+                cell.set(None);
+            }
+            fails
+        })
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = slot;
+        false
+    }
+}
+
 fn policy_pins_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
     {

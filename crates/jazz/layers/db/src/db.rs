@@ -41,7 +41,8 @@ pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
-    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
+    fail_session_fanout_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
+    set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
