@@ -1360,7 +1360,7 @@ mod tests {
     }
 
     /// Keeping reports a change exactly when what is stored of the space
-    /// must be written again: a new key and longer lineage, another key or
+    /// must be written again: a longer lineage, a new key, another key or
     /// mark at a held depth, or a lowered verified depth. The same keys
     /// again, a shorter lineage, or a key over a `refused` mark change
     /// nothing.
@@ -1378,6 +1378,12 @@ mod tests {
             "a shorter lineage"
         );
         assert!(space.same_stored_state(&before));
+
+        let mut lineage_only = full.clone();
+        lineage_only.keys.retain(|&depth, _| depth <= 3);
+        let mut longer = space.clone();
+        assert!(longer.keep(lineage_only).unwrap(), "a longer lineage");
+        assert_eq!(longer.successors.len(), 10);
 
         assert!(space.keep(full.clone()).unwrap(), "one more rotation");
         assert_eq!(space.successors.len(), 10);
