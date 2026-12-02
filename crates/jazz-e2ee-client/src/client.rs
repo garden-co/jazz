@@ -111,6 +111,20 @@ struct ChainDocumentState {
     deeper: Option<HeldChainRecord>,
 }
 
+impl ChainDocumentState {
+    /// Takes a checked record's prefix as the pin, unless the pin already
+    /// held is deeper: the pin never goes back to a shallower record.
+    fn adopt(&mut self, checked: VerifiedPrefix) {
+        if self
+            .prefix
+            .as_ref()
+            .is_none_or(|pinned| checked.depth() >= pinned.depth())
+        {
+            self.prefix = Some(checked);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Documents {
     held: BTreeMap<String, HeldDocumentState>,
@@ -547,7 +561,7 @@ impl E2eeClient {
                     .or_else(|| state.deeper.take())
                     .expect("the record just checked");
                 match checked {
-                    Ok(prefix) => state.prefix = Some(prefix),
+                    Ok(prefix) => state.adopt(prefix),
                     // Signed by this device, but deeper than this runtime's
                     // lineage: kept for when the lineage reaches it.
                     Err(Rejection::Depth) => state.deeper = Some(record),
@@ -568,10 +582,13 @@ impl E2eeClient {
     /// device. Written only when deeper than the record kept, or as deep
     /// when that record was verified with other signing mechanisms, so an
     /// acquisition that verified nothing new writes nothing, and a record
-    /// is never replaced by a shallower one, whatever its mechanisms. A save that
-    /// meets another writer's reads that record and keeps the deeper. A
-    /// record deeper than this runtime's held lineage, which it cannot
-    /// check yet, is never replaced: a record never goes back.
+    /// is never replaced by a shallower one, whatever its mechanisms. A
+    /// stored record not checked yet is checked first: one that passes is
+    /// the record kept, one that fails is skipped and reported. A save that
+    /// meets another writer's reads that record and keeps the deeper, in
+    /// the store and as the pin. A record deeper than this runtime's held
+    /// lineage, which it cannot check yet, is never replaced: a record
+    /// never goes back.
     pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
         let root_id = chain.root().row.id.clone();
         let depth = {
@@ -604,7 +621,10 @@ impl E2eeClient {
                 return Ok(());
             }
             let state = documents.chains.entry(root_id.clone()).or_default();
-            if let Some(record) = state.deeper.as_ref() {
+            // A kept record is checked before anything is written over it:
+            // one not checked yet (its root was not held when it was read)
+            // as much as one deeper than the lineage.
+            if let Some(record) = state.unchecked.as_ref().or(state.deeper.as_ref()) {
                 let checked = {
                     let keys = self.shared.keys.borrow();
                     let Some(space) = keys.held.space(&root_id) else {
@@ -617,16 +637,20 @@ impl E2eeClient {
                         space.successors(),
                     )?
                 };
-                let record = state.deeper.take().expect("the record just checked");
+                let record = state
+                    .unchecked
+                    .take()
+                    .or_else(|| state.deeper.take())
+                    .expect("the record just checked");
                 match checked {
-                    Ok(theirs) => state.prefix = Some(theirs),
+                    Ok(theirs) => state.adopt(theirs),
                     // Deeper than the lineage, so deeper than `depth`; the
                     // pin this runtime verified holds until it is checked.
                     Err(Rejection::Depth) => {
                         state.deeper = Some(record);
                         return Ok(());
                     }
-                    Err(_) => {}
+                    Err(reason) => self.skipped(&name, format!("{reason:?}")),
                 }
             }
             // A kept record verified with other signing mechanisms no

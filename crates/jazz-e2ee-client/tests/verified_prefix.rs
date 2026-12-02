@@ -1212,6 +1212,233 @@ fn a_deeper_record_met_on_save_keeps_the_verified_pin() {
     });
 }
 
+/// A copy of `device`'s store without its held-key documents: a runtime
+/// opened on it reads the held-chain record before it holds the root.
+fn copy_without_held_documents(device: &Device, record: Option<Vec<u8>>) -> MemoryStore {
+    let scope = device.store.scopes().pop().unwrap();
+    let store = MemoryStore::new();
+    for doc in block_on(device.store.list(&scope)).unwrap() {
+        if doc.starts_with("held-") {
+            continue;
+        }
+        let mut bytes = block_on(device.store.load(&scope, &doc))
+            .unwrap()
+            .unwrap()
+            .bytes;
+        if doc.starts_with("chain-")
+            && let Some(record) = &record
+        {
+            bytes = record.clone();
+        }
+        store.overwrite(&scope, &doc, bytes);
+    }
+    store
+}
+
+/// A view of `space`'s chain that hides alice's version at `depth`.
+fn hiding_version(alice: &Device, space: uuid::Uuid, depth: usize) -> Rc<View> {
+    let hidden = alice.client.with_held(|held| {
+        held.roots_of(&address(&alice.db, space))[0].successors()[depth - 1]
+            .id
+            .clone()
+    });
+    Rc::new(move |_, successors| successors.retain(|row| row.row.id != hidden))
+}
+
+/// Contract: a held-chain record read before its root is held (here the
+/// held-key document is missing) is checked before anything is written
+/// over it, so a runtime shown a shorter lineage never replaces the deeper
+/// record: it leaves it, on this acquisition and the next, unreported.
+/// Once its lineage reaches the record, it adopts it and resumes from it.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 (record 2)
+/// reopen without the held-key document: record 2 read, not checked
+/// shown R ── s1 ──► lineage 1, record stays 2, twice
+/// shown the whole chain ──► adopts record 2 ──► resumes from it
+/// ```
+#[test]
+fn a_record_read_before_its_root_is_held_is_never_replaced_by_a_shallower_one() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(recorded_depth(&bob), 2);
+        let (_, name, _) = bob.record();
+
+        let reopened = Device::open(&server, bob.who, copy_without_held_documents(&bob, None), 3);
+        assert!(reopened.held_depths(space).is_empty());
+        reopened
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
+        counts(&reopened);
+        for attempt in 0..2 {
+            assert_eq!(
+                reopened.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "attempt {attempt}"
+            );
+            assert_eq!(reopened.held_depths(space), [0, 1], "attempt {attempt}");
+            assert_eq!(recorded_depth(&reopened), 2, "attempt {attempt}");
+        }
+        assert_eq!(counts(&reopened).records_written, 0);
+        assert_eq!(skipped_documents(&reopened, &name), 0);
+
+        reopened.client.set_server_view_for_test(None);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(reopened.held_depths(space), [0, 1, 2]);
+        assert_eq!(recorded_depth(&reopened), 2);
+        assert_eq!(
+            counts(&reopened).records_written,
+            0,
+            "adopted, not rewritten"
+        );
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(counts(&reopened).resumed, 1);
+    });
+}
+
+/// Contract: a held-chain record read before its root is held that fails
+/// its checks once the root is held is skipped and reported before the
+/// record is written again, here at the shorter lineage shown.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 (record 2, signature byte flipped)
+/// reopen without the held-key document; shown R ── s1
+///   ──► record skipped (reported), record 1 written
+/// ```
+#[test]
+fn a_failing_record_read_before_its_root_is_held_is_reported_before_it_is_replaced() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, name, bytes) = bob.record();
+        let mut flipped = HeldChainRecord::decode(&bytes).unwrap();
+        flipped.signature[0] ^= 1;
+        let store = copy_without_held_documents(&bob, Some(flipped.encode().unwrap()));
+
+        let reopened = Device::open(&server, bob.who, store, 3);
+        reopened
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
+        counts(&reopened);
+        assert_eq!(
+            reopened.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        assert_eq!(skipped_documents(&reopened, &name), 1);
+        assert_eq!(counts(&reopened).records_written, 1);
+        assert_eq!(recorded_depth(&reopened), 1);
+    });
+}
+
+/// Contract: a record of this device met on a save that conflicts, valid
+/// but shallower than the prefix the runtime verified, never replaces
+/// that prefix as the pin: when the save of the deeper record then fails,
+/// a read that hides a version inside the verified prefix is still a
+/// fork.
+///
+/// ```text
+/// bob verified R ── s1 (record 1, kept aside) ── s2 (record 2, pinned)
+/// alice adds s3; bob's record save meets record 1, the retry fails
+/// bob, shown R ── s1 ── s3 (s2 hidden) ──► fork at 2
+/// ```
+#[test]
+fn a_shallower_record_met_on_save_never_replaces_the_verified_pin() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, name, shallower) = bob.record();
+        assert_eq!(HeldChainRecord::decode(&shallower).unwrap().depth, 1);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        assert_eq!(recorded_depth(&bob), 2);
+
+        // Armed, the next record save first meets record 1 and the retry
+        // fails.
+        let saves = Rc::new(std::cell::Cell::new(None::<u32>));
+        let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
+            let (store, saves, name) = (bob.store.clone(), saves.clone(), name.clone());
+            move |scope, doc, _, _| {
+                let (store, shallower) = (store.clone(), shallower.clone());
+                let step = (doc == name).then(|| saves.get()).flatten();
+                if let Some(step) = step {
+                    saves.set(Some(step + 1));
+                }
+                Box::pin(async move {
+                    match step {
+                        Some(0) => {
+                            let incarnation = store.open_scope(scope).await.unwrap();
+                            let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
+                            store
+                                .save(scope, incarnation, doc, &shallower, current)
+                                .await
+                                .unwrap();
+                            Ok(())
+                        }
+                        Some(1) => Err(StoreError::Failed("the retry fails".to_owned())),
+                        _ => Ok(()),
+                    }
+                })
+            }
+        });
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
+        let (db, link) = session(&client, &server, bob.who, &settings, 3, None);
+        let runtime = Device {
+            who: bob.who,
+            client,
+            db,
+            store: bob.store.clone(),
+            _link: link,
+        };
+        runtime.activate(&server);
+        assert_eq!(
+            runtime.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        let seen = observe_reports(&runtime.client);
+
+        alice.rotate(&server, space);
+        saves.set(Some(0));
+        let failed = runtime.acquire(&server, space);
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(
+            saves.get(),
+            Some(2),
+            "the conflict and the failed retry ran"
+        );
+        assert_eq!(recorded_depth(&runtime), 1);
+
+        runtime
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
+        let refused = runtime.acquire(&server, space);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 2, .. }]),
+            "{reported:?}"
+        );
+    });
+}
+
 /// Bob's device again on his store, with an application that also allows
 /// a second signature mechanism: the signing mechanisms it routes differ
 /// from those its held-chain record was verified with.

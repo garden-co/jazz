@@ -3741,7 +3741,13 @@ written by another runtime of the device that verified more. It is not
 reported, is checked again once the lineage may reach it, and is never
 replaced by a shallower record: a device's record never goes back. Until
 it is checked, a prefix the runtime already verified stays pinned, also
-when the deeper record is met by a save that conflicts. A record of another format is refused and
+when the deeper record is met by a save that conflicts. A record read
+before its root is held (its held-key document missing or skipped) is
+checked before any write over it, as the record kept: a shallower read
+writes nothing over one that passes or is deeper, and one that fails is
+skipped and reported. Nor does the pin go back: a record of the device
+met on a save that conflicts and shallower than the prefix the runtime
+verified passes its checks but leaves that prefix pinned. A record of another format is refused and
 never overwritten (§6.1). A byte fixture pins the encoding
 (`content/local.rs`, `content/fixtures/held-chain-v1.json`). The
 held-key document is unchanged, and a runtime that loads only held-key
