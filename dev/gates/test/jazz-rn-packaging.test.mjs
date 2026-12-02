@@ -1920,10 +1920,23 @@ test("the packaged Expo consumer fixture materializes catalog specs before isola
       tarball,
       payloadTarballs,
     });
-    execFileSync("pnpm", ["install", "--no-frozen-lockfile", "--ignore-scripts"], {
-      cwd: appDirectory,
-      stdio: "inherit",
-    });
+    // Time-based resolution: transitive versions published no later than the
+    // fixture's pinned direct dependencies, so the unlocked install never
+    // races a release npm hasn't served yet (a 404 on a minutes-old tarball)
+    // and resolves alike from run to run.
+    execFileSync(
+      "pnpm",
+      [
+        "install",
+        "--no-frozen-lockfile",
+        "--ignore-scripts",
+        "--config.resolution-mode=time-based",
+      ],
+      {
+        cwd: appDirectory,
+        stdio: "inherit",
+      },
+    );
     const installedJazzRn = readFileSync(
       require.resolve("jazz-rn/package.json", { paths: [appDirectory] }),
       "utf8",
