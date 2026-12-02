@@ -3,7 +3,8 @@
 //! and a base row whose large values the relay has not received yet cannot
 //! be read. That defers the row's masking for that session alone: the tick
 //! goes on, every other session is served in it, and the masking follows
-//! once the chunks arrive.
+//! once the chunks arrive. A failure fanning out to one session ends that
+//! session alone.
 
 use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
@@ -171,39 +172,28 @@ fn pump(core: &Db, relay: &Db, tabs: &[&Db]) {
     }
 }
 
-/// A core, a relay, and two tabs on the relay. The first tab, served
-/// first in each relay tick, views a draft over main. The second reads main.
-fn world() -> (Db, Db, Db, Db, Shipped, ReadOpts, ReadOpts) {
+/// A core, a relay, and two tabs on the relay: alice's, served first in
+/// each relay tick, and bob's. The view alice opens is a draft over main.
+fn world() -> (Db, Db, Db, Db, Shipped, ReadOpts) {
     let core = open(0x01, AuthorSubject::SYSTEM);
     block_on(core.set_authority()).unwrap();
     let relay = open(0x02, user());
-    let drafting = open(0x03, user());
-    let reading = open(0x04, user());
+    let alice = open(0x03, user());
+    let bob = open(0x04, user());
     connect(&core, &relay);
-    connect(&relay, &drafting);
-    let (_, to_reading) = connect_counting(&relay, &reading);
+    connect(&relay, &alice);
+    let (_, to_bob) = connect_counting(&relay, &bob);
     let (main, draft) = (branch(0xa1), branch(0xa2));
-    let view = ReadOpts::default().branch_view(draft, Some(BranchViewBase::Current(main.clone())));
-    let on_main = ReadOpts::default().branch_view(main, None);
-    (core, relay, drafting, reading, to_reading, view, on_main)
+    let view = ReadOpts::default().branch_view(draft, Some(BranchViewBase::Current(main)));
+    (core, relay, alice, bob, to_bob, view)
 }
 
-/// The draft tab's mask cannot be judged until the relay has the base
-/// row's chunks; the other tab still gets what it reads in that very tick.
-#[test]
-fn a_mask_waiting_for_chunks_holds_back_no_other_session() {
-    let (core, relay, drafting, reading, to_reading, view, _) = world();
-    let _draft_view = subscribe(&drafting, view.clone());
-    let tasks = reading.prepare_query(&Query::from("tasks")).unwrap();
-    let _tasks = block_on(reading.subscribe(&tasks, ReadOpts::default())).unwrap();
-    pump(&core, &relay, &[&drafting, &reading]);
-
-    // Main's row, and the draft's version of it, with a chunked body. The
-    // relay receives the versions; their chunks stay at the core until
-    // someone asks for them. A task for the other tab lands with them.
+/// Main's row 0x45 and the draft's version of it, both with a chunked
+/// body, and a task for bob, all written at the core.
+fn write_rows(core: &Db) {
     let (main, draft) = (branch(0xa1), branch(0xa2));
-    put(&core, &main, 0x45, "on main", body(1));
-    put(&core, &draft, 0x45, "on draft", body(2));
+    put(core, &main, 0x45, "on main", body(1));
+    put(core, &draft, 0x45, "on draft", body(2));
     block_on(core.insert(
         "tasks",
         BTreeMap::from([("title".to_owned(), Value::String("task".to_owned()))]),
@@ -213,56 +203,129 @@ fn a_mask_waiting_for_chunks_holds_back_no_other_session() {
         },
     ))
     .unwrap();
+}
+
+fn follow_tasks(bob: &Db) -> SubscriptionStream {
+    let tasks = bob.prepare_query(&Query::from("tasks")).unwrap();
+    block_on(bob.subscribe(&tasks, ReadOpts::default())).unwrap()
+}
+
+/// Alice's draft view needs the relay to judge whether the draft's row
+/// masks main's, which reads main's row, whose chunks the relay does not
+/// have yet. That waits for the chunks; bob is still served in that very
+/// relay tick, and alice sees the draft's version once they arrive.
+///
+/// ```
+/// core ──versions (no chunks)──► relay ─┬─ alice: mask waits for chunks
+///                                       └─ bob: task shipped, same tick
+/// core ──chunks──► relay ──mask──► alice: "on draft"
+/// ```
+///
+/// Bob's link counts the images the relay ships on it: a local read
+/// after one tick could not tell "served in that tick" from "served
+/// later".
+#[test]
+fn a_mask_waiting_for_chunks_holds_back_no_other_session() {
+    let (core, relay, alice, bob, to_bob, view) = world();
+    let _alice_view = subscribe(&alice, view.clone());
+    let _bob_tasks = follow_tasks(&bob);
+    pump(&core, &relay, &[&alice, &bob]);
+
+    write_rows(&core);
     block_on(core.tick()).unwrap();
-    to_reading.borrow_mut().clear();
-    // The relay applies the versions and serves both tabs, the draft tab
-    // first. Judging its mask reads main's row and finds its chunks
-    // missing: that must not end the tick before the other tab is served.
+    to_bob.borrow_mut().clear();
     block_on(relay.tick()).expect("a missing chunk ends no relay tick");
     assert_eq!(relay.large_value_nodes_for_test().unwrap().0, 0);
     assert_eq!(
-        *to_reading.borrow(),
+        *to_bob.borrow(),
         [format!("{:?}", [0x46u8; 16])],
-        "the other tab is served its task in that tick"
+        "bob is served his task in that tick"
     );
+    // While the masking waits, alice sees neither version: never main's
+    // row and the draft's side by side.
+    block_on(alice.tick()).unwrap();
+    assert!(titles(&alice, view.clone()).is_empty());
 
-    // Once the chunks arrive, the deferred masking goes out: the draft tab
-    // sees the draft's version over main's, never both.
-    pump(&core, &relay, &[&drafting, &reading]);
-    assert_eq!(titles(&drafting, view), ["on draft"]);
+    pump(&core, &relay, &[&alice, &bob]);
+    assert_eq!(titles(&alice, view), ["on draft"]);
+}
+
+/// The same when alice opens her draft view after the rows reached the
+/// relay: the opening's masking waits for the chunks rather than ending
+/// her session, and bob is served meanwhile.
+///
+/// ```
+/// core ──versions (no chunks)──► relay ──task──► bob
+/// alice ──opens view──► relay: opening mask waits for chunks
+/// core ──chunks──► relay ──mask──► alice: "on draft"
+/// ```
+#[test]
+fn an_opening_mask_waiting_for_chunks_closes_no_session() {
+    let (core, relay, alice, bob, to_bob, view) = world();
+    relay.track_closed_subscribers();
+    // Alice follows both branches' titles alone, so the relay holds main's
+    // and the draft's rows without their chunks.
+    let titles_only = alice
+        .prepare_query(&Query::from("notes").select(["title"]))
+        .unwrap();
+    let _main_titles = block_on(alice.subscribe(
+        &titles_only,
+        ReadOpts::default().branch_view(branch(0xa1), None),
+    ))
+    .unwrap();
+    let _draft_titles = block_on(alice.subscribe(
+        &titles_only,
+        ReadOpts::default().branch_view(branch(0xa2), None),
+    ))
+    .unwrap();
+    let _bob_tasks = follow_tasks(&bob);
+    pump(&core, &relay, &[&alice, &bob]);
+    write_rows(&core);
+    pump(&core, &relay, &[&alice, &bob]);
+    assert_eq!(*to_bob.borrow(), [format!("{:?}", [0x46u8; 16])]);
+    assert_eq!(relay.large_value_nodes_for_test().unwrap().0, 0);
+
+    let _alice_view = subscribe(&alice, view.clone());
+    pump(&core, &relay, &[&alice, &bob]);
+    assert!(
+        relay.take_closed_subscribers().is_empty(),
+        "no session closes for a missing chunk"
+    );
+    assert_eq!(titles(&alice, view), ["on draft"]);
 }
 
 /// Any other failure fanning out to one session ends that session alone:
-/// the session after it is still served in that tick, and the failed one
-/// is closed (its state for the tick may be half spent), to reconnect and
-/// resume.
+/// bob, after alice, is still served in that tick, and alice's session is
+/// closed (its state for the tick may be half spent), to reconnect and
+/// resume. The failure is injected: no public input makes fanning out
+/// fail deterministically.
 #[test]
 fn a_failure_fanning_out_to_one_session_ends_that_session_alone() {
     let server = open(0x11, AuthorSubject::SYSTEM);
     block_on(server.set_authority()).unwrap();
     server.track_closed_subscribers();
-    let first = open(0x12, user());
-    let second = open(0x13, user());
-    let failing = connect(&server, &first);
-    connect(&server, &second);
+    let alice = open(0x12, user());
+    let bob = open(0x13, user());
+    let alices = connect(&server, &alice);
+    connect(&server, &bob);
     let main = branch(0xb1);
     let on_main = ReadOpts::default().branch_view(main.clone(), None);
-    let _first_read = subscribe(&first, on_main.clone());
-    let _second_read = subscribe(&second, on_main.clone());
+    let _alice_read = subscribe(&alice, on_main.clone());
+    let _bob_read = subscribe(&bob, on_main.clone());
     for _ in 0..6 {
-        block_on(first.tick()).unwrap();
-        block_on(second.tick()).unwrap();
+        block_on(alice.tick()).unwrap();
+        block_on(bob.tick()).unwrap();
         block_on(server.tick()).unwrap();
     }
     assert!(server.take_closed_subscribers().is_empty());
 
     put(&server, &main, 0x46, "new", "small".to_owned());
-    jazz::db::fail_session_fanout_for_test(failing.slot());
+    jazz::db::fail_session_fanout_for_test(alices.slot());
     block_on(server.tick()).expect("one session's failure ends no tick");
-    block_on(second.tick()).unwrap();
-    assert_eq!(titles(&second, on_main), ["new"]);
+    block_on(bob.tick()).unwrap();
+    assert_eq!(titles(&bob, on_main), ["new"]);
     let closed = server.take_closed_subscribers();
     assert_eq!(closed.len(), 1, "{closed:?}");
-    assert_eq!(closed[0].0, failing);
+    assert_eq!(closed[0].0, alices);
     assert_eq!(server.open_subscribers(), 1);
 }

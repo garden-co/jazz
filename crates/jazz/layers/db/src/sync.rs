@@ -6636,26 +6636,67 @@ impl Store {
         policies: &Schema,
         mask: &fanout::ViewMask,
     ) -> Result<Vec<(String, RowUuid, Vec<u8>)>, Error> {
-        let mut heads: Vec<RowUuid> = self
-            .images_where(&mask.table, false, "_branch = ?1", &[&mask.head])
-            .await?
-            .into_iter()
-            .map(|image| RowUuid::from_bytes(image.id))
-            .collect();
-        // A relay's markers of head rows it may not read mask for its
-        // sessions too.
-        heads.extend(
-            self.withheld_ids(&mask.table, &mask.head)
-                .await?
-                .into_iter()
-                .map(RowUuid::from_bytes),
-        );
+        let heads = self.mask_heads(mask).await?;
         Ok(self
             .masked(policy, policies, mask, &heads)
             .await?
             .into_iter()
             .map(|row| (mask.table.clone(), row, mask.head.clone()))
             .collect())
+    }
+
+    /// [`Self::masking_rows`], and the head rows whose base row could not
+    /// be judged yet: its large values have not arrived here (they were
+    /// requested when it was read). Those are judged again once they have
+    /// (`Session::deferred_masks`), so one missing chunk holds back only
+    /// its own row.
+    async fn masking_rows_or_waiting(
+        &self,
+        policy: Option<AuthorSubject>,
+        policies: &Schema,
+        mask: &fanout::ViewMask,
+    ) -> Result<(Vec<(String, RowUuid, Vec<u8>)>, Vec<RowUuid>), Error> {
+        let heads = self.mask_heads(mask).await?;
+        let (masked, waiting) = match self.masked(policy, policies, mask, &heads).await {
+            Ok(masked) => (masked, Vec::new()),
+            Err(error) if crate::large::is_missing(&error) => {
+                // Row by row, to tell the rows that wait from the rest.
+                let (mut masked, mut waiting) = (Vec::new(), Vec::new());
+                for row in heads {
+                    match self.masked(policy, policies, mask, &[row]).await {
+                        Ok(found) => masked.extend(found),
+                        Err(error) if crate::large::is_missing(&error) => waiting.push(row),
+                        Err(error) => return Err(error),
+                    }
+                }
+                (masked, waiting)
+            }
+            Err(error) => return Err(error),
+        };
+        let masked = masked
+            .into_iter()
+            .map(|row| (mask.table.clone(), row, mask.head.clone()))
+            .collect();
+        Ok((masked, waiting))
+    }
+
+    /// The head rows of `mask`'s view: its head branch's rows, and a
+    /// relay's markers of head rows it may not read, which mask for its
+    /// sessions too.
+    async fn mask_heads(&self, mask: &fanout::ViewMask) -> Result<Vec<RowUuid>, Error> {
+        let mut heads: Vec<RowUuid> = self
+            .images_where(&mask.table, false, "_branch = ?1", &[&mask.head])
+            .await?
+            .into_iter()
+            .map(|image| RowUuid::from_bytes(image.id))
+            .collect();
+        heads.extend(
+            self.withheld_ids(&mask.table, &mask.head)
+                .await?
+                .into_iter()
+                .map(RowUuid::from_bytes),
+        );
+        Ok(heads)
     }
 
     /// Mark a row this replica may not read the current version of (see
@@ -15838,11 +15879,18 @@ impl Db {
                 }
                 // An opening ships every masking row as of now: the client's
                 // copy may predate a change of access (a resume included).
+                // A row whose base row's chunks have not arrived is judged
+                // again once they have, as a written row's is.
                 for (owner, mask) in &opening_masks {
-                    for (table, row, key) in inner
-                        .masking_rows(policy, &inner.session_policies(index), mask)
-                        .await?
-                    {
+                    let (masking, waiting) = inner
+                        .masking_rows_or_waiting(policy, &inner.session_policies(index), mask)
+                        .await?;
+                    inner.sessions.borrow_mut()[index].deferred_masks.extend(
+                        waiting
+                            .into_iter()
+                            .map(|row| (mask.table.clone(), row, mask.head.clone())),
+                    );
+                    for (table, row, key) in masking {
                         let can = inner.current_image(&table, row, &key).await?.is_some()
                             && readable(inner, &policies, &table, row, &key, policy).await?;
                         held_rows.keep(*owner, &table, row, &key, can);
@@ -16565,7 +16613,7 @@ impl Db {
             .await;
             if let Err(error) = fanned {
                 let subscriber = self.subscriber_at(index);
-                tracing::debug!(
+                tracing::warn!(
                     target: "jazz::sync",
                     slot = index,
                     %error,
