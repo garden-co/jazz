@@ -1347,7 +1347,7 @@ impl E2eeClient {
         self.ensure_open()?;
         let address = protocol_address(space)?;
         let mut keys = self.shared.keys.borrow_mut();
-        let pending = keys.rotation_pending.contains(&address)
+        let pending = keys.rotation_pending.contains_key(&address)
             || keys.needs_evaluation(&address)
             || !self.shared.member_removals.borrow().is_empty();
         if !pending
@@ -1463,7 +1463,7 @@ impl E2eeClient {
                 }]);
                 let mut keys = self.shared.keys.borrow_mut();
                 if !keys.rotation_refused.contains(space) {
-                    keys.rotation_pending.insert(space.clone());
+                    keys.mark_pending(space);
                 }
             }
         }
@@ -1477,7 +1477,7 @@ impl E2eeClient {
         let removal = !self.shared.member_removals.borrow().is_empty();
         let pending = {
             let mut keys = self.shared.keys.borrow_mut();
-            let pending = keys.rotation_pending.contains(space);
+            let pending = keys.rotation_pending.contains_key(space);
             if pending || removal {
                 keys.rotation_tried.insert((call, space.clone()));
             }

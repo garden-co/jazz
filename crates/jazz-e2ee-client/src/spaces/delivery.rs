@@ -780,7 +780,7 @@ impl E2eeClient {
             if self.deliver_pass(db, &address).await.is_err() {
                 let mut keys = self.shared.keys.borrow_mut();
                 if !keys.rotation_refused.contains(&address) {
-                    keys.rotation_pending.insert(address);
+                    keys.mark_pending(&address);
                 }
             }
         }
@@ -798,7 +798,7 @@ impl E2eeClient {
             .keys
             .borrow()
             .rotation_pending
-            .contains(&address))
+            .contains_key(&address))
     }
 
     /// Rotates `space` now (protocol §3.5): one successor and the first
@@ -839,6 +839,15 @@ impl E2eeClient {
         if !self.shared.keys.borrow().online {
             return Err(offline());
         }
+        // The mark this rotation serves: one set while it runs may be about
+        // the version it makes, and is kept.
+        let mark = self
+            .shared
+            .keys
+            .borrow()
+            .rotation_pending
+            .get(space)
+            .copied();
         let rotated = crate::account::serializable(db, ATTEMPTS, async |tx| {
             self.rotate_step(db, tx, space, kind, deadline).await
         })
@@ -881,11 +890,15 @@ impl E2eeClient {
         // Learn and keep the new version before returning. The mark is
         // cleared once the new version is held: until then a write
         // to the space waits for it instead of sealing under the version the
-        // removed member holds.
+        // removed member holds. Only the mark this rotation began with is
+        // cleared: one a pass set meanwhile (after a removal it read) may
+        // be about this rotation's version, so the next write rotates again.
         self.acquire_full(db, space).await?;
         {
             let mut keys = self.shared.keys.borrow_mut();
-            keys.rotation_pending.remove(space);
+            if keys.rotation_pending.get(space).copied() == mark {
+                keys.rotation_pending.remove(space);
+            }
             // The new version is sealed to the members' current account
             // epochs: nothing a removal superseded holds it. As above, only a
             // watched space keeps this answer.

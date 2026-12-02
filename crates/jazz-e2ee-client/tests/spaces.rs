@@ -8025,3 +8025,59 @@ fn an_older_rotation_with_no_rest_does_not_end_a_newer_one() {
         );
     }
 }
+
+/// Alice's rotation v1 commits, delivering v1 to Bob, but before it has
+/// acquired v1, Bob is removed and Alice's pass marks the space: Bob holds
+/// v1. v1, finishing after that pass, does not clear the mark, so Alice's
+/// next write rotates again and is sealed under a version Bob never gets.
+///
+/// ```text
+/// alice ──rotate v1, v1→bob──► authority   (v1 has not acquired v1)
+/// bob removed; alice pass: bob holds v1 ──► needs rotation
+/// v1 done: mark kept ──write──► rotate v2 ──► note under v2
+/// ```
+#[test]
+fn an_older_rotation_keeps_a_mark_set_while_it_ran() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let address = space_address(&alice, space);
+        let successors = || count(&server, "__e2ee_space_successors");
+
+        // v1 runs until the authority holds its successor, and is not
+        // polled again: it has not acquired v1.
+        let mut v1 = std::pin::pin!(alice.client.rotate(&alice.db, &address));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut turns = 0;
+        while successors() == 0 {
+            assert!(
+                v1.as_mut().poll(&mut cx).is_pending(),
+                "v1 finished before its commit reached the authority"
+            );
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            turns += 1;
+            assert!(turns < 2_000, "v1 never reached the authority");
+        }
+
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+
+        assert_eq!(drive(&server, &[&alice.db], v1).unwrap(), 1);
+        assert!(
+            alice.client.needs_rotation(&address).unwrap(),
+            "v1 cleared the mark set after Bob's removal"
+        );
+        write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(
+            successors(),
+            2,
+            "the write was sealed under v1, which Bob holds"
+        );
+    });
+}

@@ -504,8 +504,12 @@ pub(crate) struct KeyState {
     /// runs (protocol §3.2).
     pub(crate) creation_refused: BTreeSet<SpaceAddress>,
     /// Spaces the last pass found to need rotation (protocol §3.5): the
-    /// next encrypted write rotates them first.
-    pub(crate) rotation_pending: BTreeSet<SpaceAddress>,
+    /// next encrypted write rotates them first. Each with the number of its
+    /// mark (see [`KeyState::mark_pending`]), by which a rotation tells a
+    /// mark set while it ran from the one it serves.
+    pub(crate) rotation_pending: BTreeMap<SpaceAddress, u64>,
+    /// The number of the last needs-rotation mark set.
+    pub(crate) rotation_marks: u64,
     /// Spaces a pass of this runtime has evaluated the mark of since it
     /// opened and since this account's current epoch last changed. The mark
     /// lives only in memory: a removal another runtime made, on this device
@@ -548,10 +552,19 @@ impl KeyState {
             self.space_removals.insert(address.clone(), removals);
         }
         if marked {
-            self.rotation_pending.insert(address.clone());
+            self.mark_pending(address);
         } else {
             self.rotation_pending.remove(address);
         }
+    }
+
+    /// Marks `address` as needing rotation, under a mark of its own: a
+    /// rotation that began before it clears only the mark it began with,
+    /// as this one may be about the version that rotation made.
+    pub(crate) fn mark_pending(&mut self, address: &SpaceAddress) {
+        self.rotation_marks += 1;
+        self.rotation_pending
+            .insert(address.clone(), self.rotation_marks);
     }
 
     pub(crate) fn missing_key_code(&self, space: &SpaceAddress) -> UnreadableCode {
