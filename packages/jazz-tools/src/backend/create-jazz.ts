@@ -5,6 +5,7 @@ import type {
   JazzCoreOpenContext,
   CoreSocket,
   BackendAccess,
+  BackendLinkDemand,
 } from "./core-provider.js";
 
 import { hasSystemTables } from "../encryption/table-names.js";
@@ -1163,34 +1164,69 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     });
   };
 
+  /**
+   * What app work on the backend's own links to the core needs (see
+   * `JazzCore.linkDemand`): the open session's, and those of sessions a
+   * reload retired, until each has closed, so a retiring session's unsent
+   * writes still count. While a session opens, its link connects at once;
+   * one that fails to open leaves the others as they were.
+   */
+  let opening = 0;
+  const linked = new Map<JazzClient, () => void>();
+  const demandListeners = new Set<() => void>();
+  const linkDemand: BackendLinkDemand = {
+    needsServer: () =>
+      opening > 0 || [...linked.keys()].some((client) => backendNeedsServer(client)),
+    onServerDemand(listener) {
+      demandListeners.add(listener);
+      return () => {
+        demandListeners.delete(listener);
+      };
+    },
+  };
+  const linkClient = (client: JazzClient) => {
+    linked.set(
+      client,
+      onBackendServerDemand(client, () => {
+        for (const listener of [...demandListeners]) listener();
+      }),
+    );
+  };
+  const unlinkClient = (client: JazzClient) => {
+    linked.get(client)?.();
+    linked.delete(client);
+  };
+  core.linkDemand?.(linkDemand);
+
   /** Publish `next`'s bundle and open the backend's own session on it. */
   async function backendSession(
     next: CreateJazzOptions,
     published?: string,
   ): Promise<{ session: SessionCore<JazzClient>; client: JazzClient }> {
-    pin = published ?? (await publish(next));
-    // The link the new session opens connects at once.
-    core.linkDemand?.(undefined);
-    const session = await openJazzSession({
-      appId,
-      env: environment,
-      app: next.app,
-      permissions: compiledPermissionsOf(next),
-      serverUrl: core.serverUrl,
-      driver: { type: "memory" },
-      initial: { backendSecret: core.backendSecret },
-    });
+    // Publishing, and the link the new session opens, reach the core at once.
+    opening++;
+    let session: SessionCore<JazzClient>;
+    try {
+      pin = published ?? (await publish(next));
+      session = await openJazzSession({
+        appId,
+        env: environment,
+        app: next.app,
+        permissions: compiledPermissionsOf(next),
+        serverUrl: core.serverUrl,
+        driver: { type: "memory" },
+        initial: { backendSecret: core.backendSecret },
+      });
+    } finally {
+      opening--;
+    }
     const opened = session.getSnapshot();
     if (opened.status !== "ready" || !opened.client) {
       await session.close();
       throw opened.error ?? new Error(`Jazz backend session did not open (${opened.status})`);
     }
-    const client = opened.client;
-    core.linkDemand?.({
-      needsServer: () => backendNeedsServer(client),
-      onServerDemand: (listener) => onBackendServerDemand(client, listener),
-    });
-    return { session, client };
+    linkClient(opened.client);
+    return { session, client: opened.client };
   }
 
   let session: SessionCore<JazzClient>;
@@ -1227,7 +1263,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           pin = previousPin;
           throw error;
         }
-        retire(session);
+        retire(session, backend);
         ({ session, client: backend } = fresh);
       }
     }
@@ -1244,14 +1280,17 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
    * writes); a close of this Jazz closes those left.
    */
   const retiring = new Set<() => Promise<void>>();
-  function retire(old: SessionCore<JazzClient>): void {
+  function retire(old: SessionCore<JazzClient>, oldClient: JazzClient): void {
     let closed: Promise<void> | undefined;
     const closeOld = (): Promise<void> => {
       clearTimeout(timer);
       return (closed ??= old
         .close()
         .catch((error: unknown) => console.error("jazz: a retired session did not close", error))
-        .finally(() => retiring.delete(closeOld)));
+        .finally(() => {
+          unlinkClient(oldClient);
+          retiring.delete(closeOld);
+        }));
     };
     const timer = setTimeout(closeOld, RETIRED_SESSION_GRACE_MS);
     (timer as { unref?: () => void }).unref?.();
@@ -3595,6 +3634,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           })
           .finally(() => clearTimeout(timer));
         await session.close();
+        unlinkClient(backend);
         await core.close();
       })();
       return closing;

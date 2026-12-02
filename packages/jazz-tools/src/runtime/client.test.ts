@@ -1172,3 +1172,71 @@ it("rejects the removed edge read tier instead of silently choosing a local read
     'The "edge" tier was removed',
   );
 });
+
+describe("JazzClient server demand (needsServer / onServerDemand)", () => {
+  it("counts a remote read until it ends, once, and announces it as it starts", () => {
+    const client = JazzClient.connectWithRuntime(makeFakeRuntime() as any, makeContext());
+    const demanded = vi.fn();
+    client.onServerDemand(demanded);
+    expect(client.needsServer()).toBe(false);
+
+    const first = client.readingFromServer();
+    expect(demanded).toHaveBeenCalledOnce();
+    const second = client.readingFromServer();
+    expect(client.needsServer()).toBe(true);
+
+    first();
+    first(); // ending twice changes nothing
+    expect(client.needsServer()).toBe(true);
+    second();
+    expect(client.needsServer()).toBe(false);
+  });
+
+  it("counts a live subscription until it is released", () => {
+    const runtime = makeFakeRuntime();
+    runtime.createSubscription.mockReturnValue(7);
+    const client = JazzClient.connectWithRuntime(runtime as any, makeContext());
+    const demanded = vi.fn();
+    client.onServerDemand(demanded);
+
+    const id = client.subscribe('{"table":"todos"}', vi.fn());
+    expect(demanded).toHaveBeenCalled();
+    expect(client.needsServer()).toBe(true);
+
+    client.unsubscribe(id);
+    expect(client.needsServer()).toBe(false);
+  });
+
+  it("counts writes the runtime says the server hasn't decided yet", () => {
+    const runtime = makeFakeRuntime() as ReturnType<typeof makeFakeRuntime> & {
+      uploadStatus?: () => { pending: number };
+    };
+    let pending = 1;
+    runtime.uploadStatus = () => ({ pending });
+    const client = JazzClient.connectWithRuntime(runtime as any, makeContext());
+    expect(client.needsServer()).toBe(true);
+    pending = 0;
+    expect(client.needsServer()).toBe(false);
+  });
+
+  it("keeps announcing to other listeners when one throws, and stops after unsubscribe", () => {
+    const client = JazzClient.connectWithRuntime(makeFakeRuntime() as any, makeContext());
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failing = vi.fn(() => {
+      throw new Error("listener failed");
+    });
+    const other = vi.fn();
+    const stopFailing = client.onServerDemand(failing);
+    client.onServerDemand(other);
+
+    client.readingFromServer()();
+    expect(other).toHaveBeenCalledOnce();
+    expect(consoleError).toHaveBeenCalledOnce();
+
+    stopFailing();
+    client.readingFromServer()();
+    expect(failing).toHaveBeenCalledOnce();
+    expect(other).toHaveBeenCalledTimes(2);
+    consoleError.mockRestore();
+  });
+});

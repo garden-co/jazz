@@ -130,12 +130,12 @@ export interface JazzCore {
   readonly serverUrl: string;
   /**
    * For a core that runs, and is paid for, only while something wakes it
-   * (`vercel()`): `createJazz` says what app work on the backend's own link
-   * needs, each time it opens that link (`undefined` while it opens one,
-   * which connects at once). The link's reconnects then wait for such work
-   * instead of waking the core (#6372).
+   * (`vercel()`): `createJazz` hands it, once, what app work on the
+   * backend's own links needs (its open session's, those a reload retired,
+   * and any session still opening). The links' reconnects then wait for such
+   * work instead of waking the core (#6372).
    */
-  linkDemand?(demand: BackendLinkDemand | undefined): void;
+  linkDemand?(demand: BackendLinkDemand): void;
   /** Local routing for this URL. Omit for a directly reachable network core. */
   readonly clientTransport?: InProcessTransport;
   /**
