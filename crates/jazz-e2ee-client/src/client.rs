@@ -918,6 +918,23 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().leave_rotation_batches = count;
     }
 
+    /// Makes the rest of a rotation wait after each batch's transaction
+    /// ends, before it applies the batch's outcome to the rest, until
+    /// called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_rotation_batches_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_rotation_batches = hold;
+    }
+
+    /// Whether a batch of a rotation's rest is waiting (see
+    /// [`E2eeClient::hold_rotation_batches_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_batch_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().rotation_batch_held
+    }
+
     /// The rest of this device's last rotation of `space`, if any is
     /// pending: its failed attempts in a row, and how long until its next
     /// attempt may run (`None`: no wait).

@@ -983,6 +983,17 @@ impl E2eeClient {
             } else {
                 Err(offline())
             };
+            #[cfg(any(test, feature = "testing"))]
+            std::future::poll_fn(|_| {
+                let mut watch = self.shared.member_watch.borrow_mut();
+                watch.rotation_batch_held = watch.hold_rotation_batches;
+                if watch.rotation_batch_held {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
             drop(claim);
             let mut watch = self.shared.member_watch.borrow_mut();
             let Some(pending) = watch.pending_deliveries.get_mut(space) else {

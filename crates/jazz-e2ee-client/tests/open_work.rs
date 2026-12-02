@@ -3729,3 +3729,111 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
         session.close();
     });
 }
+
+/// Contract: when a batch of an older rotation's rest fails after a newer
+/// rotation replaced that rest, the newer rest is still served with
+/// nothing else waking the runtime. The failure is the older rotation's,
+/// so the newer rest counts no failure and waits for no retry; a host that
+/// ticks only when the runtime asks still sees it served.
+///
+/// ```text
+/// alice ──rotate v1──► authority                  rest: [bob] (v1)
+/// turn: v1 batch ✗ (held before its outcome)
+/// app ──keysRotate v2──► authority                rest: [bob] (v2)
+/// turn ends ──► wake ──► v2 batch: bob
+/// ```
+#[test]
+fn a_newer_rest_is_served_after_an_older_batch_fails_against_it() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let who = account(0xb0);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let (db, _link) = session(&client, &server, who, &settings, 0x20, None);
+        drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+        let bob = account_id(who);
+        let session = alice.open(&server);
+        let space = session.space_of(&server, &[alice.id(), bob.clone()]);
+        session.settle(&server);
+        let address = session.address(space);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+
+        // v1 leaves Bob for its rest; the runtime's turn takes it, and its
+        // batch fails and waits before its outcome is applied.
+        session.client.limit_rotation_first_batch_for_test(0);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            0
+        );
+        session.client.fail_rotation_batches_for_test(1);
+        session.client.hold_rotation_batches_for_test(true);
+        let mut turns = 0;
+        while !session.client.rotation_batch_held_for_test() {
+            session.runtime.drive();
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            turns += 1;
+            assert!(turns < 2_000, "v1's batch never ran");
+        }
+
+        // v2, the app's call, replaces the rest; then v1's batch goes on.
+        let before = deliveries_to(&server, space, &bob);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            session.client.rotation_rest_for_test(&address).unwrap(),
+            [bob.clone()]
+        );
+        session.client.hold_rotation_batches_for_test(false);
+        wakes.set(0);
+        due.set(None);
+        session.runtime.drive();
+
+        // A host that ticks only when asked.
+        let mut ticks = 0;
+        while !session
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+        {
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "the rest was not served");
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            block_on(session.db.tick()).unwrap();
+            session.runtime.drive();
+        }
+        assert_eq!(deliveries_to(&server, space, &bob), before + 1);
+        session.close();
+    });
+}

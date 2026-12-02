@@ -886,6 +886,12 @@ pub(crate) struct MemberWatch {
     /// their read, that this device can no longer serve it.
     #[cfg(any(test, feature = "testing"))]
     pub leave_rotation_batches: u32,
+    /// Tests: batches of a rotation's rest wait after their transaction.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_rotation_batches: bool,
+    /// Tests: a batch of a rotation's rest is waiting.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_batch_held: bool,
     /// Tests: the full acquisitions and passes run, in order, each with
     /// its space.
     #[cfg(any(test, feature = "testing"))]
