@@ -28,15 +28,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    CellOrigin, Db, DbConfig, DbIdentity, Error, InsertOptions, Outcome, ReadOpts, ReadTier,
-    Reason, SyncMessage, Transport, TransportError, UpdateOptions, WireError, WireOp, WireTarget,
-    WireWrite, WriteIdentity, block_on,
+    Acting, CellOrigin, Db, DbConfig, DbIdentity, Error, InsertOptions, Outcome, ReadOpts,
+    ReadTier, Reason, SyncMessage, Transport, TransportError, UpdateOptions, WireError, WireKind,
+    WireOp, WireTarget, WireWrite, WriteIdentity, block_on,
     shard::{CommitRef, Held, HeldRow},
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
+use jazz::time::TxTime;
 use jazz::tools::deployment::artifact::system_tables::{
     MERGE_RESOLUTIONS, merge_resolutions_table,
 };
@@ -44,6 +45,7 @@ use jazz::tools::{
     ColumnDescriptor, ColumnMergeStrategy, ColumnType, PolicyExpr, RowDescriptor, Schema,
     TableName, TablePolicies, TableSchema,
 };
+use jazz::tx::TxId;
 
 use crate::common::{compile_schema, session_eq};
 
@@ -929,14 +931,17 @@ fn the_authority_decides_uploaded_resolutions() {
     assert_eq!(net.rows("resolution").len(), 1);
 }
 
-/// A resolution is its commit's only write (R20): a client that batches
-/// two resolutions, or bundles one with an update of the doc, has the
-/// commit refused `malformed`, whichever comes first, and nothing of it
-/// lands. Alone, the same resolution is accepted.
+/// A resolution is its commit's only write (R20). A commit that batches
+/// two resolutions, or bundles one with an update of the doc, whichever
+/// comes first, is refused `malformed`, and nothing of it lands: by the
+/// authority, when such a commit arrives on the wire anyway (an old or
+/// misbehaving client), and by alice's replica, which never uploads one.
+/// Alone, the same resolution is accepted.
 ///
 /// ```text
 ///   alice ──[resolution(A), resolution(B)]──► core ──✗ malformed
 ///   alice ──[update doc, resolution(A)]─────► core ──✗ malformed
+///   alice's replica: [update doc, resolution(A)] ──✗ malformed (no upload)
 ///   alice ──[resolution(A)]─────────────────► core ──✓
 /// ```
 #[test]
@@ -944,55 +949,98 @@ fn a_resolution_is_its_commits_only_write() {
     let net = Net::new();
     let first = net.concurrent_edits("alpha one omega", "alpha omega two");
     let second = net.concurrent_edits("alpha three omega", "alpha omega four");
-    let alice = &net.clients[0];
-    let update = || {
-        (
-            "docs",
-            BTreeMap::from([("title".to_owned(), Value::String("bundled".to_owned()))]),
-        )
+    let title = || BTreeMap::from([("title".to_owned(), Value::String("bundled".to_owned()))]);
+    // A write of a commit: a resolution, or `Err` for the doc update.
+    type Write = Result<BTreeMap<String, Value>, ()>;
+    let bundles = || -> Vec<Vec<Write>> {
+        vec![
+            vec![Ok(resolution(&first, "a")), Ok(resolution(&second, "b"))],
+            vec![Ok(resolution(&first, "a")), Ok(resolution(&first, "a"))],
+            vec![Err(()), Ok(resolution(&first, "a"))],
+            vec![Ok(resolution(&first, "a")), Err(())],
+        ]
     };
-    let commit = |writes: Vec<Result<BTreeMap<String, Value>, ()>>| {
-        let before = fates(&net.received[0]).len();
-        let tx = block_on(alice.mergeable_tx()).unwrap();
-        for write in writes {
-            match write {
-                Ok(cells) => {
-                    block_on(tx.insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()))
-                        .unwrap();
-                }
-                Err(()) => {
-                    let (table, cells) = update();
-                    block_on(tx.update(table, row(), cells, UpdateOptions::default())).unwrap();
+
+    // On the wire, as alice's session: each bundle one commit.
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Log::default();
+    net.core
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: Rc::new(RefCell::new(VecDeque::new())),
+                inbound: up.clone(),
+                log: down.clone(),
+            }),
+            author(ALICE),
+        )
+        .unwrap();
+    let stored = |table: &str, cells: BTreeMap<String, Value>| -> BTreeMap<String, Value> {
+        cells
+            .into_iter()
+            .map(|(name, value)| (crate::common::stored(&net.core, table, &name), value))
+            .collect()
+    };
+    for (tx, bundle) in bundles().into_iter().enumerate() {
+        let ops = bundle
+            .into_iter()
+            .enumerate()
+            .map(|(i, write)| {
+                WireOp::from(match write {
+                    Ok(cells) => WireWrite::Insert {
+                        table: MERGE_RESOLUTIONS.to_owned(),
+                        row: [0x90 + tx as u8 * 4 + i as u8; 16],
+                        cells: stored(MERGE_RESOLUTIONS, cells),
+                        target: WireTarget::Root,
+                        at: None,
+                    },
+                    Err(()) => WireWrite::Update {
+                        table: "docs".to_owned(),
+                        row: *row().0.as_bytes(),
+                        cells: stored("docs", title()),
+                        target: WireTarget::Root,
+                        at: None,
+                    },
+                })
+            })
+            .collect();
+        up.borrow_mut().push_back(SyncMessage::Commit {
+            clock: 0,
+            id: TxId::new(TxTime(tx as u64 + 1), NodeUuid::from_bytes([0x5f; 16])),
+            kind: WireKind::Mergeable,
+            ops,
+            acting: Acting::Own,
+        });
+    }
+    block_on(net.core.tick()).unwrap();
+    assert_eq!(
+        fates(&down),
+        vec![Err(Some("malformed".to_owned())); 4],
+        "the authority refuses every bundle"
+    );
+
+    // Alice's replica refuses each before it is staged whole.
+    for writes in bundles() {
+        let tx = block_on(net.clients[0].mergeable_tx()).unwrap();
+        let staged = (|| -> Result<(), Error> {
+            for write in writes.clone() {
+                match write {
+                    Ok(cells) => {
+                        block_on(tx.insert(MERGE_RESOLUTIONS, cells, InsertOptions::default()))?;
+                    }
+                    Err(()) => {
+                        block_on(tx.update("docs", row(), title(), UpdateOptions::default()))?;
+                    }
                 }
             }
-        }
-        block_on(tx.commit()).unwrap();
-        net.sync(&[0, 1, 2]);
-        fates(&net.received[0])[before..].to_vec()
-    };
-    let malformed = vec![Err(Some("malformed".to_owned()))];
-    assert_eq!(
-        commit(vec![
-            Ok(resolution(&first, "a")),
-            Ok(resolution(&second, "b"))
-        ]),
-        malformed
-    );
-    assert_eq!(
-        commit(vec![
-            Ok(resolution(&first, "a")),
-            Ok(resolution(&first, "a"))
-        ]),
-        malformed
-    );
-    assert_eq!(
-        commit(vec![Err(()), Ok(resolution(&first, "a"))]),
-        malformed
-    );
-    assert_eq!(
-        commit(vec![Ok(resolution(&first, "a")), Err(())]),
-        malformed
-    );
+            block_on(tx.commit()).map(|_| ())
+        })();
+        assert_eq!(
+            reason(staged),
+            Some(Reason::Malformed),
+            "replica: {writes:?}"
+        );
+    }
+    net.sync(&[0, 1, 2]);
     assert!(net.rows("resolution").is_empty(), "nothing of them landed");
     let docs = net.core.prepare_query(&Query::from("docs")).unwrap();
     assert_eq!(
@@ -1000,7 +1048,16 @@ fn a_resolution_is_its_commits_only_write() {
         Some(Value::String("t".to_owned())),
         "nor did the bundled update"
     );
-    assert_eq!(commit(vec![Ok(resolution(&first, "a"))]), vec![Ok(())]);
+
+    let before = fates(&net.received[0]).len();
+    block_on(net.clients[0].insert(
+        MERGE_RESOLUTIONS,
+        resolution(&first, "a"),
+        InsertOptions::default(),
+    ))
+    .unwrap();
+    net.sync(&[0, 1, 2]);
+    assert_eq!(fates(&net.received[0])[before..], [Ok(())]);
     assert_eq!(net.rows("resolution").len(), 1);
 }
 

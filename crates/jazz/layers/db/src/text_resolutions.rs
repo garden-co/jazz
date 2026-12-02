@@ -138,6 +138,19 @@ fn merge_cell<'a>(
 }
 
 impl Store {
+    /// A resolution in the unit being applied: it must be the unit's only
+    /// write so far, and [`Self::resolution_alone`] sees that it stays so.
+    fn note_resolution(&self) -> Result<(), Error> {
+        if self.deferred.borrow().is_some() {
+            let (writes, resolution) = self.unit_shape.get();
+            if writes > 1 || resolution {
+                return Err(not_alone());
+            }
+            self.unit_shape.set((writes, true));
+        }
+        Ok(())
+    }
+
     /// At the end of a unit: a resolution it holds is its only write.
     pub(super) fn resolution_alone(&self) -> Result<(), Error> {
         let (writes, resolution) = self.unit_shape.replace((0, false));
@@ -182,8 +195,11 @@ impl Store {
             return Err(core_alone(role));
         }
         // Only the authority decides a resolution (E2EE §5.7, "Relays and
-        // shards"): a replica stages it like any write.
+        // shards"): a replica stages it like any write. That it is its
+        // commit's only write is the commit's shape, though, which the
+        // replica knows as well: it refuses a bundle at once.
         if self.client().is_some() {
+            self.note_resolution()?;
             return Ok(MergeInsert::Staged);
         }
         // Mark and copy rows are Core's alone, and resolutions a session's:
@@ -224,13 +240,7 @@ impl Store {
         // 2. A resolution is its commit's only write: no batch, no other
         // write. So a refusal of it is about exactly this mark, and a write
         // bundled with it cannot sway its checks.
-        if self.deferred.borrow().is_some() {
-            let (writes, resolution) = self.unit_shape.get();
-            if writes > 1 || resolution {
-                return Err(not_alone());
-            }
-            self.unit_shape.set((writes, true));
-        }
+        self.note_resolution()?;
         // 3.–5. The mark, its resolution and its inputs.
         let Some(inputs) = self.mark_inputs(&key).await? else {
             return Err(refused(
@@ -371,6 +381,11 @@ impl Store {
         stamp: Option<&Stamp>,
         policy: impl FnOnce(&mut Ctx<'_>) -> Result<String, Error>,
     ) -> Result<bool, Error> {
+        // The image as committed before the unit, never the unit's own
+        // writes. No test can tell the two apart: a resolution is its
+        // commit's only write (check 2), so a unit that wrote anything else
+        // is refused whatever this sees. The cut keeps check 1 from ever
+        // depending on that order.
         let cut = Cut {
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),

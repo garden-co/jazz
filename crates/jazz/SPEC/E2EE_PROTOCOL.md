@@ -861,7 +861,9 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
      cannot probe for another identity's commits (SPEC 4 `INV-HIST-20`);
   2. the resolution is its commit's only write: no other resolution and no
      other write of any table (`malformed`). So a refusal concerns exactly
-     this mark, and a write bundled with it cannot sway check 1;
+     this mark, and a write bundled with it cannot sway check 1. This is
+     the commit's shape alone, so a replica refuses such a commit when it
+     is staged, before it uploads;
   3. the mark row `(tableId, branch, rowId, columnId, at)` exists
      (`no-such-pending`);
   4. no resolution of it exists yet (`already-resolved`);
