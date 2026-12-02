@@ -962,7 +962,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether reads asked the upstream for merge inputs or annotated rows
     /// that no answer has arrived for yet (E2EE §4.6: a read that waits
     /// waits for them, within its own bound).
