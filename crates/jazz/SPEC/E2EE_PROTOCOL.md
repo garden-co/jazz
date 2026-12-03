@@ -840,6 +840,16 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
   the session already holds, and without it the replica could take the
   value as sent as the effective one (`INV-E2EE-MERGE-7`). Resolutions,
   other marks and every merge row asked for on its own stay under R19.
+  A head cell's inherited origin (§5.7, "Inherited cells") is read
+  through the head: the origin's mark and resolution, on the base
+  branch's key, are also readable by a session that may read a copy of
+  the target row on another branch key whose cell inherits that mark, or
+  that reads the base row itself through a branch view where no head row
+  masks it (SPEC 11, the read policy over the effective view). They ship
+  with that image, a resolution that arrives later reaches the session's
+  live reads of the row, and `FetchMergeInputs` returns them. They leave
+  with the row. The base's versions, the mark's inputs, stay under the
+  base row's read policy.
 - R20. **Insert.** A mark row only by Core, in the commit scope of the write
   it belongs to (§5.7, "Core at accept time"). A resolution row only under
   `INV-E2EE-MERGE-4`, checked by the authority in this order, refusing with
@@ -3257,13 +3267,20 @@ it received, and ships a cell it has none for as `Unknown` (SPEC 8 §8.13),
 which a reader treats as a missing input (`merge-pending`) until the row
 arrives annotated.
 
-Known limit (plan step 9): an inherited cell's origin is on the base
-branch, and R19 checks the base row on the base branch's key. A reader who
-may read the head row through a branch view but not the base row itself
-receives the origin without its mark or inputs, so the cell stays
-`merge-pending` where a plaintext app shows the merge. Step 9 makes R19 for
-a head cell's inherited origin check the head row through the view (SPEC
-11, the read policy over the effective branch view).
+**A reader of the head who may not read the base.** An inherited cell's
+origin is on the base branch. Its mark and resolution are read through
+the head (R19), but its inputs are versions of the base row, which stay
+under the base row's read policy: deriving the merge would need base
+history the reader may not see, and encryption adds no read access. So a
+reader who may read the head copy but not the base row reads the base's
+resolution; until one exists the cell is `merge-pending`, as with
+`key-pending`, and a strict read fails with `merge-pending`. The same
+holds for a head mark whose inputs name base versions (a first copy built
+on the base): such a reader reads its resolution. The mark rows it receives do
+name base versions (their refs and seqs), so such a reader learns that
+the base row has versions at those seqs and that a merge happened there,
+never their contents: the shape of the base row's history behind the
+cell it reads, which a plaintext reader of the head does not learn.
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
 order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and

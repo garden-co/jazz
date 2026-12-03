@@ -30,7 +30,9 @@
 //! **Devices.** Three, all holding the key: 0 and 1 link to the authority,
 //! 2 through a relay (a keyless replica that may lose its annotations, and
 //! restart: `Unknown` origins). Restricted seeds put 0 in team red, 1 in
-//! team blue, 2 in no team (branched: it reads the draft branch only).
+//! team blue (red too when branched, so main sees concurrent edits a draft
+//! copy can inherit), 2 in no team (branched: it reads the draft branch
+//! only).
 //!
 //! **Steps.** Writes of one or two columns built on what the device shows,
 //! null writes, two writes of a cell in one commit (a chain), text edits
@@ -44,13 +46,12 @@
 //! Captures (frozen views) run only on seeds without the read policy: a
 //! device that may read few rows does not learn that it synced past a cut.
 //!
-//! Deletes through branch views are left out of branched seeds until plan
-//! step 9 (`tests/e2ee_text_merge_step9.rs`, ignored).
-//!
-//! **Known difference (E2EE §5.7, step 9).** A draft-only reader of a
-//! copied row whose cell's inputs sit on main, which it may not read, stays
-//! `merge-pending`: accepted for that reader through a draft view, at the
-//! end too. Every value it does show must still be the twin's.
+//! **Draft-only readers (E2EE §5.7, "Inherited cells").** A reader of the
+//! draft who may not read main reads a draft copy's inherited cell through
+//! main's resolution: it may not read main's versions, the mark's inputs,
+//! so until main's mark is resolved the row is `merge-pending` for it, at
+//! the end too. Once the mark is resolved it must read the twin's value,
+//! and every value it shows must be the twin's.
 //!
 //! **Resolutions.** A second random stream, so every seed's schedule is
 //! unchanged, picks which devices ever resolve (some never do) and, between
@@ -285,6 +286,9 @@ fn claims(config: Config, device: usize) -> BTreeMap<String, Value> {
     let (team, branch) = match (config.restricted, device) {
         (false, _) => ("red", None),
         (true, 0 | WATCHER) => ("red", None),
+        // Branched, device 1 shares device 0's team: main then sees
+        // concurrent edits a draft copy can inherit (`maybe_copy`).
+        (true, 1) if config.branched => ("red", None),
         (true, 1) => ("blue", None),
         (true, _) => ("none", config.branched.then_some(DRAFT)),
     };
@@ -1173,20 +1177,68 @@ impl World {
             .collect()
     }
 
-    /// The docs the draft branch holds a version of, on the authority.
-    fn draft_rows(&self) -> BTreeSet<RowUuid> {
+    /// The docs on main the draft holds no copy of, on the authority.
+    fn uncopied_rows(&self) -> BTreeSet<RowUuid> {
+        let on = |key: [u8; 16]| -> BTreeSet<RowUuid> {
+            let opts = ReadOpts::for_read_tier(ReadTier::LocalOnly).branch_view(branch(key), None);
+            block_on(self.server.all(
+                &self.server.prepare_query(&Query::from("docs")).unwrap(),
+                opts,
+            ))
+            .unwrap()
+            .iter()
+            .map(|doc| doc.row_uuid())
+            .collect()
+        };
+        let copied = on(DRAFT);
+        on(MAIN)
+            .into_iter()
+            .filter(|row| !copied.contains(row))
+            .collect()
+    }
+
+    /// The draft's copies whose encrypted text cell inherits a mark on main
+    /// that has no resolution yet, on the authority: a reader of the draft
+    /// who may not read main cannot derive it (the inputs are main's
+    /// versions), and reads it `merge-pending` until the mark is resolved
+    /// (E2EE §5.7, "Inherited cells").
+    fn base_pending_rows(&self) -> BTreeSet<RowUuid> {
+        self.inherited_rows(false)
+    }
+
+    /// The draft's copies whose encrypted text cell inherits a mark on
+    /// main: pending ones (`resolved` false) or resolved ones.
+    fn inherited_rows(&self, resolved: bool) -> BTreeSet<RowUuid> {
         if !self.config.branched {
             return BTreeSet::new();
         }
+        let draft = jazz::db::branch_key_for_test(&branch(DRAFT));
         let opts = ReadOpts::for_read_tier(ReadTier::LocalOnly).branch_view(branch(DRAFT), None);
-        block_on(self.server.all(
+        let docs = block_on(self.server.all(
             &self.server.prepare_query(&Query::from("docs")).unwrap(),
             opts,
         ))
-        .unwrap()
-        .iter()
-        .map(|row| row.row_uuid())
-        .collect()
+        .unwrap();
+        docs.iter()
+            .filter(|doc| {
+                ENCRYPTED.iter().any(|column| {
+                    match block_on(self.server.cell_origin_for_test(
+                        "docs",
+                        doc.row_uuid(),
+                        &draft,
+                        column,
+                        doc.seq().seq,
+                    ))
+                    .unwrap()
+                    {
+                        jazz::db::CellOrigin::Pending(from, _) => !resolved && from != draft,
+                        jazz::db::CellOrigin::Resolved(from, _) => resolved && from != draft,
+                        _ => false,
+                    }
+                })
+            })
+            .map(|doc| doc.row_uuid())
+            .collect()
     }
 
     /// What device `i` shows of every doc through every view, locally;
@@ -1461,8 +1513,6 @@ struct Run {
     decisions_seen: usize,
     log: Vec<Step>,
     pending_seen: usize,
-    /// Whether branched seeds delete through views (off until step 9).
-    branched_deletes: bool,
     /// Steps drawn so far (skipped ones included): what a replay needs.
     drawn: usize,
     /// The devices that ever resolve (plan step 8): the others never do.
@@ -1503,7 +1553,6 @@ impl Run {
             decisions_seen: 0,
             log: Vec::new(),
             pending_seen: 0,
-            branched_deletes: false,
             drawn: 0,
             // From their own stream: the seed's app and schedule stay as
             // they were. Sometimes nobody resolves at all.
@@ -1524,6 +1573,64 @@ impl Run {
 
     /// Between steps, from `rng` (its own stream): sometimes a resolver
     /// moves its clock on and runs a resolve pass.
+    /// On a seed with a draft-only reader: now and then, devices 0 and 1
+    /// (which read main) edit a doc's body on main concurrently, so main's
+    /// cell gets a mark, and device 0 then copies the doc into the draft by
+    /// writing its title alone through the draft view: a draft copy whose
+    /// body inherits main's mark, pending until someone resolves it (E2EE
+    /// §5.7, "A reader of the head who may not read the base"). A stream
+    /// of its own, so every seed's schedule is unchanged.
+    fn maybe_copy(&mut self, rng: &mut Lcg) {
+        if !(self.config.restricted && self.config.branched) || !rng.chance(1, 4) {
+            return;
+        }
+        let uncopied = self.encrypted.uncopied_rows();
+        let shown: Vec<_> = [0, 1]
+            .into_iter()
+            .map(|device| self.plain.read_view(device, View::Main))
+            .collect();
+        let (Some(Some(zero)), Some(Some(one))) = (shown.first(), shown.get(1)) else {
+            return;
+        };
+        let rows: Vec<RowUuid> = self
+            .rows
+            .iter()
+            .filter(|row| uncopied.contains(row))
+            .filter(|row| {
+                matches!((zero.get(row), one.get(row)), (Some(Ok(a)), Some(Ok(b)))
+                    if a["body"].is_some() && a == b)
+            })
+            .copied()
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let row = rows[rng.usize(rows.len())];
+        let Some(Ok(doc)) = zero.get(&row) else {
+            return;
+        };
+        let body = doc["body"].clone().unwrap_or_default();
+        let strategy = self.config.strategy;
+        let (left, right) = (mutate(rng, &body, strategy), mutate(rng, &body, strategy));
+        for (device, text) in [(0, left), (1, right)] {
+            self.apply(Step::Write {
+                device,
+                view: View::Main,
+                row,
+                cells: vec![("body", Some(text))],
+            });
+        }
+        for online in [vec![0], vec![1], vec![0, 1]] {
+            self.apply(Step::Sync { online, rounds: 12 });
+        }
+        self.apply(Step::Write {
+            device: 0,
+            view: View::Draft,
+            row,
+            cells: vec![("title", Some(format!("copy {}", rng.choose(WORDS))))],
+        });
+    }
+
     fn maybe_resolve(&mut self, rng: &mut Lcg) {
         if !rng.chance(1, 3) {
             return;
@@ -1898,21 +2005,23 @@ impl Run {
     }
 
     /// Whether `device` through `view` may leave `row` out `merge-pending`
-    /// for good: E2EE §5.7's known limit, a draft-only reader of a row
-    /// copied into the draft (whose cell's inputs sit on main, which it may
-    /// not read). An uncopied inherited row must settle equal.
+    /// though settled (E2EE §5.7, "Inherited cells"): a draft-only reader
+    /// of a draft copy whose cell inherits a mark on main with no
+    /// resolution yet. It may not read main's versions, the mark's
+    /// inputs, so it reads the cell once main's mark is resolved, and
+    /// must read the plaintext app's value from then on.
     fn known_pending(
         &self,
         device: usize,
         view: View,
         row: &RowUuid,
-        copied: &BTreeSet<RowUuid>,
+        base_pending: &BTreeSet<RowUuid>,
     ) -> bool {
-        self.limited_view(device, view) && copied.contains(row)
+        self.limited_view(device, view) && base_pending.contains(row)
     }
 
-    /// Whether `device` reads `view` as the draft-only reader of the known
-    /// limit.
+    /// Whether `device` reads `view` as the draft-only reader: through a
+    /// draft view, without access to main.
     fn limited_view(&self, device: usize, view: View) -> bool {
         draft_only(self.config, device) && matches!(view, View::Draft | View::Frozen)
     }
@@ -1938,9 +2047,10 @@ impl Run {
     /// the plaintext app reads.
     fn check(&mut self, settled: bool) {
         self.note_merges();
-        // The rows the draft holds a version of (copied into it), as the
-        // plaintext authority stores them.
-        let copied = self.plain.draft_rows();
+        // The draft's copies a draft-only reader cannot derive yet: their
+        // cell inherits an unresolved mark on main.
+        let copied = self.encrypted.base_pending_rows();
+        let inherited_resolved = self.encrypted.inherited_rows(true);
         for device in 0..DEVICES {
             // A read waiting for chunks (a large value) gets a round of
             // sync, in both twins alike, until both read.
@@ -2032,7 +2142,11 @@ impl Run {
                         }
                     }
                     match encrypted.get(row) {
-                        Some(Ok(e)) if e == doc => {}
+                        Some(Ok(e)) if e == doc => {
+                            if self.limited_view(device, *view) && inherited_resolved.contains(row) {
+                                THROUGH_HEAD.with(|n| n.set(n.get() + 1));
+                            }
+                        }
                         Some(Err("merge-pending")) if !settled => self.pending_seen += 1,
                         Some(Err("merge-pending")) if self.known_pending(device, *view, row, &copied) => {}
                         other => self.fail(format!(
@@ -2094,7 +2208,7 @@ impl Run {
                 if settled {
                     let mut live = live;
                     if self.limited_view(device, view) {
-                        // Copied rows it leaves out for good are not
+                        // Copies whose main mark is unresolved are not
                         // compared; every other row must be equal.
                         live.retain(|row, _| twin.contains_key(row));
                         let twin: BTreeMap<_, _> = twin
@@ -2271,11 +2385,7 @@ impl Run {
                     row,
                     team: rng.choose(&TEAMS),
                 },
-                // Deletes through branch views: step 9 (see
-                // `tests/e2ee_text_merge_step9.rs`).
-                5 if !self.config.branched || self.branched_deletes => {
-                    Step::Delete { device, view, row }
-                }
+                5 => Step::Delete { device, view, row },
                 7 => Step::RelayForgets,
                 _ => {
                     let online: Vec<usize> = (0..DEVICES).filter(|_| rng.chance(1, 2)).collect();
@@ -2301,16 +2411,13 @@ fn env(name: &str, default: u64) -> u64 {
 }
 
 fn run_seed(seed: u64, steps: usize) -> (usize, usize) {
-    run_seed_with(seed, steps, false)
-}
-
-pub(crate) fn run_seed_with(seed: u64, steps: usize, branched_deletes: bool) -> (usize, usize) {
     let mut run = Run::new(seed);
-    run.branched_deletes = branched_deletes;
     let mut rng = Lcg::new(seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut resolving = Lcg::new(seed ^ 0x0123_4567_89ab_cdef);
+    let mut copying = Lcg::new(seed ^ 0x5bd1_e995_c0ff_ee00);
     for n in 0..steps {
         run.step(&mut rng, n);
+        run.maybe_copy(&mut copying);
         run.maybe_resolve(&mut resolving);
         run.check(false);
     }
@@ -2351,6 +2458,10 @@ thread_local! {
     static LAG_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The read-only watcher's refused attempts (`authorization-denied`).
     static WATCHER_REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Reads by the draft-only reader of a draft copy whose cell inherits a
+    /// resolved mark on main, equal to the twin's (main's resolution read
+    /// through the head).
+    static THROUGH_HEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -2586,10 +2697,12 @@ fn encrypted_text_merges_read_as_the_plaintext_app_reads() {
     eprintln!(
         "merge rows: {marks}, reads that waited on inputs: {pending}, resolutions checked: {}, \
          extra rounds for devices behind their own resolutions: {}, \
-         the read-only watcher's refused attempts: {}",
+         the read-only watcher's refused attempts: {}, \
+         draft-only reads of main's resolution through the head: {}",
         RESOLVED.with(std::cell::Cell::get),
         LAG_ROUNDS.with(std::cell::Cell::get),
-        WATCHER_REFUSED.with(std::cell::Cell::get)
+        WATCHER_REFUSED.with(std::cell::Cell::get),
+        THROUGH_HEAD.with(std::cell::Cell::get)
     );
 }
 
@@ -2599,5 +2712,33 @@ fn encrypted_text_merges_read_as_the_plaintext_app_reads() {
 /// names), or the draft shows the marked write's value as sent.
 #[test]
 fn a_pending_main_write_leaves_the_draft_copy_derived() {
-    run_seed_with(69, 40, false);
+    run_seed(69, 40);
+}
+
+/// Seed 15 (60 steps), a branched seed with a draft-only reader (E2EE §5.7,
+/// "A reader of the head who may not read the base"): draft copies whose
+/// body inherits main's marks. The draft-only device reads each such cell
+/// as the plaintext app does once main's mark is resolved (main's
+/// resolution, read through the head), and leaves the row out
+/// `merge-pending` only until then. The run must reach that case.
+#[test]
+fn a_draft_only_reader_reads_main_s_resolutions_through_the_head() {
+    let before = THROUGH_HEAD.with(std::cell::Cell::get);
+    run_seed(15, 60);
+    let reads = THROUGH_HEAD.with(std::cell::Cell::get) - before;
+    assert!(
+        reads > 0,
+        "seed 15 no longer reads a main resolution through the head"
+    );
+}
+
+/// Seed 11 (60 steps): a row deleted through a live draft view while
+/// main's text cell has a pending mark (a head tombstone over the
+/// inherited row), then another column of it written through the view.
+/// The draft must show main's merged text, as the plaintext app does,
+/// never the marked write's value as sent: the tombstone's copy row keeps
+/// the cell's origin on main.
+#[test]
+fn a_delete_through_a_live_view_keeps_the_base_merge() {
+    run_seed(11, 60);
 }
