@@ -6743,6 +6743,12 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A strict read that cannot establish an encrypted text cell's effective
   // value yet, never a write's fate.
   "merge-pending": "write_rejected",
+  // A resolution's fate (E2EE protocol R20): only the runtime's own
+  // resolution commits carry them.
+  "no-such-pending": "write_rejected",
+  "already-resolved": "write_rejected",
+  "stale-inputs": "write_rejected",
+  malformed: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */
