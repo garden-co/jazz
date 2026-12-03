@@ -544,7 +544,13 @@ read fails as missing chunks, the leaf is fetched, and the read runs again.
 One-shot reads and writes on `Db` await the fetch; subscriptions refresh after
 the tick that fetched; a server holds a session's messages that need such
 leaves and serves them in order once they arrive, never refusing a commit for
-it. A file that moved leaves refuses to open without its chunk store; a file
+it. Fanning a tick out works the same way: whether a written row (or, as a
+branch view opens, a head row) masks a base row in a session's view is
+judged by reading the base row, and when its leaves are not here yet, the
+masking waits for them, for that session and row alone. The tick goes on,
+every other session is served in it, and the masking goes out on the first
+tick after the leaves arrive. A
+file that moved leaves refuses to open without its chunk store; a file
 first opened with one queues every leaf it holds.
 
 `INV-CONTENT-9`: a chunk store holds only leaf bytes. Metadata commits with
