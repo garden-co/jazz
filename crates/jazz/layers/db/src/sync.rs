@@ -6697,8 +6697,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// its own row.
     ///
     /// A failed batch is split in halves until each part either succeeds
-    /// or is one waiting row: `k` waiting rows of `n` cost about
-    /// `2k·log2(n/k)` more queries, not `n`.
+    /// or is one waiting row: `k` waiting rows of `n` cost at most about
+    /// `2k·⌈log2 n⌉` more queries (`2n − 1` in all when every row waits),
+    /// where one query per head row would cost `n`.
     async fn masking_rows_or_waiting(
         &self,
         policy: Option<AuthorSubject>,
@@ -11693,6 +11694,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.mask_queries.get()
     }
 
+    /// How many head rows branch views' openings left to judge once their
+    /// base rows' chunks arrive.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn opening_mask_deferrals_for_test(&self) -> usize {
+        self.inner.opening_mask_deferrals.get()
+    }
+
     /// The tables this store scanned for its newest commit seq since it
     /// opened, in order: those its `_jazz_meta` row did not cover yet
     /// (see `commit_seq`). Empty once every table is covered.
@@ -15997,6 +16006,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let (masking, waiting) = inner
                         .masking_rows_or_waiting(policy, &inner.session_policies(index), mask)
                         .await?;
+                    #[cfg(any(test, feature = "testing"))]
+                    inner
+                        .opening_mask_deferrals
+                        .set(inner.opening_mask_deferrals.get() + waiting.len());
                     inner.sessions.borrow_mut()[index].deferred_masks.extend(
                         waiting
                             .into_iter()

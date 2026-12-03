@@ -2226,6 +2226,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 mask_queries: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                opening_mask_deferrals: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
@@ -11952,6 +11954,10 @@ struct Store<
     /// `Db::mask_queries_for_test`).
     #[cfg(any(test, feature = "testing"))]
     mask_queries: Cell<usize>,
+    /// Head rows a branch view's opening left to judge once their base
+    /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) opening_mask_deferrals: Cell<usize>,
     /// The tables commit seq recovery scanned since the store opened (see
     /// `Db::seq_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]

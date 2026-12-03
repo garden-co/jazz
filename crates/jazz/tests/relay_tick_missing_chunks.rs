@@ -443,6 +443,161 @@ fn doc_titles(db: &Db, opts: ReadOpts) -> Vec<String> {
     .collect()
 }
 
+/// Docs hidden in alice's view of the draft over main (each with a draft
+/// version owned by bob, over a main version with a chunked body) and a
+/// visible y, through a relay. Alice also follows main's titles, so the
+/// relay holds main's versions without needing their bodies.
+struct Hidden {
+    core: Db,
+    relay: Db,
+    alice: Db,
+    upstream: jazz::db::Upstream,
+    /// What the relay ships alice on her first link.
+    to_alice: Shipped,
+    main: BranchSelector,
+    view: ReadOpts,
+    view_read: Option<SubscriptionStream>,
+    _main_titles: SubscriptionStream,
+}
+
+fn hidden(rows: &[u8]) -> Hidden {
+    let core = open(0x31, AuthorSubject::SYSTEM);
+    block_on(core.set_authority()).unwrap();
+    let relay = open(0x32, user());
+    let alice = open(0x33, user());
+    relay.track_closed_subscribers();
+    connect(&core, &relay);
+    let (main, draft) = (branch(0xe1), branch(0xe2));
+    let title = |t: &str| Value::String(t.to_owned());
+    for &row in rows {
+        put_doc(
+            &core,
+            &main,
+            row,
+            &[
+                ("title", title(&format!("x{row:x}"))),
+                ("body", Value::String(body(row))),
+            ],
+        );
+        put_doc(
+            &core,
+            &draft,
+            row,
+            &[
+                ("title", title(&format!("x{row:x} draft"))),
+                ("body", title("small")),
+                ("owner", Value::String(bob().principal_parts().1)),
+            ],
+        );
+    }
+    put_doc(
+        &core,
+        &main,
+        0x46,
+        &[("title", title("y")), ("body", title("small"))],
+    );
+    let view = ReadOpts::default().branch_view(draft, Some(BranchViewBase::Current(main.clone())));
+    let (upstream, _, to_alice) = link(&relay, &alice);
+    let view_read = Some(open_view(&alice, &view));
+    let titles_only = alice
+        .prepare_query(&Query::from("docs").select(["title"]))
+        .unwrap();
+    let main_titles = block_on(alice.subscribe(
+        &titles_only,
+        ReadOpts::default().branch_view(main.clone(), None),
+    ))
+    .unwrap();
+    pump(&core, &relay, &[&alice]);
+    assert_eq!(doc_titles(&alice, view.clone()), ["y"], "hidden");
+    Hidden {
+        core,
+        relay,
+        alice,
+        upstream,
+        to_alice,
+        main,
+        view,
+        view_read,
+        _main_titles: main_titles,
+    }
+}
+
+fn open_view(alice: &Db, view: &ReadOpts) -> SubscriptionStream {
+    let docs = alice.prepare_query(&Query::from("docs")).unwrap();
+    block_on(alice.subscribe(&docs, view.clone())).unwrap()
+}
+
+/// Main's `rows` get new chunked bodies; their versions reach the relay,
+/// their chunks a core tick later.
+fn new_bodies(world: &Hidden, rows: &[u8]) {
+    for &row in rows {
+        edit_doc(
+            &world.core,
+            &world.main,
+            row,
+            &[("body", Value::String(body(row ^ 0x5a)))],
+        );
+    }
+    block_on(world.core.tick()).unwrap();
+    block_on(world.relay.tick()).unwrap();
+}
+
+/// Rounds of ticks through alice, the relay and the core; what alice's
+/// view shows after each.
+fn rounds(world: &Hidden) -> Vec<Vec<String>> {
+    (0..12)
+        .map(|_| {
+            for db in [
+                &world.alice,
+                &world.relay,
+                &world.core,
+                &world.relay,
+                &world.alice,
+            ] {
+                block_on(db.tick()).unwrap();
+            }
+            doc_titles(&world.alice, world.view.clone())
+        })
+        .collect()
+}
+
+fn hidden_markers(shipped: &Shipped) -> BTreeSet<String> {
+    shipped
+        .borrow()
+        .iter()
+        .filter(|sent| sent.starts_with("hidden"))
+        .cloned()
+        .collect()
+}
+
+fn hidden_marker(row: u8) -> String {
+    format!("hidden {:?}", [row; 16])
+}
+
+/// What every test of a hidden row's waiting opening checks: the opening
+/// did wait (`deferred` more rows than before), no session closed, and
+/// alice saw y alone throughout, never main's version of a hidden row.
+fn assert_waited_and_stayed_hidden(
+    world: &Hidden,
+    before: usize,
+    deferred: usize,
+    seen: &[Vec<String>],
+) {
+    assert_eq!(
+        world.relay.opening_mask_deferrals_for_test() - before,
+        deferred,
+        "the opening waited for the chunks"
+    );
+    assert_eq!(
+        world.relay.take_closed_subscribers().len(),
+        0,
+        "no session closes"
+    );
+    for titles in seen {
+        assert_eq!(*titles, ["y"], "the hidden rows never show: {seen:?}");
+    }
+}
+
 /// A draft version alice may not read hides doc x in her view of the draft
 /// over main (y stays). She disconnects; main's x gets a new chunked body,
 /// whose version reaches the relay ahead of its chunks, and she resumes.
@@ -457,139 +612,67 @@ fn doc_titles(db: &Db, opts: ReadOpts) -> Vec<String> {
 /// core ──chunks──► relay ──hidden x──► alice: ["y"]
 /// ```
 ///
-/// Alice's link records the hidden markers the relay sends: her store
-/// still holds the marker from before, so what she sees cannot tell
-/// whether the relay sent it again.
-
-/// Hidden doc x and visible y over a relay, as alice's draft view shows
-/// them (y alone), with main's titles followed too, so the relay holds
-/// main's x without its chunks.
-struct Hidden {
-    core: Db,
-    relay: Db,
-    alice: Db,
-    upstream: jazz::db::Upstream,
-    /// What the relay ships alice on her first link.
-    to_alice: Shipped,
-    main: BranchSelector,
-    view: ReadOpts,
-    _reads: Vec<SubscriptionStream>,
-}
-
-fn hidden_x() -> Hidden {
-    let core = open(0x31, AuthorSubject::SYSTEM);
-    block_on(core.set_authority()).unwrap();
-    let relay = open(0x32, user());
-    let alice = open(0x33, user());
-    relay.track_closed_subscribers();
-    connect(&core, &relay);
-    let (main, draft) = (branch(0xe1), branch(0xe2));
-    let title = |t: &str| Value::String(t.to_owned());
-    put_doc(
-        &core,
-        &main,
-        0x45,
-        &[("title", title("x")), ("body", Value::String(body(1)))],
-    );
-    put_doc(
-        &core,
-        &main,
-        0x46,
-        &[("title", title("y")), ("body", title("small"))],
-    );
-    put_doc(
-        &core,
-        &draft,
-        0x45,
-        &[
-            ("title", title("x draft")),
-            ("body", Value::String(body(1))),
-            ("owner", Value::String(bob().principal_parts().1)),
-        ],
-    );
-    let view = ReadOpts::default().branch_view(draft, Some(BranchViewBase::Current(main.clone())));
-    let docs = alice.prepare_query(&Query::from("docs")).unwrap();
-    // Alice also follows main's titles, so the relay holds main's x
-    // (without its new chunks: no read of hers needs its body).
-    let titles_only = alice
-        .prepare_query(&Query::from("docs").select(["title"]))
-        .unwrap();
-    let (upstream, _, to_alice) = link(&relay, &alice);
-    let reads = vec![
-        block_on(alice.subscribe(&docs, view.clone())).unwrap(),
-        block_on(alice.subscribe(
-            &titles_only,
-            ReadOpts::default().branch_view(main.clone(), None),
-        ))
-        .unwrap(),
-    ];
-    pump(&core, &relay, &[&alice]);
-    assert_eq!(doc_titles(&alice, view.clone()), ["y"], "x is hidden");
-
-    Hidden {
-        core,
-        relay,
-        alice,
-        upstream,
-        to_alice,
-        main,
-        view,
-        _reads: reads,
-    }
-}
-
-/// Main's x gets a new chunked body; its version reaches the relay, its
-/// chunks a core tick later.
-fn new_body_for_main_x(world: &Hidden) {
-    edit_doc(
-        &world.core,
-        &world.main,
-        0x45,
-        &[("body", Value::String(body(9)))],
-    );
-    block_on(world.core.tick()).unwrap();
-    block_on(world.relay.tick()).unwrap();
-}
-
+/// Alice's link records what the relay sends: her store still holds the
+/// marker from before, so what she sees cannot tell whether the relay sent
+/// it again.
 #[test]
 fn a_hidden_head_row_stays_hidden_when_its_resumed_mask_waits_for_chunks() {
-    let world = hidden_x();
-    let (core, relay, alice, view) = (&world.core, &world.relay, &world.alice, &world.view);
-    assert!(alice.detach_connection(&world.upstream));
-    new_body_for_main_x(&world);
-    let (_upstream, _, to_alice) = link(relay, alice);
-    let mut seen = Vec::new();
-    let mut markers = Vec::new();
-    for _ in 0..12 {
-        block_on(alice.tick()).unwrap();
-        block_on(relay.tick()).unwrap();
-        markers.push(
-            to_alice
-                .borrow()
-                .iter()
-                .filter(|s| s.starts_with("hidden"))
-                .count(),
-        );
-        block_on(core.tick()).unwrap();
-        block_on(relay.tick()).unwrap();
-        block_on(alice.tick()).unwrap();
-        seen.push(doc_titles(alice, view.clone()));
-    }
-    assert!(relay.take_closed_subscribers().is_empty());
-    for titles in &seen {
-        assert_eq!(*titles, ["y"], "x never shows: {seen:?}");
-    }
+    let world = hidden(&[0x45]);
+    assert!(world.alice.detach_connection(&world.upstream));
+    new_bodies(&world, &[0x45]);
+    let before = world.relay.opening_mask_deferrals_for_test();
+    let (_upstream, _, to_alice) = link(&world.relay, &world.alice);
+    let seen = rounds(&world);
+    assert_waited_and_stayed_hidden(&world, before, 1, &seen);
     assert_eq!(
-        markers.first(),
-        Some(&0),
-        "the opening waits for x's chunks: {markers:?}"
+        hidden_markers(&to_alice),
+        BTreeSet::from([hidden_marker(0x45)])
     );
-    assert!(
-        to_alice
-            .borrow()
-            .contains(&format!("hidden {:?}", [0x45u8; 16])),
-        "x's hidden marker is sent again once the chunks arrive: {:?}",
-        to_alice.borrow()
+}
+
+/// The same with two hidden rows, x and z, both waiting on the resume:
+/// both markers are sent again.
+#[test]
+fn hidden_head_rows_all_stay_hidden_when_their_resumed_masks_wait_for_chunks() {
+    let world = hidden(&[0x45, 0x47]);
+    assert!(world.alice.detach_connection(&world.upstream));
+    new_bodies(&world, &[0x45, 0x47]);
+    let before = world.relay.opening_mask_deferrals_for_test();
+    let (_upstream, _, to_alice) = link(&world.relay, &world.alice);
+    let seen = rounds(&world);
+    assert_waited_and_stayed_hidden(&world, before, 2, &seen);
+    assert_eq!(
+        hidden_markers(&to_alice),
+        BTreeSet::from([hidden_marker(0x45), hidden_marker(0x47)])
+    );
+}
+
+/// Within one session, alice closes her view and opens it again while
+/// main's x waits for its new chunks. Closing released what the view
+/// held, so the reopened view's opening waits for x and then sends its
+/// hidden marker again, as an opening does.
+///
+/// ```
+/// alice ══ view (x hidden) ══ relay ◄──version── core: x (main) new body
+/// alice ──close view, open it again──► relay: opening mask for x waits
+/// core ──chunks──► relay ──hidden x──► alice: ["y"]
+/// ```
+#[test]
+fn a_view_reopened_over_a_hidden_row_waiting_for_chunks_shows_it_hidden() {
+    let mut world = hidden(&[0x45]);
+    drop(world.view_read.take());
+    for db in [&world.alice, &world.relay, &world.alice] {
+        block_on(db.tick()).unwrap();
+    }
+    new_bodies(&world, &[0x45]);
+    world.to_alice.borrow_mut().clear();
+    let before = world.relay.opening_mask_deferrals_for_test();
+    world.view_read = Some(open_view(&world.alice, &world.view));
+    let seen = rounds(&world);
+    assert_waited_and_stayed_hidden(&world, before, 1, &seen);
+    assert_eq!(
+        hidden_markers(&world.to_alice),
+        BTreeSet::from([hidden_marker(0x45)])
     );
 }
 
@@ -597,7 +680,7 @@ fn a_hidden_head_row_stays_hidden_when_its_resumed_mask_waits_for_chunks() {
 /// waits for its new chunks. Her session already holds x hidden, so once
 /// the chunks arrive the relay sends nothing more for it (as for any edit
 /// under a hidden row, `edits_to_a_hidden_head_row_send_nothing_more`),
-/// and the new read shows y alone throughout, as her first one does.
+/// while the new read is served: y, never x.
 ///
 /// ```
 /// alice ══ view (x hidden) ══ relay ◄──version── core: x (main) new body
@@ -606,28 +689,19 @@ fn a_hidden_head_row_stays_hidden_when_its_resumed_mask_waits_for_chunks() {
 /// ```
 #[test]
 fn a_second_opening_over_a_hidden_row_waiting_for_chunks_shows_it_hidden() {
-    let world = hidden_x();
-    let (core, relay, alice, view) = (&world.core, &world.relay, &world.alice, &world.view);
-    new_body_for_main_x(&world);
+    let world = hidden(&[0x45]);
+    new_bodies(&world, &[0x45]);
     world.to_alice.borrow_mut().clear();
+    let before = world.relay.opening_mask_deferrals_for_test();
     // Another query over the view: a read of its own, opened anew.
-    let docs = alice
+    let docs = world
+        .alice
         .prepare_query(&Query::from("docs").order_by("title", OrderDirection::Desc))
         .unwrap();
-    let mut second = block_on(alice.subscribe(&docs, view.clone())).unwrap();
-    let mut seen = Vec::new();
-    for _ in 0..12 {
-        block_on(alice.tick()).unwrap();
-        block_on(relay.tick()).unwrap();
-        block_on(core.tick()).unwrap();
-        block_on(relay.tick()).unwrap();
-        block_on(alice.tick()).unwrap();
-        seen.push(doc_titles(alice, view.clone()));
-    }
-    for titles in &seen {
-        assert_eq!(*titles, ["y"], "x never shows: {seen:?}");
-    }
-    // What the second subscription itself delivered: y, never x.
+    let mut second = block_on(world.alice.subscribe(&docs, world.view.clone())).unwrap();
+    let seen = rounds(&world);
+    assert_waited_and_stayed_hidden(&world, before, 1, &seen);
+    // What the second read delivered: y, never x.
     let mut delivered = BTreeSet::new();
     while let Some(event) = second.try_next_event() {
         if let SubscriptionEvent::Delta { added, .. } = event {
@@ -640,12 +714,16 @@ fn a_second_opening_over_a_hidden_row_waiting_for_chunks_shows_it_hidden() {
         "{delivered:?}"
     );
     assert!(
-        !world
+        hidden_markers(&world.to_alice).is_empty(),
+        "the session holds x hidden already: nothing more is sent for it: {:?}",
+        world.to_alice.borrow()
+    );
+    assert!(
+        world
             .to_alice
             .borrow()
-            .iter()
-            .any(|sent| sent.starts_with("hidden")),
-        "the session holds x hidden already: nothing more is sent for it: {:?}",
+            .contains(&format!("{:?}", [0x46u8; 16])),
+        "the second read is served on a live link: {:?}",
         world.to_alice.borrow()
     );
 }
