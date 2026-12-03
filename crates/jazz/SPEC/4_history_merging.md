@@ -979,15 +979,24 @@ the update is what removes them from the current version.
 
 For each listed row, on every branch, the authority keeps the current
 version (live or deleted) and deletes every accepted version it superseded,
-including the newest one, which latest-only pruning keeps (§4.9). Chunks
-referenced only by the deleted versions are reclaimed by their refcounts
-(ch. 19). Dedupe entries stay, so a resend of an accepted commit is still
-answered rather than applied again (`INV-HIST-30`). A truncation is refused
-with a retryable error while a cross-shard commit holds one of the rows
-(ch. 15) or a row changed since the last dispatch, whose keyed
-fanout still reads the version it superseded. A table with an encrypted
-text-merging column is refused: its current cells may derive from merge
-inputs kept in history (E2EE protocol §5.7).
+including the newest one, which latest-only pruning keeps (§4.9), and the
+as-sent copies text merges keep of their writers' values (§4.3), which hold
+old values too. Chunks referenced only by the deleted versions are
+reclaimed by their refcounts (ch. 19). Dedupe entries stay, so a resend of
+an accepted commit is still answered rather than applied again
+(`INV-HIST-30`). One call truncates at most 1000 rows, in one transaction.
+
+A truncation is refused with a retryable error while a cross-shard commit
+holds one of the rows (ch. 15), or while a row has changes the authority
+has not yet fanned out to its sessions, since that fanout reads the version
+the change superseded. It is refused outright for:
+
+- a table with `branchBy`: a branch view over a frozen base reads the base's
+  row as it was at the cut from history (ch. 11 §11.3), so the view would
+  lose the row, as latest-only tables refuse `branchBy` for (§4.9);
+- a table with an encrypted text-merging column: its current cells may
+  derive from merge inputs kept in history (E2EE protocol §5.7);
+- system tables.
 
 The authority records each truncated row in `_jazz_row_history`
 (`row-history-v1`): its stored table, its id, its **floor** (the position
@@ -1009,9 +1018,11 @@ What reads or builds on the removed versions:
   since its base (`INV-HIST-24`). It is refused with reason
   `base_truncated` (`INV-HIST-31`). That holds also when the write's own
   base is an earlier write of its writer accepted since, while the chain
-  of its writer's writes starts at a removed version: the merge falls back
-  on that one. The refusal takes its commit with it, as every refusal
-  does (`INV-HIST-20`).
+  of its writer's writes starts at a removed version (the merge falls back
+  on that one). A link of the chain accepted before the truncation, whose
+  as-sent copy is gone, superseded that first version, so the same check
+  covers it. The refusal takes its commit with it, as every refusal does
+  (`INV-HIST-20`).
 - **Any other write built on a removed version** (plain columns, counters)
   applies per cell in arrival order, as on a latest-only table (§4.9).
 - **Serializable transactions** whose read set names a removed version

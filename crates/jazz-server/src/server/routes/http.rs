@@ -434,35 +434,15 @@ pub(super) async fn publish_bundle_handler(
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct TruncateHistoryRequest {
-    /// The table, by the name the app's current schema gives it.
-    table: String,
-    /// The rows whose history to truncate.
-    ids: Vec<uuid::Uuid>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct TruncateHistoryResponse {
-    /// The operation id recorded with each truncated row.
-    operation: uuid::Uuid,
-    /// The position below which the rows' history is now missing.
-    floor: u64,
-    /// The rows truncated: those of `ids` the table holds.
-    rows: Vec<uuid::Uuid>,
-    versions_deleted: u64,
-}
-
 /// `jazz.truncateHistory`: for the app's backend only (the admin secret).
-/// Truncates the history of the listed rows (SPEC 4 §4.10). A refusal the
-/// caller may retry (a row held by a cross-shard commit, or changed since
-/// the last dispatch) answers 503; an unknown or unsupported table 400.
+/// Truncates the history of the listed rows (SPEC 4 §4.10); see
+/// [`crate::portable::history`].
 pub(super) async fn truncate_history_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<TruncateHistoryRequest>,
+    Json(request): Json<crate::portable::history::TruncateHistoryRequest>,
 ) -> Response {
+    use crate::portable::history::{TruncateHistoryResponse, refusal_status};
     if let Err(response) = require_admin(&state, &headers) {
         return response;
     }
@@ -472,31 +452,14 @@ pub(super) async fn truncate_history_handler(
             ErrorResponse::internal("the app's runtime is not running"),
         );
     };
-    let ids = request
-        .ids
-        .iter()
-        .map(|id| jazz::ids::RowUuid::from_bytes(*id.as_bytes()))
-        .collect();
-    match runtime.truncate_history(request.table, ids).await {
-        Ok(Ok(truncation)) => Json(TruncateHistoryResponse {
-            operation: uuid::Uuid::from_bytes(truncation.op),
-            floor: truncation.floor,
-            rows: truncation
-                .rows
-                .iter()
-                .map(|row| uuid::Uuid::from_bytes(*row.0.as_bytes()))
-                .collect(),
-            versions_deleted: truncation.versions_deleted,
-        })
-        .into_response(),
+    match runtime
+        .truncate_history(request.table.clone(), request.rows())
+        .await
+    {
+        Ok(Ok(truncation)) => Json(TruncateHistoryResponse::from(truncation)).into_response(),
         Ok(Err(error)) => {
-            use jazz::db::ErrorCode;
-            let status = match error.code {
-                ErrorCode::Backpressure => StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::Schema => StatusCode::BAD_REQUEST,
-                ErrorCode::Protocol => StatusCode::CONFLICT,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
+            let status = StatusCode::from_u16(refusal_status(&error))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let body = match status {
                 StatusCode::BAD_REQUEST => ErrorResponse::bad_request(error.message),
                 _ => ErrorResponse::internal(error.message),

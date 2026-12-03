@@ -95,7 +95,7 @@ use crate::values::{
     AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, author_key,
     cell_from_sql, column_from_sql, quote, storage, to_sql, unsupported,
 };
-pub use row_history::HistoryTruncation;
+pub use row_history::{HistoryTruncation, MAX_TRUNCATED_ROWS};
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,

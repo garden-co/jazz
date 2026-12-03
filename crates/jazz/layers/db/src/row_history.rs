@@ -31,6 +31,10 @@ use crate::db::sync::{Built, Known, WireBase, WireOp};
 pub(crate) const ROW_HISTORY_DDL: &str = "\
     CREATE TABLE IF NOT EXISTS _jazz_row_history (tbl TEXT NOT NULL, id BLOB NOT NULL, floor INTEGER NOT NULL, erased INTEGER, op BLOB NOT NULL, PRIMARY KEY (tbl, id)) WITHOUT ROWID;";
 
+/// The most rows one [`Db::truncate_history`] call truncates: they go in
+/// one transaction.
+pub const MAX_TRUNCATED_ROWS: usize = 1000;
+
 /// What [`Db::truncate_history`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryTruncation {
@@ -72,9 +76,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// - `Protocol` on a store that is not the authority;
     /// - `Schema` for an unknown table, or one with encrypted text-merge
     ///   columns, whose current cells may derive from merge inputs kept in
-    ///   history (not supported yet);
+    ///   history, or one with `branchBy`, whose branch views read frozen
+    ///   bases from history (not supported yet), or a system table;
+    /// - `Query` for more than [`MAX_TRUNCATED_ROWS`] ids;
     /// - `Backpressure` while a cross-shard commit holds one of the rows,
-    ///   or one of them changed since the last dispatch: retry later.
+    ///   or one of them changed since sessions were last sent changes:
+    ///   retry later.
     pub async fn truncate_history(
         &self,
         table: &str,
@@ -88,10 +95,33 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 "only the authority truncates history",
             ));
         }
+        if ids.len() > MAX_TRUNCATED_ROWS {
+            return Err(Error::new(
+                ErrorCode::Query,
+                format!(
+                    "truncating the history of {} rows in one call: at most {MAX_TRUNCATED_ROWS}",
+                    ids.len()
+                ),
+            ));
+        }
         let schema = self.execution_schema(&inner.owner());
+        if table.starts_with("__") || table.starts_with("_jazz") {
+            return Err(unsupported(format!(
+                "truncating the history of system table `{table}`"
+            )));
+        }
         let declared = schema
             .table(table)
             .map_err(|_| Error::new(ErrorCode::Schema, format!("unknown table `{table}`")))?;
+        // A branch view over a frozen base reads the base's row as it was
+        // at the cut, from history (SPEC 11 §11.3): truncating it would
+        // make the view lose the row, as on a latest-only table (§4.9).
+        if !declared.branch_by.is_empty() {
+            return Err(unsupported(format!(
+                "truncating the history of table `{table}`, whose `branchBy` views read \
+                 frozen bases from history"
+            )));
+        }
         if let Some(column) = declared
             .columns
             .iter()
@@ -106,15 +136,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let stored = declared.stored.clone();
         let rows: Vec<[u8; 16]> = ids.iter().map(|id| *id.0.as_bytes()).collect();
         inner.refuse_held(&rows)?;
-        if inner
-            .changed
-            .borrow()
-            .iter()
-            .any(|(changed, row, _)| *changed == stored && rows.contains(row.0.as_bytes()))
-        {
+        // Fanout to sessions, at the next tick, reads the version a write
+        // superseded: wait until it has gone out.
+        let pending = |changes: &[(String, RowUuid, Vec<u8>)]| {
+            changes
+                .iter()
+                .any(|(changed, row, _)| *changed == stored && rows.contains(row.0.as_bytes()))
+        };
+        if pending(&inner.changed.borrow()) || pending(&inner.since_tick.borrow()) {
             return Err(Error::new(
                 ErrorCode::Backpressure,
-                "a row to truncate changed since the last dispatch: retry once it is dispatched",
+                "a row to truncate changed since sessions were last sent changes: retry after \
+                 the next tick",
             ));
         }
         let op = *uuid::Uuid::new_v4().as_bytes();
@@ -142,9 +175,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if held.is_none() {
                     continue;
                 }
-                // Accepted versions only: an authority holds no others in
-                // history, and a pending one (past every accepted `_clock`)
-                // is not superseded history.
+                // Accepted versions, and the as-sent copies text merges keep
+                // of their writers' values (at minus their `_clock`, SPEC 4
+                // §4.3), which hold old values too. A pending version (past
+                // every accepted `_clock`) is not superseded history; an
+                // authority holds none.
                 let deleted = conn
                     .execute(
                         &format!(
@@ -155,6 +190,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     )
                     .await
                     .map_err(storage)?;
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {history} WHERE id = ?1 AND _clock < 0 \
+                         AND (_state & {STATE_AS_SENT}) <> 0"
+                    ),
+                    [bytes.clone()],
+                )
+                .await
+                .map_err(storage)?;
                 versions_deleted += deleted as u64;
                 conn.execute(
                     "INSERT INTO _jazz_row_history (tbl, id, floor, erased, op) \
@@ -226,6 +270,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(floor.map(|floor| floor as u64))
     }
 
+    /// Stored table `table`'s name in the current schema, for messages.
+    fn table_name(&self, table: &str) -> String {
+        self.stored_view()
+            .by_stored(table)
+            .map_or(table.to_owned(), |declared| declared.name.clone())
+    }
+
     /// Whether row `row` of stored table `table` still holds its version
     /// at `seq` on branch `key`, current or in history.
     async fn holds_version(
@@ -294,6 +345,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let mut based: Vec<(Vec<u8>, u64)> = Vec::new();
             for key in &probe.keys {
                 if let Some(on) = built.get(&(table.to_owned(), row, key.clone())) {
+                    // A link of the chain accepted before the truncation
+                    // superseded the chain's first version, which is then
+                    // gone too: checking that version covers both.
                     let lowest = self.chain_floor((table, row, key), *on).await?;
                     based.push((key.clone(), lowest));
                 }
@@ -301,10 +355,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             based.extend(probe.proof.clone());
             for (key, seq) in based {
                 if seq < floor && !self.holds_version(table, row, &key, seq).await? {
-                    let name = view
-                        .by_stored(table)
-                        .map_or(table.to_owned(), |declared| declared.name.clone());
-                    return Err(base_truncated(&name, row, seq));
+                    return Err(base_truncated(&self.table_name(table), row, seq));
                 }
             }
         }

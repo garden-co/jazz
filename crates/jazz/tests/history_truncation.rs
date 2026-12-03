@@ -381,6 +381,7 @@ fn scrubbed_while_bob_is_away(edits: impl FnOnce(&Db)) -> Away {
 
     assert!(bob.detach_connection(&upstream));
     set(&server, row(1), "body", "scrubbed");
+    block_on(server.tick()).unwrap();
     block_on(server.truncate_history("notes", &[row(1)])).unwrap();
     edits(&bob);
     let upstream = link(&bob, &server);
@@ -406,6 +407,7 @@ fn a_text_merge_over_a_kept_base_still_merges() {
         block_on(bob.subscribe(&bob.prepare_query(&all).unwrap(), ReadOpts::default())).unwrap();
     insert(&server, row(1), "a", "0");
     set(&server, row(1), "cursor", "1");
+    block_on(server.tick()).unwrap();
     block_on(server.truncate_history("notes", &[row(1)])).unwrap();
     pump(&server, &[&bob]);
 
@@ -445,6 +447,7 @@ fn a_row_that_left_a_result_before_a_truncation_leaves_the_resumed_replica() {
 
     assert!(bob.detach_connection(&upstream));
     set(&server, row(1), "doc", "b");
+    block_on(server.tick()).unwrap();
     block_on(server.truncate_history("notes", &[row(1)])).unwrap();
     let _upstream = link(&bob, &server);
     pump(&server, &[&bob]);
@@ -473,4 +476,387 @@ fn a_history_read_after_a_truncation_lists_the_kept_version() {
     block_on(db.truncate_history("notes", &[row(1)])).unwrap();
 
     assert_eq!(history(), 1);
+}
+
+/// A text merge keeps its writer's value as sent beside the merged version
+/// (SPEC 4 §4.3), which holds the old text too. Bob appends to a secret
+/// body while offline; the backend blanks it; Bob's edit merges in. The
+/// truncation deletes the as-sent copy with the versions, so no stored
+/// version of the row holds the secret any more.
+#[test]
+fn truncation_deletes_text_merge_as_sent_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let server = authority_at(&server_path);
+    let bob = open_at(2, &dir.path().join("bob.sqlite"));
+    let upstream = link(&bob, &server);
+    let all = Query::from("notes");
+    let _sub =
+        block_on(bob.subscribe(&bob.prepare_query(&all).unwrap(), ReadOpts::default())).unwrap();
+    insert(&server, row(1), "a", "0");
+    set(&server, row(1), "body", "SECRET 123");
+    pump(&server, &[&bob]);
+    assert!(bob.detach_connection(&upstream));
+    set(&bob, row(1), "body", "SECRET 123 and more");
+    set(&server, row(1), "body", "");
+    let _upstream = link(&bob, &server);
+    pump(&server, &[&bob]);
+    assert_eq!(read(&server, None)[0].2, " and more");
+    assert!(
+        stored_bodies(&server_path, row(1))
+            .iter()
+            .any(|body| body.contains("SECRET"))
+    );
+
+    block_on(server.tick()).unwrap();
+    block_on(server.truncate_history("notes", &[row(1)])).unwrap();
+
+    assert_eq!(stored_bodies(&server_path, row(1)), [" and more"]);
+}
+
+/// Every `body` stored for `notes` row `id`, current and in history,
+/// as-sent copies included.
+fn stored_bodies(path: &Path, id: RowUuid) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let (stored, body): (String, String) = conn
+        .query_row(
+            "SELECT stored_tbl, stored_col FROM _jazz_names WHERE tbl = 'notes' AND col = 'body' \
+             LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut bodies = Vec::new();
+    for table in [stored.clone(), format!("{stored}__h")] {
+        let mut statement = conn
+            .prepare(&format!("SELECT \"{body}\" FROM \"{table}\" WHERE id = ?1"))
+            .unwrap();
+        bodies.extend(
+            statement
+                .query_map([id.0.as_bytes().to_vec()], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap),
+        );
+    }
+    bodies
+}
+
+/// A row of a table with `branchBy` is read on a branch view over a frozen
+/// base from the base's history (SPEC 11 §11.3), so truncating it would
+/// make the draft lose the row: such a table is refused, as a latest-only
+/// table refuses `branchBy` (SPEC 4 §4.9). So is a system table, and a
+/// call with more ids than one transaction should hold.
+#[test]
+fn unsupported_tables_and_oversized_calls_are_refused() {
+    use jazz::db::MAX_TRUNCATED_ROWS;
+    let dir = tempfile::tempdir().unwrap();
+    let branched = compile_schema(&Schema::from([(
+        TableName::new("todos"),
+        TableSchema {
+            columns: RowDescriptor::new(vec![
+                ColumnDescriptor::new("branch_id", ColumnType::Uuid),
+                ColumnDescriptor::new("title", ColumnType::Text),
+            ]),
+            indexed_columns: None,
+            composite_indexes: Vec::new(),
+            policies: allow_all_policies(),
+            branch_by: vec!["branch_id".into()],
+            history: Default::default(),
+        },
+    )]));
+    let db = block_on(Db::open_at(
+        DbConfig::new(
+            branched,
+            DbIdentity {
+                node: NodeUuid::from_bytes([0; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        ),
+        &dir.path().join("branched.sqlite"),
+        FileOptions::default(),
+    ))
+    .unwrap();
+    block_on(db.set_authority()).unwrap();
+    let error = block_on(db.truncate_history("todos", &[row(1)])).expect_err("branchBy");
+    assert!(error.message.contains("`branchBy`"), "{}", error.message);
+
+    let db = authority_at(&dir.path().join("authority.sqlite"));
+    let error = block_on(db.truncate_history("__e2ee_merge_resolutions", &[row(1)]))
+        .expect_err("a system table");
+    assert!(error.message.contains("system table"), "{}", error.message);
+    let error = block_on(db.truncate_history("missing", &[row(1)])).expect_err("unknown");
+    assert_eq!(error.code, ErrorCode::Schema);
+    let ids = vec![row(1); MAX_TRUNCATED_ROWS + 1];
+    let error = block_on(db.truncate_history("notes", &ids)).expect_err("too many ids");
+    assert_eq!(error.code, ErrorCode::Query);
+}
+
+/// Keyed fanout to sessions, at the authority's next tick, reads the
+/// version a write superseded. A truncation of a row written since the
+/// last tick is refused as retryable; after the tick it goes ahead.
+#[test]
+fn a_row_with_fanout_still_pending_is_refused_until_the_next_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let bob = open_at(2, &dir.path().join("bob.sqlite"));
+    let _upstream = link(&bob, &server);
+    let all = Query::from("notes");
+    let _sub =
+        block_on(bob.subscribe(&bob.prepare_query(&all).unwrap(), ReadOpts::default())).unwrap();
+    insert(&server, row(1), "a", "0");
+    pump(&server, &[&bob]);
+
+    set(&server, row(1), "cursor", "1");
+    let error = block_on(server.truncate_history("notes", &[row(1)])).expect_err("pending fanout");
+    assert_eq!(error.code, ErrorCode::Backpressure);
+
+    block_on(server.tick()).unwrap();
+    block_on(server.truncate_history("notes", &[row(1)])).unwrap();
+    pump(&server, &[&bob]);
+    assert_eq!(read(&bob, None), [("a".into(), "1".into(), "hello".into())]);
+}
+
+/// A cross-shard commit the shard holds carries the row's data and lands
+/// later: a truncation of a row it holds is refused as retryable.
+#[test]
+fn a_row_a_cross_shard_commit_holds_is_refused() {
+    use jazz::db::shard::{CommitRef, HeldRow};
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    insert(&server, row(1), "a", "0");
+    let (stored, _) = server.stored_column_for_test("notes", "doc");
+    let part = CommitRef {
+        node: [9; 16],
+        tx: 1,
+    };
+    let held = HeldRow {
+        table: stored,
+        row: *row(1).0.as_bytes(),
+    };
+    block_on(server.shard().hold(part, &[held], b"part")).unwrap();
+
+    let error = block_on(server.truncate_history("notes", &[row(1)])).expect_err("held");
+
+    assert_eq!(error.code, ErrorCode::Backpressure);
+}
+
+/// Bob's edit reaches the authority, but its answer is lost. The backend
+/// truncates the row's history. When Bob resends the edit, the authority
+/// still knows it accepted it (a truncation keeps every dedupe entry) and
+/// does not apply it again over the newer value.
+#[test]
+fn a_resend_after_a_truncation_is_not_applied_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(&dir.path().join("server.sqlite"));
+    let bob = open_at(2, &dir.path().join("bob.sqlite"));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let upstream = block_on(bob.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down.clone(),
+                inbound: up,
+            }),
+            AuthorSubject::SYSTEM,
+        )
+        .unwrap();
+    insert(&server, row(1), "a", "0");
+    let all = Query::from("notes");
+    let _sub =
+        block_on(bob.subscribe(&bob.prepare_query(&all).unwrap(), ReadOpts::default())).unwrap();
+    pump(&server, &[&bob]);
+
+    set(&bob, row(1), "cursor", "bob");
+    block_on(bob.tick()).unwrap();
+    block_on(server.tick()).unwrap();
+    down.borrow_mut().clear();
+    assert!(bob.detach_connection(&upstream));
+    set(&server, row(1), "cursor", "server");
+    block_on(server.tick()).unwrap();
+    block_on(server.truncate_history("notes", &[row(1)])).unwrap();
+    let _upstream = link(&bob, &server);
+    pump(&server, &[&bob]);
+
+    assert_eq!(read(&server, None)[0].1, "server");
+    assert_eq!(read(&bob, None)[0].1, "server");
+}
+
+/// A serializable transaction that read a row is unaffected by a
+/// truncation alone (it keeps the version the transaction read), and
+/// conflicts as usual when the row also changed.
+#[test]
+fn a_serializable_transaction_across_a_truncation() {
+    use jazz::tools::OpenTransactionId;
+    let dir = tempfile::tempdir().unwrap();
+    let db = authority_at(&dir.path().join("authority.sqlite"));
+    insert(&db, row(1), "a", "0");
+    let attempt = |change: bool| {
+        let open = OpenTransactionId::new();
+        block_on(db.begin_serializable(open)).unwrap();
+        let tx = db.tx_ref(open);
+        let prepared = db.prepare_query(&Query::from("notes")).unwrap();
+        assert_eq!(block_on(tx.all_prepared(&prepared)).unwrap().len(), 1);
+        if change {
+            set(&db, row(1), "cursor", "outside");
+        }
+        block_on(db.truncate_history("notes", &[row(1)])).unwrap();
+        block_on(tx.update(
+            "notes",
+            row(1),
+            BTreeMap::from([("doc".to_owned(), text("tx"))]),
+            Default::default(),
+        ))
+        .unwrap();
+        block_on(db.commit_serializable_handle(open))
+    };
+
+    attempt(false).unwrap();
+    let error = attempt(true).expect_err("the row changed");
+    assert_eq!(error.code, ErrorCode::TransactionConflict, "{error:?}");
+}
+
+/// An encrypted text-merge column's current cells may derive from merge
+/// inputs kept in history (E2EE protocol §5.7): its table is refused.
+#[cfg(feature = "e2ee-text-merge")]
+#[test]
+fn a_table_with_an_encrypted_text_column_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = compile_schema(&Schema::from([(
+        TableName::new("notes"),
+        TableSchema {
+            columns: RowDescriptor::new(vec![
+                ColumnDescriptor::new("body", ColumnType::Bytea)
+                    .merge_strategy(ColumnMergeStrategy::Text),
+            ]),
+            indexed_columns: None,
+            composite_indexes: Vec::new(),
+            policies: allow_all_policies(),
+            branch_by: Vec::new(),
+            history: Default::default(),
+        },
+    )]));
+    let db = block_on(Db::open_at(
+        DbConfig::new(
+            sealed,
+            DbIdentity {
+                node: NodeUuid::from_bytes([0; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        ),
+        &dir.path().join("authority.sqlite"),
+        FileOptions::default(),
+    ))
+    .unwrap();
+    block_on(db.set_authority()).unwrap();
+
+    let error = block_on(db.truncate_history("notes", &[row(1)])).expect_err("encrypted text");
+
+    assert!(
+        error.message.contains("encrypted text column"),
+        "{}",
+        error.message
+    );
+}
+
+// ---- the pinned store -------------------------------------------------------
+
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/fixtures/row-history-v1/server.sqlite.gz.base64"
+);
+/// SHA-256 of the decoded SQLite file.
+const FIXTURE_SHA256: &str = "0f43edc9534d7587f6af30fcb1652ff3717146baf06a563388763a5abbf50423";
+
+/// Writes `fixtures/row-history-v1/` when
+/// `JAZZ_WRITE_ROW_HISTORY_CORPUS=1`: an authority whose note 1 was
+/// updated twice and then had its history truncated. Run once; a change
+/// to `row-history-v1` adds a new fixture beside it.
+#[test]
+#[ignore = "manual corpus producer; run once per row-history encoding"]
+fn produce_row_history_corpus_v1() {
+    use sha2::Digest;
+    use std::io::Write;
+    assert_eq!(
+        std::env::var("JAZZ_WRITE_ROW_HISTORY_CORPUS").as_deref(),
+        Ok("1"),
+        "set JAZZ_WRITE_ROW_HISTORY_CORPUS=1 to write the pinned store"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    {
+        let db = authority_at(&path);
+        insert(&db, row(1), "a", "0");
+        set(&db, row(1), "cursor", "1");
+        set(&db, row(1), "cursor", "2");
+        insert(&db, row(2), "b", "0");
+        set(&db, row(2), "cursor", "1");
+        block_on(db.truncate_history("notes", &[row(1)])).unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&bytes).unwrap();
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
+    std::fs::create_dir_all(Path::new(FIXTURE).parent().unwrap()).unwrap();
+    std::fs::write(FIXTURE, encoded).unwrap();
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    println!("sha256 {digest}");
+}
+
+/// The pinned `row-history-v1` store reopens with its record intact: the
+/// truncated row lists only its kept version, the other row its whole
+/// history, and a later truncation raises the recorded floor.
+#[test]
+fn the_pinned_row_history_store_reopens() {
+    use base64::Engine;
+    use sha2::Digest;
+    use std::io::Read;
+    let encoded = std::fs::read_to_string(FIXTURE).unwrap();
+    let gz = base64::engine::general_purpose::STANDARD
+        .decode(encoded.split_whitespace().collect::<String>())
+        .unwrap();
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(gz.as_slice())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, FIXTURE_SHA256, "the row-history-v1 store is pinned");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    std::fs::write(&path, bytes).unwrap();
+    let floor_of = |path: &Path| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT floor FROM _jazz_row_history WHERE id = ?1",
+                [row(1).0.as_bytes().to_vec()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let pinned_floor = floor_of(&path);
+
+    let db = authority_at(&path);
+    assert_eq!(history_rows(&path, row(1)), 0);
+    assert_eq!(history_rows(&path, row(2)), 1);
+    assert_eq!(
+        read(&db, Some("a")),
+        [("a".into(), "2".into(), "hello".into())]
+    );
+    set(&db, row(1), "cursor", "3");
+    let again = block_on(db.truncate_history("notes", &[row(1)])).unwrap();
+    assert_eq!(again.versions_deleted, 1);
+    drop(db);
+    assert!(floor_of(&path) > pinned_floor);
+    assert_eq!(floor_of(&path) as u64, again.floor);
 }

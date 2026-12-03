@@ -682,9 +682,12 @@ export interface Jazz {
    * the history they already synced, and until the store scrubs freed
    * pages the removed versions may remain on the core's disk.
    *
-   * Ids the table doesn't hold are skipped. Throws for an unknown table, a
-   * table with encrypted text-merge columns (not supported yet), or while a
-   * row is busy (`status` 503): retry then.
+   * Ids the table doesn't hold are skipped; at most 1000 per call. Throws
+   * for an unknown table, a system table, or one that isn't supported yet:
+   * a table with `branchBy` (its drafts read frozen bases from history) or
+   * with encrypted text-merge columns. A row that stays busy (written
+   * moments ago, or held by a cross-shard commit) throws with `status` 503
+   * after a few tries: retry later.
    */
   truncateHistory(
     table: { readonly _table: string } | string,
@@ -3569,16 +3572,25 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         throw new Error("truncateHistory: pass a table of your app, as in `app.todos`");
       if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
         throw new Error("truncateHistory: pass the ids of the rows, as strings");
-      const response = await core.handle(
-        "POST",
-        `/apps/${encodeURIComponent(accountAppId(appId))}/admin/history/truncate`,
-        [
-          ["x-jazz-admin-secret", core.adminSecret],
-          ["content-type", "application/json"],
-        ],
-        new TextEncoder().encode(JSON.stringify({ table: name, ids })),
-        "admin",
-      );
+      if (ids.length > 1000) throw new Error("truncateHistory: pass at most 1000 ids per call");
+      const request = () =>
+        core.handle(
+          "POST",
+          `/apps/${encodeURIComponent(accountAppId(appId))}/admin/history/truncate`,
+          [
+            ["x-jazz-admin-secret", core.adminSecret],
+            ["content-type", "application/json"],
+          ],
+          new TextEncoder().encode(JSON.stringify({ table: name, ids })),
+          "admin",
+        );
+      // A row written moments ago is busy until the core has sent the
+      // change to its sessions (a tick away): try a few times.
+      let response = await request();
+      for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+        response = await request();
+      }
       const text = new TextDecoder().decode(response.body);
       if (response.status !== 200) {
         let message = text;
