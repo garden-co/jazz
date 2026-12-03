@@ -162,6 +162,8 @@ mod mutation_admission;
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../open_long_lineage.rs"]
+mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
 #[path = "../parameterized_subscription_routing.rs"]
@@ -216,6 +218,8 @@ mod relay_local_seqs;
 mod relay_policy_subscriptions;
 #[path = "../relay_serves_on_arrival.rs"]
 mod relay_serves_on_arrival;
+#[path = "../relay_tick_missing_chunks.rs"]
+mod relay_tick_missing_chunks;
 #[path = "../relayed_read_refusal.rs"]
 mod relayed_read_refusal;
 #[path = "../remote_read_after_bulk_writes.rs"]

@@ -683,7 +683,8 @@ current connection's `Settled`. A node with no upstream settles locally
   ships with a cell whose origin has a mark or a copy, the server ships the
   origin's mark and resolution rows of `__e2ee_merge_resolutions` in the
   same message, installed atomically with the row (§8.4.2), each as far as
-  the reader may read it (R19), and the cell's own newest mark or copy row
+  the reader may read it (R19; an inherited origin's through the head
+  image, E2EE R19), and the cell's own newest mark or copy row
   on the image's key always (admitted with the image, E2EE R19). The message is a `MergeRows`: the images,
   and per such cell a transient annotation (§8.4.1), the derived origin. It
   is sync metadata only: never stored as history, never part of the version
@@ -708,6 +709,10 @@ current connection's `Settled`. A node with no upstream settles locally
   the row's read policy as of that version: a read of history the replica
   could already ask for, scoped to what the merge needs. A resolved mark
   needs nothing more, and a session that may read none of it gets nothing.
+  A mark whose cell a copy of the row on another branch key inherits, which
+  the session may read (or the base row it reads through a branch view),
+  is answered with its mark and resolution rows (E2EE R19, read through
+  the head), never with the base's versions.
 - History is never changed, so no image is ever replaced at the same seq,
   and no same-seq replacement path is needed.
 

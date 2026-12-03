@@ -3,6 +3,7 @@
 use jazz::schema::JazzSchema;
 use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
+pub mod long_lineage;
 pub mod member_chat;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {

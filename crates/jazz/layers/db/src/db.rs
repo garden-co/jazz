@@ -43,7 +43,8 @@ pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
-    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
+    fail_session_fanout_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
+    set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
@@ -2225,6 +2226,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 composite_scans: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                mask_queries: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                opening_mask_deferrals: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
@@ -2321,6 +2326,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merge_answers: Cell::new(0),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
+                #[cfg(any(test, feature = "testing"))]
+                views_awaiting_for_test: Cell::new(false),
                 origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
@@ -11725,6 +11732,10 @@ struct Store<
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]
     unnameable_merge_images: Cell<bool>,
+    /// Tests: every branch view of this store's sessions reads as waiting
+    /// for large-value chunks ([`Db::views_awaiting_chunks_for_test`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) views_awaiting_for_test: Cell<bool>,
     /// The authority's own commit is recording copy rows: origins found
     /// meanwhile are not cached.
     origins_uncached: Cell<bool>,
@@ -11968,6 +11979,14 @@ struct Store<
     /// `Db::composite_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
     composite_scans: Cell<usize>,
+    /// Base queries branch-view masks ran (see
+    /// `Db::mask_queries_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    mask_queries: Cell<usize>,
+    /// Head rows a branch view's opening left to judge once their base
+    /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) opening_mask_deferrals: Cell<usize>,
     /// The tables commit seq recovery scanned since the store opened (see
     /// `Db::seq_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -14727,11 +14746,42 @@ fn migration_path(
     target: &JazzSchema,
     admitted: impl Fn(&crate::ids::SchemaVersionId) -> bool,
 ) -> Vec<(JazzSchema, Vec<MigrationLens>)> {
+    use crate::ids::SchemaVersionId;
+    /// The app's migrations by version, built once per walk: the walk
+    /// visits each version and looks up its source, lenses and compatible
+    /// versions, which scanning the lists for would make quadratic.
+    struct Index<'a> {
+        /// The first shipped schema of each version.
+        schemas: BTreeMap<SchemaVersionId, &'a JazzSchema>,
+        /// The lenses into each version, by ascending source.
+        into: BTreeMap<SchemaVersionId, Vec<&'a MigrationLens>>,
+        /// The shipped schemas of each compatibility id, in shipped order,
+        /// built when a version no lens leads into first needs them.
+        compatible: std::cell::OnceCell<BTreeMap<SchemaVersionId, Vec<&'a JazzSchema>>>,
+        shipped: &'a [JazzSchema],
+    }
+    impl<'a> Index<'a> {
+        fn compatible(&self, id: SchemaVersionId) -> &[&'a JazzSchema] {
+            self.compatible
+                .get_or_init(|| {
+                    let mut compatible: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                    for schema in self.shipped {
+                        compatible
+                            .entry(schema.compatibility_id())
+                            .or_default()
+                            .push(schema);
+                    }
+                    compatible
+                })
+                .get(&id)
+                .map_or(&[], Vec::as_slice)
+        }
+    }
     fn walk(
-        migrations: &Migrations,
+        index: &Index<'_>,
         schema: &JazzSchema,
-        admitted: &dyn Fn(&crate::ids::SchemaVersionId) -> bool,
-        visiting: &mut BTreeSet<crate::ids::SchemaVersionId>,
+        admitted: &dyn Fn(&SchemaVersionId) -> bool,
+        visiting: &mut BTreeSet<SchemaVersionId>,
     ) -> Option<Vec<(JazzSchema, Vec<MigrationLens>)>> {
         let version = schema.version_id();
         if admitted(&version) {
@@ -14740,26 +14790,18 @@ fn migration_path(
         if !visiting.insert(version) {
             return None;
         }
-        let path = step(migrations, schema, admitted, visiting);
+        let path = step(index, schema, admitted, visiting);
         visiting.remove(&version);
         path
     }
     fn step(
-        migrations: &Migrations,
+        index: &Index<'_>,
         schema: &JazzSchema,
-        admitted: &dyn Fn(&crate::ids::SchemaVersionId) -> bool,
-        visiting: &mut BTreeSet<crate::ids::SchemaVersionId>,
+        admitted: &dyn Fn(&SchemaVersionId) -> bool,
+        visiting: &mut BTreeSet<SchemaVersionId>,
     ) -> Option<Vec<(JazzSchema, Vec<MigrationLens>)>> {
         let version = schema.version_id();
-        let source_of = |id: crate::ids::SchemaVersionId| {
-            migrations.schemas.iter().find(|s| s.version_id() == id)
-        };
-        let mut into: Vec<&MigrationLens> = migrations
-            .lenses
-            .iter()
-            .filter(|lens| lens.target == version)
-            .collect();
-        into.sort_by_key(|lens| lens.source);
+        let into = index.into.get(&version).map_or(&[][..], Vec::as_slice);
         if !into.is_empty() {
             // Every lens's source is admitted first, as on the authority,
             // so this version is named by the lens from the smallest one
@@ -14767,11 +14809,11 @@ fn migration_path(
             // lens from a version the app's migrations lack leaves no
             // path: without it this version could be named otherwise.
             let mut path: Vec<(JazzSchema, Vec<MigrationLens>)> = Vec::new();
-            for lens in &into {
-                let source = source_of(lens.source)?;
-                for step in walk(migrations, source, admitted, visiting)? {
-                    let version = step.0.version_id();
-                    if !path.iter().any(|(s, _)| s.version_id() == version) {
+            let mut on_path = BTreeSet::new();
+            for lens in into {
+                let source = index.schemas.get(&lens.source)?;
+                for step in walk(index, source, admitted, visiting)? {
+                    if on_path.insert(step.0.version_id()) {
                         path.push(step);
                     }
                 }
@@ -14784,14 +14826,14 @@ fn migration_path(
         }
         // No lens leads here: from the smallest compatible version one
         // leads into (or this store admitted), by an empty lens.
-        let compatibility = schema.compatibility_id();
-        let mut anchors: Vec<&JazzSchema> = migrations
-            .schemas
+        let mut anchors: Vec<&JazzSchema> = index
+            .compatible(schema.compatibility_id())
             .iter()
-            .filter(|s| s.version_id() != version && s.compatibility_id() == compatibility)
+            .copied()
+            .filter(|s| s.version_id() != version)
             .filter(|s| {
                 let id = s.version_id();
-                admitted(&id) || migrations.lenses.iter().any(|lens| lens.target == id)
+                admitted(&id) || index.into.contains_key(&id)
             })
             .collect();
         anchors.sort_by_key(|s| s.version_id());
@@ -14799,7 +14841,7 @@ fn migration_path(
             let Ok(empty) = MigrationLens::new(anchor.version_id(), version, Vec::new()) else {
                 continue;
             };
-            if let Some(mut path) = walk(migrations, anchor, admitted, visiting) {
+            if let Some(mut path) = walk(index, anchor, admitted, visiting) {
                 path.push((schema.clone(), vec![empty]));
                 return Some(path);
             }
@@ -14810,8 +14852,23 @@ fn migration_path(
     if admitted(&target.version_id()) {
         return Vec::new();
     }
+    let mut index = Index {
+        schemas: BTreeMap::new(),
+        into: BTreeMap::new(),
+        compatible: std::cell::OnceCell::new(),
+        shipped: &migrations.schemas,
+    };
+    for schema in &migrations.schemas {
+        index.schemas.entry(schema.version_id()).or_insert(schema);
+    }
+    for lens in &migrations.lenses {
+        index.into.entry(lens.target).or_default().push(lens);
+    }
+    for lenses in index.into.values_mut() {
+        lenses.sort_by_key(|lens| lens.source);
+    }
     let mut visiting = BTreeSet::new();
-    match walk(migrations, target, &admitted, &mut visiting) {
+    match walk(&index, target, &admitted, &mut visiting) {
         Some(path) if path.len() > 1 || !path[0].1.is_empty() => path,
         _ => Vec::new(),
     }

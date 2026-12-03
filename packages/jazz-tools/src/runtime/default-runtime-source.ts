@@ -1,8 +1,10 @@
 import { clientScope } from "./client-scope.js";
+import { selfSignedClientProofFromConfig } from "./self-signed-client-proof.js";
 import { endsVerificationWait } from "./auth-state.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import { JazzClient, type ConnectRuntimeOptions } from "./client.js";
 import { loadWasmModule, type WasmModule } from "./wasm-loader.js";
+import { wasmVariantFor, workerRuntimeSourcesFor } from "./wasm-variant.js";
 import { textAnchorsFrom, type TextAnchors } from "./text-anchors.js";
 import type { AppContext } from "./context.js";
 import { resolveDefaultPersistentDbName, type DbConfig } from "./db.js";
@@ -38,7 +40,7 @@ import {
 } from "./client-session.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { httpUrlToWs } from "./url.js";
-import { authorBytesForSession, canonicalAuthorSubject } from "./author-id.js";
+import { authorBytesForSession } from "./author-id.js";
 import {
   createBrowserAuthSessionKey,
   createBrowserStorageOwner,
@@ -121,24 +123,7 @@ function isBackendRuntime(config: DbConfig): boolean {
   return !sessionFromConfig(config) && Boolean(config.adminSecret);
 }
 
-export function selfSignedClientProofFromConfig(
-  config: DbConfig,
-  session: ReturnType<typeof sessionFromConfig>,
-): NativeSelfSignedClientProof | undefined {
-  if (
-    !session ||
-    !config.jwtToken ||
-    (session.issuer !== LOCAL_FIRST_JWT_ISSUER && session.issuer !== ANONYMOUS_JWT_ISSUER)
-  ) {
-    return undefined;
-  }
-  return {
-    token: config.jwtToken,
-    appId: clientScope(config),
-    claimedAuthor: canonicalAuthorSubject(session.issuer, session.user_id, session.account_id),
-    ...(config.localFirstFounding ? { founding: config.localFirstFounding } : {}),
-  };
-}
+export { selfSignedClientProofFromConfig };
 
 /**
  * The app id a client's end-to-end encryption domain and private-store scope
@@ -159,16 +144,13 @@ function initialSyncFlushEvery(config: DbConfig): number {
 }
 
 function browserWorkerRuntimeSources(config: DbConfig): DbConfig["runtimeSources"] {
-  const sources = config.runtimeSources;
-  if (sources?.wasmModule || sources?.wasmSource || sources?.wasmUrl || sources?.baseUrl) {
-    return sources;
-  }
-  // The bundled SharedWorker contains wasm-bindgen glue and ships its matching
-  // binary beside that glue. Let wasm-bindgen resolve that worker-local pair.
-  // Passing the page bundle's `jazz-wasm` URL here can cross versions during a
-  // rebuild or cache transition, leaving a new binary to instantiate against
-  // old worker glue.
-  return sources;
+  // The bundled SharedWorker contains wasm-bindgen glue for both builds and
+  // ships each matching binary beside it. Let wasm-bindgen resolve that
+  // worker-local pair. Passing the page bundle's `jazz-wasm` URL here can
+  // cross versions during a rebuild or cache transition, leaving a new binary
+  // to instantiate against old worker glue. The sources name the build the
+  // page loads, so its worker loads the same one.
+  return workerRuntimeSourcesFor(config);
 }
 
 export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
@@ -194,7 +176,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     | undefined;
 
   override async load(config: DbConfig): Promise<void> {
-    this.module ??= await loadWasmModule(config.runtimeSources);
+    this.module ??= await loadWasmModule(config.runtimeSources, wasmVariantFor(config));
     if (config.encryption && !this.encryption) {
       if (!config.accountId) {
         throw new Error("End-to-end encryption needs an account: sign in before opening the app");
@@ -442,7 +424,11 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
             }
           : {}),
       },
-      createBrowserWorkerFingerprint(config, dbName, getRuntimeSchemaCacheKey(schema)),
+      createBrowserWorkerFingerprint(
+        { ...config, runtimeSources: browserWorkerRuntimeSources(config) },
+        dbName,
+        getRuntimeSchemaCacheKey(schema),
+      ),
       {
         onAuthFailure,
         onAuthRestored,
