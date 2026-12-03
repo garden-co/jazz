@@ -184,6 +184,17 @@ pub enum Report {
         id: RowUuid,
         column: String,
     },
+    /// The authority refused a resolution this client sent for a reason it
+    /// does not retry (`no-such-pending`, `malformed`, or one Jazz does not
+    /// name; protocol §5.7, "Resolving"). Nothing was stored: readers keep
+    /// deriving the mark. `authorization-denied`, `already-resolved` and
+    /// `stale-inputs` are handled, not reported.
+    MergeResolutionRefused {
+        table: String,
+        id: RowUuid,
+        column: String,
+        reason: String,
+    },
     /// A report ([`Report::Unreadable`], per space or per row) that no
     /// longer holds: the key was obtained, or the space now has a valid
     /// root, or the account is now a member (protocol §4.3). `id` and
@@ -1309,6 +1320,17 @@ impl Shared {
 
     pub(crate) fn now(&self) -> web_time::Instant {
         self.held_clock.get().unwrap_or_else(web_time::Instant::now)
+    }
+
+    /// The random part of a live read's resolution delay: 0–2 s, in
+    /// milliseconds (protocol §5.7), so readers do not stampede.
+    pub(crate) fn resolution_jitter(&self) -> std::time::Duration {
+        let mut bytes = [0u8; 2];
+        if self.random.borrow_mut().fill(&mut bytes).is_err() {
+            return crate::resolve::RESOLUTION_JITTER;
+        }
+        let span = crate::resolve::RESOLUTION_JITTER.as_millis() as u64 + 1;
+        std::time::Duration::from_millis(u64::from(u16::from_be_bytes(bytes)) % span)
     }
 
     pub(crate) fn missing(&self, missing: Missing) {

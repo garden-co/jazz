@@ -51,6 +51,7 @@ pub mod host;
 mod keyless;
 mod mechanisms;
 mod merges;
+mod resolve;
 mod spaces;
 mod state;
 pub mod store;
@@ -63,6 +64,7 @@ pub use account::{
 pub use client::{ClientConfig, E2eeClient};
 pub use error::ClientError;
 pub use keyless::KeylessHooks;
+pub use resolve::{MergeResolutionMetrics, RESOLUTION_DELAY, RESOLUTION_JITTER, Trigger};
 pub use spaces::{MEMBER_LIMIT, SpaceKeyState, SpaceWatch, account_watch_queries, watch_queries};
 #[cfg(any(test, feature = "testing"))]
 pub use spaces::{epoch_deliveries_query, successor_probe};
