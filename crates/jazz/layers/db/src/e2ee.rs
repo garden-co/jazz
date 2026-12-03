@@ -317,8 +317,9 @@ pub struct MergeMark {
     pub resolution: Option<MergeResolution>,
     /// A resolution stored after the cut of the read (a serializable
     /// transaction's snapshot), which the read does not see: the hooks use
-    /// it only when they cannot derive the mark (an input not held, or one
-    /// they lack the key or format for). A mark at or before the cut has
+    /// it only when they cannot derive the mark from what the device holds
+    /// (an input not held, which is then not fetched, or one they lack the
+    /// key or format for). A mark at or before the cut has
     /// one effective value whenever its resolution arrives (E2EE §5.7
     /// "Branches"), so a reader that could show no value at the cut shows
     /// it, and one that derives keeps its snapshot's value (SPEC 3

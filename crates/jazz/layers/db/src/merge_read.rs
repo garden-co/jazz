@@ -702,6 +702,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => {}
             }
         }
+        // At most one resolution per mark (the first is final, R20).
+        debug_assert!(
+            resolution.is_none() || after_cut.is_none(),
+            "a mark with two resolutions"
+        );
         // What a resolution of it repeats: only a pending mark needs it
         // (one resolved after the cut is not offered for resolving again).
         let mark_row = match mark {
@@ -765,8 +770,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 inputs: None,
                 row: mark_row,
             }),
-            // Inputs not held: nothing could derive it at the cut, so the
-            // resolution stored since gives its value.
+            // Inputs not held: this device cannot derive it at the cut, so
+            // the resolution stored since gives its value, without fetching
+            // the inputs first. "Cannot derive" means from what the device
+            // holds now, not what it could fetch: a mark at or before the
+            // cut has one effective value whenever its resolution arrives
+            // (E2EE §5.7 "Branches"), so fetching would only re-derive it,
+            // and could differ only for a wrong resolution
+            // (`merge-mismatch`).
             (Found::Missing, None) if after_cut.is_some() => Found::Held(Loaded {
                 resolution: None,
                 after_cut,
