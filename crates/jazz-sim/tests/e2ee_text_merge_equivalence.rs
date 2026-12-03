@@ -429,6 +429,9 @@ struct World {
     reports: Vec<Rc<RefCell<Vec<jazz_e2ee_client::Report>>>>,
     /// The read-only watcher (encrypted world only).
     watcher: Option<Device>,
+    /// The device whose resolver seals wrong values, if any (the
+    /// wrong-resolution runs): kept across its restarts.
+    liar: std::cell::Cell<Option<usize>>,
 }
 
 const PROJECT: [u8; 16] = [
@@ -466,6 +469,7 @@ impl World {
             key: RefCell::new(None),
             reports: (0..=DEVICES).map(|_| Rc::default()).collect(),
             watcher: None,
+            liar: std::cell::Cell::new(None),
         };
         let mut world = world;
         // The project, inserted by the authority itself.
@@ -581,6 +585,9 @@ impl World {
             client.advance_settle_clock(std::time::Duration::ZERO);
             let sink = self.reports[i].clone();
             client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+            if self.liar.get() == Some(i) {
+                client.tamper_resolutions_for_test(true);
+            }
             client
         });
         let who = author(i);
@@ -2352,6 +2359,195 @@ thread_local! {
     static LAG_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The read-only watcher's refused attempts (`authorization-denied`).
     static WATCHER_REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Wrong resolutions stored, and `merge-mismatch` reports, over the
+    /// wrong-resolution runs.
+    static LIES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// One wrong-resolution run (E2EE §5.7, "The stored resolution wins"):
+/// every device resolves, and `liar`'s resolver seals wrong values. The
+/// plaintext twin cannot say what the encrypted app should show once a lie
+/// is stored, so the run checks the agreed behaviour instead, at the end,
+/// all online: every key holder reads the same values; a cell whose origin
+/// is a stored resolution reads exactly what is stored, lie or not; and
+/// lies are reported `merge-mismatch` by whoever derives them.
+fn run_wrong_resolutions(seed: u64, steps: usize, liar: usize) {
+    let mut run = Run::new(seed);
+    run.resolvers = (0..DEVICES).collect();
+    run.encrypted.liar.set(Some(liar));
+    if let Some(client) = &run.encrypted.devices[liar].borrow().client {
+        client.tamper_resolutions_for_test(true);
+    }
+    let mut rng = Lcg::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+    let mut resolving = Lcg::new(seed ^ 0x0123_4567_89ab_cdef);
+    for n in 0..steps {
+        run.step(&mut rng, n);
+        run.maybe_resolve(&mut resolving);
+    }
+    for _ in 0..3 {
+        for device in run.resolvers.clone().into_iter().chain([WATCHER]) {
+            run.apply(Step::Resolve {
+                device,
+                after_ms: 5_000,
+            });
+        }
+        run.encrypted.sync_all();
+        run.plain.sync_all();
+    }
+    run.check_stored_resolutions_win();
+}
+
+impl Run {
+    /// The wrong-resolution run's end state (see [`run_wrong_resolutions`]).
+    fn check_stored_resolutions_win(&self) {
+        let world = &self.encrypted;
+        // Every device reads the same, and nothing is left out.
+        let reads: Vec<_> = (0..DEVICES)
+            .map(|device| {
+                world.read(device).unwrap_or_else(|| {
+                    self.fail(format!("device {device}: a read waits for chunks"))
+                })
+            })
+            .collect();
+        for device in 1..DEVICES {
+            if reads[device] != reads[0] {
+                self.fail(format!(
+                    "devices 0 and {device} read differently after a wrong resolution: {:?} vs {:?}",
+                    reads[0], reads[device]
+                ));
+            }
+        }
+        for (view, rows) in &reads[0] {
+            for (row, shown) in rows {
+                if let Err(code) = shown {
+                    self.fail(format!("{view:?} {row:?} is left out: {code}"));
+                }
+            }
+        }
+        // A cell whose origin is a stored resolution reads it exactly.
+        let server = &world.server;
+        let docs = block_on(server.all(
+            &server.prepare_query(&Query::from("docs")).unwrap(),
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+        ))
+        .unwrap();
+        let merges = block_on(
+            server.all(
+                &server
+                    .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+                    .unwrap(),
+                ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            ),
+        )
+        .unwrap();
+        let device = world.devices[0].borrow();
+        let client = device.client.as_ref().unwrap();
+        let mut lies = 0;
+        for doc in docs.iter().filter(|doc| !doc.is_deleted()) {
+            let row = doc.row_uuid();
+            for column in ENCRYPTED {
+                let column_id = block_on(server.column_identity("docs", column))
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                let origin =
+                    block_on(server.cell_origin_for_test("docs", row, &[], column, doc.seq().seq))
+                        .unwrap();
+                let jazz::db::CellOrigin::Resolved(_, at) = origin else {
+                    continue;
+                };
+                let stored = merges
+                    .iter()
+                    .find(|merge| {
+                        merge.cell("role") == Some(Value::String("resolution".to_owned()))
+                            && merge.cell("rowId") == Some(Value::Uuid(row.0))
+                            && merge.cell("columnId") == Some(Value::Uuid(column_id))
+                            && merge.cell("at") == Some(Value::I64(at as i64))
+                    })
+                    .unwrap_or_else(|| {
+                        self.fail(format!("{row:?}.{column}: no resolution at {at}"))
+                    });
+                let Some(Value::Nullable(Some(bytes))) = stored.cell("value") else {
+                    continue;
+                };
+                let Value::Bytes(bytes) = *bytes else {
+                    continue;
+                };
+                let opened = client
+                    .open_cell_for_test(
+                        "docs",
+                        row,
+                        column,
+                        uuid::Uuid::from_bytes(PROJECT),
+                        &bytes,
+                    )
+                    .unwrap_or_else(|| {
+                        self.fail(format!("{row:?}.{column}: the resolution does not open"))
+                    });
+                if opened.as_deref().is_some_and(|text| text.ends_with('!')) {
+                    lies += 1;
+                }
+                for (view, rows) in &reads[0] {
+                    let Some(Ok(shown)) = rows.get(&row) else {
+                        continue;
+                    };
+                    if shown[column] != opened {
+                        self.fail(format!(
+                            "{view:?} {row:?}.{column}: reads {:?}, the stored resolution is {opened:?}",
+                            shown[column]
+                        ));
+                    }
+                }
+            }
+        }
+        let mismatches = (0..DEVICES)
+            .map(|i| {
+                let device = world.devices[i].borrow();
+                if let Some(client) = &device.client {
+                    client.flush_reports();
+                }
+                device
+                    .reports
+                    .borrow()
+                    .iter()
+                    .filter(|r| matches!(r, jazz_e2ee_client::Report::MergeMismatch { .. }))
+                    .count()
+            })
+            .sum::<usize>();
+        LIES.with(|cell| {
+            let (l, m) = cell.get();
+            cell.set((l + lies, m + mismatches));
+        });
+    }
+}
+
+/// Contract (E2EE §5.7, "The stored resolution wins"; decided by Joe on
+/// jazz#6509): a resolver with write access that stores a wrong merge is
+/// believed. Every key holder reads the stored value, no device diverges
+/// from another, and those that derive the mark report `merge-mismatch`.
+/// Seeds without read restrictions or branches, so every device reads
+/// every row alike.
+#[test]
+fn a_wrong_resolution_is_read_alike_everywhere_and_reported() {
+    let steps = env("JAZZ_E2EE_MERGE_FUZZ_STEPS", 40) as usize;
+    let mut ran = 0;
+    let mut seed = 0;
+    while ran < env("JAZZ_E2EE_MERGE_FUZZ_SEEDS", 12) as usize / 2 {
+        seed += 1;
+        let config = Run::new(seed).config;
+        if config.restricted || config.branched {
+            continue;
+        }
+        run_wrong_resolutions(seed, steps, seed as usize % DEVICES);
+        ran += 1;
+    }
+    let (lies, mismatches) = LIES.with(std::cell::Cell::get);
+    eprintln!("wrong resolutions read: {lies}, merge-mismatch reports: {mismatches}");
+    assert!(lies > 0, "no wrong resolution was ever the effective value");
+    assert!(mismatches > 0, "no device reported a wrong resolution");
 }
 
 /// Contract: for every seed, every key holder's reads equal the plaintext
