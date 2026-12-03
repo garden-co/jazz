@@ -137,7 +137,7 @@ fn merge_cell<'a>(
     )
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// A resolution in the unit being applied: it must be the unit's only
     /// write so far, and [`Self::resolution_alone`] sees that it stays so.
     fn note_resolution(&self) -> Result<(), Error> {
@@ -507,7 +507,7 @@ impl Store {
 /// `__e2ee_merge_resolutions` lives with its **target** row (E2EE §5.7,
 /// "Relays and shards"; SPEC 15 `INV-SHARD-7`): marks, copies and
 /// resolutions are placed, held and moved by the target row's key.
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The rows `ops` write, placed ([`Self::placement_row`]), each once.
     pub(crate) async fn placement_rows(
         &self,
@@ -561,7 +561,7 @@ impl Store {
 }
 
 #[cfg(any(test, feature = "testing"))]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Insert `cells` into `__e2ee_merge_resolutions` as Core inserts its
     /// own mark and copy rows, which no other writer may (R20): for tests
     /// that need a merge row without making a merged write.
@@ -579,7 +579,7 @@ impl Db {
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Every stored row of `table` and of its history, each as its cells
     /// SQL-quoted in column order, sorted: what "byte-identical" compares.
     pub async fn stored_rows_for_test(&self, table: &str) -> Result<Vec<String>, Error> {
@@ -590,7 +590,7 @@ impl Db {
         for name in [stored.clone(), format!("{stored}__h")] {
             let columns: Vec<String> = inner
                 .conn
-                .prepare_cached("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid", true)
                 .map_err(storage)?
                 .query_map(crate::storage::params![name.clone()], |r| {
                     r.get::<_, String>(0)
@@ -610,7 +610,10 @@ impl Db {
                 .join(" || ',' || ");
             let rows: Vec<String> = inner
                 .conn
-                .prepare_cached(&format!("SELECT {cells} FROM {} ORDER BY 1", quote(&name)))
+                .prepare(
+                    &format!("SELECT {cells} FROM {} ORDER BY 1", quote(&name)),
+                    true,
+                )
                 .map_err(storage)?
                 .query_map(crate::storage::params![], |r| r.get::<_, String>(0))
                 .await
