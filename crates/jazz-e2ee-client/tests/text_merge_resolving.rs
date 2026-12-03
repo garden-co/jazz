@@ -148,10 +148,52 @@ fn declarations() -> E2eeDeclarations {
 struct Pipe {
     out: Rc<RefCell<VecDeque<SyncMessage>>>,
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+    /// A device's end, whose uploads [`HELD_BACK`] may spoil.
+    client: bool,
+}
+
+thread_local! {
+    /// A test's devices never get a resolution of the mark at this seq
+    /// accepted: a resolver's upload of it arrives with a wrong inputs
+    /// digest, which the authority refuses (`stale-inputs`).
+    static HELD_BACK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Spoil the inputs digest of each resolution of the mark at `at` that
+/// `message` uploads.
+fn spoil_resolutions_of(message: &mut SyncMessage, at: i64) {
+    let SyncMessage::Commit { ops, .. } = message else {
+        return;
+    };
+    for op in ops.iter_mut() {
+        let jazz::db::WireWrite::Insert { table, cells, .. } = &mut op.write else {
+            continue;
+        };
+        // Cells travel under their stored names (`at~…`).
+        let named = |cells: &BTreeMap<String, Value>, name: &str| {
+            cells
+                .keys()
+                .find(|key| key.split('~').next() == Some(name))
+                .cloned()
+        };
+        if table != MERGE_RESOLUTIONS
+            || named(cells, "at").and_then(|key| cells.get(&key).cloned()) != Some(Value::I64(at))
+        {
+            continue;
+        }
+        if let Some(key) = named(cells, "inputs") {
+            cells.insert(key, Value::Bytes(vec![0; 16]));
+        }
+    }
 }
 
 impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+    fn send(&mut self, mut message: SyncMessage) -> Result<(), TransportError> {
+        if self.client
+            && let Some(at) = HELD_BACK.get()
+        {
+            spoil_resolutions_of(&mut message, at);
+        }
         self.out.borrow_mut().push_back(message);
         Ok(())
     }
@@ -176,6 +218,7 @@ fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
     let upstream = block_on(client.connect_upstream(Box::new(Pipe {
         out: up.clone(),
         inbound: down.clone(),
+        client: true,
     })));
     let claims = BTreeMap::from([(
         jazz::query::provider_claim_key("role"),
@@ -185,6 +228,7 @@ fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
         Box::new(Pipe {
             out: down,
             inbound: up,
+            client: false,
         }),
         who,
         Some(claims.clone()),
@@ -1161,5 +1205,90 @@ fn a_resolution_after_the_snapshot_gives_a_transaction_the_value_it_could_not_de
     let rows = read().expect("the resolution gives the cell its value");
     let found = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
     assert_eq!(found.cell("body"), Some(text("a B C")));
+    db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a mark resolved after a serializable transaction's snapshot
+/// counts as resolved when the marks below it are looked up, so a device
+/// that cannot derive it (a mark below it is not held) reads its
+/// resolution, as it would a mark resolved before the snapshot. A read
+/// that cannot derive a mark takes its stored resolution, wherever its cut
+/// lies (protocol §5.7).
+///
+/// The late device joins after the first merge (mark M1, whose inputs it
+/// never holds) and holds every version after it, so it holds the inputs
+/// of the second merge (M2), whose base is M1's effective value. M1 is
+/// never resolved (its resolution's upload is spoiled, so the authority
+/// refuses it); M2's resolution lands
+/// after the device's snapshot.
+///
+/// ```text
+/// alice-0, alice-1 ──concurrent──► M1 (never resolved)
+/// late device joins: holds M1's row, not its inputs
+/// alice-0, alice-1 ──concurrent──► M2 (base: M1's effective value)
+/// late device: begin, pin (another table)
+/// alice-1 ──resolve M2──► authority ──► late device
+/// late device: same transaction ── read ──► M2's resolution
+/// ```
+#[test]
+fn a_mark_resolved_after_the_snapshot_needs_no_mark_below_it() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let m1 = match net.rows("mark")[0].cell("at") {
+        Some(Value::I64(at)) => at,
+        other => panic!("at {other:?}"),
+    };
+    HELD_BACK.set(Some(m1));
+    let (_client, db, _link) = net.late_device(9);
+    let tick = || {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    // The second merge, over the first's effective value; the late device
+    // receives each version.
+    net.write(0, row, "body", "x a B C");
+    net.write(1, row, "body", "a B C y");
+    net.sync(&[0]);
+    tick();
+    net.sync(&[1]);
+    tick();
+    net.sync_all();
+    tick();
+    assert_eq!(net.rows("mark").len(), 2);
+    let merged = "x a B C y";
+    assert_eq!(net.read(0, row).as_deref(), Some(merged));
+
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    // The snapshot, pinned by a read of another table.
+    block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("projects")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))
+    .unwrap();
+    let read = || {
+        block_on(
+            db.tx_ref(open)
+                .all_prepared_at(&query, false, None, ReadTier::LocalOnly),
+        )
+    };
+    // No read of the doc before the resolution lands: a transaction's read
+    // asks for missing inputs (M1's), which would make M1 derivable.
+    net.settle(&[1]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 1, "M2's alone");
+    assert_ne!(resolutions[0].cell("at"), Some(Value::I64(m1)));
+    tick();
+    let rows = read().expect("M2's resolution gives the cell its value");
+    let found = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
+    assert_eq!(found.cell("body"), Some(text(merged)));
     db.abandon_transaction_handle(open).unwrap();
 }

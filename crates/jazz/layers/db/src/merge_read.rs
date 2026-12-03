@@ -617,7 +617,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // as a resolved mark whose own inputs are not held is (`load_mark`).
         // They go unchecked (`merge-mismatch` needs the inputs), and a
         // `merged` value that does not decrypt reads `invalid-ciphertext`
-        // rather than being derived from them.
+        // rather than being derived from them. A mark resolved after the
+        // read's cut counts as resolved here too: when a mark below it is
+        // missing this device cannot derive it, and the hooks take that
+        // resolution (`MergeMark::after_cut`); when none is, it is derived
+        // as the cut shows it.
         let mut needed = vec![top.clone()];
         let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
         while let Some(mark) = needed.pop() {
@@ -631,6 +635,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let found = &loaded[&mark];
             if found.resolution.is_none()
+                && found.after_cut.is_none()
                 && let Some((refs, _)) = &found.inputs
             {
                 for input in refs {
