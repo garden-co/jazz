@@ -43,7 +43,8 @@ pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
-    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
+    fail_session_fanout_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
+    set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
@@ -2224,6 +2225,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
                 #[cfg(any(test, feature = "testing"))]
                 composite_scans: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                mask_queries: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                opening_mask_deferrals: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
@@ -11968,6 +11973,14 @@ struct Store<
     /// `Db::composite_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
     composite_scans: Cell<usize>,
+    /// Base queries branch-view masks ran (see
+    /// `Db::mask_queries_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    mask_queries: Cell<usize>,
+    /// Head rows a branch view's opening left to judge once their base
+    /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) opening_mask_deferrals: Cell<usize>,
     /// The tables commit seq recovery scanned since the store opened (see
     /// `Db::seq_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
