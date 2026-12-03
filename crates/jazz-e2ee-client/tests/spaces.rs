@@ -3430,6 +3430,65 @@ fn a_write_granted_the_held_key_notices_a_wipe() {
     });
 }
 
+/// Contract: a write whose check of the space finds the version current,
+/// with no rotation pending, is granted the key the device holds without
+/// an acquisition, and notices that another runtime wiped the store
+/// before the grant: it fails closed, drops the device's secrets, seals
+/// nothing and recreates nothing. The space is watched, so the check
+/// confirms the version it cached instead of reading the chain again.
+///
+/// ```text
+/// alice watches her space (version cached); bob is added as a member
+/// another runtime of alice's device: wipe
+/// alice writes; the check finds the version current ──► Closed, no note
+/// ```
+#[test]
+fn a_write_whose_check_finds_the_version_current_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        watch.use_space(&address);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        // A member change: the next write checks the space again.
+        add_member(&server, &alice, space, &bob.id());
+        assert!(!alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+        let checks = Rc::new(RefCell::new(0));
+        alice.client.on_report({
+            let checks = checks.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                }
+            }
+        });
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        let written = write_note(&server, &alice, space, "after the wipe");
+        assert!(matches!(written, Err(ClientError::Closed)), "{written:?}");
+        assert_eq!(*checks.borrow(), 0, "the check ran and passed");
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert!(matches!(alice.client.device(), Err(ClientError::Closed)));
+        assert!(store.scopes().is_empty(), "recreated");
+    });
+}
+
 /// How a host write falls back to the current key when its preparation
 /// does not grant a retry.
 #[derive(Debug, Clone, Copy)]
