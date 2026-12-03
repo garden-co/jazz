@@ -916,10 +916,16 @@ impl Encryption {
             + Unpin,
     {
         let remaining = || deadline.saturating_duration_since(self.client.shared.now());
-        let fallback = |reason: &str| {
-            self.client
-                .retry_with_current_key(space, reason)
-                .map_err(describe)
+        // The grant reads the device document first. A store that does not
+        // answer in time grants nothing: the write stops, nothing sealed.
+        let fallback = async |reason: &str| -> Result<bool, String> {
+            let checked = self
+                .within(
+                    Box::pin(self.client.retry_with_checked_key(space, reason)),
+                    CURRENT_KEY_CHECK,
+                )
+                .await;
+            Ok(checked.transpose().map_err(describe)?.unwrap_or(false))
         };
         loop {
             if repeated {
@@ -932,17 +938,40 @@ impl Encryption {
             match self.within(prepare(), remaining()).await {
                 Some(Ok(Ok(true))) => return Ok(WriteRetry::Retry),
                 Some(Ok(Ok(false))) => repeated = true,
-                Some(Ok(Err(reason))) if fallback(&reason)? => return Ok(WriteRetry::Last),
-                Some(Ok(Err(reason))) => return Err(reason),
+                Some(Ok(Err(reason))) => {
+                    return if fallback(&reason).await? {
+                        Ok(WriteRetry::Last)
+                    } else {
+                        Err(reason)
+                    };
+                }
                 Some(Err(_)) => return Err(describe(ClientError::Closed)),
                 None => break,
             }
         }
-        Ok(if fallback("rotation undecided at the write deadline")? {
-            WriteRetry::Last
-        } else {
-            WriteRetry::Stop
+        Ok(
+            if fallback("rotation undecided at the write deadline").await? {
+                WriteRetry::Last
+            } else {
+                WriteRetry::Stop
+            },
+        )
+    }
+
+    /// [`Self::retry_write_with`] whose preparation answers `answer` at
+    /// once: a test's way to fail a preparation before it reads anything.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn retry_write_answered_for_test(
+        &self,
+        space: &SpaceAddress,
+        deadline: web_time::Instant,
+        answer: Result<bool, String>,
+    ) -> Result<WriteRetry, String> {
+        self.retry_until(space, deadline, false, || {
+            futures::future::ready(Ok(answer.clone()))
         })
+        .await
     }
 
     /// Waits `duration` before a write asks for its key again. A test that
@@ -1352,7 +1381,8 @@ impl Encryption {
                 if op == "retryWithCurrentKey" {
                     json!(
                         client
-                            .retry_with_current_key(&space, &text("failure")?)
+                            .retry_with_checked_key(&space, &text("failure")?)
+                            .await
                             .map_err(describe)?
                     )
                 } else {
@@ -2462,6 +2492,11 @@ const APPROVAL_RECHECK_FIRST: Duration = Duration::from_secs(2);
 /// authoritative challenge read at most this often while a device waits
 /// for approval with nothing changing.
 const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
+
+/// How long a write's fallback waits for its read of the device document
+/// before it is granted the current key; it runs at or past the write's
+/// deadline, so it is bounded on its own.
+const CURRENT_KEY_CHECK: Duration = Duration::from_secs(2);
 
 /// How long a call that waits for the loop's delivery pass may wait.
 const DELIVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);

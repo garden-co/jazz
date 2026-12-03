@@ -3831,7 +3831,13 @@ before it, the device has nothing to compare with (§8).
   store would. A write retry granted a held key without an acquisition
   (the device holds the current version while a rotation is pending or
   failed, or the write check found the version current) reads it first
-  too, so it fails closed and seals nothing.
+  too, so it fails closed and seals nothing. So does a host write that
+  falls back to the current key when its preparation does not grant it
+  (the preparation failed, or was still running at the write's deadline)
+  and a host's own request for the current key (`retryWithCurrentKey`):
+  the device document is read before the retry is granted. The write's
+  fallback, which runs at or past its deadline, gives that read two
+  seconds of its own and grants nothing if it does not answer.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local

@@ -1660,26 +1660,65 @@ impl E2eeClient {
     }
 
     /// Grant a host's next retry the current key if a rotation still needs
-    /// attention. The normal seal checks the key again and consumes the mark.
+    /// attention. The normal seal checks the key again and consumes the
+    /// mark. The device document is read first, as an acquisition reads
+    /// it: when another runtime wiped the store, nothing is granted, the
+    /// runtime closes and its secrets are dropped before anything is
+    /// sealed (§6.4).
+    pub async fn retry_with_checked_key(
+        &self,
+        space: &DbSpaceAddress,
+        failure: &str,
+    ) -> Result<bool, ClientError> {
+        self.ensure_open()?;
+        if !self.current_key_grantable(&protocol_address(space)?) {
+            return Ok(false);
+        }
+        self.ensure_not_wiped().await?;
+        self.grant_current_key(space, failure)
+    }
+
+    /// [`Self::retry_with_checked_key`] without its read of the device
+    /// document, for tests of the grant itself.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn retry_with_current_key(
+        &self,
+        space: &DbSpaceAddress,
+        failure: &str,
+    ) -> Result<bool, ClientError> {
+        self.grant_current_key(space, failure)
+    }
+
+    /// Whether a host's next retry may have the current key: a rotation of
+    /// the space still needs attention and the device holds that key.
+    fn current_key_grantable(&self, address: &SpaceAddress) -> bool {
+        let keys = self.shared.keys.borrow();
+        let pending = keys.rotation_pending.contains(address)
+            || keys.needs_evaluation(address)
+            || !self.shared.member_removals.borrow().is_empty();
+        pending
+            && crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, address)
+                .is_ok()
+    }
+
+    /// Grants the retry if it may still have the current key, deciding
+    /// again after any read before it.
+    fn grant_current_key(
         &self,
         space: &DbSpaceAddress,
         failure: &str,
     ) -> Result<bool, ClientError> {
         self.ensure_open()?;
         let address = protocol_address(space)?;
-        let mut keys = self.shared.keys.borrow_mut();
-        let pending = keys.rotation_pending.contains(&address)
-            || keys.needs_evaluation(&address)
-            || !self.shared.member_removals.borrow().is_empty();
-        if !pending
-            || crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, &address)
-                .is_err()
-        {
+        if !self.current_key_grantable(&address) {
             return Ok(false);
         }
-        keys.rotation_tried.insert((None, address));
-        drop(keys);
+        self.shared
+            .keys
+            .borrow_mut()
+            .rotation_tried
+            .insert((None, address));
         self.shared.flush(vec![Report::RotationFailed {
             space: space.clone(),
             reason: failure.to_owned(),

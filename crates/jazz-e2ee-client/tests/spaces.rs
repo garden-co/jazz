@@ -3430,6 +3430,152 @@ fn a_write_granted_the_held_key_notices_a_wipe() {
     });
 }
 
+/// How a host write falls back to the current key when its preparation
+/// does not grant a retry.
+#[derive(Debug, Clone, Copy)]
+enum Fallback {
+    /// The preparation is still running at the write's deadline.
+    Deadline,
+    /// The preparation failed.
+    Failed,
+    /// The host asks for the current key itself (`retryWithCurrentKey`).
+    HostEntry,
+}
+
+/// Alice observes bob's removal (rotation pending), another runtime of her
+/// device wipes the store, and her host write falls back to the current
+/// key by `fallback`: the write fails closed, her secrets are dropped,
+/// nothing is sealed and nothing is recreated.
+fn a_write_falling_back_to_the_current_key_notices_a_wipe(fallback: Fallback) {
+    within(move || {
+        use jazz_e2ee_client::host::bridge::JsStore;
+        use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
+
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+
+        let Device {
+            client, db, _link, ..
+        } = alice;
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        let deadline = web_time::Instant::now() + std::time::Duration::from_millis(50);
+        let parked = RefCell::new(Vec::new());
+        let answer = match fallback {
+            Fallback::Deadline => block_on(runtime.retry_write_with(
+                &address,
+                deadline,
+                false,
+                |preparation| parked.borrow_mut().push(preparation),
+            ))
+            .map(|retry| serde_json::json!(retry == WriteRetry::Last)),
+            Fallback::Failed => block_on(runtime.retry_write_answered_for_test(
+                &address,
+                deadline,
+                Err("the preparation failed".to_owned()),
+            ))
+            .map(|retry| serde_json::json!(retry == WriteRetry::Last)),
+            Fallback::HostEntry => block_on(runtime.call(
+                "retryWithCurrentKey".to_owned(),
+                serde_json::json!({
+                    "scopeId": address.scope_id,
+                    "identifier": address.identifier,
+                    "failure": "write timed out",
+                }),
+            )),
+        };
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.starts_with("closed")),
+            "{fallback:?}: {answer:?}"
+        );
+        let written =
+            block_on(db.insert("notes", note(space, "after the wipe"), Default::default()));
+        assert!(written.is_err(), "{fallback:?}: sealed after the wipe");
+        pump(&server, &db);
+        assert_eq!(
+            count(&server, "notes"),
+            notes,
+            "{fallback:?}: nothing sealed"
+        );
+        assert!(
+            matches!(client.device(), Err(ClientError::Closed)),
+            "{fallback:?}"
+        );
+        assert!(store.scopes().is_empty(), "{fallback:?}: recreated");
+        runtime.stop();
+        drop(parked);
+    });
+}
+
+/// Contract: every path that grants a host's write retry the current key
+/// without an acquisition reads the device document first. Here the
+/// preparation is still running at the write's deadline.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// another runtime of alice's device: wipe
+/// alice's write: preparation undecided at the deadline ──► closed, no note
+/// ```
+#[test]
+fn a_write_past_its_deadline_notices_a_wipe_before_the_current_key() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::Deadline);
+}
+
+/// Contract: as above, when the write's preparation failed.
+///
+/// ```text
+/// alice's write: preparation failed ──► closed, no note
+/// ```
+#[test]
+fn a_write_whose_preparation_failed_notices_a_wipe_before_the_current_key() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::Failed);
+}
+
+/// Contract: as above, when the host asks for the current key itself.
+///
+/// ```text
+/// alice's host: retryWithCurrentKey ──► closed, no note
+/// ```
+#[test]
+fn a_host_asking_for_the_current_key_notices_a_wipe() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::HostEntry);
+}
+
 /// Alice's host times out while the authority has yet to answer a rotation
 /// read. Resuming that preparation after the write cannot publish a rotation.
 ///
