@@ -98,9 +98,12 @@ pub(crate) enum ViewRows {
 impl ViewRows {
     fn contains(&self, row: RowUuid) -> bool {
         match self {
-            ViewRows::Live(group) => group
-                .upgrade()
-                .is_some_and(|group| group.borrow().rows.iter().any(|held| held.id == row)),
+            // A result waiting for large-value chunks may hold rows it no
+            // longer would: fail closed until it has run again.
+            ViewRows::Live(group) => group.upgrade().is_some_and(|group| {
+                let group = group.borrow();
+                !group.awaiting() && group.rows.iter().any(|held| held.id == row)
+            }),
             ViewRows::Answer(rows) => rows.contains(&row),
         }
     }
@@ -725,9 +728,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// input that is pending itself. Each version only as far as the
     /// reader may read it. `skip_own`: leave out the mark's own version
     /// (`sent`), which its writer holds. `views`: the session's branch
-    /// views; the asked-for mark and its resolution are also readable
-    /// through a cell the reader reads through one of them (R19 through
-    /// the head), the inputs never are.
+    /// views; a mark or resolution of the walk R19 does not admit on its
+    /// own key is admitted read through a head
+    /// ([`Self::merge_row_through_head`]); the inputs never are.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn merge_inputs(
         &self,
@@ -739,7 +742,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         views: &[ViewBase],
         extras: &mut MergeExtras,
     ) -> Result<(), Error> {
-        let asked = (key.to_vec(), at);
         let mut todo = vec![(key.to_vec(), at)];
         let mut seen = BTreeSet::new();
         let merges = self.merge_table()?;
@@ -764,10 +766,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 )
                 .await?
                 {
-                    // Read through a head copy: the mark and resolution
-                    // only, never the base's versions it names.
-                    if (key.clone(), at) == asked
-                        && self.merge_row_through_head(&image, views, reader).await?
+                    // Read through a head (R19): a mark or resolution only,
+                    // never the base's versions it names, which stay
+                    // under their own read policy (`input_version`). The
+                    // predicate itself is the guard, whichever mark of
+                    // the walk this is.
+                    if self.merge_row_through_head(&image, views, reader).await?
                     {
                         extras.push_image(image);
                     }

@@ -3276,7 +3276,11 @@ reader who may read the head copy but not the base row reads the base's
 resolution; until one exists the cell is `merge-pending`, as with
 `key-pending`, and a strict read fails with `merge-pending`. The same
 holds for a head mark whose inputs name base versions (a first copy built
-on the base): such a reader reads its resolution.
+on the base): such a reader reads its resolution. The mark rows it receives do
+name base versions (their refs and seqs), so such a reader learns that
+the base row has versions at those seqs and that a merge happened there,
+never their contents: the shape of the base row's history behind the
+cell it reads, which a plaintext reader of the head does not learn.
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
 order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and

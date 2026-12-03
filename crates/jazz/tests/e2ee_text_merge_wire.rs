@@ -2416,3 +2416,189 @@ fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
     assert_eq!(r1.len(), 1);
     assert!(got(r1[0]), "M1's resolution reaches the frozen reader");
 }
+
+// ---- reading through the head: what is never admitted ----
+
+/// The draft view over main, for a peer of the draft.
+fn draft_over_main() -> ReadOpts {
+    ReadOpts::default().branch_view(
+        branch_of(0x20),
+        Some(jazz::protocol::BranchViewBase::Current(branch_of(0x10))),
+    )
+}
+
+/// Whether `log` carried any of the authority's merge rows of the mark at
+/// `at` on main (the mark or its resolution).
+fn got_main_merge(core: &Db, log: &Log, at: u64) -> bool {
+    let merges = stored_table(core, MERGE_RESOLUTIONS);
+    let shipped = shipped(log, &merges);
+    ["mark", "resolution"].into_iter().any(|role| {
+        main_merge_ids(core, role, at)
+            .into_iter()
+            .any(|id| shipped.iter().any(|(i, _)| *i == id))
+    })
+}
+
+/// R19 through the head admits a base merge only for a cell whose origin
+/// it is. The draft copy writes its own body, so its body no longer
+/// inherits main's cell; main then merges again. A draft-only reader of
+/// the copy, live through the draft view over main, gets neither the new
+/// mark nor its resolution: not through the copy (its cell's origin is
+/// its own), nor as main's row read through the view (the copy masks it).
+#[test]
+fn a_draft_copy_with_its_own_body_admits_no_later_main_merge() {
+    let core = branched_core();
+    let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
+    let (alice, _) = join_branched(&core, 0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join_branched(&core, 0x52, 0x10, Some(on_main));
+    let (reader, received) = join_branched(&core, 0x53, 0x20, Some(draft_over_main()));
+    let peers = [&alice, &bob, &reader];
+    pump_branched(&core, &peers);
+    let on_draft = jazz::db::WriteTarget::BranchView {
+        head: branch_of(0x20),
+        base: Some(jazz::protocol::BranchViewBase::Current(branch_of(0x10))),
+    };
+    update_doc(
+        &alice,
+        on_draft,
+        "body",
+        Value::Bytes(seal("the draft's own")),
+    );
+    pump_branched(&core, &peers);
+    let at = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
+    resolve_on_main(&core, at);
+    pump_branched(&core, &peers);
+    assert!(
+        !got_main_merge(&core, &received, at),
+        "main's merge after the copy wrote its own body reaches the draft reader"
+    );
+}
+
+/// R19 through the head admits a base row read through a view only when
+/// that view's result holds it. The reader reads the draft over main as
+/// of a capture (it could read main then; the doc moves to another team
+/// after), and live through the draft view over main with a filter the
+/// doc fails. Main merges again after the cut: its frozen view shows the
+/// row as of the cut, and its live view leaves the row out, so the new
+/// merge reaches it through neither.
+#[test]
+fn a_draft_view_that_leaves_the_row_out_admits_none_of_its_merges() {
+    use jazz::protocol::BranchViewBase;
+    let core = branched_core();
+    let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
+    let (alice, _) = join_branched(&core, 0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join_branched(&core, 0x52, 0x10, Some(on_main.clone()));
+    let mut claims = branch_claims(0x20);
+    claims.insert(
+        jazz::query::provider_claim_key("team"),
+        Value::String("red".to_owned()),
+    );
+    let (reader, received) = join_with_claims(&core, 0x53, claims, Some(on_main));
+    let peers = [&alice, &bob, &reader];
+    pump_branched(&core, &peers);
+    let snapshot = block_on(core.capture_snapshot()).unwrap();
+    pump_branched(&core, &peers);
+    update_doc(
+        &alice,
+        jazz::db::WriteTarget::BranchView {
+            head: branch_of(0x10),
+            base: None,
+        },
+        "team",
+        Value::String("blue".to_owned()),
+    );
+    pump_branched(&core, &peers);
+    let frozen = ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default().branch_view(
+            branch_of(0x20),
+            Some(BranchViewBase::Snapshot {
+                branch: branch_of(0x10),
+                snapshot,
+            }),
+        )
+    };
+    let all = reader.prepare_query(&Query::from("docs")).unwrap();
+    let _frozen_read = block_on(reader.subscribe(&all, frozen)).unwrap();
+    let filtered = reader
+        .prepare_query(&Query::from("docs").filter(eq(col("title"), lit("not this one"))))
+        .unwrap();
+    let _filtered_read = block_on(reader.subscribe(
+        &filtered,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..draft_over_main()
+        },
+    ))
+    .unwrap();
+    pump_branched(&core, &peers);
+    let at = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
+    resolve_on_main(&core, at);
+    pump_branched(&core, &peers);
+    assert!(
+        !got_main_merge(&core, &received, at),
+        "main's merge reaches a reader whose live view leaves the row out"
+    );
+}
+
+/// R19 through the head admits a base merge through a copy only when the
+/// reader may read the copy. The draft reader reads its draft copy, which
+/// wrote its own body. Main then merges, and alice copies the doc into a
+/// third branch the reader may not read: that copy's body inherits main's
+/// mark. Main's resolution does not reach the reader through it.
+#[test]
+fn a_copy_the_reader_may_not_read_admits_none_of_its_merges() {
+    let core = branched_core();
+    let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
+    let (alice, _) = join_branched(&core, 0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join_branched(&core, 0x52, 0x10, Some(on_main));
+    let (reader, received) = join_branched(&core, 0x53, 0x20, Some(draft_over_main()));
+    let peers = [&alice, &bob, &reader];
+    pump_branched(&core, &peers);
+    let over_main = |head: u8| jazz::db::WriteTarget::BranchView {
+        head: branch_of(head),
+        base: Some(jazz::protocol::BranchViewBase::Current(branch_of(0x10))),
+    };
+    update_doc(
+        &alice,
+        over_main(0x20),
+        "body",
+        Value::Bytes(seal("the draft's own")),
+    );
+    pump_branched(&core, &peers);
+    let at = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
+    update_doc(
+        &alice,
+        over_main(0x30),
+        "title",
+        Value::String("elsewhere".to_owned()),
+    );
+    pump_branched(&core, &peers);
+    let elsewhere = jazz::db::branch_key_for_test(&branch_of(0x30));
+    let copy = block_on(core.all(
+        &core.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::default().branch_view(branch_of(0x30), None),
+    ))
+    .unwrap();
+    assert_eq!(copy.len(), 1, "the third branch holds a copy");
+    assert!(
+        matches!(
+            block_on(core.cell_origin_for_test(
+                "docs",
+                doc(),
+                &elsewhere,
+                "body",
+                copy[0].seq().seq
+            ))
+            .unwrap(),
+            CellOrigin::Pending(..)
+        ),
+        "its body inherits main's mark"
+    );
+    resolve_on_main(&core, at);
+    pump_branched(&core, &peers);
+    assert!(
+        !got_main_merge(&core, &received, at),
+        "main's merge reaches a reader through a copy it may not read"
+    );
+}

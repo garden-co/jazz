@@ -15584,7 +15584,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
                 let merges_here = inner.merges_on_link(self.session_features(index));
                 let merges_table = inner.merge_table().ok().map(|table| table.stored);
-                // Merge rows admitted through a head copy the session holds,
+                // Merge rows admitted through a head copy the session may read,
                 // not by R19 on their own key ([`Store::merge_row_through_head`]).
                 let mut through_head: HashSet<(String, RowUuid, Vec<u8>)> = HashSet::new();
                 let view_bases = if merges_here {
@@ -15601,7 +15601,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 && readable(inner, &policies, table, *row, key, policy).await?))
                     {
                         // The base's mark or resolution of a cell a head copy
-                        // the session holds inherits ships with it, read
+                        // the session may read inherits ships with it, read
                         // through the head (R19, SPEC 11): a resolution of it
                         // that arrives later reaches a reader of the head who
                         // may not read the base row.

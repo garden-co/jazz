@@ -599,9 +599,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             loaded.insert(mark, found);
         }
         // The marks the value needs: the top, and below each pending one
-        // the marks its inputs name. A resolved mark needs none of its
-        // inputs (they serve only to check it), so a mark below only
-        // resolved ones may be missing: those marks then go unchecked.
+        // the marks its inputs name. A resolved mark's value is its
+        // resolution's, so a mark below only resolved ones may be missing:
+        // those resolved marks are then taken without their inputs, exactly
+        // as a resolved mark whose own inputs are not held is (`load_mark`).
+        // They go unchecked (`merge-mismatch` needs the inputs), and a
+        // `merged` value that does not decrypt reads `invalid-ciphertext`
+        // rather than being derived from them.
         let mut needed = vec![top.clone()];
         let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
         while let Some(mark) = needed.pop() {
