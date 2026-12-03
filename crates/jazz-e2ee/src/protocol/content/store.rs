@@ -856,8 +856,8 @@ impl EpochDepths {
 /// version's key, and checks the opened key against the marker of the
 /// version the link names: the step of the walk that saving and loading a
 /// document share. `None` when there is no link, or the link or the marker
-/// does not open or is of a mechanism this reader does not route. A
-/// provider failure fails.
+/// does not open, is of a mechanism this reader does not route, or is of
+/// one that holds no key for it. A provider failure fails.
 fn derive_below(
     registry: &Registry,
     space: &HeldSpace,
@@ -870,9 +870,13 @@ fn derive_below(
     };
     let successor = &space.successors[depth - 1];
     let context = successor.history_context(&space.application, &space.scope)?;
-    let Outcome::Ok(opened) = key_crypto::unwrap(registry, key, &context, &successor.history)?
-    else {
-        return Ok(None);
+    // As a space reader does, a mechanism that holds no key for this link
+    // ends the walk, like one this reader does not route.
+    let opened = match key_crypto::unwrap(registry, key, &context, &successor.history) {
+        Ok(Outcome::Ok(opened)) => opened,
+        Ok(Outcome::Invalid | Outcome::Unsupported)
+        | Err(ProtocolError::Crypto(Error::NoKeyForMechanism)) => return Ok(None),
+        Err(error) => return Err(error),
     };
     let version = target.checked_sub(1).map(|at| &space.successors[at]);
     Ok(
@@ -2074,7 +2078,7 @@ mod tests {
     /// `cargo test --release -p jazz-e2ee --lib held_document_timing --
     /// --ignored --nocapture`.
     #[test]
-    #[ignore = "timing harness; run by hand in a release build"]
+    #[ignore = "#1787: timing harness; run manually with --ignored for the SPEC §3.8 figures"]
     fn held_document_timing() {
         use std::time::Instant;
         // A thousand rotations need more random bytes than the fixed source.

@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 
 use common::TestRandom;
 use common::mechanisms::{
-    FLAKY_SEAL, FLAKY_WRAP, UNROUTED_SEAL, custom_registry, flaky_registry, relabelled,
-    sealing_with,
+    FLAKY_SEAL, FLAKY_WRAP, NO_KEY_WRAP, UNROUTED_SEAL, custom_registry, flaky_registry,
+    no_key_wrap_registry, relabelled, sealing_with,
 };
 use common::space::*;
 use content_support::*;
@@ -1380,4 +1380,37 @@ fn derivation_walks_through_a_carried_depth() {
         .unwrap();
     assert_eq!(reloaded.unsupported, vec![unreadable]);
     assert_eq!(marks(&reloaded.space.unwrap()), marks(held));
+}
+
+/// A history link whose custom key-wrap mechanism holds no key for it
+/// ends that walk only, as a mechanism this reader does not route does:
+/// the load keeps the stored key and is neither a failure nor a rejection.
+#[test]
+fn a_history_link_without_a_key_for_its_mechanism_ends_the_walk_only() {
+    let (registry, no_key) = no_key_wrap_registry();
+    let mut world = World::with_registry(79, registry);
+    world.account_with(
+        ALICE,
+        MechanismConfig {
+            key_wrap: NO_KEY_WRAP.into(),
+            ..MechanismConfig::default()
+        },
+    );
+    world.add_member(ALICE);
+    world.create(ALICE);
+    world.rotate(ALICE);
+    let space = acquire_held(&world, ALICE, ROW);
+    let document = decode_document(&stored(&world, &space)).unwrap();
+    assert_eq!(document.keys.len(), 1, "the root key is derived");
+    let owner = owner(&world, ALICE);
+    let loaded = owner.load(&document).unwrap();
+    assert_eq!(
+        marks(&loaded.space.unwrap()),
+        vec![(0, KeyMark::Published), (1, KeyMark::Published)]
+    );
+
+    no_key.store(true, Ordering::SeqCst);
+    let loaded = owner.load(&document).unwrap();
+    assert!(loaded.rejected.is_empty());
+    assert_eq!(marks(&loaded.space.unwrap()), vec![(1, KeyMark::Published)]);
 }
