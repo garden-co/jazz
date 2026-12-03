@@ -14700,11 +14700,42 @@ fn migration_path(
     target: &JazzSchema,
     admitted: impl Fn(&crate::ids::SchemaVersionId) -> bool,
 ) -> Vec<(JazzSchema, Vec<MigrationLens>)> {
+    use crate::ids::SchemaVersionId;
+    /// The app's migrations by version, built once per walk: the walk
+    /// visits each version and looks up its source, lenses and compatible
+    /// versions, which scanning the lists for would make quadratic.
+    struct Index<'a> {
+        /// The first shipped schema of each version.
+        schemas: BTreeMap<SchemaVersionId, &'a JazzSchema>,
+        /// The lenses into each version, by ascending source.
+        into: BTreeMap<SchemaVersionId, Vec<&'a MigrationLens>>,
+        /// The shipped schemas of each compatibility id, in shipped order,
+        /// built when a version no lens leads into first needs them.
+        compatible: std::cell::OnceCell<BTreeMap<SchemaVersionId, Vec<&'a JazzSchema>>>,
+        shipped: &'a [JazzSchema],
+    }
+    impl<'a> Index<'a> {
+        fn compatible(&self, id: SchemaVersionId) -> &[&'a JazzSchema] {
+            self.compatible
+                .get_or_init(|| {
+                    let mut compatible: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                    for schema in self.shipped {
+                        compatible
+                            .entry(schema.compatibility_id())
+                            .or_default()
+                            .push(schema);
+                    }
+                    compatible
+                })
+                .get(&id)
+                .map_or(&[], Vec::as_slice)
+        }
+    }
     fn walk(
-        migrations: &Migrations,
+        index: &Index<'_>,
         schema: &JazzSchema,
-        admitted: &dyn Fn(&crate::ids::SchemaVersionId) -> bool,
-        visiting: &mut BTreeSet<crate::ids::SchemaVersionId>,
+        admitted: &dyn Fn(&SchemaVersionId) -> bool,
+        visiting: &mut BTreeSet<SchemaVersionId>,
     ) -> Option<Vec<(JazzSchema, Vec<MigrationLens>)>> {
         let version = schema.version_id();
         if admitted(&version) {
@@ -14713,26 +14744,18 @@ fn migration_path(
         if !visiting.insert(version) {
             return None;
         }
-        let path = step(migrations, schema, admitted, visiting);
+        let path = step(index, schema, admitted, visiting);
         visiting.remove(&version);
         path
     }
     fn step(
-        migrations: &Migrations,
+        index: &Index<'_>,
         schema: &JazzSchema,
-        admitted: &dyn Fn(&crate::ids::SchemaVersionId) -> bool,
-        visiting: &mut BTreeSet<crate::ids::SchemaVersionId>,
+        admitted: &dyn Fn(&SchemaVersionId) -> bool,
+        visiting: &mut BTreeSet<SchemaVersionId>,
     ) -> Option<Vec<(JazzSchema, Vec<MigrationLens>)>> {
         let version = schema.version_id();
-        let source_of = |id: crate::ids::SchemaVersionId| {
-            migrations.schemas.iter().find(|s| s.version_id() == id)
-        };
-        let mut into: Vec<&MigrationLens> = migrations
-            .lenses
-            .iter()
-            .filter(|lens| lens.target == version)
-            .collect();
-        into.sort_by_key(|lens| lens.source);
+        let into = index.into.get(&version).map_or(&[][..], Vec::as_slice);
         if !into.is_empty() {
             // Every lens's source is admitted first, as on the authority,
             // so this version is named by the lens from the smallest one
@@ -14740,11 +14763,11 @@ fn migration_path(
             // lens from a version the app's migrations lack leaves no
             // path: without it this version could be named otherwise.
             let mut path: Vec<(JazzSchema, Vec<MigrationLens>)> = Vec::new();
-            for lens in &into {
-                let source = source_of(lens.source)?;
-                for step in walk(migrations, source, admitted, visiting)? {
-                    let version = step.0.version_id();
-                    if !path.iter().any(|(s, _)| s.version_id() == version) {
+            let mut on_path = BTreeSet::new();
+            for lens in into {
+                let source = index.schemas.get(&lens.source)?;
+                for step in walk(index, source, admitted, visiting)? {
+                    if on_path.insert(step.0.version_id()) {
                         path.push(step);
                     }
                 }
@@ -14757,14 +14780,14 @@ fn migration_path(
         }
         // No lens leads here: from the smallest compatible version one
         // leads into (or this store admitted), by an empty lens.
-        let compatibility = schema.compatibility_id();
-        let mut anchors: Vec<&JazzSchema> = migrations
-            .schemas
+        let mut anchors: Vec<&JazzSchema> = index
+            .compatible(schema.compatibility_id())
             .iter()
-            .filter(|s| s.version_id() != version && s.compatibility_id() == compatibility)
+            .copied()
+            .filter(|s| s.version_id() != version)
             .filter(|s| {
                 let id = s.version_id();
-                admitted(&id) || migrations.lenses.iter().any(|lens| lens.target == id)
+                admitted(&id) || index.into.contains_key(&id)
             })
             .collect();
         anchors.sort_by_key(|s| s.version_id());
@@ -14772,7 +14795,7 @@ fn migration_path(
             let Ok(empty) = MigrationLens::new(anchor.version_id(), version, Vec::new()) else {
                 continue;
             };
-            if let Some(mut path) = walk(migrations, anchor, admitted, visiting) {
+            if let Some(mut path) = walk(index, anchor, admitted, visiting) {
                 path.push((schema.clone(), vec![empty]));
                 return Some(path);
             }
@@ -14783,8 +14806,23 @@ fn migration_path(
     if admitted(&target.version_id()) {
         return Vec::new();
     }
+    let mut index = Index {
+        schemas: BTreeMap::new(),
+        into: BTreeMap::new(),
+        compatible: std::cell::OnceCell::new(),
+        shipped: &migrations.schemas,
+    };
+    for schema in &migrations.schemas {
+        index.schemas.entry(schema.version_id()).or_insert(schema);
+    }
+    for lens in &migrations.lenses {
+        index.into.entry(lens.target).or_default().push(lens);
+    }
+    for lenses in index.into.values_mut() {
+        lenses.sort_by_key(|lens| lens.source);
+    }
     let mut visiting = BTreeSet::new();
-    match walk(migrations, target, &admitted, &mut visiting) {
+    match walk(&index, target, &admitted, &mut visiting) {
         Some(path) if path.len() > 1 || !path[0].1.is_empty() => path,
         _ => Vec::new(),
     }
