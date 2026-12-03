@@ -1070,6 +1070,46 @@ fn a_resolution_arriving_mid_transaction_leaves_its_reads_stable() {
     db.abandon_transaction_handle(open).unwrap();
 }
 
+/// Contract: a transaction whose snapshot predates a mark's resolution,
+/// and that first reads the row only after the resolution arrived, derives
+/// the mark as its snapshot shows it, and never offers the mark (resolved
+/// since) to its resolver. Alice-2 holds the inputs; it pins its snapshot
+/// by reading another table first.
+///
+/// ```text
+/// alice-2 ──begin──read projects (pins)──────────────read docs: "a B C"
+/// alice-1 (tampering) ──resolve "a B C!"──► authority ──► alice-2
+///                                           alice-2's resolver: no candidate
+/// ```
+#[test]
+fn a_mark_resolved_after_the_snapshot_is_not_offered_for_resolving() {
+    let net = Net::with(false, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.devices[1].client.tamper_resolutions_for_test(true);
+    let db = &net.devices[2].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("projects")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))
+    .unwrap();
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(
+        tx_body(db, open, row).unwrap().as_deref(),
+        Some("a B C"),
+        "the transaction derives the mark at its snapshot"
+    );
+    let metrics = net.metrics(2);
+    assert_eq!(metrics.unresolved, 0, "offered for resolving: {metrics:?}");
+    db.abandon_transaction_handle(open).unwrap();
+}
+
 /// Contract: a resolution that lands after a serializable transaction's
 /// snapshot gives a cell the transaction could not derive its value. A
 /// device that holds the merged row and its mark but not the inputs fails
