@@ -1395,10 +1395,11 @@ pub fn derive_e2ee_policies(
         put(TEST_EVENTS, immutable(PolicyExpr::False, PolicyExpr::False));
     }
     // Text merges (protocol §1.3, §5.7). A session reads a row iff it may
-    // read the target row (R19), through every encrypted table. It inserts
-    // none through a policy: Core writes the marks as system writes, and
-    // the resolution insert rule (R20) is Core's, beside the write guard.
-    // No writer updates or deletes a row (the guard, H7).
+    // read the target row (R19), through every encrypted table. No policy
+    // admits an insert: Core writes marks and copies as system writes, and
+    // a session's resolution is admitted by Core's insert rule (R20,
+    // `jazz_db::db::text_resolutions`), never by this policy. No writer
+    // updates or deletes a row (the guard, H7).
     if has_merge_resolutions(schema) {
         let encrypted: Vec<String> = entries
             .keys()

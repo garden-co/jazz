@@ -43,7 +43,8 @@ pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
-    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
+    fail_session_fanout_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
+    set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
@@ -57,6 +58,8 @@ pub use large_ops::{
 pub(crate) mod sync;
 #[path = "text_marks.rs"]
 mod text_marks;
+#[path = "text_resolutions.rs"]
+mod text_resolutions;
 pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
@@ -2258,6 +2261,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 composite_scans: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                mask_queries: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                opening_mask_deferrals: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
@@ -2365,6 +2372,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
                 origin_lookups: Cell::new(0),
+                core_merge_write: Cell::new(false),
+                unit_shape: Cell::new((0, false)),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -8075,6 +8084,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Start a unit: write checks wait for [`Store::finish_checks`].
     pub(crate) fn defer_checks(&self) {
         *self.deferred.borrow_mut() = Some(Vec::new());
+        self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
     }
@@ -8113,6 +8123,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Drop a unit's pending checks (it rolled back).
     pub(crate) fn abandon_checks(&self) {
         *self.deferred.borrow_mut() = None;
+        self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
     }
@@ -8140,6 +8151,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         grounded: Arc<GroundedRows>,
         inserted: Arc<InsertedRows>,
     ) -> Result<(), Error> {
+        // A resolution is its commit's only write (E2EE R20).
+        self.resolution_alone()?;
         let pending = self.deferred.borrow_mut().take().unwrap_or_default();
         let trusted = std::mem::take(&mut *self.trusted_rows.borrow_mut());
         let mut inserted = inserted;
@@ -10345,6 +10358,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let table = &write.table;
         let table_name = &write.source.name;
         self.validate_write_cells(write, &cells)?;
+        // `__e2ee_merge_resolutions` takes Core's rows and sessions'
+        // resolutions under R20, never under an application policy.
+        let merge = self
+            .admit_merge_insert(write, &cells, stamp, who, seq)
+            .await?;
         if let Target::Exact(selector) | Target::View { head: selector, .. } = target
             && !table.branch_by.is_empty()
         {
@@ -10497,7 +10515,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // The row had no version, the unit's own writes included: a fresh
         // insert.
         self.note_unit_insert(table, row, &key);
-        if let Some(author) = self.checked(who) {
+        if merge == text_resolutions::MergeInsert::Resolution {
+            #[cfg(debug_assertions)]
+            self.assert_one_resolution(&cells).await?;
+        } else if let Some(author) = self.checked(who) {
             self.write_check(
                 &write.policies,
                 &write.source,
@@ -12111,6 +12132,13 @@ struct Store<
     /// How many mark lookups cell origins have made.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) origin_lookups: Cell<u64>,
+    /// Whether Core is inserting its own mark or copy row, which no other
+    /// writer may (E2EE R20, [`text_resolutions`]).
+    pub(crate) core_merge_write: Cell<bool>,
+    /// The unit being applied, as R20 sees it: how many writes it made
+    /// (Core's own merge rows aside) and whether one was a resolution,
+    /// which must be the unit's only write ([`text_resolutions`]).
+    pub(crate) unit_shape: Cell<(u32, bool)>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
@@ -12333,6 +12361,14 @@ struct Store<
     /// `Db::composite_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
     composite_scans: Cell<usize>,
+    /// Base queries branch-view masks ran (see
+    /// `Db::mask_queries_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    mask_queries: Cell<usize>,
+    /// Head rows a branch view's opening left to judge once their base
+    /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) opening_mask_deferrals: Cell<usize>,
     /// The tables commit seq recovery scanned since the store opened (see
     /// `Db::seq_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -13173,6 +13209,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         retention: Option<&BTreeSet<String>>,
     ) -> Result<WriteHandle, Error> {
         let op = &prepared.op;
+        if self.deferred.borrow().is_some() && !self.core_merge_write.get() {
+            let (writes, resolution) = self.unit_shape.get();
+            self.unit_shape.set((writes + 1, resolution));
+        }
         let author = match who {
             Who::Session(author) | Who::Attributed(author) => author,
             Who::Local => self.stamp_author(),
