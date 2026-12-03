@@ -1553,6 +1553,145 @@ fn a_shallower_record_read_never_replaces_the_verified_pin() {
     });
 }
 
+/// `bytes`, a held-chain record of `device`, with its cut moved `by`
+/// later (positions are the authority's clock, in microseconds) and signed
+/// again by the device: reads count as stale against that prefix until the
+/// authority's clock passes the cut.
+fn with_later_cut(device: &Device, bytes: &[u8], by: u64) -> Vec<u8> {
+    let mut record = HeldChainRecord::decode(bytes).unwrap();
+    record.through = Position(record.through.0 + by);
+    let signing = device.client.device().unwrap().signing.clone();
+    let registry = Registry::builtin();
+    let signer = registry
+        .signer(signing.public.mechanism.as_mechanism())
+        .unwrap();
+    record.signature = signer
+        .sign(&signing, &record.signed_bytes().unwrap())
+        .unwrap();
+    record.encode().unwrap()
+}
+
+/// Contract: a record save that succeeds never moves the pin back. The
+/// pin is deeper than the read the save records, and the store shallower
+/// than both: the save writes the read's prefix, and the pin stays the
+/// deeper prefix, so a later read that hides a version inside it is a
+/// fork.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 ── s3 (record 3, pinned; its cut a little later)
+/// alice adds s4; bob's save meets record 1, the retry fails (store: 1)
+/// bob, an earlier read without s3 ──► record 2 written, pin stays 3
+/// the server passes the pin's cut; shown without s3 ──► fork at 3
+/// ```
+#[test]
+fn a_saved_record_shallower_than_the_pin_never_replaces_it() {
+    /// How much later than its read the pin's cut is moved: past the
+    /// reads up to the in-between save, which then waits it out.
+    const LATER: u64 = 10_000_000;
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (scope, name, shallower) = bob.record();
+        alice.rotate(&server, space);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, deeper) = bob.record();
+        assert_eq!(HeldChainRecord::decode(&deeper).unwrap().depth, 3);
+        let pinned_cut = HeldChainRecord::decode(&deeper).unwrap().through.0 + LATER;
+        bob.store
+            .overwrite(&scope, &name, with_later_cut(&bob, &deeper, LATER));
+
+        // Armed, the next record save first meets record 1 and the retry
+        // fails.
+        let saves = Rc::new(std::cell::Cell::new(None::<u32>));
+        let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
+            let (store, saves, name) = (bob.store.clone(), saves.clone(), name.clone());
+            move |scope, doc, _, _| {
+                let (store, shallower) = (store.clone(), shallower.clone());
+                let step = (doc == name).then(|| saves.get()).flatten();
+                if let Some(step) = step {
+                    saves.set(Some(step + 1));
+                }
+                Box::pin(async move {
+                    match step {
+                        Some(0) => {
+                            let incarnation = store.open_scope(scope).await.unwrap();
+                            let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
+                            store
+                                .save(scope, incarnation, doc, &shallower, current)
+                                .await
+                                .unwrap();
+                            Ok(())
+                        }
+                        Some(1) => Err(StoreError::Failed("the retry fails".to_owned())),
+                        _ => Ok(()),
+                    }
+                })
+            }
+        });
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
+        let (db, link) = session(&client, &server, bob.who, &settings, 3, None);
+        let runtime = Device {
+            who: bob.who,
+            client,
+            db,
+            store: bob.store.clone(),
+            _link: link,
+        };
+        runtime.activate(&server);
+        assert_eq!(
+            runtime.acquire(&server, space).unwrap(),
+            SpaceKeyState::Held
+        );
+        let seen = observe_reports(&runtime.client);
+
+        alice.rotate(&server, space);
+        saves.set(Some(0));
+        let failed = runtime.acquire(&server, space);
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(
+            saves.get(),
+            Some(2),
+            "the conflict and the failed retry ran"
+        );
+        assert_eq!(recorded_depth(&runtime), 1);
+
+        runtime
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 3)));
+        let read = runtime.acquire(&server, space);
+        assert!(matches!(read, Ok(SpaceKeyState::Held)), "{read:?}");
+        assert_eq!(forks(&seen.borrow()), []);
+        assert_eq!(
+            recorded_depth(&runtime),
+            2,
+            "the in-between prefix is written"
+        );
+        let (_, _, between) = runtime.record();
+        let between_cut = HeldChainRecord::decode(&between).unwrap().through.0;
+        assert!(between_cut < pinned_cut, "the read was not earlier");
+
+        std::thread::sleep(std::time::Duration::from_micros(
+            pinned_cut - between_cut + 100_000,
+        ));
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let refused = runtime.acquire(&server, space);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 3, .. }]),
+            "{reported:?}"
+        );
+    });
+}
+
 /// Bob's device again on his store, with an application that also allows
 /// a second signature mechanism: the signing mechanisms it routes differ
 /// from those its held-chain record was verified with.
