@@ -2224,6 +2224,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 composite_scans: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                mask_queries: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
@@ -11946,6 +11948,10 @@ struct Store<
     /// `Db::composite_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
     composite_scans: Cell<usize>,
+    /// Base queries branch-view masks ran (see
+    /// `Db::mask_queries_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    mask_queries: Cell<usize>,
     /// The tables commit seq recovery scanned since the store opened (see
     /// `Db::seq_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]

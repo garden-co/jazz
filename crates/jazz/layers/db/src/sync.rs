@@ -6643,6 +6643,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Some(query) => {
                 let mut out = Vec::new();
                 for chunk in ids.chunks(500) {
+                    #[cfg(any(test, feature = "testing"))]
+                    self.mask_queries.set(self.mask_queries.get() + 1);
                     out.extend(
                         self.run(&query.narrowed(chunk), policy, &mask.base_read)
                             .await?
@@ -6693,29 +6695,33 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// requested when it was read). Those are judged again once they have
     /// (`Session::deferred_masks`), so one missing chunk holds back only
     /// its own row.
+    ///
+    /// A failed batch is split in halves until each part either succeeds
+    /// or is one waiting row: `k` waiting rows of `n` cost about
+    /// `2k·log2(n/k)` more queries, not `n`.
     async fn masking_rows_or_waiting(
         &self,
         policy: Option<AuthorSubject>,
         policies: &Schema,
         mask: &fanout::ViewMask,
     ) -> Result<(Vec<(String, RowUuid, Vec<u8>)>, Vec<RowUuid>), Error> {
-        let heads = self.mask_heads(mask).await?;
-        let (masked, waiting) = match self.masked(policy, policies, mask, &heads).await {
-            Ok(masked) => (masked, Vec::new()),
-            Err(error) if crate::large::is_missing(&error) => {
-                // Row by row, to tell the rows that wait from the rest.
-                let (mut masked, mut waiting) = (Vec::new(), Vec::new());
-                for row in heads {
-                    match self.masked(policy, policies, mask, &[row]).await {
-                        Ok(found) => masked.extend(found),
-                        Err(error) if crate::large::is_missing(&error) => waiting.push(row),
-                        Err(error) => return Err(error),
+        let mut parts = vec![self.mask_heads(mask).await?];
+        let (mut masked, mut waiting) = (Vec::new(), Vec::new());
+        while let Some(mut part) = parts.pop() {
+            match self.masked(policy, policies, mask, &part).await {
+                Ok(found) => masked.extend(found),
+                Err(error) if crate::large::is_missing(&error) => {
+                    if part.len() == 1 {
+                        waiting.extend(part);
+                    } else {
+                        let rest = part.split_off(part.len() / 2);
+                        parts.push(rest);
+                        parts.push(part);
                     }
                 }
-                (masked, waiting)
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
-        };
+        }
         let masked = masked
             .into_iter()
             .map(|row| (mask.table.clone(), row, mask.head.clone()))
@@ -11677,6 +11683,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[doc(hidden)]
     pub fn composite_scans_for_test(&self) -> usize {
         self.inner.composite_scans.get()
+    }
+
+    /// How many base queries branch-view masks ran: what judging whether
+    /// head rows mask base rows cost.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn mask_queries_for_test(&self) -> usize {
+        self.inner.mask_queries.get()
     }
 
     /// The tables this store scanned for its newest commit seq since it
