@@ -1,12 +1,19 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { initialize, assertCompatible, setJsonSchemaValidator } = vi.hoisted(() => ({
-  initialize: vi.fn(),
-  assertCompatible: vi.fn(),
-  setJsonSchemaValidator: vi.fn(),
-}));
+const { initialize, initializePlain, assertCompatible, setJsonSchemaValidator } = vi.hoisted(
+  () => ({
+    initialize: vi.fn(),
+    initializePlain: vi.fn(),
+    assertCompatible: vi.fn(),
+    setJsonSchemaValidator: vi.fn(),
+  }),
+);
 
 vi.mock("jazz-wasm", () => ({ default: initialize, setJsonSchemaValidator }));
+vi.mock("jazz-wasm/plain", () => ({ default: initializePlain, setJsonSchemaValidator }));
 vi.mock("./native-artifact-compatibility.js", () => ({
   assertNativeArtifactCompatibility: assertCompatible,
 }));
@@ -19,6 +26,7 @@ let fetchWasm: ReturnType<typeof vi.fn<typeof fetch>>;
 beforeEach(async () => {
   vi.resetModules();
   initialize.mockReset().mockResolvedValue(undefined);
+  initializePlain.mockReset().mockResolvedValue(undefined);
   assertCompatible.mockReset();
   setJsonSchemaValidator.mockReset();
   ({ loadWasmModule } = await import("./wasm-loader.js"));
@@ -28,7 +36,10 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", fetchWasm);
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("browser WASM URL initialization", () => {
   it("shares one fetch and initialization across concurrent and later callers", async () => {
@@ -140,5 +151,133 @@ describe("browser WASM streaming compilation", () => {
     expect(initialize).not.toHaveBeenCalled();
     await expect(loadWasmModule(runtime)).resolves.toBeDefined();
     expect(fetchWasm).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the plain build", () => {
+  it("loads only the plain glue, through the bundler's own URL, and checks its own fingerprint", async () => {
+    const plain = await loadWasmModule(undefined, "plain");
+    expect(initializePlain).toHaveBeenCalledTimes(1);
+    expect(initializePlain).toHaveBeenCalledWith();
+    expect(initialize).not.toHaveBeenCalled();
+    expect(fetchWasm).not.toHaveBeenCalled();
+    expect(assertCompatible).toHaveBeenCalledWith(plain, "plain WASM", expect.any(Array));
+    // The full build in the same realm is its own module, checked as the full build.
+    const full = await loadWasmModule(undefined);
+    expect(full).not.toBe(plain);
+    expect(initialize).toHaveBeenCalledTimes(1);
+    expect(assertCompatible).toHaveBeenLastCalledWith(full, "WASM", expect.any(Array));
+  });
+
+  it("loads the build a broker worker's sources name", async () => {
+    await loadWasmModule({ wasmVariant: "plain" });
+    expect(initializePlain).toHaveBeenCalledTimes(1);
+    expect(initialize).not.toHaveBeenCalled();
+    expect(assertCompatible).toHaveBeenLastCalledWith(
+      expect.anything(),
+      "plain WASM",
+      expect.any(Array),
+    );
+  });
+
+  it("refuses a binary the app names, which is the full build's", async () => {
+    for (const named of [
+      runtime,
+      { wasmSource: wasmBinary },
+      { wasmModule: {} as WebAssembly.Module },
+    ])
+      await expect(loadWasmModule(named, "plain")).rejects.toThrow(
+        /plain WASM build cannot load a binary the app names/,
+      );
+    expect(initializePlain).not.toHaveBeenCalled();
+    expect(fetchWasm).not.toHaveBeenCalled();
+  });
+
+  it("refuses a host that ships only the full build's binary", async () => {
+    vi.stubGlobal("location", { href: "file:///srv/app/index.html" });
+    await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
+      /plain WASM build cannot load file:\/\/\/jazz_wasm_bg.wasm/,
+    );
+    expect(initializePlain).not.toHaveBeenCalled();
+  });
+});
+
+describe("the plain build under a bundler that names its binary (Metro)", () => {
+  it("loads the plain binary's URL in a page, and the one the page hands its worker", async () => {
+    vi.resetModules();
+    vi.doMock("./browser-worker-assets.js", () => ({
+      browserRuntimeModuleUrl: () => "https://example.com/app/",
+      bundledWasmUrl: (variant: string) =>
+        `https://example.com/assets/${variant === "plain" ? "jazz_wasm_plain_bg" : "jazz_wasm_bg"}.abc.wasm`,
+    }));
+    try {
+      const { loadWasmModule } = await import("./wasm-loader.js");
+      await loadWasmModule(undefined, "plain");
+      expect(fetchWasm).toHaveBeenLastCalledWith(
+        "https://example.com/assets/jazz_wasm_plain_bg.abc.wasm",
+      );
+      expect(initializePlain).toHaveBeenCalledTimes(1);
+      // A worker chunk gets the URL from its page as `wasmUrl`.
+      await loadWasmModule(
+        { wasmUrl: "https://example.com/assets/jazz_wasm_plain_bg.def.wasm", wasmVariant: "plain" },
+        "plain",
+      );
+      expect(fetchWasm).toHaveBeenLastCalledWith(
+        "https://example.com/assets/jazz_wasm_plain_bg.def.wasm",
+      );
+      expect(initialize).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("./browser-worker-assets.js");
+    }
+  });
+});
+
+describe("a browser whose bundler shims `process`", () => {
+  it.each(["full", "plain"] as const)(
+    "loads the %s browser glue when the shim has a Node version and nothing else",
+    async (variant) => {
+      vi.stubGlobal("process", { versions: { node: "24.0.0" } });
+
+      await expect(loadWasmModule(undefined, variant)).resolves.toBeDefined();
+
+      const glue = variant === "plain" ? initializePlain : initialize;
+      expect(glue).toHaveBeenCalledTimes(1);
+      expect(glue).toHaveBeenCalledWith();
+    },
+  );
+});
+
+describe("a sealed correctness run in Node", () => {
+  const realProcess = process;
+  beforeEach(() => {
+    vi.stubGlobal("process", realProcess);
+    vi.stubEnv("JAZZ_CORRECTNESS_ARTIFACT_RUN", "1");
+    vi.stubEnv("JAZZ_CORRECTNESS_WASM_PACKAGE", undefined);
+    vi.stubEnv("JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE", undefined);
+  });
+
+  it("rejects a load with no admitted package, for either build, before any initialization", async () => {
+    await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
+      "sealed correctness consumer is missing its admitted plain WASM package",
+    );
+    await expect(loadWasmModule(undefined, "full")).rejects.toThrow(
+      "sealed correctness consumer is missing its admitted WASM package",
+    );
+    expect(initializePlain).not.toHaveBeenCalled();
+    expect(initialize).not.toHaveBeenCalled();
+    expect(fetchWasm).not.toHaveBeenCalled();
+  });
+
+  it("rejects an admitted package without its binary", async () => {
+    const empty = mkdtempSync(join(tmpdir(), "jazz-sealed-wasm-"));
+    try {
+      vi.stubEnv("JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE", empty);
+      await expect(loadWasmModule(undefined, "plain")).rejects.toThrow(
+        `sealed correctness consumer cannot read jazz_wasm_plain_bg.wasm from its admitted plain WASM package (${empty})`,
+      );
+      expect(initializePlain).not.toHaveBeenCalled();
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+    }
   });
 });

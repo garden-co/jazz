@@ -63,6 +63,9 @@ Add these entries to your `wrangler.jsonc`, next to what you already have:
 
 ```jsonc title="wrangler.jsonc"
 {
+  // With a compatibility_date of 2025-09-15 or later: Jazz needs the Node
+  // built-ins (node:fs among them) nodejs_compat gives from that date. Jazz's
+  // own Durable Object tests run on 2026-04-01.
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [

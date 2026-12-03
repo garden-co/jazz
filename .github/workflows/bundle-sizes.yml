@@ -121,7 +121,9 @@ jobs:
             (.jazzToolsVersion | type == "string" and test("^2\\.0\\.0-(alpha|beta)\\.[0-9]+$")) and
             (.thinClientAddedGzipBytes | type == "number" and . > 0) and
             (.wasmGzipBytes | type == "number" and . > 0) and
-            (.wasmRawBytes | type == "number" and . > 0)
+            (.wasmRawBytes | type == "number" and . > 0) and
+            (.wasmPlainGzipBytes | type == "number" and . > 0) and
+            (.wasmPlainRawBytes | type == "number" and . > 0)
           ' sizes/bundle-sizes.json
       - name: Ensure the data release exists
         env:

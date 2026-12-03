@@ -7,7 +7,20 @@
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+// Not `import … from "node:path"`: Turbopack reads `join(cwd, root)` below,
+// with `cwd` only known at runtime, as a path into this module's own
+// directory, and so traced all of dist/dev (the Inspector overlay's build,
+// both WASM binaries) into every Next.js route that runs createJazz. It
+// doesn't follow the builtin fetched this way. Node provides it, and so does
+// workerd with nodejs_compat (from compatibility date 2024-09-23; this
+// module's node:fs import needs 2025-09-15 there anyway). Where it's missing,
+// say what's needed rather than fail on `process`.
+const pathBuiltin = globalThis.process?.getBuiltinModule?.("node:path");
+if (!pathBuiltin)
+  throw new Error(
+    "jazz-tools needs Node's built-in modules: Node 22.18 or later, or on Cloudflare Workers the nodejs_compat flag with a compatibility_date of 2025-09-15 or later.",
+  );
+const { join, relative } = pathBuiltin;
 import { schemaSourceHash } from "./codegen-napi.js";
 
 export const APP_FILE = "jazz.app.json";

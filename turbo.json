@@ -181,6 +181,7 @@
         "$TURBO_ROOT$/crates/jazz-napi/index.d.ts",
         "$TURBO_ROOT$/crates/jazz-napi/.jazz-artifact-manifest.json",
         "$TURBO_ROOT$/crates/jazz-wasm/pkg/**",
+        "$TURBO_ROOT$/crates/jazz-wasm/plain/pkg/**",
         "$TURBO_ROOT$/package.json",
         "$TURBO_ROOT$/pnpm-lock.yaml",
         "$TURBO_ROOT$/pnpm-workspace.yaml",
@@ -193,6 +194,7 @@
         "JAZZ_CORRECTNESS_ARTIFACT_RUN",
         "JAZZ_RN_TEST_BRIDGE",
         "JAZZ_CORRECTNESS_WASM_PACKAGE",
+        "JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE",
         "JAZZ_CORRECTNESS_NAPI_BINDING",
         "JAZZ_CORRECTNESS_NAPI_FINGERPRINT"
       ]
