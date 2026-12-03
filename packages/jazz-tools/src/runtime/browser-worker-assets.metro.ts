@@ -51,9 +51,18 @@ export function bundledBrowserWorkerUrl(): string {
   return pageUrl(worker);
 }
 
-/** The binary shipped beside the worker, which is the pair the worker's glue was checked against. */
-export function bundledWasmUrl(): string | null {
-  return pageUrl(require("../worker/jazz_wasm_bg.wasm") as string);
+/**
+ * A build's binary shipped beside the worker, which is the pair the worker's
+ * glue for that build was checked against: the full one, or the plain one
+ * without end-to-end encryption. Metro writes both to an export; a page
+ * fetches only the one it loads.
+ */
+export function bundledWasmUrl(variant: "full" | "plain" = "full"): string | null {
+  return pageUrl(
+    (variant === "plain"
+      ? require("../worker/jazz_wasm_plain_bg.wasm")
+      : require("../worker/jazz_wasm_bg.wasm")) as string,
+  );
 }
 
 /** A Metro chunk is a classic script. */
