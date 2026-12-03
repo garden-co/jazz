@@ -1301,3 +1301,83 @@ fn a_document_whose_keys_all_need_a_newer_client_can_still_be_rewritten() {
     );
     assert_eq!(reloaded.unsupported, carried);
 }
+
+/// A record skipped as unsupported keeps its depth to itself: the load
+/// never holds a key derived from above there, since that record may mark
+/// the key refused and this reader cannot see the mark.
+#[test]
+fn a_carried_record_never_holds_a_derived_key() {
+    let (world, space, _) = alice_holding(77);
+    let owner = owner(&world, ALICE);
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(4));
+    assert_eq!(document.keys.len(), 2);
+    let mut refused = document.keys[0].clone();
+    refused.refused = true;
+    refused.envelope = relabelled(key_seal::MECHANISM, UNROUTED_SEAL, &refused.envelope);
+    let refused = resign_key(&world, refused);
+    let stored = HeldDocument {
+        revision: 0,
+        lineage: document.lineage.clone(),
+        keys: vec![refused.clone(), document.keys[1].clone()],
+    }
+    .encode()
+    .unwrap();
+    let loaded = owner.load(&decode_document(&stored).unwrap()).unwrap();
+    assert_eq!(loaded.unsupported, vec![refused]);
+    let held = loaded.space.unwrap();
+    assert_eq!(
+        marks(&held),
+        vec![(1, KeyMark::Published)],
+        "no derived key beside the carried refused record"
+    );
+}
+
+/// The walk still continues through a carried depth, as the save's walk
+/// does: a key the document left out below it loads again, while the
+/// carried depth itself holds nothing.
+#[test]
+fn derivation_walks_through_a_carried_depth() {
+    let (mut world, _, _) = alice_holding(78);
+    world.rotate(ALICE);
+    let space = acquire_held(&world, ALICE, ROW);
+    let owner = owner(&world, ALICE);
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(4));
+    assert_eq!(document.keys.len(), 3);
+    let mut unreadable = document.keys[1].clone();
+    unreadable.envelope = relabelled(key_seal::MECHANISM, UNROUTED_SEAL, &unreadable.envelope);
+    let unreadable = resign_key(&world, unreadable);
+    // The root record is left out: only the walk through depth 1 reaches it.
+    let stored = HeldDocument {
+        revision: 0,
+        lineage: document.lineage.clone(),
+        keys: vec![unreadable.clone(), document.keys[2].clone()],
+    }
+    .encode()
+    .unwrap();
+    let loaded = owner.load(&decode_document(&stored).unwrap()).unwrap();
+    assert_eq!(loaded.unsupported, vec![unreadable.clone()]);
+    let held = loaded.space.as_ref().unwrap();
+    assert_eq!(
+        marks(held),
+        vec![(0, KeyMark::Published), (2, KeyMark::Published)]
+    );
+
+    // The rewrite leaves the root out again and carries depth 1; the
+    // reload holds the same keys.
+    let rewritten = owner
+        .seal_document(held, &loaded.unsupported, 1, &mut TestRandom(5))
+        .unwrap();
+    assert_eq!(
+        rewritten
+            .keys
+            .iter()
+            .map(|record| record.depth)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let reloaded = owner
+        .load(&decode_document(&rewritten.encode().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(reloaded.unsupported, vec![unreadable]);
+    assert_eq!(marks(&reloaded.space.unwrap()), marks(held));
+}

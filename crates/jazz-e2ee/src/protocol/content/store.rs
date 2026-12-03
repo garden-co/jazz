@@ -44,7 +44,7 @@ use crate::registry::Registry;
 use super::super::account::build::LocalDevice;
 use super::super::domain::{AccountDomain, AppDomain};
 use super::super::error::{ProtocolError, ProtocolResult};
-use super::super::space::keys::{Outcome, marker, space_candidate};
+use super::super::space::keys::{Outcome, marker};
 use super::super::{key_crypto, signing};
 use super::held::{HeldEntry, HeldSpace, KeyMark};
 pub use super::stored::{
@@ -429,20 +429,42 @@ impl StoreOwner<'_> {
     /// opens, and holds it as `published` where no key is held yet (§3.3):
     /// a stored record wins over a derived key. A link that does not open,
     /// or is of a mechanism this reader does not route, ends that walk
-    /// only.
-    fn derive_held_keys(&self, space: &mut HeldSpace) -> ProtocolResult<()> {
+    /// only. A depth with a `carried` record (one skipped as unsupported)
+    /// never holds a derived key: that record may mark the key refused,
+    /// which this reader cannot see. The walk still continues below it
+    /// with the derived key, as the save's walk ([`Self::derived_on_load`])
+    /// does, so the keys a document left out below it load again.
+    fn derive_held_keys(
+        &self,
+        space: &mut HeldSpace,
+        carried: &[HeldKeyRecord],
+    ) -> ProtocolResult<()> {
         if !derives_held_keys() {
             return Ok(());
         }
+        let carried: BTreeSet<u64> = carried.iter().map(|record| record.depth).collect();
+        // Keys derived at carried depths: walked from, never held.
+        let mut walked: BTreeMap<usize, Zeroizing<[u8; 32]>> = BTreeMap::new();
         let mut depths = EpochDepths::default();
         for depth in (1..=space.successors.len()).rev() {
-            let Some(entry) = space.keys.get(&depth) else {
+            let Some(key) = space
+                .keys
+                .get(&depth)
+                .map(|entry| &entry.key)
+                .or_else(|| walked.get(&depth))
+            else {
                 continue;
             };
-            if let Some((target, key)) =
-                derive_below(self.registry, space, &mut depths, depth, &entry.key)?
-                && !space.keys.contains_key(&target)
-            {
+            let Some((target, key)) = derive_below(self.registry, space, &mut depths, depth, key)?
+            else {
+                continue;
+            };
+            if space.keys.contains_key(&target) || walked.contains_key(&target) {
+                continue;
+            }
+            if carried.contains(&(target as u64)) {
+                walked.insert(target, key);
+            } else {
                 space.keep_entry(
                     target,
                     HeldEntry {
@@ -766,7 +788,7 @@ impl StoreOwner<'_> {
                 }
             }
         }
-        self.derive_held_keys(&mut space)?;
+        self.derive_held_keys(&mut space, &unsupported)?;
         Ok(Loaded {
             revision: document.revision,
             space: Some(space),
@@ -848,12 +870,7 @@ fn derive_below(
     };
     let successor = &space.successors[depth - 1];
     let context = successor.history_context(&space.application, &space.scope)?;
-    let Outcome::Ok(opened) = space_candidate(key_crypto::unwrap(
-        registry,
-        key,
-        &context,
-        &successor.history,
-    ))?
+    let Outcome::Ok(opened) = key_crypto::unwrap(registry, key, &context, &successor.history)?
     else {
         return Ok(None);
     };
@@ -2048,5 +2065,59 @@ mod tests {
         let (older, _) = reopen(&owner, fixture);
         DERIVES_HELD_KEYS.set(true);
         assert_eq!(older.keys.keys().copied().collect::<Vec<_>>(), [3]);
+    }
+
+    /// Not a check: times saving and reopening the document of a chain of
+    /// `HELD_TIMING_VERSIONS` ordinary rotations (default 1,000), as a
+    /// runtime that predates derivation (every record stored) and as this
+    /// one. The SPEC §3.8 figures labelled as a local run come from
+    /// `cargo test --release -p jazz-e2ee --lib held_document_timing --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing harness; run by hand in a release build"]
+    fn held_document_timing() {
+        use std::time::Instant;
+        // A thousand rotations need more random bytes than the fixed source.
+        let mut rng = crate::random::OsRandom;
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let versions: usize = std::env::var("HELD_TIMING_VERSIONS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1000);
+        let space = alice.chain(&vec![Link::Predecessor; versions], &mut rng);
+        for derive in [false, true] {
+            DERIVES_HELD_KEYS.set(derive);
+            let started = Instant::now();
+            let bytes = owner
+                .seal_stored_document(&space, &[], 0, &mut rng)
+                .unwrap();
+            let save = started.elapsed().as_secs_f64() * 1000.0;
+            // A reopen after the first one finds the verification marker.
+            let marked = owner
+                .load_stored_document(&bytes)
+                .unwrap()
+                .unwrap()
+                .updated_document
+                .unwrap_or_else(|| bytes.clone());
+            let mut times = Vec::new();
+            for _ in 0..7 {
+                let started = Instant::now();
+                let loaded = owner.load_stored_document(&marked).unwrap().unwrap();
+                times.push(started.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(loaded.space.unwrap().held().count(), versions + 1);
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "versions={versions} derive={derive}: records={} bytes={} save={save:.1}ms \
+                 reopen median={:.1}ms min={:.1}ms max={:.1}ms",
+                stored_depths(&marked).len(),
+                marked.len(),
+                times[3],
+                times[0],
+                times[6],
+            );
+        }
+        DERIVES_HELD_KEYS.set(true);
     }
 }
