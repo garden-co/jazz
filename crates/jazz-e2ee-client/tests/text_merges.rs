@@ -588,8 +588,8 @@ impl Net {
             .expect("a mark")
     }
 
-    /// Store a resolution of `mark`, as Core accepts one (step 6's rule
-    /// aside): `merged` with `value`, or `unreadable`.
+    /// A session that may update the doc stores a resolution of `mark`
+    /// under R20: `merged` with `value`, or `unreadable`.
     fn resolve(&self, mark: &jazz::db::CurrentRow, value: Option<Vec<u8>>) {
         let mut cells: BTreeMap<String, Value> =
             ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
@@ -608,10 +608,16 @@ impl Net {
                 cells.insert("value".to_owned(), Value::Nullable(None));
             }
         }
-        block_on(
-            self.server
-                .insert(MERGE_RESOLUTIONS, cells, Default::default()),
-        )
+        block_on(self.server.insert(
+            MERGE_RESOLUTIONS,
+            cells,
+            jazz::db::InsertOptions {
+                identity: jazz::db::WriteIdentity::Session(
+                    jazz::ids::AuthorSubject::for_test_bytes([0x5e; 16]),
+                ),
+                ..Default::default()
+            },
+        ))
         .unwrap();
     }
 
@@ -718,13 +724,14 @@ fn a_stored_resolution_wins_and_a_wrong_one_is_reported() {
         told.borrow()
     );
 
-    // A second merge, resolved with bytes that do not decrypt.
+    // A second merge, resolved with a value that does not decrypt: framed
+    // as a cell record (Core checks framing only, R20), its ciphertext
+    // corrupted.
     net.concurrent(row, Some("x something else"), Some("something else y"));
     let mark = net.newest_mark();
-    net.resolve(
-        &mark,
-        Some(b"not a cell record at all, but long enough to look like one maybe".to_vec()),
-    );
+    let mut corrupt = net.seal(row, "anything");
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    net.resolve(&mark, Some(corrupt));
     net.sync_all();
     let expected = jazz_text::merge3(
         net.format(),

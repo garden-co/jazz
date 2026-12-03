@@ -86,11 +86,8 @@ mod gate_off {
 mod gate_on {
     use std::collections::BTreeMap;
 
-    use jazz::db::{
-        Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, UpdateOptions,
-        WriteIdentity, block_on,
-    };
-    use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+    use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, WriteIdentity, block_on};
+    use jazz::ids::{AuthorSubject, NodeUuid};
     use jazz::query::Query;
     use jazz::records::Value;
     use jazz::tools::deployment::artifact::load_backend;
@@ -665,11 +662,10 @@ mod gate_on {
         );
     }
 
-    /// The write guard (H7) covers the merge table: no writer updates or
-    /// deletes a row, not even the system, which policies don't bind; and
-    /// no session inserts or reads one under the closed policies.
+    /// Only Core inserts a mark (R20), and no session reads one under the
+    /// closed read policy.
     #[test]
-    fn merge_rows_are_insert_only_for_every_writer() {
+    fn only_core_inserts_a_mark() {
         let (with, declared) = versions(&text_app("text"));
         let (hash, structural) = with[0].clone();
         let entries = declared.entries(&hash.to_string()).unwrap();
@@ -711,59 +707,30 @@ mod gate_on {
             ("kind".to_owned(), Value::Nullable(None)),
             ("value".to_owned(), Value::Nullable(None)),
         ]);
-        let row = RowUuid(uuid::Uuid::from_bytes([9; 16]));
-        // Core's own (system) insert stands: marks are system writes.
-        block_on(server.insert(
-            MERGE_RESOLUTIONS,
-            mark.clone(),
-            InsertOptions {
-                row_id: Some(row),
-                ..Default::default()
-            },
-        ))
-        .unwrap_or_else(|e| panic!("{e:?}"));
-
+        // Marks are Core's own system writes, made when it decides a merge:
+        // nobody else inserts one, not even the system through its API
+        // (R20). Updates and deletes, refused for every writer, are covered
+        // with real rows by the resolution tests.
         let session = || WriteIdentity::Session(AuthorSubject::for_test_bytes([0xa1; 16]));
-        let changed = BTreeMap::from([("at".to_owned(), Value::I64(8))]);
         for identity in [WriteIdentity::default(), session()] {
-            let update = block_on(server.update(
+            let error = block_on(server.insert(
                 MERGE_RESOLUTIONS,
-                row,
-                changed.clone(),
-                UpdateOptions {
-                    identity: identity.clone(),
-                    ..Default::default()
-                },
-            ))
-            .expect_err("no writer updates a merge row");
-            assert!(update.message.contains("never updated"), "{update:?}");
-            let delete = block_on(server.delete(
-                MERGE_RESOLUTIONS,
-                row,
-                DeleteOptions {
+                mark.clone(),
+                InsertOptions {
                     identity,
                     ..Default::default()
                 },
             ))
-            .expect_err("no writer deletes a merge row");
-            assert!(delete.message.contains("never deleted"), "{delete:?}");
+            .expect_err("only Core inserts a mark");
+            assert!(error.is_authorization_denied(), "{error:?}");
         }
-        block_on(server.insert(
-            MERGE_RESOLUTIONS,
-            mark,
-            InsertOptions {
-                identity: session(),
-                ..Default::default()
-            },
-        ))
-        .expect_err("no session inserts a merge row while the table is closed");
 
-        // The system reads its row; the closed read policy leaves sessions none.
+        // The system reads none; the closed read policy leaves sessions none.
         let prepared = server
             .prepare_query(&Query::from(MERGE_RESOLUTIONS))
             .unwrap();
         let rows = block_on(server.all(&prepared, ReadOpts::default())).unwrap();
-        assert_eq!(rows.len(), 1);
+        assert!(rows.is_empty());
         let rows = block_on(server.all_for_identity(
             &prepared,
             ReadOpts::default(),

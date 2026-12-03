@@ -513,7 +513,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The whole bytes a value holds, as stored: inline or chunked.
-    async fn logical_bytes(&self, column: &str, value: &Value) -> Result<Vec<u8>, Error> {
+    pub(super) async fn logical_bytes(
+        &self,
+        column: &str,
+        value: &Value,
+    ) -> Result<Vec<u8>, Error> {
         match value {
             Value::Bytes(bytes) => Ok(bytes.clone()),
             Value::String(text) => Ok(text.clone().into_bytes()),
@@ -723,9 +727,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let edits = self.chunk_large_cells(&mut prepared).await?;
         self.derived.borrow_mut().extend(edits.derived);
         self.pending_nodes.borrow_mut().extend(edits.pending_nodes);
+        // Core's own write for the length of the apply, and no longer: the
+        // guard restores the flag however the apply ends (an error, a
+        // dropped future, a panic), so no later write is taken for Core's.
+        struct CoreWrite<'a>(&'a Cell<bool>, bool);
+        impl Drop for CoreWrite<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let core = CoreWrite(&self.core_merge_write, self.core_merge_write.replace(true));
         let applied = self
             .apply_as(&prepared, Who::Local, at, None, retention)
             .await;
+        drop(core);
         self.clear_derived();
         applied?;
         Ok(())
