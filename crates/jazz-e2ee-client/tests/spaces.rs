@@ -3635,6 +3635,153 @@ fn a_host_asking_for_the_current_key_notices_a_wipe() {
     a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::HostEntry);
 }
 
+/// A memory store whose loads never answer while `hang` is set.
+#[derive(Clone, Default)]
+struct HangingLoadStore {
+    inner: MemoryStore,
+    hang: Rc<std::cell::Cell<bool>>,
+}
+
+impl PrivateStore for HangingLoadStore {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        if self.hang.get() {
+            return Box::pin(futures::future::pending());
+        }
+        self.inner.load(scope, doc)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Contract: a host write that falls back to the current key at its
+/// deadline grants nothing when its read of the device document does not
+/// answer within that read's own bound: the write stops, and nothing is
+/// sealed.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// alice's write: preparation undecided at the deadline
+///   ──► the device document read hangs ──► stop after its bound, no note
+/// ```
+#[test]
+fn a_write_past_its_deadline_whose_device_read_hangs_stops() {
+    within(|| {
+        use jazz_e2ee_client::host::bridge::JsStore;
+        use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
+
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = HangingLoadStore::default();
+        let alice = device_on(&server, account(0xa1), Rc::new(store.clone()), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let Device {
+            client, db, _link, ..
+        } = alice;
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        store.hang.set(true);
+        let started = web_time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        let parked = RefCell::new(Vec::new());
+        let answer = block_on(
+            runtime.retry_write_with(&address, deadline, false, |preparation| {
+                parked.borrow_mut().push(preparation)
+            }),
+        );
+        assert_eq!(answer, Ok(WriteRetry::Stop));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "the read had its bound"
+        );
+        store.hang.set(false);
+        let written = block_on(db.insert("notes", note(space, "unchecked"), Default::default()));
+        assert!(written.is_err(), "sealed without a grant: {written:?}");
+        pump(&server, &db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert!(client.device().is_ok(), "the runtime stays open");
+        runtime.stop();
+        drop(parked);
+    });
+}
+
 /// Alice's host times out while the authority has yet to answer a rotation
 /// read. Resuming that preparation after the write cannot publish a rotation.
 ///
