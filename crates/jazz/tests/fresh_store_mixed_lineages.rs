@@ -1,10 +1,13 @@
 //! A store that has no tables yet, opened along the app's migrations,
 //! creates each table once with every column later versions added
-//! (`DeferredDdl`). These lineages pin that it ends up with the same file
-//! as replaying each version's DDL in turn, and reopens alike: several
-//! columns added in one migration (their order), lens defaults, indexes and
-//! tables added later, renames, copies, drops and re-adds, type changes,
-//! tables removed and re-added, enums and branch columns.
+//! (`DeferredDdl`). Each lineage pins the file it ends up with (every app
+//! table's columns in order with their defaults, its history table, indexes
+//! and triggers, the newest version's stored names and the stored columns'
+//! types), that no table was altered after it was created, and that
+//! reopening the file changes nothing: several columns added in one
+//! migration (their order), lens defaults, indexes and tables added later,
+//! renames, copies, drops and re-adds, type changes, tables removed and
+//! re-added, enums and branch columns.
 
 use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid};
@@ -13,6 +16,7 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
+use crate::common::store_file::{assert_each_object_created_once, describe};
 use crate::common::{allow_all_policies, compile_schema};
 use crate::open_long_lineage::stored_schema;
 
@@ -63,11 +67,10 @@ fn cfg(schemas: &[JazzSchema], lenses: &[MigrationLens]) -> DbConfig {
     .with_clock(|| 1_767_225_600_000)
 }
 
-/// Open `schemas`' newest version along `table_lenses` twice into fresh
-/// files, once deferring the DDL and once replaying each version's, and
-/// require the same open result and the same file, then the same again
-/// after reopening each.
-fn check(name: &str, schemas: Vec<JazzSchema>, table_lenses: Vec<Vec<TableLens>>) {
+/// Open `schemas`' newest version along `table_lenses` into a fresh file
+/// and require the end state `expected` ([`describe`]), no table altered
+/// after it was created, and the same file again after reopening it.
+fn check(schemas: Vec<JazzSchema>, table_lenses: Vec<Vec<TableLens>>, expected: &str) {
     let lenses: Vec<MigrationLens> = table_lenses
         .into_iter()
         .enumerate()
@@ -76,53 +79,23 @@ fn check(name: &str, schemas: Vec<JazzSchema>, table_lenses: Vec<Vec<TableLens>>
         })
         .collect();
     let dir = tempfile::tempdir().unwrap();
-    let open = |file: &str, replay: bool| {
-        let path = dir.path().join(file);
-        jazz::db::replay_fresh_ddl_for_test(replay);
-        let r = block_on(Db::open_at(
-            cfg(&schemas, &lenses),
-            &path,
-            FileOptions::default(),
-        ));
-        jazz::db::replay_fresh_ddl_for_test(false);
-        let r = r.map(drop).map_err(|e| e.to_string());
-        let first = (
-            r.clone(),
-            if r.is_ok() {
-                stored_schema(&path)
-            } else {
-                vec![]
-            },
-        );
-        // Reopen under the same config: the deferred file must reopen alike.
-        let again = block_on(Db::open_at(
-            cfg(&schemas, &lenses),
-            &path,
-            FileOptions::default(),
-        ))
-        .map(drop)
-        .map_err(|e| e.to_string());
-        let second = if again.is_ok() {
-            stored_schema(&path)
-        } else {
-            vec![]
-        };
-        (first, again, second)
+    let path = dir.path().join("store.db");
+    let open = || {
+        drop(
+            block_on(Db::open_at(
+                cfg(&schemas, &lenses),
+                &path,
+                FileOptions::default(),
+            ))
+            .unwrap(),
+        )
     };
-    let (a, b) = (open("deferred.db", false), open("replayed.db", true));
-    eprintln!(
-        "[{name}] deferred open: {:?}, replayed open: {:?}, objects {}",
-        a.0.0,
-        b.0.0,
-        a.0.1.len()
-    );
-    assert_eq!(a.0.0, b.0.0, "{name}: open result");
-    for (x, y) in a.0.1.iter().zip(&b.0.1) {
-        assert_eq!(x, y, "{name}");
-    }
-    assert_eq!(a.0.1.len(), b.0.1.len(), "{name}");
-    assert_eq!(a.1, b.1, "{name}: reopen result");
-    assert_eq!(a.2, b.2, "{name}: after reopen");
+    open();
+    assert_eq!(describe(&path), expected.trim_start());
+    assert_each_object_created_once(&path);
+    let opened = stored_schema(&path);
+    open();
+    assert_eq!(stored_schema(&path), opened, "reopening changed the file");
 }
 
 /// Two columns added by one migration (one with a lens default), an index
@@ -157,7 +130,6 @@ fn mixed_adds_defaults_indexes_new_tables() {
             .nullable_column("blob", ColumnType::Bytea),
     ]);
     check(
-        "adds",
         vec![v0, v1, v2],
         vec![
             vec![tl(
@@ -167,6 +139,30 @@ fn mixed_adds_defaults_indexes_new_tables() {
             )],
             vec![tl("tags", "tags", vec![add("blob", null())])],
         ],
+        r#"
+tags~6632de: label~9a8d1c, $createdAt, $updatedAt, $createdBy, $updatedBy, blob~cb2e47 = NULL
+  indexes: tags~6632de__by_clock
+  triggers: __lv_del, __lv_del_blob~cb2e47, __lv_ins, __lv_ins_blob~cb2e47, __lv_upd of label~9a8d1c, __lv_upd_blob~cb2e47 of blob~cb2e47, __seq_v1_ins, __seq_v1_upd of _clock
+todos: title~e4b369, rank~2900b1, $createdAt, $updatedAt, $createdBy, $updatedBy, note~7e7f18 = NULL, count~446e5b = 5
+  indexes: todos__by_clock, todos__ix(note~7e7f18), todos__ix(title~e4b369)
+  triggers: __lv_del, __lv_del_note~7e7f18, __lv_ins, __lv_ins_note~7e7f18, __lv_upd of title~e4b369, __lv_upd_note~7e7f18 of note~7e7f18, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 3:
+  tags -> tags~6632de
+  tags.blob -> blob~cb2e47
+  tags.label -> label~9a8d1c
+  todos -> todos
+  todos.count -> count~446e5b
+  todos.note -> note~7e7f18
+  todos.rank -> rank~2900b1
+  todos.title -> title~e4b369
+stored columns:
+  tags~6632de.blob~cb2e47: {"Nullable":"Bytes"}
+  tags~6632de.label~9a8d1c: "String"
+  todos.count~446e5b: "I64"
+  todos.note~7e7f18: {"Nullable":"String"}
+  todos.rank~2900b1: "I64"
+  todos.title~e4b369: "String"
+"#,
     );
 }
 
@@ -208,7 +204,6 @@ fn mixed_renames_copies_drops_readds() {
             .nullable_column("extra", ColumnType::Integer),
     ]);
     check(
-        "renames",
         vec![v0, v1, v2, v3, v4, v5],
         vec![
             vec![tl(
@@ -231,6 +226,21 @@ fn mixed_renames_copies_drops_readds() {
             vec![tl("todos", "todos", vec![add("extra", null())])],
             vec![tl("todos", "tasks", vec![])],
         ],
+        r#"
+todos: title~18443a, extra~5df19e, $createdAt, $updatedAt, $createdBy, $updatedBy, name2~a7ce22 = NULL, extra~72f6cf = NULL
+  indexes: todos__by_clock
+  triggers: __lv_del, __lv_del_name2~a7ce22, __lv_ins, __lv_ins_name2~a7ce22, __lv_upd of title~18443a, __lv_upd_name2~a7ce22 of name2~a7ce22, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 6:
+  tasks -> todos
+  tasks.extra -> extra~72f6cf
+  tasks.name -> title~18443a
+  tasks.name2 -> name2~a7ce22
+stored columns:
+  todos.extra~5df19e: {"Nullable":"I32"}
+  todos.extra~72f6cf: {"Nullable":"I32"}
+  todos.name2~a7ce22: "String"
+  todos.title~18443a: "String"
+"#,
     );
 }
 
@@ -256,7 +266,6 @@ fn mixed_type_change_and_back() {
             .nullable_column("x", ColumnType::Integer),
     ]);
     check(
-        "retype",
         vec![v0, v1, v2, v3, v4],
         vec![
             vec![tl("t", "t", vec![drop_("x", null())])],
@@ -264,6 +273,18 @@ fn mixed_type_change_and_back() {
             vec![tl("t", "t", vec![drop_("x", null())])],
             vec![tl("t", "t", vec![add("x", null())])],
         ],
+        r#"
+t: k~94d22b, x~9e12a8, $createdAt, $updatedAt, $createdBy, $updatedBy
+  indexes: t__by_clock
+  triggers: __lv_del, __lv_ins, __lv_upd of k~94d22b
+names of version 1:
+  t -> t
+  t.k -> k~94d22b
+  t.x -> x~9e12a8
+stored columns:
+  t.k~94d22b: "String"
+  t.x~9e12a8: {"Nullable":"I32"}
+"#,
     );
 }
 
@@ -281,9 +302,21 @@ fn mixed_direct_type_change() {
             .nullable_column("x", ColumnType::Text),
     ]);
     check(
-        "direct-retype",
         vec![v0, v1],
         vec![vec![tl("t", "t", vec![])]],
+        r#"
+t: k~94d22b, x~9e12a8, $createdAt, $updatedAt, $createdBy, $updatedBy, x~f83389 = NULL
+  indexes: t__by_clock
+  triggers: __lv_del, __lv_del_x~f83389, __lv_ins, __lv_ins_x~f83389, __lv_upd of k~94d22b, __lv_upd_x~f83389 of x~f83389, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 2:
+  t -> t
+  t.k -> k~94d22b
+  t.x -> x~f83389
+stored columns:
+  t.k~94d22b: "String"
+  t.x~9e12a8: {"Nullable":"I32"}
+  t.x~f83389: {"Nullable":"String"}
+"#,
     );
 }
 
@@ -309,7 +342,38 @@ fn mixed_tables_removed_and_readded() {
             .nullable_column("z", ColumnType::Text),
         T::new("c").column("w", ColumnType::Text),
     ]);
-    check("tables", vec![v0, v1, v2, v3], vec![vec![], vec![], vec![]]);
+    check(
+        vec![v0, v1, v2, v3],
+        vec![vec![], vec![], vec![]],
+        r#"
+a: x~639c39, $createdAt, $updatedAt, $createdBy, $updatedBy
+  indexes: a__by_clock
+  triggers: __lv_del, __lv_ins, __lv_upd of x~639c39, __seq_v1_ins, __seq_v1_upd of _clock
+b: y~0eed65, $createdAt, $updatedAt, $createdBy, $updatedBy
+  indexes: b__by_clock
+  triggers: __lv_del, __lv_ins, __lv_upd of y~0eed65, __seq_v1_ins, __seq_v1_upd of _clock
+b~844659: y~f67a12, z~3d81c9, $createdAt, $updatedAt, $createdBy, $updatedBy
+  indexes: b~844659__by_clock
+  triggers: __lv_del, __lv_ins, __lv_upd of y~f67a12, z~3d81c9, __seq_v1_ins, __seq_v1_upd of _clock
+c~50ae9f: w~899836, $createdAt, $updatedAt, $createdBy, $updatedBy
+  indexes: c~50ae9f__by_clock
+  triggers: __lv_del, __lv_ins, __lv_upd of w~899836, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 4:
+  a -> a
+  a.x -> x~639c39
+  b -> b~844659
+  b.y -> y~f67a12
+  b.z -> z~3d81c9
+  c -> c~50ae9f
+  c.w -> w~899836
+stored columns:
+  a.x~639c39: "String"
+  b.y~0eed65: "String"
+  b~844659.y~f67a12: "String"
+  b~844659.z~3d81c9: {"Nullable":"String"}
+  c~50ae9f.w~899836: "String"
+"#,
+    );
 }
 
 /// An enum gains a variant, then is reordered (renumbering its tags), and
@@ -327,12 +391,23 @@ fn mixed_enums() {
             .nullable_column("kind", e(&["x", "y"])),
     ]);
     check(
-        "enums",
         vec![v0, v1, v2],
         vec![
             vec![tl("t", "t", vec![])],
             vec![tl("t", "t", vec![add("kind", null())])],
         ],
+        r#"
+t: status~feff19, $createdAt, $updatedAt, $createdBy, $updatedBy, kind~a9a2d8 = NULL
+  indexes: t__by_clock
+  triggers: __seq_v1_ins, __seq_v1_upd of _clock
+names of version 3:
+  t -> t
+  t.kind -> kind~a9a2d8
+  t.status -> status~feff19
+stored columns:
+  t.kind~a9a2d8: {"Nullable":{"EnumTag":{"registry_id":0,"name":"jazz.enum","variants":[]}}}
+  t.status~feff19: {"EnumTag":{"registry_id":0,"name":"jazz.enum","variants":[]}}
+"#,
     );
 }
 
@@ -358,12 +433,25 @@ fn mixed_branch_columns() {
             .branch_by("region"),
     ]);
     check(
-        "branch",
         vec![v0, v1],
         vec![vec![tl(
             "docs",
             "docs",
             vec![add("region", Value::String("eu".into()))],
         )]],
+        r#"
+docs: space~1237ac, body~2f8131, $createdAt, $updatedAt, $createdBy, $updatedBy, region~8589a6 = 'eu'
+  indexes: docs__by_clock
+  triggers: __lv_del, __lv_del_region~8589a6, __lv_ins, __lv_ins_region~8589a6, __lv_upd of space~1237ac, body~2f8131, __lv_upd_region~8589a6 of region~8589a6, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 2:
+  docs -> docs
+  docs.body -> body~2f8131
+  docs.region -> region~8589a6
+  docs.space -> space~1237ac
+stored columns:
+  docs.body~2f8131: "String"
+  docs.region~8589a6: "String"
+  docs.space~1237ac: "String"
+"#,
     );
 }

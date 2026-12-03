@@ -1156,27 +1156,6 @@ pub(crate) fn plan_oracle() -> bool {
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static FAIL_CREATOR_REFRESHES: Cell<u32> = const { Cell::new(0) };
-    static REPLAY_FRESH_DDL: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Tests only: let stores opened on this thread that have no tables yet
-/// run each version's DDL in turn as they are admitted along the app's
-/// migrations, as a store that has tables does, instead of creating every
-/// table once at the end (see [`crate::values::DeferredDdl`]).
-#[cfg(any(test, feature = "testing"))]
-pub fn replay_fresh_ddl_for_test(replay: bool) {
-    REPLAY_FRESH_DDL.with(|cell| cell.set(replay));
-}
-
-fn replay_fresh_ddl() -> bool {
-    #[cfg(any(test, feature = "testing"))]
-    {
-        REPLAY_FRESH_DDL.with(Cell::get)
-    }
-    #[cfg(not(any(test, feature = "testing")))]
-    {
-        false
-    }
 }
 
 /// Tests only: make the next `n` recomputations of the missing creator
@@ -2017,7 +1996,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         };
         // A store without tables yet creates them once, after the last
         // version is admitted, rather than altering them version by version.
-        let defer = names.stored_tables().is_empty() && !replay_fresh_ddl();
+        let defer = names.stored_tables().is_empty();
         let target = std::mem::replace(&mut config.schema, first.clone());
         let db = Self::open_named(config, conn, chunk_reader, reopenable, defer).await?;
         // Installing the schema: admitted along the lenses, checked against

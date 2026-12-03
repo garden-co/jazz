@@ -2,6 +2,8 @@
 //! (`common::long_lineage`: 80 tables, ~550 columns, 60 migrations), as a
 //! browser page's local-first runtime does on every load.
 
+use std::collections::BTreeMap;
+
 use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid};
 use jazz::query::Query;
@@ -115,71 +117,159 @@ pub(crate) fn stored_schema(path: &std::path::Path) -> Vec<String> {
     out
 }
 
-fn schema_version(path: &std::path::Path) -> i64 {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .query_row("PRAGMA schema_version", [], |r| r.get(0))
-        .unwrap()
-}
-
 /// A store file that has no tables yet, opened under the newest of 61
 /// versions, creates every table once with all the columns the 60
-/// migrations gave it, and ends up holding the same tables, columns,
-/// defaults, indexes, triggers and names as one that runs each version's
-/// DDL in turn (altering a table once per added column, which made SQLite
-/// re-read the whole schema each time). Both then take the same write.
-/// SQLite's schema-change count shows the deferred store made none of the
-/// column additions as changes of their own.
-///
-/// ```
-/// fresh file ──open (v0 … v60)──► CREATE each table once    ┐ same file
-/// fresh file ──open, replaying──► CREATE v0, ALTER × 51 … ┘ contents
-/// ```
+/// migrations gave it: each table's base columns (a renamed one keeps the
+/// stored name it was created with), its provenance columns, then each
+/// column a migration added, in migration order, with its `DEFAULT NULL`;
+/// the same in its history table; its clock index; and the large-value
+/// triggers for its text columns (one set for the base ones, one per added
+/// column) beside the commit seq triggers. No table was altered after it
+/// was created, and reopening the file changes nothing.
 #[test]
-fn a_fresh_store_creates_its_tables_once_with_the_same_result_as_replaying_every_version() {
+fn a_fresh_store_creates_each_table_once_with_every_column_its_migrations_added() {
+    use crate::common::store_file::{app_columns, assert_each_object_created_once, triggers};
+    use long_lineage::{Change, history};
+
     let (schemas, lenses) = long_lineage::lineage();
     let dir = tempfile::tempdir().unwrap();
-    let open = |name: &str, replay: bool| {
-        let path = dir.path().join(name);
-        jazz::db::replay_fresh_ddl_for_test(replay);
+    let path = dir.path().join("store.db");
+    let open = || {
         let db = block_on(Db::open_at(
             config(&schemas, &lenses),
             &path,
             jazz::db::FileOptions::default(),
         ))
         .unwrap();
-        jazz::db::replay_fresh_ddl_for_test(false);
-        let table = table_name((59 * 37) % long_lineage::TABLES);
-        block_on(db.insert(
-            &table,
-            long_lineage::row(schemas.last().unwrap(), &table, "late"),
-            InsertOptions {
-                row_id: Some(jazz::ids::RowUuid::from_bytes([9; 16])),
-                ..Default::default()
-            },
-        ))
-        .unwrap();
         drop(db);
-        path
     };
-    let (created, replayed) = (open("created.db", false), open("replayed.db", true));
-    let (created_schema, replayed_schema) = (stored_schema(&created), stored_schema(&replayed));
-    for (a, b) in created_schema.iter().zip(&replayed_schema) {
-        assert_eq!(a, b);
-    }
-    assert_eq!(created_schema.len(), replayed_schema.len());
+    open();
 
-    // SQLite counts each schema change. The deferred store makes the same
-    // ones but the column additions: replaying altered the table and its
-    // history table once per column a migration added.
-    let added = (0..long_lineage::MIGRATIONS)
-        .filter(|m| m % long_lineage::RENAME_EVERY != long_lineage::RENAME_EVERY - 1)
-        .count() as i64;
-    assert_eq!(
-        schema_version(&replayed) - schema_version(&created),
-        2 * added,
-        "schema changes: {} created, {} replayed",
-        schema_version(&created),
-        schema_version(&replayed)
-    );
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let versions: i64 = conn
+        .query_row("SELECT count(*) FROM _jazz_versions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(versions, schemas.len() as i64);
+    // The newest version's stored names: table -> (stored table, column ->
+    // stored column).
+    let mut stored: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT tbl, col, stored_tbl, stored_col FROM _jazz_names \
+                 WHERE n = (SELECT max(n) FROM _jazz_versions)",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap();
+        for row in rows {
+            let (table, column, stored_table, stored_column) = row.unwrap();
+            let entry = stored
+                .entry(table)
+                .or_insert((stored_table, BTreeMap::new()));
+            if !column.is_empty() {
+                entry.1.insert(column, stored_column);
+            }
+        }
+    }
+
+    // Each table's columns by their newest names, in the order the history
+    // gave them: base columns (renamed in place), then added ones.
+    let (_, changes) = history();
+    let mut columns: Vec<Vec<(String, bool)>> = (0..long_lineage::TABLES)
+        .map(|_| {
+            (0..long_lineage::BASE_COLUMNS)
+                .map(|c| (format!("c{c}"), false))
+                .collect()
+        })
+        .collect();
+    for (table, change) in &changes {
+        let t: usize = table.strip_prefix("table_").unwrap().parse().unwrap();
+        match change {
+            Change::Add(column) => columns[t].push((column.clone(), true)),
+            Change::Rename { from, to } => {
+                let column = columns[t].iter_mut().find(|(c, _)| c == from).unwrap();
+                column.0 = to.clone();
+            }
+        }
+    }
+    for (t, columns) in columns.iter().enumerate() {
+        let (table, names) = &stored[&table_name(t)];
+        let name = |column: &str| names[column].clone();
+        let base = columns.iter().filter(|(_, added)| !added);
+        let added: Vec<String> = columns
+            .iter()
+            .filter(|(_, added)| *added)
+            .map(|(c, _)| name(c))
+            .collect();
+        let expected: Vec<String> = base
+            .clone()
+            .map(|(c, _)| name(c))
+            .chain(["$createdAt", "$updatedAt", "$createdBy", "$updatedBy"].map(str::to_owned))
+            .chain(added.iter().map(|c| format!("{c} = NULL")))
+            .collect();
+        assert_eq!(app_columns(&conn, table), expected, "{table}");
+        assert_eq!(
+            app_columns(&conn, &format!("{table}__h")),
+            expected,
+            "{table}__h"
+        );
+        let indexes: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 \
+                 AND name NOT GLOB 'sqlite_autoindex_*'",
+            )
+            .unwrap()
+            .query_map([table], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(indexes, [format!("{table}__by_clock")], "{table}");
+        // Text columns are large-value capable: c0 and c3 among the base.
+        let text: Vec<String> = base
+            .enumerate()
+            .filter(|(i, _)| *i == 0 || *i == 3)
+            .map(|(_, (c, _))| name(c))
+            .collect();
+        let mut expected: Vec<(String, String)> = vec![
+            ("__lv_del".into(), "__lv_del".into()),
+            ("__lv_ins".into(), "__lv_ins".into()),
+            (
+                "__lv_upd".into(),
+                format!("__lv_upd of {}", text.join(", ")),
+            ),
+            ("__seq_v1_ins".into(), "__seq_v1_ins".into()),
+            ("__seq_v1_upd".into(), "__seq_v1_upd of _clock".into()),
+        ];
+        for column in &added {
+            expected.push((format!("__lv_del_{column}"), format!("__lv_del_{column}")));
+            expected.push((format!("__lv_ins_{column}"), format!("__lv_ins_{column}")));
+            expected.push((
+                format!("__lv_upd_{column}"),
+                format!("__lv_upd_{column} of {column}"),
+            ));
+        }
+        expected.sort();
+        let expected: Vec<String> = expected.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(triggers(&conn, table), expected, "{table}");
+        assert_eq!(
+            triggers(&conn, &format!("{table}__h")),
+            expected,
+            "{table}__h"
+        );
+    }
+    drop(conn);
+    assert_each_object_created_once(&path);
+
+    let opened = stored_schema(&path);
+    open();
+    assert_eq!(stored_schema(&path), opened, "reopening changed the file");
 }
