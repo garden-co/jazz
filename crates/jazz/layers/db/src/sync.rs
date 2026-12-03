@@ -3540,6 +3540,10 @@ pub(crate) struct Session {
     /// upstream and ships again once it arrives with its annotations (SPEC
     /// 8 §8.13).
     merge_awaited: BTreeSet<(String, RowUuid, Vec<u8>)>,
+    /// Merge rows R19 refused on their own key while one of the session's
+    /// branch views waited for large-value chunks: checked again for
+    /// admission through the head once none does.
+    merge_rechecks: BTreeSet<(String, RowUuid, Vec<u8>)>,
     /// On a relay, `FetchMergeInputs` requests this store could not answer
     /// whole yet: asked upstream, answered from the store once complete.
     merge_fetches: Vec<(MergeFetch, Instant)>,
@@ -3620,6 +3624,7 @@ impl Session {
             connection_settled: None,
             settles: BTreeMap::new(),
             merge_awaited: BTreeSet::new(),
+            merge_rechecks: BTreeSet::new(),
             merge_fetches: Vec::new(),
         }
     }
@@ -3651,6 +3656,7 @@ impl Session {
     fn idle(&self) -> bool {
         self.touched.is_empty()
             && self.merge_awaited.is_empty()
+            && self.merge_rechecks.is_empty()
             && self.merge_fetches.is_empty()
             && self.refused.is_empty()
             && self.outbox.is_empty()
@@ -15592,6 +15598,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 } else {
                     Vec::new()
                 };
+                let views_awaiting = view_bases.iter().any(|view| view.awaiting);
+                // Merge rows refused while a view waited: admitted now if a
+                // head reads them, once no view waits.
+                if !views_awaiting {
+                    let rechecks =
+                        std::mem::take(&mut inner.sessions.borrow_mut()[index].merge_rechecks);
+                    for (table, row, key) in rechecks {
+                        if let Some(merge) = inner.current_image(&table, row, &key).await?
+                            && inner
+                                .merge_row_through_head(&merge, &view_bases, (&policies, policy))
+                                .await?
+                        {
+                            through_head.insert((table.clone(), row, key.clone()));
+                            touched.insert((table, row, key));
+                        }
+                    }
+                }
                 for ((table, row, key), keys) in &written_keys {
                     // Merge rows travel only over a link that takes part in
                     // encrypted text merges.
@@ -15615,6 +15638,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             through_head.insert((table.clone(), *row, key.clone()));
                             touched.insert((table.clone(), *row, key.clone()));
                             continue;
+                        }
+                        if merges_here && views_awaiting && keys.iter().any(|k| watch.contains(k)) {
+                            inner.sessions.borrow_mut()[index]
+                                .merge_rechecks
+                                .insert((table.clone(), *row, key.clone()));
                         }
                         // A merge row this reader may not read (R19) ships
                         // nothing, not even an eviction: it would tell of a
@@ -17937,6 +17965,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             base: mask.base.clone(),
                             rows: ViewRows::Answer(rows.clone()),
                             cut: mask.base_read.cut.clone(),
+                            awaiting: false,
                         })
                         .collect();
                     let (extras, unknown) = inner
@@ -19569,6 +19598,18 @@ async fn readable<Driver: SqlConnection + Send>(
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether tests make every branch view read as waiting for chunks.
+    fn views_awaiting_for_test(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.views_awaiting_for_test.get()
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        {
+            false
+        }
+    }
+
     /// The branch views over a base session `index`'s live reads read
     /// through ([`ViewBase`]).
     pub(crate) fn session_view_bases(&self, index: usize) -> Vec<ViewBase> {
@@ -19588,6 +19629,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         base: mask.base.clone(),
                         rows: ViewRows::Live(weak.clone()),
                         cut: mask.base_read.cut.clone(),
+                        awaiting: group.awaiting() || self.views_awaiting_for_test(),
                     })
                     .collect::<Vec<_>>()
             })

@@ -85,6 +85,10 @@ pub(crate) struct ViewBase {
     /// A frozen base's cut: the view shows the base row as of it, so its
     /// cell's origin is judged there, never at the base's current version.
     pub(crate) cut: Option<Cut>,
+    /// The live read's result waits for large-value chunks, so it may hold
+    /// rows it no longer would: nothing is admitted through it until it
+    /// has run again (fan-out re-checks what it refused meanwhile).
+    pub(crate) awaiting: bool,
 }
 
 /// The rows a view's result holds: a live read's, looked up in its group
@@ -98,12 +102,9 @@ pub(crate) enum ViewRows {
 impl ViewRows {
     fn contains(&self, row: RowUuid) -> bool {
         match self {
-            // A result waiting for large-value chunks may hold rows it no
-            // longer would: fail closed until it has run again.
-            ViewRows::Live(group) => group.upgrade().is_some_and(|group| {
-                let group = group.borrow();
-                !group.awaiting() && group.rows.iter().any(|held| held.id == row)
-            }),
+            ViewRows::Live(group) => group
+                .upgrade()
+                .is_some_and(|group| group.borrow().rows.iter().any(|held| held.id == row)),
             ViewRows::Answer(rows) => rows.contains(&row),
         }
     }
@@ -119,7 +120,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         views: &[ViewBase],
     ) -> Result<bool, Error> {
         for view in views.iter().filter(|view| {
-            view.table == stored && view.base == key && view.head != key && view.rows.contains(row)
+            !view.awaiting
+                && view.table == stored
+                && view.base == key
+                && view.head != key
+                && view.rows.contains(row)
         }) {
             if self.current_image(stored, row, &view.head).await?.is_none()
                 && !self.is_withheld(stored, row, &view.head).await?
@@ -771,8 +776,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     // under their own read policy (`input_version`). The
                     // predicate itself is the guard, whichever mark of
                     // the walk this is.
-                    if self.merge_row_through_head(&image, views, reader).await?
-                    {
+                    if self.merge_row_through_head(&image, views, reader).await? {
                         extras.push_image(image);
                     }
                     continue;
@@ -1359,6 +1363,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// cache, a restarted relay).
     pub fn forget_origins_for_test(&self) {
         *self.inner.without_overlay().origins.borrow_mut() = Default::default();
+    }
+
+    /// Every branch view of this store's sessions reads as waiting for
+    /// large-value chunks (`on`), as a relay's can while chunks arrive:
+    /// nothing is admitted through them meanwhile (E2EE R19 through the
+    /// head).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn views_awaiting_chunks_for_test(&self, on: bool) {
+        self.inner.without_overlay().views_awaiting_for_test.set(on);
     }
 
     /// How many cell origins this store keeps in memory.

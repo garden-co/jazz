@@ -2326,6 +2326,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merge_answers: Cell::new(0),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
+                #[cfg(any(test, feature = "testing"))]
+                views_awaiting_for_test: Cell::new(false),
                 origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
@@ -11730,6 +11732,10 @@ struct Store<
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]
     unnameable_merge_images: Cell<bool>,
+    /// Tests: every branch view of this store's sessions reads as waiting
+    /// for large-value chunks ([`Db::views_awaiting_chunks_for_test`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) views_awaiting_for_test: Cell<bool>,
     /// The authority's own commit is recording copy rows: origins found
     /// meanwhile are not cached.
     origins_uncached: Cell<bool>,

@@ -2602,3 +2602,35 @@ fn a_copy_the_reader_may_not_read_admits_none_of_its_merges() {
         "main's merge reaches a reader through a copy it may not read"
     );
 }
+
+/// A live branch view whose result waits for large-value chunks (as a
+/// relay's can while they arrive) may hold rows it no longer would, so
+/// nothing is admitted through it meanwhile (R19 through the head fails
+/// closed). What it refused then is checked again once it has run: main's
+/// resolution, landing while the draft reader's view waits, reaches it as
+/// soon as the view stops waiting, with no further change to the row.
+#[test]
+fn a_resolution_refused_while_a_view_waits_ships_once_it_runs() {
+    let core = branched_core();
+    let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
+    let (alice, _) = join_branched(&core, 0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join_branched(&core, 0x52, 0x10, Some(on_main));
+    let (reader, received) = join_branched(&core, 0x53, 0x20, Some(draft_over_main()));
+    let peers = [&alice, &bob, &reader];
+    pump_branched(&core, &peers);
+    let at = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
+    core.views_awaiting_chunks_for_test(true);
+    resolve_on_main(&core, at);
+    pump_branched(&core, &peers);
+    let merges = stored_table(&core, MERGE_RESOLUTIONS);
+    let got = |id: [u8; 16]| shipped(&received, &merges).iter().any(|(i, _)| *i == id);
+    let resolution = main_merge_ids(&core, "resolution", at);
+    assert_eq!(resolution.len(), 1);
+    assert!(!got(resolution[0]), "nothing ships through a waiting view");
+    core.views_awaiting_chunks_for_test(false);
+    pump_branched(&core, &peers);
+    assert!(
+        got(resolution[0]),
+        "the resolution ships once the view runs"
+    );
+}
