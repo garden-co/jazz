@@ -244,7 +244,7 @@ impl Hooks {
             };
         if keys.online
             && !tried
-            && (keys.rotation_pending.contains(address) || removal || unevaluated)
+            && (keys.rotation_pending.contains_key(address) || removal || unevaluated)
         {
             return Err(SealError::Pending(E2eeRefusal::NeedsKey {
                 space: db_address(address),

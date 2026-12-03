@@ -721,8 +721,11 @@ impl E2eeClient {
             .insert(
                 crate::spaces::protocol_address(space)?,
                 crate::state::PendingRotation {
+                    epoch_id: String::new(),
+                    depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
+                    sending: None,
                     retry_at: Some(
                         now.checked_sub(std::time::Duration::from_secs(1))
                             .unwrap_or(now),
@@ -808,8 +811,11 @@ impl E2eeClient {
             .insert(
                 crate::spaces::protocol_address(space)?,
                 crate::state::PendingRotation {
+                    epoch_id: String::new(),
+                    depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
+                    sending: None,
                     retry_at: Some(now + after),
                 },
             );
@@ -903,6 +909,40 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_acquisitions_for_test(&self, count: u32) {
         self.shared.member_watch.borrow_mut().fail_acquisitions = count;
+    }
+
+    /// Makes the next `count` batches of a rotation's rest fail once they
+    /// have read the space, as a failed write of the batch would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_rotation_batches_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_rotation_batches = count;
+    }
+
+    /// Makes the next `count` batches of a rotation's rest find, once they
+    /// have read the space, that this device can no longer serve it, as a
+    /// device no longer a member or without the current key would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn leave_rotation_batches_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().leave_rotation_batches = count;
+    }
+
+    /// Makes the rest of a rotation wait after each batch's transaction
+    /// ends, before it applies the batch's outcome to the rest, until
+    /// called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_rotation_batches_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_rotation_batches = hold;
+    }
+
+    /// Whether a batch of a rotation's rest is waiting (see
+    /// [`E2eeClient::hold_rotation_batches_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_batch_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().rotation_batch_held
     }
 
     /// The rest of this device's last rotation of `space`, if any is
@@ -1224,27 +1264,30 @@ impl E2eeClient {
     /// device's secrets, so a restart, offline too, still knows which
     /// cells are pending. At most [`crate::merges::KEPT_ANNOTATIONS`], the
     /// newest. Nothing to keep: nothing is written.
+    ///
+    /// Cancel-safe: the annotations stay unsaved until their save is done,
+    /// so a call dropped part-way (a waiting read cut at its deadline)
+    /// loses nothing, and the next call saves them.
+    ///
+    /// Saves are serialized, each taking its snapshot under the documents
+    /// lock: a later save always holds what an earlier one did, so an older
+    /// annotation never overwrites a newer one (`Pending` over `Resolved`).
     pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
-        let new: Vec<_> = self.shared.merges.borrow_mut().unsaved.drain(..).collect();
+        let _documents = self.documents.lock().await;
+        let (new, through) = self.shared.merges.borrow().to_save();
         if new.is_empty() {
             return Ok(());
         }
-        let saved = self.save_annotations(&new).await;
-        if saved.is_err() {
-            // Kept for the next pass, ahead of what arrived meanwhile.
-            let mut merges = self.shared.merges.borrow_mut();
-            let arrived: Vec<_> = merges.unsaved.drain(..).collect();
-            merges.note_received(&new);
-            merges.note_received(&arrived);
-        }
-        saved
+        self.save_annotations(&new).await?;
+        self.shared.merges.borrow_mut().saved(through);
+        Ok(())
     }
 
+    /// Under the documents lock ([`Self::keep_merge_annotations`]).
     async fn save_annotations(&self, new: &[jazz::db::MergeAnnotation]) -> Result<(), ClientError> {
         use crate::merges::{
             ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
         };
-        let _documents = self.documents.lock().await;
         for _ in 0..SAVE_ATTEMPTS {
             self.ensure_open()?;
             let stored = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await?;

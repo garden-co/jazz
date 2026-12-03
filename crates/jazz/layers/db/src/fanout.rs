@@ -39,6 +39,7 @@ use super::*;
 #[cfg(feature = "e2ee-client")]
 use crate::e2ee::{SpaceAddress, UnreadableCode};
 use crate::schema::history::{history_source_table, is_history_table};
+use crate::storage::SqlConnection;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -1163,7 +1164,7 @@ impl Fanout {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The key subscriptions share a group by (see [`GroupKey`]).
     fn group_key(
         &self,
@@ -2569,7 +2570,7 @@ impl Store {
         let read = async |sql: String,
                           params: &[&dyn crate::storage::ToSql]|
                -> Option<Vec<(i64, Vec<u8>, Vec<(String, Sql)>)>> {
-            let mut statement = self.conn.prepare_cached(&sql).ok()?;
+            let mut statement = self.conn.prepare(&sql, true).ok()?;
             // Names from the first row: a cached `SELECT *` prepared before
             // its table gained a column names the old columns until a step
             // re-prepares it.
@@ -3117,7 +3118,7 @@ impl Store {
         );
         let ids = crate::compile::json_ids(rows.iter().map(|row| row.id.0.as_bytes().as_slice()));
         let read = async || -> crate::storage::SqlResult<HashMap<Vec<u8>, Vec<Sql>>> {
-            let mut statement = self.conn.prepare_cached(&sql)?;
+            let mut statement = self.conn.prepare(&sql, true)?;
             let found = statement
                 .query_map([&ids], |r| {
                     let id: Vec<u8> = r.get(0)?;
@@ -4230,6 +4231,7 @@ fn root_hit(level: &Correlation, root: &CurrentRow, hit: &Hit) -> Option<bool> {
 #[cfg(any(test, feature = "testing"))]
 mod oracle {
     use super::{CurrentRow, Group, RowUuid, Store, SubscriptionEvent, Value};
+    use crate::storage::SqlConnection;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -4319,7 +4321,11 @@ mod oracle {
         );
     }
 
-    pub(super) async fn compare(fanout: &Store, group: &Group, label: &str) {
+    pub(super) async fn compare<Driver: SqlConnection + Send>(
+        fanout: &Store<Driver>,
+        group: &Group,
+        label: &str,
+    ) {
         // A re-nest follows this re-check: the rows are compared after it.
         if !on() || (group.renest_follows && label == "recheck") {
             return;
