@@ -1,6 +1,7 @@
-use super::Connection;
+use super::ActorSql;
 use jazz::{
     db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, duplex},
+    host::{HostTable, HostTables, StoreFile},
     ids::{AuthorSubject, NodeUuid},
     query::Query,
     records::Value,
@@ -36,7 +37,7 @@ fn title(s: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("title".into(), Value::String(s.into()))])
 }
 
-async fn titles(db: &Db) -> Vec<String> {
+async fn titles(db: &Db<impl jazz::storage::SqlConnection + Send>) -> Vec<String> {
     let query = db.prepare_query(&Query::from("notes")).unwrap();
     let mut titles: Vec<_> = db
         .all(&query, ReadOpts::for_read_tier(ReadTier::LocalOnly))
@@ -52,10 +53,29 @@ async fn titles(db: &Db) -> Vec<String> {
     titles
 }
 
-async fn exercise(connection: Connection) {
+async fn exercise(sql: ActorSql) {
+    // Exercise the same cached prefix read as the native host, including stopping
+    // at the first nonmatching key in Rivet's buffered result.
+    {
+        let store = StoreFile::from_storage(Storage::from_connection(sql.connect()))
+            .await
+            .unwrap();
+        let table = HostTable::new("notes_index");
+        let entries = [
+            (b"alice:1".to_vec(), b"first".to_vec()),
+            (b"alice:2".to_vec(), b"second".to_vec()),
+            (b"bob:1".to_vec(), b"other".to_vec()),
+        ];
+        store.host_put_many(table, &entries).await.unwrap();
+        assert_eq!(
+            store.host_prefix(table, b"alice:").await.unwrap(),
+            entries[..2]
+        );
+    }
+
     let core = Db::open_storage(
         config(1, AuthorSubject::SYSTEM),
-        Storage::from_backend(connection.clone()),
+        Storage::from_connection(sql.connect()),
     )
     .await
     .unwrap();
@@ -112,7 +132,7 @@ async fn exercise(connection: Connection) {
     drop(core);
     let reopened = Db::open_storage(
         config(1, AuthorSubject::SYSTEM),
-        Storage::from_backend(connection),
+        Storage::from_connection(sql.connect()),
     )
     .await
     .unwrap();
@@ -133,7 +153,7 @@ impl Actor for TestActor {
 
     async fn on_fetch(self: Arc<Self>, ctx: Ctx<Self>, _: Request) -> Result<Response> {
         let runtime = Handle::current();
-        let connection = Connection::new(ctx.sql().clone(), runtime.clone(), move |reason| {
+        let sql = ActorSql::new(ctx.sql().clone(), runtime.clone(), move |reason| {
             let _ = ctx.stop_with_error(reason);
         });
         // As in production, the Db runs on a thread with an explicit stack:
@@ -143,7 +163,7 @@ impl Actor for TestActor {
             .name("jazz-rivet-test-db".into())
             .stack_size(super::DB_THREAD_STACK)
             .spawn(move || {
-                runtime.block_on(exercise(connection));
+                runtime.block_on(exercise(sql));
                 let _ = done.send(());
             })?;
         finished

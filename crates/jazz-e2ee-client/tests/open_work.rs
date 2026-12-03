@@ -3729,3 +3729,218 @@ fn the_rest_of_a_fresh_rotation_is_served_without_an_unrelated_wake() {
         session.close();
     });
 }
+
+/// Contract: when a batch of an older rotation's rest fails after a newer
+/// rotation replaced that rest, the newer rest is still served with
+/// nothing else waking the runtime. The failure is the older rotation's,
+/// so the newer rest counts no failure and waits for no retry; a host that
+/// ticks only when the runtime asks still sees it served.
+///
+/// ```text
+/// alice ──rotate v1──► authority                  rest: [bob] (v1)
+/// turn: v1 batch ✗ (held before its outcome)
+/// app ──keysRotate v2──► authority                rest: [bob] (v2)
+/// turn ends ──► wake ──► v2 batch: bob
+/// ```
+#[test]
+fn a_newer_rest_is_served_after_an_older_batch_fails_against_it() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let settings = EncryptionSettings::default();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let who = account(0xb0);
+        let client = open_account(Rc::new(MemoryStore::new()), who, settings.clone(), None);
+        let (db, _link) = session(&client, &server, who, &settings, 0x20, None);
+        drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+        let bob = account_id(who);
+        let session = alice.open(&server);
+        let space = session.space_of(&server, &[alice.id(), bob.clone()]);
+        session.settle(&server);
+        let address = session.address(space);
+        let wakes = Rc::new(std::cell::Cell::new(0_usize));
+        session.bridge.set_wake(Box::new({
+            let wakes = wakes.clone();
+            move || wakes.set(wakes.get() + 1)
+        }));
+        let due = Rc::new(std::cell::Cell::new(None));
+        session.bridge.set_store_wake(Some(Box::new({
+            let due = due.clone();
+            move |wake| {
+                if let StoreWake::Deadline(delay) = wake {
+                    due.set(delay);
+                }
+            }
+        })));
+
+        // v1 leaves Bob for its rest; the runtime's turn takes it, and its
+        // batch fails and waits before its outcome is applied.
+        session.client.limit_rotation_first_batch_for_test(0);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            0
+        );
+        session.client.fail_rotation_batches_for_test(1);
+        session.client.hold_rotation_batches_for_test(true);
+        let mut turns = 0;
+        while !session.client.rotation_batch_held_for_test() {
+            session.runtime.drive();
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            turns += 1;
+            assert!(turns < 2_000, "v1's batch never ran");
+        }
+
+        // v2, the app's call, replaces the rest; then v1's batch goes on.
+        let before = deliveries_to(&server, space, &bob);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session.client.rotate(&session.db, &address)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            session.client.rotation_rest_for_test(&address).unwrap(),
+            std::slice::from_ref(&bob)
+        );
+        session.client.hold_rotation_batches_for_test(false);
+        wakes.set(0);
+        due.set(None);
+        session.runtime.drive();
+
+        // A host that ticks only when asked.
+        let mut ticks = 0;
+        while !session
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+        {
+            let asked = wakes.replace(0) > 0 || due.get() == Some(std::time::Duration::ZERO);
+            assert!(asked, "the host was not asked to tick after {ticks} ticks");
+            ticks += 1;
+            assert!(ticks < 5_000, "the rest was not served");
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            block_on(session.db.tick()).unwrap();
+            session.runtime.drive();
+        }
+        assert_eq!(deliveries_to(&server, space, &bob), before + 1);
+        session.close();
+    });
+}
+
+/// Contract: a rotation that stores its rest after a background pass found
+/// the same rest again keeps that pass's claim on it, so the rest's members
+/// get one delivery from this device. Alice's rotation v1 delivers to one
+/// member first (Bob, say) and leaves the other (Carol) to its rest; before
+/// it has stored the rest, Bob delivers v1 to Carol, and Alice's background
+/// pass finds the rest (Carol, with no delivery of v1 from Alice) and
+/// starts Carol's batch. v1 then stores its rest, and another finisher
+/// leaves it to the batch in flight.
+///
+/// ```text
+/// alice ──rotate v1, v1→bob──► authority     (v1 has not stored its rest)
+/// bob ──v1→carol──► authority
+/// alice background pass: rest [carol] ──v1→carol, in flight
+/// v1 stores rest [carol] ──another finisher: batch in flight, nothing sent
+/// ```
+#[test]
+fn a_rotation_storing_its_rest_keeps_a_batch_in_flight() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let alice = Returning::new(dir.path(), account(0xa1), 1);
+        let members = [
+            Returning::new(dir.path(), account(0xb0), 2),
+            Returning::new(dir.path(), account(0xc0), 3),
+        ];
+        for member in &members {
+            member.open(&server).close();
+        }
+        let holder = alice.open(&server);
+        let space = holder.space_of(&server, &[alice.id(), members[0].id(), members[1].id()]);
+        holder.settle(&server);
+        holder.close();
+        for member in &members {
+            let session = member.open(&server);
+            assert_eq!(session.notes(&server, space), 1);
+            session.close();
+        }
+        let held = |member: &Returning| deliveries_to(&server, space, &member.id());
+        let before = [held(&members[0]), held(&members[1])];
+
+        let session = alice.open_quiet(&server);
+        let address = session.address(space);
+        let successors = || all(&server, Query::from("__e2ee_space_successors")).unwrap();
+        session.client.limit_rotation_first_batch_for_test(1);
+        let mut v1 = Box::pin(session.client.rotate(&session.db, &address));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut turns = 0;
+        while successors().is_empty() {
+            assert!(
+                v1.as_mut().poll(&mut cx).is_pending(),
+                "v1 finished before its commit reached the authority"
+            );
+            block_on(session.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            turns += 1;
+            assert!(turns < 2_000, "v1 never reached the authority");
+        }
+        // The first batch's member is Bob, the rest's Carol.
+        let (bob, carol, carol_before) = if held(&members[0]) > before[0] {
+            (&members[0], &members[1], before[1])
+        } else {
+            (&members[1], &members[0], before[0])
+        };
+        assert_eq!(held(carol), carol_before, "v1's first batch served both");
+        bob.open(&server).close();
+        assert_eq!(
+            held(carol),
+            carol_before + 1,
+            "bob did not deliver v1 to carol"
+        );
+
+        session.client.hold_rotation_batches_for_test(true);
+        session.drive_until(&server, |_| session.client.rotation_batch_held_for_test());
+        assert_eq!(held(carol), carol_before + 2, "no batch of the found rest");
+
+        assert_eq!(drive(&server, &[&session.db], v1).unwrap(), 1);
+        assert_eq!(
+            session.client.rotation_rest_for_test(&address).unwrap(),
+            [carol.id()]
+        );
+        session.client.hold_rotation_batches_for_test(false);
+        assert_eq!(
+            drive(
+                &server,
+                &[&session.db],
+                session
+                    .client
+                    .finish_rotation_for_test(&session.db, &address)
+            )
+            .unwrap(),
+            0,
+            "a second batch of the rest went out while the first was in flight"
+        );
+        pump(&server, &session.db);
+        assert_eq!(held(carol), carol_before + 2);
+        session.settle(&server);
+        assert!(
+            session
+                .client
+                .rotation_rest_for_test(&address)
+                .unwrap()
+                .is_empty()
+        );
+        session.close();
+    });
+}

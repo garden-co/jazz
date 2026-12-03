@@ -208,11 +208,11 @@ impl JazzActor {
         let db = ctx.sql().clone();
         let runtime = tokio::runtime::Handle::current();
         let owner = ctx.clone();
-        let connection = crate::storage::Connection::new(db, runtime.clone(), move |reason| {
+        let sql = crate::storage::ActorSql::new(db, runtime.clone(), move |reason| {
             let _ = owner.stop_with_error(reason);
         });
         let storage = jazz_server::runtime::ManagedStore(Arc::new(move || {
-            jazz::storage::Storage::from_backend(connection.clone())
+            jazz::storage::Storage::from_connection(sql.connect())
         }));
         let prepared = ServerBuilder::new(app_id)
             .with_auth_config(self.auth.clone())

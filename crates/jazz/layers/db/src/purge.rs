@@ -71,7 +71,7 @@ pub fn purge_rows_walked_for_test() -> usize {
     PURGE_ROWS_WALKED.with(Cell::get)
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Read what this store has purged, at open and after a reset.
     pub(crate) async fn load_purged(&self) -> Result<(), Error> {
         let exists: bool = self
@@ -88,7 +88,7 @@ impl Store {
         if exists {
             let mut statement = self
                 .conn
-                .prepare_cached("SELECT tbl, walked, purged FROM _jazz_purged_v1")
+                .prepare("SELECT tbl, walked, purged FROM _jazz_purged_v1", true)
                 .map_err(storage)?;
             let mut rows = statement
                 .query_map([], |r| {
@@ -252,7 +252,7 @@ impl Store {
     /// any, and how many rows it removed.
     async fn purge_table(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         stored: &str,
         state: Purged,
         bound: i64,
@@ -260,10 +260,13 @@ impl Store {
     ) -> Result<(Option<Purged>, usize), Error> {
         let table = quote(stored);
         let mut walk = conn
-            .prepare_cached(&format!(
-                "SELECT _clock, rid, id, _branch, _state FROM {table} \
+            .prepare(
+                &format!(
+                    "SELECT _clock, rid, id, _branch, _state FROM {table} \
                  WHERE _clock > ?1 AND _clock <= ?2 ORDER BY _clock, rid LIMIT ?3"
-            ))
+                ),
+                true,
+            )
             .map_err(storage)?;
         let mut rows: Vec<(i64, i64, Vec<u8>, Vec<u8>, i64)> = walk
             .query_map(
@@ -283,10 +286,13 @@ impl Store {
         } else {
             let &(clock, rid, ..) = rows.last().expect("a full page");
             let mut rest = conn
-                .prepare_cached(&format!(
-                    "SELECT _clock, rid, id, _branch, _state FROM {table} \
+                .prepare(
+                    &format!(
+                        "SELECT _clock, rid, id, _branch, _state FROM {table} \
                      WHERE _clock = ?1 AND rid > ?2 ORDER BY rid"
-                ))
+                    ),
+                    true,
+                )
                 .map_err(storage)?;
             let more: Vec<(i64, i64, Vec<u8>, Vec<u8>, i64)> = rest
                 .query_map(crate::storage::params![clock, rid], |r| {
@@ -311,14 +317,15 @@ impl Store {
             if row_state & STATE_DELETED == 0 {
                 continue;
             }
-            conn.prepare_cached(&format!(
-                "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2"
-            ))
+            conn.prepare(
+                &format!("DELETE FROM {history} WHERE id = ?1 AND _branch = ?2"),
+                true,
+            )
             .map_err(storage)?
             .execute(crate::storage::params![id, branch])
             .await
             .map_err(storage)?;
-            conn.prepare_cached(&format!("DELETE FROM {table} WHERE rid = ?1"))
+            conn.prepare(&format!("DELETE FROM {table} WHERE rid = ?1"), true)
                 .map_err(storage)?
                 .execute([rid])
                 .await
@@ -330,9 +337,10 @@ impl Store {
             return Ok((None, gone));
         }
         conn.execute_batch(PURGED_DDL).await.map_err(storage)?;
-        conn.prepare_cached(
+        conn.prepare(
             "INSERT INTO _jazz_purged_v1 (tbl, walked, purged) VALUES (?1, ?2, ?3) \
              ON CONFLICT (tbl) DO UPDATE SET walked = excluded.walked, purged = excluded.purged",
+            true,
         )
         .map_err(storage)?
         .execute(crate::storage::params![stored, walked, purged])

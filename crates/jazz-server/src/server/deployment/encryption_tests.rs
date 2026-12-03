@@ -1256,14 +1256,9 @@ async fn an_unchanged_deployment_checks_missing_declarations_against_stored_colu
     let target = app.current_hash();
     let store = state.store.as_ref().unwrap();
     store
-        .sql()
+        .kv(super::DECLARATIONS)
         .unwrap()
-        .write(move |conn| {
-            jazz::db::block_on(conn.execute_batch(&format!(
-                "DELETE FROM _jazz_host_e2ee_declarations WHERE k = x'{target}'"
-            )))
-            .map_err(|error| jazz::db::Error::new(jazz::db::ErrorCode::Storage, error.to_string()))
-        })
+        .delete(&target.0)
         .unwrap();
 
     // Keep the ancestor's declarations for deriving system-table policies.
@@ -1622,7 +1617,6 @@ async fn a_deploy_whose_declarations_conflict_at_apply_leaves_nothing_live() {
 /// the write still open, and the test fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_memory_store_deploy_reads_kept_declarations_while_a_write_is_open() {
-    use jazz::host::HostTables;
     use std::sync::mpsc;
     let (router, state) = router_and_state().await;
     let v1 = loaded("ownerId = session.user");
@@ -1643,7 +1637,7 @@ async fn a_memory_store_deploy_reads_kept_declarations_while_a_write_is_open() {
         tokio::spawn(async move {
             runtime
                 .with_db_for_test(move |db| {
-                    jazz::db::block_on(db.host_sql(&mut async |conn: &jazz::storage::Storage| {
+                    jazz::db::block_on(db.host_write("host_write", async |conn| {
                         conn.execute_batch(
                             "CREATE TABLE IF NOT EXISTS _jazz_host_e2ee_declarations \
                              (k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID; \

@@ -394,6 +394,8 @@ impl E2eeClient {
                 .pending_deliveries
                 .entry(space.clone())
                 .or_insert(PendingRotation {
+                    epoch_id: current.clone(),
+                    depth: chain.current_depth()?,
                     accounts,
                     version: Some(version),
                     ..Default::default()
@@ -786,7 +788,7 @@ impl E2eeClient {
             if self.deliver_pass(db, &address).await.is_err() {
                 let mut keys = self.shared.keys.borrow_mut();
                 if !keys.rotation_refused.contains(&address) {
-                    keys.rotation_pending.insert(address);
+                    keys.mark_pending(&address);
                 }
             }
         }
@@ -804,7 +806,7 @@ impl E2eeClient {
             .keys
             .borrow()
             .rotation_pending
-            .contains(&address))
+            .contains_key(&address))
     }
 
     /// Rotates `space` now (protocol §3.5): one successor and the first
@@ -845,11 +847,20 @@ impl E2eeClient {
         if !self.shared.keys.borrow().online {
             return Err(offline());
         }
+        // The mark this rotation serves: one set while it runs may be about
+        // the version it makes, and is kept.
+        let mark = self
+            .shared
+            .keys
+            .borrow()
+            .rotation_pending
+            .get(space)
+            .copied();
         let rotated = crate::account::serializable(db, ATTEMPTS, async |tx| {
             self.rotate_step(db, tx, space, kind, deadline).await
         })
         .await;
-        let (first, rest, version) = match rotated {
+        let (first, rest) = match rotated {
             Ok(Some(done)) => done,
             Ok(None) => return Ok(0),
             Err(ClientError::Database(error))
@@ -867,30 +878,36 @@ impl E2eeClient {
         };
         if kind == Rotation::Ordinary {
             // The rest is delivered in the background; a newer rotation by
-            // this device replaces an older one's rest. A rotation that
-            // delivered to every member at once is queued with no rest: the
-            // next sync runs only the author's step.
-            self.shared
-                .member_watch
-                .borrow_mut()
+            // this device replaces an older one's rest. A newer rotation
+            // may have committed and stored its rest while this one waited
+            // for its commit: that rest is kept, as it owes every member
+            // the newer version, and its author's step covers this one's;
+            // this one's is dropped. So is this one's when a background pass
+            // found it again meanwhile: that rest is the same, less the
+            // members it served, and a batch of it may be in flight. A
+            // rotation that delivered to every member at once is queued with
+            // no rest: the next sync runs only the author's step.
+            let mut watch = self.shared.member_watch.borrow_mut();
+            let kept = watch
                 .pending_deliveries
-                .insert(
-                    space.clone(),
-                    PendingRotation {
-                        accounts: rest.clone(),
-                        version: Some(version),
-                        ..Default::default()
-                    },
-                );
+                .get(space)
+                .is_some_and(|queued| queued.depth >= rest.depth);
+            if !kept {
+                watch.pending_deliveries.insert(space.clone(), rest.clone());
+            }
         }
         // Learn and keep the new version before returning. The mark is
         // cleared once the new version is held: until then a write
         // to the space waits for it instead of sealing under the version the
-        // removed member holds.
+        // removed member holds. Only the mark this rotation began with is
+        // cleared: one a pass set meanwhile (after a removal it read) may
+        // be about this rotation's version, so the next write rotates again.
         self.acquire_full(db, space).await?;
         {
             let mut keys = self.shared.keys.borrow_mut();
-            keys.rotation_pending.remove(space);
+            if keys.rotation_pending.get(space).copied() == mark {
+                keys.rotation_pending.remove(space);
+            }
             // The new version is sealed to the members' current account
             // epochs: nothing a removal superseded holds it. As above, only a
             // watched space keeps this answer.
@@ -902,7 +919,7 @@ impl E2eeClient {
             return Ok(first);
         }
         let mut written = first;
-        for batch in rest.chunks(DELIVERY_BATCH) {
+        for batch in rest.accounts.chunks(DELIVERY_BATCH) {
             let Some(count) = crate::account::serializable(db, ATTEMPTS, async |tx| {
                 self.batch_step(db, tx, space, batch).await
             })
@@ -933,7 +950,12 @@ impl E2eeClient {
         self.ensure_open()?;
         let mut written = 0;
         loop {
-            let (batch, version, claim): (Vec<String>, Option<ChainVersion>, RestClaim<'_>) = {
+            let (epoch_id, batch, version, claim): (
+                String,
+                Vec<String>,
+                Option<ChainVersion>,
+                RestClaim<'_>,
+            ) = {
                 let mut watch = self.shared.member_watch.borrow_mut();
                 watch.rest_claims += 1;
                 let claim = watch.rest_claims;
@@ -955,6 +977,7 @@ impl E2eeClient {
                 }
                 pending.sending = Some(claim);
                 (
+                    pending.epoch_id.clone(),
                     pending
                         .accounts
                         .iter()
@@ -995,34 +1018,45 @@ impl E2eeClient {
                 drop(watch);
                 return outcome.map(|count| written + count.unwrap_or(0));
             };
+            if pending.epoch_id != epoch_id {
+                // A newer rotation by this device replaced the rest while
+                // the batch ran. Its rest still owes every member, these
+                // included, and this batch's outcome is not its own: neither
+                // drained from it nor counted against it. The loop goes on
+                // with the newer rest.
+                drop(watch);
+                match outcome {
+                    Ok(count) => {
+                        written += count.unwrap_or(0);
+                        continue;
+                    }
+                    Err(error) => return Err(self.forget_account_on(error)),
+                }
+            }
             match outcome {
                 Ok(Some(count)) => {
                     written += count;
-                    // Only the rotation the batch was sent for loses its
-                    // members: a newer rotation that replaced it meanwhile
-                    // keeps its whole rest, even for the same accounts.
-                    if pending.version == version {
-                        if pending.accounts.starts_with(&batch) {
-                            pending.accounts.drain(..batch.len());
-                        }
-                        pending.failures = 0;
-                        pending.retry_at = None;
-                        // Deliveries of this rotation committed: a step
-                        // that completed at its version before them no
-                        // longer counts, and one running now records
-                        // nothing. Only this rotation's own batches do so.
-                        if count > 0 {
-                            self.shared
-                                .keys
-                                .borrow_mut()
-                                .reset_author_step(space, version.as_ref());
-                        }
+                    // The same rotation's rest may have been given up and
+                    // found again meanwhile, in another order.
+                    if pending.accounts.starts_with(&batch) {
+                        pending.accounts.drain(..batch.len());
+                    }
+                    pending.failures = 0;
+                    pending.retry_at = None;
+                    // Deliveries of this rotation committed: a step that
+                    // completed at its version before them no longer
+                    // counts, and one running now records nothing. Only
+                    // this rotation's own batches do so: a newer rotation's
+                    // rest is passed over above.
+                    if count > 0 {
+                        self.shared
+                            .keys
+                            .borrow_mut()
+                            .reset_author_step(space, version.as_ref());
                     }
                 }
                 Ok(None) => {
-                    if pending.version == version {
-                        watch.pending_deliveries.remove(space);
-                    }
+                    watch.pending_deliveries.remove(space);
                     return Ok(written);
                 }
                 Err(error) => {
@@ -1289,7 +1323,8 @@ impl E2eeClient {
 
     /// Tells the app `delivery-failed` for `space`, at most once per round:
     /// a sync of the watched spaces and the startup or reconnect sweep that
-    /// follows it.
+    /// follows it. The reason is [`ClientError::describe`]'s,
+    /// `"<code>: <message>"`, as an explicit pass answers it.
     pub(crate) fn tell_delivery_failed(&self, space: &SpaceAddress, error: &ClientError) {
         if !self
             .shared
@@ -1302,7 +1337,7 @@ impl E2eeClient {
         }
         self.shared.flush(vec![Report::DeliveryFailed {
             space: db_address(space),
-            reason: error.to_string(),
+            reason: error.describe(),
         }]);
     }
 
@@ -1386,9 +1421,10 @@ impl E2eeClient {
     }
 
     /// One rotation transaction: the successor and the first batch. Its
-    /// first-batch size and the accounts left for the batches that follow,
-    /// or `None` when an ordinary rotation found no key to rotate. Past
-    /// `deadline` before it publishes, [`ClientError::RotationTimedOut`].
+    /// first-batch size and the rest: the new version and the accounts left
+    /// for the batches that follow. `None` when an ordinary rotation found no
+    /// key to rotate. Past `deadline` before it publishes,
+    /// [`ClientError::RotationTimedOut`].
     async fn rotate_step(
         &self,
         db: &Db,
@@ -1396,7 +1432,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         kind: Rotation,
         deadline: Option<web_time::Instant>,
-    ) -> Result<Option<(usize, Vec<String>, ChainVersion)>, ClientError> {
+    ) -> Result<Option<(usize, PendingRotation)>, ClientError> {
         let purpose = match kind {
             Rotation::Ordinary => SpaceReadPurpose::Rotate,
             Rotation::Recovery => SpaceReadPurpose::RecoverRotation,
@@ -1509,7 +1545,16 @@ impl E2eeClient {
         let mut version = ChainVersion::current(&chain)?;
         version.epochs.push(records.successor.epoch_id.clone());
         self.publish(db, tx).await?;
-        Ok(Some((records.deliveries.len(), recipients.rest, version)))
+        Ok(Some((
+            records.deliveries.len(),
+            PendingRotation {
+                epoch_id: records.successor.epoch_id.clone(),
+                depth: chain.versions.len(),
+                accounts: recipients.rest,
+                version: Some(version),
+                ..Default::default()
+            },
+        )))
     }
 
     /// One batch of deliveries of the current version to `accounts`, each
@@ -1527,6 +1572,20 @@ impl E2eeClient {
         let mut read = self
             .read_space_of(db, tx, address, SpaceReadPurpose::RotationBatch(accounts))
             .await?;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.fail_rotation_batches > 0 {
+                watch.fail_rotation_batches -= 1;
+                return Err(
+                    crate::StoreError::Failed("rotation batch failed for the test".into()).into(),
+                );
+            }
+            if watch.leave_rotation_batches > 0 {
+                watch.leave_rotation_batches -= 1;
+                return Ok(None);
+            }
+        }
         let (
             Replayed {
                 chain,

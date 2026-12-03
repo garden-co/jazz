@@ -15,7 +15,7 @@ import {
   createSecureServer as createSecureHttp2Server,
 } from "node:http2";
 import { createRequire } from "node:module";
-import type { AddressInfo, Socket } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import type { Duplex } from "node:stream";
 import { join } from "node:path";
@@ -3463,6 +3463,63 @@ describe("createJazz", () => {
     expect(socketAnswer).toEqual({ status: 503, connection: "close" });
     // A closed Jazz answering 503 is how shutdown goes, not an error to log.
     expect(errors).not.toHaveBeenCalled();
+  });
+
+  // Node stops handling an upgrade's socket errors once it hands the socket
+  // over. A session still open when its Jazz closes keeps reconnecting, and
+  // each upgrade is refused with a 503; a client that resets one (closing
+  // mid-reconnect) must not crash the host with an uncaught
+  // `read ECONNRESET` (merge group 973).
+  it("survives a client resetting a socket upgrade it refused after closing", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    const server = createServer((req, res) => jazz.nodeHandler(req, res));
+    await jazz.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise((resolve) => {
+          server.closeAllConnections();
+          server.close(resolve);
+        }),
+    );
+    const accepted = new Promise<Socket>((resolve) => server.once("connection", resolve));
+    await jazz.close();
+
+    const { port } = server.address() as AddressInfo;
+    const client = connect(port, "127.0.0.1");
+    client.on("error", () => undefined);
+    const serverSide = await accepted;
+    // Without a listener, Node throws the error from `emit` instead.
+    const emitted = vi.spyOn(serverSide, "emit");
+    const closed = new Promise((resolve) => serverSide.once("close", resolve));
+    client.write(
+      [
+        "GET /jazz/apps/a1/ws HTTP/1.1",
+        "Host: 127.0.0.1",
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        `Sec-WebSocket-Key: ${randomBytesBase64()}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+    // The 503 arrives; the client resets the connection instead of closing it.
+    const answer = await new Promise<string>((resolve) =>
+      client.once("data", (data) => resolve(String(data))),
+    );
+    expect(answer).toMatch(/^HTTP\/1\.1 503 /);
+    client.resetAndDestroy();
+    await closed;
+
+    // `emit`'s overloads type the spy's calls by its last one; read them plainly.
+    const calls = emitted.mock.calls as unknown as Array<[string | symbol, ...unknown[]]>;
+    const errorEmits = calls.flatMap((call, i) =>
+      call[0] === "error" ? [{ error: call[1], result: emitted.mock.results[i] }] : [],
+    );
+    expect(errorEmits).toHaveLength(1);
+    expect(errorEmits[0]!.error).toMatchObject({ code: "ECONNRESET" });
+    expect(errorEmits[0]!.result).toMatchObject({ type: "return" });
   });
 
   it("keeps its sync sockets from the server's other upgrade listeners", async () => {

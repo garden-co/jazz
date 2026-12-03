@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::runtime::{AppStore, NodeRole, StorageConfig};
+use crate::runtime::{AppStore, NodeRole, StorageBackend, StorageConfig};
 use axum::Router;
 use jazz::schema::JazzSchema;
 use tracing::info;
@@ -54,20 +54,6 @@ impl BuiltServer {
 enum ServerSchemaMode {
     Dynamic,
     Fixed(Schema),
-}
-
-/// Storage backend selection for [`ServerBuilder::with_storage`].
-///
-/// `Persistent` keeps the runtime's rows, the catalogue and the account
-/// registry in one SQLite file, `jazz.sqlite`, in the data directory.
-#[derive(Debug, Clone)]
-pub enum StorageBackend {
-    /// The host supplies the SQLite connection, as Rivet does for each actor.
-    Managed(crate::runtime::ManagedStore),
-    InMemory,
-    Persistent {
-        path: PathBuf,
-    },
 }
 
 /// Where a persistent store keeps the bytes of large values once they
@@ -410,23 +396,22 @@ impl ServerBuilder {
         &self,
         identity: Option<&super::identity::StoreIdentity>,
     ) -> Result<ShellStorage, String> {
-        let (base, owner, directory) = match &self.storage_backend {
+        let base = StorageConfig::new(self.storage_backend.clone());
+        let (owner, directory) = match &self.storage_backend {
             StorageBackend::InMemory => {
                 return Ok(ShellStorage {
-                    config: StorageConfig::in_memory(),
+                    config: base,
                     record: None,
                     s3: None,
                 });
             }
-            StorageBackend::Managed(store) => (
-                StorageConfig::managed(store.clone()),
-                self.app_id.to_string(),
-                None,
-            ),
+            StorageBackend::Managed(store) => {
+                store.0.validate_server(self.app_id, &self.blobs)?;
+                (self.app_id.to_string(), None)
+            }
             StorageBackend::Persistent { path } => {
                 let identity = identity.ok_or("a persistent store opens with its identity")?;
                 (
-                    StorageConfig::data_dir(path),
                     identity.store_id.clone(),
                     Some((path, identity.blob_store.as_deref())),
                 )

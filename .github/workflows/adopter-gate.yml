@@ -117,7 +117,8 @@ jobs:
   checks:
     needs: inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    # rivet waits for release-artifacts' jazz-rivet release build when the RC started before it finished.
+    timeout-minutes: ${{ matrix.job == 'rivet' && 45 || 12 }}
     strategy:
       fail-fast: false
       matrix:
@@ -129,6 +130,7 @@ jobs:
             bed-t6,
             fixtures,
             t10,
+            rivet,
             sizes,
             t4-noregion,
             t9-ts,
@@ -182,7 +184,7 @@ jobs:
           {
             GH_TOKEN: "${{ github.token }}",
             AG_EXPECT_SHA: "${{ needs.inputs.outputs.expect_sha }}",
-            AG_NEED: "${{ matrix.job == 't10' && 'npm,server' || ((matrix.job == 't9-go' || matrix.job == 't9-kotlin') && 'npm,languages' || 'npm') }}",
+            AG_NEED: "${{ matrix.job == 't10' && 'npm,server' || (matrix.job == 'rivet' && 'npm,rivet' || ((matrix.job == 't9-go' || matrix.job == 't9-kotlin') && 'npm,languages' || 'npm')) }}",
           }
         run: |
           if [ -n "${{ inputs.artifacts_run_id }}" ]; then
@@ -408,7 +410,7 @@ jobs:
           cat "$out"
       - name: Verdict
         run: |
-          expected=bed-t1,bed-t3,bed-t5,bed-t6,fixtures,t10,sizes,t4-noregion,t9-ts,t9-rust,t9-go,t9-kotlin,t9-swift,t4
+          expected=bed-t1,bed-t3,bed-t5,bed-t6,fixtures,t10,rivet,sizes,t4-noregion,t9-ts,t9-rust,t9-go,t9-kotlin,t9-swift,t4
           [ "${{ inputs.t4_mode }}" = skip ] || expected=$expected,t4-storage
           [ -n "${{ inputs.artifacts_run_id }}" ] && expected=$expected,provenance
           node $AG/verdict.mjs results "$expected"

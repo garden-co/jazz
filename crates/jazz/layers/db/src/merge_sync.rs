@@ -70,7 +70,7 @@ impl MergeExtras {
 /// everything).
 pub(crate) type Reader<'a> = (&'a Schema, Option<AuthorSubject>);
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// `extras` with the tx ids of its history versions.
     pub(crate) async fn with_tx_ids(&self, mut extras: MergeExtras) -> Result<MergeExtras, Error> {
         if !extras.history.is_empty() {
@@ -723,8 +723,17 @@ impl Store {
                         let Some(version) =
                             self.version_at_or_before(stored, row, &from, seq).await?
                         else {
+                            if !self.authority.get() {
+                                extras.incomplete = true;
+                            }
                             continue;
                         };
+                        // The ref names that version: a relay holding only
+                        // an older one asks its upstream for it.
+                        if version != seq && !self.authority.get() {
+                            extras.incomplete = true;
+                            continue;
+                        }
                         let Some(image) = self
                             .input_version((stored, row, &from), version, reader, extras)
                             .await?
@@ -756,6 +765,7 @@ impl Store {
     pub(crate) async fn fate_extras(
         &self,
         seq: u64,
+        written: &[(String, RowUuid, Vec<u8>)],
         reader: Reader<'_>,
     ) -> Result<MergeExtras, Error> {
         let mut extras = MergeExtras::default();
@@ -806,6 +816,14 @@ impl Store {
                 .await?;
             }
             targets.insert((stored, row, key));
+        }
+        // Every row it wrote with encrypted text columns, not only those it
+        // marked: a cell it did not write keeps an earlier mark as its
+        // origin, which the writer cannot tell from its own image.
+        for (stored, row, key) in written {
+            if !self.sealed_columns(stored).is_empty() {
+                targets.insert((stored.clone(), *row, key.clone()));
+            }
         }
         // The rows it wrote, as of the commit: their annotations, whether
         // they ship or the writer installs its own image.
@@ -1024,7 +1042,7 @@ pub(crate) fn with_fate_extras(
     out
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Ask the upstream for the merge inputs of the mark at `at` of
     /// `column` of `table`'s row `row` on branch key `key` (SPEC 8 §8.4,
     /// `FetchMergeInputs`); they arrive as rows. `false` when there is no
@@ -1056,7 +1074,7 @@ impl Db {
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The merge annotation this replica received for `column` of
     /// `table`'s row on branch key `key` in its image at seq `image`, if
     /// it still holds one.

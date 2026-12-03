@@ -500,12 +500,12 @@ fn prepare(
     // A column pinned to a merge-function version this build doesn't merge
     // with is refused, wherever the schema came from.
     for (hash, schema) in &schemas {
-        for table in schema.values() {
+        for (table_name, table) in schema.iter() {
             for column in &table.columns.columns {
                 crate::tools::public_schema::check_supported_merge_fn(column).map_err(
                     |reason| DeploymentError::InvalidSchema {
                         schema: SchemaHash(*hash),
-                        reason,
+                        reason: format!("{table_name}.{reason}"),
                     },
                 )?;
             }

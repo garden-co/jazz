@@ -430,6 +430,34 @@ export const ciPartitions = Object.freeze({
       "--features",
       "jazz-core/testing",
     ]),
+    // Encrypted text merges with their gate on, until it goes: the
+    // workspace run keeps the gate off (no workspace crate turns it on), so
+    // its gate-off tests run there and its gate-on ones here: jazz-core's
+    // integration tests, the client's derivation tests and the equivalence
+    // fuzz against a plaintext twin.
+    command("encrypted text merges with the e2ee-text-merge gate", "node", [
+      "dev/gates/run-rust-tests.mjs",
+      "--require-nextest",
+      "--timeout-seconds",
+      "900",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "-p",
+      "jazz-core",
+      "-p",
+      "jazz-e2ee-client",
+      "-p",
+      "jazz-sim",
+      "--test",
+      "integration",
+      "--test",
+      "text_merges",
+      "--test",
+      "e2ee_text_merge_equivalence",
+      "--features",
+      "jazz-core/testing,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge",
+    ]),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
     // starts with it: running it here as well only lengthened this job.

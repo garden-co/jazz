@@ -471,7 +471,7 @@ impl E2eeClient {
                             {
                                 let mut keys = self.shared.keys.borrow_mut();
                                 if !keys.rotation_refused.contains(&address) {
-                                    keys.rotation_pending.insert(address.clone());
+                                    keys.mark_pending(&address);
                                 }
                             }
                             self.tell_delivery_failed(&address, &error);

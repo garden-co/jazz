@@ -14,7 +14,7 @@ use common::mechanisms::{
 };
 use common::space::*;
 use content_support::*;
-use jazz_e2ee::agility::{MechanismConfig, PublicKey};
+use jazz_e2ee::agility::{MechanismAllowList, MechanismConfig, PublicKey};
 use jazz_e2ee::mechanisms::{key_seal, signature};
 use jazz_e2ee::primitives::hash::sha256;
 use jazz_e2ee::protocol::ProtocolError;
@@ -361,6 +361,26 @@ fn stored(world: &World, space: &HeldSpace) -> Vec<u8> {
         .unwrap()
 }
 
+/// The document a first-release runtime writes for `space`: one record
+/// per held key. It routes no key wrapper, so it opens no history link
+/// and leaves no record out.
+fn first_release_document(
+    world: &World,
+    space: &HeldSpace,
+    revision: u64,
+    rng: &mut TestRandom,
+) -> HeldDocument {
+    let mut allowed = MechanismAllowList::default();
+    allowed.key_wrap.clear();
+    let registry = world.shared.registry.allowing(&allowed).unwrap();
+    StoreOwner {
+        registry: &registry,
+        ..owner(world, ALICE)
+    }
+    .seal_document(space, &[], revision, rng)
+    .unwrap()
+}
+
 fn marks(space: &HeldSpace) -> Vec<(usize, KeyMark)> {
     space
         .held()
@@ -368,18 +388,18 @@ fn marks(space: &HeldSpace) -> Vec<(usize, KeyMark)> {
         .collect()
 }
 
-/// Alice's stored keys at the root and two rotated depths authenticate the
-/// same bytes as the original held-key encoding. This goes through the
-/// protocol store because the client does not expose those bytes.
+/// Alice's stored keys at the root and two rotated depths, as a
+/// first-release runtime writes them, authenticate the same bytes as the
+/// original held-key encoding; this runtime stores only the newest. This
+/// goes through the protocol store because the client does not expose
+/// those bytes.
 #[test]
 fn a_rotated_document_preserves_the_authenticated_bytes() {
     let (mut world, _, _) = alice_holding(41);
     world.rotate(ALICE);
     let space = acquire_held(&world, ALICE, ROW);
     let owner = owner(&world, ALICE);
-    let document = owner
-        .seal_document(&space, &[], 3, &mut TestRandom(5))
-        .unwrap();
+    let document = first_release_document(&world, &space, 3, &mut TestRandom(5));
 
     assert_eq!(document.keys.len(), 3);
     let mut rng = TestRandom(5);
@@ -396,25 +416,32 @@ fn a_rotated_document_preserves_the_authenticated_bytes() {
         "29dce4b41030f6ca7f58a8c1f4813259e3bad3962b0c06fde03227faf5b88c86"
     );
 
+    // Without the middle record, its key comes back through the newest
+    // key's history link, and this runtime's rewrite stores only the
+    // newest record.
     let mut decoded = DecodedDocument::from(document);
     decoded.keys.remove(1);
     let loaded = owner.load(&decoded).unwrap();
     assert!(loaded.rejected.is_empty());
     let sparse = loaded.space.unwrap();
+    assert_eq!(marks(&sparse), marks(&space));
     let document = owner
         .seal_document(&sparse, &[], 3, &mut TestRandom(5))
         .unwrap();
-    let [root, newest] = document.keys.as_slice() else {
-        panic!("Alice only holds the root and newest keys");
+    let [newest] = document.keys.as_slice() else {
+        panic!("the root and middle keys are derived from the newest");
     };
-    let mut rng = TestRandom(5);
-    assert_eq!(root, &owner.seal_key(&sparse, 0, &mut rng).unwrap());
-    assert_eq!(newest, &owner.seal_key(&sparse, 2, &mut rng).unwrap());
+    assert_eq!(
+        newest,
+        &owner.seal_key(&sparse, 2, &mut TestRandom(5)).unwrap()
+    );
 }
 
 /// Mallory's change to an early or late link in Alice's stored lineage
 /// invalidates the whole document. A signed key with the wrong prefix is
-/// rejected at either depth while the other keys still load.
+/// rejected at either depth while the other keys still load; the shallow
+/// key comes back through the next key's history link, the newest does
+/// not.
 #[test]
 fn loading_rejects_tampering_at_shallow_and_deep_rotations() {
     let (mut world, _, _) = alice_holding(42);
@@ -423,9 +450,7 @@ fn loading_rejects_tampering_at_shallow_and_deep_rotations() {
     }
     let space = acquire_held(&world, ALICE, ROW);
     let owner = owner(&world, ALICE);
-    let document = owner
-        .seal_document(&space, &[], 0, &mut TestRandom(5))
-        .unwrap();
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(5));
 
     for depth in [1, 100] {
         let mut changed = document.clone();
@@ -457,8 +482,12 @@ fn loading_rejects_tampering_at_shallow_and_deep_rotations() {
             }]
         );
         let held = loaded.space.unwrap();
-        assert_eq!(held.held().count(), 100);
-        assert!(held.mark(depth).is_none());
+        if depth == 100 {
+            assert_eq!(held.held().count(), 100);
+            assert!(held.mark(depth).is_none());
+        } else {
+            assert_eq!(marks(&held), marks(&space));
+        }
     }
 }
 
@@ -629,17 +658,20 @@ fn assert_only_good_key_loads(
         }]
     );
 
+    // The good key, at the first rotation, and the root key its history
+    // link opens.
     let held = loaded
         .space
         .unwrap_or_else(|| panic!("the good key must load after {reason:?}"));
+    assert_eq!(good.depth, 1);
     assert_eq!(
         held.held()
             .map(|(depth, _)| (depth, held.epoch_at(depth)))
             .collect::<Vec<_>>(),
-        [(
-            usize::try_from(good.depth).unwrap(),
-            Some(good.epoch_id.as_str())
-        )],
+        [
+            (0, Some(lineage.root.epoch_id.as_str())),
+            (1, Some(good.epoch_id.as_str()))
+        ],
         "{reason:?}"
     );
 }
@@ -649,9 +681,7 @@ fn assert_only_good_key_loads(
 fn every_held_key_check_skips_only_its_record() {
     let (world, space, _) = alice_holding(3);
     let owner = owner(&world, ALICE);
-    let document = owner
-        .seal_document(&space, &[], 0, &mut TestRandom(4))
-        .unwrap();
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(4));
     let lineage = document.lineage.clone();
     let good = document.keys[1].clone();
     assert_eq!(good.depth, 1);
@@ -909,9 +939,7 @@ fn a_key_record_of_a_mechanism_this_reader_does_not_route_is_unsupported() {
     // An envelope of an unrouted sealing mechanism.
     let (world, space, _) = alice_holding(8);
     let owner_alice = owner(&world, ALICE);
-    let document = owner_alice
-        .seal_document(&space, &[], 0, &mut TestRandom(4))
-        .unwrap();
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(4));
     let good = document.keys[1].clone();
     let mut unrouted = good.clone();
     unrouted.envelope = relabelled(key_seal::MECHANISM, UNROUTED_SEAL, &unrouted.envelope);
@@ -960,7 +988,9 @@ fn a_key_record_of_a_mechanism_this_reader_does_not_route_is_unsupported() {
 #[test]
 fn an_unrecognised_document_is_refused_whole() {
     let (world, space, _) = alice_holding(6);
-    let bytes = stored(&world, &space);
+    let bytes = first_release_document(&world, &space, 3, &mut TestRandom(5))
+        .encode()
+        .unwrap();
     let text = String::from_utf8(bytes.clone()).unwrap();
     for variant in [
         text.replace("jazz-e2ee-held-space-v1", "jazz-e2ee-held-space-v2"),
@@ -992,7 +1022,8 @@ fn an_unrecognised_document_is_refused_whole() {
 #[test]
 fn one_non_canonical_record_is_skipped_and_the_others_load() {
     let (world, space, _) = alice_holding(10);
-    let text = String::from_utf8(stored(&world, &space)).unwrap();
+    let document = first_release_document(&world, &space, 3, &mut TestRandom(5));
+    let text = String::from_utf8(document.encode().unwrap()).unwrap();
     let owner = owner(&world, ALICE);
     // The first key record's first envelope byte with a leading zero, then
     // with whitespace inside the record: the same values, not canonical.
@@ -1016,15 +1047,9 @@ fn one_non_canonical_record_is_skipped_and_the_others_load() {
                 reason: Rejection::Malformed
             }]
         );
-        assert_eq!(
-            loaded
-                .space
-                .unwrap()
-                .held()
-                .map(|(depth, _)| depth)
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
+        // The skipped root key comes back through the first rotation's
+        // history link.
+        assert_eq!(marks(&loaded.space.unwrap()), marks(&space));
     }
     // A non-canonical lineage skips the document, as any failed lineage.
     let damaged = text.replacen(r#""successors":["#, r#""successors": ["#, 1);
@@ -1136,9 +1161,7 @@ fn a_carried_record_does_not_inherit_a_verification_marker() {
 fn a_record_this_device_cannot_read_survives_a_rewrite() {
     let (world, space, _) = alice_holding(11);
     let owner = owner(&world, ALICE);
-    let document = owner
-        .seal_document(&space, &[], 0, &mut TestRandom(4))
-        .unwrap();
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(4));
     // The deeper key in an envelope only a newer client opens, and a copy
     // of the root key whose signature fails.
     let mut unreadable = document.keys[1].clone();
@@ -1230,9 +1253,7 @@ fn a_record_this_device_cannot_read_survives_a_rewrite() {
 fn a_document_whose_keys_all_need_a_newer_client_can_still_be_rewritten() {
     let (world, space, _) = alice_holding(12);
     let owner = owner(&world, ALICE);
-    let document = owner
-        .seal_document(&space, &[], 0, &mut TestRandom(4))
-        .unwrap();
+    let document = first_release_document(&world, &space, 0, &mut TestRandom(4));
     let unreadable = |index: usize| {
         let mut record = document.keys[index].clone();
         record.envelope = relabelled(key_seal::MECHANISM, UNROUTED_SEAL, &record.envelope);

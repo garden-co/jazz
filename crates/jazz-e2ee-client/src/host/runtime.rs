@@ -610,6 +610,15 @@ impl Encryption {
     /// but cannot drain (its queue is full, its link is stuck) would
     /// otherwise make every drive ask again at once and spin the host. A new
     /// ask follows only once what waited has gone (a tick sent it).
+    /// What the binding entry points run reads that wait for the server
+    /// through ([`E2eeClient::waiting_reader`]): this runtime's client, on
+    /// its database, asking the host for ticks as it does.
+    pub fn waiting_reader(&self) -> Rc<dyn jazz::db::WaitingReader> {
+        let wake = Rc::clone(&self.wake);
+        self.client
+            .waiting_reader(&self.db, Some(Rc::new(move || wake())))
+    }
+
     pub fn wake_if_owed(&self) {
         let batch = self.db.pending_upstream_send_batch();
         if self.woken_batch.replace(batch) != batch && batch.is_some() {
@@ -1435,6 +1444,11 @@ impl Encryption {
 /// watches see changes, completing removal requests when the account changes.
 async fn main_loop(this: Rc<Encryption>) {
     let (client, db) = (Rc::clone(&this.client), Rc::clone(&this.db));
+    // The merge annotations kept from before a restart: offline too, the
+    // database knows which encrypted text cells are pending (protocol §5.7).
+    if let Err(error) = Box::pin(client.restore_merge_annotations(&db)).await {
+        *this.last_error.borrow_mut() = Some(describe(error));
+    }
     // The runtime needs the catalogue identities, known after one sync.
     this.stage
         .set("waiting for the app's table identities from the server");
@@ -1831,6 +1845,10 @@ async fn main_loop(this: Rc<Encryption>) {
         {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
+        // Merge annotations received since the last pass, kept for a restart.
+        if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
+            *this.last_error.borrow_mut() = Some(describe(error));
+        }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
                 match Box::pin(client.watch_spaces(&db)).await {
@@ -1891,12 +1909,31 @@ async fn main_loop(this: Rc<Encryption>) {
                     };
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
-                            let failed = results.iter().filter(|(_, done)| done.is_err()).count();
-                            let delivered: usize = results
-                                .iter()
-                                .filter_map(|(_, done)| done.as_ref().ok())
-                                .sum();
-                            Ok(json!({ "delivered": delivered, "failed": failed }))
+                            // Each failure is answered with its space and
+                            // reason, and told `delivery-failed` like a
+                            // failure of the passes the runtime runs itself.
+                            let mut delivered = 0;
+                            let mut failures = Vec::new();
+                            for (space, done) in results {
+                                match done {
+                                    Ok(written) => delivered += written,
+                                    Err(error) => {
+                                        if let Ok(address) = crate::spaces::protocol_address(&space)
+                                        {
+                                            client.tell_delivery_failed(&address, &error);
+                                        }
+                                        failures.push(json!({
+                                            "space": { "scopeId": space.scope_id, "id": space.identifier },
+                                            "reason": describe(error),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(json!({
+                                "delivered": delivered,
+                                "failed": failures.len(),
+                                "failures": failures,
+                            }))
                         }
                         Err(error) => Err(describe(error)),
                     };
@@ -2588,57 +2625,7 @@ fn removal_outcomes(outcomes: Vec<(String, Result<(), ClientError>)>) -> Value {
 
 /// A runtime error as JS sees it: a stable code, then the message.
 fn describe(error: ClientError) -> String {
-    // The failure that ended the call as it would be told alone, with the
-    // outcomes of the requests tried before it.
-    if let ClientError::RemovalsIncomplete { outcomes, source } = error {
-        return format!(
-            "removals: {}",
-            json!({
-                "error": describe(*source),
-                "outcomes": removal_outcomes(outcomes),
-            }),
-        );
-    }
-    if let ClientError::AccountResetPublication {
-        record_ids,
-        refused,
-        source,
-    } = &error
-    {
-        let code = match source.as_ref() {
-            ClientError::Database(error) => error
-                .reason
-                .map_or(error.code.as_str(), |reason| reason.as_str()),
-            ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-            _ => "error",
-        };
-        return format!(
-            "publication: {}",
-            json!({
-                "stage": "account-reset",
-                "outcome": if *refused { "refused" } else { "unknown" },
-                "code": code,
-                "recordIds": record_ids.as_ref(),
-                "message": source.to_string(),
-            }),
-        );
-    }
-    let code = match &error {
-        ClientError::ApprovalAnswered => "approval-answered",
-        ClientError::NoChallenge => "no-challenge",
-        ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
-        ClientError::Store(_) => "store",
-        ClientError::Closed => "closed",
-        ClientError::NoAccount => "no-account",
-        ClientError::RotationTimedOut => "rotation-timed-out",
-        ClientError::Unsupported(_) => "unsupported",
-        ClientError::Database(_) => "database",
-        // The protocol's own code when it has one (`recovery-root-mismatch`,
-        // `stale-state`, ...): what a caller tells expected refusals by.
-        ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-        _ => "error",
-    };
-    format!("{code}: {error}")
+    error.describe()
 }
 
 /// Move the JSON string's allocation into a zeroizing buffer and parse it
@@ -2770,6 +2757,12 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::CompactionFailed { space: at, reason } => {
             json!({ "type": "compaction-failed", "space": space(at), "reason": reason })
         }
+        Report::MergeFallback { table, id, column } => json!({
+            "type": "merge-fallback", "table": table, "id": id.0.to_string(), "column": column,
+        }),
+        Report::MergeMismatch { table, id, column } => json!({
+            "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
+        }),
         Report::UndeliverableMember {
             space: at,
             account,
@@ -3466,7 +3459,7 @@ mod tests {
             .poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(
             result,
-            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0 })))
+            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0, "failures": [] })))
         );
         runtime.drive();
         assert_eq!(wakes.get(), 1, "the drained loop schedules no idle wakes");

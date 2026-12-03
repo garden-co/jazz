@@ -2290,14 +2290,19 @@ impl NapiDb {
             let inner = owner.inner.borrow();
             let inner = inner.as_ref().expect("just opened");
             let host = Rc::downgrade(&inner.host);
-            *inner.host.encryption.borrow_mut() = Some(runtime.builder.attach(
+            let encryption = runtime.builder.attach(
                 Rc::clone(&inner.binding.db),
                 Box::new(move || {
                     if let Some(host) = host.upgrade() {
                         host.request_tick();
                     }
                 }),
-            ));
+            );
+            // Reads that wait for the server acquire the keys they lack.
+            inner
+                .binding
+                .set_waiting_reader(Some(encryption.waiting_reader()));
+            *inner.host.encryption.borrow_mut() = Some(encryption);
         }
         Ok(owner)
     }

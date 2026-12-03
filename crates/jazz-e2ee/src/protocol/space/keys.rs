@@ -51,7 +51,7 @@ use super::ledger::{AccountDirectory, SpaceLedger};
 type PathKeys = Vec<(usize, Zeroizing<[u8; 32]>)>;
 
 /// Space readers skip envelopes that have no matching key.
-fn space_candidate<T>(result: ProtocolResult<Outcome<T>>) -> ProtocolResult<Outcome<T>> {
+pub(crate) fn space_candidate<T>(result: ProtocolResult<Outcome<T>>) -> ProtocolResult<Outcome<T>> {
     match result {
         Err(ProtocolError::Crypto(Error::NoKeyForMechanism)) => Ok(Outcome::Invalid),
         other => other,

@@ -38,7 +38,11 @@ struct DeclaredVersion {
 }
 
 impl DeclaredVersion {
-    async fn read(db: &Db, hash: SchemaHash, entries: encryption::Entries) -> Result<Self, Error> {
+    async fn read<C: jazz::storage::SqlConnection + Send>(
+        db: &Db<C>,
+        hash: SchemaHash,
+        entries: encryption::Entries,
+    ) -> Result<Self, Error> {
         let (schema, names) = db.catalogue_schema_and_stored_names(&hash).await?;
         let stored = names.tables;
         let public = stored
@@ -129,7 +133,10 @@ impl DeclaredVersion {
 
 /// Check every new declaration inside the catalogue transaction, after
 /// admission assigns stored identities and before the schema becomes live.
-pub(crate) async fn check_stored_columns(db: &Db, kept: &[KeptValue]) -> Result<(), Error> {
+pub(crate) async fn check_stored_columns<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    kept: &[KeptValue],
+) -> Result<(), Error> {
     let invalid = |message: String| Error::new(ErrorCode::Schema, message);
     let mut new = Vec::new();
     for (table, key, bytes) in kept {
@@ -630,8 +637,8 @@ fn stage(
 /// deployed with its declarations or not at all, even when the deployment
 /// changes no catalogue row. A bundle new to the store ends the sessions
 /// pinned to others. Nothing to commit reloads the core's catalogue.
-pub fn apply_to_core(
-    core: &mut crate::runtime::ServerCore,
+pub fn apply_to_core<C: jazz::storage::SqlConnection + Send>(
+    core: &mut crate::runtime::ServerCore<C>,
     body: &[u8],
     now: u64,
 ) -> Result<DeploymentResponse, DeployError> {
@@ -663,9 +670,13 @@ pub fn apply_to_core(
 /// What a host that holds its core and store in one place gives
 /// [`deploy`]: handles on its store, a first open of its core, and the
 /// account registry's install.
-pub trait CoreHost {
+pub trait CoreHost<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+>
+{
     /// A new handle on the host's store (a Durable Object's SQL).
-    fn store(&self) -> Result<jazz::host::StoreFile, String>;
+    fn store(&self) -> Result<jazz::host::StoreFile<C>, String>;
     /// Open the host's core for `app` on its first schema `genesis`,
     /// initializing the store and committing `change`, `kept` and the
     /// account registry's tables in one transaction, the registry installed
@@ -677,19 +688,19 @@ pub trait CoreHost {
         app: &str,
         change: CatalogueChange,
         kept: KeptValues,
-    ) -> Result<crate::runtime::ServerCore, CatalogueApplyError>;
+    ) -> Result<crate::runtime::ServerCore<C>, CatalogueApplyError>;
     /// Create the account registry's tables if they are missing, and
     /// install the registry the account tables' checks read on `core`, for
     /// a core opened on a store that already holds a deployment.
-    fn install_registry(&self, core: &mut crate::runtime::ServerCore) -> Result<(), String>;
+    fn install_registry(&self, core: &mut crate::runtime::ServerCore<C>) -> Result<(), String>;
 }
 
 /// Install the host's account registry on `core`, and refuse a core that
 /// serves an encrypting app without it ([`CoreHost::install_registry`] may
 /// leave a core without one, for one opened for no app).
-pub fn install_registry(
-    host: &dyn CoreHost,
-    core: &mut crate::runtime::ServerCore,
+pub fn install_registry<C: jazz::storage::SqlConnection + Send>(
+    host: &dyn CoreHost<C>,
+    core: &mut crate::runtime::ServerCore<C>,
 ) -> Result<(), String> {
     host.install_registry(core)?;
     core.require_account_registry()
@@ -705,9 +716,9 @@ pub fn install_registry(
 /// declaration checks or the registry refuse leaves the store as it was
 /// and no core, and its retry starts afresh; the core serves no one
 /// without the registry.
-pub fn deploy(
-    core: &mut Option<crate::runtime::ServerCore>,
-    host: &dyn CoreHost,
+pub fn deploy<C: jazz::storage::SqlConnection + Send>(
+    core: &mut Option<crate::runtime::ServerCore<C>>,
+    host: &dyn CoreHost<C>,
     app: &str,
     body: &[u8],
     now: u64,
