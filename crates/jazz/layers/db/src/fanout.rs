@@ -39,6 +39,7 @@ use super::*;
 #[cfg(feature = "e2ee-client")]
 use crate::e2ee::{SpaceAddress, UnreadableCode};
 use crate::schema::history::{history_source_table, is_history_table};
+use crate::storage::SqlConnection;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -433,6 +434,39 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub fn fail_row_images_for_test(on: bool) {
     FAIL_ROW_IMAGES.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_SESSION_FANOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make the next fan-out to session slot `slot` on this thread fail, as a
+/// storage failure while fanning out to it would. For tests that one
+/// session's failure ends that session alone, never the tick.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_session_fanout_for_test(slot: usize) {
+    FAIL_SESSION_FANOUT.with(|cell| cell.set(Some(slot)));
+}
+
+/// Whether the fan-out to `slot` is to fail now (see
+/// [`fail_session_fanout_for_test`]); once.
+pub(super) fn session_fanout_fails(slot: usize) -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        FAIL_SESSION_FANOUT.with(|cell| {
+            let fails = cell.get() == Some(slot);
+            if fails {
+                cell.set(None);
+            }
+            fails
+        })
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = slot;
+        false
+    }
 }
 
 fn policy_pins_enabled() -> bool {
@@ -1130,7 +1164,7 @@ impl Fanout {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The key subscriptions share a group by (see [`GroupKey`]).
     fn group_key(
         &self,
@@ -1366,13 +1400,14 @@ impl Store {
         let mut unreadable = Vec::new();
         let (rows, awaiting) = match (async {
             let mut rows = run?;
-            unreadable = self.open_read(
+            unreadable = Box::pin(self.open_read(
                 prepared,
                 &visible,
                 false,
                 &mut rows,
                 Some(&mut group.missing_read_keys),
-            )?;
+            ))
+            .await?;
             self.nest_relations(prepared, identity, &visible, rows)
                 .await
         })
@@ -2535,7 +2570,7 @@ impl Store {
         let read = async |sql: String,
                           params: &[&dyn crate::storage::ToSql]|
                -> Option<Vec<(i64, Vec<u8>, Vec<(String, Sql)>)>> {
-            let mut statement = self.conn.prepare_cached(&sql).ok()?;
+            let mut statement = self.conn.prepare(&sql, true).ok()?;
             // Names from the first row: a cached `SELECT *` prepared before
             // its table gained a column names the old columns until a step
             // re-prepares it.
@@ -2791,13 +2826,15 @@ impl Store {
         // as a full run's are.
         if self.e2ee_hooks().is_some() {
             let mut missing_read_keys = MissingReadKeys::new();
-            let left_out = match self.open_read(
+            let left_out = match Box::pin(self.open_read(
                 &group.prepared,
                 &read,
                 false,
                 &mut fresh,
                 Some(&mut missing_read_keys),
-            ) {
+            ))
+            .await
+            {
                 Ok(left_out) => left_out,
                 Err(error) => return Some(Err(error)),
             };
@@ -3081,7 +3118,7 @@ impl Store {
         );
         let ids = crate::compile::json_ids(rows.iter().map(|row| row.id.0.as_bytes().as_slice()));
         let read = async || -> crate::storage::SqlResult<HashMap<Vec<u8>, Vec<Sql>>> {
-            let mut statement = self.conn.prepare_cached(&sql)?;
+            let mut statement = self.conn.prepare(&sql, true)?;
             let found = statement
                 .query_map([&ids], |r| {
                     let id: Vec<u8> = r.get(0)?;
@@ -3151,13 +3188,14 @@ impl Store {
         group.applied = cut_of(&read);
         let mut rows = self.run(&group.prepared, group.identity, &read).await?;
         let mut missing_read_keys = MissingReadKeys::new();
-        let unreadable = self.open_read(
+        let unreadable = Box::pin(self.open_read(
             &group.prepared,
             &read,
             false,
             &mut rows,
             Some(&mut missing_read_keys),
-        )?;
+        ))
+        .await?;
         let rows = self
             .nest_relations_kept(
                 &group.prepared,
@@ -3298,10 +3336,23 @@ impl Store {
                 )
             };
             let (from, to) = (rank(before), rank(&out.row));
-            if from == to {
-                continue;
-            }
             for column in &group.key.splices {
+                // An encrypted text column's cells are effective values the
+                // hooks opened: its splices are diffed here, between them,
+                // never between stored ciphertexts (E2EE §5.7).
+                if self.sealed_text_column(&group.prepared.query.table, column) {
+                    if let (Some(old), Some(new)) =
+                        (cell_of(before, column), cell_of(&out.row, column))
+                        && old != new
+                        && let Some(splices) = page_splices(old, new)
+                    {
+                        out.splices.push((column.clone(), splices));
+                    }
+                    continue;
+                }
+                if from == to {
+                    continue;
+                }
                 let part = group
                     .prepared
                     .query
@@ -4180,6 +4231,7 @@ fn root_hit(level: &Correlation, root: &CurrentRow, hit: &Hit) -> Option<bool> {
 #[cfg(any(test, feature = "testing"))]
 mod oracle {
     use super::{CurrentRow, Group, RowUuid, Store, SubscriptionEvent, Value};
+    use crate::storage::SqlConnection;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -4269,7 +4321,11 @@ mod oracle {
         );
     }
 
-    pub(super) async fn compare(fanout: &Store, group: &Group, label: &str) {
+    pub(super) async fn compare<Driver: SqlConnection + Send>(
+        fanout: &Store<Driver>,
+        group: &Group,
+        label: &str,
+    ) {
         // A re-nest follows this re-check: the rows are compared after it.
         if !on() || (group.renest_follows && label == "recheck") {
             return;
@@ -4437,6 +4493,7 @@ pub(crate) fn view_masks<'t>(
         }),
         cut: view.base_cut.clone(),
         splices: Vec::new(),
+        local_only: read.local_only,
     };
     let mut out: Vec<ViewMask> = Vec::new();
     let tables: Vec<String> = tables.into_iter().cloned().chain(root.clone()).collect();

@@ -143,6 +143,7 @@ impl OriginCache {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
@@ -236,7 +237,7 @@ pub fn inputs_digest(
     out
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The encrypted text column (`table.column`, by stored names) the
     /// first of `ops` to author one writes, if any: such a commit needs a
     /// link that negotiated `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
@@ -512,7 +513,11 @@ impl Store {
     }
 
     /// The whole bytes a value holds, as stored: inline or chunked.
-    async fn logical_bytes(&self, column: &str, value: &Value) -> Result<Vec<u8>, Error> {
+    pub(super) async fn logical_bytes(
+        &self,
+        column: &str,
+        value: &Value,
+    ) -> Result<Vec<u8>, Error> {
         match value {
             Value::Bytes(bytes) => Ok(bytes.clone()),
             Value::String(text) => Ok(text.clone().into_bytes()),
@@ -722,9 +727,20 @@ impl Store {
         let edits = self.chunk_large_cells(&mut prepared).await?;
         self.derived.borrow_mut().extend(edits.derived);
         self.pending_nodes.borrow_mut().extend(edits.pending_nodes);
+        // Core's own write for the length of the apply, and no longer: the
+        // guard restores the flag however the apply ends (an error, a
+        // dropped future, a panic), so no later write is taken for Core's.
+        struct CoreWrite<'a>(&'a Cell<bool>, bool);
+        impl Drop for CoreWrite<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let core = CoreWrite(&self.core_merge_write, self.core_merge_write.replace(true));
         let applied = self
             .apply_as(&prepared, Who::Local, at, None, retention)
             .await;
+        drop(core);
         self.clear_derived();
         applied?;
         Ok(())
@@ -951,7 +967,7 @@ pub fn branch_key_for_test(branch: &crate::protocol::BranchSelector) -> Vec<u8> 
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Every merge decision this authority made that said "merge", in the
     /// order it made them, plaintext and encrypted columns alike.
     pub fn merge_decisions_for_test(&self) -> Vec<DecisionRecord> {

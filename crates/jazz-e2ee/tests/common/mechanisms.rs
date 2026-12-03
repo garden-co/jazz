@@ -195,6 +195,68 @@ impl KeyWrapper for FlakyWrapper {
     }
 }
 
+pub const NO_KEY_WRAP: Mechanism<'static> = Mechanism::new("com.example.no-key-wrap", 1);
+
+/// The built-in key wrapping under [`NO_KEY_WRAP`]. With `no_key` set,
+/// unwrapping a space successor's `history` link fails with
+/// [`Error::NoKeyForMechanism`], as a host-provided mechanism might; its
+/// markers still open.
+pub struct NoKeyWrapper {
+    pub no_key: Arc<AtomicBool>,
+}
+
+impl MechanismImpl for NoKeyWrapper {
+    fn mechanism(&self) -> Mechanism<'static> {
+        NO_KEY_WRAP
+    }
+}
+
+impl KeyWrapper for NoKeyWrapper {
+    fn wrap(
+        &self,
+        wrapping_key: &[u8; 32],
+        context: &[u8],
+        key: &[u8; 32],
+        rng: &mut dyn RandomSource,
+    ) -> Result<Vec<u8>> {
+        let wrapped = key_envelope::Builtin.wrap(wrapping_key, context, key, rng)?;
+        relabel(key_envelope::MECHANISM, NO_KEY_WRAP, &wrapped)
+    }
+
+    fn unwrap(
+        &self,
+        wrapping_key: &[u8; 32],
+        context: &[u8],
+        envelope: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let history = br#""history""#;
+        if self.no_key.load(Ordering::SeqCst)
+            && context
+                .windows(history.len())
+                .any(|window| window == history)
+        {
+            return Err(Error::NoKeyForMechanism);
+        }
+        key_envelope::Builtin.unwrap(
+            wrapping_key,
+            context,
+            &relabel(NO_KEY_WRAP, key_envelope::MECHANISM, envelope)?,
+        )
+    }
+}
+
+/// A registry with the built-ins and [`NoKeyWrapper`], and its flag.
+pub fn no_key_wrap_registry() -> (Registry, Arc<AtomicBool>) {
+    let mut registry = Registry::builtin();
+    let no_key = Arc::new(AtomicBool::new(false));
+    registry
+        .register_key_wrapper(Arc::new(NoKeyWrapper {
+            no_key: no_key.clone(),
+        }))
+        .unwrap();
+    (registry, no_key)
+}
+
 /// The built-in signatures under [`FLAKY_SIGN`]. With `fails` set,
 /// verifying a record containing the selected marker is a provider failure (all records for None).
 pub struct FlakySigner {

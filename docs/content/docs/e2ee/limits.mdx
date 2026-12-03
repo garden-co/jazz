@@ -106,6 +106,10 @@ has the full list and the reasons.
 - Jazz wipes the key material it owns in memory. It can't wipe JavaScript strings, and in React
   Native keys cross the JavaScript bridge as strings. Keep tools that log the bridge or inspect
   the heap away from real accounts.
+- A tab or app still on an earlier jazz-tools release that opens the same store may hold only
+  a space's newest key. Offline, it can't read rows written before the space's last key change.
+  It gets the earlier keys back once it's online. A runtime that lacks a key-wrapping mechanism
+  the saving runtime used has the same gap for the keys behind links of that mechanism.
 
 ## Rust, Swift, Kotlin and Go
 

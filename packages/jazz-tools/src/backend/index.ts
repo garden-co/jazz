@@ -45,6 +45,7 @@ export {
   unreadableRows,
 } from "../encryption/index.js";
 export type {
+  DeliveryOutcome,
   Encryption,
   EncryptionReport,
   UnreadableRow,

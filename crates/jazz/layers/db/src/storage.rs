@@ -1,38 +1,35 @@
 //! The store's SQL owner: one connection and its transactions together.
 //!
-//! A [`Storage`] runs the store's SQL, and its only transactions are
-//! callback scopes ([`Storage::scope`]): nothing stays open after the call
-//! that opened it returns. That is the one shape every storage Jazz runs on
-//! supports, including Cloudflare Durable Objects, whose SQL
-//! (`ctx.storage.sql`) offers no `BEGIN` or `SAVEPOINT`, only
-//! `transactionSync(fn)` with a synchronous `fn`.
-//!
-//! Two owners:
-//! - native: a rusqlite connection, its statements cached and its rows
-//!   streamed;
-//! - managed: a host's SQL ([`Backend`], e.g. a Durable Object's
-//!   `ctx.storage.sql`), which binds typed cells and walks a forward-only
-//!   cursor. Its only transaction is [`Backend::transaction`].
-//!
-//! Statements, rows and parameters ([`Statement`], [`Row`], [`Params`])
-//! are this module's own, with rusqlite's method names, so jazz-db reads
-//! the same on either.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+//! [`Storage<C>`](Storage) owns the common SQL helpers and the in-memory undo
+//! log for a transaction. [`SqlConnection`] supplies the statements, cursors,
+//! borrowed cells and transaction mechanism. Rusqlite implements it directly.
+//! Host drivers can share statement binding and transaction bookkeeping.
 
 use crate::options::Error;
+use std::sync::Arc;
 
 pub use crate::values::Sql as Value;
 mod cell;
+mod connection;
+pub mod host;
+pub use crate::host_sql_handles;
+#[cfg(any(test, feature = "testing"))]
+pub use crate::test_host_connection;
+
+#[cfg(feature = "sqlite")]
+mod native;
+mod query;
+mod sql_connection;
 pub use cell::{Cell, CellError, FromCell, ToSql};
+pub use sql_connection::SqlConnection;
+#[cfg(feature = "sqlite")]
+pub type DefaultConnection = rusqlite::Connection;
 mod error;
 pub use error::{OptionalExtension, SqlError, SqlResult};
 
 // SQLite result codes are part of the managed backend contract too.
 const SQLITE_ABORT: i32 = 4;
 pub(crate) const SQLITE_INTERRUPT: i32 = 9;
-const SQLITE_CONSTRAINT_COMMITHOOK: i32 = 531;
 
 #[derive(Clone, Copy)]
 pub enum StatementStatus {
@@ -42,41 +39,16 @@ pub enum StatementStatus {
     RePrepare,
 }
 
-#[cfg(feature = "sqlite")]
-impl From<StatementStatus> for rusqlite::StatementStatus {
-    fn from(status: StatementStatus) -> Self {
-        match status {
-            StatementStatus::FullscanStep => Self::FullscanStep,
-            StatementStatus::Sort => Self::Sort,
-            StatementStatus::VmStep => Self::VmStep,
-            StatementStatus::RePrepare => Self::RePrepare,
-        }
-    }
-}
-
-/// A managed backend's threading: native hosts share it across threads;
-/// a wasm32 host (a Durable Object) has one.
-#[cfg(not(target_arch = "wasm32"))]
-pub trait BackendThreading: Send + Sync {}
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Send + Sync> BackendThreading for T {}
-/// A managed backend's threading: native hosts share it across threads;
-/// a wasm32 host (a Durable Object) has one.
-#[cfg(target_arch = "wasm32")]
-pub trait BackendThreading {}
-#[cfg(target_arch = "wasm32")]
-impl<T> BackendThreading for T {}
-
 /// The backend supplied to the body is the transaction connection. A host
 /// may supply a different connection for each nested scope.
-pub type TransactionBody<'a> =
-    Box<dyn FnOnce(Arc<dyn Backend>) -> futures::future::LocalBoxFuture<'a, bool> + 'a>;
+pub type TransactionBody<'a, B> =
+    Box<dyn FnOnce(Arc<B>) -> futures::future::LocalBoxFuture<'a, bool> + 'a>;
 
 /// Execute a transaction on a host with a synchronous transaction callback.
 /// An unexpected suspension refuses the transaction before control returns to the host.
-pub fn transaction_sync(
-    backend: Arc<dyn Backend>,
-    body: TransactionBody<'_>,
+pub fn transaction_sync<B: 'static>(
+    backend: Arc<B>,
+    body: TransactionBody<'_, B>,
     run: impl FnOnce(&mut dyn FnMut() -> bool) -> SqlResult<()>,
 ) -> SqlResult<()> {
     use futures::FutureExt;
@@ -98,34 +70,9 @@ pub fn transaction_sync(
     }
 }
 
-/// A host's SQL, for a managed [`Storage`]: statements run one at a time
-/// on one connection. Its only transaction is [`Backend::transaction`],
-/// which supplies a scoped backend and runs `body` once. It commits when the
-/// body completes with `true` and rolls back on `false`, cancellation or panic.
-/// Nested transactions use the backend supplied to the enclosing callback.
-/// Synchronous hosts can use [`transaction_sync`]. Transaction control in SQL text
-/// (`BEGIN`, `SAVEPOINT`, …) is refused.
-#[async_trait::async_trait(?Send)]
-pub trait Backend: BackendThreading {
-    /// Run a query; its rows, through a forward-only cursor.
-    async fn query(&self, sql: &str, parameters: &[Value]) -> SqlResult<Box<dyn Cursor + '_>>;
-    /// Run a statement; how many rows it changed.
-    async fn execute(&self, sql: &str, parameters: &[Value]) -> SqlResult<usize>;
-    /// Run statements with no parameters and no results.
-    async fn execute_script(&self, sql: &str) -> SqlResult<()>;
-    /// Run `body` atomically (see the trait's documentation).
-    async fn transaction(&self, body: TransactionBody<'_>) -> SqlResult<()>;
-    /// The rowid of the last row inserted.
-    async fn last_insert_rowid(&self) -> SqlResult<i64>;
-    /// How many rows all statements so far changed.
-    async fn total_changes(&self) -> SqlResult<u64>;
-    /// The most `?` parameters a statement may bind.
-    fn max_parameters(&self) -> usize;
-}
-
 /// A query's rows, one at a time. A host must not materialize an
 /// unbounded result set to implement it.
-#[async_trait::async_trait(?Send)]
+#[allow(async_fn_in_trait)]
 pub trait Cursor {
     /// The next row's cells, or `None` past the last.
     async fn next(&mut self) -> SqlResult<Option<&[Value]>>;
@@ -133,267 +80,43 @@ pub trait Cursor {
     fn columns(&self) -> &[String];
 }
 
-/// A managed store's commit and rollback hooks, and how deep its scopes are
-/// nested: the hooks run as the outermost scope ends, as SQLite's do as a
-/// transaction ends.
-#[derive(Default)]
-struct Hooks {
-    depth: usize,
-    commit: Option<Box<dyn FnMut() -> bool + Send>>,
-    rollback: Option<Box<dyn FnMut() + Send>>,
-}
-
-// Dropping an in-flight host command can leave Jazz's in-memory bookkeeping
-// ahead of the transaction that the host rolls back. All handles of this open
-// store must refuse further SQL until Jazz reconstructs that state on reopen.
-async fn checked_command<T>(
-    interrupted: &AtomicBool,
-    command: impl Future<Output = SqlResult<T>>,
-) -> SqlResult<T> {
-    if interrupted.load(Ordering::Acquire) {
-        return Err(backend_error(
-            SQLITE_ABORT,
-            "SQL operation interrupted; reopen the database".into(),
-        ));
-    }
-    struct InFlight<'a>(Option<&'a AtomicBool>);
-    impl Drop for InFlight<'_> {
-        fn drop(&mut self) {
-            if let Some(interrupted) = self.0 {
-                interrupted.store(true, Ordering::Release);
-            }
-        }
-    }
-    let mut command = std::pin::pin!(command);
-    let mut guard = InFlight(None);
-    std::future::poll_fn(|cx| {
-        guard.0 = None;
-        let result = command.as_mut().poll(cx);
-        if result.is_pending() {
-            guard.0 = Some(interrupted);
-        }
-        result
-    })
-    .await
-}
-
-#[derive(Clone)]
-struct Managed {
-    backend: SharedBackend,
-    interrupted: Arc<AtomicBool>,
-    hooks: Arc<Mutex<Hooks>>,
-}
-
-/// A managed backend, shared by its store and the store's chunk cache,
-/// which the store's commit and rollback hooks (`Send`) hold. Native
-/// backends are `Send + Sync` ([`BackendThreading`]); a wasm32 host
-/// without threads has one thread, so nothing can send or share it
-/// elsewhere. With wasm threads this does not compile, rather than assume.
-#[derive(Clone)]
-struct SharedBackend(Arc<dyn Backend>);
-
-// SAFETY: wasm32 without the `atomics` target feature runs one thread.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-unsafe impl Send for SharedBackend {}
-// SAFETY: as above.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-unsafe impl Sync for SharedBackend {}
-
-impl std::ops::Deref for SharedBackend {
-    type Target = dyn Backend;
-
-    fn deref(&self) -> &(dyn Backend + 'static) {
-        &*self.0
-    }
-}
-
-// A Db owns its Storage for its entire lifetime. While polling a Jazz operation
-// inside a host transaction, statements issued through that owner (including its
-// chunk reader) must use the transaction connection. Restore the binding before
-// returning Pending, so a different future polled on the thread cannot inherit it.
-thread_local! {
-    static TRANSACTION_CONNECTIONS: std::cell::RefCell<Vec<(usize, Arc<dyn Backend>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-impl SharedBackend {
-    fn key(&self) -> usize {
-        Arc::as_ptr(&self.0) as *const () as usize
-    }
-
-    fn current(&self) -> Arc<dyn Backend> {
-        TRANSACTION_CONNECTIONS.with_borrow(|connections| {
-            connections
-                .iter()
-                .rev()
-                .find(|(key, _)| *key == self.key())
-                .map_or_else(|| self.0.clone(), |(_, backend)| backend.clone())
-        })
-    }
-
-    async fn with_transaction<T>(
-        &self,
-        backend: &SharedBackend,
-        future: impl Future<Output = T>,
-    ) -> T {
-        let mut future = std::pin::pin!(future);
-        std::future::poll_fn(|cx| {
-            struct Restore;
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    TRANSACTION_CONNECTIONS.with_borrow_mut(|connections| {
-                        connections.pop();
-                    });
-                }
-            }
-            TRANSACTION_CONNECTIONS.with_borrow_mut(|connections| {
-                connections.push((self.key(), backend.0.clone()));
-            });
-            let _restore = Restore;
-            future.as_mut().poll(cx)
-        })
-        .await
-    }
-}
-
-impl Managed {
-    /// Run `body` in one [`Backend::transaction`]: kept if it returns
-    /// `true` and, at the outermost scope, the commit hook does not veto
-    /// it. Whether it was kept.
-    async fn scope<'a>(&'a self, body: TransactionBody<'a>) -> SqlResult<bool> {
-        let outer = {
-            let mut hooks = self.hooks.lock().expect("hooks");
-            hooks.depth += 1;
-            hooks.depth == 1
-        };
-        // A body that panics (a native host may catch it) still leaves the
-        // scope: its depth goes back and, at the outermost scope, the
-        // rollback hook runs (the backend rolled it back), so the store is
-        // neither left open nor its chunk cache pinned.
-        struct Leave<'a> {
-            hooks: &'a Mutex<Hooks>,
-            outer: bool,
-            unwinding: bool,
-        }
-        impl Drop for Leave<'_> {
-            fn drop(&mut self) {
-                let Ok(mut hooks) = self.hooks.lock() else {
-                    return;
-                };
-                hooks.depth -= 1;
-                if self.unwinding
-                    && self.outer
-                    && let Some(hook) = hooks.rollback.as_mut()
-                {
-                    hook();
-                }
-            }
-        }
-        let mut leave = Leave {
-            hooks: &self.hooks,
-            outer,
-            unwinding: true,
-        };
-        let mut keep = false;
-        let kept = &mut keep;
-        let connection = self.backend.current();
-        let result = checked_command(
-            &self.interrupted,
-            connection.transaction(Box::new(move |backend| {
-                Box::pin(async move {
-                    *kept = body(backend).await;
-                    if *kept && outer {
-                        let mut hooks = self.hooks.lock().expect("hooks");
-                        *kept = !hooks.commit.as_mut().is_some_and(|hook| hook());
-                    }
-                    *kept
-                })
-            })),
-        )
-        .await;
-        leave.unwinding = false;
-        drop(leave);
-        let mut hooks = self.hooks.lock().expect("hooks");
-        if outer
-            && (!keep || result.is_err())
-            && let Some(hook) = hooks.rollback.as_mut()
-        {
-            hook();
-        }
-        result.map(|()| keep)
-    }
-}
-
 /// One SQL owner, whose only transactions are callback scopes.
-pub struct Storage {
-    owner: Owner,
+pub struct Storage<
+    #[cfg(feature = "sqlite")] C = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] C,
+> {
+    provider: C,
     key: usize,
 }
 
-enum Owner {
-    #[cfg(feature = "sqlite")]
-    Native(rusqlite::Connection),
-    Managed(Managed),
-}
-
-impl Storage {
-    fn new(owner: Owner) -> Self {
+impl<C> Storage<C> {
+    /// Keep the concrete connection type throughout statement execution.
+    pub fn from_connection(provider: C) -> Self {
         static KEYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         Self {
-            owner,
+            provider,
             key: KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
+}
 
+#[cfg(feature = "sqlite")]
+impl Storage {
     /// Own a native SQLite connection.
     #[cfg(feature = "sqlite")]
     pub fn native(conn: rusqlite::Connection) -> Self {
-        Self::new(Owner::Native(conn))
+        Self::from_connection(conn)
     }
+}
 
-    /// Run on a host's SQL ([`Backend`]).
-    pub fn from_backend(backend: impl Backend + 'static) -> Self {
-        Self::new(Owner::Managed(Managed {
-            backend: SharedBackend(Arc::new(backend)),
-            interrupted: Arc::default(),
-            hooks: Arc::default(),
-        }))
-    }
-
+impl<C: SqlConnection> Storage<C> {
     /// A second handle on a managed store's backend, for the chunk cache to
     /// read what it lacks: a Durable Object has one connection, which the
     /// cache shares (no hooks of its own; it sees the owner's open scope,
     /// whose writes the cache already holds pinned). `None` on native
     /// storage, where a file store opens its own read-only connection.
-    pub(crate) fn shared_reader(&self) -> Option<Storage> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(_) => None,
-            Owner::Managed(managed) => Some(Storage::new(Owner::Managed(Managed {
-                backend: managed.backend.clone(),
-                interrupted: managed.interrupted.clone(),
-                hooks: Arc::default(),
-            }))),
-        }
-    }
-
-    /// Whether this store runs on a host's SQL ([`Storage::from_backend`]),
-    /// which keeps nothing open between calls: no savepoint can outlive the
-    /// call that opened it.
-    pub fn is_managed(&self) -> bool {
-        matches!(self.owner, Owner::Managed(_))
-    }
-
-    /// Bind SQL issued by Db helpers to the backend supplied to this transaction.
-    /// Public storage callers receive the scoped handle explicitly.
-    async fn in_db_scope<T>(&self, scoped: &Self, body: impl Future<Output = T>) -> T {
-        match (&self.owner, &scoped.owner) {
-            (Owner::Managed(root), Owner::Managed(tx)) => {
-                root.backend.with_transaction(&tx.backend, body).await
-            }
-            #[cfg(feature = "sqlite")]
-            _ => body.await,
-        }
+    pub(crate) fn shared_reader(&self) -> Option<Self> {
+        self.provider.shared_reader().map(Storage::from_connection)
     }
 
     pub(crate) async fn db_scope<T>(
@@ -401,8 +124,11 @@ impl Storage {
         name: &str,
         body: impl AsyncFnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.scope(name, async |scoped| self.in_db_scope(scoped, body()).await)
-            .await
+        self.run_scope(name, true, async |_| match body().await {
+            Ok(value) => Scoped::Keep(Ok(value)),
+            Err(error) => Scoped::Undo(Err(error)),
+        })
+        .await?
     }
 
     pub(crate) async fn db_scope_then<T>(
@@ -410,8 +136,7 @@ impl Storage {
         name: &str,
         body: impl AsyncFnOnce() -> Scoped<T>,
     ) -> Result<T, Error> {
-        self.scope_then(name, async |scoped| self.in_db_scope(scoped, body()).await)
-            .await
+        self.run_scope(name, true, async |_| body().await).await
     }
 
     /// Run `f` atomically: what it wrote is kept if it returns `Ok`, and
@@ -424,7 +149,7 @@ impl Storage {
     pub async fn scope<T>(
         &self,
         name: &str,
-        f: impl AsyncFnOnce(&Storage) -> Result<T, Error>,
+        f: impl AsyncFnOnce(&Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.scope_then(name, async |storage| match f(storage).await {
             Ok(value) => Scoped::Keep(Ok(value)),
@@ -440,102 +165,70 @@ impl Storage {
     pub async fn scope_then<T>(
         &self,
         name: &str,
-        f: impl AsyncFnOnce(&Storage) -> Scoped<T>,
+        f: impl AsyncFnOnce(&Self) -> Scoped<T>,
     ) -> Result<T, Error> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(_) => {
-                crate::values::begin_savepoint(self, name)?;
-                struct NativeScope<'a> {
-                    conn: &'a Storage,
-                    name: &'a str,
-                    open: bool,
+        self.run_scope(name, false, f).await
+    }
+
+    async fn run_scope<T>(
+        &self,
+        name: &str,
+        bind_root: bool,
+        f: impl AsyncFnOnce(&Self) -> Scoped<T>,
+    ) -> Result<T, Error> {
+        // Open the log once the database has actually entered the scope. The
+        // transaction future is dropped before this guard on cancellation or panic.
+        struct Undo<'a, C: SqlConnection> {
+            store: &'a Storage<C>,
+            open: bool,
+        }
+        impl<C: SqlConnection> Drop for Undo<'_, C> {
+            fn drop(&mut self) {
+                if self.open {
+                    crate::values::close_tag_undo(
+                        self.store.key,
+                        false,
+                        self.store.is_autocommit(),
+                    );
+                    crate::values::note_rollback(self.store.key);
                 }
-                impl Drop for NativeScope<'_> {
-                    fn drop(&mut self) {
-                        if self.open {
-                            let _ = crate::values::end_savepoint(self.conn, self.name, false);
-                        }
-                    }
-                }
-                let mut scope = NativeScope {
-                    conn: self,
-                    name,
-                    open: true,
-                };
-                // Erase the body at the transaction boundary so nested core operations
-                // do not embed the entire transaction future in every caller.
-                let body: futures::future::LocalBoxFuture<'_, Scoped<T>> = Box::pin(f(self));
-                let (value, keep) = match body.await {
-                    Scoped::Keep(value) => (value, true),
-                    Scoped::Undo(value) => (value, false),
-                };
-                crate::values::end_savepoint(self, name, keep)?;
-                scope.open = false;
+            }
+        }
+        let mut undo = Undo {
+            store: self,
+            open: false,
+        };
+        let mut result = None;
+        // A scope can enclose an entire Jazz operation, including nested scopes.
+        // Erase its future here to bound the size of the database operation's future.
+        let transaction: futures::future::LocalBoxFuture<'_, _> =
+            Box::pin(self.provider.transaction(name, bind_root, async |scoped| {
+                crate::values::open_tag_undo(self.key);
+                undo.open = true;
+                let scoped = scoped.map(|provider| Storage {
+                    provider,
+                    key: self.key,
+                });
+                let outcome = f(scoped.as_ref().unwrap_or(self)).await;
+                let keep = matches!(outcome, Scoped::Keep(_));
+                result = Some(outcome);
+                keep
+            }));
+        transaction.await?;
+        match result.expect("a scope's body ran") {
+            Scoped::Keep(value) => {
+                crate::values::close_tag_undo(self.key, true, false);
+                undo.open = false;
                 Ok(value)
             }
-            Owner::Managed(managed) => {
-                crate::values::open_tag_undo(self);
-                // Closes the scope's tag-undo log as undone if the body
-                // panics (the backend rolled it back).
-                struct Undo<'a>(Option<&'a Storage>);
-                impl Drop for Undo<'_> {
-                    fn drop(&mut self) {
-                        if let Some(storage) = self.0 {
-                            crate::values::close_tag_undo(storage, false, false);
-                            crate::values::note_rollback(storage.key());
-                        }
-                    }
-                }
-                let mut undo = Undo(Some(self));
-                let mut value = None;
-                let mut chose_keep = false;
-                let output = &mut value;
-                let decision = &mut chose_keep;
-                let scoped = managed
-                    .scope(Box::new(move |backend| {
-                        Box::pin(async move {
-                            let tx = Storage {
-                                key: self.key,
-                                owner: Owner::Managed(Managed {
-                                    backend: SharedBackend(backend),
-                                    interrupted: managed.interrupted.clone(),
-                                    hooks: managed.hooks.clone(),
-                                }),
-                            };
-                            let (out, keep) = match f(&tx).await {
-                                Scoped::Keep(out) => (out, true),
-                                Scoped::Undo(out) => (out, false),
-                            };
-                            *output = Some(out);
-                            *decision = keep;
-                            keep
-                        })
-                    }))
-                    .await;
-                undo.0 = None;
-                let kept = matches!(scoped, Ok(true));
-                crate::values::close_tag_undo(self, kept, false);
-                if !kept {
-                    crate::values::note_rollback(self.key());
-                }
-                scoped.map_err(crate::values::storage)?;
-                // The commit hook vetoed it: as on native SQLite, where the
-                // commit then fails.
-                if chose_keep && !kept {
-                    return Err(crate::values::storage(backend_error(
-                        SQLITE_CONSTRAINT_COMMITHOOK,
-                        format!("scope `{name}` was rolled back by the commit hook"),
-                    )));
-                }
-                Ok(value.expect("a scope's body ran"))
-            }
+            Scoped::Undo(value) => Ok(value),
         }
     }
 }
 
 /// The SQL surface jazz-db runs its statements through, with rusqlite's
 /// method names.
+#[cfg(feature = "sqlite")]
 impl Storage {
     /// Open a private in-memory database.
     #[cfg(feature = "sqlite")]
@@ -551,6 +244,17 @@ impl Storage {
         rusqlite::Connection::open(path)
             .map(Self::native)
             .map_err(Into::into)
+    }
+
+    /// Open a separate reader on the writer's file and VFS.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn open_read_only(path: &std::path::Path, vfs: Option<&str>) -> SqlResult<Self> {
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        match vfs {
+            Some(vfs) => Self::open_with_flags_and_vfs(path, flags, vfs),
+            None => Self::open_with_flags(path, flags),
+        }
     }
 
     /// Open `path` with `flags`.
@@ -575,67 +279,26 @@ impl Storage {
             .map(Self::native)
             .map_err(Into::into)
     }
-
+}
+impl<C> Storage<C> {
     /// Identifies this store among the open ones, for state kept beside it
     /// (a scope's tag-undo log, its rollback count).
     pub(crate) fn key(&self) -> usize {
         self.key
     }
+}
 
-    /// The native connection, for what only native SQLite has (its
-    /// planner, limits and tracing); `None` on a managed store.
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn native_conn(&self) -> Option<&rusqlite::Connection> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => Some(conn),
-            Owner::Managed(_) => None,
-        }
-    }
-
-    /// Prepare `sql` through the statement cache.
-    pub fn prepare_cached(&self, sql: &str) -> SqlResult<Statement<'_>> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => Ok(Statement::Native(conn.prepare_cached(sql)?)),
-            Owner::Managed(managed) => Ok(Statement::Managed {
-                backend: managed.backend.current(),
-                interrupted: &managed.interrupted,
-                sql: sql.to_owned(),
-                bindings: Vec::new(),
-            }),
-        }
-    }
-
-    /// Prepare `sql`, uncached on native SQLite.
-    pub fn prepare(&self, sql: &str) -> SqlResult<Statement<'_>> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => Ok(Statement::Uncached(conn.prepare(sql)?)),
-            Owner::Managed(_) => self.prepare_cached(sql),
-        }
+impl<C: SqlConnection> Storage<C> {
+    /// Prepare SQL, allowing the connection to cache the statement when requested.
+    pub fn prepare(&self, sql: &str, cache: bool) -> SqlResult<Statement<'_, C>> {
+        self.provider.prepare(sql, cache)
     }
 
     /// Run one statement; how many rows it changed.
     /// Uncached on native SQLite, as rusqlite's own `execute`: one-off
     /// statements (DDL, PRAGMAs) stay out of the statement cache.
     pub async fn execute<P: Params>(&self, sql: &str, params: P) -> SqlResult<usize> {
-        self.prepare(sql)?.execute(params).await
-    }
-
-    /// Run statements with no parameters and no results.
-    pub async fn execute_batch(&self, sql: &str) -> SqlResult<()> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => conn.execute_batch(sql).map_err(Into::into),
-            Owner::Managed(managed) => {
-                checked_command(
-                    &managed.interrupted,
-                    managed.backend.current().execute_script(sql),
-                )
-                .await
-            }
-        }
+        self.prepare(sql, false)?.execute(params).await
     }
 
     /// Run a query expected to return a row; `f` reads the first.
@@ -643,138 +306,40 @@ impl Storage {
         &self,
         sql: &str,
         params: P,
-        f: impl FnOnce(&Row<'_>) -> SqlResult<T>,
+        f: impl FnOnce(&Row<'_, C>) -> SqlResult<T>,
     ) -> SqlResult<T> {
         // Uncached on native SQLite, as rusqlite's own `query_row`.
-        self.prepare(sql)?.query_row(params, f).await
-    }
-
-    /// Whether no transaction or scope is open.
-    pub fn is_autocommit(&self) -> bool {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => conn.is_autocommit(),
-            Owner::Managed(managed) => managed.hooks.lock().expect("hooks").depth == 0,
-        }
-    }
-
-    /// How long a statement waits for another connection's lock (native
-    /// only: a managed store has no other connection).
-    pub fn busy_timeout(&self, _timeout: std::time::Duration) -> SqlResult<()> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => conn.busy_timeout(_timeout).map_err(Into::into),
-            Owner::Managed(_) => Ok(()),
-        }
-    }
-
-    /// The rowid of the last row inserted.
-    pub async fn last_insert_rowid(&self) -> SqlResult<i64> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => Ok(conn.last_insert_rowid()),
-            Owner::Managed(managed) => {
-                checked_command(
-                    &managed.interrupted,
-                    managed.backend.current().last_insert_rowid(),
-                )
-                .await
-            }
-        }
-    }
-
-    /// How many rows all statements so far changed.
-    pub async fn total_changes(&self) -> SqlResult<u64> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => Ok(conn.total_changes()),
-            Owner::Managed(managed) => {
-                checked_command(
-                    &managed.interrupted,
-                    managed.backend.current().total_changes(),
-                )
-                .await
-            }
-        }
-    }
-
-    /// The most `?` parameters a statement may bind.
-    pub fn max_parameters(&self) -> SqlResult<usize> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => conn
-                .limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
-                .map(|n| n as usize)
-                .map_err(Into::into),
-            Owner::Managed(managed) => Ok(managed.backend.current().max_parameters()),
-        }
-    }
-
-    /// How many prepared statements the cache keeps (native only).
-    pub fn set_prepared_statement_cache_capacity(&self, _capacity: usize) {
-        #[cfg(feature = "sqlite")]
-        if let Owner::Native(conn) = &self.owner {
-            conn.set_prepared_statement_cache_capacity(_capacity);
-        }
-    }
-
-    /// Run `hook` as each outermost transaction (or scope) commits; `true`
-    /// turns the commit into a rollback.
-    pub fn commit_hook(
-        &self,
-        hook: Option<impl FnMut() -> bool + Send + 'static>,
-    ) -> SqlResult<()> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => conn.commit_hook(hook).map_err(Into::into),
-            Owner::Managed(managed) => {
-                managed.hooks.lock().expect("hooks").commit = hook.map(|h| Box::new(h) as _);
-                Ok(())
-            }
-        }
-    }
-
-    /// Run `hook` as each outermost transaction (or scope) rolls back,
-    /// including SQLite's own rollbacks after an error.
-    pub fn rollback_hook(&self, hook: Option<impl FnMut() + Send + 'static>) -> SqlResult<()> {
-        match &self.owner {
-            #[cfg(feature = "sqlite")]
-            Owner::Native(conn) => conn.rollback_hook(hook).map_err(Into::into),
-            Owner::Managed(managed) => {
-                managed.hooks.lock().expect("hooks").rollback = hook.map(|h| Box::new(h) as _);
-                Ok(())
-            }
-        }
+        self.prepare(sql, false)?.query_row(params, f).await
     }
 }
 
-impl crate::values::CachedRow for Storage {
-    async fn cached_row<T, P, F>(&self, sql: &str, params: P, f: F) -> SqlResult<T>
+impl<C: SqlConnection> Storage<C> {
+    pub(crate) async fn cached_row<T, P, F>(&self, sql: &str, params: P, f: F) -> SqlResult<T>
     where
         P: Params,
-        F: FnOnce(&Row<'_>) -> SqlResult<T>,
+        F: FnOnce(&Row<'_, C>) -> SqlResult<T>,
     {
-        self.prepare_cached(sql)?.query_row(params, f).await
+        self.prepare(sql, true)?.query_row(params, f).await
     }
 }
 
 /// Parameters a [`Statement`] binds, in order.
 pub trait Params {
     /// Bind them to `statement`.
-    fn bind(self, statement: &mut Statement<'_>) -> SqlResult<()>;
+    fn bind<C: SqlConnection>(self, statement: &mut Statement<'_, C>) -> SqlResult<()>;
 }
 
 impl Params for [&dyn ToSql; 0] {
-    fn bind(self, statement: &mut Statement<'_>) -> SqlResult<()> {
-        bind_iter(statement, self)
+    fn bind<C: SqlConnection>(self, statement: &mut Statement<'_, C>) -> SqlResult<()> {
+        C::bind(&mut statement.0, self)
     }
 }
 
 macro_rules! array_params {
     ($($n:literal),*) => {$(
         impl<T: ToSql> Params for [T; $n] {
-            fn bind(self, statement: &mut Statement<'_>) -> SqlResult<()> {
-                bind_iter(statement, self.iter())
+            fn bind<C: SqlConnection>(self, statement: &mut Statement<'_, C>) -> SqlResult<()> {
+                C::bind(&mut statement.0, self.iter())
             }
         }
     )*};
@@ -785,8 +350,8 @@ array_params!(
 );
 
 impl<T: ToSql> Params for &[T] {
-    fn bind(self, statement: &mut Statement<'_>) -> SqlResult<()> {
-        bind_iter(statement, self.iter())
+    fn bind<C: SqlConnection>(self, statement: &mut Statement<'_, C>) -> SqlResult<()> {
+        C::bind(&mut statement.0, self.iter())
     }
 }
 
@@ -802,119 +367,43 @@ impl<I: IntoIterator> Params for ParamsFromIter<I>
 where
     I::Item: ToSql,
 {
-    fn bind(self, statement: &mut Statement<'_>) -> SqlResult<()> {
-        bind_iter(statement, self.0)
+    fn bind<C: SqlConnection>(self, statement: &mut Statement<'_, C>) -> SqlResult<()> {
+        C::bind(&mut statement.0, self.0)
     }
 }
 
 pub use crate::params;
 
-fn bind_iter<I: IntoIterator>(statement: &mut Statement<'_>, values: I) -> SqlResult<()>
-where
-    I::Item: ToSql,
-{
-    match statement {
-        #[cfg(feature = "sqlite")]
-        Statement::Native(statement) => bind_native(statement, values),
-        #[cfg(feature = "sqlite")]
-        Statement::Uncached(statement) => bind_native(statement, values),
-        Statement::Managed { bindings, .. } => {
-            bindings.clear();
-            for value in values {
-                bindings.push(Value::from(value.as_cell()));
-            }
-            Ok(())
-        }
-    }
-}
-
-#[cfg(feature = "sqlite")]
-fn bind_native<I: IntoIterator>(statement: &mut rusqlite::Statement<'_>, values: I) -> SqlResult<()>
-where
-    I::Item: ToSql,
-{
-    let mut n = 0;
-    for value in values {
-        n += 1;
-        statement.raw_bind_parameter(n, value.as_cell())?;
-    }
-    if n != statement.parameter_count() {
-        return Err(SqlError::InvalidParameterCount(
-            n,
-            statement.parameter_count(),
-        ));
-    }
-    Ok(())
-}
-
 /// A prepared statement.
-pub enum Statement<'a> {
-    /// Native, from the statement cache.
-    #[cfg(feature = "sqlite")]
-    Native(rusqlite::CachedStatement<'a>),
-    /// Native, uncached.
-    #[cfg(feature = "sqlite")]
-    Uncached(rusqlite::Statement<'a>),
-    /// Managed: the SQL and its bound cells, run by the backend.
-    Managed {
-        backend: Arc<dyn Backend>,
-        interrupted: &'a Arc<AtomicBool>,
-        sql: String,
-        bindings: Vec<Value>,
-    },
-}
+pub struct Statement<
+    'a,
+    #[cfg(feature = "sqlite")] C: SqlConnection = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] C: SqlConnection,
+>(C::Stmt<'a>);
 
-/// A cached statement (the same type: managed SQL has no cache).
-pub type CachedStatement<'a> = Statement<'a>;
+impl<'a, C: SqlConnection> Statement<'a, C> {
+    /// Wrap a driver's prepared handle.
+    pub fn new(handle: C::Stmt<'a>) -> Self {
+        Self(handle)
+    }
 
-impl Statement<'_> {
     /// Run it with `params`; how many rows it changed.
     pub async fn execute<P: Params>(&mut self, params: P) -> SqlResult<usize> {
         params.bind(self)?;
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(statement) => statement.raw_execute().map_err(Into::into),
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => statement.raw_execute().map_err(Into::into),
-            Self::Managed {
-                backend,
-                sql,
-                bindings,
-                interrupted,
-            } => checked_command(interrupted, backend.execute(sql, bindings)).await,
-        }
+        C::execute(&mut self.0).await
     }
 
     /// Run it with `params`; its rows.
-    pub async fn query<P: Params>(&mut self, params: P) -> SqlResult<Rows<'_>> {
+    pub async fn query<P: Params>(&mut self, params: P) -> SqlResult<Rows<'_, C>> {
         params.bind(self)?;
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(statement) => Ok(Rows::Native(statement.raw_query())),
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => Ok(Rows::Native(statement.raw_query())),
-            Self::Managed {
-                backend,
-                sql,
-                bindings,
-                interrupted,
-            } => {
-                let cursor = checked_command(interrupted, backend.query(sql, bindings)).await?;
-                let columns = cursor.columns().to_vec();
-                Ok(Rows::Managed {
-                    cursor,
-                    columns,
-                    interrupted: Arc::clone(interrupted),
-                })
-            }
-        }
+        C::query(&mut self.0).await.map(Rows)
     }
 
     /// Run it with `params`; `f` reads the first row.
     pub async fn query_row<T, P: Params>(
         &mut self,
         params: P,
-        f: impl FnOnce(&Row<'_>) -> SqlResult<T>,
+        f: impl FnOnce(&Row<'_, C>) -> SqlResult<T>,
     ) -> SqlResult<T> {
         let mut rows = self.query(params).await?;
         let row = rows.next().await?.ok_or(SqlError::QueryReturnedNoRows)?;
@@ -922,11 +411,11 @@ impl Statement<'_> {
     }
 
     /// Run it with `params`; each row mapped by `f`.
-    pub async fn query_map<T, P: Params, F: FnMut(&Row<'_>) -> SqlResult<T>>(
+    pub async fn query_map<T, P: Params, F: FnMut(&Row<'_, C>) -> SqlResult<T>>(
         &mut self,
         params: P,
         f: F,
-    ) -> SqlResult<MappedRows<'_, F>> {
+    ) -> SqlResult<MappedRows<'_, F, C>> {
         Ok(MappedRows {
             rows: self.query(params).await?,
             f,
@@ -938,80 +427,38 @@ impl Statement<'_> {
         Ok(self.query(params).await?.next().await?.is_some())
     }
 
-    /// A SQLite VM counter (native only; 0 on managed SQL, which has none:
-    /// diagnostics only, never a correctness decision).
-    pub fn get_status(&self, _status: StatementStatus) -> i32 {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(statement) => statement.get_status(_status.into()),
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => statement.get_status(_status.into()),
-            Self::Managed { .. } => 0,
-        }
-    }
-
-    /// A SQLite VM counter, reset (as [`Statement::get_status`]).
+    /// Read and reset a SQLite VM counter. Managed storage returns zero.
     pub fn reset_status(&self, _status: StatementStatus) -> i32 {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(statement) => statement.reset_status(_status.into()),
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => statement.reset_status(_status.into()),
-            Self::Managed { .. } => 0,
-        }
-    }
-
-    /// Release it now rather than when dropped.
-    pub fn finalize(self) -> SqlResult<()> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Uncached(statement) => statement.finalize().map_err(Into::into),
-            #[cfg(feature = "sqlite")]
-            Self::Native(_) => Ok(()),
-            Self::Managed { .. } => Ok(()),
-        }
+        C::reset_status(&self.0, _status)
     }
 }
 
-/// A query's rows.
-pub enum Rows<'a> {
-    /// Native: rusqlite's rows.
-    #[cfg(feature = "sqlite")]
-    Native(rusqlite::Rows<'a>),
-    /// Managed: the backend's cursor.
-    Managed {
-        cursor: Box<dyn Cursor + 'a>,
-        interrupted: Arc<AtomicBool>,
-        columns: Vec<String>,
-    },
-}
+/// A lending query cursor.
+pub struct Rows<
+    'a,
+    #[cfg(feature = "sqlite")] C: SqlConnection = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] C: SqlConnection,
+>(C::Rows<'a>);
 
-impl Rows<'_> {
-    /// The next row, or `None` past the last. A lending cursor: the row
-    /// borrows this call's cursor state.
+impl<C: SqlConnection> Rows<'_, C> {
     #[allow(clippy::should_implement_trait)]
-    pub async fn next(&mut self) -> SqlResult<Option<Row<'_>>> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(rows) => Ok(rows.next()?.map(Row::Native)),
-            Self::Managed {
-                cursor,
-                columns,
-                interrupted,
-            } => Ok(checked_command(interrupted, cursor.next())
-                .await?
-                .map(|cells| Row::Managed { cells, columns })),
-        }
+    pub async fn next(&mut self) -> SqlResult<Option<Row<'_, C>>> {
+        Ok(C::next(&mut self.0).await?.map(Row))
     }
 }
 
 /// Rows mapped by a function ([`Statement::query_map`]).
-pub struct MappedRows<'a, F> {
-    rows: Rows<'a>,
+pub struct MappedRows<
+    'a,
+    F,
+    #[cfg(feature = "sqlite")] C: SqlConnection = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] C: SqlConnection,
+> {
+    rows: Rows<'a, C>,
     f: F,
 }
 
-impl<T, F: FnMut(&Row<'_>) -> SqlResult<T>> MappedRows<'_, F> {
+impl<T, C: SqlConnection, F: FnMut(&Row<'_, C>) -> SqlResult<T>> MappedRows<'_, F, C> {
     pub async fn next(&mut self) -> Option<SqlResult<T>> {
         self.rows
             .next()
@@ -1020,8 +467,8 @@ impl<T, F: FnMut(&Row<'_>) -> SqlResult<T>> MappedRows<'_, F> {
             .map(|row| row.and_then(|row| (self.f)(&row)))
     }
 
-    pub async fn collect<C: Default + Extend<T>>(mut self) -> SqlResult<C> {
-        let mut out = C::default();
+    pub async fn collect<A: Default + Extend<T>>(mut self) -> SqlResult<A> {
+        let mut out = A::default();
         while let Some(item) = self.next().await {
             out.extend(std::iter::once(item?));
         }
@@ -1030,77 +477,47 @@ impl<T, F: FnMut(&Row<'_>) -> SqlResult<T>> MappedRows<'_, F> {
 }
 
 /// One row of a query's result.
-pub enum Row<'a> {
-    /// Native: rusqlite's row.
-    #[cfg(feature = "sqlite")]
-    Native(&'a rusqlite::Row<'a>),
-    /// Managed: the cursor's cells and the result's column names.
-    Managed {
-        cells: &'a [Value],
-        columns: &'a [String],
-    },
-}
+pub struct Row<
+    'a,
+    #[cfg(feature = "sqlite")] C: SqlConnection = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] C: SqlConnection,
+>(C::Row<'a>);
 
-impl Row<'_> {
-    /// Column `index` (a position or a name), converted to `T`.
+impl<C: SqlConnection> Row<'_, C> {
+    #[inline]
     pub fn get<I: ColumnIndex, T: FromCell>(&self, index: I) -> SqlResult<T> {
         let index = index.index(self)?;
-        let value = self.get_ref(index)?;
-        T::from_cell(value).map_err(|reason| SqlError::InvalidColumnType {
+        T::from_cell(self.get_ref(index)?).map_err(|reason| SqlError::InvalidColumnType {
             index,
             name: self.column_name(index).unwrap_or("").into(),
             reason,
         })
     }
-
-    /// Column `index`, as SQLite holds it.
     pub fn get_ref(&self, index: usize) -> SqlResult<Cell<'_>> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(row) => row.get_ref(index).map(Cell::from).map_err(Into::into),
-            Self::Managed { cells, .. } => cells
-                .get(index)
-                .map(Value::as_value_ref)
-                .ok_or(SqlError::InvalidColumnIndex(index)),
-        }
+        C::cell(&self.0, index)
     }
-
-    /// How many columns the row has.
     pub fn column_count(&self) -> usize {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(row) => row.as_ref().column_count(),
-            Self::Managed { columns, .. } => columns.len(),
-        }
+        C::column_count(&self.0)
     }
-
-    /// Column `index`'s name.
     pub fn column_name(&self, index: usize) -> SqlResult<&str> {
-        match self {
-            #[cfg(feature = "sqlite")]
-            Self::Native(row) => row.as_ref().column_name(index).map_err(Into::into),
-            Self::Managed { columns, .. } => columns
-                .get(index)
-                .map(String::as_str)
-                .ok_or(SqlError::InvalidColumnIndex(index)),
-        }
+        C::column_name(&self.0, index)
     }
 }
 
 /// A column, by position or name.
 pub trait ColumnIndex {
     /// Its position in `row`.
-    fn index(self, row: &Row<'_>) -> SqlResult<usize>;
+    fn index<C: SqlConnection>(self, row: &Row<'_, C>) -> SqlResult<usize>;
 }
 
 impl ColumnIndex for usize {
-    fn index(self, _: &Row<'_>) -> SqlResult<usize> {
+    fn index<C: SqlConnection>(self, _: &Row<'_, C>) -> SqlResult<usize> {
         Ok(self)
     }
 }
 
 impl ColumnIndex for &str {
-    fn index(self, row: &Row<'_>) -> SqlResult<usize> {
+    fn index<C: SqlConnection>(self, row: &Row<'_, C>) -> SqlResult<usize> {
         (0..row.column_count())
             .find(|&i| {
                 row.column_name(i)
@@ -1220,7 +637,7 @@ pub fn durable_object_refusal(sql: &str, reading: bool) -> SqlResult<()> {
 /// returning it; the engine may run more SQL while it walks rows either way.
 #[cfg(any(test, feature = "testing"))]
 pub mod managed_emulation {
-    use super::{Backend, Cursor, SqlResult, Value};
+    use super::{Cursor, SqlResult, Value};
     use std::sync::{Arc, Mutex};
 
     /// A Durable Object's SQL, emulated. Clones share one database, as a
@@ -1232,13 +649,12 @@ pub mod managed_emulation {
         depth: Arc<Mutex<usize>>,
     }
 
-    struct Materialized {
+    pub struct Materialized {
         columns: Vec<String>,
         rows: std::vec::IntoIter<Vec<Value>>,
         current: Vec<Value>,
     }
 
-    #[async_trait::async_trait(?Send)]
     impl Cursor for Materialized {
         async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
             Ok(match self.rows.next() {
@@ -1269,9 +685,10 @@ pub mod managed_emulation {
         }
     }
 
-    #[async_trait::async_trait(?Send)]
-    impl Backend for EmulatedObjectSql {
-        async fn query(&self, sql: &str, parameters: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+    crate::test_host_connection!(pub EmulatedConnection, EmulatedObjectSql, Materialized);
+
+    impl EmulatedObjectSql {
+        pub async fn query(&self, sql: &str, parameters: &[Value]) -> SqlResult<Materialized> {
             super::durable_object_refusal(sql, true)?;
             let conn = self.conn.lock().expect("connection");
             let mut statement = conn.prepare_cached(sql)?;
@@ -1291,11 +708,11 @@ pub mod managed_emulation {
                 }
                 out.push(cells);
             }
-            Ok(Box::new(Materialized {
+            Ok(Materialized {
                 columns,
                 rows: out.into_iter(),
                 current: Vec::new(),
-            }))
+            })
         }
 
         async fn execute(&self, sql: &str, parameters: &[Value]) -> SqlResult<usize> {
@@ -1307,30 +724,18 @@ pub mod managed_emulation {
                 .map_err(Into::into)
         }
 
-        async fn execute_script(&self, script: &str) -> SqlResult<()> {
-            let mut start = 0;
-            for (end, _) in script.match_indices(';') {
-                let part = &script[start..=end];
-                let complete =
-                    std::ffi::CString::new(part).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                // SAFETY: SQLite only reads this NUL-terminated SQL string.
-                if unsafe { rusqlite::ffi::sqlite3_complete(complete.as_ptr()) } != 0 {
-                    super::durable_object_refusal(part, false)?;
-                    self.conn.lock().expect("connection").execute_batch(part)?;
-                    start = end + 1;
-                }
-            }
-            if !script[start..].trim().is_empty() {
-                super::durable_object_refusal(&script[start..], false)?;
+        pub async fn execute_script(&self, script: &str) -> SqlResult<()> {
+            super::native::for_each_statement(script, |statement| {
+                super::durable_object_refusal(statement, false)?;
                 self.conn
                     .lock()
                     .expect("connection")
-                    .execute_batch(&script[start..])?;
-            }
-            Ok(())
+                    .execute_batch(statement)?;
+                Ok(())
+            })
         }
 
-        async fn transaction(&self, body: super::TransactionBody<'_>) -> SqlResult<()> {
+        async fn transaction(&self, body: super::TransactionBody<'_, Self>) -> SqlResult<()> {
             super::transaction_sync(Arc::new(self.clone()), body, |body| {
                 let name = {
                     let mut depth = self.depth.lock().expect("depth");
@@ -1412,9 +817,10 @@ pub mod managed_emulation {
             }
         }
 
-        #[async_trait::async_trait(?Send)]
-        impl Backend for AsyncSql {
-            async fn query(&self, sql: &str, args: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+        crate::test_host_connection!(AsyncConnection, AsyncSql, super::Materialized);
+
+        impl AsyncSql {
+            async fn query(&self, sql: &str, args: &[Value]) -> SqlResult<super::Materialized> {
                 self.step().await;
                 self.sql.query(sql, args).await
             }
@@ -1426,7 +832,7 @@ pub mod managed_emulation {
                 self.step().await;
                 self.sql.execute_script(sql).await
             }
-            async fn transaction(&self, body: TransactionBody<'_>) -> SqlResult<()> {
+            async fn transaction(&self, body: TransactionBody<'_, Self>) -> SqlResult<()> {
                 self.step().await;
                 let depth = self.depth + 1;
                 let name = format!("scope_{depth}");
@@ -1473,12 +879,19 @@ pub mod managed_emulation {
             }
         }
 
-        async fn open() -> Db {
-            let storage = Storage::from_backend(AsyncSql {
-                sql: EmulatedObjectSql::open_in_memory().unwrap(),
-                active: Arc::default(),
-                depth: 0,
-            });
+        fn storage() -> Storage<AsyncConnection> {
+            Storage::from_connection(
+                AsyncSql {
+                    sql: EmulatedObjectSql::open_in_memory().unwrap(),
+                    active: Arc::default(),
+                    depth: 0,
+                }
+                .connect(),
+            )
+        }
+
+        async fn open() -> Db<AsyncConnection> {
+            let storage = storage();
             let schema = SchemaBuilder::new()
                 .table(TableSchemaBuilder::new("notes"))
                 .build();
@@ -1494,6 +907,45 @@ pub mod managed_emulation {
             )
             .await
             .unwrap()
+        }
+
+        /// Alice's cached host read must select the current handle on each side of a
+        /// nested rollback. This backend checks the handle's depth after each suspension.
+        /// Alice writes → nested write and read → undo nested write → read outer write.
+        #[test]
+        fn cached_host_reads_use_the_active_transaction_after_suspending() {
+            use crate::host::HostTable;
+            use crate::storage::Scoped;
+            block_on(async {
+                let conn = storage();
+                let table = HostTable::new("notes");
+                conn.execute_batch("CREATE TABLE _jazz_host_notes(k BLOB PRIMARY KEY, v BLOB)")
+                    .await
+                    .unwrap();
+                let alice = (b"a".to_vec(), b"outer".to_vec());
+                let bob = (b"b".to_vec(), b"inner".to_vec());
+                let insert = "INSERT INTO _jazz_host_notes VALUES (?1, ?2)";
+                conn.db_scope("outer", async || {
+                    conn.execute(insert, [&alice.0, &alice.1]).await.unwrap();
+                    conn.db_scope_then("inner", async || {
+                        conn.execute(insert, [&bob.0, &bob.1]).await.unwrap();
+                        assert_eq!(
+                            conn.read_host_prefix(table, b"").await.unwrap(),
+                            [alice.clone(), bob.clone()]
+                        );
+                        Scoped::Undo(())
+                    })
+                    .await?;
+                    assert_eq!(
+                        conn.read_host_prefix(table, b"").await.unwrap(),
+                        std::slice::from_ref(&alice)
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                assert_eq!(conn.read_host_prefix(table, b"").await.unwrap(), [alice]);
+            });
         }
 
         #[test]
@@ -1673,10 +1125,15 @@ pub mod managed_emulation {
 }
 
 #[cfg(any(test, feature = "testing"))]
-impl Storage {
+#[cfg(feature = "sqlite")]
+impl Storage<managed_emulation::EmulatedConnection> {
     /// An in-memory store on [`managed_emulation::EmulatedObjectSql`].
     pub fn managed_emulation_in_memory() -> SqlResult<Self> {
-        managed_emulation::EmulatedObjectSql::open_in_memory().map(Self::from_backend)
+        managed_emulation::EmulatedObjectSql::open_in_memory().map(Self::emulated)
+    }
+
+    pub fn emulated(host: managed_emulation::EmulatedObjectSql) -> Self {
+        Self::from_connection(host.connect())
     }
 }
 
@@ -1689,22 +1146,10 @@ mod tests {
     use super::*;
     use crate::options::ErrorCode;
 
-    /// A native store and an emulated Durable Object store, each with an
-    /// empty table `t`.
-    async fn both() -> [(&'static str, Storage); 2] {
-        let native = Storage::open_in_memory().unwrap();
-        let managed = Storage::managed_emulation_in_memory().unwrap();
-        for storage in [&native, &managed] {
-            storage
-                .execute_batch("CREATE TABLE t (v INTEGER)")
-                .await
-                .unwrap();
-        }
-        [("native", native), ("managed", managed)]
-    }
-
-    async fn values(storage: &Storage) -> Vec<i64> {
-        let mut statement = storage.prepare("SELECT v FROM t ORDER BY v").unwrap();
+    async fn values(storage: &Storage<impl SqlConnection>) -> Vec<i64> {
+        let mut statement = storage
+            .prepare("SELECT v FROM t ORDER BY v", false)
+            .unwrap();
         statement
             .query_map([], |row| row.get::<_, i64>(0))
             .await
@@ -1714,7 +1159,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn insert(storage: &Storage, v: i64) -> Result<(), Error> {
+    async fn insert(storage: &Storage<impl SqlConnection>, v: i64) -> Result<(), Error> {
         storage
             .execute("INSERT INTO t (v) VALUES (?1)", [v])
             .await
@@ -1732,23 +1177,30 @@ mod tests {
     /// ```
     #[test]
     fn a_scope_keeps_its_writes_on_ok_and_undoes_them_on_err() {
-        crate::options::block_on(async {
-            for (owner, storage) in both().await {
-                storage
-                    .scope("a", async |s| insert(s, 1).await)
-                    .await
-                    .unwrap();
-                let failed = storage
-                    .scope("b", async |s| {
-                        insert(s, 2).await?;
-                        Err::<(), _>(fail())
-                    })
-                    .await;
-                assert!(failed.is_err(), "{owner}");
-                assert_eq!(values(&storage).await, [1], "{owner}");
-                assert!(storage.is_autocommit(), "{owner}: nothing stays open");
-            }
-        })
+        async fn check(owner: &str, storage: Storage<impl SqlConnection>) {
+            storage
+                .execute_batch("CREATE TABLE t (v INTEGER)")
+                .await
+                .unwrap();
+            storage
+                .scope("a", async |s| insert(s, 1).await)
+                .await
+                .unwrap();
+            let failed = storage
+                .scope("b", async |s| {
+                    insert(s, 2).await?;
+                    Err::<(), _>(fail())
+                })
+                .await;
+            assert!(failed.is_err(), "{owner}");
+            assert_eq!(values(&storage).await, [1], "{owner}");
+            assert!(storage.is_autocommit(), "{owner}: nothing stays open");
+        }
+        crate::options::block_on(check("native", Storage::open_in_memory().unwrap()));
+        crate::options::block_on(check(
+            "managed",
+            Storage::managed_emulation_in_memory().unwrap(),
+        ));
     }
 
     /// An inner scope's failure undoes only its own writes; the outer
@@ -1761,35 +1213,42 @@ mod tests {
     /// ```
     #[test]
     fn scopes_nest() {
-        crate::options::block_on(async {
-            for (owner, storage) in both().await {
-                storage
-                    .scope("outer", async |s| {
-                        insert(s, 1).await?;
-                        let inner = s
-                            .scope("inner", async |s| {
-                                insert(s, 2).await?;
-                                Err::<(), _>(fail())
-                            })
-                            .await;
-                        assert!(inner.is_err());
-                        assert!(!s.is_autocommit(), "the outer scope is still open");
-                        insert(s, 3).await
-                    })
-                    .await
-                    .unwrap();
-                let failed = storage
-                    .scope("outer", async |s| {
-                        insert(s, 4).await?;
-                        s.scope("inner", async |s| insert(s, 5).await).await?;
-                        Err::<(), _>(fail())
-                    })
-                    .await;
-                assert!(failed.is_err(), "{owner}");
-                assert_eq!(values(&storage).await, [1, 3], "{owner}");
-                assert!(storage.is_autocommit(), "{owner}");
-            }
-        })
+        async fn check(owner: &str, storage: Storage<impl SqlConnection>) {
+            storage
+                .execute_batch("CREATE TABLE t (v INTEGER)")
+                .await
+                .unwrap();
+            storage
+                .scope("outer", async |s| {
+                    insert(s, 1).await?;
+                    let inner = s
+                        .scope("inner", async |s| {
+                            insert(s, 2).await?;
+                            Err::<(), _>(fail())
+                        })
+                        .await;
+                    assert!(inner.is_err());
+                    assert!(!s.is_autocommit(), "the outer scope is still open");
+                    insert(s, 3).await
+                })
+                .await
+                .unwrap();
+            let failed = storage
+                .scope("outer", async |s| {
+                    insert(s, 4).await?;
+                    s.scope("inner", async |s| insert(s, 5).await).await?;
+                    Err::<(), _>(fail())
+                })
+                .await;
+            assert!(failed.is_err(), "{owner}");
+            assert_eq!(values(&storage).await, [1, 3], "{owner}");
+            assert!(storage.is_autocommit(), "{owner}");
+        }
+        crate::options::block_on(check("native", Storage::open_in_memory().unwrap()));
+        crate::options::block_on(check(
+            "managed",
+            Storage::managed_emulation_in_memory().unwrap(),
+        ));
     }
 
     /// A dry run returns what it found and undoes what it wrote; a unit
@@ -1801,26 +1260,33 @@ mod tests {
     /// ```
     #[test]
     fn scope_then_keeps_or_undoes_as_its_body_decides_and_returns_its_value() {
-        crate::options::block_on(async {
-            for (owner, storage) in both().await {
-                let seen = storage
-                    .scope_then("dry", async |s| {
-                        insert(s, 1).await.unwrap();
-                        Scoped::Undo(values(s).await.len())
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(seen, 1, "{owner}");
-                assert_eq!(values(&storage).await, Vec::<i64>::new(), "{owner}");
-                let kept = storage
-                    .scope_then("unit", async |s| Scoped::Keep(insert(s, 2).await))
-                    .await
-                    .unwrap();
-                assert!(kept.is_ok(), "{owner}");
-                assert_eq!(values(&storage).await, [2], "{owner}");
-                assert!(storage.is_autocommit(), "{owner}");
-            }
-        })
+        async fn check(owner: &str, storage: Storage<impl SqlConnection>) {
+            storage
+                .execute_batch("CREATE TABLE t (v INTEGER)")
+                .await
+                .unwrap();
+            let seen = storage
+                .scope_then("dry", async |s| {
+                    insert(s, 1).await.unwrap();
+                    Scoped::Undo(values(s).await.len())
+                })
+                .await
+                .unwrap();
+            assert_eq!(seen, 1, "{owner}");
+            assert_eq!(values(&storage).await, Vec::<i64>::new(), "{owner}");
+            let kept = storage
+                .scope_then("unit", async |s| Scoped::Keep(insert(s, 2).await))
+                .await
+                .unwrap();
+            assert!(kept.is_ok(), "{owner}");
+            assert_eq!(values(&storage).await, [2], "{owner}");
+            assert!(storage.is_autocommit(), "{owner}");
+        }
+        crate::options::block_on(check("native", Storage::open_in_memory().unwrap()));
+        crate::options::block_on(check(
+            "managed",
+            Storage::managed_emulation_in_memory().unwrap(),
+        ));
     }
 
     /// The commit hook runs as the outermost scope commits, and can veto
@@ -1837,114 +1303,124 @@ mod tests {
     /// ```
     #[test]
     fn hooks_run_as_the_outermost_scope_ends() {
-        crate::options::block_on(async {
+        async fn check(owner: &str, storage: Storage<impl SqlConnection>) {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-            for (owner, storage) in both().await {
-                let commits = Arc::new(AtomicUsize::new(0));
-                let rollbacks = Arc::new(AtomicUsize::new(0));
-                let veto = Arc::new(AtomicBool::new(false));
-                let (c, r, v) = (commits.clone(), rollbacks.clone(), veto.clone());
-                storage
-                    .commit_hook(Some(move || {
-                        c.fetch_add(1, Ordering::SeqCst);
-                        v.load(Ordering::SeqCst)
-                    }))
-                    .unwrap();
-                storage
-                    .rollback_hook(Some(move || {
-                        r.fetch_add(1, Ordering::SeqCst);
-                    }))
-                    .unwrap();
-                storage
-                    .scope("outer", async |s| {
-                        s.scope("inner", async |s| insert(s, 1).await).await
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(commits.load(Ordering::SeqCst), 1, "{owner}");
-                let _ = storage
-                    .scope("outer", async |s| {
-                        insert(s, 2).await?;
-                        Err::<(), _>(fail())
-                    })
-                    .await;
-                let (undone_commits, undone_rollbacks) = match owner {
-                    "managed" => (1, 1),
-                    _ => (2, 0),
-                };
-                assert_eq!(commits.load(Ordering::SeqCst), undone_commits, "{owner}");
-                assert_eq!(
-                    rollbacks.load(Ordering::SeqCst),
-                    undone_rollbacks,
-                    "{owner}"
-                );
-                veto.store(true, Ordering::SeqCst);
-                let vetoed = storage.scope("outer", async |s| insert(s, 3).await).await;
-                assert!(vetoed.is_err(), "{owner}: a vetoed commit fails");
-                assert_eq!(
-                    rollbacks.load(Ordering::SeqCst),
-                    undone_rollbacks + 1,
-                    "{owner}"
-                );
-                assert_eq!(values(&storage).await, [1], "{owner}");
-            }
-        })
+            storage
+                .execute_batch("CREATE TABLE t (v INTEGER)")
+                .await
+                .unwrap();
+            let commits = Arc::new(AtomicUsize::new(0));
+            let rollbacks = Arc::new(AtomicUsize::new(0));
+            let veto = Arc::new(AtomicBool::new(false));
+            let (c, r, v) = (commits.clone(), rollbacks.clone(), veto.clone());
+            storage
+                .commit_hook(Some(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    v.load(Ordering::SeqCst)
+                }))
+                .unwrap();
+            storage
+                .rollback_hook(Some(move || {
+                    r.fetch_add(1, Ordering::SeqCst);
+                }))
+                .unwrap();
+            storage
+                .scope("outer", async |s| {
+                    s.scope("inner", async |s| insert(s, 1).await).await
+                })
+                .await
+                .unwrap();
+            assert_eq!(commits.load(Ordering::SeqCst), 1, "{owner}");
+            let _ = storage
+                .scope("outer", async |s| {
+                    insert(s, 2).await?;
+                    Err::<(), _>(fail())
+                })
+                .await;
+            let (undone_commits, undone_rollbacks) = match owner {
+                "managed" => (1, 1),
+                _ => (2, 0),
+            };
+            assert_eq!(commits.load(Ordering::SeqCst), undone_commits, "{owner}");
+            assert_eq!(
+                rollbacks.load(Ordering::SeqCst),
+                undone_rollbacks,
+                "{owner}"
+            );
+            veto.store(true, Ordering::SeqCst);
+            let vetoed = storage.scope("outer", async |s| insert(s, 3).await).await;
+            assert!(vetoed.is_err(), "{owner}: a vetoed commit fails");
+            assert_eq!(
+                rollbacks.load(Ordering::SeqCst),
+                undone_rollbacks + 1,
+                "{owner}"
+            );
+            assert_eq!(values(&storage).await, [1], "{owner}");
+        }
+        crate::options::block_on(check("native", Storage::open_in_memory().unwrap()));
+        crate::options::block_on(check(
+            "managed",
+            Storage::managed_emulation_in_memory().unwrap(),
+        ));
     }
 
     /// Statements bind every parameter shape jazz-db uses and read rows
     /// by position and by name, through the same calls on both owners.
     #[test]
     fn statements_bind_and_rows_read_alike_on_both_owners() {
-        crate::options::block_on(async {
-            for (owner, storage) in both().await {
-                storage
-                    .execute_batch("CREATE TABLE p (n INTEGER, s TEXT, b BLOB, r REAL)")
-                    .await
-                    .unwrap();
-                storage
-                    .execute(
-                        "INSERT INTO p VALUES (?1, ?2, ?3, ?4)",
-                        params![7i64, "seven", vec![7u8], 7.5f64],
-                    )
-                    .await
-                    .unwrap();
-                let values: Vec<Value> = vec![Value::Integer(8), Value::Text(b"eight".to_vec())];
-                storage
-                    .execute(
-                        "INSERT INTO p (n, s) VALUES (?1, ?2)",
-                        params_from_iter(values.iter()),
-                    )
-                    .await
-                    .unwrap();
-                let rows: Vec<(i64, String, Option<Vec<u8>>, Option<f64>)> = storage
-                    .prepare_cached("SELECT n, s, b, r FROM p WHERE n >= ?1 ORDER BY n")
-                    .unwrap()
-                    .query_map([7i64], |row| {
-                        Ok((row.get(0)?, row.get("s")?, row.get(2)?, row.get(3)?))
-                    })
-                    .await
-                    .unwrap()
-                    .collect::<Vec<_>>()
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    rows,
-                    [
-                        (7, "seven".to_owned(), Some(vec![7]), Some(7.5)),
-                        (8, "eight".to_owned(), None, None)
-                    ],
-                    "{owner}"
-                );
-                let missing = storage
-                    .query_row("SELECT n FROM p WHERE n = 9", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .await
-                    .optional()
-                    .unwrap();
-                assert_eq!(missing, None, "{owner}");
-            }
-        })
+        async fn check(owner: &str, storage: Storage<impl SqlConnection>) {
+            storage
+                .execute_batch("CREATE TABLE p (n INTEGER, s TEXT, b BLOB, r REAL)")
+                .await
+                .unwrap();
+            storage
+                .execute(
+                    "INSERT INTO p VALUES (?1, ?2, ?3, ?4)",
+                    params![7i64, "seven", vec![7u8], 7.5f64],
+                )
+                .await
+                .unwrap();
+            let values: Vec<Value> = vec![Value::Integer(8), Value::Text(b"eight".to_vec())];
+            storage
+                .execute(
+                    "INSERT INTO p (n, s) VALUES (?1, ?2)",
+                    params_from_iter(values.iter()),
+                )
+                .await
+                .unwrap();
+            let rows: Vec<(i64, String, Option<Vec<u8>>, Option<f64>)> = storage
+                .prepare("SELECT n, s, b, r FROM p WHERE n >= ?1 ORDER BY n", true)
+                .unwrap()
+                .query_map([7i64], |row| {
+                    Ok((row.get(0)?, row.get("s")?, row.get(2)?, row.get(3)?))
+                })
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    (7, "seven".to_owned(), Some(vec![7]), Some(7.5)),
+                    (8, "eight".to_owned(), None, None)
+                ],
+                "{owner}"
+            );
+            let missing = storage
+                .query_row("SELECT n FROM p WHERE n = 9", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .await
+                .optional()
+                .unwrap();
+            assert_eq!(missing, None, "{owner}");
+        }
+        crate::options::block_on(check("native", Storage::open_in_memory().unwrap()));
+        crate::options::block_on(check(
+            "managed",
+            Storage::managed_emulation_in_memory().unwrap(),
+        ));
     }
 
     /// Managed storage refuses what a Durable Object's SQL bridge refuses
@@ -1991,8 +1467,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(read, n);
             }
-            assert!(storage.is_managed());
-            assert!(!Storage::open_in_memory().unwrap().is_managed());
+            assert!(storage.begin_savepoint("across_calls").is_err());
         })
     }
 

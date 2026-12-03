@@ -460,7 +460,8 @@ impl E2eeClient {
         for name in self.store.list(&self.scope).await? {
             if (name.starts_with(HELD_PREFIX)
                 || name.starts_with(FLOOR_PREFIX)
-                || name.starts_with(CHAIN_PREFIX))
+                || name.starts_with(CHAIN_PREFIX)
+                || name == crate::merges::ANNOTATIONS_DOCUMENT)
                 && let Some(stored) = self.store.load(&self.scope, &name).await?
             {
                 self.accept_document(&mut documents, &name, stored, &mut floor_verifier)
@@ -488,6 +489,14 @@ impl E2eeClient {
             self.load_floor(documents, name, account_id, stored, floor_verifier)?;
         } else if let Some(root_id) = name.strip_prefix(CHAIN_PREFIX) {
             self.read_chain_record(documents, name, root_id, stored);
+        } else if name == crate::merges::ANNOTATIONS_DOCUMENT {
+            // Read with the rest at open; given to the database by
+            // `restore_merge_annotations`, with no store call of its own.
+            let bytes = self.store.unprotect(&stored.bytes).await?;
+            match crate::merges::decode_annotations(&bytes) {
+                Some(merges) => self.shared.merges.borrow_mut().restored = merges,
+                None => self.skipped(name, "not a merge-annotations document"),
+            }
         }
         Ok(())
     }
@@ -1027,8 +1036,11 @@ impl E2eeClient {
             .insert(
                 crate::spaces::protocol_address(space)?,
                 crate::state::PendingRotation {
+                    epoch_id: String::new(),
+                    depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
+                    sending: None,
                     retry_at: Some(
                         now.checked_sub(std::time::Duration::from_secs(1))
                             .unwrap_or(now),
@@ -1114,8 +1126,11 @@ impl E2eeClient {
             .insert(
                 crate::spaces::protocol_address(space)?,
                 crate::state::PendingRotation {
+                    epoch_id: String::new(),
+                    depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
+                    sending: None,
                     retry_at: Some(now + after),
                 },
             );
@@ -1209,6 +1224,40 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn fail_acquisitions_for_test(&self, count: u32) {
         self.shared.member_watch.borrow_mut().fail_acquisitions = count;
+    }
+
+    /// Makes the next `count` batches of a rotation's rest fail once they
+    /// have read the space, as a failed write of the batch would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_rotation_batches_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().fail_rotation_batches = count;
+    }
+
+    /// Makes the next `count` batches of a rotation's rest find, once they
+    /// have read the space, that this device can no longer serve it, as a
+    /// device no longer a member or without the current key would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn leave_rotation_batches_for_test(&self, count: u32) {
+        self.shared.member_watch.borrow_mut().leave_rotation_batches = count;
+    }
+
+    /// Makes the rest of a rotation wait after each batch's transaction
+    /// ends, before it applies the batch's outcome to the rest, until
+    /// called again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_rotation_batches_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_rotation_batches = hold;
+    }
+
+    /// Whether a batch of a rotation's rest is waiting (see
+    /// [`E2eeClient::hold_rotation_batches_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn rotation_batch_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().rotation_batch_held
     }
 
     /// The rest of this device's last rotation of `space`, if any is
@@ -1540,6 +1589,128 @@ impl E2eeClient {
         let mut documents = self.documents.lock().await;
         self.close();
         *documents = Documents::default();
+    }
+
+    /// Keep the merge annotations received since the last call in the
+    /// private store (protocol §5.7, §6.1), protected at rest like the
+    /// device's secrets, so a restart, offline too, still knows which
+    /// cells are pending. At most [`crate::merges::KEPT_ANNOTATIONS`], the
+    /// newest. Nothing to keep: nothing is written.
+    ///
+    /// Cancel-safe: the annotations stay unsaved until their save is done,
+    /// so a call dropped part-way (a waiting read cut at its deadline)
+    /// loses nothing, and the next call saves them.
+    ///
+    /// Saves are serialized, each taking its snapshot under the documents
+    /// lock: a later save always holds what an earlier one did, so an older
+    /// annotation never overwrites a newer one (`Pending` over `Resolved`).
+    pub async fn keep_merge_annotations(&self) -> Result<(), ClientError> {
+        let _documents = self.documents.lock().await;
+        let (new, through) = self.shared.merges.borrow().to_save();
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.save_annotations(&new).await?;
+        self.shared.merges.borrow_mut().saved(through);
+        Ok(())
+    }
+
+    /// Under the documents lock ([`Self::keep_merge_annotations`]).
+    async fn save_annotations(&self, new: &[jazz::db::MergeAnnotation]) -> Result<(), ClientError> {
+        use crate::merges::{
+            ANNOTATIONS_DOCUMENT, decode_annotations, encode_annotations, merge_annotations,
+        };
+        for _ in 0..SAVE_ATTEMPTS {
+            self.ensure_open()?;
+            let stored = self.store.load(&self.scope, ANNOTATIONS_DOCUMENT).await?;
+            let kept = match &stored {
+                Some(stored) => {
+                    let bytes = self.store.unprotect(&stored.bytes).await?;
+                    decode_annotations(&bytes).unwrap_or_else(|| {
+                        self.skipped(ANNOTATIONS_DOCUMENT, "not a merge-annotations document");
+                        Vec::new()
+                    })
+                }
+                None => Vec::new(),
+            };
+            let all = merge_annotations(kept, new.iter().cloned());
+            let bytes = self.store.protect(&encode_annotations(&all)).await?;
+            match self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    ANNOTATIONS_DOCUMENT,
+                    &bytes,
+                    stored.as_ref().map(|stored| stored.revision),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Give `db` back the merge annotations kept in the private store
+    /// ([`Self::keep_merge_annotations`]), read when the runtime opened:
+    /// no store call of its own.
+    pub async fn restore_merge_annotations(&self, db: &Db) -> Result<(), ClientError> {
+        self.ensure_open()?;
+        let restored = std::mem::take(&mut self.shared.merges.borrow_mut().restored);
+        if !restored.is_empty() {
+            db.restore_merge_annotations(&restored);
+        }
+        Ok(())
+    }
+
+    /// `value` sealed as `table`'s row `row`, column `column` in space
+    /// row `space` would be written now (H2): a cell record a resolution
+    /// can carry (E2EE §5.7). Tests use it to store resolutions until the
+    /// runtime resolves (plan step 8).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn seal_cell_for_test(
+        &self,
+        table: &str,
+        row: jazz::ids::RowUuid,
+        column: &str,
+        space: &jazz::records::Value,
+        value: jazz::records::Value,
+    ) -> Vec<u8> {
+        let mut cells = BTreeMap::from([(column.to_owned(), value)]);
+        let mut insert_only = BTreeMap::new();
+        let mut companions = Vec::new();
+        let mut write = jazz::e2ee::WriteCells {
+            table,
+            row,
+            kind: jazz::e2ee::WriteKind::Update,
+            cells: &mut cells,
+            insert_only: &mut insert_only,
+            streamed_column: None,
+            stream_root: None,
+            stored_space: Some(space),
+            companion_rows: &mut companions,
+        };
+        self.hooks.seal_write(&mut write).expect("sealed");
+        match cells.remove(column) {
+            Some(jazz::records::Value::Bytes(bytes)) => bytes,
+            other => panic!("not sealed: {other:?}"),
+        }
+    }
+
+    /// The merge budget derivations use (`MERGE_WORK_BUDGET` by default):
+    /// a test sets Core's and the client's alike.
+    pub fn set_merge_budget(&self, budget: u64) {
+        self.shared.merges.borrow_mut().budget = budget;
+    }
+
+    /// Check every stored resolution against the derivation from its
+    /// mark's inputs, reporting `merge-mismatch` where they differ
+    /// (protocol §5.7). Off by default in apps; on in tests.
+    pub fn set_merge_mismatch_check(&self, on: bool) {
+        self.shared.merges.borrow_mut().check = on;
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), ClientError> {

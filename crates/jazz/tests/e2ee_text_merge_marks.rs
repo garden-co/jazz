@@ -33,7 +33,7 @@ use std::rc::Rc;
 use jazz::db::{
     CellOrigin, CellRef, Db, DbConfig, DbIdentity, ExactWriteTarget, InsertOptions,
     LargeValueUpdate, Outcome, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
-    UpdateOptions, WriteTarget, block_on, copy_digest, decode_chain, inputs_digest,
+    UpdateOptions, WriteIdentity, WriteTarget, block_on, copy_digest, decode_chain, inputs_digest,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{BranchSelector, BranchViewBase};
@@ -68,6 +68,20 @@ fn seal(text: Option<&str>) -> Vec<u8> {
             .chain(text.bytes().map(|b| b ^ 0x5a))
             .collect(),
     }
+}
+
+/// The cell-record framing around a resolution's value (E2EE_CRYPTO_FORMAT,
+/// "Cell record, version 1"): the record header, an epoch, and a `test`
+/// envelope around the stand-in ciphertext. Core checks framing only.
+const FRAMING: usize = 81;
+
+fn framed(bytes: &[u8]) -> Vec<u8> {
+    let mut out = b"JE2E\x01\x15jazz.e2ee.cell-record\x00\x00\x00\x01".to_vec();
+    out.extend_from_slice(b"00000000-0000-4000-8000-000000000000");
+    out.extend_from_slice(b"JE2E\x01\x04test\x00\x00\x00\x01");
+    debug_assert_eq!(out.len(), FRAMING);
+    out.extend_from_slice(bytes);
+    out
 }
 
 fn unseal(bytes: &[u8]) -> Option<String> {
@@ -634,7 +648,7 @@ impl Net {
     }
 
     /// Resolve the mark at `at` on main as a key holder would, with the
-    /// merged value; a system write stands in for step 6's insert rule.
+    /// merged value framed as a cell record: a session's insert under R20.
     fn resolve(&self, at: u64) {
         let main = branch_key(&main_branch());
         let merged = self.derive(&main, at);
@@ -671,9 +685,12 @@ impl Net {
                     "kind".to_owned(),
                     Value::Nullable(Some(Box::new(Value::String("merged".to_owned())))),
                 ),
-                ("value".to_owned(), some(seal(merged.as_deref()))),
+                ("value".to_owned(), some(framed(&seal(merged.as_deref())))),
             ]),
-            InsertOptions::default(),
+            InsertOptions {
+                identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([0x50; 16])),
+                ..Default::default()
+            },
         ))
         .unwrap();
     }
@@ -707,7 +724,7 @@ impl Net {
             .expect("the resolution");
         match row.cell("value") {
             Some(Value::Nullable(Some(inner))) => match *inner {
-                Value::Bytes(bytes) => unseal(&bytes),
+                Value::Bytes(bytes) => unseal(&bytes[FRAMING..]),
                 other => panic!("{other:?}"),
             },
             other => panic!("{other:?}"),
@@ -1809,5 +1826,41 @@ fn randomized_schedules_are_equivalent() {
     assert!(
         marks > 0 && copies > 0,
         "the schedules exercise marks and copies"
+    );
+}
+
+/// E2EE §5.7, "Inherited cells": deleting an inherited row through a branch
+/// view copies it into the head as a tombstone carrying the base version's
+/// cells as stored, so an encrypted text cell whose origin on the base is
+/// a mark records a copy row, as an update's copy does.
+#[test]
+fn a_delete_through_a_live_view_records_a_copy_row() {
+    // The sealed app alone: through the draft view the row then reads
+    // deleted, which the equivalence helper's own derivation does not model.
+    let net = Net::with(Body::Sealed, ColumnMergeStrategy::Text, 2, "the cat sat");
+    net.write(0, on_main(), Some("the black cat sat"), None);
+    net.write(1, on_main(), Some("the cat sat down"), None);
+    net.sync(&[0]);
+    net.sync(&[1]);
+    net.sync(&[0, 1]);
+    assert!(net.copies().is_empty());
+    block_on(net.clients[0].delete(
+        "docs",
+        row(),
+        jazz::db::DeleteOptions {
+            target: live_draft(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    net.sync(&[0, 1]);
+    let copies = net.copies();
+    let marked = net.marks()[0].at;
+    assert!(
+        matches!(&copies[..], [(key, _, CellRef::Effective(from, at))]
+            if *key == branch_key(&draft())
+                && *from == branch_key(&main_branch())
+                && *at == marked),
+        "{copies:?}"
     );
 }

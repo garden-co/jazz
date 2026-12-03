@@ -738,14 +738,18 @@ mark), or `Unknown`: a relay that cannot tell (§8.13). A reader treats an
 the row out and reports `merge-pending`, a strict one fails, until the row
 arrives again annotated. An annotation may name an image the writer installs from its fate
 instead (`as_written`). The replica keeps annotations in memory, bounded,
-never in its store and never in the version digest; `Image` itself is
+never in its store and never in the version digest; a key-holding client
+also keeps them in its private local state (E2EE §5.7, §6), so it knows its
+pending cells after a restart, offline too; `Image` itself is
 unchanged, and a message without annotations or fates is a `Rows`. A
 replica tells a cell without an annotation by its own store: a marked
 cell's image always ships with the cell's newest mark or copy row, which
 the replica keeps as long as it holds the row (E2EE `INV-E2EE-MERGE-7`), so
 a cell with no mark or copy row there is unmarked. One with such a row and
 no annotation (the cache dropped it, or the replica restarted) cannot be
-told until the row arrives again annotated. No store from before the
+told until the row arrives again annotated, unless the image is a version
+that wrote the cell itself: a mark at that version is its origin, and
+without one the version holds its effective value. No store from before the
 feature holds a row of such a table: those builds refuse its schema
 (§8.1.1).
 
