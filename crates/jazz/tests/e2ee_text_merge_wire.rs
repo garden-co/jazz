@@ -1896,6 +1896,232 @@ fn a_relay_answers_an_effective_input_with_the_version_it_names() {
     }
 }
 
+// ---- reading main's merges through the draft (R19 through the head) ----
+
+fn branch_of(byte: u8) -> jazz::protocol::BranchSelector {
+    jazz::protocol::BranchSelector::new([(
+        "branch_id",
+        Value::Uuid(uuid::Uuid::from_bytes([byte; 16])),
+    )])
+}
+
+fn branch_claims(byte: u8) -> BTreeMap<String, Value> {
+    BTreeMap::from([(
+        jazz::query::provider_claim_key("branch"),
+        Value::Uuid(uuid::Uuid::from_bytes([byte; 16])),
+    )])
+}
+
+/// [`schema_source`], branched, with `docs` readable by whoever's claim
+/// names the row's branch or its team, unless the row is titled `hidden`.
+fn branch_readers_schema() -> JazzSchema {
+    let mut source = schema_source(true, true);
+    source.get_mut(&TableName::new("docs")).unwrap().policies =
+        read_and_allow_all_writes(PolicyExpr::and(vec![
+            PolicyExpr::or(vec![
+                session_eq("branch_id", &["claims", "branch"]),
+                session_eq("team", &["claims", "team"]),
+            ]),
+            PolicyExpr::not(PolicyExpr::eq_literal(
+                "title",
+                jazz::tools::Value::Text("hidden".to_owned()),
+            )),
+        ]));
+    compile_schema(&source)
+}
+
+fn open_branched(node: u8, author: AuthorSubject) -> Db {
+    block_on(Db::open(DbConfig::new(
+        branch_readers_schema(),
+        DbIdentity {
+            node: NodeUuid::from_bytes([node; 16]),
+            author,
+        },
+    )))
+    .unwrap()
+}
+
+/// An authority holding the doc on main (`branch_of(0x10)`), body "seed".
+fn branched_core() -> Db {
+    let core = open_branched(0xc0, AuthorSubject::SYSTEM);
+    block_on(core.set_authority()).unwrap();
+    block_on(core.insert(
+        "docs",
+        BTreeMap::from([
+            ("body".to_owned(), Value::Bytes(seal("seed"))),
+            ("title".to_owned(), Value::String("t".to_owned())),
+            ("team".to_owned(), Value::String("red".to_owned())),
+        ]),
+        InsertOptions {
+            row_id: Some(doc()),
+            target: jazz::db::ExactWriteTarget::Branch(branch_of(0x10)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    core
+}
+
+/// `db` holds the doc in a live read through `view`.
+fn subscribe_doc_through(db: &Db, view: ReadOpts) {
+    let query = db
+        .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+        .unwrap();
+    let sub = block_on(db.subscribe(
+        &query,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..view
+        },
+    ))
+    .unwrap();
+    std::mem::forget(sub);
+}
+
+/// A peer of `claim`'s branch on `core`, holding the doc in a live read
+/// through `view` from the start, or (`None`) once subscribed. Its db and
+/// what it was sent.
+fn join_branched(core: &Db, node: u8, claim: u8, view: Option<ReadOpts>) -> (Db, Log) {
+    join_with_claims(core, node, branch_claims(claim), view)
+}
+
+/// [`join_branched`] with any claims.
+fn join_with_claims(
+    core: &Db,
+    node: u8,
+    claims: BTreeMap<String, Value>,
+    view: Option<ReadOpts>,
+) -> (Db, Log) {
+    let all = current_wire_features();
+    let db = open_branched(node, author(node));
+    block_on(db.set_identity_claims(author(node), claims.clone()));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let received: Log = Rc::default();
+    std::mem::forget(block_on(db.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        log: Rc::default(),
+        features: all,
+    }))));
+    core.accept_subscriber_with_claims(
+        Box::new(Pipe {
+            out: down,
+            inbound: up,
+            log: Rc::clone(&received),
+            features: all,
+        }),
+        author(node),
+        Some(claims.clone()),
+    )
+    .unwrap();
+    block_on(core.set_identity_claims(author(node), claims));
+    if let Some(view) = view {
+        subscribe_doc_through(&db, view);
+    }
+    (db, received)
+}
+
+fn pump_branched(core: &Db, peers: &[&Db]) {
+    for _ in 0..12 {
+        for db in peers {
+            block_on(db.tick()).unwrap();
+        }
+        block_on(core.tick()).unwrap();
+    }
+    for db in peers {
+        block_on(db.tick()).unwrap();
+    }
+}
+
+fn update_doc(db: &Db, target: jazz::db::WriteTarget, column: &str, value: Value) {
+    block_on(db.update(
+        "docs",
+        doc(),
+        BTreeMap::from([(column.to_owned(), value)]),
+        UpdateOptions {
+            target,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+/// Alice and bob write the body on main concurrently: bob's is marked.
+/// The mark's seq.
+fn concurrent_on_main(
+    core: &Db,
+    (alice, bob): (&Db, &Db),
+    peers: &[&Db],
+    texts: (&str, &str),
+) -> u64 {
+    let on_main = || jazz::db::WriteTarget::BranchView {
+        head: branch_of(0x10),
+        base: None,
+    };
+    update_doc(alice, on_main(), "body", Value::Bytes(seal(texts.0)));
+    update_doc(bob, on_main(), "body", Value::Bytes(seal(texts.1)));
+    pump_branched(core, &[alice]);
+    pump_branched(core, &[bob]);
+    pump_branched(core, peers);
+    merge_rows(core, ReadTier::LocalOnly)
+        .into_iter()
+        .filter(|(role, _)| role == "mark")
+        .map(|(_, at)| at)
+        .max()
+        .expect("bob's write is marked")
+}
+
+/// A resolution of main's mark at `at` by a session of main.
+fn resolve_on_main(core: &Db, at: u64) {
+    let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
+    let mark = block_on(core.all(&query, ReadOpts::default()))
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.cell("role") == Some(Value::String("mark".to_owned()))
+                && row.cell("at") == Some(Value::I64(at as i64))
+        })
+        .unwrap();
+    let mut cells: BTreeMap<String, Value> =
+        ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
+            .into_iter()
+            .map(|name| (name.to_owned(), mark.cell(name).unwrap()))
+            .collect();
+    cells.insert("role".to_owned(), Value::String("resolution".to_owned()));
+    cells.insert(
+        "kind".to_owned(),
+        Value::Nullable(Some(Box::new(Value::String("unreadable".to_owned())))),
+    );
+    let resolver = author(0x5e);
+    block_on(core.set_identity_claims(resolver, branch_claims(0x10)));
+    block_on(core.insert(
+        MERGE_RESOLUTIONS,
+        cells,
+        InsertOptions {
+            identity: jazz::db::WriteIdentity::Session(resolver),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+}
+
+/// The ids of the authority's merge rows of `role` at `at` on main.
+fn main_merge_ids(core: &Db, role: &str, at: u64) -> Vec<[u8; 16]> {
+    let main_key = jazz::db::branch_key_for_test(&branch_of(0x10));
+    let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
+    block_on(core.all(&query, ReadOpts::default()))
+        .unwrap()
+        .into_iter()
+        .filter(|row| {
+            row.cell("role") == Some(Value::String(role.to_owned()))
+                && row.cell("at") == Some(Value::I64(at as i64))
+                && row.cell("branch") == Some(Value::Bytes(main_key.clone()))
+        })
+        .map(|row| *row.row_uuid().0.as_bytes())
+        .collect()
+}
+
 /// E2EE R19 and §5.7 ("A reader of the head who may not read the base"):
 /// a reader who may read the doc through the draft view, but not on main,
 /// reads main's marks and resolutions of the cells the draft inherits
@@ -1914,103 +2140,13 @@ fn a_relay_answers_an_effective_input_with_the_version_it_names() {
 /// ```
 #[test]
 fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
-    use jazz::db::{ExactWriteTarget, WriteTarget, branch_key_for_test};
-    use jazz::protocol::{BranchSelector, BranchViewBase};
-    let branch = |byte: u8| {
-        BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
-    };
-    let (main, draft) = (branch(0x10), branch(0x20));
-    // Readable by whoever's claim names the row's branch, unless hidden.
-    let schema = || {
-        let mut source = schema_source(true, true);
-        source.get_mut(&TableName::new("docs")).unwrap().policies =
-            read_and_allow_all_writes(PolicyExpr::and(vec![
-                session_eq("branch_id", &["claims", "branch"]),
-                PolicyExpr::not(PolicyExpr::eq_literal(
-                    "title",
-                    jazz::tools::Value::Text("hidden".to_owned()),
-                )),
-            ]));
-        compile_schema(&source)
-    };
-    let open_with = |node: u8, author: AuthorSubject| {
-        block_on(Db::open(DbConfig::new(
-            schema(),
-            DbIdentity {
-                node: NodeUuid::from_bytes([node; 16]),
-                author,
-            },
-        )))
-        .unwrap()
-    };
-    let branch_claims = |byte: u8| {
-        BTreeMap::from([(
-            jazz::query::provider_claim_key("branch"),
-            Value::Uuid(uuid::Uuid::from_bytes([byte; 16])),
-        )])
-    };
-    let core = open_with(0xc0, AuthorSubject::SYSTEM);
-    block_on(core.set_authority()).unwrap();
-    block_on(core.insert(
-        "docs",
-        BTreeMap::from([
-            ("body".to_owned(), Value::Bytes(seal("seed"))),
-            ("title".to_owned(), Value::String("t".to_owned())),
-            ("team".to_owned(), Value::String("red".to_owned())),
-        ]),
-        InsertOptions {
-            row_id: Some(doc()),
-            target: ExactWriteTarget::Branch(main.clone()),
-            ..Default::default()
-        },
-    ))
-    .unwrap();
-    let all = current_wire_features();
-    let subscribe = |db: &Db, view: ReadOpts| {
-        let query = db
-            .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
-            .unwrap();
-        let sub = block_on(db.subscribe(
-            &query,
-            ReadOpts {
-                tier: ReadTier::Remote,
-                ..view
-            },
-        ))
-        .unwrap();
-        std::mem::forget(sub);
-    };
-    // A peer of `claim`'s branch; it holds the doc in a live read through
-    // `view` from the start, or (`None`) once `subscribe` is called.
-    let join = |node: u8, claim: u8, view: Option<ReadOpts>| {
-        let db = open_with(node, author(node));
-        block_on(db.set_identity_claims(author(node), branch_claims(claim)));
-        let up = Rc::new(RefCell::new(VecDeque::new()));
-        let down = Rc::new(RefCell::new(VecDeque::new()));
-        let received: Log = Rc::default();
-        std::mem::forget(block_on(db.connect_upstream(Box::new(Pipe {
-            out: up.clone(),
-            inbound: down.clone(),
-            log: Rc::default(),
-            features: all,
-        }))));
-        core.accept_subscriber_with_claims(
-            Box::new(Pipe {
-                out: down,
-                inbound: up,
-                log: Rc::clone(&received),
-                features: all,
-            }),
-            author(node),
-            Some(branch_claims(claim)),
-        )
-        .unwrap();
-        block_on(core.set_identity_claims(author(node), branch_claims(claim)));
-        if let Some(view) = view {
-            subscribe(&db, view);
-        }
-        (db, received)
-    };
+    use jazz::db::{WriteTarget, branch_key_for_test};
+    use jazz::protocol::BranchViewBase;
+    let (main, draft) = (branch_of(0x10), branch_of(0x20));
+    let core = branched_core();
+    let subscribe = subscribe_doc_through;
+    let join =
+        |node: u8, claim: u8, view: Option<ReadOpts>| join_branched(&core, node, claim, view);
     let on_main = ReadOpts::default().branch_view(main.clone(), None);
     let draft_view = || {
         ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone())))
@@ -2031,101 +2167,21 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
         Some(ReadOpts::default().branch_view(draft.clone(), None)),
     );
     let peers = [&alice, &bob, &reader, &outsider, &late, &later, &exact];
-    let pump = |only: &[&Db]| {
-        for _ in 0..12 {
-            for db in only {
-                block_on(db.tick()).unwrap();
-            }
-            block_on(core.tick()).unwrap();
-        }
-        for db in only {
-            block_on(db.tick()).unwrap();
-        }
-    };
+    let pump = |only: &[&Db]| pump_branched(&core, only);
     pump(&peers);
-    let write = |db: &Db, target: WriteTarget, column: &str, value: Value| {
-        block_on(db.update(
-            "docs",
-            doc(),
-            BTreeMap::from([(column.to_owned(), value)]),
-            UpdateOptions {
-                target,
-                ..Default::default()
-            },
-        ))
-        .unwrap();
-    };
-    let on_main_target = || WriteTarget::BranchView {
-        head: main.clone(),
-        base: None,
-    };
+    let write = update_doc;
     let on_draft_target = || WriteTarget::BranchView {
         head: draft.clone(),
         base: Some(BranchViewBase::Current(main.clone())),
     };
-    // Concurrent bodies on main: bob's is marked. Its seq.
-    let concurrent = |a: &str, b: &str| -> u64 {
-        write(&alice, on_main_target(), "body", Value::Bytes(seal(a)));
-        write(&bob, on_main_target(), "body", Value::Bytes(seal(b)));
-        pump(&[&alice]);
-        pump(&[&bob]);
-        pump(&peers);
-        merge_rows(&core, ReadTier::LocalOnly)
-            .into_iter()
-            .filter(|(role, _)| role == "mark")
-            .map(|(_, at)| at)
-            .max()
-            .expect("bob's write is marked")
-    };
-    // A resolution of the mark at `at` by a session that may update main.
+    let concurrent =
+        |a: &str, b: &str| -> u64 { concurrent_on_main(&core, (&alice, &bob), &peers, (a, b)) };
     let resolve_main = |at: u64| {
-        let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
-        let mark = block_on(core.all(&query, ReadOpts::default()))
-            .unwrap()
-            .into_iter()
-            .find(|row| {
-                row.cell("role") == Some(Value::String("mark".to_owned()))
-                    && row.cell("at") == Some(Value::I64(at as i64))
-            })
-            .unwrap();
-        let mut cells: BTreeMap<String, Value> =
-            ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
-                .into_iter()
-                .map(|name| (name.to_owned(), mark.cell(name).unwrap()))
-                .collect();
-        cells.insert("role".to_owned(), Value::String("resolution".to_owned()));
-        cells.insert(
-            "kind".to_owned(),
-            Value::Nullable(Some(Box::new(Value::String("unreadable".to_owned())))),
-        );
-        let resolver = author(0x5e);
-        block_on(core.set_identity_claims(resolver, branch_claims(0x10)));
-        block_on(core.insert(
-            MERGE_RESOLUTIONS,
-            cells,
-            InsertOptions {
-                identity: jazz::db::WriteIdentity::Session(resolver),
-                ..Default::default()
-            },
-        ))
-        .unwrap();
+        resolve_on_main(&core, at);
         pump(&peers);
     };
-    // The ids of the authority's merge rows of the mark at `at` on main.
     let main_key = branch_key_for_test(&main);
-    let merge_ids = |role: &str, at: u64| -> Vec<[u8; 16]> {
-        let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
-        block_on(core.all(&query, ReadOpts::default()))
-            .unwrap()
-            .into_iter()
-            .filter(|row| {
-                row.cell("role") == Some(Value::String(role.to_owned()))
-                    && row.cell("at") == Some(Value::I64(at as i64))
-                    && row.cell("branch") == Some(Value::Bytes(main_key.clone()))
-            })
-            .map(|row| *row.row_uuid().0.as_bytes())
-            .collect()
-    };
+    let merge_ids = |role: &str, at: u64| main_merge_ids(&core, role, at);
     let merges_stored = stored_table(&core, MERGE_RESOLUTIONS);
     let (docs, _) = stored_docs(&core);
     let got = |log: &Log, id: [u8; 16]| shipped(log, &merges_stored).iter().any(|(i, _)| *i == id);
@@ -2275,4 +2331,88 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
             "M2's mark and resolution are evicted with the head the reader held"
         );
     }
+}
+
+/// E2EE R19 through the head, over a frozen base (SPEC 11, §5.7 "Inherited
+/// cells"): a reader who reads the doc through the draft view over main as
+/// of a capture, and may no longer read it on main, reads main's mark at
+/// the cut and its later resolution; never a mark main gets after the cut,
+/// nor its resolution (ciphertext of what main says after the cut, which
+/// the reader may not read on main).
+///
+/// A replica must have synced past a cut to read at it, so the reader is
+/// in main's team until the capture: then the doc moves to another team.
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► M1        capture
+///   alice ── the doc to team blue: the reader may not read it on main
+///   reader (draft over main as of the capture) ── main's image with M1
+///   alice, bob ── concurrent bodies after the cut ──► M2, resolved ── never to it
+///   M1 resolved ──────────────────────────────────────────────────── to it
+/// ```
+#[test]
+fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
+    use jazz::protocol::BranchViewBase;
+    let core = branched_core();
+    let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
+    let (alice, _) = join_branched(&core, 0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join_branched(&core, 0x52, 0x10, Some(on_main.clone()));
+    let mut claims = branch_claims(0x20);
+    claims.insert(
+        jazz::query::provider_claim_key("team"),
+        Value::String("red".to_owned()),
+    );
+    let (frozen, received) = join_with_claims(&core, 0x53, claims, Some(on_main));
+    let peers = [&alice, &bob, &frozen];
+    pump_branched(&core, &peers);
+    let m1 = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
+    let snapshot = block_on(core.capture_snapshot()).unwrap();
+    pump_branched(&core, &peers);
+    update_doc(
+        &alice,
+        jazz::db::WriteTarget::BranchView {
+            head: branch_of(0x10),
+            base: None,
+        },
+        "team",
+        Value::String("blue".to_owned()),
+    );
+    pump_branched(&core, &peers);
+    // The draft over main as of the capture.
+    let frozen_view = ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default().branch_view(
+            branch_of(0x20),
+            Some(BranchViewBase::Snapshot {
+                branch: branch_of(0x10),
+                snapshot,
+            }),
+        )
+    };
+    let query = frozen
+        .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+        .unwrap();
+    let _frozen_read = block_on(frozen.subscribe(&query, frozen_view)).unwrap();
+    pump_branched(&core, &peers);
+    let merges = stored_table(&core, MERGE_RESOLUTIONS);
+    let got = |id: [u8; 16]| shipped(&received, &merges).iter().any(|(i, _)| *i == id);
+    assert!(
+        main_merge_ids(&core, "mark", m1).into_iter().all(got),
+        "the reader holds M1, main's mark as of the cut"
+    );
+    // Main merges again after the cut, and M2 is resolved.
+    let m2 = concurrent_on_main(&core, (&alice, &bob), &peers, ("again alice", "again bob"));
+    resolve_on_main(&core, m2);
+    pump_branched(&core, &peers);
+    for role in ["mark", "resolution"] {
+        for id in main_merge_ids(&core, role, m2) {
+            assert!(!got(id), "M2's {role} never reaches the frozen reader");
+        }
+    }
+    // M1's resolution lands later: the frozen reader reads it.
+    resolve_on_main(&core, m1);
+    pump_branched(&core, &peers);
+    let r1 = main_merge_ids(&core, "resolution", m1);
+    assert_eq!(r1.len(), 1);
+    assert!(got(r1[0]), "M1's resolution reaches the frozen reader");
 }

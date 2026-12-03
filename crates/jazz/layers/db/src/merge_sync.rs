@@ -82,6 +82,9 @@ pub(crate) struct ViewBase {
     pub(crate) base: Vec<u8>,
     /// The root rows the view's result holds.
     pub(crate) rows: ViewRows,
+    /// A frozen base's cut: the view shows the base row as of it, so its
+    /// cell's origin is judged there, never at the base's current version.
+    pub(crate) cut: Option<Cut>,
 }
 
 /// The rows a view's result holds: a live read's, looked up in its group
@@ -1060,10 +1063,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 return Ok(true);
             }
         }
+        // The base row as a view shows it: as of a frozen base's cut, else
+        // its current version; its cell's origin there.
+        let inherits_at = async |view: &ViewBase| -> Result<bool, Error> {
+            let Some(cut) = &view.cut else {
+                return inherits(&key).await;
+            };
+            let Some((version, _)) = self.version_at(&table, row, &key, cut).await? else {
+                return Ok(false);
+            };
+            Ok(version.accepted()
+                && matches!(
+                    self.shipped_origin((&table, row, &key), &column, version.seq).await?,
+                    Some(CellOrigin::Pending(from, mark) | CellOrigin::Resolved(from, mark))
+                        if from == key && mark == at
+                ))
+        };
         for view in views.iter().filter(|view| view.table == table) {
             // The base row itself, seen through the view: its own origin.
             if view.base == key
-                && inherits(&key).await?
+                && inherits_at(view).await?
                 && self
                     .seen_through_view((&table, row, &key), std::slice::from_ref(view))
                     .await?

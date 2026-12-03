@@ -17794,6 +17794,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             head: mask.head.clone(),
                             base: mask.base.clone(),
                             rows: ViewRows::Answer(rows.clone()),
+                            cut: mask.base_read.cut.clone(),
                         })
                         .collect();
                     let (extras, unknown) = inner
@@ -19444,6 +19445,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         head: mask.head.clone(),
                         base: mask.base.clone(),
                         rows: ViewRows::Live(weak.clone()),
+                        cut: mask.base_read.cut.clone(),
                     })
                     .collect::<Vec<_>>()
             })
