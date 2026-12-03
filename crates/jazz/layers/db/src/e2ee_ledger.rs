@@ -214,6 +214,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         ))
     }
 
+    /// Whether the accepted version at `seq` is one of this store's own
+    /// commits, as kept across restarts: an encrypting client resolves the
+    /// marks of its own writes at once (E2EE §5.7, "Resolving"). One
+    /// indexed lookup.
+    pub async fn own_commit_at(&self, seq: u64) -> Result<bool, Error> {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        let me = *inner.identity.node.as_bytes();
+        inner.settled_at(me, seq).await
+    }
+
     /// The fate of this store's own commit `tx` (a [`super::TxReceipt`] or
     /// a write handle's transaction), as kept across restarts.
     pub async fn transaction_fate(&self, tx: u64) -> Result<TransactionFate, Error> {

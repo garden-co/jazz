@@ -103,6 +103,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         let site = ReadSite {
             strict,
+            live: missing.is_some(),
             table,
             query: &prepared.query,
             shape: prepared.shape,

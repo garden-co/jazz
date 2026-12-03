@@ -24,7 +24,8 @@
 use super::*;
 use crate::db::text_marks::{CellOrigin, sealed_text};
 use crate::e2ee::{
-    MergeCell, MergeCells, MergeDerivation, MergeInput, MergeInputs, MergeMark, MergeResolution,
+    MergeCell, MergeCells, MergeDerivation, MergeInput, MergeInputs, MergeMark, MergeMarkRow,
+    MergeResolution,
 };
 
 /// How many marks one cell's derivation gathers at most before the store
@@ -69,6 +70,7 @@ enum Ref {
 struct Loaded {
     resolution: Option<MergeResolution>,
     inputs: Option<([Ref; 3], Vec<Vec<u8>>)>,
+    row: Option<MergeMarkRow>,
 }
 
 /// The image a row read stands for, as far as its encrypted text cell goes.
@@ -633,6 +635,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         sent: input(&refs[2]),
                         chain: chain.clone(),
                     }),
+                    row: found.row.clone(),
                 }
             })
             .collect();
@@ -677,6 +680,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => {}
             }
         }
+        // What a resolution of it repeats: only a pending mark needs it.
+        let mark_row = match mark {
+            Some(image) if resolution.is_none() => self.mark_row(&merges, image).await?,
+            _ => None,
+        };
         let fetch = (
             stored.to_owned(),
             *row.0.as_bytes(),
@@ -692,6 +700,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(Found::Held(Loaded {
                 resolution,
                 inputs: None,
+                row: mark_row,
             }));
         }
         let Some(mark) = mark else {
@@ -701,6 +710,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 return Ok(Found::Held(Loaded {
                     resolution,
                     inputs: None,
+                    row: None,
                 }));
             }
             fetches.marks.insert(fetch);
@@ -717,11 +727,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 Found::Held(Loaded {
                     resolution,
                     inputs: Some(inputs),
+                    row: mark_row,
                 })
             }
             (Found::Missing, Some(resolution)) => Found::Held(Loaded {
                 resolution: Some(resolution),
                 inputs: None,
+                row: mark_row,
             }),
             (Found::Missing, None) => {
                 fetches.marks.extend(own.marks);
@@ -729,6 +741,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 fetches.marks.insert(fetch);
                 Found::Missing
             }
+        })
+    }
+
+    /// What a resolution of the mark row `mark` names from it: the target's
+    /// identities and the inputs digest. `None` for a row without them
+    /// (never one Core wrote).
+    async fn mark_row(&self, merges: &Table, mark: &Image) -> Result<Option<MergeMarkRow>, Error> {
+        let uuid = |value: Option<Value>| match value {
+            Some(Value::Uuid(id)) => Some(id),
+            _ => None,
+        };
+        let table_id = uuid(self.merge_value(merges, mark, "tableId").await?);
+        let column_id = uuid(self.merge_value(merges, mark, "columnId").await?);
+        let inputs = self.merge_bytes(merges, mark, "inputs").await?;
+        Ok(match (table_id, column_id, inputs) {
+            (Some(table_id), Some(column_id), Some(inputs)) => Some(MergeMarkRow {
+                table_id,
+                column_id,
+                inputs,
+            }),
+            _ => None,
         })
     }
 

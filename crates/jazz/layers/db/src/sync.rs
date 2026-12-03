@@ -2156,6 +2156,36 @@ fn writer(ops: &[StagedOp]) -> Option<AuthorSubject> {
     }
 }
 
+/// Whether a commit of these ops is an encrypting client's resolution
+/// (E2EE §5.7, "Resolving"): its only op inserts a `resolution` row of
+/// `__e2ee_merge_resolutions`. The client runtime makes it and reads its
+/// fate itself; it is never the app's write, so the app's waits
+/// ([`Db::wait_for_sync`], [`Db::wait_for_pending_writes`]) neither wait
+/// for it nor report its refusal. Told from the ops alone, as stored, so
+/// it holds after a restart too. Names may be logical or stored
+/// (`name~hash`). An app that inserts such a row itself, by hand (the
+/// generated API offers no way to), gets the same treatment: R20 decides it
+/// alike, and its fate is not reported to the app's waits.
+fn resolution_commit(ops: &[StagedOp]) -> bool {
+    fn logical(name: &str) -> &str {
+        name.split('~').next().unwrap_or(name)
+    }
+    let [StagedOp::Insert(table, cells, _)] = ops else {
+        return false;
+    };
+    logical(table) == jazz_model::schema::MERGE_RESOLUTIONS_TABLE
+        && cells.iter().any(|(name, value)| {
+            logical(name) == "role"
+                && match value {
+                    Value::String(role) => role == "resolution",
+                    Value::Nullable(Some(inner)) => {
+                        matches!(&**inner, Value::String(role) if role == "resolution")
+                    }
+                    _ => false,
+                }
+        })
+}
+
 impl Pending {
     /// Where it orders among unsettled versions.
     fn order(&self) -> Order {
@@ -9124,6 +9154,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
+    /// Whether `node`'s commit accepted at `seq` exists (by
+    /// `_jazz_transactions_by_t`).
+    #[cfg(feature = "e2ee-client")]
+    pub(crate) async fn settled_at(&self, node: [u8; 16], seq: u64) -> Result<bool, Error> {
+        let found = self
+            .conn
+            .cached_row(
+                "SELECT count(*) FROM _jazz_transactions AS t JOIN _jazz_nodes AS n ON n.n = t.n \
+             WHERE t.t = ?2 AND n.node = ?1",
+                crate::storage::params![node.to_vec(), Pos::at(seq).t()],
+                |r| r.get::<_, i64>(0),
+            )
+            .await
+            .map_err(storage)?;
+        Ok(found > 0)
+    }
+
     /// Where each of `own` (this replica's commits unsettled at a
     /// serializable snapshot) has since landed.
     pub(crate) async fn own_landings(&self, own: &[u64]) -> Result<HashMap<u64, Pos>, Error> {
@@ -10764,7 +10811,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // A relayed commit is a session's, not this store's: its refusal is
         // that session's to report.
-        let unreported = relayed.is_none().then(|| writer(&ops));
+        // Nor is a resolution the app's (`resolution_commit`).
+        let unreported = (relayed.is_none() && !resolution_commit(&ops)).then(|| writer(&ops));
         // A session's commit goes up under its own id, at its own clock;
         // this store's at the stamp its writes took.
         let (bases, id, clock) = match relayed {
@@ -11512,7 +11560,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             let inner = self.inner.without_overlay();
             let client = inner.client().expect("client");
-            client.pending.borrow().iter().map(|p| p.tx).collect()
+            client
+                .pending
+                .borrow()
+                .iter()
+                .filter(|p| !resolution_commit(&p.ops))
+                .map(|p| p.tx)
+                .collect()
         };
         for tx in pending {
             self.wait_for_transaction(tx, tier).await?;
@@ -11546,7 +11600,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .borrow()
                 .iter()
-                .filter(|p| self::writer(&p.ops) == writer)
+                .filter(|p| !resolution_commit(&p.ops) && self::writer(&p.ops) == writer)
                 .map(|p| p.tx)
                 .collect()
         };
@@ -11692,6 +11746,27 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .borrow()
             .as_ref()
             .map_or(0, |queue| queue.borrow().len())
+    }
+
+    /// This store's commits pending upload that write `table`'s row `row`,
+    /// through any branch, oldest first: `Db::transaction_fate` answers
+    /// where each lands. An encrypting client's resolver learns from them
+    /// the seq of its own write of a row (E2EE §5.7, "Resolving").
+    pub fn pending_upload_txs(&self, table: &str, row: RowUuid) -> Result<Vec<u64>, Error> {
+        let schema = self.operation_schema();
+        let stored = schema.stored_table(table)?;
+        // Any branch: `on_id` keys by table and id alone.
+        let key: RowKey = (stored.to_owned(), row, Vec::new());
+        let mut txs: Vec<u64> = self
+            .inner
+            .pending
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |queue| {
+                queue.borrow().on_id(&key).copied().collect()
+            });
+        txs.sort_unstable();
+        Ok(txs)
     }
 
     /// The rows of `table` written by a local commit that awaits the
@@ -12638,21 +12713,31 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.visibility_moved = true;
                             }
                         }
-                        let (serializable, settling_writer, result, relayed) = {
+                        let (serializable, settling_writer, result, relayed, resolution) = {
                             let client = &mut *inner.client_mut().expect("client");
                             // From the pending commit, not what was sent: a
                             // commit refused before sending was never sent.
-                            let (serializable, settling_writer) = {
+                            let (serializable, settling_writer, resolution) = {
                                 let queue = client.pending.borrow();
                                 let settling = queue.get(tx);
                                 let serializable = settling.is_some_and(|p| p.serializable);
-                                let settling_writer = settling.map(|p| writer(&p.ops));
+                                // The client runtime's resolution: its fate
+                                // is the runtime's alone (`resolution_commit`).
+                                let resolution =
+                                    settling.is_some_and(|p| resolution_commit(&p.ops));
+                                // A resolution's refusal is the runtime's,
+                                // never reported to the app: `None` here.
+                                let settling_writer = match settling {
+                                    Some(p) if resolution_commit(&p.ops) => None,
+                                    Some(p) => Some(writer(&p.ops)),
+                                    None => Some(None),
+                                };
                                 if let (Some(changed), Some(settling)) =
                                     (changed.as_mut(), settling)
                                 {
                                     changed.extend(settling.rows.iter().cloned());
                                 }
-                                (serializable, settling_writer)
+                                (serializable, settling_writer, resolution)
                             };
                             client.stored.remove(&tx);
                             client.sent.settle(&id);
@@ -12661,7 +12746,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             // report, not this store's. One whose session is gone
                             // is reported as the commit the session made.
                             let relayed = client.pending.borrow().relayed_fates.contains_key(&tx);
-                            (serializable, settling_writer, result, relayed)
+                            (serializable, settling_writer, result, relayed, resolution)
                         };
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
@@ -12669,8 +12754,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             // payload, for a host that reports refusals,
                             // until the host has (INV-TX-9). A relay keeps
                             // none of its sessions'.
+                            // A resolution's refusal is none of the app's:
+                            // not kept for the host, not counted in the
+                            // upload status, not handed to the host's
+                            // rejection listener (E2EE §5.7, "Resolving").
                             if inner.upstream_rejections.borrow().is_some()
                                 && !relayed
+                                && !resolution
                                 && origins.is_empty()
                             {
                                 inner.retain_rejected(tx, error, serializable).await?;
@@ -12680,7 +12770,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 inner.record_fate(node, session_tx, &refused).await?;
                                 inner.record_settled(node, session_tx, None).await?;
                             }
-                            if !relayed && origins.is_empty() {
+                            if !relayed && !resolution && origins.is_empty() {
                                 self.inner.refusals.borrow_mut().record(error);
                             }
                             let me = *inner.identity.node.as_bytes();
@@ -12693,7 +12783,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     error: error.clone(),
                                     serializable,
                                 };
-                                if origins.is_empty() {
+                                if origins.is_empty() && !resolution {
                                     rejections.push(rejection(me, tx));
                                 }
                                 rejections.extend(
@@ -12707,10 +12797,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.local_fates.insert(tx);
                             }
                             // A relayed commit is a session's, not this store's.
-                            if result.is_err() && !relayed {
-                                client
-                                    .unreported_rejections
-                                    .insert(tx, settling_writer.flatten());
+                            if result.is_err()
+                                && !relayed
+                                && let Some(writer) = settling_writer
+                            {
+                                client.unreported_rejections.insert(tx, writer);
                             }
                             client.pending.borrow_mut().remove(tx);
                             client.fates.insert(tx, result);
