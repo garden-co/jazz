@@ -8,6 +8,9 @@
 //!
 //! `RUNS=5 cargo bench -p jazz-core --bench open_lineage`
 //!
+//! It also times the open as a client makes it: lowering the app's
+//! migrations from the JSON bundle it ships, then opening.
+//!
 //! With `CLIENT_MIGRATIONS=<path>` it also writes the app as a JS client
 //! ships it, `{ schema, migrations }` (the newest version's schema and the
 //! `ClientMigrations` bundle), for timing the same open in the WASM
@@ -47,8 +50,11 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    let (schema, bundle) = client_bundle();
     if let Ok(path) = std::env::var("CLIENT_MIGRATIONS") {
-        write_client_migrations(&path);
+        let json = serde_json::json!({ "schema": schema, "migrations": bundle });
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        println!("wrote {path}");
     }
     let (schemas, lenses) = common::long_lineage::lineage();
     let columns: usize = schemas
@@ -70,15 +76,50 @@ fn main() {
             .collect();
         times.sort();
         println!(
-            "open, last {last:>2} migrations: median {:>8.1} ms (min {:.1}, max {:.1})",
+            "open, last {last:>2} migrations:               median {:>8.1} ms (min {:.1}, max {:.1})",
             times[runs / 2].as_secs_f64() * 1e3,
             times[0].as_secs_f64() * 1e3,
             times[runs - 1].as_secs_f64() * 1e3,
         );
     }
+    // As a client opens: the app's schemas and migrations lowered from the
+    // JSON it ships, then the open.
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    let mut times: Vec<Duration> = (0..runs)
+        .map(|_| {
+            let started = Instant::now();
+            let (shipped, lenses) =
+                jazz::tools::deployment::published::client_migrations(&bytes).expect("lowers");
+            let (target, earlier) = shipped.split_last().unwrap();
+            let config = DbConfig::new(
+                target.clone(),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([1; 16]),
+                    author: AuthorSubject::for_test_bytes([7; 16]),
+                },
+            )
+            .with_migrations(earlier.to_vec(), lenses);
+            let db = block_on(Db::open(config)).expect("opens");
+            let took = started.elapsed();
+            drop(db);
+            took
+        })
+        .collect();
+    times.sort();
+    println!(
+        "lower the client bundle and open, 60 migrations: median {:>8.1} ms (min {:.1}, max {:.1})",
+        times[runs / 2].as_secs_f64() * 1e3,
+        times[0].as_secs_f64() * 1e3,
+        times[runs - 1].as_secs_f64() * 1e3,
+    );
 }
 
-fn write_client_migrations(path: &str) {
+/// The app as a JS client ships it: the newest version's schema (its
+/// table map) and the `ClientMigrations` bundle.
+fn client_bundle() -> (
+    serde_json::Value,
+    jazz::tools::deployment::published::ClientMigrations,
+) {
     use common::long_lineage::{Change, history};
     use jazz::tools::deployment::published::{
         ClientMigrations, PublishLensOp, PublishMigrationRequest, PublishTableLens, PublishedSchema,
@@ -122,19 +163,6 @@ fn write_client_migrations(path: &str) {
             .collect(),
     };
     // A JS client's schema is the source's table map.
-    let json = serde_json::json!({
-        "schema": serde_json::to_value(sources.last().unwrap()).unwrap()["tables"],
-        "migrations": bundle,
-    });
-    std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
-    // The bundle lowers as a client's runtime lowers it.
-    let (schemas, lenses) = jazz::tools::deployment::published::client_migrations(
-        &serde_json::to_vec(&bundle).unwrap(),
-    )
-    .expect("the bundle lowers");
-    println!(
-        "wrote {path}: {} versions, {} migrations",
-        schemas.len(),
-        lenses.len()
-    );
+    let schema = serde_json::to_value(sources.last().unwrap()).unwrap()["tables"].clone();
+    (schema, bundle)
 }

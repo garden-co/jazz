@@ -736,24 +736,32 @@ fn validate_converted_schema(tables: &[CoreTableSchema]) -> Result<(), SchemaCon
             }
         }
     }
+    // Validating a policy against the schema hashes it for its version:
+    // hash it once, not once per policy (a schema of many tables has
+    // hundreds, and every shipped version is compiled on each open).
+    let version = schema.version_id();
     for table in tables {
         if let Some(policy) = &table.read_policy {
-            policy.validate_runtime(&schema).map_err(|error| {
-                refused_policy(
-                    format!("$.{}.policies.select.using", table.name),
-                    format!("read policy is invalid: {error}"),
-                    &error,
-                )
-            })?;
+            policy
+                .validate_with_schema_version(&schema, version)
+                .map_err(|error| {
+                    refused_policy(
+                        format!("$.{}.policies.select.using", table.name),
+                        format!("read policy is invalid: {error}"),
+                        &error,
+                    )
+                })?;
         }
         for (label, policy) in table.write_policies.iter() {
-            policy.validate_runtime(&schema).map_err(|error| {
-                refused_policy(
-                    format!("$.{}.policies.{label}", table.name),
-                    format!("write policy is invalid: {error}"),
-                    &error,
-                )
-            })?;
+            policy
+                .validate_with_schema_version(&schema, version)
+                .map_err(|error| {
+                    refused_policy(
+                        format!("$.{}.policies.{label}", table.name),
+                        format!("write policy is invalid: {error}"),
+                        &error,
+                    )
+                })?;
         }
     }
     Ok(())
