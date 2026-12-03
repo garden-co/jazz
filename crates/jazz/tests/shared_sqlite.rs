@@ -6,6 +6,7 @@ use jazz::{
     query::Query,
     records::Value,
     schema::JazzSchema,
+    storage::SqlConnection,
     tools::{ColumnType, SchemaBuilder, TableSchemaBuilder},
 };
 use jazz_types::legacy_test_future::ResultFutureExt;
@@ -34,7 +35,7 @@ fn config(schema: JazzSchema) -> DbConfig {
 fn open(path: &Path, schema: JazzSchema) -> Db {
     block_on(Db::open_at(config(schema), path, FileOptions::default())).unwrap()
 }
-fn insert(db: &Db, table: &str, body: &str) {
+fn insert(db: &Db<impl SqlConnection + Send>, table: &str, body: &str) {
     block_on(db.insert(
         table,
         BTreeMap::from([("body".into(), Value::String(body.into()))]),
@@ -42,7 +43,7 @@ fn insert(db: &Db, table: &str, body: &str) {
     ))
     .unwrap();
 }
-fn bodies(db: &Db, table: &str) -> Vec<String> {
+fn bodies(db: &Db<impl SqlConnection + Send>, table: &str) -> Vec<String> {
     let query = db.prepare_query(&Query::from(table)).unwrap();
     block_on(db.all(&query, ReadOpts::default()))
         .unwrap()
@@ -257,13 +258,12 @@ fn a_missing_catalogued_table_is_not_recreated() {
 /// Raw SQL models Bob's data, which is deliberately outside Jazz's row API.
 #[test]
 fn managed_storage_preserves_unrelated_tables() {
-    use jazz::host::HostTables;
     let storage = jazz::storage::Storage::managed_emulation_in_memory().unwrap();
     storage.execute_batch("CREATE TABLE foreign_data (v TEXT); INSERT INTO foreign_data VALUES ('bob'); CREATE TABLE _cf_metadata (v TEXT); INSERT INTO _cf_metadata VALUES ('host')").unwrap();
     let db = block_on(Db::open_storage(config(schema(&["notes"])), storage)).unwrap();
     insert(&db, "notes", "alice");
     assert_eq!(bodies(&db, "notes"), ["alice"]);
-    db.host_sql(&mut async |storage: &jazz::storage::Storage| {
+    db.host_write::<()>("host_write", async |storage| {
         assert_eq!(
             storage
                 .query_row("SELECT v FROM foreign_data", [], |r| r.get::<_, String>(0))
@@ -549,74 +549,75 @@ fn foreign_index_names_refuse_initial_and_later_schemas() {
 #[test]
 fn rejected_initialization_leaves_no_jazz_objects() {
     use jazz::storage::{Storage, managed_emulation::EmulatedObjectSql};
-    for managed in [false, true] {
-        for trigger in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("atomic.sqlite");
-            let backend = EmulatedObjectSql::open_in_memory().unwrap();
-            let observer = if managed {
-                Storage::from_backend(backend.clone())
-            } else {
-                Storage::open(&path).unwrap()
-            };
-            let connect = || {
-                if managed {
-                    Storage::from_backend(backend.clone())
-                } else {
-                    Storage::open(&path).unwrap()
-                }
-            };
-            observer.execute_batch(if trigger {
+    fn check<C: SqlConnection + Send>(
+        trigger: bool,
+        connect: impl Fn() -> Storage<C>,
+        open_notes: impl FnOnce() -> Result<Db<C>, jazz::db::Error>,
+    ) {
+        let observer = connect();
+        observer.execute_batch(if trigger {
                 "CREATE TABLE other (value TEXT); INSERT INTO other VALUES ('bob'); CREATE TRIGGER notes__lv_ins AFTER INSERT ON other BEGIN SELECT 1; END;"
             } else {
                 "CREATE TABLE notes (value TEXT); INSERT INTO notes VALUES ('bob');"
             }).unwrap();
-            let objects = || {
-                observer
-                    .prepare(
-                        "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
-                    )
-                    .unwrap()
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, Option<String>>(3)?,
-                        ))
-                    })
-                    .unwrap()
-                    .collect::<Vec<_>>()
-                    .unwrap()
-            };
-            let before = objects();
-            let result = if managed {
-                block_on(Db::open_storage(config(schema(&["notes"])), connect()))
-            } else {
+        let objects = || {
+            observer
+                .prepare(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+                    false,
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Vec<_>>()
+                .unwrap()
+        };
+        let before = objects();
+        let result = open_notes();
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(objects(), before);
+        let table = if trigger { "other" } else { "notes" };
+        assert_eq!(
+            observer
+                .query_row(&format!("SELECT value FROM {table}"), [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "bob"
+        );
+        let db = block_on(Db::open_storage(config(schema(&["messages"])), connect())).unwrap();
+        insert(&db, "messages", "alice");
+        drop(db);
+        let reopened =
+            block_on(Db::open_storage(config(schema(&["messages"])), connect())).unwrap();
+        assert_eq!(bodies(&reopened, "messages"), ["alice"]);
+    }
+    for trigger in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic.sqlite");
+        check(
+            trigger,
+            || Storage::open(&path).unwrap(),
+            || {
                 block_on(Db::open_at(
                     config(schema(&["notes"])),
                     &path,
                     FileOptions::default(),
                 ))
-            };
-            assert!(result.is_err());
-            drop(result);
-            assert_eq!(objects(), before);
-            let table = if trigger { "other" } else { "notes" };
-            assert_eq!(
-                observer
-                    .query_row(&format!("SELECT value FROM {table}"), [], |row| row
-                        .get::<_, String>(0))
-                    .unwrap(),
-                "bob"
-            );
-            let db = block_on(Db::open_storage(config(schema(&["messages"])), connect())).unwrap();
-            insert(&db, "messages", "alice");
-            drop(db);
-            let reopened =
-                block_on(Db::open_storage(config(schema(&["messages"])), connect())).unwrap();
-            assert_eq!(bodies(&reopened, "messages"), ["alice"]);
-        }
+            },
+        );
+        let backend = EmulatedObjectSql::open_in_memory().unwrap();
+        let connect = || Storage::emulated(backend.clone());
+        check(trigger, connect, || {
+            block_on(Db::open_storage(config(schema(&["notes"])), connect()))
+        });
     }
 }
 
@@ -627,22 +628,8 @@ fn rejected_initialization_leaves_no_jazz_objects() {
 fn host_store_stamps_only_with_a_committed_write() {
     use jazz::host::{HostTable, HostTables, StoreFile};
     use jazz::storage::{Storage, managed_emulation::EmulatedObjectSql};
-    for managed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("host.sqlite");
-        let backend = EmulatedObjectSql::open_in_memory().unwrap();
-        let observer = if managed {
-            Storage::from_backend(backend.clone())
-        } else {
-            Storage::open(&path).unwrap()
-        };
-        let connect = || {
-            if managed {
-                Storage::from_backend(backend.clone())
-            } else {
-                Storage::open(&path).unwrap()
-            }
-        };
+    fn check<C: SqlConnection + Send>(connect: impl Fn() -> Storage<C>) {
+        let observer = connect();
         let file = StoreFile::from_storage(connect()).unwrap();
         let count = || {
             observer
@@ -656,7 +643,7 @@ fn host_store_stamps_only_with_a_committed_write() {
         assert_eq!(count(), 0);
         assert!(file.catalogue().unwrap().schemas.is_empty());
         assert!(
-            file.host_sql(&mut async |conn: &jazz::storage::Storage| {
+            file.host_write::<()>("host_write", async |conn| {
                 conn.execute_batch("CREATE TABLE _jazz_host_failed (v TEXT)")
                     .await
                     .unwrap();
@@ -678,6 +665,11 @@ fn host_store_stamps_only_with_a_committed_write() {
         );
         assert_eq!(count(), 2, "only the committed stamp and host table remain");
     }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.sqlite");
+    check(|| Storage::open(&path).unwrap());
+    let backend = EmulatedObjectSql::open_in_memory().unwrap();
+    check(|| Storage::emulated(backend.clone()));
 }
 
 /// Alice's first deployment collides with Bob's table after initializing its

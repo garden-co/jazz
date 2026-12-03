@@ -523,8 +523,12 @@ pub(crate) struct KeyState {
     /// runs (protocol §3.2).
     pub(crate) creation_refused: BTreeSet<SpaceAddress>,
     /// Spaces the last pass found to need rotation (protocol §3.5): the
-    /// next encrypted write rotates them first.
-    pub(crate) rotation_pending: BTreeSet<SpaceAddress>,
+    /// next encrypted write rotates them first. Each with the number of its
+    /// mark (see [`KeyState::mark_pending`]), by which a rotation tells a
+    /// mark set while it ran from the one it serves.
+    pub(crate) rotation_pending: BTreeMap<SpaceAddress, u64>,
+    /// The number of the last needs-rotation mark set.
+    pub(crate) rotation_marks: u64,
     /// Spaces a pass of this runtime has evaluated the mark of since it
     /// opened and since this account's current epoch last changed. The mark
     /// lives only in memory: a removal another runtime made, on this device
@@ -567,10 +571,19 @@ impl KeyState {
             self.space_removals.insert(address.clone(), removals);
         }
         if marked {
-            self.rotation_pending.insert(address.clone());
+            self.mark_pending(address);
         } else {
             self.rotation_pending.remove(address);
         }
+    }
+
+    /// Marks `address` as needing rotation, under a mark of its own: a
+    /// rotation that began before it clears only the mark it began with,
+    /// as this one may be about the version that rotation made.
+    pub(crate) fn mark_pending(&mut self, address: &SpaceAddress) {
+        self.rotation_marks += 1;
+        self.rotation_pending
+            .insert(address.clone(), self.rotation_marks);
     }
 
     pub(crate) fn missing_key_code(&self, space: &SpaceAddress) -> UnreadableCode {
@@ -792,6 +805,8 @@ pub(crate) struct MemberWatch {
     pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
     /// The last [`PendingPass::queued`] given out.
     pub member_pass_seq: u64,
+    /// The last [`PendingRotation::sending`] claim given out.
+    pub rest_claims: u64,
     /// Spaces whose members a failed attempt left unserved, for the
     /// runtime's background pass, which retries each with a back-off and
     /// never gives up (protocol §3.4): the rest of a rotation of this
@@ -882,6 +897,20 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: how many of the next batches of a rotation's rest fail, after
+    /// their read.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_rotation_batches: u32,
+    /// Tests: how many of the next batches of a rotation's rest find, after
+    /// their read, that this device can no longer serve it.
+    #[cfg(any(test, feature = "testing"))]
+    pub leave_rotation_batches: u32,
+    /// Tests: batches of a rotation's rest wait after their transaction.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_rotation_batches: bool,
+    /// Tests: a batch of a rotation's rest is waiting.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_batch_held: bool,
     /// Tests: the full acquisitions and passes run, in order, each with
     /// its space.
     #[cfg(any(test, feature = "testing"))]
@@ -892,14 +921,26 @@ pub(crate) struct MemberWatch {
 /// The rest of a rotation this device made: the members it still delivers
 /// the new version to, each whether or not a delivery to it exists, since
 /// another member's delivery may not open (protocol §3.5).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PendingRotation {
+    /// The epoch of the version this rest delivers: which rotation it
+    /// belongs to, so that a batch of an older rotation, finishing after a
+    /// newer one replaced its rest, does not drain the newer one.
+    pub epoch_id: String,
+    /// The depth of that version in the space's chain (root = 0): a rest is
+    /// never replaced by an older rotation's, stored after a newer one's.
+    pub depth: usize,
     /// Members not yet delivered to, in the rotation's order.
     pub accounts: Vec<String>,
     /// Failed attempts in a row, offline attempts not counted.
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+    /// The claim of the finisher whose batch of this rest is in flight
+    /// (see [`MemberWatch::rest_claims`]): no other finisher sends a batch
+    /// of it meanwhile, since that batch's members are taken off the rest
+    /// only once it has committed.
+    pub sending: Option<u64>,
 }
 
 /// A space whose members this client changed, waiting for a pass over it

@@ -143,7 +143,7 @@ struct Fetches {
     rows: BTreeSet<(String, [u8; 16], Vec<u8>)>,
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Whether `prepared` reads a table with encrypted text columns.
     pub(crate) fn reads_sealed_text(&self, prepared: &PreparedQuery) -> bool {
         let owner = self.owner();
@@ -249,7 +249,7 @@ impl Store {
             current = quote(&table.stored),
             history = quote(&format!("{}__h", table.stored)),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let found: Vec<(Vec<u8>, Sql)> = statement
             .query_map(
                 crate::storage::params![row.id.0.as_bytes().to_vec(), row.seq.t()],
@@ -450,7 +450,7 @@ impl Store {
              EXISTS (SELECT 1 FROM _jazz_pending_cells AS c WHERE c.tx = o.tx AND c.n = o.n AND c.col = ?3) \
              OR EXISTS (SELECT 1 FROM _jazz_pending_deltas AS d WHERE d.tx = o.tx AND d.n = o.n AND d.col = ?3), \
              o.bases, o.target FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2 ORDER BY o.tx, o.n";
-        let Ok(mut statement) = self.conn.prepare_cached(sql) else {
+        let Ok(mut statement) = self.conn.prepare(sql, true) else {
             // A store without pending tables (an authority) has none.
             return Ok(Pending::None);
         };
@@ -962,7 +962,7 @@ impl Store {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether reads asked the upstream for merge inputs or annotated rows
     /// that no answer has arrived for yet (E2EE §4.6: a read that waits
     /// waits for them, within its own bound).
@@ -983,7 +983,7 @@ impl Db {
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// How many merge-input and row fetches this store sent that no answer
     /// has arrived for yet.
     pub fn merge_fetches_in_flight_for_test(&self) -> usize {
@@ -1006,7 +1006,7 @@ impl Db {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Give this replica back the merge annotations its runtime kept in
     /// private local state ([`crate::e2ee::E2eeHooks::merge_annotations_received`]),
     /// as after a restart: it then knows which of its cells are pending

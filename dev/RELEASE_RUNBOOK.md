@@ -254,6 +254,13 @@ fork jazz-wasm uses), which is published last, at its own version. Published cra
 upstream `sqlite-wasm-rs`: the root `[patch.crates-io]` only applies inside
 this workspace (and only to wasm builds).
 
+Before publish, `release-artifacts.yml` packages `jazz-rivet` and the Jazz crates it
+needs as crates.io will get them (`publish-crates.mjs --package <dir> jazz-rivet`) and
+installs it from those files with `cargo install --locked`, offline and outside the
+workspace (`dev/scripts/install-packaged-crate.mjs`). Its `release-rivet` artifact holds
+the `.crate` files, that `jazz-rivet-linux-x64` and `SHA256SUMS-rivet`, and the adopter
+gate's `rivet` check runs that binary with the RC's `rivet()` backend.
+
 `release-publish.yml` publishes the crates (its `crates` leg, in the `publish`
 environment, with the other legs). Before the approval its `crates-verify` job
 verifies every package (`cargo package`). After it, the leg checks that every

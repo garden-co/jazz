@@ -237,7 +237,7 @@ pub fn inputs_digest(
     out
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The encrypted text column (`table.column`, by stored names) the
     /// first of `ops` to author one writes, if any: such a commit needs a
     /// link that negotiated `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
@@ -967,7 +967,7 @@ pub fn branch_key_for_test(branch: &crate::protocol::BranchSelector) -> Vec<u8> 
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Every merge decision this authority made that said "merge", in the
     /// order it made them, plaintext and encrypted columns alike.
     pub fn merge_decisions_for_test(&self) -> Vec<DecisionRecord> {
