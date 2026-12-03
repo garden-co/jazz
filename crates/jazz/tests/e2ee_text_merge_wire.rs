@@ -1895,3 +1895,384 @@ fn a_relay_answers_an_effective_input_with_the_version_it_names() {
         assert_eq!(input(&tab), input(&net.core));
     }
 }
+
+/// E2EE R19 and §5.7 ("A reader of the head who may not read the base"):
+/// a reader who may read the doc through the draft view, but not on main,
+/// reads main's marks and resolutions of the cells the draft inherits
+/// through the head, never main's versions (the marks' inputs).
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► mark M1 on main
+///   reader (draft view over main, may not read main)
+///     uncopied doc: main's image through the view ── M1, then M1's resolution
+///   alice, bob ── concurrent bodies ──► mark M2 on main
+///   alice ── title through the draft view ──► draft copy (body inherits M2)
+///     draft copy ── M2 with the head image, M2's resolution when it lands
+///     FetchMergeInputs(main, M2) ── M2 and its resolution, no main version
+///   the reader loses the draft ── M2's rows evicted with the head
+///   outsider (no branch) ── nothing at all
+/// ```
+#[test]
+fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
+    use jazz::db::{ExactWriteTarget, WriteTarget, branch_key_for_test};
+    use jazz::protocol::{BranchSelector, BranchViewBase};
+    let branch = |byte: u8| {
+        BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
+    };
+    let (main, draft) = (branch(0x10), branch(0x20));
+    // Readable by whoever's claim names the row's branch, unless hidden.
+    let schema = || {
+        let mut source = schema_source(true, true);
+        source.get_mut(&TableName::new("docs")).unwrap().policies =
+            read_and_allow_all_writes(PolicyExpr::and(vec![
+                session_eq("branch_id", &["claims", "branch"]),
+                PolicyExpr::not(PolicyExpr::eq_literal(
+                    "title",
+                    jazz::tools::Value::Text("hidden".to_owned()),
+                )),
+            ]));
+        compile_schema(&source)
+    };
+    let open_with = |node: u8, author: AuthorSubject| {
+        block_on(Db::open(DbConfig::new(
+            schema(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )))
+        .unwrap()
+    };
+    let branch_claims = |byte: u8| {
+        BTreeMap::from([(
+            jazz::query::provider_claim_key("branch"),
+            Value::Uuid(uuid::Uuid::from_bytes([byte; 16])),
+        )])
+    };
+    let core = open_with(0xc0, AuthorSubject::SYSTEM);
+    block_on(core.set_authority()).unwrap();
+    block_on(core.insert(
+        "docs",
+        BTreeMap::from([
+            ("body".to_owned(), Value::Bytes(seal("seed"))),
+            ("title".to_owned(), Value::String("t".to_owned())),
+            ("team".to_owned(), Value::String("red".to_owned())),
+        ]),
+        InsertOptions {
+            row_id: Some(doc()),
+            target: ExactWriteTarget::Branch(main.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let all = current_wire_features();
+    let subscribe = |db: &Db, view: ReadOpts| {
+        let query = db
+            .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+            .unwrap();
+        let sub = block_on(db.subscribe(
+            &query,
+            ReadOpts {
+                tier: ReadTier::Remote,
+                ..view
+            },
+        ))
+        .unwrap();
+        std::mem::forget(sub);
+    };
+    // A peer of `claim`'s branch; it holds the doc in a live read through
+    // `view` from the start, or (`None`) once `subscribe` is called.
+    let join = |node: u8, claim: u8, view: Option<ReadOpts>| {
+        let db = open_with(node, author(node));
+        block_on(db.set_identity_claims(author(node), branch_claims(claim)));
+        let up = Rc::new(RefCell::new(VecDeque::new()));
+        let down = Rc::new(RefCell::new(VecDeque::new()));
+        let received: Log = Rc::default();
+        std::mem::forget(block_on(db.connect_upstream(Box::new(Pipe {
+            out: up.clone(),
+            inbound: down.clone(),
+            log: Rc::default(),
+            features: all,
+        }))));
+        core.accept_subscriber_with_claims(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+                log: Rc::clone(&received),
+                features: all,
+            }),
+            author(node),
+            Some(branch_claims(claim)),
+        )
+        .unwrap();
+        block_on(core.set_identity_claims(author(node), branch_claims(claim)));
+        if let Some(view) = view {
+            subscribe(&db, view);
+        }
+        (db, received)
+    };
+    let on_main = ReadOpts::default().branch_view(main.clone(), None);
+    let draft_view = || {
+        ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone())))
+    };
+    let (alice, _) = join(0x51, 0x10, Some(on_main.clone()));
+    let (bob, _) = join(0x52, 0x10, Some(on_main));
+    let (reader, received) = join(0x53, 0x20, Some(draft_view()));
+    let (outsider, outsider_received) = join(0x54, 0x30, Some(draft_view()));
+    // Draft readers that open their read later: after main's resolution
+    // (the doc not copied yet), and after the copy.
+    let (late, late_received) = join(0x55, 0x20, None);
+    let (later, later_received) = join(0x56, 0x20, None);
+    // A draft reader that reads the draft's own rows only (no base), from
+    // the start.
+    let (exact, exact_received) = join(
+        0x57,
+        0x20,
+        Some(ReadOpts::default().branch_view(draft.clone(), None)),
+    );
+    let peers = [&alice, &bob, &reader, &outsider, &late, &later, &exact];
+    let pump = |only: &[&Db]| {
+        for _ in 0..12 {
+            for db in only {
+                block_on(db.tick()).unwrap();
+            }
+            block_on(core.tick()).unwrap();
+        }
+        for db in only {
+            block_on(db.tick()).unwrap();
+        }
+    };
+    pump(&peers);
+    let write = |db: &Db, target: WriteTarget, column: &str, value: Value| {
+        block_on(db.update(
+            "docs",
+            doc(),
+            BTreeMap::from([(column.to_owned(), value)]),
+            UpdateOptions {
+                target,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let on_main_target = || WriteTarget::BranchView {
+        head: main.clone(),
+        base: None,
+    };
+    let on_draft_target = || WriteTarget::BranchView {
+        head: draft.clone(),
+        base: Some(BranchViewBase::Current(main.clone())),
+    };
+    // Concurrent bodies on main: bob's is marked. Its seq.
+    let concurrent = |a: &str, b: &str| -> u64 {
+        write(&alice, on_main_target(), "body", Value::Bytes(seal(a)));
+        write(&bob, on_main_target(), "body", Value::Bytes(seal(b)));
+        pump(&[&alice]);
+        pump(&[&bob]);
+        pump(&peers);
+        merge_rows(&core, ReadTier::LocalOnly)
+            .into_iter()
+            .filter(|(role, _)| role == "mark")
+            .map(|(_, at)| at)
+            .max()
+            .expect("bob's write is marked")
+    };
+    // A resolution of the mark at `at` by a session that may update main.
+    let resolve_main = |at: u64| {
+        let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
+        let mark = block_on(core.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("role") == Some(Value::String("mark".to_owned()))
+                    && row.cell("at") == Some(Value::I64(at as i64))
+            })
+            .unwrap();
+        let mut cells: BTreeMap<String, Value> =
+            ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
+                .into_iter()
+                .map(|name| (name.to_owned(), mark.cell(name).unwrap()))
+                .collect();
+        cells.insert("role".to_owned(), Value::String("resolution".to_owned()));
+        cells.insert(
+            "kind".to_owned(),
+            Value::Nullable(Some(Box::new(Value::String("unreadable".to_owned())))),
+        );
+        let resolver = author(0x5e);
+        block_on(core.set_identity_claims(resolver, branch_claims(0x10)));
+        block_on(core.insert(
+            MERGE_RESOLUTIONS,
+            cells,
+            InsertOptions {
+                identity: jazz::db::WriteIdentity::Session(resolver),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        pump(&peers);
+    };
+    // The ids of the authority's merge rows of the mark at `at` on main.
+    let main_key = branch_key_for_test(&main);
+    let merge_ids = |role: &str, at: u64| -> Vec<[u8; 16]> {
+        let query = core.prepare_query(&Query::from(MERGE_RESOLUTIONS)).unwrap();
+        block_on(core.all(&query, ReadOpts::default()))
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                row.cell("role") == Some(Value::String(role.to_owned()))
+                    && row.cell("at") == Some(Value::I64(at as i64))
+                    && row.cell("branch") == Some(Value::Bytes(main_key.clone()))
+            })
+            .map(|row| *row.row_uuid().0.as_bytes())
+            .collect()
+    };
+    let merges_stored = stored_table(&core, MERGE_RESOLUTIONS);
+    let (docs, _) = stored_docs(&core);
+    let got = |log: &Log, id: [u8; 16]| shipped(log, &merges_stored).iter().any(|(i, _)| *i == id);
+
+    // The doc is not in the draft yet: the reader reads main's image
+    // through the view, with its mark, and the resolution when it lands.
+    let m1 = concurrent("from alice", "from bob");
+    assert!(
+        merge_ids("mark", m1).iter().all(|id| got(&received, *id)),
+        "main's mark ships with main's image read through the view"
+    );
+    resolve_main(m1);
+    let r1 = merge_ids("resolution", m1);
+    assert_eq!(r1.len(), 1);
+    assert!(
+        got(&received, r1[0]),
+        "main's resolution reaches the reader holding main's image through the view"
+    );
+    // A draft reader opening its read now gets main's image through the
+    // view with M1 and its resolution.
+    subscribe(&late, draft_view());
+    pump(&peers);
+    assert!(
+        merge_ids("mark", m1)
+            .into_iter()
+            .chain(r1.clone())
+            .all(|id| got(&late_received, id)),
+        "M1 and its resolution ship with main's image read through the view"
+    );
+
+    // A second merge on main, then a copy into the draft that leaves the
+    // body unauthored: the draft copy's body inherits main's mark M2.
+    let m2 = concurrent("again alice", "again bob");
+    write(
+        &alice,
+        on_draft_target(),
+        "title",
+        Value::String("draft".to_owned()),
+    );
+    pump(&peers);
+    let draft_key = branch_key_for_test(&draft);
+    let draft_annotation = annotations(&received)
+        .into_iter()
+        .rev()
+        .find(|merge| merge.key == draft_key);
+    assert_eq!(
+        draft_annotation.map(|merge| merge.origin),
+        Some(CellOrigin::Pending(main_key.clone(), m2)),
+        "the reader holds the draft copy, whose body inherits main's M2"
+    );
+    assert!(
+        merge_ids("mark", m2).iter().all(|id| got(&received, *id)),
+        "M2 ships with the head image, read through the head"
+    );
+    // M2's resolution reaches the reader's live read of the head.
+    resolve_main(m2);
+    let r2 = merge_ids("resolution", m2);
+    assert!(
+        got(&exact_received, r2[0]),
+        "main's later resolution reaches a reader of the draft's own rows"
+    );
+    assert!(
+        got(&received, r2[0]),
+        "main's later resolution reaches the reader through the head copy it holds"
+    );
+
+    // A draft reader opening its read after the copy and the resolution
+    // never held main's image: M2 and its resolution ship with the head.
+    subscribe(&later, draft_view());
+    pump(&peers);
+    for log in [&later_received, &exact_received] {
+        assert!(
+            merge_ids("mark", m2)
+                .into_iter()
+                .chain(r2.clone())
+                .all(|id| got(log, id)),
+            "M2 and its resolution ship with the head copy"
+        );
+    }
+
+    // Asked for M2's inputs: the mark and its resolution, never main's
+    // versions (the base's history stays under main's read policy).
+    received.borrow_mut().clear();
+    assert!(
+        reader
+            .fetch_merge_inputs("docs", doc(), &main_key, "body", m2)
+            .unwrap()
+    );
+    pump(&peers);
+    assert!(got(&received, r2[0]), "the fetch answers M2's resolution");
+    let main_versions: Vec<SyncMessage> = received
+        .borrow()
+        .iter()
+        .filter(|message| {
+            matches!(message, SyncMessage::MergeRows { images, .. } | SyncMessage::Rows { images, .. }
+                if images.iter().any(|image| image.table == docs && image.key == main_key))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        main_versions.is_empty(),
+        "no version of main's row reaches the draft reader: {main_versions:?}"
+    );
+
+    // The outsider may read neither: nothing of either mark reaches it.
+    for at in [m1, m2] {
+        for role in ["mark", "resolution"] {
+            for id in merge_ids(role, at) {
+                assert!(!got(&outsider_received, id), "{role} at {at}");
+            }
+        }
+    }
+
+    // The draft copy is hidden (the reader's own write): M2's rows go
+    // with it.
+    received.borrow_mut().clear();
+    later_received.borrow_mut().clear();
+    exact_received.borrow_mut().clear();
+    write(
+        &reader,
+        on_draft_target(),
+        "title",
+        Value::String("hidden".to_owned()),
+    );
+    pump(&peers);
+    let evicted = |log: &Log, id: [u8; 16]| {
+        log.borrow().iter().any(|message| {
+            matches!(message, SyncMessage::AccessLost { table, id: lost, .. }
+                if *table == merges_stored && *lost == id)
+        })
+    };
+    assert!(
+        merge_ids("mark", m2)
+            .into_iter()
+            .chain(r2.clone())
+            .all(|id| evicted(&received, id)),
+        "M2's mark and resolution are evicted with the head"
+    );
+    // The later readers held only the head copy (the exact reader never
+    // held main's image, even through a view): M2's rows go with it.
+    for log in [&later_received, &exact_received] {
+        assert!(
+            merge_ids("mark", m2)
+                .into_iter()
+                .chain(r2.clone())
+                .all(|id| evicted(log, id)),
+            "M2's mark and resolution are evicted with the head the reader held"
+        );
+    }
+}

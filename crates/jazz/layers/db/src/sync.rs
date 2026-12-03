@@ -78,7 +78,7 @@ mod merge_read;
 #[path = "merge_sync.rs"]
 mod merge_sync;
 pub(crate) use merge_read::FetchKey as MergeFetchKey;
-use merge_sync::{MergeExtras, MergeFetch, with_fate_extras, with_merges};
+use merge_sync::{MergeExtras, MergeFetch, ViewBase, ViewRows, with_fate_extras, with_merges};
 
 #[path = "large_delta.rs"]
 mod large_delta;
@@ -15471,6 +15471,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             let merges_here = inner.merges_on_link(self.session_features(index));
             let merges_table = inner.merge_table().ok().map(|table| table.stored);
+            // Merge rows admitted through a head copy the session holds,
+            // not by R19 on their own key ([`Store::merge_row_through_head`]).
+            let mut through_head: HashSet<(String, RowUuid, Vec<u8>)> = HashSet::new();
+            let view_bases = if merges_here {
+                inner.session_view_bases(index)
+            } else {
+                Vec::new()
+            };
             for ((table, row, key), keys) in &written_keys {
                 // Merge rows travel only over a link that takes part in
                 // encrypted text merges.
@@ -15479,6 +15487,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         || !(keys.iter().any(|k| watch.contains(k))
                             && readable(inner, &policies, table, *row, key, policy).await?))
                 {
+                    // The base's mark or resolution of a cell a head copy
+                    // the session holds inherits ships with it, read
+                    // through the head (R19, SPEC 11): a resolution of it
+                    // that arrives later reaches a reader of the head who
+                    // may not read the base row.
+                    if merges_here
+                        && keys.iter().any(|k| watch.contains(k))
+                        && let Some(merge) = inner.current_image(table, *row, key).await?
+                        && inner
+                            .merge_row_through_head(&merge, &view_bases, (&policies, policy))
+                            .await?
+                    {
+                        through_head.insert((table.clone(), *row, key.clone()));
+                        touched.insert((table.clone(), *row, key.clone()));
+                        continue;
+                    }
                     // A merge row this reader may not read (R19) ships
                     // nothing, not even an eviction: it would tell of a
                     // merge on a row the reader no longer sees.
@@ -16089,7 +16113,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
                 let hidden = match inner.current_image(&table, row, &key).await? {
                     Some(image)
-                        if readable(inner, &policies, &table, row, &key, policy).await? =>
+                        if through_head.contains(&(table.clone(), row, key.clone()))
+                            || readable(inner, &policies, &table, row, &key, policy).await? =>
                     {
                         unreadable.remove(&(table.clone(), row, key.clone()));
                         images.push(image);
@@ -16298,7 +16323,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         images.push(image);
                     }
                 }
-                let (extras, unknown) = inner.merge_extras(&images, reader).await?;
+                let (extras, unknown) = inner.merge_extras(&images, reader, &view_bases).await?;
                 for i in unknown {
                     let image = &images[i];
                     let named = (image.table.clone(), image.id, image.key.clone());
@@ -16575,8 +16600,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     // The bases ship with their merge rows and annotations,
                     // as any image does (SPEC 8 §8.4).
                     if inner.merges_on_link(self.session_features(index)) && !bases.is_empty() {
-                        let (extras, unknown) =
-                            inner.merge_extras(&bases, (&*policies, policy)).await?;
+                        let (extras, unknown) = inner
+                            .merge_extras(&bases, (&*policies, policy), &[])
+                            .await?;
                         for i in unknown {
                             let base = &bases[i];
                             inner
@@ -16872,6 +16898,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 fetch.at,
                 (&policies, policy),
                 false,
+                &inner.session_view_bases(index),
                 &mut extras,
             )
             .await?;
@@ -17752,8 +17779,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // `Unknown` and asks for the row whole (SPEC 8 §8.4, §8.13).
                 let mut merges = Vec::new();
                 if inner.merges_on_link(self.session_features(index)) {
-                    let (extras, unknown) =
-                        inner.merge_extras(&images, (&*policies, policy)).await?;
+                    // The answer's rows are what the reader reads through
+                    // its view.
+                    let rows: std::rc::Rc<HashSet<RowUuid>> = std::rc::Rc::new(
+                        images
+                            .iter()
+                            .map(|image| RowUuid::from_bytes(image.id))
+                            .collect(),
+                    );
+                    let views: Vec<ViewBase> = masks
+                        .iter()
+                        .map(|mask| ViewBase {
+                            table: mask.table.clone(),
+                            head: mask.head.clone(),
+                            base: mask.base.clone(),
+                            rows: ViewRows::Answer(rows.clone()),
+                        })
+                        .collect();
+                    let (extras, unknown) = inner
+                        .merge_extras(&images, (&*policies, policy), &views)
+                        .await?;
                     // Shipped flagged `Unknown`: the replica treats the
                     // cells as pending inputs and asks again (SPEC 8 §8.13).
                     for i in unknown {
@@ -19378,6 +19423,32 @@ async fn readable<Driver: SqlConnection + Send>(
     inner
         .check_in(policies, table, row, key, author, Operation::Select)
         .await
+}
+
+impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// The branch views over a base session `index`'s live reads read
+    /// through ([`ViewBase`]).
+    pub(crate) fn session_view_bases(&self, index: usize) -> Vec<ViewBase> {
+        self.sessions.borrow()[index]
+            .subs
+            .values()
+            .filter_map(|(_, weak, ..)| Some((weak.clone(), weak.upgrade()?)))
+            .flat_map(|(weak, group)| {
+                let group = group.borrow();
+                group
+                    .masks()
+                    .iter()
+                    .filter(|mask| mask.table == group.root())
+                    .map(|mask| ViewBase {
+                        table: mask.table.clone(),
+                        head: mask.head.clone(),
+                        base: mask.base.clone(),
+                        rows: ViewRows::Live(weak.clone()),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
 }
 
 /// [`readable`] for a row the caller just read from this store, at `key`.
