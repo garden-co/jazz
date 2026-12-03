@@ -49,7 +49,9 @@ enum Found<T> {
 }
 
 /// The cell a derivation is for: table (its name and stored name), row,
-/// branch key and column.
+/// branch key and column; and the cut of the read it is for, if the read
+/// has one (a serializable transaction's snapshot, or a replica's read
+/// held at its upstream position).
 #[derive(Clone, Copy)]
 struct Cell<'a> {
     table: &'a str,
@@ -57,6 +59,7 @@ struct Cell<'a> {
     row: RowUuid,
     key: &'a [u8],
     column: &'a crate::values::Column,
+    cut: Option<&'a crate::compile::Cut>,
 }
 
 /// An input as found: a stored cell, or the mark it is pending at.
@@ -156,8 +159,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The effective-value inputs of the encrypted text cells of `rows`,
-    /// which `prepared` read, for the hooks that open them (H12); with
-    /// `fetch`, what is missing is asked for upstream. Empty
+    /// which `prepared` read at `cut` (none: the store's current state),
+    /// for the hooks that open them (H12); with `fetch`, what is missing
+    /// is asked for upstream. A resolution the cut does not see is left
+    /// out, so a read at a snapshot derives what the snapshot shows (E2EE
+    /// §5.7 "Serializable transactions", SPEC 3 `INV-TX-14`). Empty
     /// without the `e2ee-text-merge` gate, for a table with no encrypted
     /// text column, and for an aggregate.
     pub(crate) async fn merge_cells(
@@ -165,6 +171,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         prepared: &PreparedQuery,
         rows: &[CurrentRow],
         view: Option<&crate::compile::View>,
+        cut: Option<&crate::compile::Cut>,
         fetch: bool,
     ) -> Result<MergeCells, Error> {
         let mut out = MergeCells::new();
@@ -211,6 +218,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     row: row.id,
                     key: &key,
                     column,
+                    cut,
                 };
                 match self.cell_derivation(cell, image, &mut fetches).await? {
                     Found::Held(None) => {}
@@ -662,9 +670,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?;
         let mut mark = None;
         let mut resolution = None;
+        // A resolution accepted after the read's cut: the mark is resolved,
+        // but not at the cut, which derives it.
+        let mut resolved_later = false;
         for image in &images {
             match self.merge_text(&merges, image, "role").await?.as_deref() {
                 Some("mark") => mark = Some(image),
+                Some("resolution") if cell.cut.is_some_and(|cut| !cut.sees((image.at, None))) => {
+                    resolved_later = true;
+                }
                 Some("resolution") => {
                     resolution = Some(
                         match self.merge_text(&merges, image, "kind").await?.as_deref() {
@@ -680,9 +694,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => {}
             }
         }
-        // What a resolution of it repeats: only a pending mark needs it.
+        // What a resolution of it repeats: only a pending mark needs it
+        // (one resolved after the cut is not offered for resolving again).
         let mark_row = match mark {
-            Some(image) if resolution.is_none() => self.mark_row(&merges, image).await?,
+            Some(image) if resolution.is_none() && !resolved_later => {
+                self.mark_row(&merges, image).await?
+            }
             _ => None,
         };
         let fetch = (

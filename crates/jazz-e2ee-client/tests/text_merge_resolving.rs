@@ -2,7 +2,9 @@
 //! §5.7 "Resolving", R20, `INV-E2EE-MERGE-4`): the writer after its own
 //! write, a live query after the resolution delay, a client writing the
 //! row; never a one-shot read, never inside an app's transaction, one
-//! resolution per commit.
+//! resolution per commit. A resolution adds no version, so it never makes
+//! a serializable transaction conflict, and one arriving after a
+//! transaction's snapshot leaves its reads as they were.
 //!
 //! ```text
 //!   alice-0 (editor) ─┐                 ┌─ resolve pass: due marks ──► one resolution per commit
@@ -29,8 +31,8 @@ use std::time::Duration;
 
 use common::{ALICE, ENVIRONMENT, app_id, new_space_key, text};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport, TransportError, Upstream,
-    block_on,
+    Db, DbConfig, DbIdentity, Error, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
+    Upstream, block_on,
 };
 use jazz::e2ee::{E2eeDeclarations, EncryptedColumn, EncryptionEntry, PlainType, TextMerge};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -41,9 +43,10 @@ use jazz::tools::deployment::artifact::system_tables::{
     MERGE_RESOLUTIONS, merge_resolutions_table,
 };
 use jazz::tools::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnType, Operation, PolicyExpr, RowDescriptor,
-    Schema, TableName, TablePolicies, TableSchema,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, OpenTransactionId, Operation, PolicyExpr,
+    RowDescriptor, Schema, TableName, TablePolicies, TableSchema,
 };
+use jazz::tx::DurabilityTier;
 use jazz::wire::{WireFeatures, current_wire_features};
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::registry::Registry;
@@ -857,4 +860,158 @@ fn a_refused_resolution_never_reaches_the_app() {
         (0, true),
         "counted as the app's refused upload"
     );
+}
+
+// ---- serializable transactions ----
+
+/// `row`'s body as a read in the open transaction `open` of `db` shows it,
+/// locally (the transaction's first read pins its snapshot).
+fn tx_body(db: &Db, open: OpenTransactionId, row: RowUuid) -> Result<Option<String>, Error> {
+    let rows = block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))?;
+    let Some(row) = rows.iter().find(|r| r.row_uuid() == row) else {
+        return Ok(None);
+    };
+    Ok(match row.cell("body") {
+        Some(Value::String(text)) => Some(text),
+        other => panic!("not text: {other:?}"),
+    })
+}
+
+/// Contract: a resolution adds no version, so one accepted between a
+/// serializable transaction's read of the row and its commit causes no
+/// `SerializationConflict` (protocol §5.7 "Serializable transactions",
+/// SPEC 3 §3.7 `RowRead`), just as a plaintext merged value is fixed when
+/// it is accepted. The transaction's edit of the body, built on the merge
+/// it read, commits over the pending mark without a new mark: it saw every
+/// version of the row, so it never reaches the merge path.
+///
+/// ```text
+/// alice-0 ──begin serializable──read "a B C"─────────────edit, commit──► accepted
+/// alice-1 (wrote the marked edit) ──resolve──► authority ─┘ (no version)
+/// ```
+#[test]
+fn a_resolution_between_a_serializable_read_and_its_commit_is_no_conflict() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    assert_eq!(net.rows("mark").len(), 1);
+    let db = &net.devices[0].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    assert_eq!(
+        tx_body(db, open, row).unwrap().as_deref(),
+        Some("a B C"),
+        "the transaction reads the merge"
+    );
+    // The marked write's writer resolves; device 0 receives the resolution.
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1, "resolved mid-transaction");
+    block_on(db.tx_ref(open).update(
+        "docs",
+        row,
+        BTreeMap::from([("body".to_owned(), text("a B C d"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    let receipt = block_on(db.commit_serializable_handle(open)).unwrap();
+    net.sync_all();
+    block_on(db.wait_for_transaction(receipt.0, DurabilityTier::Global))
+        .expect("no serialization conflict");
+    assert_eq!(
+        net.rows("mark").len(),
+        1,
+        "a serializable write marks nothing"
+    );
+    for i in 0..3 {
+        assert_eq!(net.read(i, row).as_deref(), Some("a B C d"), "device {i}");
+    }
+}
+
+/// Contract: no resolution joins a serializable application transaction.
+/// A client writing the row inside one runs its resolve pass while the
+/// transaction is open: the row's mark resolves in a commit of its own
+/// (R20 would refuse a bundle `malformed`), the transaction commits on its
+/// own and is accepted, and neither creates a mark.
+#[test]
+fn no_resolution_joins_a_serializable_transaction() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let db = &net.devices[0].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    assert_eq!(tx_body(db, open, row).unwrap().as_deref(), Some("a B C"));
+    block_on(db.tx_ref(open).update(
+        "docs",
+        row,
+        BTreeMap::from([("title".to_owned(), text("in a transaction"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    // The resolver runs, and its commit settles, while the transaction is
+    // open.
+    net.settle(&[0]);
+    assert_eq!(net.rows("resolution").len(), 1, "resolved on its own");
+    let receipt = block_on(db.commit_serializable_handle(open)).unwrap();
+    net.settle(&[0]);
+    block_on(db.wait_for_transaction(receipt.0, DurabilityTier::Global))
+        .expect("the app's transaction is accepted on its own");
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(net.rows("mark").len(), 1);
+    let title = block_on(net.server.all(
+        &net.server.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap()
+    .into_iter()
+    .find(|r| r.row_uuid() == row)
+    .unwrap()
+    .cell("title");
+    assert_eq!(title, Some(text("in a transaction")));
+}
+
+/// Contract: derivation inside a serializable transaction uses the marks,
+/// resolutions and inputs visible at its snapshot, so a resolution that
+/// arrives later does not change what the transaction reads (SPEC 3
+/// `INV-TX-14`). The resolution here is a wrong one (the stored
+/// resolution wins, §5.7), so a read that took it would show it: outside
+/// the transaction the device reads the stored value at once, inside it
+/// still reads the merge it derived at its snapshot.
+///
+/// ```text
+/// alice-0 ──begin──read "a B C"──────────────────read "a B C"──► stable
+/// alice-1 (tampering) ──resolve "a B C!"──► authority ──► alice-0
+///                                                 └── outside: "a B C!"
+/// ```
+#[test]
+fn a_resolution_arriving_mid_transaction_leaves_its_reads_stable() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.devices[1].client.tamper_resolutions_for_test(true);
+    let db = &net.devices[0].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    assert_eq!(tx_body(db, open, row).unwrap().as_deref(), Some("a B C"));
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(
+        net.read(0, row).as_deref(),
+        Some("a B C!"),
+        "outside the transaction the stored resolution wins"
+    );
+    assert_eq!(
+        tx_body(db, open, row).unwrap().as_deref(),
+        Some("a B C"),
+        "the transaction reads its snapshot's derivation"
+    );
+    db.abandon_transaction_handle(open).unwrap();
 }
