@@ -96,7 +96,8 @@ has the full list and the reasons.
   the heap away from real accounts.
 - A tab or app still on an earlier jazz-tools release that opens the same store may hold only
   a space's newest key. Offline, it can't read rows written before the space's last key change.
-  It gets the earlier keys back once it's online.
+  It gets the earlier keys back once it's online. A runtime that lacks a key-wrapping mechanism
+  the saving runtime used has the same gap for the keys behind links of that mechanism.
 
 ## Rust, Swift, Kotlin and Go
 

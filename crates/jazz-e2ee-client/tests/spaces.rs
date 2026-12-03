@@ -8232,3 +8232,139 @@ fn a_dropped_finisher_leaves_the_rest_to_the_next() {
         SpaceKeyState::Held
     );
 }
+
+/// The key records of every held-key document in `store`, by depth.
+fn held_records(
+    store: &MemoryStore,
+) -> Vec<(u64, jazz_e2ee::protocol::content::store::HeldKeyRecord)> {
+    let mut records = Vec::new();
+    for scope in store.scopes() {
+        for name in block_on(store.list(&scope)).unwrap() {
+            if !name.starts_with("held-") {
+                continue;
+            }
+            let stored = block_on(store.load(&scope, &name)).unwrap().unwrap();
+            let document =
+                jazz_e2ee::protocol::content::store::decode_document(&stored.bytes).unwrap();
+            records.extend(document.keys.into_iter().map(|record| {
+                let record = record.unwrap();
+                (record.depth, record)
+            }));
+        }
+    }
+    records
+}
+
+/// The depths of the keys this device holds of `space`.
+fn held_depths(client: &E2eeClient, db: &Db, space: uuid::Uuid) -> Vec<usize> {
+    let address = address(db, space);
+    client.with_held(|held| {
+        held.roots_of(&address)
+            .into_iter()
+            .flat_map(|root| root.held().map(|(depth, _)| depth))
+            .collect()
+    })
+}
+
+/// Contract (§6.2): a key that no `history` link reaches keeps its stored
+/// record. Bob's recovery rotation skips K1, so alice's device stores K1's
+/// record beside the newest key's. Her later rotations keep that record
+/// byte for byte (sealing is randomised, so a resealed record would
+/// differ), and after a restart her device holds every key again from the
+/// store alone, then keeps the record through its next save.
+///
+/// ```text
+/// K0 ── K1 (alice; bob removed) ── K2 (bob's recovery, history K0: K1 skipped) ── K3 (alice)
+/// alice's store: [1, 2] ──rotate──► [1, 3]   (restart: holds 0..=3) ──rotate──► [1, 4]
+/// ```
+#[test]
+fn a_skipped_versions_record_survives_saves_and_a_restart() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        bob.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        pump(&server, &bob.db);
+        deliver(&server, &alice, &[&bob], space);
+        pump(&server, &bob.db);
+        bob.acquire(&server, &space_address(&bob, space)).unwrap();
+        let bobs_member_row = all(&server, Query::from(MEMBERS))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("accountId")
+                    == Some(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap()))
+            })
+            .unwrap()
+            .row_uuid();
+
+        // K1: made while bob is not a member, so he never gets it.
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, bobs_member_row, Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        alice
+            .rotate(&server, &space_address(&alice, space))
+            .unwrap();
+        add_member(&server, &alice, space, &bob.id());
+
+        // K2: bob, who holds K0 only, recovers; its history wraps K0.
+        pump(&server, &bob.db);
+        drive(
+            &server,
+            &[&bob.db, &alice.db],
+            bob.client
+                .recover_rotation(&bob.db, &space_address(&bob, space)),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        alice
+            .acquire(&server, &space_address(&alice, space))
+            .unwrap();
+        assert_eq!(held_depths(&alice.client, &alice.db, space), [0, 1, 2]);
+        let first = held_records(&store);
+        assert_eq!(
+            first.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [1, 2],
+            "K0 is derived from K2's history; nothing reaches K1"
+        );
+        let skipped = first[0].1.clone();
+
+        // K3: the rewrite keeps K1's record as it was.
+        alice
+            .rotate(&server, &space_address(&alice, space))
+            .unwrap();
+        let second = held_records(&store);
+        assert_eq!(
+            second.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(second[0].1, skipped, "K1's record was sealed again");
+        let address = space_address(&alice, space);
+        drop(alice);
+
+        // A restart: the store alone gives back every key, K1 included.
+        let alice = device(&server, account(0xa1), store.clone(), 3);
+        assert_eq!(held_depths(&alice.client, &alice.db, space), [0, 1, 2, 3]);
+        alice.activate(&server);
+        alice.rotate(&server, &address).unwrap();
+        let third = held_records(&store);
+        assert_eq!(
+            third.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert_eq!(third[0].1, skipped, "K1's record was sealed again");
+    });
+}

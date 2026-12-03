@@ -2674,11 +2674,17 @@ the root (§3.3): the device reads every successor and checks its signature
 and author activity. The held-key document holds the whole lineage, and a
 reopen checks it and derives the earlier keys from the stored ones (§6.2),
 so a document stores one key record for a chain of ordinary rotations.
-Measured natively in a release build, at 1,000 versions: a first
-acquisition about 130 ms, each later acquisition about 75 ms, a reopen 70
-to 100 ms, and a held-key document of about 2 MB. Each grows linearly, by
-about 0.13 ms, 0.075 ms, 0.1 ms and 2 kB per version. A browser takes
-about three times as long.
+Measured locally by the author in a native release build, at 1,000
+versions (machine and date not recorded): a first acquisition about
+130 ms, each later acquisition about 75 ms, a reopen 70 to 100 ms, and a
+held-key document of about 2 MB. Each grows linearly, by about 0.13 ms,
+0.075 ms, 0.1 ms and 2 kB per version. A browser takes about three times
+as long. A second local run of the store layer alone (`held_document_timing`
+in `content/store.rs`; 2-vCPU Intel Xeon at 2.5 GHz, Linux, native release
+build, 2026-12-03), at 1,000 ordinary rotations, two runs: a reopen 77 to 82 ms
+(median of 7) against 256 to 258 ms when every record is stored, a save
+66 to 69 ms against 556 to 586 ms, and a document of 1.3 MB against
+2.5 MB. These are local runs, not CodSpeed figures.
 
 ## 4. Reads
 
@@ -3611,17 +3617,22 @@ downwards. From each held key, deepest first, the `history` of the
 successor at that depth unwraps the key of its `historyEpochId` (§3.3),
 which is held as published if that version's marker is valid for it; the
 walk continues from the key it reaches. A key held from a record is kept,
-never replaced by a derived one. A link that does not unwrap, a marker that
-fails, or a mechanism this client lacks ends that walk only, and is not
-reported as a rejection. When the device writes the document, it leaves
-out the record of a key only if the same walk, from the records it writes
-that its own load holds, reproduces that exact key and the key is
+never replaced by a derived one. A depth whose record was skipped as
+unsupported never holds a derived key, since that record may mark the key
+refused; the walk continues below it with the derived key. A link that
+does not unwrap, a marker that fails, or a mechanism this client lacks
+ends that walk only, and is not reported as a rejection. When the device
+writes the document, it leaves out the record of a key only if the same
+walk, from the records it writes that its own load holds, reproduces that exact key and the key is
 published. So a version no link reaches (skipped by a recovery rotation,
 §3.5), the keys below a link that does not open, the keys below a record
 whose marker is of a mechanism this client lacks, unpublished and refused
 keys, and the depth of a carried record keep their records. A runtime that does not derive holds the keys
 that have records, and obtains the others at its next acquisition: until
 it has been online, it cannot open cells under the versions left out.
+A runtime that lacks a key-wrap mechanism the saving runtime had is in the
+same position for the keys below a link of that mechanism: its walk ends
+there, so until it has been online it cannot open cells under them.
 
 The optional `verification` field records the inclusive depth through
 which the device checked a consecutive run of published keys, stored or
