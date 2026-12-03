@@ -7,6 +7,11 @@
 //! A local phase, not an end-to-end claim.
 //!
 //! `RUNS=5 cargo bench -p jazz-core --bench open_lineage`
+//!
+//! With `CLIENT_MIGRATIONS=<path>` it also writes the app as a JS client
+//! ships it, `{ schema, migrations }` (the newest version's schema and the
+//! `ClientMigrations` bundle), for timing the same open in the WASM
+//! runtime.
 
 use std::time::{Duration, Instant};
 
@@ -42,6 +47,9 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
+    if let Ok(path) = std::env::var("CLIENT_MIGRATIONS") {
+        write_client_migrations(&path);
+    }
     let (schemas, lenses) = common::long_lineage::lineage();
     let columns: usize = schemas
         .last()
@@ -68,4 +76,65 @@ fn main() {
             times[runs - 1].as_secs_f64() * 1e3,
         );
     }
+}
+
+fn write_client_migrations(path: &str) {
+    use common::long_lineage::{Change, history};
+    use jazz::tools::deployment::published::{
+        ClientMigrations, PublishLensOp, PublishMigrationRequest, PublishTableLens, PublishedSchema,
+    };
+    use jazz::tools::{ColumnType, SchemaHash, Value};
+
+    let (sources, changes) = history();
+    let hash = |m: usize| SchemaHash::compute(&sources[m]).to_hex();
+    let bundle = ClientMigrations {
+        schemas: sources
+            .iter()
+            .map(|schema| PublishedSchema {
+                hash: SchemaHash::compute(schema).to_hex(),
+                schema: schema.clone(),
+            })
+            .collect(),
+        migrations: changes
+            .into_iter()
+            .enumerate()
+            .map(|(m, (table, change))| PublishMigrationRequest {
+                from_hash: hash(m),
+                to_hash: hash(m + 1),
+                forward: vec![PublishTableLens {
+                    table,
+                    added: false,
+                    removed: false,
+                    renamed_from: None,
+                    operations: vec![match change {
+                        Change::Add(column) => PublishLensOp::Introduce {
+                            column,
+                            column_type: ColumnType::Text,
+                            value: Value::Null,
+                        },
+                        Change::Rename { from, to } => PublishLensOp::Rename {
+                            column: from,
+                            value: to,
+                        },
+                    }],
+                }],
+            })
+            .collect(),
+    };
+    // A JS client's schema is the source's table map.
+    let json = serde_json::json!({
+        "schema": serde_json::to_value(sources.last().unwrap()).unwrap()["tables"],
+        "migrations": bundle,
+    });
+    std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+    // The bundle lowers as a client's runtime lowers it.
+    let (schemas, lenses) = jazz::tools::deployment::published::client_migrations(
+        &serde_json::to_vec(&bundle).unwrap(),
+    )
+    .expect("the bundle lowers");
+    println!(
+        "wrote {path}: {} versions, {} migrations",
+        schemas.len(),
+        lenses.len()
+    );
 }
