@@ -10,7 +10,7 @@ use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
 use jazz_e2ee::RandomSource;
-use jazz_e2ee::agility::SecretKey;
+use jazz_e2ee::agility::{MechanismId, SecretKey};
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::account::AccountFloor;
 use jazz_e2ee::protocol::account::build::LocalDevice;
@@ -109,9 +109,23 @@ struct ChainDocumentState {
     /// again when the lineage may have reached it, and never replaced by a
     /// shallower record.
     deeper: Option<HeldChainRecord>,
+    /// What the record at `revision` verifies, once checked or saved: its
+    /// depth and signing mechanisms. `None` while that record is not
+    /// checked yet, is deeper than the lineage, failed its checks, or is
+    /// absent. A record save is decided from this, not from the pin: the
+    /// pin never goes back, so after a save that met a shallower record
+    /// and then failed, the pin is deeper than what the store holds.
+    stored: Option<(usize, Vec<MechanismId>)>,
 }
 
 impl ChainDocumentState {
+    /// Takes the stored record's prefix, once checked: what the store
+    /// holds, and the pin unless the pin is deeper.
+    fn checked_stored(&mut self, checked: VerifiedPrefix) {
+        self.stored = Some((checked.depth(), checked.signing_mechanisms().to_vec()));
+        self.adopt(checked);
+    }
+
     /// Takes a checked record's prefix as the pin, unless the pin already
     /// held is deeper: the pin never goes back to a shallower record.
     fn adopt(&mut self, checked: VerifiedPrefix) {
@@ -511,6 +525,7 @@ impl E2eeClient {
                 unchecked,
                 prefix: None,
                 deeper: None,
+                stored: None,
             },
         );
     }
@@ -561,7 +576,7 @@ impl E2eeClient {
                     .or_else(|| state.deeper.take())
                     .expect("the record just checked");
                 match checked {
-                    Ok(prefix) => state.adopt(prefix),
+                    Ok(prefix) => state.checked_stored(prefix),
                     // Signed by this device, but deeper than this runtime's
                     // lineage: kept for when the lineage reaches it.
                     Err(Rejection::Depth) => state.deeper = Some(record),
@@ -579,16 +594,19 @@ impl E2eeClient {
 
     /// Records how far this device verified `chain`: as deep as the held
     /// lineage of its root that the chain shows (§6.2), signed by the
-    /// device. Written only when deeper than the record kept, or as deep
-    /// when that record was verified with other signing mechanisms, so an
-    /// acquisition that verified nothing new writes nothing, and a record
-    /// is never replaced by a shallower one, whatever its mechanisms. A
-    /// stored record not checked yet is checked first: one that passes is
-    /// the record kept, one that fails is skipped and reported. A save that
-    /// meets another writer's reads that record and keeps the deeper, in
-    /// the store and as the pin. A record deeper than this runtime's held
-    /// lineage, which it cannot check yet, is never replaced: a record
-    /// never goes back.
+    /// device. Written only when deeper than the record the store holds,
+    /// or as deep when that record was verified with other signing
+    /// mechanisms, so an acquisition that verified nothing new writes
+    /// nothing, and a record is never replaced by a shallower one, whatever
+    /// its mechanisms. The stored record decides, not the pin: after a
+    /// save that met a shallower record and then failed, the pin is deeper
+    /// than the store, and the next acquisition as deep as the pin writes
+    /// it. A stored record not checked yet is checked first: one that
+    /// passes is the record kept, one that fails is skipped and reported. A
+    /// save that meets another writer's reads that record and keeps the
+    /// deeper, in the store and as the pin. A record deeper than this
+    /// runtime's held lineage, which it cannot check yet, is never
+    /// replaced: a record never goes back.
     pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
         let root_id = chain.root().row.id.clone();
         let depth = {
@@ -643,7 +661,7 @@ impl E2eeClient {
                     .or_else(|| state.deeper.take())
                     .expect("the record just checked");
                 match checked {
-                    Ok(theirs) => state.adopt(theirs),
+                    Ok(theirs) => state.checked_stored(theirs),
                     // Deeper than the lineage, so deeper than `depth`; the
                     // pin this runtime verified holds until it is checked.
                     Err(Rejection::Depth) => {
@@ -655,11 +673,10 @@ impl E2eeClient {
             }
             // A kept record verified with other signing mechanisms no
             // longer resumes: it is replaced at the same depth, never by a
-            // shallower read, which would unpin the versions past it.
-            if state.prefix.as_ref().is_some_and(|kept| {
-                kept.depth() > depth
-                    || (kept.depth() == depth
-                        && kept.signing_mechanisms() == prefix.signing_mechanisms())
+            // shallower read, which would unpin the versions past it. What
+            // the store holds decides, not the pin, which can be deeper.
+            if state.stored.as_ref().is_some_and(|(kept, mechanisms)| {
+                *kept > depth || (*kept == depth && mechanisms == prefix.signing_mechanisms())
             }) {
                 return Ok(());
             }
@@ -684,7 +701,8 @@ impl E2eeClient {
                     self.ensure_open()?;
                     state.revision = Some(revision);
                     state.unchecked = None;
-                    state.prefix = Some(prefix);
+                    state.stored = Some((prefix.depth(), prefix.signing_mechanisms().to_vec()));
+                    state.adopt(prefix);
                     #[cfg(any(test, feature = "testing"))]
                     {
                         self.shared

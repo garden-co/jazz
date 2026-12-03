@@ -1343,6 +1343,78 @@ fn a_failing_record_read_before_its_root_is_held_is_reported_before_it_is_replac
     });
 }
 
+/// Bob's runtime after a record save met another writer's shallower
+/// record and its retry failed: bob verified R ── s1 ── s2 (record 2,
+/// pinned), alice added s3, and bob's save of record 3 met record 1, put
+/// there by the other writer, and the retry failed. The store holds
+/// record 1. Returns alice, bob's runtime, the space and his reports.
+fn after_a_failed_save_over_a_shallower_record(
+    server: &Db,
+) -> (Device, Device, uuid::Uuid, Rc<RefCell<Vec<Report>>>) {
+    let (alice, bob, space) = shared_space(server);
+    alice.rotate(server, space);
+    assert_eq!(bob.acquire(server, space).unwrap(), SpaceKeyState::Held);
+    let (_, name, shallower) = bob.record();
+    assert_eq!(HeldChainRecord::decode(&shallower).unwrap().depth, 1);
+    alice.rotate(server, space);
+    assert_eq!(bob.acquire(server, space).unwrap(), SpaceKeyState::Held);
+    assert_eq!(recorded_depth(&bob), 2);
+
+    // Armed, the next record save first meets record 1 and the retry
+    // fails.
+    let saves = Rc::new(std::cell::Cell::new(None::<u32>));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
+        let (store, saves, name) = (bob.store.clone(), saves.clone(), name.clone());
+        move |scope, doc, _, _| {
+            let (store, shallower) = (store.clone(), shallower.clone());
+            let step = (doc == name).then(|| saves.get()).flatten();
+            if let Some(step) = step {
+                saves.set(Some(step + 1));
+            }
+            Box::pin(async move {
+                match step {
+                    Some(0) => {
+                        let incarnation = store.open_scope(scope).await.unwrap();
+                        let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
+                        store
+                            .save(scope, incarnation, doc, &shallower, current)
+                            .await
+                            .unwrap();
+                        Ok(())
+                    }
+                    Some(1) => Err(StoreError::Failed("the retry fails".to_owned())),
+                    _ => Ok(()),
+                }
+            })
+        }
+    });
+    let settings = EncryptionSettings::default();
+    let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
+    let (db, link) = session(&client, server, bob.who, &settings, 3, None);
+    let runtime = Device {
+        who: bob.who,
+        client,
+        db,
+        store: bob.store.clone(),
+        _link: link,
+    };
+    runtime.activate(server);
+    assert_eq!(runtime.acquire(server, space).unwrap(), SpaceKeyState::Held);
+    let seen = observe_reports(&runtime.client);
+
+    alice.rotate(server, space);
+    saves.set(Some(0));
+    let failed = runtime.acquire(server, space);
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        saves.get(),
+        Some(2),
+        "the conflict and the failed retry ran"
+    );
+    assert_eq!(recorded_depth(&runtime), 1);
+    (alice, runtime, space, seen)
+}
+
 /// Contract: a record of this device met on a save that conflicts, valid
 /// but shallower than the prefix the runtime verified, never replaces
 /// that prefix as the pin: when the save of the deeper record then fails,
@@ -1358,75 +1430,60 @@ fn a_failing_record_read_before_its_root_is_held_is_reported_before_it_is_replac
 fn a_shallower_record_met_on_save_never_replaces_the_verified_pin() {
     within(|| {
         let server = secure_authority_with(&EncryptionSettings::default(), None);
-        let (alice, bob, space) = shared_space(&server);
-        alice.rotate(&server, space);
-        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
-        let (_, name, shallower) = bob.record();
-        assert_eq!(HeldChainRecord::decode(&shallower).unwrap().depth, 1);
-        alice.rotate(&server, space);
-        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
-        assert_eq!(recorded_depth(&bob), 2);
-
-        // Armed, the next record save first meets record 1 and the retry
-        // fails.
-        let saves = Rc::new(std::cell::Cell::new(None::<u32>));
-        let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
-            let (store, saves, name) = (bob.store.clone(), saves.clone(), name.clone());
-            move |scope, doc, _, _| {
-                let (store, shallower) = (store.clone(), shallower.clone());
-                let step = (doc == name).then(|| saves.get()).flatten();
-                if let Some(step) = step {
-                    saves.set(Some(step + 1));
-                }
-                Box::pin(async move {
-                    match step {
-                        Some(0) => {
-                            let incarnation = store.open_scope(scope).await.unwrap();
-                            let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
-                            store
-                                .save(scope, incarnation, doc, &shallower, current)
-                                .await
-                                .unwrap();
-                            Ok(())
-                        }
-                        Some(1) => Err(StoreError::Failed("the retry fails".to_owned())),
-                        _ => Ok(()),
-                    }
-                })
-            }
-        });
-        let settings = EncryptionSettings::default();
-        let client = open_account(Rc::new(hooked), bob.who, settings.clone(), None);
-        let (db, link) = session(&client, &server, bob.who, &settings, 3, None);
-        let runtime = Device {
-            who: bob.who,
-            client,
-            db,
-            store: bob.store.clone(),
-            _link: link,
-        };
-        runtime.activate(&server);
-        assert_eq!(
-            runtime.acquire(&server, space).unwrap(),
-            SpaceKeyState::Held
-        );
-        let seen = observe_reports(&runtime.client);
-
-        alice.rotate(&server, space);
-        saves.set(Some(0));
-        let failed = runtime.acquire(&server, space);
-        assert!(failed.is_err(), "{failed:?}");
-        assert_eq!(
-            saves.get(),
-            Some(2),
-            "the conflict and the failed retry ran"
-        );
-        assert_eq!(recorded_depth(&runtime), 1);
+        let (alice, runtime, space, seen) = after_a_failed_save_over_a_shallower_record(&server);
 
         runtime
             .client
             .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
         let refused = runtime.acquire(&server, space);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 2, .. }]),
+            "{reported:?}"
+        );
+    });
+}
+
+/// Contract: what the store holds, not the pin, decides whether a record
+/// is written. After a save met another writer's shallower record and its
+/// retry failed, the pin stays at the prefix bob verified while the store
+/// holds the shallower record; the next acquisition that verifies as far
+/// as the pin writes it, so the device reopens with that prefix pinned.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 (pinned); store: record 1 (failed save of 3)
+/// bob, shown R ── s1 ── s2 (s3 hidden) ──► record 2 written
+/// reopen ──► record 2; shown R ── s1 ── s3 (s2 hidden) ──► fork at 2
+/// ```
+#[test]
+fn a_record_save_is_decided_by_the_stored_record_not_the_pin() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, runtime, space, seen) = after_a_failed_save_over_a_shallower_record(&server);
+
+        runtime
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 3)));
+        let read = runtime.acquire(&server, space);
+        assert!(matches!(read, Ok(SpaceKeyState::Held)), "{read:?}");
+        assert_eq!(forks(&seen.borrow()), []);
+        assert_eq!(
+            recorded_depth(&runtime),
+            2,
+            "the store kept the shallower record"
+        );
+
+        let reopened = Device::open(&server, runtime.who, runtime.store.clone(), 4);
+        assert_eq!(recorded_depth(&reopened), 2);
+        let seen = observe_reports(&reopened.client);
+        reopened
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
+        let refused = reopened.acquire(&server, space);
         assert!(
             matches!(refused, Err(ClientError::ChainFork)),
             "{refused:?}"

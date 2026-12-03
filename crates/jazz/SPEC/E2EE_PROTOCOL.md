@@ -3747,7 +3747,11 @@ checked before any write over it, as the record kept: a shallower read
 writes nothing over one that passes or is deeper, and one that fails is
 skipped and reported. Nor does the pin go back: a record of the device
 met on a save that conflicts and shallower than the prefix the runtime
-verified passes its checks but leaves that prefix pinned. A record of another format is refused and
+verified passes its checks but leaves that prefix pinned. Whether a
+record is written is decided by the record the store holds, not by the
+pin: when the save then fails, the store still holds the shallower
+record, and the next acquisition as deep as the pin writes it, so the
+device reopens with the prefix it verified. A record of another format is refused and
 never overwritten (§6.1). A byte fixture pins the encoding
 (`content/local.rs`, `content/fixtures/held-chain-v1.json`). The
 held-key document is unchanged, and a runtime that loads only held-key
