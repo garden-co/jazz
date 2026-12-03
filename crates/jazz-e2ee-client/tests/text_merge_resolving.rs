@@ -150,6 +150,8 @@ struct Pipe {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     /// A device's end, whose uploads [`HELD_BACK`] may spoil.
     client: bool,
+    /// Every message this end sent, when kept.
+    sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
 }
 
 thread_local! {
@@ -194,6 +196,9 @@ impl Transport for Pipe {
         {
             spoil_resolutions_of(&mut message, at);
         }
+        if let Some(sent) = &self.sent {
+            sent.borrow_mut().push(message.clone());
+        }
         self.out.borrow_mut().push_back(message);
         Ok(())
     }
@@ -213,12 +218,24 @@ fn author(i: usize) -> AuthorSubject {
 
 /// Link `client` to `server` as session `who` with `role`.
 fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
+    link_logged(server, client, who, role, None)
+}
+
+/// [`link`], keeping what `client` sends in `sent`.
+fn link_logged(
+    server: &Db,
+    client: &Db,
+    who: AuthorSubject,
+    role: &str,
+    sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+) -> Upstream {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let upstream = block_on(client.connect_upstream(Box::new(Pipe {
         out: up.clone(),
         inbound: down.clone(),
         client: true,
+        sent,
     })));
     let claims = BTreeMap::from([(
         jazz::query::provider_claim_key("role"),
@@ -229,6 +246,7 @@ fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
             out: down,
             inbound: up,
             client: false,
+            sent: None,
         }),
         who,
         Some(claims.clone()),
@@ -356,6 +374,15 @@ impl Net {
     /// their title alone: it receives rows, marks and resolutions, and never
     /// derives `body` live, so it never fetches merge inputs. `tick` syncs it.
     fn late_device(&self, node: u8) -> (E2eeClient, Db, Upstream) {
+        self.late_device_logged(node, None)
+    }
+
+    /// [`Self::late_device`], keeping what it sends in `sent`.
+    fn late_device_logged(
+        &self,
+        node: u8,
+        sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+    ) -> (E2eeClient, Db, Upstream) {
         let client = block_on(E2eeClient::open(ClientConfig {
             store: Rc::new(MemoryStore::new()),
             declarations: declarations(),
@@ -378,7 +405,7 @@ impl Net {
             .with_e2ee(client.hooks()),
         ))
         .unwrap();
-        let link = link(&self.server, &db, who, "editor");
+        let link = link_logged(&self.server, &db, who, "editor", sent);
         let tick = || {
             for _ in 0..12 {
                 block_on(db.tick()).unwrap();
@@ -1220,7 +1247,10 @@ fn a_resolution_after_the_snapshot_gives_a_transaction_the_value_it_could_not_de
 /// of the second merge (M2), whose base is M1's effective value. M1 is
 /// never resolved (its resolution's upload is spoiled, so the authority
 /// refuses it); M2's resolution lands
-/// after the device's snapshot.
+/// after the device's snapshot. On the root table: a read through a
+/// branch view never carries a cut (it reads its branches current, and a
+/// serializable transaction refuses views), so the draft-only reader of
+/// `text_merge_branches.rs` cannot reach this.
 ///
 /// ```text
 /// alice-0, alice-1 ──concurrent──► M1 (never resolved)
@@ -1291,4 +1321,50 @@ fn a_mark_resolved_after_the_snapshot_needs_no_mark_below_it() {
     let found = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
     assert_eq!(found.cell("body"), Some(text(merged)));
     db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a `LocalOnly` read in a serializable transaction asks the
+/// authority for nothing, not even a mark's missing inputs (protocol
+/// §4.6): over a cell whose inputs the device does not hold, it fails
+/// `merge-pending` and sends no `FetchMergeInputs`.
+///
+/// ```text
+/// late device (holds the row and its mark, not the inputs):
+///   begin serializable ── LocalOnly read ──✗ merge-pending
+///   link upstream: no FetchMergeInputs
+/// ```
+#[test]
+fn a_local_only_transaction_read_fetches_no_merge_inputs() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (_client, db, _link) = net.late_device_logged(9, Some(Rc::clone(&sent)));
+    let fetches = || {
+        sent.borrow()
+            .iter()
+            .filter(|m| matches!(m, SyncMessage::FetchMergeInputs { .. }))
+            .count()
+    };
+    assert_eq!(fetches(), 0, "joining asked for no inputs");
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    let error = block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))
+    .expect_err("the inputs are not held");
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error:?}"
+    );
+    db.abandon_transaction_handle(open).unwrap();
+    for _ in 0..3 {
+        block_on(db.tick()).unwrap();
+    }
+    assert_eq!(fetches(), 0, "a LocalOnly read asks for nothing");
 }

@@ -14578,6 +14578,9 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                             include_deleted,
                             cut,
                             view: through.view.clone(),
+                            // A `LocalOnly` read asks for nothing, not even
+                            // missing merge inputs (E2EE §4.6).
+                            local_only: tier == ReadTier::LocalOnly,
                             ..ReadSpec::default()
                         };
                         // Judged by its answer's listing, it reads
