@@ -432,9 +432,13 @@ export const ciPartitions = Object.freeze({
     ]),
     // Encrypted text merges with their gate on, until it goes: the
     // workspace run keeps the gate off (no workspace crate turns it on), so
-    // its gate-off tests run there and its gate-on ones here: jazz-core's
-    // integration tests, the client's derivation tests and the equivalence
-    // fuzz against a plaintext twin.
+    // its gate-off tests run there and its gate-on ones here. Every target
+    // compiled only with the gate, or whose assertions follow it: jazz-core's
+    // integration tests; the lib unit tests of jazz-core and its layers
+    // (jazz-model, jazz-protocol, jazz-db) and of jazz-e2ee-client; the
+    // client's derivation, resolving and branch tests; jazz-codegen's
+    // encrypted bindings test; and the equivalence fuzz against a plaintext
+    // twin. A new gated test file must be added here too.
     command("encrypted text merges with the e2ee-text-merge gate", "node", [
       "dev/gates/run-rust-tests.mjs",
       "--require-nextest",
@@ -449,14 +453,29 @@ export const ciPartitions = Object.freeze({
       "jazz-e2ee-client",
       "-p",
       "jazz-sim",
+      "-p",
+      "jazz-model",
+      "-p",
+      "jazz-protocol",
+      "-p",
+      "jazz-db",
+      "-p",
+      "jazz-codegen",
+      "--lib",
       "--test",
       "integration",
       "--test",
       "text_merges",
       "--test",
+      "text_merge_resolving",
+      "--test",
+      "text_merge_branches",
+      "--test",
       "e2ee_text_merge_equivalence",
+      "--test",
+      "encrypted",
       "--features",
-      "jazz-core/testing,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge",
+      "jazz-core/testing,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge,jazz-model/testing,jazz-protocol/testing,jazz-db/testing,jazz-codegen/e2ee-text-merge",
     ]),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh

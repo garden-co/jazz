@@ -569,18 +569,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         fetches: &mut Fetches,
     ) -> Result<Found<MergeDerivation>, Error> {
         let mut loaded: HashMap<(Vec<u8>, u64), Loaded> = HashMap::new();
+        // Marks not held, with what loading them would have fetched.
+        let mut missing: HashMap<(Vec<u8>, u64), Fetches> = HashMap::new();
         let mut queue = vec![top.clone()];
         while let Some(mark) = queue.pop() {
-            if loaded.contains_key(&mark) {
+            if loaded.contains_key(&mark) || missing.contains_key(&mark) {
                 continue;
             }
             if loaded.len() >= MAX_MERGE_MARKS {
                 return Ok(Found::Missing);
             }
-            let found = self.load_mark(cell, &mark, fetches).await?;
+            let mut own = Fetches::default();
+            let found = self.load_mark(cell, &mark, &mut own).await?;
             let Found::Held(found) = found else {
-                return Ok(Found::Missing);
+                missing.insert(mark, own);
+                continue;
             };
+            fetches.marks.extend(own.marks);
+            fetches.rows.extend(own.rows);
             if let Some((refs, _)) = &found.inputs {
                 for input in refs {
                     if let Ref::Mark(below) = input
@@ -591,6 +597,65 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             loaded.insert(mark, found);
+        }
+        // The marks the value needs: the top, and below each pending one
+        // the marks its inputs name. A resolved mark's value is its
+        // resolution's, so a mark below only resolved ones may be missing:
+        // those resolved marks are then taken without their inputs, exactly
+        // as a resolved mark whose own inputs are not held is (`load_mark`).
+        // They go unchecked (`merge-mismatch` needs the inputs), and a
+        // `merged` value that does not decrypt reads `invalid-ciphertext`
+        // rather than being derived from them.
+        let mut needed = vec![top.clone()];
+        let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
+        while let Some(mark) = needed.pop() {
+            if !seen.insert(mark.clone()) {
+                continue;
+            }
+            if let Some(own) = missing.remove(&mark) {
+                fetches.marks.extend(own.marks);
+                fetches.rows.extend(own.rows);
+                return Ok(Found::Missing);
+            }
+            let found = &loaded[&mark];
+            if found.resolution.is_none()
+                && let Some((refs, _)) = &found.inputs
+            {
+                for input in refs {
+                    if let Ref::Mark(below) = input {
+                        needed.push(below.clone());
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            for found in loaded.values_mut() {
+                let names_missing = found.inputs.as_ref().is_some_and(|(refs, _)| {
+                    refs.iter().any(
+                        |input| matches!(input, Ref::Mark(below) if missing.contains_key(below)),
+                    )
+                });
+                if names_missing {
+                    found.inputs = None;
+                }
+            }
+            // Dropping inputs can leave loaded marks nothing names: keep
+            // only those the top still reaches.
+            let mut reached = HashSet::new();
+            let mut stack = vec![top.clone()];
+            while let Some(mark) = stack.pop() {
+                if !reached.insert(mark.clone()) {
+                    continue;
+                }
+                if let Some((refs, _)) = &loaded[&mark].inputs {
+                    for input in refs {
+                        if let Ref::Mark(below) = input {
+                            stack.push(below.clone());
+                        }
+                    }
+                }
+            }
+            loaded.retain(|mark, _| reached.contains(mark));
         }
         // Each mark after the marks it names: a depth-first post-order
         // from the top, with an explicit stack.
