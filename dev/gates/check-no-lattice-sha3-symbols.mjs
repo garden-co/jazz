@@ -31,14 +31,19 @@ export function isProhibitedSymbol(symbol) {
   return prohibited.test(symbol);
 }
 
-/** The WASM module and Node binding of the verified sealed correctness artifacts. */
+/** The WASM modules and Node binding of the verified sealed correctness artifacts. */
 export function correctnessArtifactPaths(root) {
-  const { snapshot } = verifyCorrectnessArtifactProducer(root);
+  return snapshotArtifactPaths(verifyCorrectnessArtifactProducer(root).snapshot);
+}
+
+/** The full and plain WASM modules and the Node binding of a sealed snapshot. */
+export function snapshotArtifactPaths(snapshot) {
   const bindings = readdirSync(snapshot.napiGeneration).filter((name) => name.endsWith(".node"));
   if (bindings.length !== 1)
     throw new Error(`Expected one Node binding in ${snapshot.napiGeneration}: ${bindings}`);
   return [
     join(snapshot.wasmPackage, "jazz_wasm_bg.wasm"),
+    join(snapshot.wasmPlainPackage, "jazz_wasm_plain_bg.wasm"),
     join(snapshot.napiGeneration, bindings[0]),
   ];
 }

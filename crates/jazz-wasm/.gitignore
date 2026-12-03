@@ -1,4 +1,9 @@
 /pkg/
+/plain/pkg/
+/plain/.pkg-stage-*/
+/plain/.pkg-backup-*/
+/plain/.pkg-transaction.json
+/plain/.pkg-transaction.json.*
 /.pkg-stage-*/
 /.pkg-backup-*/
 /.pkg-transaction.json

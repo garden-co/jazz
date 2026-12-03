@@ -15,22 +15,63 @@ const readManifest = (root, path, what) => {
     throw new Error(`${what} is missing (${path}). ${localBuildHint}`);
   return read(join(root, path));
 };
-const wasmArtifactFiles = [
-  "jazz_wasm_bg.wasm",
-  "jazz_wasm_bg.wasm.d.ts",
-  "jazz_wasm.d.ts",
-  "jazz_wasm.js",
+// The two browser builds: with end-to-end encryption, and the plain one without.
+const wasmPackages = [
+  {
+    kind: "wasm",
+    label: "WASM",
+    what: "the jazz-wasm build manifest",
+    dir: "crates/jazz-wasm/pkg",
+  },
+  {
+    kind: "wasm-plain",
+    label: "plain WASM",
+    what: "the plain jazz-wasm build manifest",
+    dir: "crates/jazz-wasm/plain/pkg",
+  },
 ];
+const wasmArtifactFiles = (kind) => {
+  const name = kind === "wasm-plain" ? "jazz_wasm_plain" : "jazz_wasm";
+  return [`${name}_bg.wasm`, `${name}_bg.wasm.d.ts`, `${name}.d.ts`, `${name}.js`];
+};
+/** Check a downloaded or local WASM package against its sealed manifest. */
+function verifyWasmPackage(root, { kind, label, dir }, manifest, profile) {
+  if (!/^[a-f0-9]{64}$/.test(manifest.nativeArtifactFingerprint ?? ""))
+    throw new Error(`${kind} manifest lacks a native fingerprint`);
+  if (manifest.kind !== kind || manifest.profile !== profile)
+    throw new Error(`downloaded ${label} manifest has the wrong kind/profile`);
+  const files = wasmArtifactFiles(kind);
+  const artifacts = manifest.artifacts;
+  const listed = `downloaded ${label} manifest must list each generated artifact exactly once`;
+  if (!Array.isArray(artifacts) || artifacts.length !== files.length) throw new Error(listed);
+  const artifactNames = artifacts.map((artifact) => artifact?.file);
+  if (
+    new Set(artifactNames).size !== files.length ||
+    files.some((file) => !artifactNames.includes(file))
+  )
+    throw new Error(listed);
+  for (const artifact of artifacts) {
+    if (!artifact || typeof artifact.file !== "string")
+      throw new Error(`downloaded ${label} manifest has an invalid artifact entry`);
+    const path = join(root, dir, artifact.file);
+    const hash =
+      existsSync(path) &&
+      lstatSync(path).isFile() &&
+      lstatSync(path).size > 0 &&
+      /^[a-f0-9]{64}$/.test(artifact.sha256 ?? "") &&
+      createHash("sha256").update(readFileSync(path)).digest("hex");
+    if (hash !== artifact.sha256)
+      throw new Error(`downloaded ${label} artifact hash mismatch: ${artifact.file}`);
+  }
+}
 export function stageNativeFingerprints(
   root,
   { local = false, workspace = false, profiling = false } = {},
 ) {
   if ([local, workspace, profiling].filter(Boolean).length > 1)
     throw new Error("--local, --workspace and --profiling are mutually exclusive");
-  const wasm = readManifest(
-    root,
-    "crates/jazz-wasm/pkg/.jazz-artifact-manifest.json",
-    "the jazz-wasm build manifest",
+  const [wasm, wasmPlain] = wasmPackages.map(({ dir, what }) =>
+    readManifest(root, `${dir}/.jazz-artifact-manifest.json`, what),
   );
   let napi;
   if (local || workspace || profiling) {
@@ -60,39 +101,11 @@ export function stageNativeFingerprints(
       );
     napi = read(join(root, releaseManifest));
   }
-  for (const [name, manifest] of [
-    ["wasm", wasm],
-    ["napi", napi],
-  ])
-    if (!/^[a-f0-9]{64}$/.test(manifest.nativeArtifactFingerprint ?? ""))
-      throw new Error(`${name} manifest lacks a native fingerprint`);
-  if (
-    wasm.kind !== "wasm" ||
-    wasm.profile !== (profiling ? "profiling" : local ? "fast" : "release")
-  )
-    throw new Error("downloaded WASM manifest has the wrong kind/profile");
-  const artifacts = wasm.artifacts;
-  if (!Array.isArray(artifacts) || artifacts.length !== wasmArtifactFiles.length)
-    throw new Error("downloaded WASM manifest must list each generated artifact exactly once");
-  const artifactNames = artifacts.map((artifact) => artifact?.file);
-  if (
-    new Set(artifactNames).size !== wasmArtifactFiles.length ||
-    wasmArtifactFiles.some((file) => !artifactNames.includes(file))
-  )
-    throw new Error("downloaded WASM manifest must list each generated artifact exactly once");
-  for (const artifact of artifacts) {
-    if (!artifact || typeof artifact.file !== "string")
-      throw new Error("downloaded WASM manifest has an invalid artifact entry");
-    const path = join(root, "crates/jazz-wasm/pkg", artifact.file);
-    const hash =
-      existsSync(path) &&
-      lstatSync(path).isFile() &&
-      lstatSync(path).size > 0 &&
-      /^[a-f0-9]{64}$/.test(artifact.sha256 ?? "") &&
-      createHash("sha256").update(readFileSync(path)).digest("hex");
-    if (hash !== artifact.sha256)
-      throw new Error(`downloaded WASM artifact hash mismatch: ${artifact.file}`);
-  }
+  if (!/^[a-f0-9]{64}$/.test(napi.nativeArtifactFingerprint ?? ""))
+    throw new Error("napi manifest lacks a native fingerprint");
+  const wasmProfile = profiling ? "profiling" : local ? "fast" : "release";
+  verifyWasmPackage(root, wasmPackages[0], wasm, wasmProfile);
+  verifyWasmPackage(root, wasmPackages[1], wasmPlain, wasmProfile);
   if (napi.kind !== "napi" || napi.profile !== "release")
     throw new Error(
       `NAPI manifest has the wrong kind/profile (${napi.kind}/${napi.profile}); fingerprints are ` +
@@ -100,15 +113,23 @@ export function stageNativeFingerprints(
         "(not build:debug)",
     );
   const runtime = join(root, "packages/jazz-tools/src/runtime");
-  const fingerprintSource = (name, fingerprint) =>
-    `// Generated by release assembly.\nexport const ${name} =\n  ${JSON.stringify(fingerprint)} as const;\n`;
+  const fingerprintSource = (...exports) =>
+    `// Generated by release assembly.\n${exports
+      .map(
+        ([name, fingerprint]) =>
+          `export const ${name} =\n  ${JSON.stringify(fingerprint)} as const;\n`,
+      )
+      .join("")}`;
   writeFileSync(
     join(runtime, "native-artifact-fingerprint-napi.ts"),
-    fingerprintSource("EXPECTED_NAPI_ARTIFACT_FINGERPRINT", napi.nativeArtifactFingerprint),
+    fingerprintSource(["EXPECTED_NAPI_ARTIFACT_FINGERPRINT", napi.nativeArtifactFingerprint]),
   );
   writeFileSync(
     join(runtime, "native-artifact-fingerprint-wasm.ts"),
-    fingerprintSource("EXPECTED_WASM_ARTIFACT_FINGERPRINT", wasm.nativeArtifactFingerprint),
+    fingerprintSource(
+      ["EXPECTED_WASM_ARTIFACT_FINGERPRINT", wasm.nativeArtifactFingerprint],
+      ["EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT", wasmPlain.nativeArtifactFingerprint],
+    ),
   );
 }
 
