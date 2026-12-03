@@ -315,6 +315,15 @@ pub struct MergeMark {
     pub at: u64,
     /// The mark's resolution, once one is stored.
     pub resolution: Option<MergeResolution>,
+    /// A resolution stored after the cut of the read (a serializable
+    /// transaction's snapshot), which the read does not see: the hooks use
+    /// it only when they cannot derive the mark (an input not held, or one
+    /// they lack the key or format for). A mark at or before the cut has
+    /// one effective value whenever its resolution arrives (E2EE §5.7
+    /// "Branches"), so a reader that could show no value at the cut shows
+    /// it, and one that derives keeps its snapshot's value (SPEC 3
+    /// `INV-TX-14`). Always `None` with `resolution` set.
+    pub after_cut: Option<MergeResolution>,
     /// The mark's inputs. `None` for a resolved mark whose inputs this
     /// store does not hold (a resolution needs none), and for a mark the
     /// hooks said they hold the value of ([`E2eeHooks::merge_derived`]).

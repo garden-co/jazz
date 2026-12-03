@@ -209,6 +209,8 @@ struct Net {
     server: Db,
     devices: Vec<Device>,
     space: uuid::Uuid,
+    /// The project's key, which every device holds.
+    key: Option<jazz_e2ee::protocol::content::HeldSpace>,
 }
 
 /// Each device's role: device 2 is a reader.
@@ -231,6 +233,7 @@ impl Net {
             server,
             devices: Vec::new(),
             space: uuid::Uuid::nil(),
+            key: None,
         };
         let mut key = None;
         for (i, role) in roles.into_iter().enumerate() {
@@ -299,8 +302,59 @@ impl Net {
                 .record_fixture_rotation_check(held.address());
             block_on(net.devices[i].client.keep(held)).unwrap();
         }
+        net.key = key;
         net.sync_all();
         net
+    }
+
+    /// Another of alice's devices (node `node`), an editor holding the
+    /// project's key, linked and holding the docs through a live query of
+    /// their title alone: it receives rows, marks and resolutions, and never
+    /// derives `body` live, so it never fetches merge inputs. `tick` syncs it.
+    fn late_device(&self, node: u8) -> (E2eeClient, Db, Upstream) {
+        let client = block_on(E2eeClient::open(ClientConfig {
+            store: Rc::new(MemoryStore::new()),
+            declarations: declarations(),
+            account_id: ALICE.to_owned(),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        client.advance_settle_clock(Duration::ZERO);
+        let who = AuthorSubject::for_test_bytes([node; 16]);
+        let db = block_on(Db::open(
+            DbConfig::new(
+                schema(),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([node; 16]),
+                    author: who,
+                },
+            )
+            .with_e2ee(client.hooks()),
+        ))
+        .unwrap();
+        let link = link(&self.server, &db, who, "editor");
+        let tick = || {
+            for _ in 0..12 {
+                block_on(db.tick()).unwrap();
+                block_on(self.server.tick()).unwrap();
+            }
+            block_on(db.tick()).unwrap();
+        };
+        tick();
+        assert!(block_on(client.prepare(&db)).unwrap());
+        let held = self.key.clone().unwrap();
+        client.record_fixture_rotation_check(held.address());
+        block_on(client.keep(held)).unwrap();
+        let titles = Query::from("docs").select(["title"]);
+        // Kept open by the database for as long as it runs.
+        std::mem::forget(
+            block_on(db.subscribe(&db.prepare_query(&titles).unwrap(), Default::default()))
+                .unwrap(),
+        );
+        tick();
+        (client, db, link)
     }
 
     fn sync(&self, online: &[usize]) {
@@ -1013,5 +1067,59 @@ fn a_resolution_arriving_mid_transaction_leaves_its_reads_stable() {
         Some("a B C"),
         "the transaction reads its snapshot's derivation"
     );
+    db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a resolution that lands after a serializable transaction's
+/// snapshot gives a cell the transaction could not derive its value. A
+/// device that holds the merged row and its mark but not the inputs fails
+/// the transaction's strict read `merge-pending`; once the writer's
+/// resolution arrives, the same read in the same transaction returns the
+/// resolution's value. A mark at or before the cut has one effective value
+/// whenever its resolution arrives (protocol §5.7 "Branches"), and the
+/// transaction showed no value before, so its reads stay stable (SPEC 3
+/// `INV-TX-14`).
+///
+/// ```text
+/// late device: begin serializable ── read ──✗ merge-pending
+/// alice-1 (the marked writer) ──resolution──► authority ──► late device
+/// late device: same transaction ── read ──► "a B C"
+/// ```
+#[test]
+fn a_resolution_after_the_snapshot_gives_a_transaction_the_value_it_could_not_derive() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let (_client, db, _link) = net.late_device(9);
+    let tick = || {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            net.sync_all();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    let read = || {
+        block_on(
+            db.tx_ref(open)
+                .all_prepared_at(&query, false, None, ReadTier::LocalOnly),
+        )
+    };
+    let error = read().expect_err("the inputs are not held");
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error:?}"
+    );
+    // The marked write's writer resolves; the resolution reaches the device.
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    tick();
+    let rows = read().expect("the resolution gives the cell its value");
+    let found = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
+    assert_eq!(found.cell("body"), Some(text("a B C")));
     db.abandon_transaction_handle(open).unwrap();
 }

@@ -72,6 +72,8 @@ enum Ref {
 /// A mark as gathered.
 struct Loaded {
     resolution: Option<MergeResolution>,
+    /// A resolution stored after the read's cut ([`MergeMark::after_cut`]).
+    after_cut: Option<MergeResolution>,
     inputs: Option<([Ref; 3], Vec<Vec<u8>>)>,
     row: Option<MergeMarkRow>,
 }
@@ -161,9 +163,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The effective-value inputs of the encrypted text cells of `rows`,
     /// which `prepared` read at `cut` (none: the store's current state),
     /// for the hooks that open them (H12); with `fetch`, what is missing
-    /// is asked for upstream. A resolution the cut does not see is left
-    /// out, so a read at a snapshot derives what the snapshot shows (E2EE
-    /// §5.7 "Serializable transactions", SPEC 3 `INV-TX-14`). Empty
+    /// is asked for upstream. A resolution the cut does not see goes to the
+    /// hooks as [`MergeMark::after_cut`]: they derive the mark as the cut
+    /// shows it (E2EE §5.7 "Serializable transactions", SPEC 3
+    /// `INV-TX-14`), and take that resolution only where they cannot,
+    /// rather than leave the cell `merge-pending`. Empty
     /// without the `e2ee-text-merge` gate, for a table with no encrypted
     /// text column, and for an aggregate.
     pub(crate) async fn merge_cells(
@@ -637,6 +641,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     key: mark.0.clone(),
                     at: mark.1,
                     resolution: found.resolution.clone(),
+                    after_cut: found.after_cut.clone(),
                     inputs: found.inputs.as_ref().map(|(refs, chain)| MergeInputs {
                         base: input(&refs[0]),
                         held: input(&refs[1]),
@@ -671,16 +676,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut mark = None;
         let mut resolution = None;
         // A resolution accepted after the read's cut: the mark is resolved,
-        // but not at the cut, which derives it.
-        let mut resolved_later = false;
+        // but not at the cut. The hooks derive it as the cut shows it, and
+        // take this resolution only where they cannot.
+        let mut after_cut = None;
         for image in &images {
             match self.merge_text(&merges, image, "role").await?.as_deref() {
                 Some("mark") => mark = Some(image),
-                Some("resolution") if cell.cut.is_some_and(|cut| !cut.sees((image.at, None))) => {
-                    resolved_later = true;
-                }
                 Some("resolution") => {
-                    resolution = Some(
+                    let seen = cell.cut.is_none_or(|cut| cut.sees((image.at, None)));
+                    *(if seen {
+                        &mut resolution
+                    } else {
+                        &mut after_cut
+                    }) = Some(
                         match self.merge_text(&merges, image, "kind").await?.as_deref() {
                             Some("merged") => MergeResolution::Merged(
                                 self.merge_bytes(&merges, image, "value")
@@ -697,7 +705,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // What a resolution of it repeats: only a pending mark needs it
         // (one resolved after the cut is not offered for resolving again).
         let mark_row = match mark {
-            Some(image) if resolution.is_none() && !resolved_later => {
+            Some(image) if resolution.is_none() && after_cut.is_none() => {
                 self.mark_row(&merges, image).await?
             }
             _ => None,
@@ -716,16 +724,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(Found::Held(Loaded {
                 resolution,
+                after_cut,
                 inputs: None,
                 row: mark_row,
             }));
         }
         let Some(mark) = mark else {
-            // A resolution stands without its mark; a mark this store does
-            // not hold yet is fetched with its inputs.
-            if resolution.is_some() {
+            // A resolution stands without its mark, one after the cut
+            // included (nothing could derive it here); a mark this store
+            // does not hold yet is fetched with its inputs.
+            if resolution.is_some() || after_cut.is_some() {
                 return Ok(Found::Held(Loaded {
                     resolution,
+                    after_cut,
                     inputs: None,
                     row: None,
                 }));
@@ -743,14 +754,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 fetches.rows.extend(own.rows);
                 Found::Held(Loaded {
                     resolution,
+                    after_cut,
                     inputs: Some(inputs),
                     row: mark_row,
                 })
             }
             (Found::Missing, Some(resolution)) => Found::Held(Loaded {
                 resolution: Some(resolution),
+                after_cut,
                 inputs: None,
                 row: mark_row,
+            }),
+            // Inputs not held: nothing could derive it at the cut, so the
+            // resolution stored since gives its value.
+            (Found::Missing, None) if after_cut.is_some() => Found::Held(Loaded {
+                resolution: None,
+                after_cut,
+                inputs: None,
+                row: None,
             }),
             (Found::Missing, None) => {
                 fetches.marks.extend(own.marks);
