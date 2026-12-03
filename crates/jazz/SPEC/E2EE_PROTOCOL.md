@@ -3912,7 +3912,10 @@ before it, the device has nothing to compare with (§8).
   and a host's own request for the current key (`retryWithCurrentKey`):
   the device document is read before the retry is granted. The write's
   fallback, which runs at or past its deadline, gives that read two
-  seconds of its own and grants nothing if it does not answer.
+  seconds of its own. A store that answers that it was wiped fails the
+  write closed; one that does not answer by then gets the grant as it was
+  before the read, and the write goes on under the current key, a wipe
+  being noticed at the next read or save.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local

@@ -3795,17 +3795,20 @@ impl PrivateStore for HangingLoadStore {
 }
 
 /// Contract: a host write that falls back to the current key at its
-/// deadline grants nothing when its read of the device document does not
-/// answer within that read's own bound: the write stops, and nothing is
-/// sealed.
+/// deadline is granted it when its read of the device document does not
+/// answer within that read's own bound, as without the read: the write is
+/// tried once more and sealed under the current key. (A store that answers
+/// that it was wiped fails the write closed: see
+/// `a_write_past_its_deadline_notices_a_wipe_before_the_current_key`.)
 ///
 /// ```text
 /// alice observes bob's removal (rotation pending)
 /// alice's write: preparation undecided at the deadline
-///   ──► the device document read hangs ──► stop after its bound, no note
+///   ──► the device document read hangs ──► after its bound, last retry
+///   ──► the note is sealed under the current key
 /// ```
 #[test]
-fn a_write_past_its_deadline_whose_device_read_hangs_stops() {
+fn a_write_past_its_deadline_whose_device_read_hangs_uses_the_current_key() {
     within(|| {
         use jazz_e2ee_client::host::bridge::JsStore;
         use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
@@ -3852,16 +3855,25 @@ fn a_write_past_its_deadline_whose_device_read_hangs_stops() {
                 parked.borrow_mut().push(preparation)
             }),
         );
-        assert_eq!(answer, Ok(WriteRetry::Stop));
+        assert_eq!(answer, Ok(WriteRetry::Last));
         assert!(
             started.elapsed() >= std::time::Duration::from_secs(2),
             "the read had its bound"
         );
         store.hang.set(false);
         let written = block_on(db.insert("notes", note(space, "unchecked"), Default::default()));
-        assert!(written.is_err(), "sealed without a grant: {written:?}");
+        assert!(written.is_ok(), "the last retry is refused: {written:?}");
         pump(&server, &db);
-        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert_eq!(
+            count(&server, "notes"),
+            notes + 1,
+            "sealed under the current key"
+        );
+        assert_eq!(
+            count(&server, "__e2ee_space_successors"),
+            0,
+            "no rotation before it"
+        );
         assert!(client.device().is_ok(), "the runtime stays open");
         runtime.stop();
         drop(parked);

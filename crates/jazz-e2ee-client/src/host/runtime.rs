@@ -925,8 +925,11 @@ impl Encryption {
             + Unpin,
     {
         let remaining = || deadline.saturating_duration_since(self.client.shared.now());
-        // The grant reads the device document first. A store that does not
-        // answer in time grants nothing: the write stops, nothing sealed.
+        // The grant reads the device document first, and a store that
+        // answers it was wiped fails the write closed. One that does not
+        // answer in time gets the grant as it was before that read: the
+        // write goes on under the current key, and a wipe is noticed at
+        // the next read or save.
         let fallback = async |reason: &str| -> Result<bool, String> {
             let checked = self
                 .within(
@@ -934,7 +937,13 @@ impl Encryption {
                     CURRENT_KEY_CHECK,
                 )
                 .await;
-            Ok(checked.transpose().map_err(describe)?.unwrap_or(false))
+            match checked {
+                Some(granted) => granted.map_err(describe),
+                None => self
+                    .client
+                    .grant_current_key(space, reason)
+                    .map_err(describe),
+            }
         };
         loop {
             if repeated {
@@ -2542,7 +2551,8 @@ const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
 
 /// How long a write's fallback waits for its read of the device document
 /// before it is granted the current key; it runs at or past the write's
-/// deadline, so it is bounded on its own.
+/// deadline, so it is bounded on its own. Past it, the grant is made
+/// without the read's answer.
 const CURRENT_KEY_CHECK: Duration = Duration::from_secs(2);
 
 /// How long a call that waits for the loop's delivery pass may wait.

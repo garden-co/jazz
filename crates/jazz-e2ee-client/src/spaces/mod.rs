@@ -1727,8 +1727,10 @@ impl E2eeClient {
     }
 
     /// Grants the retry if it may still have the current key, deciding
-    /// again after any read before it.
-    fn grant_current_key(
+    /// again after any read before it. The host's write fallback takes it
+    /// directly when its read of the device document does not answer in
+    /// time.
+    pub(crate) fn grant_current_key(
         &self,
         space: &DbSpaceAddress,
         failure: &str,
