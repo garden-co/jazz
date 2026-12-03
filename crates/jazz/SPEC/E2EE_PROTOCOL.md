@@ -3828,7 +3828,10 @@ before it, the device has nothing to compare with (§8).
   Every acquisition, whatever its outcome, reads the device document, and
   a runtime that finds it gone or holding another device (another runtime
   wiped the store) closes and drops its secrets, as a save into the wiped
-  store would.
+  store would. A write retry granted a held key without an acquisition
+  (the device holds the current version while a rotation is pending or
+  failed, or the write check found the version current) reads it first
+  too, so it fails closed and seals nothing.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local

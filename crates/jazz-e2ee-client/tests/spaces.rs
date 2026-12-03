@@ -3379,6 +3379,57 @@ fn an_offline_write_after_an_observed_removal_uses_the_current_key() {
     });
 }
 
+/// Contract: a write granted the key it holds without an acquisition, as
+/// when the rotation its space needs fails first, notices that another
+/// runtime wiped the store before the grant: it fails closed, drops the
+/// device's secrets, seals nothing and recreates nothing.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// another runtime of alice's device: wipe
+/// alice writes; the rotation is cut off ──► Closed, no note sealed
+/// ```
+#[test]
+fn a_write_granted_the_held_key_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        alice.client.expire_next_rotation_for_test();
+        let written = write_note(&server, &alice, space, "after the wipe");
+        assert!(matches!(written, Err(ClientError::Closed)), "{written:?}");
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(matches!(alice.client.device(), Err(ClientError::Closed)));
+        assert!(store.scopes().is_empty(), "recreated");
+    });
+}
+
 /// Alice's host times out while the authority has yet to answer a rotation
 /// read. Resuming that preparation after the write cannot publish a rotation.
 ///

@@ -1832,14 +1832,14 @@ impl E2eeClient {
                     .is_ok()
             };
             if holds_current {
-                return Ok(true);
+                return self.grant_held_key().await;
             }
             if !online {
                 return Ok(false);
             }
         }
         if ready {
-            return Ok(true);
+            return self.grant_held_key().await;
         }
         if online {
             let acquired = self.acquire_full(db, space).await?;
@@ -1858,6 +1858,15 @@ impl E2eeClient {
             return Ok(false);
         }
         self.prepare_creation(space).await?;
+        Ok(true)
+    }
+
+    /// Grants a write the key this device holds without an acquisition,
+    /// after reading the device document as an acquisition does: when
+    /// another runtime wiped the store, the write fails closed and the
+    /// device's secrets are dropped before anything is sealed (§6.4).
+    async fn grant_held_key(&self) -> Result<bool, ClientError> {
+        self.ensure_not_wiped().await?;
         Ok(true)
     }
 
