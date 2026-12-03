@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -145,6 +146,38 @@ function packNativePair(dest) {
   return { napi: published, platform: { name, tarball: platformTarball } };
 }
 
+/**
+ * The packed jazz-tools with the Inspector UI staged in, as a release packs
+ * it (build-jazz-packages.yml's "Stage inspector overlay assets into
+ * jazz-tools"): the inspector's embedded build copied to
+ * dist/dev/inspector-overlay/embedded and written into
+ * dist/backend/inspector-ui-files.js. Staged into a copy of the tarball, by
+ * the same script, so the workspace's own dist stays as the other suites
+ * expect it.
+ */
+function withInspectorUi(tarball, dest) {
+  const inspectorBuild = join(repo, "packages", "inspector", "dist-embedded");
+  assert.ok(
+    existsSync(join(inspectorBuild, "embedded.html")),
+    "the inspector's embedded build is missing: pnpm --filter inspector run build:embedded",
+  );
+  // The script reads ../../inspector/dist-embedded from its own directory.
+  const work = join(dest, "jazz-tools-with-inspector");
+  cpSync(inspectorBuild, join(work, "inspector", "dist-embedded"), { recursive: true });
+  run("tar", ["-xzf", tarball, "-C", work], dest);
+  const scripts = join(work, "package", "scripts");
+  mkdirSync(scripts, { recursive: true });
+  cpSync(
+    join(packageDir, "scripts", "stage-inspector-overlay.mjs"),
+    join(scripts, "stage-inspector-overlay.mjs"),
+  );
+  run(process.execPath, [join(scripts, "stage-inspector-overlay.mjs")], work);
+  rmSync(scripts, { recursive: true });
+  const staged = join(dest, "jazz-tools-with-inspector.tgz");
+  run("tar", ["-czf", staged, "-C", work, "package"], dest);
+  return staged;
+}
+
 function consumerApp(root, tarballs) {
   writeFileSync(
     join(root, "package.json"),
@@ -268,7 +301,7 @@ test(
     mkdirSync(project);
     try {
       const tarballs = {
-        tools: pack(packageDir, packs),
+        tools: withInspectorUi(pack(packageDir, packs), packs),
         ...packNativePair(packs),
         wasm: pack(join(repo, "crates", "jazz-wasm"), packs),
       };

@@ -80,9 +80,10 @@ const STEPS = [
       "--only",
     ],
   ],
-  // The Inspector UI as a release packs it (build-jazz-packages.yml's "Stage
-  // inspector overlay assets into jazz-tools"): the test checks a route
-  // serves it, and that its WASM builds aren't traced in beside it.
+  // The inspector's embedded build, which the test stages into its packed
+  // jazz-tools as a release does: it checks a route serves the Inspector, and
+  // that its WASM builds aren't traced in beside it. tools-other's prelude
+  // builds it for the full suite.
   [
     "node",
     [
@@ -95,7 +96,6 @@ const STEPS = [
       "build:embedded",
     ],
   ],
-  ["pnpm", ["--filter", "jazz-tools", "run", "stage:inspector-overlay"]],
   [
     "node",
     [
