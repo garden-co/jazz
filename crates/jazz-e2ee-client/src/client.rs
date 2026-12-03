@@ -1210,6 +1210,14 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().expire_next_rotation = true;
     }
 
+    /// Marks `address` as needing rotation, as a pass that read a member's
+    /// removal would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_rotation_pending_for_test(&self, address: &SpaceAddress) {
+        self.shared.keys.borrow_mut().mark_pending(address);
+    }
+
     /// Makes every delivery pass drop its writes instead of publishing
     /// them, as a server that hides them would make them look.
     #[doc(hidden)]

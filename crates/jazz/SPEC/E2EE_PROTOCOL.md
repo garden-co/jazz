@@ -3386,7 +3386,10 @@ commit alone and makes no later write of its writer
 `predecessor_rejected`. A `merged` value is always fresh ciphertext, even
 when it equals `sent` (a "same as sent" marker would tell Core whether the
 merge changed anything), sealed under the newest key the resolver holds
-(§5.2), so a merge across a rotation lands in the new version. It is a cell
+(§5.2), so a merge across a rotation lands in the new version. A resolver
+seals only under a key a write of the row would be given at once: while the
+space waits for a rotation (§3.5), it does not resolve, since it neither
+rotates nor reads the device document for the held key (§6.4). It is a cell
 record with the target cell's context (§4.1); `at` is not in the context,
 so the value decrypts exactly as a write of that cell. The resolution row's
 key binds it to its mark instead. On a refusal (§7):
