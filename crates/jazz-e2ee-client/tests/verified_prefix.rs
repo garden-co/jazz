@@ -1343,13 +1343,24 @@ fn a_failing_record_read_before_its_root_is_held_is_reported_before_it_is_replac
     });
 }
 
+/// How a record save that met another writer's shallower record ends.
+#[derive(Clone, Copy, PartialEq)]
+enum SaveEnd {
+    /// Its retry fails: the record it met has been checked.
+    RetryFails,
+    /// Every attempt meets the shallower record again, and the save gives
+    /// up: the record last met waits to be checked.
+    GivesUp,
+}
+
 /// Bob's runtime after a record save met another writer's shallower
-/// record and its retry failed: bob verified R ── s1 ── s2 (record 2,
+/// record and did not succeed: bob verified R ── s1 ── s2 (record 2,
 /// pinned), alice added s3, and bob's save of record 3 met record 1, put
-/// there by the other writer, and the retry failed. The store holds
+/// there by the other writer, then ended as `end` says. The store holds
 /// record 1. Returns alice, bob's runtime, the space and his reports.
 fn after_a_failed_save_over_a_shallower_record(
     server: &Db,
+    end: SaveEnd,
 ) -> (Device, Device, uuid::Uuid, Rc<RefCell<Vec<Report>>>) {
     let (alice, bob, space) = shared_space(server);
     alice.rotate(server, space);
@@ -1360,8 +1371,8 @@ fn after_a_failed_save_over_a_shallower_record(
     assert_eq!(bob.acquire(server, space).unwrap(), SpaceKeyState::Held);
     assert_eq!(recorded_depth(&bob), 2);
 
-    // Armed, the next record save first meets record 1 and the retry
-    // fails.
+    // Armed, the next record save first meets record 1, and the retry
+    // fails or meets it again.
     let saves = Rc::new(std::cell::Cell::new(None::<u32>));
     let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(bob.store.clone(), {
         let (store, saves, name) = (bob.store.clone(), saves.clone(), name.clone());
@@ -1373,7 +1384,7 @@ fn after_a_failed_save_over_a_shallower_record(
             }
             Box::pin(async move {
                 match step {
-                    Some(0) => {
+                    Some(step) if step == 0 || (end == SaveEnd::GivesUp && step < 3) => {
                         let incarnation = store.open_scope(scope).await.unwrap();
                         let current = store.load(scope, doc).await.unwrap().map(|s| s.revision);
                         store
@@ -1382,7 +1393,9 @@ fn after_a_failed_save_over_a_shallower_record(
                             .unwrap();
                         Ok(())
                     }
-                    Some(1) => Err(StoreError::Failed("the retry fails".to_owned())),
+                    Some(1) if end == SaveEnd::RetryFails => {
+                        Err(StoreError::Failed("the retry fails".to_owned()))
+                    }
                     _ => Ok(()),
                 }
             })
@@ -1406,11 +1419,18 @@ fn after_a_failed_save_over_a_shallower_record(
     saves.set(Some(0));
     let failed = runtime.acquire(server, space);
     assert!(failed.is_err(), "{failed:?}");
-    assert_eq!(
-        saves.get(),
-        Some(2),
-        "the conflict and the failed retry ran"
-    );
+    let (attempts, ended) = match end {
+        SaveEnd::RetryFails => (
+            2,
+            matches!(&failed, Err(ClientError::Store(StoreError::Failed(_)))),
+        ),
+        SaveEnd::GivesUp => (
+            3,
+            matches!(&failed, Err(ClientError::Store(StoreError::Conflict))),
+        ),
+    };
+    assert_eq!(saves.get(), Some(attempts), "every attempt ran");
+    assert!(ended, "{failed:?}");
     assert_eq!(recorded_depth(&runtime), 1);
     (alice, runtime, space, seen)
 }
@@ -1430,7 +1450,8 @@ fn after_a_failed_save_over_a_shallower_record(
 fn a_shallower_record_met_on_save_never_replaces_the_verified_pin() {
     within(|| {
         let server = secure_authority_with(&EncryptionSettings::default(), None);
-        let (alice, runtime, space, seen) = after_a_failed_save_over_a_shallower_record(&server);
+        let (alice, runtime, space, seen) =
+            after_a_failed_save_over_a_shallower_record(&server, SaveEnd::RetryFails);
 
         runtime
             .client
@@ -1463,7 +1484,8 @@ fn a_shallower_record_met_on_save_never_replaces_the_verified_pin() {
 fn a_record_save_is_decided_by_the_stored_record_not_the_pin() {
     within(|| {
         let server = secure_authority_with(&EncryptionSettings::default(), None);
-        let (alice, runtime, space, seen) = after_a_failed_save_over_a_shallower_record(&server);
+        let (alice, runtime, space, seen) =
+            after_a_failed_save_over_a_shallower_record(&server, SaveEnd::RetryFails);
 
         runtime
             .client
@@ -1484,6 +1506,41 @@ fn a_record_save_is_decided_by_the_stored_record_not_the_pin() {
             .client
             .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
         let refused = reopened.acquire(&server, space);
+        assert!(
+            matches!(refused, Err(ClientError::ChainFork)),
+            "{refused:?}"
+        );
+        let reported = forks(&seen.borrow());
+        assert!(
+            matches!(reported.as_slice(), [Report::ChainFork { depth: 2, .. }]),
+            "{reported:?}"
+        );
+    });
+}
+
+/// Contract: the pin does not go back when the runtime reads a record
+/// either. A save that met another writer's shallower record on every
+/// attempt gives up, and that record waits to be checked; the next
+/// acquisition checks it, valid but shallower than the prefix the runtime
+/// verified, and keeps that prefix pinned: a read that hides a version
+/// inside it is still a fork.
+///
+/// ```text
+/// bob verified R ── s1 ── s2 (record 2, pinned)
+/// alice adds s3; bob's record save meets record 1 on every attempt
+/// bob, shown R ── s1 ── s3 (s2 hidden): record 1 read ──► fork at 2
+/// ```
+#[test]
+fn a_shallower_record_read_never_replaces_the_verified_pin() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, runtime, space, seen) =
+            after_a_failed_save_over_a_shallower_record(&server, SaveEnd::GivesUp);
+
+        runtime
+            .client
+            .set_server_view_for_test(Some(hiding_version(&alice, space, 2)));
+        let refused = runtime.acquire(&server, space);
         assert!(
             matches!(refused, Err(ClientError::ChainFork)),
             "{refused:?}"
