@@ -8,7 +8,7 @@
 //! Shutdown joins the owner, so the store is closed when it returns.
 //!
 //! One app's state is one SQLite file: the owner thread is also the only
-//! connection to it. It starts before the runtime does (an [`AppStore`]),
+//! writer. It starts before the runtime does (an [`AppStore`]),
 //! serving the server's host tables (catalogue, account registry), and the
 //! runtime's [`Db`] opens on the same connection once a schema is known.
 
@@ -69,9 +69,36 @@ use tokio::sync::{oneshot, watch};
 /// Encoded frames exchanged with a host transport.
 pub type AbiBytes = Vec<u8>;
 
-/// Opens connections to the same host-managed SQLite database.
+/// Opens a typed store owner for a configured host database.
+pub trait ManagedDatabase: Send + Sync + 'static {
+    #[cfg(feature = "native")]
+    fn open_store(self: Arc<Self>, storage: &StorageConfig) -> Result<AppStore, String>;
+
+    /// Check host-specific deployment constraints before opening the database.
+    #[cfg(feature = "native")]
+    fn validate_server(
+        &self,
+        _app: jazz::tools::AppId,
+        _blobs: &crate::server::BlobStore,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl<C, F> ManagedDatabase for F
+where
+    C: jazz::storage::SqlConnection + Send,
+    F: Fn() -> jazz::storage::Storage<C> + Send + Sync + 'static,
+{
+    #[cfg(feature = "native")]
+    fn open_store(self: Arc<Self>, storage: &StorageConfig) -> Result<AppStore, String> {
+        AppStore::open_provider(self, storage)
+    }
+}
+
+/// A configured managed database.
 #[derive(Clone)]
-pub struct ManagedStore(pub Arc<dyn Fn() -> jazz::storage::Storage + Send + Sync>);
+pub struct ManagedStore(pub Arc<dyn ManagedDatabase>);
 
 impl std::fmt::Debug for ManagedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,17 +116,30 @@ impl Eq for ManagedStore {}
 /// Where the runtime keeps its store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageConfig {
-    source: SqliteSource,
+    backend: StorageBackend,
     blobs: Blobs,
     /// The store thread's stack, if not Rust's default for spawned threads.
     store_stack: Option<usize>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SqliteSource {
-    InMemory,
+/// Where the server and runtime open their row store.
+///
+/// `Persistent` keeps the runtime's rows, the catalogue and the account
+/// registry in one SQLite file, `jazz.sqlite`, in the data directory.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum StorageBackend {
+    /// The host supplies the SQLite connection, as Rivet does for each actor.
     Managed(ManagedStore),
-    File(PathBuf),
+    InMemory,
+    Persistent {
+        path: PathBuf,
+    },
+}
+
+impl StorageBackend {
+    pub fn managed(store: impl ManagedDatabase) -> Self {
+        Self::Managed(ManagedStore(Arc::new(store)))
+    }
 }
 
 /// Where a SQLite store keeps settled large-value bytes.
@@ -139,29 +179,26 @@ impl PartialEq for NetworkChunkStore {
 impl Eq for NetworkChunkStore {}
 
 impl StorageConfig {
-    pub fn in_memory() -> Self {
+    /// Configure a row store with in-database blobs.
+    pub fn new(backend: StorageBackend) -> Self {
         Self {
-            source: SqliteSource::InMemory,
+            backend,
             blobs: Blobs::InFile,
             store_stack: None,
         }
     }
 
+    pub fn in_memory() -> Self {
+        Self::new(StorageBackend::InMemory)
+    }
+
     pub fn managed(store: ManagedStore) -> Self {
-        Self {
-            source: SqliteSource::Managed(store),
-            blobs: Blobs::InFile,
-            store_stack: None,
-        }
+        Self::new(StorageBackend::Managed(store))
     }
 
     /// The durable store inside a server data directory.
     pub fn data_dir(path: impl Into<PathBuf>) -> Self {
-        Self {
-            source: SqliteSource::File(path.into().join("jazz.sqlite")),
-            blobs: Blobs::InFile,
-            store_stack: None,
-        }
+        Self::new(StorageBackend::Persistent { path: path.into() })
     }
 
     /// The same store, with settled large-value bytes kept as files in
@@ -173,7 +210,7 @@ impl StorageConfig {
     /// The same store, with settled large-value bytes in `blobs`. In memory
     /// it changes nothing.
     pub fn with_blobs(mut self, blobs: Blobs) -> Self {
-        if !matches!(self.source, SqliteSource::InMemory) {
+        if !matches!(self.backend, StorageBackend::InMemory) {
             self.blobs = blobs;
         }
         self
@@ -414,15 +451,18 @@ impl From<CatalogueApplyError> for String {
 
 // ---- owner thread -------------------------------------------------------------
 
-struct Owner {
-    db: Db,
+struct Owner<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    db: Db<C>,
     sessions: HashMap<ServerSession, OwnerSession>,
     /// The bounds on output held for clients (see [`EgressLimits`]).
     limits: EgressLimits,
     /// Sessions closed for falling behind, by reason.
     sheds: EgressSheds,
     /// Thin client connections (SPEC 8.14), which are not sync sessions.
-    thin: HashMap<ServerSession, thin::ThinSession>,
+    thin: HashMap<ServerSession, thin::ThinSession<C>>,
     /// The tick in progress's time slice, shared with every session's queues.
     slice: Rc<TickSlice>,
     catalogue: Catalogue,
@@ -575,6 +615,10 @@ struct SessionQueues {
     /// This tick took some of them.
     early_served: std::cell::Cell<bool>,
     slice: Rc<TickSlice>,
+    /// The optional wire features the session's link negotiated, which the
+    /// engine reads through [`Transport::features`]: none until the host
+    /// names them ([`Owner::set_session_features`]).
+    features: std::cell::Cell<jazz::wire::WireFeatures>,
 }
 
 /// How many sessions the tick in progress takes inbound messages from,
@@ -733,6 +777,7 @@ impl SessionQueues {
             early: std::cell::Cell::new(0),
             early_served: std::cell::Cell::new(false),
             slice,
+            features: std::cell::Cell::new(jazz::wire::FEATURE_NONE),
         }
     }
 
@@ -1103,6 +1148,10 @@ impl Transport for SessionTransport {
         queues.budget.set(budget - 1);
         queues.take()
     }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.0.features.get()
+    }
 }
 
 /// What the store's catalogue admitted, read from its rows (see
@@ -1191,7 +1240,7 @@ fn with_permissions(
     JazzSchema::new(&source).map_err(|error| format!("invalid schema permissions: {error}"))
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// Tests: the core holds nothing open between the pieces of work it
     /// serves, so that it also runs where storage cannot keep a
     /// transaction open across calls (Durable Objects' `transactionSync`).
@@ -1222,10 +1271,11 @@ impl Owner {
 type InitialCatalogue = (CatalogueChange, crate::portable::deployment::KeptValues);
 
 /// Make the account registry's tables in `db`'s store, inside the scope the
-/// caller has open (`HostTables::host_sql` nests a savepoint in it).
-async fn open_registry_tables(db: &Db) -> Result<(), jazz::db::Error> {
-    use jazz::host::HostTables;
-    db.host_sql(&mut async |conn: &jazz::storage::Storage| {
+/// caller has open.
+async fn open_registry_tables(
+    db: &Db<impl jazz::storage::SqlConnection + Send>,
+) -> Result<(), jazz::db::Error> {
+    db.host_write("jazz_account_registry_open", async |conn| {
         crate::portable::accounts::open(conn)
             .await
             .map_err(|error| format!("open the account registry: {error}"))
@@ -1239,7 +1289,7 @@ fn schema_encrypts<'a>(mut table_names: impl Iterator<Item = &'a str>) -> bool {
     table_names.any(|name| name == jazz::tools::deployment::artifact::system_tables::MEMBERS)
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// Open the runtime on `file` with the native host's chunk store (see
     /// [`Self::open_on`]): a network one gets its I/O runner, which wakes
     /// the store thread through `wake`.
@@ -1247,7 +1297,7 @@ impl Owner {
     #[allow(clippy::too_many_arguments)]
     fn open(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         chunk_store: Option<ChunkStoreChoice>,
         wake: std_mpsc::Sender<Work>,
         any_stored_catalogue: bool,
@@ -1319,7 +1369,7 @@ impl Owner {
     /// commit together or not at all.
     fn open_on(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         initial: Option<InitialCatalogue>,
@@ -1626,6 +1676,20 @@ impl Owner {
             },
         );
         Ok(())
+    }
+
+    /// The wire features `session`'s link negotiated: the engine serves it
+    /// by them (an encrypted text write from a link without
+    /// `FEATURE_ENCRYPTED_TEXT_MERGE` is refused, say). Set before the
+    /// session's first message.
+    pub(super) fn set_session_features(
+        &mut self,
+        session: ServerSession,
+        features: jazz::wire::WireFeatures,
+    ) {
+        if let Some(owner_session) = self.sessions.get(&session) {
+            owner_session.queues.features.set(features);
+        }
     }
 
     /// Queue `frames`' messages for the engine. `ingress` stays held until

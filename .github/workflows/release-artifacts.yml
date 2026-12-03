@@ -14,6 +14,11 @@ name: Release artifacts
 #                      with a throwaway key (publish re-signs it)
 #   release-swift      JazzFFI.xcframework.zip, JazzFFI.xcframework.zip.checksum
 #   release-swift-mirror  the assembled garden-co/jazz-swift tree, verified
+#   release-rivet      crates/*.crate: jazz-rivet and the Jazz crates it needs,
+#                      packaged as crates.io gets them; jazz-rivet-linux-x64,
+#                      installed from those files with `cargo install --locked`
+#                      (glibc, for the gate's adopter check, not for users yet);
+#                      SHA256SUMS-rivet
 #   release-manifest   manifest.json: sha, tree, version, run, publish order,
 #                      every file's artifact and sha256
 # plus the intermediate artifacts publish-jazz-tools-alpha.yml downloads
@@ -161,6 +166,60 @@ jobs:
       # give the same checksum.
       reproduce: ${{ needs.resolve.outputs.release == 'true' }}
 
+  # The Rivet core reaches users only as `cargo install --locked
+  # jazz-rivet@<version>` from crates.io, after the final publish. Here it is
+  # packaged as crates.io will get it (publish-crates.mjs, the code publish
+  # runs) and installed from those .crate files the way users install it,
+  # offline, outside the workspace (install-packaged-crate.mjs), so the RC
+  # gate runs the core users will build. No cache: a release build compiles
+  # from the packages alone.
+  rivet:
+    name: Package and install jazz-rivet
+    needs: resolve
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
+          rust-cache: "false"
+          setup-node: "false"
+
+      # The scripts need only Node's standard library, on the repo's Node version.
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: ${{ env.JAZZ_TRUSTED_CACHE == 'true' }}
+
+      - name: Package jazz-rivet and the Jazz crates it needs
+        run: node dev/scripts/publish-crates.mjs --package "${RUNNER_TEMP}/release-rivet/crates" jazz-rivet
+
+      - name: cargo install --locked jazz-rivet from the packages
+        run: |
+          set -euo pipefail
+          node dev/scripts/install-packaged-crate.mjs "${RUNNER_TEMP}/release-rivet/crates" jazz-rivet "${RUNNER_TEMP}/rivet-root"
+          out="${RUNNER_TEMP}/release-rivet"
+          cp "${RUNNER_TEMP}/rivet-root/bin/jazz-rivet" "${out}/jazz-rivet-linux-x64"
+          test -s "${out}/crates/jazz-rivet-${VERSION}.crate"
+          cd "${out}"
+          find . -type f ! -name SHA256SUMS-rivet | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS-rivet
+          cat SHA256SUMS-rivet
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-rivet
+          path: ${{ runner.temp }}/release-rivet
+          if-no-files-found: error
+
   # A plain Vercel Function importing createJazz from jazz-tools/backend,
   # traced from the uploaded release-npm tarballs as Vercel traces it, must
   # stay under budget (200 MB; Vercel refuses 250 MB; beta.3 traced to 414 MB,
@@ -202,7 +261,7 @@ jobs:
   # runs, attests every file's build provenance.
   manifest:
     name: Manifest
-    needs: [resolve, packages, languages, swift]
+    needs: [resolve, packages, languages, swift, rivet]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -225,13 +284,13 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         with:
-          pattern: "{language-artifacts,JazzFFI.xcframework,jazz-swift-mirror,release-server,release-npm,jazz-kotlin-maven}"
+          pattern: "{language-artifacts,JazzFFI.xcframework,jazz-swift-mirror,release-server,release-npm,jazz-kotlin-maven,release-rivet}"
           path: out
       - if: steps.dl.outcome == 'failure'
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         timeout-minutes: 8
         with:
-          pattern: "{language-artifacts,JazzFFI.xcframework,jazz-swift-mirror,release-server,release-npm,jazz-kotlin-maven}"
+          pattern: "{language-artifacts,JazzFFI.xcframework,jazz-swift-mirror,release-server,release-npm,jazz-kotlin-maven,release-rivet}"
           path: out
       - name: Name the directories as the manifest lists them
         run: |
@@ -241,7 +300,7 @@ jobs:
           mv JazzFFI.xcframework release-swift
           mv jazz-swift-mirror release-swift-mirror
           mv jazz-kotlin-maven release-maven
-          test -d release-server && test -d release-npm
+          test -d release-server && test -d release-npm && test -d release-rivet
           ls
 
       - name: Check and write manifest.json
@@ -251,6 +310,8 @@ jobs:
           (cd release-languages && sha256sum -c SHA256SUMS-languages)
           (cd release-server && sha256sum -c SHA256SUMS)
           (cd release-npm && sha256sum -c NPM-SHA256SUMS)
+          (cd release-rivet && sha256sum -c SHA256SUMS-rivet)
+          test -s "release-rivet/crates/jazz-rivet-${VERSION}.crate"
           test -s release-languages/libjazz_ffi-source.txt
           test "$(cat release-languages/libjazz_ffi-source.txt)" = "${SHA}"
           test -s "release-languages/jazz-kotlin-${VERSION}.jar"
@@ -344,4 +405,7 @@ jobs:
             out/release-npm/*
             out/release-languages/*
             out/release-swift/*
+            out/release-rivet/jazz-rivet-linux-x64
+            out/release-rivet/SHA256SUMS-rivet
+            out/release-rivet/crates/*.crate
             out/manifest.json

@@ -87,6 +87,10 @@ pub fn is_system_table(name: &str) -> bool {
 /// deleted (rows of every system table are never updated).
 pub const MEMBERS_TABLE: &str = "__e2ee_members";
 
+/// The system table of text merges on encrypted columns (E2EE protocol
+/// §1.3, §5.7): Core's marks and the clients' resolutions.
+pub const MERGE_RESOLUTIONS_TABLE: &str = "__e2ee_merge_resolutions";
+
 /// Optional, null-defaulted columns added by Jazz, by fragment version
 /// and table. Schema construction and runtime lens admission share the
 /// full descriptor so that a different type or default cannot be admitted.

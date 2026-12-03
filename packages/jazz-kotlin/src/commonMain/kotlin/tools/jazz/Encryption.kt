@@ -94,9 +94,24 @@ public data class Device(
 @Serializable
 public data class SpaceMember(val id: String, val scopeId: String, val identifier: String, val accountId: String)
 
-/** The deliveries written and the spaces whose delivery failed in one pass. */
+/** A space a delivery pass failed over: its scope (table identity) and row. */
 @Serializable
-public data class KeyDeliveryResult(val delivered: Long, val failed: Long)
+public data class DeliverySpace(val scopeId: String, val id: String)
+
+/** A space whose delivery pass failed, and why: `"<code>: <message>"`. */
+@Serializable
+public data class DeliveryFailure(val space: DeliverySpace, val reason: String)
+
+/**
+ * The deliveries written and the spaces whose delivery failed in one pass, each
+ * failed space in [failures] with its reason.
+ */
+@Serializable
+public data class KeyDeliveryResult(
+    val delivered: Long,
+    val failed: Long,
+    val failures: List<DeliveryFailure> = emptyList(),
+)
 
 /**
  * The app's end-to-end encryption ([Jazz.encryption]): this device's account, its
@@ -185,7 +200,8 @@ public class Encryption internal constructor(
 
     /**
      * Runs a delivery pass for new members, newly approved devices and rotated spaces.
-     * Check the result's [KeyDeliveryResult.failed] count for failures within the pass.
+     * Check the result's [KeyDeliveryResult.failed] count for failures within the pass,
+     * and [KeyDeliveryResult.failures] for each failed space and its reason.
      */
     public suspend fun keysDeliver(): KeyDeliveryResult =
         jazzJson.decodeFromJsonElement(KeyDeliveryResult.serializer(), call("keysDeliver"))

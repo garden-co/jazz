@@ -11,7 +11,11 @@
 //! exact range they are bound as decimal text (under the statement's
 //! `CAST(? AS INTEGER)`) and read through that projection's text. Database
 //! bytes are unchanged.
-use jazz::storage::{self, Backend, Cursor, SqlError, SqlResult, Storage, Value};
+use jazz::storage::{self, Cursor, SqlError, SqlResult, Storage, Value};
+use jazz::{
+    db::Error,
+    storage::{host::HostScopes, SqlConnection},
+};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -283,16 +287,19 @@ extern "C" {
     fn jazz_do_next(result: &JsValue) -> Result<Vec<u8>, JsValue>;
 }
 
-#[derive(Clone)]
 struct ObjectSql {
-    storage: ObjectStorage,
+    scopes: HostScopes<ObjectStorage>,
 }
+// SAFETY: this target has a single thread. Chunk-reader hooks can own the
+// connection without moving its JavaScript storage handle to another thread.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+unsafe impl Send for ObjectSql {}
+
 struct ObjectCursor {
     result: JsValue,
     columns: Vec<String>,
     row: Vec<Value>,
 }
-#[async_trait::async_trait(?Send)]
 impl Cursor for ObjectCursor {
     fn columns(&self) -> &[String] {
         &self.columns
@@ -314,11 +321,11 @@ impl Cursor for ObjectCursor {
         Ok(Some(&self.row))
     }
 }
-impl ObjectSql {
+impl ObjectStorage {
     /// Run `query`; `exact` reads its cells (a query), else only drains it.
     fn cursor(&self, query: &str, bindings: &[Value], exact: bool) -> SqlResult<ObjectCursor> {
-        let result = jazz_do_query(&self.storage, query, &encode(bindings)?, exact, "")
-            .map_err(sql_error)?;
+        let result =
+            jazz_do_query(self, query, &encode(bindings)?, exact, "").map_err(sql_error)?;
         let columns = jazz_do_columns(&result)
             .iter()
             .map(|v| v.as_string().unwrap_or_default())
@@ -339,12 +346,70 @@ impl ObjectSql {
     }
 }
 
-#[async_trait::async_trait(?Send)]
-impl Backend for ObjectSql {
-    async fn query(&self, sql: &str, parameters: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
-        storage::durable_object_refusal(sql, true)?;
-        Ok(Box::new(self.cursor(sql, parameters, true)?))
+impl SqlConnection for ObjectSql {
+    jazz::storage::host_sql_handles!(scopes, ObjectStorage, ObjectCursor);
+    async fn query<'a>(stmt: &'a mut Self::Stmt<'_>) -> SqlResult<Self::Rows<'a>> {
+        stmt.query(async |conn, sql, parameters| {
+            storage::durable_object_refusal(sql, true)?;
+            conn.cursor(sql, parameters, true)
+        })
+        .await
     }
+    async fn execute(stmt: &mut Self::Stmt<'_>) -> SqlResult<usize> {
+        stmt.execute(ObjectStorage::execute).await
+    }
+    async fn execute_batch(&self, sql: &str) -> SqlResult<()> {
+        self.scopes
+            .command(async |conn| {
+                let mut start = 0;
+                for (end, _) in sql.match_indices(';') {
+                    let statement = &sql[start..=end];
+                    if complete(statement) {
+                        conn.execute(statement, &[]).await?;
+                        start = end + 1;
+                    }
+                }
+                if !sql[start..].trim().is_empty() {
+                    conn.execute(&sql[start..], &[]).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+    async fn transaction(
+        &self,
+        name: &str,
+        bind_root: bool,
+        body: impl AsyncFnOnce(Option<Self>) -> bool,
+    ) -> Result<(), Error> {
+        self.scopes
+            .transaction(
+                name,
+                bind_root,
+                async |scopes| body(Some(Self { scopes })).await,
+                ObjectStorage::transaction,
+            )
+            .await
+    }
+    async fn last_insert_rowid(&self) -> SqlResult<i64> {
+        self.scopes
+            .command(async |conn| conn.scalar("SELECT last_insert_rowid()").await)
+            .await
+    }
+    async fn total_changes(&self) -> SqlResult<u64> {
+        self.scopes
+            .command(async |conn| {
+                conn.scalar("SELECT total_changes()")
+                    .await
+                    .map(|n| n as u64)
+            })
+            .await
+    }
+    fn max_parameters(&self) -> SqlResult<usize> {
+        Ok(100)
+    }
+}
+impl ObjectStorage {
     async fn execute(&self, sql: &str, parameters: &[Value]) -> SqlResult<usize> {
         storage::durable_object_refusal(sql, false)?;
         let first = sql
@@ -371,37 +436,13 @@ impl Backend for ObjectSql {
             _ => Ok(0),
         }
     }
-    async fn execute_script(&self, script: &str) -> SqlResult<()> {
-        let mut start = 0;
-        for (end, _) in script.match_indices(';') {
-            let statement = &script[start..=end];
-            if complete(statement) {
-                self.execute(statement, &[]).await?;
-                start = end + 1;
-            }
-        }
-        if !script[start..].trim().is_empty() {
-            self.execute(&script[start..], &[]).await?;
-        }
-        Ok(())
-    }
-    async fn transaction(&self, body: storage::TransactionBody<'_>) -> SqlResult<()> {
+
+    async fn transaction(&self, body: storage::TransactionBody<'_, Self>) -> SqlResult<()> {
         storage::transaction_sync(std::sync::Arc::new(self.clone()), body, |body| {
             let mut callback = || body();
             let closure = wasm_bindgen::closure::ScopedClosure::borrow_mut_aborting(&mut callback);
-            jazz_do_scope(&self.storage, closure.as_ref().unchecked_ref()).map_err(sql_error)
+            jazz_do_scope(self, closure.as_ref().unchecked_ref()).map_err(sql_error)
         })
-    }
-    async fn last_insert_rowid(&self) -> SqlResult<i64> {
-        self.scalar("SELECT last_insert_rowid()").await
-    }
-    async fn total_changes(&self) -> SqlResult<u64> {
-        self.scalar("SELECT total_changes()")
-            .await
-            .map(|n| n as u64)
-    }
-    fn max_parameters(&self) -> usize {
-        100
     }
 }
 fn bridge_error(message: String) -> SqlError {
@@ -582,8 +623,10 @@ fn complete(query: &str) -> bool {
 
 /// A Durable Object's SQL (`ctx.storage`, with `sql.exec` and
 /// `transactionSync`) as a Jazz store.
-pub fn durable_object_storage(storage: ObjectStorage) -> Storage {
-    Storage::from_backend(ObjectSql { storage })
+fn durable_object_storage(storage: ObjectStorage) -> Storage<ObjectSql> {
+    Storage::from_connection(ObjectSql {
+        scopes: HostScopes::new(storage),
+    })
 }
 
 /// Test-only checks the workerd smoke test runs inside a Durable Object
@@ -591,7 +634,7 @@ pub fn durable_object_storage(storage: ObjectStorage) -> Storage {
 /// the object's own SQL.
 #[cfg(feature = "durable-object-tests")]
 mod smoke {
-    use super::{durable_object_storage, ObjectStorage};
+    use super::{durable_object_storage, ObjectSql, ObjectStorage};
     use jazz::db::{block_on, Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier};
     use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
     use jazz::query::Query;
@@ -601,7 +644,7 @@ mod smoke {
     use std::collections::BTreeMap;
     use wasm_bindgen::prelude::*;
 
-    fn open(storage: ObjectStorage) -> Result<Db, JsValue> {
+    fn open(storage: ObjectStorage) -> Result<Db<ObjectSql>, JsValue> {
         let policies = TablePolicies::new()
             .with_select(PolicyExpr::True)
             .with_insert(PolicyExpr::True)
@@ -654,7 +697,7 @@ mod smoke {
         use jazz::db::{Error, ErrorCode};
         let storage = durable_object_storage(storage);
         let sql = |e: jazz::storage::SqlError| Error::new(ErrorCode::Storage, e.to_string());
-        let insert = |s: &jazz::storage::Storage, v: i64| {
+        let insert = |s: &jazz::storage::Storage<ObjectSql>, v: i64| {
             jazz::db::block_on(s.execute("INSERT INTO smoke_scopes (v) VALUES (?1)", [v]))
                 .map(drop)
                 .map_err(sql)
@@ -681,7 +724,7 @@ mod smoke {
         let rows: Vec<i64> = jazz::db::block_on(
             jazz::db::block_on(
                 storage
-                    .prepare("SELECT v FROM smoke_scopes ORDER BY v")
+                    .prepare("SELECT v FROM smoke_scopes ORDER BY v", false)
                     .map_err(sql)?
                     .query_map([], |row| row.get::<_, i64>(0)),
             )
@@ -1123,7 +1166,7 @@ mod smoke {
 /// prelude and first frames, `receive` its later messages, `tick`, and
 /// send what `output` returns.
 mod core_host {
-    use super::{durable_object_storage, ObjectStorage};
+    use super::{durable_object_storage, ObjectSql, ObjectStorage};
     use crate::socket_attachment::{SavedReads, SocketAttachment};
     use jazz_server::portable::accounts::{
         self, AccountRoute, RouteAuthority, RouteBody, RouteContext,
@@ -1139,7 +1182,8 @@ mod core_host {
     use jazz_server::portable::websocket_codec::{
         decode_ws_encoded_frame_batch, encode_ws_frame_batches, ws_foreign_version_refusal,
     };
-    use jazz_server::runtime::{ServerCore, ServerSession};
+    use jazz_server::runtime::ServerSession;
+    type ServerCore = jazz_server::runtime::ServerCore<ObjectSql>;
     use std::collections::{HashMap, VecDeque};
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::prelude::*;
@@ -1539,6 +1583,12 @@ mod core_host {
                 admission.trust,
             )
             .map_err(js)?;
+            // A restored socket's link negotiated what its client offered
+            // and this build serves.
+            core.set_session_features(
+                session,
+                admission.client_features & jazz::wire::current_wire_features(),
+            );
             let replay = match frames {
                 SavedReads::Thin { version, requests } => {
                     core.restore_thin(session, version, requests)
@@ -1741,6 +1791,7 @@ mod core_host {
                     ));
                 }
             };
+            core.set_session_features(session, hello.features);
             let socket = self.install_socket(
                 session,
                 link.thin,
@@ -2131,7 +2182,7 @@ mod core_host {
                 "test/panic-rows" => {
                     use jazz::storage::OptionalExtension;
                     let rows = storage
-                        .prepare_cached("SELECT count(*) FROM _jazz_test_panic")
+                        .prepare("SELECT count(*) FROM _jazz_test_panic", true)
                         .and_then(|mut statement| {
                             jazz::db::block_on(statement.query_row([], |row| row.get::<_, i64>(0)))
                                 .optional()
@@ -2147,7 +2198,7 @@ mod core_host {
                 "test/inline-large-values" => {
                     let count = |sql: &str| {
                         storage
-                            .prepare_cached(sql)
+                            .prepare(sql, true)
                             .and_then(|mut statement| {
                                 jazz::db::block_on(
                                     statement.query_row([], |row| row.get::<_, i64>(0)),
@@ -2285,7 +2336,7 @@ mod core_host {
         fn open_server_core(
             &self,
             schema: jazz::schema::JazzSchema,
-            file: jazz::host::StoreFile,
+            file: jazz::host::StoreFile<ObjectSql>,
             any_stored: bool,
         ) -> Result<ServerCore, String> {
             let chunk_store = self.blobs.then(|| {
@@ -2476,14 +2527,14 @@ mod core_host {
 
     /// The app id the object keeps in its own SQL, made on its first open
     /// (as a native core keeps `<data-dir>/app-id`): nobody configures it.
-    fn stored_app_id(storage: &jazz::storage::Storage) -> Result<String, String> {
+    fn stored_app_id(storage: &jazz::storage::Storage<ObjectSql>) -> Result<String, String> {
         use jazz::storage::OptionalExtension;
         jazz::db::block_on(
             storage.execute_batch("CREATE TABLE IF NOT EXISTS _jazz_host_app (id TEXT NOT NULL)"),
         )
         .map_err(|error| error.to_string())?;
         let stored = storage
-            .prepare_cached("SELECT id FROM _jazz_host_app LIMIT 1")
+            .prepare("SELECT id FROM _jazz_host_app LIMIT 1", true)
             .and_then(|mut statement| {
                 jazz::db::block_on(statement.query_row([], |row| row.get::<_, String>(0)))
                     .optional()
@@ -2502,7 +2553,7 @@ mod core_host {
     /// configured one (`JAZZ_CORE_SECRET`), kept in its own SQL. Only code
     /// holding the object's binding can read it (`coreCredential`, an RPC
     /// method), so a backend in the same Worker needs no secret of its own.
-    fn stored_core_secret(storage: &jazz::storage::Storage) -> Result<String, String> {
+    fn stored_core_secret(storage: &jazz::storage::Storage<ObjectSql>) -> Result<String, String> {
         use jazz::storage::OptionalExtension;
         jazz::db::block_on(
             storage.execute_batch(
@@ -2511,7 +2562,7 @@ mod core_host {
         )
         .map_err(|error| error.to_string())?;
         let stored = storage
-            .prepare_cached("SELECT secret FROM _jazz_host_secret LIMIT 1")
+            .prepare("SELECT secret FROM _jazz_host_secret LIMIT 1", true)
             .and_then(|mut statement| {
                 jazz::db::block_on(statement.query_row([], |row| row.get::<_, String>(0)))
                     .optional()
@@ -2753,7 +2804,7 @@ mod core_host {
 
         /// The account registry over the object's SQL, its tables made on
         /// first use.
-        fn registry(&mut self) -> Result<jazz::storage::Storage, String> {
+        fn registry(&mut self) -> Result<jazz::storage::Storage<ObjectSql>, String> {
             let storage = durable_object_storage(self.storage.clone());
             if !self.accounts_open {
                 jazz::db::block_on(accounts::open(&storage)).map_err(|error| error.to_string())?;
@@ -2774,7 +2825,7 @@ mod core_host {
 
         /// After an assignment may have changed: end every guest socket
         /// whose identity no longer holds its account, as native ends it.
-        fn recheck_guests(&mut self, storage: &jazz::storage::Storage) {
+        fn recheck_guests(&mut self, storage: &jazz::storage::Storage<ObjectSql>) {
             use jazz::wire::{WireError, WireErrorCode, WireRetry};
             for state in self.sockets.values_mut() {
                 let Some(identity) = state.guest else {
@@ -2928,8 +2979,8 @@ mod core_host {
         blobs: bool,
     }
 
-    impl deployment::CoreHost for ObjectHost {
-        fn store(&self) -> Result<jazz::host::StoreFile, String> {
+    impl deployment::CoreHost<ObjectSql> for ObjectHost {
+        fn store(&self) -> Result<jazz::host::StoreFile<ObjectSql>, String> {
             jazz::db::block_on(jazz::host::StoreFile::from_storage(durable_object_storage(
                 self.storage.clone(),
             )))

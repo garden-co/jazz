@@ -44,8 +44,9 @@ export interface JazzWorker<Env extends JazzWorkerEnv> {
 }
 
 /**
- * The app's Worker. `make` runs once per backend object instance, with the
- * Worker's `env`, and returns the app's Jazz (`createJazz`, usually with
+ * The app's Worker. `make` runs with the Worker's `env` when the backend
+ * object opens its Jazz (on its first request, and again after it closed
+ * an idle one: see `jazzBackend`), and returns the app's Jazz (`createJazz`, usually with
  * `durableObjects({ binding: env.JAZZ })`) and its own routes (`fetch`, for
  * every request outside the Jazz's `/jazz`). Export the result as the
  * Worker's default, and its `JazzCore` and `JazzBackend` under those names:

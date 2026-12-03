@@ -114,6 +114,25 @@ pub struct MemoryWarningConfig {
     pub every: Duration,
 }
 
+impl MemoryWarningConfig {
+    /// What the store's memory plus the held rows must reach to warn.
+    pub fn threshold_bytes(&self) -> u64 {
+        self.budget.bytes() / 100 * self.threshold_percent
+    }
+
+    /// The line the core logs at start: the warning is on, and where it
+    /// fires. Not a warning itself, so it says "armed", not "past".
+    pub fn armed_line(&self) -> String {
+        let mib = |bytes: u64| (bytes + MIB / 2) / MIB;
+        format!(
+            "Memory warning armed: warns past {}% of {} MiB ({} MiB)",
+            self.threshold_percent,
+            mib(self.budget.bytes()),
+            mib(self.threshold_bytes())
+        )
+    }
+}
+
 /// One reading of the core's memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemorySample {
@@ -163,7 +182,7 @@ impl MemoryWarning {
     /// Check one sample taken at `now`.
     pub fn check(&mut self, sample: MemorySample, now: Instant) -> MemoryCheck {
         let budget = self.config.budget.bytes();
-        let threshold = budget / 100 * self.config.threshold_percent;
+        let threshold = self.config.threshold_bytes();
         if budget == 0 || sample.total_bytes() < threshold {
             return MemoryCheck {
                 current: None,
@@ -323,6 +342,23 @@ mod tests {
             }
         );
         assert_eq!(vcpus.bytes(), 4 * GIB);
+    }
+
+    /// The start-up line says the warning is on and where it fires, in words
+    /// that don't read as the warning itself (which says "running low").
+    #[test]
+    fn the_start_up_line_says_where_it_fires_without_sounding_an_alarm() {
+        let line = warning(MemoryBudget::Limit(16 * GIB)).config().armed_line();
+        assert_eq!(
+            line,
+            "Memory warning armed: warns past 70% of 16384 MiB (11469 MiB)"
+        );
+        assert!(!line.contains("running low"));
+        let vcpus = warning(MemoryBudget::detect(None, 1, 2 * GIB));
+        assert_eq!(
+            vcpus.config().armed_line(),
+            "Memory warning armed: warns past 70% of 2048 MiB (1434 MiB)"
+        );
     }
 
     #[test]

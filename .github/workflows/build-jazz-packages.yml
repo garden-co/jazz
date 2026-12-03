@@ -1270,7 +1270,7 @@ jobs:
             examples/todo-client-localfirst-expo \
             "${FIXTURE}/app" \
             "${TARBALL}"
-          pnpm --dir "${FIXTURE}/app" install --no-frozen-lockfile
+          pnpm --dir "${FIXTURE}/app" install --no-frozen-lockfile --config.resolution-mode=time-based
           FIXTURE="${FIXTURE}" node -e '
             const fs = require("fs");
             const path = require("path");
@@ -1339,7 +1339,7 @@ jobs:
             examples/todo-client-localfirst-expo \
             "${FIXTURE}/app" \
             "${TARBALL}"
-          pnpm --dir "${FIXTURE}/app" install --no-frozen-lockfile
+          pnpm --dir "${FIXTURE}/app" install --no-frozen-lockfile --config.resolution-mode=time-based
           FIXTURE="${FIXTURE}" node -e '
             const fs = require("fs");
             const path = require("path");

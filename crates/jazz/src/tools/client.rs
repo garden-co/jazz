@@ -108,6 +108,13 @@ pub trait EncryptionRuntime {
     ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>;
     /// Called when the client shuts down: ends the loop.
     fn stop(&self);
+    /// What a read that waits for the server (a `Remote` read, a first load
+    /// that waits for it, such a subscription's opening) runs through: it
+    /// establishes what the read left out (the keys of its rows) within
+    /// the read's deadline. `None`: such reads answer as any other.
+    fn waiting_reader(&self) -> Option<Rc<dyn crate::db::WaitingReader>> {
+        None
+    }
 }
 
 /// Starts an [`EncryptionRuntime`] over the open database; the second
@@ -1561,13 +1568,23 @@ impl JazzClient {
         let (prepared, session) = self.prepare_read(query)?;
         let opts = self.branch_opts(opts);
         let db = self.db()?;
-        crate::db::block_on(async {
+        // An opening that waits for the server also waits, within the same
+        // deadline, for what the encryption runtime establishes.
+        let waiting = opts.waiting_deadline().and_then(|deadline| {
+            let reader = self.shared.encryption.as_ref()?.waiting_reader()?;
+            Some(reader.hold_opening(deadline))
+        });
+        let mut stream = crate::db::block_on(async {
             match session {
                 Some(author) => db.subscribe_for_identity(&prepared, opts, author).await,
                 None => db.subscribe(&prepared, opts).await,
             }
         })
-        .map_err(|error| JazzError::Query(error.to_string()))
+        .map_err(|error| JazzError::Query(error.to_string()))?;
+        if let Some(hold) = waiting {
+            stream.hold_opening(hold);
+        }
+        Ok(stream)
     }
 
     /// One-shot query with read tier.

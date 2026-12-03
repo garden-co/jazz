@@ -773,6 +773,7 @@ export async function openJazzSession(
         },
         getSubscriptionStore(client),
       );
+      liveWork.set(backendClient, () => context.holdsLiveWork());
       sessionScopes.set(backendClient, (session, attribution) => {
         assertActive();
         return attribution
@@ -823,6 +824,19 @@ const sessionScopes = new WeakMap<object, (session: Session, attribution: boolea
  * A `Db` acting as `session`, on a backend client: for an embedder that has
  * already decided who the user is (createJazz). Not part of the public API.
  */
+const liveWork = new WeakMap<object, () => boolean>();
+
+/**
+ * Whether the app holds a subscription or an open transaction on a backend
+ * client's `Db`s (its own, and those scoped to a session), on a backend
+ * client (createJazz). Not part of the public API.
+ */
+export function backendHoldsLiveWork(client: JazzClient): boolean {
+  const holds = liveWork.get(client);
+  if (!holds) throw new Error("backendHoldsLiveWork: not a backend client");
+  return holds();
+}
+
 export function backendDbForSession(client: JazzClient, session: Session): Db {
   const scope = sessionScopes.get(client);
   if (!scope) throw new Error("Session scopes require a backend account");

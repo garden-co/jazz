@@ -81,6 +81,30 @@ export function isPublishable(pkg) {
 }
 
 /**
+ * The workspace crates `pkg` ships a dependency on: normal and build, optional
+ * or not. Dev dependencies without a version are stripped by `cargo package`.
+ */
+function shippedDependencies(byName, pkg) {
+  return pkg.dependencies.filter((dep) => dep.kind !== "dev" && byName.has(dep.name) && dep.path);
+}
+
+/**
+ * The crates of `plan` that `root` needs, itself included, in publish order:
+ * what `cargo install <root>` fetches from crates.io besides third-party crates.
+ */
+export function closureOf(plan, root) {
+  if (!plan.order.includes(root)) throw new Error(`${root} is not a published crate`);
+  const needed = new Set();
+  const visit = (name) => {
+    if (needed.has(name)) return;
+    needed.add(name);
+    for (const dep of shippedDependencies(plan.byName, plan.byName.get(name))) visit(dep.name);
+  };
+  visit(root);
+  return plan.order.filter((name) => needed.has(name));
+}
+
+/**
  * Returns `{ order, byName, problems }`: the published crates in an order
  * where every crate comes after the crates it depends on, and any reason the
  * workspace can't be published as is.
@@ -92,10 +116,7 @@ export function publishPlan(metadata) {
   );
   const problems = [];
 
-  // Dependencies that ship: normal and build, optional or not. Dev
-  // dependencies without a version are stripped by `cargo package`.
-  const shipped = (pkg) =>
-    pkg.dependencies.filter((dep) => dep.kind !== "dev" && byName.has(dep.name) && dep.path);
+  const shipped = (pkg) => shippedDependencies(byName, pkg);
 
   const closure = new Set();
   const visit = (name, from) => {

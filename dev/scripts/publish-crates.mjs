@@ -5,6 +5,11 @@
 //
 //   node dev/scripts/publish-crates.mjs --list       the crates, in order
 //   node dev/scripts/publish-crates.mjs --verify     cargo package, every crate together
+//   node dev/scripts/publish-crates.mjs --package <dir> [crate]
+//                                                    the .crate files crates.io would get for
+//                                                    <crate> and the Jazz crates it needs (default:
+//                                                    every crate), unverified, copied into <dir>;
+//                                                    a fork already on crates.io is fetched instead
 //   node dev/scripts/publish-crates.mjs --dry-run [--no-verify]
 //                                                    cargo publish --dry-run, every crate together
 //   node dev/scripts/publish-crates.mjs --plan       which auth each unpublished crate needs
@@ -25,8 +30,15 @@
 // failed run can be re-run.
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
-import { cargoMetadata, publishPlan, withVendoredMembers } from "./rust-crates.mjs";
+import { appendFileSync, copyFileSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  cargoMetadata,
+  closureOf,
+  INDEPENDENTLY_VERSIONED,
+  publishPlan,
+  withVendoredMembers,
+} from "./rust-crates.mjs";
 
 const CRATES_IO = "https://crates.io/api/v1/crates";
 const USER_AGENT = "jazz-release (https://github.com/garden-co/jazz)";
@@ -143,6 +155,32 @@ async function main() {
     case "--verify":
       cargo(["package", "--allow-dirty", ...packages]);
       return;
+    // What release-artifacts.yml ships for jazz-rivet: the same `cargo package`
+    // --verify and publish run, without its debug build. Whoever installs
+    // from these files verifies them (dev/scripts/install-packaged-crate.mjs).
+    case "--package": {
+      const [dir, root] = process.argv.slice(3);
+      if (!dir) throw new Error("Usage: publish-crates.mjs --package <dir> [crate]");
+      // A crate versioned apart from Jazz may already be on crates.io at this
+      // version (the ruzstd fork): its dependents must lock crates.io's file,
+      // as they do at publish, so it is fetched rather than packaged.
+      const names = [];
+      for (const name of root ? closureOf(plan, root) : plan.order) {
+        const { version } = plan.byName.get(name);
+        if (name in INDEPENDENTLY_VERSIONED && (await registryState(name, version)).published)
+          console.log(`==> ${name}@${version} is on crates.io; dependents lock that file`);
+        else names.push(name);
+      }
+      cargo(["package", "--allow-dirty", "--no-verify", ...names.flatMap((name) => ["-p", name])]);
+      const { target_directory } = cargoMetadata({ locked: false });
+      mkdirSync(dir, { recursive: true });
+      for (const name of names) {
+        const file = `${name}-${plan.byName.get(name).version}.crate`;
+        copyFileSync(join(target_directory, "package", file), join(resolve(dir), file));
+        console.log(`${dir}/${file}`);
+      }
+      return;
+    }
     case "--dry-run":
       // --no-verify: packaging only, when --verify already ran (release-publish.yml).
       cargo([
@@ -158,7 +196,7 @@ async function main() {
       break;
     default:
       throw new Error(
-        "Usage: publish-crates.mjs --list | --verify | --dry-run | --plan | --publish [--stop-before-oidc]",
+        "Usage: publish-crates.mjs --list | --verify | --package <dir> [crate] | --dry-run | --plan | --publish [--stop-before-oidc]",
       );
   }
 

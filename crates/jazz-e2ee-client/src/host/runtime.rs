@@ -9,7 +9,7 @@
 //! further futures settled as promises.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ use jazz::db::{Db, ErrorCode};
 use jazz::e2ee::SpaceAddress;
 use jazz::tools::public_schema::E2eeDeclarations;
 use jazz_e2ee::OsRandom;
+use jazz_e2ee::protocol::account::AccountState;
 use jazz_e2ee::protocol::derive::RecoverySecret;
 
 use super::bridge::{JsStore, StoreWake};
@@ -609,6 +610,15 @@ impl Encryption {
     /// but cannot drain (its queue is full, its link is stuck) would
     /// otherwise make every drive ask again at once and spin the host. A new
     /// ask follows only once what waited has gone (a tick sent it).
+    /// What the binding entry points run reads that wait for the server
+    /// through ([`E2eeClient::waiting_reader`]): this runtime's client, on
+    /// its database, asking the host for ticks as it does.
+    pub fn waiting_reader(&self) -> Rc<dyn jazz::db::WaitingReader> {
+        let wake = Rc::clone(&self.wake);
+        self.client
+            .waiting_reader(&self.db, Some(Rc::new(move || wake())))
+    }
+
     pub fn wake_if_owed(&self) {
         let batch = self.db.pending_upstream_send_batch();
         if self.woken_batch.replace(batch) != batch && batch.is_some() {
@@ -1231,14 +1241,7 @@ impl Encryption {
                     .complete_removal_requests(db)
                     .await
                     .map_err(describe)?;
-                json!(
-                    done.into_iter()
-                        .map(|(device, outcome)| json!({
-                            "deviceId": device,
-                            "error": outcome.err().map(describe),
-                        }))
-                        .collect::<Vec<_>>()
-                )
+                removal_outcomes(done)
             }
             // A new recovery secret as its 24-word phrase, to keep; nothing is
             // registered.
@@ -1413,6 +1416,11 @@ impl Encryption {
 /// watches see changes, completing removal requests when the account changes.
 async fn main_loop(this: Rc<Encryption>) {
     let (client, db) = (Rc::clone(&this.client), Rc::clone(&this.db));
+    // The merge annotations kept from before a restart: offline too, the
+    // database knows which encrypted text cells are pending (protocol §5.7).
+    if let Err(error) = Box::pin(client.restore_merge_annotations(&db)).await {
+        *this.last_error.borrow_mut() = Some(describe(error));
+    }
     // The runtime needs the catalogue identities, known after one sync.
     this.stage
         .set("waiting for the app's table identities from the server");
@@ -1452,6 +1460,13 @@ async fn main_loop(this: Rc<Encryption>) {
     // protocol refusal is reported and waits for the account to change.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
+    // A completion of another device's removal request that failed is tried
+    // again with the verification that follows, after a wait of its own:
+    // each successful verification resets `backoff`, so it would not grow.
+    let mut removal_backoff = RETRY_FIRST;
+    // The devices whose removal completion was refused, with the account
+    // state it was refused in: not tried again while that state stands.
+    let mut refused_removals: Option<(AccountState, BTreeSet<String>)> = None;
     let mut start = true;
     let mut reconnect = false;
     // The session's background pass (protocol §3.4): due at start and at
@@ -1466,6 +1481,10 @@ async fn main_loop(this: Rc<Encryption>) {
     // the host is told, failures in a row and when. Every pass of the
     // session, the background pass included, waits for the watch.
     let mut watch_retry: Option<(u32, web_time::Instant)> = None;
+    // A sync of the watched spaces that failed: the host is asked to wake
+    // the loop again after a wait, failures in a row and when, since no
+    // other deadline may stand for the work it did not reach.
+    let mut sync_retry: Option<(u32, web_time::Instant)> = None;
     let mut approval: Option<(String, _)> = None;
     let mut noticed = false;
     let mut retry_challenge_at = None;
@@ -1564,9 +1583,74 @@ async fn main_loop(this: Rc<Encryption>) {
                     if status == AccountStatus::Active
                         && (account.is_none() || client.may_have_other_removal_requests())
                     {
-                        match Box::pin(client.complete_removal_requests(&db)).await {
-                            Ok(_) => {}
-                            Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
+                        // A failure, of the call or of one device's
+                        // completion, is reported. One that may pass is
+                        // tried again after a wait: nothing else would
+                        // until the account changes, and the device asking
+                        // to leave keeps receiving keys meanwhile; only the
+                        // devices whose completion failed so are tried
+                        // again. A refusal is definite: told once, and that
+                        // device is left out until the account changes.
+                        let state = client.with_account(|account| account.state.clone());
+                        if refused_removals
+                            .as_ref()
+                            .is_some_and(|(at, _)| Some(at) != state.as_ref())
+                        {
+                            refused_removals = None;
+                        }
+                        let skipped = refused_removals
+                            .as_ref()
+                            .map(|(_, devices)| devices.clone())
+                            .unwrap_or_default();
+                        // The outcomes a call collected before a later
+                        // failure ended it are handled as any others.
+                        let mut refused = Vec::new();
+                        let mut retried = Vec::new();
+                        let (outcomes, ended) =
+                            Box::pin(client.complete_removal_requests_except(&db, &skipped)).await;
+                        for (device, outcome) in outcomes {
+                            match outcome {
+                                Err(error) if completion_refused(&error) => {
+                                    refused.push(format!(
+                                        "removal of device {device}: {}",
+                                        describe(error)
+                                    ));
+                                    if let Some(state) = &state {
+                                        refused_removals
+                                            .get_or_insert_with(|| (state.clone(), BTreeSet::new()))
+                                            .1
+                                            .insert(device);
+                                    }
+                                }
+                                Err(error) => retried.push(format!(
+                                    "removal of device {device}: {}",
+                                    describe(error)
+                                )),
+                                Ok(()) => {}
+                            }
+                        }
+                        match ended {
+                            Ok(()) => {}
+                            Err(error) if completion_refused(&error) => {
+                                refused.push(describe(error));
+                            }
+                            Err(error) => retried.push(describe(error)),
+                        }
+                        if !refused.is_empty() || !retried.is_empty() {
+                            *this.last_error.borrow_mut() = Some(
+                                refused
+                                    .into_iter()
+                                    .chain(retried.iter().cloned())
+                                    .collect::<Vec<_>>()
+                                    .join("; "),
+                            );
+                        }
+                        if retried.is_empty() {
+                            removal_backoff = RETRY_FIRST;
+                        } else {
+                            let at = web_time::Instant::now() + removal_backoff;
+                            retry_at = Some(retry_at.map_or(at, |due| due.min(at)));
+                            removal_backoff = (removal_backoff * 2).min(RETRY_LAST);
                         }
                     }
                 }
@@ -1729,6 +1813,10 @@ async fn main_loop(this: Rc<Encryption>) {
         {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
+        // Merge annotations received since the last pass, kept for a restart.
+        if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
+            *this.last_error.borrow_mut() = Some(describe(error));
+        }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
                 match Box::pin(client.watch_spaces(&db)).await {
@@ -1773,6 +1861,13 @@ async fn main_loop(this: Rc<Encryption>) {
                 let covered = synced.is_ok();
                 if let Err(error) = synced {
                     *this.last_error.borrow_mut() = Some(describe(error));
+                    let failures = sync_retry.map_or(1, |(failures, _)| failures + 1);
+                    sync_retry = Some((
+                        failures,
+                        client.shared.now() + crate::spaces::retry_delay(failures),
+                    ));
+                } else {
+                    sync_retry = None;
                 }
                 loop {
                     let next = this.commands.borrow_mut().pop_front();
@@ -1781,12 +1876,31 @@ async fn main_loop(this: Rc<Encryption>) {
                     };
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
-                            let failed = results.iter().filter(|(_, done)| done.is_err()).count();
-                            let delivered: usize = results
-                                .iter()
-                                .filter_map(|(_, done)| done.as_ref().ok())
-                                .sum();
-                            Ok(json!({ "delivered": delivered, "failed": failed }))
+                            // Each failure is answered with its space and
+                            // reason, and told `delivery-failed` like a
+                            // failure of the passes the runtime runs itself.
+                            let mut delivered = 0;
+                            let mut failures = Vec::new();
+                            for (space, done) in results {
+                                match done {
+                                    Ok(written) => delivered += written,
+                                    Err(error) => {
+                                        if let Ok(address) = crate::spaces::protocol_address(&space)
+                                        {
+                                            client.tell_delivery_failed(&address, &error);
+                                        }
+                                        failures.push(json!({
+                                            "space": { "scopeId": space.scope_id, "id": space.identifier },
+                                            "reason": describe(error),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(json!({
+                                "delivered": delivered,
+                                "failed": failures.len(),
+                                "failures": failures,
+                            }))
                         }
                         Err(error) => Err(describe(error)),
                     };
@@ -1799,6 +1913,28 @@ async fn main_loop(this: Rc<Encryption>) {
                     }
                     background_due = true;
                 }
+                // Spaces a failed attempt left unserved join the background
+                // pass, which retries each with a back-off and never gives up.
+                let requested = client.take_background_requests();
+                if !requested.is_empty() {
+                    let now = client.shared.now();
+                    let online = client.shared.keys.borrow().online;
+                    background
+                        .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                        .retry(requested, now, online);
+                }
+                // So do spaces whose pass outside the watch (a reconnect
+                // pass, or one the app called) stopped at its most batches
+                // with members left: due again at once while each such pass
+                // finds fewer lacking than the one before, else after a
+                // back-off (protocol §3.4).
+                for (space, lacking) in client.take_capped_passes(None) {
+                    let now = client.shared.now();
+                    let online = client.shared.keys.borrow().online;
+                    background
+                        .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                        .capped(space, lacking, now, online);
+                }
                 if std::mem::take(&mut reconnect) {
                     let retained = covered.then_some(&*watch);
                     match client
@@ -1806,12 +1942,27 @@ async fn main_loop(this: Rc<Encryption>) {
                         .await
                     {
                         Ok(results) => {
+                            // A space whose pass failed joins the background
+                            // pass, which retries it with a back-off.
+                            let mut failed = Vec::new();
                             for (space, result) in results {
                                 if let (Err(error), Ok(address)) =
                                     (result, crate::spaces::protocol_address(&space))
                                 {
                                     client.tell_delivery_failed(&address, &error);
+                                    failed.push(crate::spaces::BackgroundSpace {
+                                        space: address,
+                                        held: true,
+                                        newer: false,
+                                    });
                                 }
+                            }
+                            if !failed.is_empty() {
+                                let now = client.shared.now();
+                                let online = client.shared.keys.borrow().online;
+                                background
+                                    .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                                    .retry(failed, now, online);
                             }
                         }
                         Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
@@ -1830,7 +1981,12 @@ async fn main_loop(this: Rc<Encryption>) {
                     match client.background_spaces(&db, opening).await {
                         Ok(spaces) => {
                             watch.forget_delivery_opening();
-                            background = Some(BackgroundQueue::new(spaces, client.shared.now()));
+                            let mut listed = BackgroundQueue::new(spaces, client.shared.now());
+                            // Retries queued before the listing stay queued.
+                            if let Some(queued) = background.take() {
+                                listed.keep(queued);
+                            }
+                            background = Some(listed);
                             background_due = false;
                             background_retry = None;
                         }
@@ -1853,7 +2009,7 @@ async fn main_loop(this: Rc<Encryption>) {
                     &client,
                     [retry_at, retry_challenge_at, recheck_at],
                     background.as_ref(),
-                    [background_retry, watch_retry],
+                    [background_retry, watch_retry, sync_retry],
                 ));
                 // Reads first, but not forever: once the pass has made no
                 // progress for its wait, its next step gets its share and
@@ -1915,7 +2071,7 @@ async fn main_loop(this: Rc<Encryption>) {
                                     &client,
                                     [retry_at, retry_challenge_at, recheck_at],
                                     Some(queue),
-                                    [background_retry, watch_retry],
+                                    [background_retry, watch_retry, sync_retry],
                                 )
                                 .map_or(own, |at| at.min(own)),
                             ));
@@ -1931,8 +2087,29 @@ async fn main_loop(this: Rc<Encryption>) {
                         queue.progressed(ended);
                     }
                     match outcome {
-                        // A step that served its space is done.
-                        StepOutcome::Done(Ok(_)) => {}
+                        // A step that served its space is done. One whose
+                        // pass stopped at its most batches with members left
+                        // stays queued: due again at once while each finds
+                        // fewer members lacking than the one before, else
+                        // counted as a failure, with its back-off.
+                        // One whose pass read this account's member row at
+                        // the authority but no accepted root served
+                        // nothing: it stays queued, retried with the
+                        // back-off and never given up (protocol §3.4). It is
+                        // no failure to tell. One whose read showed no
+                        // member row of this account is done.
+                        StepOutcome::Done(Ok(false)) => {
+                            let online = client.shared.keys.borrow().online;
+                            queue.failed(step, client.shared.now(), online);
+                        }
+                        StepOutcome::Done(Ok(true)) => {
+                            if let Some((_, lacking)) =
+                                client.take_capped_passes(Some(&step.space.space)).pop()
+                            {
+                                let online = client.shared.keys.borrow().online;
+                                queue.partial(step, lacking, client.shared.now(), online);
+                            }
+                        }
                         StepOutcome::Done(Err(error)) => {
                             // Told once per space and reason in the
                             // session, however often the step is retried.
@@ -1983,19 +2160,34 @@ async fn main_loop(this: Rc<Encryption>) {
             &client,
             [retry_at, retry_challenge_at, recheck_at],
             background.as_ref(),
-            [background_retry, watch_retry],
+            [background_retry, watch_retry, sync_retry],
         ));
         drop(turn);
         // A wake from queueing work may have been consumed while this
         // iteration was suspended after its drain point. Ask for the next
-        // iteration only if it can take work left in the queues.
+        // iteration only if it can take work left in the queues. A pass
+        // over a space whose members this client changed that served only
+        // part of it is due now too: its deadline above is now, which a
+        // host whose clock has not moved since this drive began drops. So
+        // is any capped or failed pass's work for the background pass left
+        // untaken in this turn (a reconnect pass's runs after the take):
+        // only the next turn queues it. So is a member pass's or a
+        // rotation's retry whose wait passed while this turn ran: its
+        // deadline, already past, was not published above. A member pass
+        // waits for the sync's own retry while the sync fails before it,
+        // so a failing sync does not keep the runtime busy.
+        let pass_owed = client.take_member_pass_wake()
+            || (this.status.get() == Some(AccountStatus::Active)
+                && spaces.is_some()
+                && client.failed_retry_due(sync_retry.is_none()));
         if this.reconnected.get()
             || this.first_online.get()
             || background_now
+            || pass_owed
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
-                && !this.uses.borrow().is_empty())
+                && (!this.uses.borrow().is_empty() || client.background_work_untaken()))
         {
             (this.wake)();
         }
@@ -2006,13 +2198,13 @@ async fn main_loop(this: Rc<Encryption>) {
 /// The earliest time any pending work is due: the loop's own retries, a
 /// rotation's rest, a pass over a space whose members this client changed,
 /// a read in back-off, a background step's retry, or a
-/// retry of the background listing or of the key watch's opening. No kind
-/// of work hides another's.
+/// retry of the background listing, of the key watch's opening or of a
+/// failed sync. No kind of work hides another's.
 fn pending_deadline(
     client: &E2eeClient,
     loop_retries: [Option<web_time::Instant>; 3],
     background: Option<&BackgroundQueue>,
-    session_retries: [Option<(u32, web_time::Instant)>; 2],
+    session_retries: [Option<(u32, web_time::Instant)>; 3],
 ) -> Option<web_time::Instant> {
     let now = client.shared.now();
     loop_retries
@@ -2062,7 +2254,8 @@ const BACKGROUND_SHARE: Duration = Duration::from_secs(2);
 
 /// How a background step's run ended.
 enum StepOutcome {
-    Done(Result<usize, ClientError>),
+    /// It ran to its end: whether it served its space, or its error.
+    Done(Result<bool, ClientError>),
     /// Stopped for a read, the app's work or a connection notice: put back.
     Interrupted,
     TimedOut,
@@ -2090,6 +2283,9 @@ struct BackgroundStep {
     waits_online: bool,
     /// The reason of the last `delivery-failed` it told.
     told: Option<String>,
+    /// How many members its last pass that stopped at its most batches
+    /// found lacking: the next such pass must find fewer to be due at once.
+    lacking: Option<usize>,
     /// How long it ran, over its runs since it last failed: it fails
     /// once that reaches [`BACKGROUND_STEP_LIMIT`].
     ran: Duration,
@@ -2108,6 +2304,7 @@ impl BackgroundQueue {
                     waits_online: false,
                     told: None,
                     ran: Duration::ZERO,
+                    lacking: None,
                 })
                 .collect(),
             progress_at: now,
@@ -2151,6 +2348,107 @@ impl BackgroundQueue {
             step.waits_online = true;
         }
         self.steps.push_back(step);
+    }
+
+    /// Queues `spaces` that a failed attempt elsewhere left unserved, each
+    /// as a step that failed once: offline it waits for the connection,
+    /// online for its first retry time. A space already queued keeps its
+    /// step.
+    fn retry(
+        &mut self,
+        spaces: Vec<crate::spaces::BackgroundSpace>,
+        now: web_time::Instant,
+        online: bool,
+    ) {
+        for space in spaces {
+            if self
+                .steps
+                .iter()
+                .any(|step| step.space.space == space.space)
+            {
+                continue;
+            }
+            let step = BackgroundStep {
+                space,
+                tried: false,
+                failures: 0,
+                retry_at: None,
+                waits_online: false,
+                told: None,
+                ran: Duration::ZERO,
+                lacking: None,
+            };
+            self.failed(step, now, online);
+        }
+    }
+
+    /// Settles a step whose pass stopped at its most batches with members
+    /// left, `lacking` of them when it began (protocol §3.4). While passes
+    /// make net progress (each finds fewer lacking than the one before), it
+    /// is due again at once and its failures start again; one that finds as
+    /// many as the last counts as a failure, with its back-off.
+    fn partial(
+        &mut self,
+        mut step: BackgroundStep,
+        lacking: usize,
+        now: web_time::Instant,
+        online: bool,
+    ) {
+        let progressed = step.lacking.is_none_or(|before| lacking < before);
+        step.lacking = Some(lacking);
+        if progressed {
+            step.tried = true;
+            step.ran = Duration::ZERO;
+            step.failures = 0;
+            step.retry_at = None;
+            self.steps.push_back(step);
+        } else {
+            self.failed(step, now, online);
+        }
+    }
+
+    /// Settles `space`, whose pass outside the background pass stopped at
+    /// its most batches with `lacking` members left, as [`Self::partial`]
+    /// does: its queued step if it has one, else a new one.
+    fn capped(
+        &mut self,
+        space: jazz_e2ee::protocol::records::space::SpaceAddress,
+        lacking: usize,
+        now: web_time::Instant,
+        online: bool,
+    ) {
+        let step = match self.steps.iter().position(|step| step.space.space == space) {
+            Some(at) => self.steps.remove(at).expect("the step is there"),
+            None => BackgroundStep {
+                space: crate::spaces::BackgroundSpace {
+                    space,
+                    held: true,
+                    newer: false,
+                },
+                tried: false,
+                failures: 0,
+                retry_at: None,
+                waits_online: false,
+                told: None,
+                ran: Duration::ZERO,
+                lacking: None,
+            },
+        };
+        self.partial(step, lacking, now, online);
+    }
+
+    /// Keeps the steps of `queued` whose space this queue lacks, behind its
+    /// own.
+    fn keep(&mut self, queued: BackgroundQueue) {
+        for step in queued.steps {
+            if !self
+                .steps
+                .iter()
+                .any(|own| own.space.space == step.space.space)
+            {
+                self.steps.push_back(step);
+            }
+        }
     }
 
     /// Puts back a step that was stopped: due again, behind the others, so
@@ -2231,6 +2529,17 @@ async fn within_at<F: Future + Unpin>(
 /// Whether a failed verification may pass when tried again: a failure of the
 /// database or the store (the server out of reach, a disk), not a refusal by
 /// the protocol or a closed runtime.
+/// Whether completing another device's removal request was refused for
+/// good: by the protocol, or by the authority. Any other failure may pass
+/// and is tried again.
+fn completion_refused(error: &ClientError) -> bool {
+    match error {
+        ClientError::Protocol(jazz_e2ee::protocol::ProtocolError::Refused(_)) => true,
+        ClientError::Database(error) => error.reason == Some(jazz::db::Reason::AuthorizationDenied),
+        _ => false,
+    }
+}
+
 fn may_pass_later(error: &ClientError) -> bool {
     matches!(error, ClientError::Database(_) | ClientError::Store(_))
 }
@@ -2267,47 +2576,22 @@ fn status_name(status: AccountStatus) -> &'static str {
     }
 }
 
+/// Removal outcomes as JS sees them: each device, and its error or null.
+fn removal_outcomes(outcomes: Vec<(String, Result<(), ClientError>)>) -> Value {
+    json!(
+        outcomes
+            .into_iter()
+            .map(|(device, outcome)| json!({
+                "deviceId": device,
+                "error": outcome.err().map(describe),
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
 /// A runtime error as JS sees it: a stable code, then the message.
 fn describe(error: ClientError) -> String {
-    if let ClientError::AccountResetPublication {
-        record_ids,
-        refused,
-        source,
-    } = &error
-    {
-        let code = match source.as_ref() {
-            ClientError::Database(error) => error
-                .reason
-                .map_or(error.code.as_str(), |reason| reason.as_str()),
-            ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-            _ => "error",
-        };
-        return format!(
-            "publication: {}",
-            json!({
-                "stage": "account-reset",
-                "outcome": if *refused { "refused" } else { "unknown" },
-                "code": code,
-                "recordIds": record_ids.as_ref(),
-                "message": source.to_string(),
-            }),
-        );
-    }
-    let code = match &error {
-        ClientError::ApprovalAnswered => "approval-answered",
-        ClientError::NoChallenge => "no-challenge",
-        ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
-        ClientError::Store(_) => "store",
-        ClientError::Closed => "closed",
-        ClientError::NoAccount => "no-account",
-        ClientError::Unsupported(_) => "unsupported",
-        ClientError::Database(_) => "database",
-        // The protocol's own code when it has one (`recovery-root-mismatch`,
-        // `stale-state`, ...): what a caller tells expected refusals by.
-        ClientError::Protocol(error) => error.code().unwrap_or("protocol"),
-        _ => "error",
-    };
-    format!("{code}: {error}")
+    error.describe()
 }
 
 /// Move the JSON string's allocation into a zeroizing buffer and parse it
@@ -2433,6 +2717,19 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
         }
+        Report::MergeFallback { table, id, column } => json!({
+            "type": "merge-fallback", "table": table, "id": id.0.to_string(), "column": column,
+        }),
+        Report::MergeMismatch { table, id, column } => json!({
+            "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
+        }),
+        Report::UndeliverableMember {
+            space: at,
+            account,
+            reason,
+        } => json!({
+            "type": "undeliverable-member", "space": space(at), "account": account, "reason": reason,
+        }),
         Report::Withdrawn {
             table,
             id,
@@ -3122,7 +3419,7 @@ mod tests {
             .poll(&mut Context::from_waker(Waker::noop()));
         assert_eq!(
             result,
-            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0 })))
+            Poll::Ready(Ok(json!({ "delivered": 0, "failed": 0, "failures": [] })))
         );
         runtime.drive();
         assert_eq!(wakes.get(), 1, "the drained loop schedules no idle wakes");
