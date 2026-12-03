@@ -2186,6 +2186,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if defer {
                 let mut ddl = crate::values::DeferredDdl::default();
                 physical.union_deferred(&schema, &mut ddl)?;
+                #[cfg(any(test, feature = "testing"))]
+                crate::values::note_deferred_tables(conn.key(), Some(&ddl));
                 deferred = Some(ddl);
             } else {
                 execute_script(&conn, &schema.ddl()).await?;
@@ -5340,6 +5342,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let Some(deferred) = self.deferred_ddl.borrow_mut().take() else {
             return Ok(());
         };
+        #[cfg(any(test, feature = "testing"))]
+        crate::values::note_deferred_tables(self.conn.key(), None);
         execute_script(&self.conn, &deferred.script()).await?;
         self.cover_commit_seq_now().await
     }
@@ -5361,6 +5365,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await;
         if written.is_err() {
             self.physical.replace(physical);
+            #[cfg(any(test, feature = "testing"))]
+            crate::values::note_deferred_tables(self.conn.key(), deferred.as_ref());
             self.deferred_ddl.replace(deferred);
             self.names.replace(names);
             self.names().tags().restore(tags);
@@ -5613,6 +5619,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             match &mut *self.deferred_ddl.borrow_mut() {
                 Some(deferred) => {
                     physical.union_deferred(target, deferred)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    crate::values::note_deferred_tables(self.conn.key(), Some(deferred));
                     None
                 }
                 None => Some(physical.union(target)?),

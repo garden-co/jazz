@@ -1800,6 +1800,52 @@ pub(crate) struct DeferredDdl {
     after: String,
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// Tests: the tables each store (by [`crate::storage::Storage::key`])
+    /// has deferred, quoted as SQL names them.
+    static DEFERRED_TABLES: RefCell<BTreeMap<usize, Vec<String>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Tests: note that the store keyed `key` defers `ddl` (or no longer
+/// defers any, for `None`), so a statement naming one of its tables fails
+/// loudly ([`refuse_deferred_tables`]).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn note_deferred_tables(key: usize, ddl: Option<&DeferredDdl>) {
+    DEFERRED_TABLES.with(|tables| {
+        let mut tables = tables.borrow_mut();
+        match ddl {
+            Some(ddl) => {
+                let names = ddl
+                    .created
+                    .iter()
+                    .flat_map(|t| [quote(&t.stored), quote(&format!("{}__h", t.stored))])
+                    .collect();
+                tables.insert(key, names);
+            }
+            None => {
+                tables.remove(&key);
+            }
+        }
+    });
+}
+
+/// Tests: panic if `sql`, run on the store keyed `key`, names a table
+/// whose DDL that store has deferred. Until [`DeferredDdl::script`] runs,
+/// such a statement would fail, or (`PRAGMA table_info`) silently find
+/// nothing, where replaying each version's DDL would find the table.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn refuse_deferred_tables(key: usize, sql: &str) {
+    DEFERRED_TABLES.with(|tables| {
+        if let Some(names) = tables.borrow().get(&key)
+            && let Some(name) = names.iter().find(|name| sql.contains(name.as_str()))
+        {
+            panic!("a statement names table {name}, whose DDL is deferred: {sql}");
+        }
+    });
+}
+
 impl DeferredDdl {
     pub(crate) fn script(&self) -> String {
         let mut script = String::new();

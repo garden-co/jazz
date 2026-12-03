@@ -61,7 +61,7 @@ fn a_fresh_store_opens_along_a_long_lineage_hashing_each_version_a_few_times() {
 /// and trigger's table and SQL, and every row of the `_jazz_*` tables.
 /// Not the tables' own SQL, whose text records how each was built (one
 /// `CREATE TABLE`, or one altered column by column).
-fn stored_schema(path: &std::path::Path) -> Vec<String> {
+pub(crate) fn stored_schema(path: &std::path::Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut out = Vec::new();
     let objects: Vec<(String, String, String, Option<String>)> = conn
@@ -128,6 +128,8 @@ fn schema_version(path: &std::path::Path) -> i64 {
 /// defaults, indexes, triggers and names as one that runs each version's
 /// DDL in turn (altering a table once per added column, which made SQLite
 /// re-read the whole schema each time). Both then take the same write.
+/// SQLite's schema-change count shows the deferred store made none of the
+/// column additions as changes of their own.
 ///
 /// ```
 /// fresh file ──open (v0 … v60)──► CREATE each table once    ┐ same file
@@ -167,15 +169,16 @@ fn a_fresh_store_creates_its_tables_once_with_the_same_result_as_replaying_every
     }
     assert_eq!(created_schema.len(), replayed_schema.len());
 
-    // SQLite counts each schema change: once per table, index and trigger
-    // created, where replaying also counts every column added.
-    let objects: i64 = rusqlite::Connection::open(&created)
-        .unwrap()
-        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-        .unwrap();
-    assert!(
-        schema_version(&created) <= objects + 16,
-        "{} schema changes for {objects} objects (replaying: {})",
+    // SQLite counts each schema change. The deferred store makes the same
+    // ones but the column additions: replaying altered the table and its
+    // history table once per column a migration added.
+    let added = (0..long_lineage::MIGRATIONS)
+        .filter(|m| m % long_lineage::RENAME_EVERY != long_lineage::RENAME_EVERY - 1)
+        .count() as i64;
+    assert_eq!(
+        schema_version(&replayed) - schema_version(&created),
+        2 * added,
+        "schema changes: {} created, {} replayed",
         schema_version(&created),
         schema_version(&replayed)
     );
