@@ -2,4 +2,4 @@
 "jazz-tools": patch
 ---
 
-Open local-first clients much faster for apps with long migration histories: a store that starts empty, like a browser page's in-memory store, now creates each table once with every column its migrations added, instead of altering it once per migration, and no longer re-reads every earlier version's schema for each version it admits. Opening a fresh store under a synthetic 80-table schema with 60 migrations drops from 5.4 s to under 1 s natively.
+Open local-first clients much faster for apps with long migration histories. A store that starts empty, like a browser page's in-memory store, now creates each table once with every column its migrations added, instead of altering it once per migration. Admitting a version no longer re-reads every earlier version's schema, and compiling a schema hashes it once instead of once per policy. On a synthetic app with 80 tables and 60 migrations, opening the WASM runtime's in-memory store from Node drops from 15.5 s (2.0.0-beta.7) to 2.2 s, and the page's long task in headless Chromium from 13.1 s to 1.9 s, on a slow 2-core machine.
