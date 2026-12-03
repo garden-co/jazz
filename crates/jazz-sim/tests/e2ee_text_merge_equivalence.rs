@@ -897,17 +897,9 @@ impl World {
         }
     }
 
-    /// One tick of the relay. On main, a relay serving a masked read over a
-    /// row whose large-value chunks it lacks fails its whole tick with
-    /// `MissingChunks` after asking upstream for them (both twins alike;
-    /// described in jazz#6530's body). Only that error is
-    /// retried, by the next tick. Remove this once the relay's fix lands.
+    /// One tick of the relay: any error fails the run.
     fn relay_tick(&self) {
-        if let Err(error) = block_on(self.relay.borrow().0.tick())
-            && error.reason.map(|r| r.as_str()) != Some("missing_chunks")
-        {
-            panic!("the relay's tick failed: {error:?}");
-        }
+        block_on(self.relay.borrow().0.tick()).unwrap();
     }
 
     fn sync(&self, online: &[usize]) {
