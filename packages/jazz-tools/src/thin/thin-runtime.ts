@@ -52,22 +52,23 @@ import {
   readNativeSubscriptionDelta,
 } from "../runtime/native-runtime/native-codec.js";
 import {
-  addNestedOuterColumns,
-  assertNoUnsupportedPermissionIntrospection,
+  addNestedOuterColumnsInPlace,
+  assertNoUnsupportedPermissionIntrospectionFromParsed,
   assertSupportedReadOptions,
   branchViewFromWriteContext,
   decodeSubscriptionDelta,
   effectiveUpdatedAtMs,
   openTransactionIdFromOptions,
+  parseRuntimeQuery,
   parseUuid,
-  queryHasArraySubqueries,
-  queryIncludesDeleted,
+  queryHasArraySubqueriesFromParsed,
+  queryIncludesDeletedFromParsed,
   readOptions,
   readRelationSnapshot,
   readRowBatches,
   rowsFromBatches,
   rowsFromRelationSnapshot,
-  subscriptionOutputColumns,
+  subscriptionOutputColumnsFromParsed,
   txIdFromContext,
   type EncodedBranchView,
   type SubscriptionOutputColumns,
@@ -982,21 +983,28 @@ export class ThinRuntime implements Runtime {
   ): Promise<unknown> {
     this.refuseOtherSession(sessionJson, "Query");
     assertSupportedReadOptions(tier, optionsJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
-    const coreQueryJson = addNestedOuterColumns(queryJson);
+    const parsedQuery = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsedQuery);
+    const coreQueryJson = addNestedOuterColumnsInPlace(parsedQuery)
+      ? JSON.stringify(parsedQuery)
+      : queryJson;
     const transaction = openTransactionIdFromOptions(optionsJson);
     if (transaction) this.openTransaction(transaction, "Query setup");
     const body = await this.request(
       this.admit({
         type: "query",
         queryJson: coreQueryJson,
-        options: readOptions(tier, queryIncludesDeleted(coreQueryJson), optionsJson) as object,
+        options: readOptions(
+          tier,
+          queryIncludesDeletedFromParsed(parsedQuery),
+          optionsJson,
+        ) as object,
         transaction,
       }),
     );
     if (body.type !== "rows") throw new Error(`unexpected answer to a query: ${body.type}`);
-    const projected = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
-    return queryHasArraySubqueries(coreQueryJson) || body.relation
+    const projected = subscriptionOutputColumnsFromParsed(parsedQuery, this.schema).rootColumns;
+    return queryHasArraySubqueriesFromParsed(parsedQuery) || body.relation
       ? rowsFromRelationSnapshot(readRelationSnapshot(body.rows), this.schema, projected)
       : rowsFromBatches(readRowBatches(body.rows), this.schema, projected);
   }
@@ -1009,17 +1017,22 @@ export class ThinRuntime implements Runtime {
   ): number {
     this.refuseOtherSession(sessionJson, "Subscription");
     assertSupportedReadOptions(tier, optionsJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
+    const parsedQuery = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsedQuery);
     const subscribe = this.admit({
       type: "subscribe",
       queryJson,
-      options: readOptions(tier, queryIncludesDeleted(queryJson), optionsJson) as object,
+      options: readOptions(
+        tier,
+        queryIncludesDeletedFromParsed(parsedQuery),
+        optionsJson,
+      ) as object,
     });
     const handle = this.nextHandle++;
     this.liveQueries.set(handle, {
       queryJson,
       subscribe,
-      outputColumns: subscriptionOutputColumns(queryJson, this.schema),
+      outputColumns: subscriptionOutputColumnsFromParsed(parsedQuery, this.schema),
       delivered: false,
       resetNext: false,
     });
