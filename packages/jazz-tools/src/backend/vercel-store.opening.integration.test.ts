@@ -31,7 +31,16 @@ runCleanupsAfterEach();
  * nothing listens on (or for the session it can't route, `refuse()`), and
  * otherwise passes the connection through.
  */
-async function startRouter(target: () => number | undefined, refuse: () => boolean = () => false) {
+async function startRouter(
+  target: () => number | undefined,
+  refuse: () => boolean = () => false,
+  /**
+   * Hold the core's bytes back from the third chunk of each connection on
+   * (the 101 and the core's first frame pass), as a core whose store is slow
+   * to open a session holds back its hello.
+   */
+  holdBack?: { ms: number; passed: { chunks: number } },
+) {
   const router: Server = createNetServer((client) => {
     client.on("error", () => {});
     client.once("data", (head) => {
@@ -45,7 +54,18 @@ async function startRouter(target: () => number | undefined, refuse: () => boole
       }
       const upstream = connectTcp(port, "127.0.0.1", () => {
         upstream.write(head);
-        client.pipe(upstream).pipe(client);
+        client.pipe(upstream);
+        if (!holdBack) {
+          upstream.pipe(client);
+        } else {
+          let chunks = 0;
+          upstream.on("data", (chunk) => {
+            chunks += 1;
+            holdBack.passed.chunks = Math.max(holdBack.passed.chunks, chunks);
+            if (chunks <= 2) client.write(chunk);
+            else setTimeout(() => client.write(chunk), holdBack.ms);
+          });
+        }
       });
       const end = () => {
         client.destroy();
@@ -200,6 +220,37 @@ describe("vercel() store: a core that takes a while to open", () => {
       warn.mock.calls.map(([message]) => String(message)).filter((m) => pattern.test(m));
     return { fake: routed, glitched: glitched!, warned };
   }
+
+  it("keeps waiting for a core that accepted the connection and is slow to say hello, without recycling it", async () => {
+    // The core's 101 and `Accepted` frame get through; its hello is held
+    // back past the handshake timeout (10 s), as when its store is busy.
+    // That core was reached: the connection is not "unreached", so even
+    // many of them don't recycle its session (UNREACHED_RECYCLE_*).
+    const core = await startTrustedCore(randomUUID());
+    const port = Number(new URL(core.url).port);
+    const held = { chunks: 0 };
+    const router = await startRouter(
+      () => port,
+      () => false,
+      { ms: 13_000, passed: held },
+    );
+    const fake = fakeVercel({ appId: core.appId, url: router });
+    Object.assign(fake.state, { exists: true, drive: true, status: "stopped" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    cleanups.push(async () => vi.restoreAllMocks());
+    onVercel({ VERCEL: "1", VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" });
+
+    const jazz = await instance(fake, core.credential);
+    cleanups.push(() => jazz.close());
+    const row = await jazz.db.insert(app.notes, { text: "slow but there" }).wait({
+      tier: "global",
+    });
+    const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    expect(seen.map((note) => note.text)).toEqual(["slow but there"]);
+    expect(held.chunks).toBeGreaterThan(2);
+    expect(fake.calls.filter((call) => /stop|recycle/.test(call))).toEqual([]);
+  }, 90_000);
 
   it("recycles a session the router doesn't reach while its core listens, exactly once for all instances", async () => {
     const { fake, glitched, warned } = await glitchedSession();

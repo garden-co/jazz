@@ -973,6 +973,13 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         let _ = socket.close().await;
         return;
     }
+    // A client that offered `FEATURE_EARLY_ACCEPT` hears from the core
+    // before anything waits on its store, and again while it does: it can
+    // tell a busy core from one it cannot reach.
+    let early = EarlyFrames::new(client_features);
+    if early.send_accepted(&mut socket).await.is_err() {
+        return;
+    }
     let prelude = match serde_json::from_slice::<WebSocketPrelude>(&auth_bytes)
         .map_err(|error| format!("invalid websocket prelude: {error}"))
     {
@@ -989,7 +996,10 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         }
     };
     let bootstrap_catalogue = prelude.bootstrap_catalogue;
-    let admission = match ws_admission(prelude, &request_headers, &state).await {
+    let admission = match early
+        .reporting(&mut socket, ws_admission(prelude, &request_headers, &state))
+        .await
+    {
         Ok(admission) => admission,
         Err(error) => {
             send_ws_error(&mut socket, client_features, error.into_wire()).await;
@@ -1064,24 +1074,30 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
     let thin = link.thin;
     let mut thin_reader = ThinReader::default();
     let opened = if thin {
-        core_server_shell
-            .open_thin_session(
-                admission.identity,
-                admission.claims,
-                admission.bundle,
-                admission.trust,
+        early
+            .reporting(
+                &mut socket,
+                core_server_shell.open_thin_session(
+                    admission.identity,
+                    admission.claims,
+                    admission.bundle,
+                    admission.trust,
+                ),
             )
             .await
     } else {
-        core_server_shell
-            .open_with_session_context(
-                admission.identity,
-                admission.claims,
-                admission.bundle,
-                admission.trust,
-                hello.features,
-                link.session_context,
-                link.link_admission,
+        early
+            .reporting(
+                &mut socket,
+                core_server_shell.open_with_session_context(
+                    admission.identity,
+                    admission.claims,
+                    admission.bundle,
+                    admission.trust,
+                    hello.features,
+                    link.session_context,
+                    link.link_admission,
+                ),
             )
             .await
     };
@@ -1624,6 +1640,84 @@ impl Outgoing {
             .map(|bytes| Message::Binary(bytes.into()))
             .collect();
         Self { messages, release }
+    }
+}
+
+/// How often a core that has accepted a connection says what it still waits on.
+const EARLY_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long the wait runs before the core calls itself busy rather than opening.
+const EARLY_BUSY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The frames a core sends a client that offered `FEATURE_EARLY_ACCEPT`
+/// (encoding `wire-early-accept-v1`) between reading its `Hello` and sending
+/// its own: `Accepted` at once, then `Progress` while store-dependent work
+/// (credential check, session open) is pending. Inert for any other client.
+struct EarlyFrames {
+    enabled: bool,
+    accepted_at: tokio::time::Instant,
+}
+
+impl EarlyFrames {
+    fn new(client_features: jazz::wire::WireFeatures) -> Self {
+        Self {
+            enabled: client_features & jazz::wire::FEATURE_EARLY_ACCEPT != 0,
+            accepted_at: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn send<S: SyncSocket>(&self, socket: &mut S, frame: WireFrame) -> Result<(), ()> {
+        let frame = encode_frame(&frame).expect("an early frame encodes");
+        send_ws_encoded_frames(socket, &[frame])
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn send_accepted<S: SyncSocket>(&self, socket: &mut S) -> Result<(), ()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.send(socket, WireFrame::Accepted).await
+    }
+
+    /// Await `work`, sending `Progress` on a cadence until it finishes. A
+    /// failed send leaves `work` to finish: the connection's own next write
+    /// reports the broken socket.
+    async fn reporting<S: SyncSocket, T>(
+        &self,
+        socket: &mut S,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        if !self.enabled {
+            return work.await;
+        }
+        tokio::pin!(work);
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + EARLY_PROGRESS_INTERVAL,
+            EARLY_PROGRESS_INTERVAL,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                out = &mut work => return out,
+                _ = tick.tick() => {
+                    let waited = self.accepted_at.elapsed();
+                    let stage = if waited >= EARLY_BUSY_AFTER {
+                        jazz::wire::WireProgressStage::CoreBusy
+                    } else {
+                        jazz::wire::WireProgressStage::OpeningSession
+                    };
+                    let _ = self
+                        .send(
+                            socket,
+                            WireFrame::Progress(jazz::wire::WireProgress {
+                                stage,
+                                waited_ms: waited.as_millis() as u64,
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
     }
 }
 
@@ -5424,6 +5518,115 @@ mod tests {
                 "{name} waited {median:?} (median) behind the runtime; bound {bound:?}"
             );
         }
+    }
+
+    /// `wire-early-accept-v1`: a client that offered `FEATURE_EARLY_ACCEPT`
+    /// hears `Accepted` at once while the store thread is held, then
+    /// `Progress` that turns to `CoreBusy`, and finally the server hello. A
+    /// client that did not offer it hears nothing until the hello, as from
+    /// a core that predates the feature.
+    #[test]
+    fn a_core_with_a_busy_store_says_so_to_a_client_that_asked() {
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = server.block_on(async {
+            ServerBuilder::new(AppId::random())
+                .with_auth_config(AuthConfig {
+                    admin_secret: Some("admin-secret".to_owned()),
+                    ..Default::default()
+                })
+                .with_storage(StorageBackend::Persistent {
+                    path: data_dir.path().to_path_buf(),
+                })
+                .with_schema(Schema::new())
+                .with_core_server_shell_schema(ws_public_schema_convert())
+                .build()
+                .await
+                .expect("build durable state")
+                .state
+        });
+        let addr = server.block_on(start_ws_test_server(state.clone()));
+        let release = state.runtime().expect("runtime").hold_owner_for_test();
+        let identity = AuthorSubject::for_test_bytes([0xc0; 16]);
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        client.block_on(async {
+            type Ws = tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >;
+            async fn next_frame(ws: &mut Ws, wait: Duration) -> Option<WireFrame> {
+                let message = tokio::time::timeout(wait, ws.next()).await.ok()?;
+                let WsMessage::Binary(batch) = message?.expect("websocket result") else {
+                    panic!("expected a binary frame batch");
+                };
+                let frames: Vec<Vec<u8>> = postcard::from_bytes(&batch).unwrap();
+                assert_eq!(frames.len(), 1);
+                Some(decode_frame(&frames[0]).expect("a wire frame"))
+            }
+            async fn send_hello(ws: &mut Ws, prelude: Vec<u8>, features: u64) {
+                ws.send(WsMessage::Binary(prelude.into())).await.unwrap();
+                ws.send(WsMessage::Binary(
+                    ws_client_hello_batch_with_features(features).into(),
+                ))
+                .await
+                .unwrap();
+            }
+            let (mut early, _) = connect_async(ws_url(addr, state.app_id)).await.unwrap();
+            send_hello(
+                &mut early,
+                ws_prelude(identity),
+                jazz::wire::FEATURE_EARLY_ACCEPT,
+            )
+            .await;
+            let (mut legacy, _) = connect_async(ws_url(addr, state.app_id)).await.unwrap();
+            send_hello(&mut legacy, ws_prelude(identity), 0).await;
+
+            assert_eq!(
+                next_frame(&mut early, Duration::from_secs(2)).await,
+                Some(WireFrame::Accepted),
+                "the core accepts at once, before the store is free"
+            );
+            let mut stages = Vec::new();
+            while stages.last() != Some(&jazz::wire::WireProgressStage::CoreBusy) {
+                match next_frame(&mut early, Duration::from_secs(5)).await {
+                    Some(WireFrame::Progress(progress)) => stages.push(progress.stage),
+                    other => panic!("expected progress while the store is held, got {other:?}"),
+                }
+            }
+            assert_eq!(stages[0], jazz::wire::WireProgressStage::OpeningSession);
+            assert!(
+                next_frame(&mut legacy, Duration::from_millis(300))
+                    .await
+                    .is_none(),
+                "a client that did not ask hears nothing before the hello"
+            );
+
+            release.send(()).unwrap();
+            loop {
+                match next_frame(&mut early, Duration::from_secs(10)).await {
+                    Some(WireFrame::Progress(_)) => continue,
+                    Some(WireFrame::Hello(hello)) => {
+                        assert_eq!(hello.features & jazz::wire::FEATURE_EARLY_ACCEPT, 0);
+                        break;
+                    }
+                    other => panic!("expected the server hello, got {other:?}"),
+                }
+            }
+            assert!(matches!(
+                next_frame(&mut legacy, Duration::from_secs(10)).await,
+                Some(WireFrame::Hello(_))
+            ));
+        });
+        server.block_on(async {
+            state.shutdown.request_shutdown();
+            state.run_shutdown_finalization().await;
+        });
     }
 
     /// A core whose store thread is busy (a cold query stuck on storage IO)

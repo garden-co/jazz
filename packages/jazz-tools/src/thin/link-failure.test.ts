@@ -49,7 +49,7 @@ describe("thin client wire failure classification", () => {
   });
 
   it("treats its own socket drops as an outage", () => {
-    for (const code of ["websocket_closed", "websocket_error", "websocket_silent"]) {
+    for (const code of ["websocket_closed", "websocket_error", "websocket_silent", "core_busy"]) {
       expect(classifyWireLinkFailure({ code, retry: "later", message: "" }, true)).toBe("network");
     }
   });

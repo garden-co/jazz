@@ -1,0 +1,11 @@
+{
+  "encoding": "wire-early-accept-v1",
+  "feature": { "name": "FEATURE_EARLY_ACCEPT", "bit": 18, "value": 262144 },
+  "note": "Sent only to a client whose Hello offered the feature, between reading its Hello and sending the server's own. Append-only; a stage tag a reader doesn't know is read as busy.",
+  "cases": [
+    { "name": "accepted", "frame": "Accepted", "hex": "08" },
+    { "name": "progress_opening_session_0ms", "frame": "Progress", "stage": "OpeningSession", "waited_ms": 0, "hex": "090000" },
+    { "name": "progress_opening_session_1000ms", "frame": "Progress", "stage": "OpeningSession", "waited_ms": 1000, "hex": "0900e807" },
+    { "name": "progress_core_busy_3000ms", "frame": "Progress", "stage": "CoreBusy", "waited_ms": 3000, "hex": "0901b817" }
+  ]
+}

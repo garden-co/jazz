@@ -7,9 +7,11 @@ import {
   CLIENT_WIRE_FEATURES,
   REAUTHENTICATE_WIRE_MESSAGE_PREFIX,
   isReauthenticateWireError,
+  FEATURE_EARLY_ACCEPT,
   FEATURE_HEARTBEAT,
   FEATURE_TYPED_ERROR_REASON,
   FEATURE_PAYLOAD_ZSTD,
+  CORE_BUSY_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
   HEARTBEAT_SILENCE_MS,
   MAX_WIRE_PROTOCOL_VERSION,
@@ -1077,7 +1079,7 @@ describe("websocket frame carrier", () => {
   });
 
   describe("heartbeat", () => {
-    function heartbeatCarrier() {
+    function heartbeatCarrier(extra: { coreBusyTimeoutMs?: number } = {}) {
       // Records what the carrier sends; the test plays the server.
       class SilentServerSocket extends MessageWebSocket {
         sent: Uint8Array[] = [];
@@ -1093,6 +1095,7 @@ describe("websocket frame carrier", () => {
         peerIdentity: new Uint8Array(16),
         onFrame: (frame) => frames.push(frame),
         onTerminal: (error) => terminals.push(error),
+        ...extra,
         WebSocket: class extends SilentServerSocket {
           constructor(url: string) {
             super(url, (created) => {
@@ -1116,7 +1119,10 @@ describe("websocket frame carrier", () => {
         reader.u64();
         reader.u64();
         expect(reader.u64()).toBe(
-          CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT | FEATURE_TYPED_ERROR_REASON,
+          CLIENT_WIRE_FEATURES |
+            FEATURE_HEARTBEAT |
+            FEATURE_TYPED_ERROR_REASON |
+            FEATURE_EARLY_ACCEPT,
         );
 
         socket.emitMessage(
@@ -1165,6 +1171,75 @@ describe("websocket frame carrier", () => {
           expect.objectContaining({ code: "websocket_silent", retry: "later" }),
         ]);
         expect(socket.closed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // wire-early-accept-v1: a core that sent `Accepted` was reached, so the
+    // handshake timer (reachability only) stops; its slowness afterwards is
+    // `core_busy`, bounded separately, never "did not answer".
+    const accepted = encodeWebSocketFrameBatch([Uint8Array.of(8)]);
+    const progress = (stage: number, waitedMs: number) =>
+      // postcard varints: waitedMs below 16384 takes two bytes
+      encodeWebSocketFrameBatch([Uint8Array.of(9, stage, (waitedMs & 0x7f) | 0x80, waitedMs >> 7)]);
+
+    it("waits for a core that accepted the connection and reports it as busy, not silent", async () => {
+      vi.useFakeTimers();
+      try {
+        const { carrier, socket, terminals } = heartbeatCarrier({ coreBusyTimeoutMs: 30_000 });
+        void carrier.ready().catch(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(accepted);
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS + 5_000);
+        socket.emitMessage(progress(1, 3000));
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(terminals).toEqual([]);
+        expect(socket.closed).toBe(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(terminals).toEqual([expect.objectContaining({ code: "core_busy", retry: "later" })]);
+        expect(String((terminals[0] as { message: string }).message)).toContain("busy");
+        expect(isSocketDropWireError(terminals[0] as WireError)).toBe(true);
+        expect(socket.closed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("negotiates once a busy core's hello arrives, keeping its early frames from the runtime", async () => {
+      vi.useFakeTimers();
+      try {
+        const { carrier, socket, frames, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(accepted);
+        await vi.advanceTimersByTimeAsync(40_000);
+        socket.emitMessage(progress(1, 9000));
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await expect(carrier.ready()).resolves.toMatchObject({ features: CLIENT_WIRE_FEATURES });
+        await vi.advanceTimersByTimeAsync(CORE_BUSY_TIMEOUT_MS);
+        expect(frames).toEqual([]);
+        expect(terminals).toEqual([]);
+        carrier.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // A core that predates the feature ignores the bit and says nothing
+    // before its hello: the handshake timer then bounds it, as it always did.
+    it("still gives up on a core that sends no early frame, as silent", async () => {
+      vi.useFakeTimers();
+      try {
+        const { carrier, terminals } = heartbeatCarrier();
+        void carrier.ready().catch(() => {});
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS + 1_000);
+        expect(terminals).toEqual([expect.objectContaining({ code: "websocket_silent" })]);
       } finally {
         vi.useRealTimers();
       }

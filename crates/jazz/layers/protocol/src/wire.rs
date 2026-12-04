@@ -96,6 +96,15 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 /// `e2ee-text-merge` gate, until the feature ships.
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
+/// The client reads [`WireFrame::Accepted`] and [`WireFrame::Progress`]
+/// before the server's `Hello`: a client advertises this in its `Hello`, and
+/// a server then answers with `Accepted` before it does any store-dependent
+/// work, so the client can tell a core that is busy from one it cannot
+/// reach. Decided by what the client offered, not by negotiation; a server
+/// never advertises it. A client without it (any older one) gets no early
+/// frame, and a server that predates it never sends one.
+pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 18;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -124,6 +133,41 @@ pub enum WireFrame {
     /// nothing and needs no answer. Postcard-v1 enum tag 7 within wire v6;
     /// only after both peers negotiated [`FEATURE_HEARTBEAT`].
     Heartbeat,
+    /// "I have this connection": a server's first frame to a client whose
+    /// `Hello` offered [`FEATURE_EARLY_ACCEPT`], sent before it touches
+    /// anything that waits on its store (encoding `wire-early-accept-v1`).
+    /// Carries nothing. Postcard-v1 enum tag 8 within wire v6; sent before
+    /// the server's own `Hello`, and only to a client that offered the
+    /// feature.
+    Accepted,
+    /// What a server is waiting on while it opens the session, after
+    /// [`WireFrame::Accepted`] and before its own `Hello`
+    /// (encoding `wire-early-accept-v1`). Postcard-v1 enum tag 9 within wire
+    /// v6; only to a client that offered [`FEATURE_EARLY_ACCEPT`].
+    Progress(WireProgress),
+}
+
+/// What a server is doing while it has accepted a connection and not yet
+/// answered its `Hello` (encoding `wire-early-accept-v1`, pinned by
+/// `crates/jazz/layers/protocol/fixtures/wire_early_accept_v1.json`).
+/// Postcard-v1: the stage's enum tag as a varint, then `waited_ms` as a
+/// varint. Append-only: a client reads a stage tag it doesn't know as busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireProgress {
+    /// What the server is waiting on.
+    pub stage: WireProgressStage,
+    /// How long the server has held this connection since accepting it.
+    pub waited_ms: u64,
+}
+
+/// What a server waits on while it opens a session. Postcard-v1 enum tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireProgressStage {
+    /// Checking the credential and opening the session (tag 0).
+    OpeningSession,
+    /// The same, and the server's store has been slow to answer: the core
+    /// is alive and busy with storage IO, not unreachable (tag 1).
+    CoreBusy,
 }
 
 /// Why a server refused a client's credential, or asked it to authenticate
@@ -746,6 +790,9 @@ pub fn validate_frames_for_artifact_corpus(
                 if negotiated_features & FEATURE_HEARTBEAT == 0 {
                     return Err("heartbeat frames require the heartbeat feature".to_owned());
                 }
+            }
+            WireFrame::Accepted | WireFrame::Progress(_) => {
+                return Err("early frames come before the hello, not in a corpus".to_owned());
             }
         }
     }
@@ -2865,6 +2912,37 @@ mod tests {
                 WireFrame::Error(unnamed.clone())
             );
             assert_eq!(encode_frame(&WireFrame::Error(error)).unwrap(), plain);
+        }
+    }
+
+    /// `wire-early-accept-v1` (`fixtures/wire_early_accept_v1.json`): the
+    /// bytes of the frames a core sends before its hello to a client that
+    /// offered `FEATURE_EARLY_ACCEPT`.
+    #[test]
+    fn early_accept_frames_have_pinned_bytes() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/wire_early_accept_v1.json")).unwrap();
+        assert_eq!(fixture["feature"]["value"], FEATURE_EARLY_ACCEPT);
+        // No negotiation ever returns it: the server only reads the offer.
+        assert_eq!(current_wire_features() & FEATURE_EARLY_ACCEPT, 0);
+        for case in fixture["cases"].as_array().unwrap() {
+            let text = case["hex"].as_str().unwrap();
+            let bytes: Vec<u8> = (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect();
+            let frame = match case["frame"].as_str().unwrap() {
+                "Accepted" => WireFrame::Accepted,
+                _ => WireFrame::Progress(WireProgress {
+                    stage: match case["stage"].as_str().unwrap() {
+                        "OpeningSession" => WireProgressStage::OpeningSession,
+                        _ => WireProgressStage::CoreBusy,
+                    },
+                    waited_ms: case["waited_ms"].as_u64().unwrap(),
+                }),
+            };
+            assert_eq!(encode_frame(&frame).unwrap(), bytes, "{case}");
+            assert_eq!(decode_frame(&bytes).unwrap(), frame, "{case}");
         }
     }
 }

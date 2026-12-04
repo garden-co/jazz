@@ -2463,6 +2463,8 @@ function wakingWebSocket(
     private pause = 100;
     /** Whether a connection to the core was made, not just waited for. */
     private tried = false;
+    /** Whether the core sent a frame on this connection. */
+    private heard = false;
 
     constructor(url: string) {
       this.path = new URL(url).pathname + new URL(url).search;
@@ -2484,11 +2486,23 @@ function wakingWebSocket(
           socket.addEventListener("open", () => {
             if (this.socket !== socket || this.readyState !== 0) return;
             this.readyState = 1;
+            // The 101 reached the core's side of the router. Kept as the
+            // proof for a core that sends nothing early (see `heard`).
             hooks.reached();
             this.emit("open");
           });
           socket.addEventListener("message", (event) => {
-            if (this.socket === socket) this.emit("message", { data: event.data });
+            if (this.socket !== socket) return;
+            // The core's first frame (`Accepted`, from a core that has it)
+            // proves it was reached, however slow it is after: only a
+            // connection that never heard from the core counts as
+            // unreached. A core that predates the early frame says nothing
+            // until its hello, so for it the 101 alone says it was reached.
+            if (!this.heard) {
+              this.heard = true;
+              hooks.reached();
+            }
+            this.emit("message", { data: event.data });
           });
           socket.addEventListener("error", (event) => {
             // A connection that never opened is retried, or reports its close.

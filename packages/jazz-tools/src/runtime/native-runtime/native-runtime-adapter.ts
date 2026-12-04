@@ -3718,7 +3718,8 @@ export class NativeRuntimeAdapter implements Runtime {
           isReconnectLaterWireError(error) ||
           error.code === "websocket_closed" ||
           error.code === "websocket_error" ||
-          error.code === "websocket_silent"
+          error.code === "websocket_silent" ||
+          error.code === "core_busy"
         ) {
           return;
         }
