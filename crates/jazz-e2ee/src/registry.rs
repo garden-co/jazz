@@ -151,11 +151,19 @@ impl Registry {
     /// A registry of the built-in mechanisms.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
-        let builtins: [Result<()>; 6] = [
+        let builtins = [
             insert(&mut registry.cells, Arc::new(cell::Builtin)),
             insert(&mut registry.wrappers, Arc::new(key_envelope::Builtin)),
             insert(&mut registry.sealers, Arc::new(key_seal::Builtin)),
+            insert(
+                &mut registry.sealers,
+                Arc::new(crate::mechanisms::xwing::Builtin),
+            ),
             insert(&mut registry.signers, Arc::new(signature::Builtin)),
+            insert(
+                &mut registry.signers,
+                Arc::new(crate::mechanisms::composite_signature::BUILTIN),
+            ),
             insert(&mut registry.taggers, Arc::new(equality::Builtin)),
             insert(&mut registry.streams, Arc::new(stream::Builtin)),
         ];
