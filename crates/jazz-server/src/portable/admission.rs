@@ -381,7 +381,15 @@ pub fn admit_by_core_secret(
             prelude.local_first_audience.as_deref(),
             prelude.local_first_founding.as_deref(),
         )
-        .map_err(|message| CoreSecretRefusal::because(message, WireErrorReason::Invalid))?;
+        .map_err(|message| {
+            let reason =
+                if message.starts_with(crate::portable::local_first_keys::POST_QUANTUM_REQUIRED) {
+                    WireErrorReason::PostQuantumRequired
+                } else {
+                    WireErrorReason::Invalid
+                };
+            CoreSecretRefusal::because(message, reason)
+        })?;
         return Ok(WebSocketAdmission {
             identity: peer_identity,
             claims: crate::portable::session::session_claims(session)?,

@@ -20,6 +20,9 @@ use jazz::account_registry::{
     LinkIntent, Principal,
 };
 use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
+use jazz::tools::identity::{LocalFirstKeyPublish, SignInMechanism, VerifiedLocalFirstKeyPublish};
+
+use crate::portable::local_first_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -97,7 +100,11 @@ pub async fn open(storage: &Storage<impl SqlConnection + Send>) -> Result<(), Re
 pub(crate) async fn create_tables(
     storage: &Storage<impl SqlConnection + Send>,
 ) -> Result<(), jazz::db::Error> {
-    storage.execute_batch(CREATE).await.map_err(storage_error)
+    storage.execute_batch(CREATE).await.map_err(storage_error)?;
+    storage
+        .execute_batch(super::local_first_keys::CREATE)
+        .await
+        .map_err(storage_error)
 }
 
 /// Resolve current admission from committed state.
@@ -495,6 +502,14 @@ pub enum AccountRoute {
     Revoke,
     /// `revoke-sessions`: [`RevokeSessionsRequest`] → [`RevokeSessionsResponse`].
     RevokeSessions,
+    /// `publish-local-first-key`: [`LocalFirstKeyPublish`] → [`PublishLocalFirstKeyResponse`].
+    PublishLocalFirstKey,
+    /// `local-first-key`: [`LocalFirstKeyRequest`] → [`PublishedKey`], or 404.
+    LocalFirstKey,
+    /// `local-first-keys`: `{}` → [`local_first_keys::KeyCounts`].
+    LocalFirstKeys,
+    /// `local-first-settings`: [`LocalFirstSettingsRequest`] → [`LocalFirstSettings`].
+    LocalFirstSettings,
 }
 
 /// Who may call a route.
@@ -520,6 +535,10 @@ impl AccountRoute {
             "found-local-first" => Self::FoundDeviceAccount,
             "revoke" => Self::Revoke,
             "revoke-sessions" => Self::RevokeSessions,
+            "publish-local-first-key" => Self::PublishLocalFirstKey,
+            "local-first-key" => Self::LocalFirstKey,
+            "local-first-keys" => Self::LocalFirstKeys,
+            "local-first-settings" => Self::LocalFirstSettings,
             _ => return None,
         })
     }
@@ -533,29 +552,71 @@ impl AccountRoute {
             Self::FoundDeviceAccount => "found-local-first",
             Self::Revoke => "revoke",
             Self::RevokeSessions => "revoke-sessions",
+            Self::PublishLocalFirstKey => "publish-local-first-key",
+            Self::LocalFirstKey => "local-first-key",
+            Self::LocalFirstKeys => "local-first-keys",
+            Self::LocalFirstSettings => "local-first-settings",
         }
     }
 
     /// The secret a host checks before calling the route.
     pub fn authority(self) -> RouteAuthority {
         match self {
-            Self::Resolve | Self::LoginOrRegister | Self::FoundDeviceAccount => {
-                RouteAuthority::VouchingBackend
+            Self::Resolve
+            | Self::LoginOrRegister
+            | Self::FoundDeviceAccount
+            | Self::PublishLocalFirstKey
+            | Self::LocalFirstKey
+            | Self::LocalFirstKeys => RouteAuthority::VouchingBackend,
+            Self::Link | Self::Revoke | Self::RevokeSessions | Self::LocalFirstSettings => {
+                RouteAuthority::Admin
             }
-            Self::Link | Self::Revoke | Self::RevokeSessions => RouteAuthority::Admin,
         }
     }
 }
 
-/// A refused account request: its status and its `text/plain` body.
+/// A refused account request: its status and its body, a `text/plain`
+/// code, or `{"error": code}` when `json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteFailure {
     pub status: u16,
     pub body: &'static str,
+    pub json: bool,
 }
 
 const fn refuse(status: u16, body: &'static str) -> RouteFailure {
-    RouteFailure { status, body }
+    RouteFailure {
+        status,
+        body,
+        json: false,
+    }
+}
+
+/// A refusal answered as `{"error": body}`: those of local-first keys and
+/// the stage.
+pub const fn refuse_json(status: u16, body: &'static str) -> RouteFailure {
+    RouteFailure {
+        status,
+        body,
+        json: true,
+    }
+}
+
+/// The stage refused an Ed25519-only proof: 426.
+pub const POST_QUANTUM_REFUSAL: RouteFailure = refuse_json(
+    426,
+    crate::portable::local_first_keys::POST_QUANTUM_REQUIRED,
+);
+
+impl RouteFailure {
+    /// The body as the host answers it.
+    pub fn body_text(&self) -> String {
+        if self.json {
+            serde_json::json!({ "error": self.body }).to_string()
+        } else {
+            self.body.to_owned()
+        }
+    }
 }
 
 /// How a registry outcome answers an account request.
@@ -578,6 +639,11 @@ pub fn registry_failure(error: RegistryError) -> RouteFailure {
 #[serde(deny_unknown_fields)]
 pub struct IdentityRequest {
     pub identity: Principal,
+    /// What signed the proof the backend checked for a local-first
+    /// identity: `"ed25519"` or `"jazz.sign.mldsa65-ed25519/1"`. Absent (an
+    /// older backend) means Ed25519, so the stage still applies.
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// The account an identity uses.
@@ -612,6 +678,9 @@ pub struct FoundDeviceAccountRequest {
     /// this app: the endpoint an app-less client's proofs are for.
     #[serde(default)]
     pub audience: Option<String>,
+    /// As [`IdentityRequest::proof_mechanism`].
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// `link`.
@@ -625,6 +694,9 @@ pub struct LinkRequest {
     /// is refused, whoever it names.
     #[serde(default)]
     pub nonce: Option<Uuid>,
+    /// As [`IdentityRequest::proof_mechanism`], for `from`'s proof.
+    #[serde(default, rename = "proofMechanism")]
+    pub proof_mechanism: Option<String>,
 }
 
 /// `revoke`.
@@ -654,6 +726,114 @@ pub struct RevokeSessionsResponse {
     /// The mark now in force: never earlier than one recorded before.
     #[serde(rename = "revokedBefore")]
     pub revoked_before: u64,
+}
+
+/// `local-first-key`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFirstKeyRequest {
+    pub subject: String,
+}
+
+/// `local-first-keys`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFirstKeysRequest {}
+
+/// `local-first-settings`: sets what it names; `{}` only reads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFirstSettingsRequest {
+    #[serde(default, rename = "classicalKeys")]
+    pub classical_keys: Option<ClassicalKeys>,
+}
+
+/// The core's local-first settings, as `local-first-settings` answers them.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalFirstSettings {
+    #[serde(rename = "classicalKeys")]
+    pub classical_keys: ClassicalKeys,
+}
+
+/// What `publish-local-first-key` answers.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishLocalFirstKeyResponse {
+    pub account: Uuid,
+    pub published: bool,
+}
+
+/// The mechanism a forwarded proof names: absent is Ed25519.
+pub fn proof_mechanism(named: Option<&str>) -> Result<SignInMechanism, RouteFailure> {
+    match named {
+        None => Ok(SignInMechanism::Ed25519),
+        Some(named) => {
+            SignInMechanism::parse(named).ok_or(refuse_json(400, "unsupported_proof_mechanism"))
+        }
+    }
+}
+
+pub fn publish_answer(
+    outcome: Result<PublishOutcome, RegistryError>,
+) -> Result<PublishLocalFirstKeyResponse, RouteFailure> {
+    match outcome.map_err(registry_failure)? {
+        PublishOutcome::Published(account) => Ok(PublishLocalFirstKeyResponse {
+            account: account.0,
+            published: true,
+        }),
+        PublishOutcome::Conflict => Err(refuse_json(409, "local_first_key_conflict")),
+        PublishOutcome::Refused => Err(POST_QUANTUM_REFUSAL),
+    }
+}
+
+/// 400 on a bad proof.
+pub fn verify_publish(
+    publish: &LocalFirstKeyPublish,
+    app_id: Uuid,
+    now_seconds: u64,
+) -> Result<VerifiedLocalFirstKeyPublish, RouteFailure> {
+    jazz::tools::identity::verify_local_first_key_publish_at(publish, app_id, now_seconds)
+        .map_err(|_| refuse_json(400, "invalid_local_first_key_publish"))
+}
+
+/// `publish-local-first-key`: the core verifies the publish itself.
+pub async fn publish_local_first_key_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    publish: LocalFirstKeyPublish,
+    app_id: Uuid,
+    now_seconds: u64,
+) -> Result<PublishLocalFirstKeyResponse, RouteFailure> {
+    let verified = verify_publish(&publish, app_id, now_seconds)?;
+    publish_answer(local_first_keys::publish(storage, &verified, app_id).await)
+}
+
+/// `local-first-settings`: store what the request sets, then answer the
+/// settings in force.
+pub async fn local_first_settings_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: LocalFirstSettingsRequest,
+) -> Result<LocalFirstSettings, RouteFailure> {
+    if let Some(stage) = request.classical_keys {
+        local_first_keys::set_classical_keys(storage, stage)
+            .await
+            .map_err(registry_failure)?;
+    }
+    Ok(LocalFirstSettings {
+        classical_keys: local_first_keys::classical_keys(storage)
+            .await
+            .map_err(registry_failure)?,
+    })
+}
+
+pub async fn local_first_key_route(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: LocalFirstKeyRequest,
+) -> Result<PublishedKey, RouteFailure> {
+    local_first_keys::published_key(storage, &request.subject)
+        .await
+        .map_err(registry_failure)?
+        .ok_or(refuse_json(404, "local_first_key_not_found"))
 }
 
 /// How long a backend-vouched link stays open between its request and its
@@ -941,12 +1121,17 @@ pub async fn serve(
     let mut effects = RouteEffects::default();
     let reply = async {
         Ok(match route {
-            AccountRoute::Resolve => json(resolve(storage, parse(body)?).await),
+            AccountRoute::Resolve => {
+                let request: IdentityRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                json(resolve(storage, request).await)
+            }
             AccountRoute::LoginOrRegister => {
-                let result = login_or_register_route(storage, parse(body)?, || {
-                    AccountId((context.fresh_id)())
-                })
-                .await;
+                let request: IdentityRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
+                let result =
+                    login_or_register_route(storage, request, || AccountId((context.fresh_id)()))
+                        .await;
                 effects.assignments_changed = match &result {
                     Ok((_, created)) => *created,
                     Err(failure) => failure.status == 503,
@@ -954,7 +1139,9 @@ pub async fn serve(
                 json(result.map(|(response, _)| response))
             }
             AccountRoute::Link => {
-                let result = link(storage, parse(body)?, context.now_ms / 1000, || {
+                let request: LinkRequest = parse(body)?;
+                staged(storage, &request.from, &request.proof_mechanism).await?;
+                let result = link(storage, request, context.now_ms / 1000, || {
                     (context.fresh_id)()
                 })
                 .await;
@@ -963,6 +1150,7 @@ pub async fn serve(
             }
             AccountRoute::FoundDeviceAccount => {
                 let request: FoundDeviceAccountRequest = parse(body)?;
+                staged(storage, &request.identity, &request.proof_mechanism).await?;
                 let result = match founding_app(request.audience.as_deref(), context.app_id)
                     .and_then(|app| {
                         refuse_foreign_founding(context.app_id, app, context.encrypts)
@@ -996,6 +1184,30 @@ pub async fn serve(
                     Err(_) => (identity, before),
                 });
                 json(result)
+            }
+            AccountRoute::PublishLocalFirstKey => {
+                let result = publish_local_first_key_route(
+                    storage,
+                    parse(body)?,
+                    context.app_id,
+                    context.now_ms / 1000,
+                )
+                .await;
+                // A first publish may found the identity's account.
+                effects.assignments_changed = changed(&result);
+                json(result)
+            }
+            AccountRoute::LocalFirstKey => json(local_first_key_route(storage, parse(body)?).await),
+            AccountRoute::LocalFirstKeys => {
+                let LocalFirstKeysRequest {} = parse(body)?;
+                json(
+                    local_first_keys::counts(storage)
+                        .await
+                        .map_err(registry_failure),
+                )
+            }
+            AccountRoute::LocalFirstSettings => {
+                json(local_first_settings_route(storage, parse(body)?).await)
             }
         })
     }
@@ -1046,7 +1258,26 @@ fn json<T: Serialize>(result: Result<T, RouteFailure>) -> RouteReply {
 fn failed(failure: RouteFailure) -> RouteReply {
     RouteReply {
         status: failure.status,
-        body: RouteBody::Text(failure.body.to_owned()),
+        body: if failure.json {
+            RouteBody::Json(failure.body_text())
+        } else {
+            RouteBody::Text(failure.body.to_owned())
+        },
+    }
+}
+
+/// The stage, applied to a forwarded proof of `principal`
+/// ([`local_first_keys::admits`]).
+async fn staged(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    named: &Option<String>,
+) -> Result<(), RouteReply> {
+    let mechanism = proof_mechanism(named.as_deref()).map_err(failed)?;
+    match local_first_keys::stage_admits(storage, principal, mechanism).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(failed(POST_QUANTUM_REFUSAL)),
+        Err(error) => Err(failed(registry_failure(error))),
     }
 }
 

@@ -1,0 +1,803 @@
+//! Post-quantum keys of local-first identities, and the stage that decides
+//! what an Ed25519-only sign-in still gets.
+//!
+//! A local-first identity publishes its composite (ML-DSA-65 + Ed25519) key
+//! once ([`jazz::tools::identity::LocalFirstKeyPublish`]); every device of the
+//! account derives the same key, so a second publish of it is a no-op and a
+//! different key is refused. The key is kept per (subject, mechanism) in
+//! `_jazz_host_local_first_keys`: the mechanism's id and version beside the
+//! raw public key bytes. Both host tables are described in
+//! `dev/proofs/server-host-tables.md` and pinned by
+//! `fixtures/server-local-first-tables-v1/`.
+//!
+//! The stage ([`ClassicalKeys`]) is applied where the registry is reached:
+//! socket admission and the account routes a backend forwards. Only
+//! device-account identities are staged.
+
+use jazz::account_registry::{AccountCommand, AccountId, Principal};
+use jazz::storage::{OptionalExtension, SqlConnection, Storage, ToSql};
+use jazz::tools::identity::{
+    DEVICE_ACCOUNT_ISSUER, LOCAL_FIRST_KEY_MECHANISM, LOCAL_FIRST_KEY_VERSION, SignInMechanism,
+    VerifiedLocalFirstKeyPublish,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::accounts::{RegistryError, apply_command, storage_error, unavailable};
+
+pub(crate) const CREATE: &str = "
+CREATE TABLE IF NOT EXISTS _jazz_host_local_first_keys (
+    subject TEXT NOT NULL,
+    mechanism TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    public_key BLOB NOT NULL,
+    PRIMARY KEY (subject, mechanism)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _jazz_host_local_first_settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) WITHOUT ROWID;
+";
+
+/// The row of `_jazz_host_local_first_settings` that holds the stage, as
+/// [`ClassicalKeys::as_str`]; no row is the default.
+const CLASSICAL_KEYS_SETTING: &str = "classical-keys";
+
+/// The refusal of an Ed25519-only sign-in, publish or link the stage does
+/// not accept: HTTP 426 with this code, or this reason on a socket.
+pub const POST_QUANTUM_REQUIRED: &str = "post_quantum_required";
+
+/// What an Ed25519-only sign-in of a local-first identity still gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClassicalKeys {
+    /// Ed25519 or the composite key (the default).
+    #[default]
+    Accept,
+    /// Ed25519 only for identities that never published a composite key.
+    UnpublishedOnly,
+    /// Only the composite key.
+    Refuse,
+}
+
+impl ClassicalKeys {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::UnpublishedOnly => "unpublished-only",
+            Self::Refuse => "refuse",
+        }
+    }
+
+    pub fn admits_ed25519(self, published: bool) -> bool {
+        match self {
+            Self::Accept => true,
+            Self::UnpublishedOnly => !published,
+            Self::Refuse => false,
+        }
+    }
+}
+
+impl std::str::FromStr for ClassicalKeys {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Ok(match text {
+            "accept" => Self::Accept,
+            "unpublished-only" => Self::UnpublishedOnly,
+            "refuse" => Self::Refuse,
+            other => {
+                return Err(format!(
+                    "invalid classicalKeys {other:?}: expected \"accept\", \"unpublished-only\" or \"refuse\""
+                ));
+            }
+        })
+    }
+}
+
+/// A published key, as `local-first-key` answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublishedKey {
+    pub mechanism: String,
+    pub version: u32,
+    /// base64url, unpadded.
+    pub public_key: String,
+}
+
+impl PublishedKey {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&self.public_key)
+            .ok()
+    }
+}
+
+/// `local-first-keys`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyCounts {
+    pub total: u64,
+    pub published: u64,
+    pub unpublished: u64,
+    pub classical_keys: ClassicalKeys,
+}
+
+/// What a verified publish did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The key is the identity's (stored now or before); its account.
+    Published(AccountId),
+    /// The identity published another key.
+    Conflict,
+    /// The stage refuses a first key for an identity that signed in before.
+    Refused,
+}
+
+pub async fn published_key(
+    storage: &Storage<impl SqlConnection + Send>,
+    subject: &str,
+) -> Result<Option<PublishedKey>, RegistryError> {
+    stored_key(storage, subject).await.map_err(unavailable)
+}
+
+async fn stored_key(
+    storage: &Storage<impl SqlConnection + Send>,
+    subject: &str,
+) -> Result<Option<PublishedKey>, jazz::storage::SqlError> {
+    use base64::Engine as _;
+    let row = async {
+        let mut statement = storage.prepare(
+            "SELECT version, public_key FROM _jazz_host_local_first_keys \
+             WHERE subject = ?1 AND mechanism = ?2",
+            true,
+        )?;
+        statement
+            .query_row([subject, LOCAL_FIRST_KEY_MECHANISM], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .await
+            .optional()
+    }
+    .await?;
+    Ok(row.map(|(version, key)| PublishedKey {
+        mechanism: LOCAL_FIRST_KEY_MECHANISM.to_owned(),
+        version: u32::try_from(version).unwrap_or(u32::MAX),
+        public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
+    }))
+}
+
+/// The stage the app's backend last set ([`set_classical_keys`]).
+pub async fn classical_keys(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<ClassicalKeys, RegistryError> {
+    let value = async {
+        let mut statement = storage.prepare(
+            "SELECT value FROM _jazz_host_local_first_settings WHERE name = ?1",
+            true,
+        )?;
+        statement
+            .query_row([CLASSICAL_KEYS_SETTING], |row| row.get::<_, String>(0))
+            .await
+            .optional()
+    }
+    .await
+    .map_err(unavailable)?;
+    // A value this build doesn't know fails closed, not back to "accept".
+    value.map_or(Ok(ClassicalKeys::Accept), |value| {
+        value.parse().map_err(unavailable)
+    })
+}
+
+pub async fn set_classical_keys(
+    storage: &Storage<impl SqlConnection + Send>,
+    stage: ClassicalKeys,
+) -> Result<(), RegistryError> {
+    storage
+        .scope("jazz_local_first_settings", async |storage| {
+            store_classical_keys(storage, stage).await
+        })
+        .await
+        .map_err(unavailable)
+}
+
+pub(crate) async fn store_classical_keys(
+    storage: &Storage<impl SqlConnection + Send>,
+    stage: ClassicalKeys,
+) -> Result<(), jazz::db::Error> {
+    async {
+        let mut statement = storage.prepare(
+            "INSERT INTO _jazz_host_local_first_settings (name, value) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            true,
+        )?;
+        statement
+            .execute([CLASSICAL_KEYS_SETTING, stage.as_str()])
+            .await
+            .map(|_| ())
+    }
+    .await
+    .map_err(storage_error)
+}
+
+pub async fn counts(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<KeyCounts, RegistryError> {
+    let count = async |sql: &str, issuer: Option<&str>| -> Result<u64, RegistryError> {
+        let mut statement = storage.prepare(sql, true).map_err(unavailable)?;
+        let n: i64 = match issuer {
+            Some(issuer) => statement.query_row([issuer], |row| row.get(0)).await,
+            None => statement.query_row([], |row| row.get(0)).await,
+        }
+        .map_err(unavailable)?;
+        u64::try_from(n).map_err(unavailable)
+    };
+    let total = count(
+        "SELECT count(*) FROM _jazz_host_account_identities WHERE issuer = ?1",
+        Some(DEVICE_ACCOUNT_ISSUER),
+    )
+    .await?;
+    let published = count("SELECT count(*) FROM _jazz_host_local_first_keys", None).await?;
+    Ok(KeyCounts {
+        total,
+        published,
+        unpublished: total.saturating_sub(published),
+        classical_keys: classical_keys(storage).await?,
+    })
+}
+
+/// Store a verified publish in its own scope. The same key again answers its
+/// account; a different key is a conflict. A first key founds an identity the
+/// registry has not assigned, under every stage; for one that signed in
+/// before, the stage decides.
+pub async fn publish(
+    storage: &Storage<impl SqlConnection + Send>,
+    verified: &VerifiedLocalFirstKeyPublish,
+    app: Uuid,
+) -> Result<PublishOutcome, RegistryError> {
+    storage
+        .scope("jazz_local_first_key_publish", async |storage| {
+            apply_publish(storage, verified, app).await
+        })
+        .await
+        .map_err(unavailable)?
+}
+
+/// Inside the caller's transaction: the same key again answers its account;
+/// a different key is a conflict. A first key founds an identity the
+/// registry has not assigned (in `app`, as `found-local-first`) and is
+/// stored under every stage: nothing was ever signed in as it. For an
+/// identity that signed in before, the stage decides whether its Ed25519
+/// attestation still counts ([`ClassicalKeys::Refuse`] refuses it).
+pub(crate) async fn apply_publish(
+    storage: &Storage<impl SqlConnection + Send>,
+    verified: &VerifiedLocalFirstKeyPublish,
+    app: Uuid,
+) -> Result<Result<PublishOutcome, RegistryError>, jazz::db::Error> {
+    let principal = Principal {
+        issuer: DEVICE_ACCOUNT_ISSUER.to_owned(),
+        subject: verified.subject.clone(),
+    };
+    let existing = stored_key(storage, &verified.subject)
+        .await
+        .map_err(storage_error)?;
+    let assigned = match super::accounts::login(storage, &principal).await {
+        Ok(assignment) => Some(assignment.account),
+        Err(RegistryError::Decision(jazz::account_registry::AccountError::NotAssigned)) => None,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Some(existing) = existing {
+        if existing.bytes().as_deref() != Some(&verified.public_key[..]) {
+            return Ok(Ok(PublishOutcome::Conflict));
+        }
+        return Ok(match assigned {
+            Some(account) => Ok(PublishOutcome::Published(account)),
+            None => Err(unavailable("a published key's identity has no account")),
+        });
+    }
+    let account = match assigned {
+        Some(account) => match classical_keys(storage).await {
+            Ok(stage) if !stage.admits_ed25519(false) => return Ok(Ok(PublishOutcome::Refused)),
+            Ok(_) => account,
+            Err(error) => return Ok(Err(error)),
+        },
+        None => {
+            let command = AccountCommand::FoundDeviceAccount {
+                principal: principal.clone(),
+                app,
+            };
+            match apply_command(storage, &command).await? {
+                Ok(result) => super::accounts::assignment_of(result).account,
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+    };
+    async {
+        let mut statement = storage.prepare(
+            "INSERT INTO _jazz_host_local_first_keys (subject, mechanism, version, public_key) \
+             VALUES (?1, ?2, ?3, ?4)",
+            true,
+        )?;
+        statement
+            .execute([
+                &verified.subject as &dyn ToSql,
+                &LOCAL_FIRST_KEY_MECHANISM,
+                &i64::from(LOCAL_FIRST_KEY_VERSION),
+                &verified.public_key,
+            ])
+            .await
+    }
+    .await
+    .map_err(storage_error)?;
+    Ok(Ok(PublishOutcome::Published(account)))
+}
+
+/// Whether the stage accepts a proof of `principal` made with `mechanism`.
+/// Only device-account identities are staged, and a composite proof always
+/// counts (it was verified against the published key). The stored `stage`,
+/// and whether the identity `published` a composite key, are read only when
+/// they matter.
+pub async fn admits<E>(
+    principal: &Principal,
+    mechanism: SignInMechanism,
+    stage: impl AsyncFnOnce() -> Result<ClassicalKeys, E>,
+    published: impl AsyncFnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    if principal.issuer != DEVICE_ACCOUNT_ISSUER || mechanism == SignInMechanism::Composite {
+        return Ok(true);
+    }
+    let stage = stage().await?;
+    let published = stage == ClassicalKeys::UnpublishedOnly && published().await?;
+    Ok(stage.admits_ed25519(published))
+}
+
+/// [`admits`] over the stage and keys in `storage`.
+pub async fn stage_admits(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    mechanism: SignInMechanism,
+) -> Result<bool, RegistryError> {
+    admits(
+        principal,
+        mechanism,
+        async || classical_keys(storage).await,
+        async || Ok(published_key(storage, &principal.subject).await?.is_some()),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    //! On both store owners: the native SQLite owner and the emulated
+    //! Durable Object SQL.
+
+    use super::*;
+    use crate::portable::accounts::{self, AccountRoute, RouteBody, RouteContext};
+    use crate::portable::guest::{GuestRefusal, admit_guest};
+    use jazz::ids::AuthorSubject;
+    use jazz::tools::AppId;
+    use jazz::tools::identity::{
+        self, LocalFirstKeyPublish, mint_jazz_composite_token_at, mint_jazz_self_signed_token_at,
+        sign_local_first_key_publish, sign_local_first_key_publish_with_ml_dsa_seed,
+    };
+
+    const NOW: u64 = 1_800_000_000;
+    const STAGES: [ClassicalKeys; 3] = [
+        ClassicalKeys::Accept,
+        ClassicalKeys::UnpublishedOnly,
+        ClassicalKeys::Refuse,
+    ];
+
+    fn app() -> AppId {
+        AppId::from_string("6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b").unwrap()
+    }
+
+    fn native() -> Storage<impl SqlConnection + Send> {
+        let storage = Storage::open_in_memory().unwrap();
+        jazz::db::block_on(accounts::open(&storage)).unwrap();
+        storage
+    }
+
+    fn emulated() -> Storage<impl SqlConnection + Send> {
+        let storage = Storage::managed_emulation_in_memory().unwrap();
+        jazz::db::block_on(accounts::open(&storage)).unwrap();
+        storage
+    }
+
+    fn subject(seed: &[u8; 32]) -> String {
+        identity::derive_user_id(seed).to_string()
+    }
+
+    fn peer(seed: &[u8; 32]) -> AuthorSubject {
+        let subject = subject(seed);
+        AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+            .unwrap()
+            .with_account(jazz::account_registry::device_account_id(
+                *app().uuid(),
+                &subject,
+            ))
+    }
+
+    fn publish_body(seed: &[u8; 32]) -> LocalFirstKeyPublish {
+        sign_local_first_key_publish(seed, &app().to_string(), NOW).unwrap()
+    }
+
+    fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
+        jazz::db::block_on(set_classical_keys(storage, stage)).unwrap();
+    }
+
+    /// A publish once the app's backend set `stage`.
+    fn publish(
+        storage: &Storage<impl SqlConnection + Send>,
+        body: &LocalFirstKeyPublish,
+        stage: ClassicalKeys,
+    ) -> Result<accounts::PublishLocalFirstKeyResponse, accounts::RouteFailure> {
+        set(storage, stage);
+        jazz::db::block_on(accounts::publish_local_first_key_route(
+            storage,
+            body.clone(),
+            *app().uuid(),
+            NOW,
+        ))
+    }
+
+    /// A socket sign-in with an Ed25519 proof, or with a composite one, once
+    /// the app's backend set `stage`.
+    fn sign_in(
+        storage: &Storage<impl SqlConnection + Send>,
+        seed: &[u8; 32],
+        composite: bool,
+        stage: ClassicalKeys,
+    ) -> Result<(), GuestRefusal> {
+        let audience = app().to_string();
+        let token = if composite {
+            mint_jazz_composite_token_at(seed, &audience, 3600, NOW).unwrap()
+        } else {
+            mint_jazz_self_signed_token_at(seed, DEVICE_ACCOUNT_ISSUER, &audience, 3600, NOW)
+                .unwrap()
+        };
+        set(storage, stage);
+        jazz::db::block_on(admit_guest(
+            storage,
+            &token,
+            peer(seed),
+            None,
+            None,
+            app(),
+            NOW,
+            &|| false,
+        ))
+        .map(|_| ())
+    }
+
+    /// Every device of an account derives the same key, so publishing it
+    /// again (a second device, a lost reply) answers the same account; a
+    /// different key for the identity is refused and leaves the first.
+    #[test]
+    fn the_same_key_again_is_a_no_op_and_a_different_key_is_refused() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let alice = [1u8; 32];
+            let first = publish(&storage, &publish_body(&alice), ClassicalKeys::Accept)
+                .unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+            let again = publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
+            assert_eq!(again.account, first.account, "{name}");
+            let other = sign_local_first_key_publish_with_ml_dsa_seed(
+                &alice,
+                &[9u8; 32],
+                &app().to_string(),
+                NOW,
+            )
+            .unwrap();
+            let refused = publish(&storage, &other, ClassicalKeys::Accept).unwrap_err();
+            assert_eq!(
+                (refused.status, refused.body_text()),
+                (409, r#"{"error":"local_first_key_conflict"}"#.to_owned()),
+                "{name}"
+            );
+            let kept = jazz::db::block_on(published_key(&storage, &subject(&alice)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                kept.public_key,
+                publish_body(&alice).public_key,
+                "{name}: the first key stays"
+            );
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// An Ed25519-only sign-in under each stage, for an identity that
+    /// published and one that did not; a composite sign-in of a published
+    /// identity always works, and of an unpublished one is an unknown key.
+    #[test]
+    fn the_stage_decides_what_an_ed25519_sign_in_gets() {
+        for stage in STAGES {
+            matrix("native", &native(), stage);
+            matrix("durable object emulation", &emulated(), stage);
+        }
+    }
+
+    fn matrix(name: &str, storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
+        let (published, unpublished) = ([2u8; 32], [3u8; 32]);
+        // Both signed in before the stage changed; one published since.
+        sign_in(storage, &published, false, ClassicalKeys::Accept).unwrap();
+        sign_in(storage, &unpublished, false, ClassicalKeys::Accept).unwrap();
+        publish(storage, &publish_body(&published), ClassicalKeys::Accept).unwrap();
+
+        let refused = |result: Result<(), GuestRefusal>| {
+            matches!(result, Err(GuestRefusal::PostQuantumRequired))
+        };
+        let (expect_published, expect_unpublished) = match stage {
+            ClassicalKeys::Accept => (true, true),
+            ClassicalKeys::UnpublishedOnly => (false, true),
+            ClassicalKeys::Refuse => (false, false),
+        };
+        let result = sign_in(storage, &published, false, stage);
+        assert_eq!(
+            result.is_ok(),
+            expect_published,
+            "{name} {stage:?}: published, Ed25519"
+        );
+        assert!(result.is_ok() || refused(result), "{name} {stage:?}");
+        let result = sign_in(storage, &unpublished, false, stage);
+        assert_eq!(
+            result.is_ok(),
+            expect_unpublished,
+            "{name} {stage:?}: unpublished, Ed25519"
+        );
+        assert!(result.is_ok() || refused(result), "{name} {stage:?}");
+
+        sign_in(storage, &published, true, stage)
+            .unwrap_or_else(|error| panic!("{name} {stage:?}: published, composite: {error}"));
+        let unknown = sign_in(storage, &unpublished, true, stage).unwrap_err();
+        assert!(
+            unknown.to_string().contains("unknown key"),
+            "{name} {stage:?}: {unknown}"
+        );
+    }
+
+    /// Under "refuse", a device restored from the secret of an account that
+    /// published republishes (200: its key matches) and signs in with the
+    /// composite; a brand-new identity founds its account by publishing and
+    /// signs in with the composite too. A first key for an identity that
+    /// signed in with Ed25519 before is refused.
+    #[test]
+    fn refuse_admits_restored_and_new_accounts_through_the_composite() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let (restored, new, legacy) = ([4u8; 32], [5u8; 32], [6u8; 32]);
+            sign_in(&storage, &restored, false, ClassicalKeys::Accept).unwrap();
+            let first = publish(&storage, &publish_body(&restored), ClassicalKeys::Accept).unwrap();
+            let again = publish(&storage, &publish_body(&restored), ClassicalKeys::Refuse)
+                .unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+            assert_eq!(again.account, first.account, "{name}");
+            sign_in(&storage, &restored, true, ClassicalKeys::Refuse)
+                .unwrap_or_else(|error| panic!("{name}: restored: {error}"));
+
+            let founded = publish(&storage, &publish_body(&new), ClassicalKeys::Refuse)
+                .unwrap_or_else(|failure| panic!("{name}: new: {failure:?}"));
+            assert_eq!(
+                Some(AccountId(founded.account)),
+                peer(&new).account_id(),
+                "{name}"
+            );
+            sign_in(&storage, &new, true, ClassicalKeys::Refuse)
+                .unwrap_or_else(|error| panic!("{name}: new: {error}"));
+
+            sign_in(&storage, &legacy, false, ClassicalKeys::Accept).unwrap();
+            let refused =
+                publish(&storage, &publish_body(&legacy), ClassicalKeys::Refuse).unwrap_err();
+            assert_eq!(refused.status, 426, "{name}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// A backend that forwards no `proofMechanism` (an older one, or
+    /// createJazz for an Ed25519 proof) is read as Ed25519: the stage still
+    /// applies; one naming the composite is admitted.
+    #[test]
+    fn an_absent_proof_mechanism_is_ed25519() {
+        let storage = emulated();
+        let alice = [7u8; 32];
+        sign_in(&storage, &alice, false, ClassicalKeys::Accept).unwrap();
+        publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
+        let identity =
+            serde_json::json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject(&alice) });
+        set(&storage, ClassicalKeys::UnpublishedOnly);
+        let serve = |route, body: serde_json::Value| serve(&storage, route, body);
+        for route in [AccountRoute::Resolve, AccountRoute::FoundDeviceAccount] {
+            let refused = serve(route, serde_json::json!({ "identity": identity }));
+            assert_eq!(refused.status, 426, "{route:?}");
+            assert_eq!(
+                refused.body,
+                RouteBody::Json(r#"{"error":"post_quantum_required"}"#.to_owned())
+            );
+            let named = serve(
+                route,
+                serde_json::json!({ "identity": identity, "proofMechanism": "ed25519" }),
+            );
+            assert_eq!(named.status, 426, "{route:?}");
+            let composite = serve(
+                route,
+                serde_json::json!({
+                    "identity": identity,
+                    "proofMechanism": "jazz.sign.mldsa65-ed25519/1",
+                }),
+            );
+            assert_eq!(composite.status, 200, "{route:?}: {composite:?}");
+        }
+    }
+
+    /// A setting this build doesn't know (written by a newer one) refuses an
+    /// Ed25519-only sign-in as unavailable, never as "accept"; a composite
+    /// one, which no setting refuses, still gets in.
+    #[test]
+    fn an_unknown_stored_setting_refuses_rather_than_accepts() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let alice = [8u8; 32];
+            sign_in(&storage, &alice, false, ClassicalKeys::Accept).unwrap();
+            publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
+            jazz::db::block_on(async {
+                storage
+                    .prepare(
+                        "UPDATE _jazz_host_local_first_settings SET value = 'sometimes' \
+                         WHERE name = 'classical-keys'",
+                        true,
+                    )?
+                    .execute([])
+                    .await
+            })
+            .unwrap();
+
+            let token = mint_jazz_self_signed_token_at(
+                &alice,
+                DEVICE_ACCOUNT_ISSUER,
+                &app().to_string(),
+                3600,
+                NOW,
+            )
+            .unwrap();
+            let socket = jazz::db::block_on(admit_guest(
+                &storage,
+                &token,
+                peer(&alice),
+                None,
+                None,
+                app(),
+                NOW,
+                &|| false,
+            ));
+            assert!(
+                matches!(socket, Err(GuestRefusal::Registry(_))),
+                "{name}: socket: {socket:?}"
+            );
+            let identity =
+                serde_json::json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject(&alice) });
+            let forwarded = serve(
+                &storage,
+                AccountRoute::Resolve,
+                serde_json::json!({ "identity": identity }),
+            );
+            assert_eq!(forwarded.status, 503, "{name}: forwarded: {forwarded:?}");
+            let composite = serve(
+                &storage,
+                AccountRoute::Resolve,
+                serde_json::json!({
+                    "identity": identity,
+                    "proofMechanism": "jazz.sign.mldsa65-ed25519/1",
+                }),
+            );
+            assert_eq!(composite.status, 200, "{name}: composite: {composite:?}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    fn serve(
+        storage: &Storage<impl SqlConnection + Send>,
+        route: AccountRoute,
+        body: serde_json::Value,
+    ) -> accounts::RouteReply {
+        let mut fresh = uuid::Uuid::new_v4;
+        jazz::db::block_on(accounts::serve(
+            storage,
+            route,
+            body.to_string().as_bytes(),
+            RouteContext {
+                app_id: *app().uuid(),
+                now_ms: NOW * 1000,
+                fresh_id: &mut fresh,
+                encrypts: &|| false,
+            },
+        ))
+        .0
+    }
+
+    /// The account commands an app's backend sends about local-first keys,
+    /// and the 426 refusal, answer byte for byte as
+    /// `fixtures/local-first-admin-commands-v1.json` pins them, on a native
+    /// core and a Durable Object's.
+    #[test]
+    fn admin_command_bodies_match_the_pinned_file() {
+        let pinned: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/local-first-admin-commands-v1.json"
+        ))
+        .unwrap();
+        fn check(
+            name: &str,
+            storage: Storage<impl SqlConnection + Send>,
+            cases: &[serde_json::Value],
+        ) {
+            for case in cases {
+                let command = case["command"].as_str().unwrap();
+                let route = AccountRoute::from_path(command).unwrap();
+                let reply = serve(&storage, route, case["request"].clone());
+                let (kind, text) = match reply.body {
+                    RouteBody::Json(text) => ("json", text),
+                    RouteBody::Text(text) => ("text", text),
+                    RouteBody::Empty => ("empty", String::new()),
+                };
+                let case_name = &case["name"];
+                assert_eq!(reply.status, case["status"], "{name}: {case_name}");
+                assert_eq!(kind, case["contentType"], "{name}: {case_name}");
+                if let Some(body) = case["body"].as_str() {
+                    assert_eq!(text, body, "{name}: {case_name}");
+                }
+            }
+        }
+        let cases = pinned["cases"].as_array().unwrap();
+        check("native", native(), cases);
+        check("durable object emulation", emulated(), cases);
+    }
+
+    /// The app's backend sets the stage through `local-first-settings`; the
+    /// core keeps it with its data, and `{}` reads it back. Only the admin
+    /// secret may set it.
+    #[test]
+    fn the_settings_route_stores_the_stage() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let settings = AccountRoute::LocalFirstSettings;
+            assert_eq!(settings.authority(), accounts::RouteAuthority::Admin);
+            let read = serve(&storage, settings, serde_json::json!({}));
+            assert_eq!(
+                read.body,
+                RouteBody::Json(r#"{"classicalKeys":"accept"}"#.to_owned()),
+                "{name}: the default"
+            );
+            let set = serve(
+                &storage,
+                settings,
+                serde_json::json!({ "classicalKeys": "refuse" }),
+            );
+            assert_eq!(set.status, 200, "{name}: {set:?}");
+            let counts = serve(
+                &storage,
+                AccountRoute::LocalFirstKeys,
+                serde_json::json!({}),
+            );
+            assert_eq!(
+                counts.body,
+                RouteBody::Json(
+                    r#"{"total":0,"published":0,"unpublished":0,"classicalKeys":"refuse"}"#
+                        .to_owned()
+                ),
+                "{name}"
+            );
+            let unknown = serve(
+                &storage,
+                settings,
+                serde_json::json!({ "classicalKeys": "sometimes" }),
+            );
+            assert_eq!(unknown.status, 422, "{name}");
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                ClassicalKeys::Refuse,
+                "{name}: kept"
+            );
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+}

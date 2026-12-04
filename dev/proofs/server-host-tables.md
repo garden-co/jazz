@@ -74,6 +74,33 @@ A row per principal is permanent: revocation clears `active` and never
 frees the assignment. A link request deletes approvals that expired
 unaccepted.
 
+Device accounts' post-quantum keys and the app's `classicalKeys` setting
+live in two more typed tables, created with the registry
+(`crates/jazz-server/src/portable/local_first_keys.rs` `CREATE`). A Durable
+Object core creates the same tables in its own SQLite storage.
+
+```sql
+CREATE TABLE _jazz_host_local_first_keys (
+    subject TEXT NOT NULL,            -- the device account's subject (a UUID string)
+    mechanism TEXT NOT NULL,          -- "jazz.sign.mldsa65-ed25519"
+    version INTEGER NOT NULL,         -- 1
+    public_key BLOB NOT NULL,         -- 1,984 bytes: ML-DSA-65 key, then Ed25519 key
+    PRIMARY KEY (subject, mechanism)
+) WITHOUT ROWID;
+CREATE TABLE _jazz_host_local_first_settings (
+    name TEXT PRIMARY KEY,            -- "classical-keys"
+    value TEXT NOT NULL               -- "accept" | "unpublished-only" | "refuse"
+) WITHOUT ROWID;
+```
+
+A key row is written once, by the core after it verified the publish, and
+never changed or deleted: publishing the same key again changes nothing, and
+another key for the same subject and mechanism is refused. The key's bytes
+and the mechanism's name and version are those of
+`crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json`. No
+settings row means `"accept"`; a value the core does not know makes every
+staged sign-in fail unavailable rather than fall back to a weaker setting.
+
 The deploy catalogue is not a host table. Schemas, lenses and every
 permissions revision are the store's own catalogue tables (`_jazz_schemas`,
 `_jazz_lenses`, `_jazz_permissions`, beside `_jazz_versions` and
@@ -102,6 +129,13 @@ or command fail unavailable.
   Alice's pinned account and both rows, then writes a deployment, an account
   and a row, and reopens again. `dev/gates/storage-compat.sh` runs it by
   exact name.
+- `crates/jazz-server/fixtures/server-local-first-tables-v1/` (README
+  there): a server's `jazz.sqlite` after one device account published its
+  key and the setting was `"unpublished-only"`.
+  `server::local_first_corpus::pinned_local_first_tables_read_back_and_accept_current_writes`
+  reads back the key, the counts and the setting, publishes the same key
+  again (same account), sets `"refuse"`, and reopens. `dev/gates/storage-compat.sh`
+  runs it by exact name.
 - `crates/jazz/tests/catalogue_rows.rs`: a deploy reads back as published,
   a reopened store admits from its own rows, a failed change leaves nothing,
   and every permissions revision is kept.

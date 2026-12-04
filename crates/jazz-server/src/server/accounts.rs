@@ -1,7 +1,9 @@
 //! Dedicated owner for the Rust account registry and its durable adapter.
 use super::account_store::{RegistryError, StoredAccountRegistry};
 use crate::kv::HostSql;
+use crate::portable::local_first_keys::{ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
+use jazz::tools::identity::VerifiedLocalFirstKeyPublish;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -32,6 +34,18 @@ enum Request {
     BackendSigningKey(
         oneshot::Sender<Result<crate::portable::backend_signing_key::Key, RegistryError>>,
     ),
+    PublishLocalFirstKey(
+        Box<VerifiedLocalFirstKeyPublish>,
+        uuid::Uuid,
+        oneshot::Sender<Result<PublishOutcome, RegistryError>>,
+    ),
+    LocalFirstKey(
+        String,
+        oneshot::Sender<Result<Option<PublishedKey>, RegistryError>>,
+    ),
+    LocalFirstKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
+    ClassicalKeys(oneshot::Sender<Result<ClassicalKeys, RegistryError>>),
+    SetClassicalKeys(ClassicalKeys, oneshot::Sender<Result<(), RegistryError>>),
     Close(mpsc::Sender<Result<(), String>>),
 }
 
@@ -146,6 +160,29 @@ impl AccountRegistryOwner {
                             // On this one thread, so concurrent first
                             // requests keep one key between them.
                             let _ = response.send(registry.backend_signing_key());
+                        }
+                        Request::PublishLocalFirstKey(verified, app, response) => {
+                            let result = registry.publish_local_first_key(&verified, app);
+                            // A first publish may found the identity's account.
+                            if !matches!(
+                                result,
+                                Ok(PublishOutcome::Conflict | PublishOutcome::Refused)
+                            ) {
+                                notify.send_modify(|revision| *revision = revision.wrapping_add(1));
+                            }
+                            let _ = response.send(result);
+                        }
+                        Request::LocalFirstKey(subject, response) => {
+                            let _ = response.send(registry.local_first_key(&subject));
+                        }
+                        Request::LocalFirstKeyCounts(response) => {
+                            let _ = response.send(registry.local_first_key_counts());
+                        }
+                        Request::ClassicalKeys(response) => {
+                            let _ = response.send(registry.classical_keys());
+                        }
+                        Request::SetClassicalKeys(stage, response) => {
+                            let _ = response.send(registry.set_classical_keys(stage));
                         }
                         Request::Close(response) => {
                             drop(registry);
@@ -273,6 +310,49 @@ impl AccountRegistryOwner {
             .send(Request::LoginOrRegister(principal, reply))
             .map_err(|_| unavailable())?;
         response.await.map_err(|_| unavailable())?
+    }
+
+    /// Send the request `make` builds, and wait for its answer.
+    async fn ask<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, RegistryError>>) -> Request,
+    ) -> Result<T, RegistryError> {
+        let (reply, response) = oneshot::channel();
+        self.sender.send(make(reply)).map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn publish_local_first_key(
+        &self,
+        verified: VerifiedLocalFirstKeyPublish,
+        app: uuid::Uuid,
+    ) -> Result<PublishOutcome, RegistryError> {
+        self.ask(|reply| Request::PublishLocalFirstKey(Box::new(verified), app, reply))
+            .await
+    }
+
+    pub(crate) async fn local_first_key(
+        &self,
+        subject: String,
+    ) -> Result<Option<PublishedKey>, RegistryError> {
+        self.ask(|reply| Request::LocalFirstKey(subject, reply))
+            .await
+    }
+
+    pub(crate) async fn local_first_key_counts(&self) -> Result<KeyCounts, RegistryError> {
+        self.ask(Request::LocalFirstKeyCounts).await
+    }
+
+    pub(crate) async fn classical_keys(&self) -> Result<ClassicalKeys, RegistryError> {
+        self.ask(Request::ClassicalKeys).await
+    }
+
+    pub(crate) async fn set_classical_keys(
+        &self,
+        stage: ClassicalKeys,
+    ) -> Result<(), RegistryError> {
+        self.ask(|reply| Request::SetClassicalKeys(stage, reply))
+            .await
     }
 
     pub(crate) async fn login(&self, principal: Principal) -> Result<Assignment, RegistryError> {
