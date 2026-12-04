@@ -25,8 +25,15 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 curve25519-dalek = { version = "5.0.0", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 getrandom = { version = "0.3", optional = true }
-# HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305.
-hpke = { version = "0.15.1", default-features = false, features = ["alloc", "x25519", "chacha"] }
+# HPKE Base with the X25519 or X-Wing KEM, HKDF-SHA256 and ChaCha20Poly1305.
+hpke = { version = "=0.15.1", default-features = false, features = [
+  "alloc",
+  "x25519",
+  "chacha",
+  "mlkem",
+] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+shake = { version = "=0.1.0", default-features = false, features = ["zeroize"] }
 rand_core = { version = "0.10.1", default-features = false }
 # SHA-1 only for the device-account subject and account ID (UUIDv5, §2.3).
 sha1 = { version = "0.10.6", default-features = false }

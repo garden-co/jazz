@@ -376,6 +376,32 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
   }
 });
 
+test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  for (const [label, target] of [
+    ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
+    ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
+  ]) {
+    const vectors = rust.find((item) => item.label === label);
+    assert.ok(vectors, `the partition must run ${label}`);
+    assert.equal(vectors.executable, "bash");
+    assert.match(
+      vectors.args.join(" "),
+      new RegExp(`unset RUSTC_WRAPPER;.*dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test ${target}$`),
+    );
+    // The runner only runs #[wasm_bindgen_test] functions.
+    const source = fs.readFileSync(path.join(root, `crates/jazz-e2ee/tests/${target}.rs`), "utf8");
+    const tests = source.match(/#\[cfg_attr\(not\(target_arch = "wasm32"\), test\)\]/g) ?? [];
+    const wasm =
+      source.match(
+        /#\[cfg_attr\(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test\)\]/g,
+      ) ?? [];
+    assert.ok(tests.length > 0, `${target} has vectors`);
+    assert.equal(wasm.length, tests.length, `every test in ${target} runs on wasm32`);
+    assert.doesNotMatch(source, /^\s*#\[test\]/m, `${target} has no native-only test`);
+  }
+});
+
 test("the shared TypeScript runner rejects inherited suite overrides under the CI guard", () => {
   const result = spawnSync("bash", ["dev/gates/run-ts-tests.sh"], {
     cwd: root,
