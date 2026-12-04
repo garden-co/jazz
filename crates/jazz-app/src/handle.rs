@@ -1315,6 +1315,10 @@ impl Place<'_> {
     }
 }
 
+/// The file in a device account's store that says its composite key was
+/// published: from then on it signs in with that key only.
+const PUBLISHED_KEY_MARK: &str = "local-first-key-published";
+
 /// Connects as an end user through the app's Jazz endpoint, as a browser
 /// does: a device account presents its own proof, which the backend vouches
 /// for; a bearer's user is signed in first, then states their session with
@@ -1332,7 +1336,20 @@ async fn connect_user(
         Auth::Device(key) => {
             let account = key.account(app);
             place.hold(&mut context, Owner::Account(account))?;
-            context.jwt_token = Some(key.mint(app, DEVICE_TOKEN_TTL_SECS)?);
+            // Once its key is published (marked in the account's store),
+            // the device signs in with the composite key only.
+            let mark = place.dir.as_ref().map(|dir| dir.join(PUBLISHED_KEY_MARK));
+            let composite = match mark.as_ref().is_some_and(|mark| mark.exists()) {
+                true => true,
+                false => {
+                    let published = backend::publish_key(endpoint, app, &key).await?;
+                    if published && let Some(mark) = &mark {
+                        let _ = std::fs::write(mark, b"");
+                    }
+                    published
+                }
+            };
+            context.jwt_token = Some(key.mint(app, DEVICE_TOKEN_TTL_SECS, composite)?);
             context.account_id = Some(account);
             let encryption = plan.device(account, Some(&key)).await?;
             let client =
@@ -1344,7 +1361,15 @@ async fn connect_user(
                 claims: serde_json::json!({}),
                 kind: UserKind::Device,
             };
-            Ok((client, user, Credential::Device { key, app }))
+            Ok((
+                client,
+                user,
+                Credential::Device {
+                    key,
+                    app,
+                    composite,
+                },
+            ))
         }
         Auth::Credential(_) => unreachable!("a backend client connects through backend_client"),
         Auth::Bearer(provider) => {

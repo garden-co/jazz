@@ -103,8 +103,21 @@ const DEFAULT_MAX_TRANSACTION_CLIENTS: usize = 256;
 /// How long a core's "no" to founding under the app id is believed: it may
 /// be upgraded. A "yes" holds for good.
 const FOUNDING_NO_TTL: Duration = Duration::from_secs(5 * 60);
-/// The longest proof the founding route reads from its body (as TS).
+/// The longest Ed25519 proof the founding route reads from its body (as TS).
 const MAX_FOUNDING_PROOF_BYTES: usize = 4096;
+/// The longest composite proof it reads (one is about 4.8 KB).
+const MAX_COMPOSITE_FOUNDING_PROOF_BYTES: usize = 12 * 1024;
+/// Published local-first keys kept (they never change once written).
+const PUBLISHED_KEY_CACHE_LIMIT: usize = 10_000;
+/// The fields of a key publish the core reads (as TS `PUBLISH_FIELDS`).
+const PUBLISH_FIELDS: [&str; 6] = [
+    "mechanism",
+    "version",
+    "publicKey",
+    "audience",
+    "issuedAt",
+    "signature",
+];
 
 /// An HTTP request as the host's server received it: what
 /// [`Authenticate`] reads (cookies, `Authorization`), and what
@@ -208,8 +221,12 @@ impl Response {
     }
 
     fn json(value: &Value) -> Self {
+        Self::json_status(200, value)
+    }
+
+    fn json_status(status: u16, value: &Value) -> Self {
         Self {
-            status: 200,
+            status,
             headers: vec![
                 ("content-type".into(), "application/json".into()),
                 ("cache-control".into(), "no-store".into()),
@@ -396,6 +413,9 @@ struct Inner {
     /// Users' accounts, which never change once assigned, kept for a
     /// while so the core isn't asked on every request.
     accounts: Mutex<HashMap<String, (AccountId, Instant)>>,
+    /// Local-first identities' published composite keys, by subject: a key
+    /// never changes once the core stored it.
+    published_keys: Mutex<HashMap<String, Vec<u8>>>,
     /// The endpoint URLs browsers name this backend by ([`Endpoint::public_url`]).
     /// Empty: the request's own `Host` (and a same-host `Origin`) names it.
     public_urls: Vec<String>,
@@ -488,6 +508,7 @@ impl Endpoint {
                 http,
                 challenge_key,
                 accounts: Mutex::new(HashMap::new()),
+                published_keys: Mutex::new(HashMap::new()),
                 public_urls: Vec::new(),
                 founding: Arc::default(),
             }),
@@ -586,6 +607,7 @@ impl Endpoint {
                 http: shared.http.clone(),
                 challenge_key: shared.challenge_key.clone(),
                 accounts: Mutex::new(HashMap::new()),
+                published_keys: Mutex::new(HashMap::new()),
                 public_urls: shared.public_urls.clone(),
                 founding: shared.founding.clone(),
             },
@@ -629,6 +651,7 @@ impl Endpoint {
             Route::User => self.post(&request, Self::backend_user).await,
             Route::LinkChallenge => self.post(&request, Self::backend_link_challenge).await,
             Route::Link => self.post(&request, Self::backend_link).await,
+            Route::PublishKey => self.post(&request, Self::publish_local_first_key).await,
             Route::Founding => return self.founding_route(&request).await,
             Route::Socket => return Response::text(426, "upgrade to a WebSocket"),
             Route::Public(path) => return self.public(&request, &path).await,
@@ -675,6 +698,7 @@ impl Endpoint {
             "accounts/backend-link" => Route::Link,
             "accounts/backend-link/challenge" => Route::LinkChallenge,
             "accounts/founding" => Route::Founding,
+            "accounts/local-first-key" => Route::PublishKey,
             "backend/admit" | "backend/user-session" => {
                 Route::NotYet("trusted backend clients (backendClients)")
             }
@@ -835,10 +859,29 @@ impl Endpoint {
             return Ok(Response::text(400, "invalid_link_challenge"));
         };
         let proof = body["proof"].as_str().unwrap_or_default();
-        let Ok(subject) = jazz::tools::identity::verify_device_account_challenge(proof, challenge)
+        let Ok(verified) =
+            jazz::tools::identity::verify_device_account_challenge_any(proof, challenge)
         else {
             return Ok(Response::text(401, "invalid_local_first_proof"));
         };
+        // A composite proof counts only with the key its identity published.
+        if let Some(key) = &verified.composite_public_key
+            && self
+                .published_key(&verified.user_id.to_string())
+                .await
+                .as_ref()
+                != Some(key)
+        {
+            return Ok(Response::text(401, "invalid_local_first_proof"));
+        }
+        let subject = verified.user_id;
+        // The core applies the app's stage to what proved the key. Named only
+        // for a composite proof: an older core refuses a field it does not
+        // know, and an absent one is Ed25519.
+        let proof_mechanism = verified
+            .composite_public_key
+            .as_ref()
+            .map(|_| Value::String(jazz::tools::identity::SignInMechanism::COMPOSITE.to_owned()));
         // The device's account follows from its key and the namespace it
         // was founded in: this app's id, or one of this endpoint's URLs (a
         // browser's account from before it learned the app id). Any other
@@ -872,6 +915,11 @@ impl Endpoint {
         if let Some(endpoint) = &endpoint {
             founding["audience"] = Value::String(endpoint.clone());
         }
+        let mut link = json!({ "from": guest, "to": identity(&user.user_id), "nonce": nonce });
+        if let Some(mechanism) = proof_mechanism {
+            founding["proofMechanism"] = mechanism.clone();
+            link["proofMechanism"] = mechanism;
+        }
         let user_is = async |expected: AccountId| matches!(self.accounts("resolve", &user.user_id).await, Ok(found) if found == expected);
         let linked = async {
             match self.admin("found-local-first", founding).await {
@@ -886,13 +934,7 @@ impl Endpoint {
                 }
                 Err(error) => return Err(error),
             }
-            match self
-                .admin(
-                    "link",
-                    json!({ "from": guest, "to": identity(&user.user_id), "nonce": nonce }),
-                )
-                .await
-            {
+            match self.admin("link", link).await {
                 Ok(_) => Ok(false),
                 // Linking is idempotent for this device and this user: a
                 // 403 means the link that won already retired the key.
@@ -906,6 +948,9 @@ impl Endpoint {
             Ok(revoked) => revoked,
             Err(Refused::Coded(_, code)) if code == DEVICE_ACCOUNTS_DISABLED => {
                 return Ok(Response::text(503, DEVICE_ACCOUNTS_DISABLED));
+            }
+            Err(Refused::Coded(426, code)) => {
+                return Ok(Response::json_status(426, &json!({ "error": code })));
             }
             // The core's own refusals refuse the link for good.
             Err(Refused::Coded(400 | 403 | 404 | 409, _)) => {
@@ -1038,11 +1083,18 @@ impl Endpoint {
         let declared = request
             .header_value("content-length")
             .and_then(|length| length.trim().parse::<u64>().ok());
-        if declared.is_some_and(|length| length > MAX_FOUNDING_PROOF_BYTES as u64) {
+        if declared.is_some_and(|length| length > MAX_COMPOSITE_FOUNDING_PROOF_BYTES as u64) {
             return None;
         }
         let token = std::str::from_utf8(&request.body).ok()?.trim();
-        if token.is_empty() || token.len() > MAX_FOUNDING_PROOF_BYTES {
+        let cap = match jazz::tools::identity::self_signed_token_mechanism(token) {
+            jazz::tools::identity::SignInMechanism::Composite => MAX_COMPOSITE_FOUNDING_PROOF_BYTES,
+            jazz::tools::identity::SignInMechanism::Ed25519 => MAX_FOUNDING_PROOF_BYTES,
+        };
+        if declared.is_some_and(|length| length > cap as u64)
+            || token.is_empty()
+            || token.len() > cap
+        {
             return None;
         }
         let claims = token_claims(token)?;
@@ -1052,21 +1104,37 @@ impl Endpoint {
         // Its signature, issuer and expiry, for this app or this endpoint.
         let app = self.inner.core.app_id;
         let endpoints = self.endpoint_audiences(request);
+        // A composite proof is checked against the key its subject published.
+        let published_key = match claims.get("sub").and_then(Value::as_str) {
+            Some(subject)
+                if jazz::tools::identity::self_signed_token_mechanism(token)
+                    == jazz::tools::identity::SignInMechanism::Composite =>
+            {
+                Some(self.published_key(subject).await?)
+            }
+            _ => None,
+        };
+        let now = unix_now();
         let subject = std::iter::once(app.to_string())
             .chain(endpoints.iter().cloned())
             .find_map(|audience| {
-                jazz::tools::identity::verify_jazz_self_signed_proof(token, &audience)
-                    .ok()
-                    .filter(|verified| verified.issuer == DEVICE_ACCOUNT_ISSUER)
+                jazz::tools::identity::verify_self_signed_proof_with_key_at(
+                    token,
+                    &jazz::tools::identity::SelfSignedCheck::at(&audience, now)
+                        .with_key(published_key.as_deref()),
+                )
+                .ok()
+                .filter(|verified| verified.issuer == DEVICE_ACCOUNT_ISSUER)
             })?
             .user_id;
-        let body = match self
-            .admin(
-                "resolve",
-                json!({ "identity": { "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject } }),
-            )
-            .await
-        {
+        let mut resolve =
+            json!({ "identity": { "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject } });
+        // The core applies the app's stage to what proved the key; named only
+        // for a composite proof (an absent one is Ed25519).
+        if published_key.is_some() {
+            resolve["proofMechanism"] = json!(jazz::tools::identity::SignInMechanism::COMPOSITE);
+        }
+        let body = match self.admin("resolve", resolve).await {
             Ok(body) => body,
             Err(Refused::Coded(404, code)) if code == "identity_not_assigned" => {
                 return Some(Value::Null);
@@ -1366,10 +1434,93 @@ impl Endpoint {
         Ok(assigned.account)
     }
 
+    /// The composite key `subject` published, asked of the core once and kept:
+    /// it never changes once written. `None` for none, or a core that can't
+    /// say (an older one answers 404 too).
+    async fn published_key(&self, subject: &str) -> Option<Vec<u8>> {
+        if let Some(key) = self
+            .inner
+            .published_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(subject)
+        {
+            return Some(key.clone());
+        }
+        let body = self
+            .admin("local-first-key", json!({ "subject": subject }))
+            .await
+            .ok()?;
+        let answer: Value = serde_json::from_str(&body).ok()?;
+        if answer["mechanism"] != jazz::tools::identity::LOCAL_FIRST_KEY_MECHANISM
+            || answer["version"] != jazz::tools::identity::LOCAL_FIRST_KEY_VERSION
+        {
+            return None;
+        }
+        let key = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            answer["publicKey"].as_str()?,
+        )
+        .ok()?;
+        let mut keys = self
+            .inner
+            .published_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if keys.len() >= PUBLISHED_KEY_CACHE_LIMIT {
+            keys.clear();
+        }
+        keys.insert(subject.to_owned(), key.clone());
+        Some(key)
+    }
+
+    /// A device account publishes its composite key
+    /// (`POST <base>/apps/<id>/accounts/local-first-key`, TS
+    /// `publishLocalFirstKey`): forwarded to the core, which checks the proof,
+    /// applies the stage and stores the first key. Its answer goes back as it
+    /// is: 200 (also for the same key again), 409 for another key, 426 when
+    /// Ed25519 attestations are refused, 400 for a bad proof, 404 from an
+    /// older core.
+    async fn publish_local_first_key(&self, request: &Request) -> Result<Response> {
+        let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&request.body) else {
+            return Ok(Response::json_status(
+                400,
+                &json!({ "error": "invalid_publish" }),
+            ));
+        };
+        let forwarded: serde_json::Map<String, Value> = body
+            .into_iter()
+            .filter(|(name, _)| PUBLISH_FIELDS.contains(&name.as_str()))
+            .collect();
+        match self
+            .admin_answer("publish-local-first-key", Value::Object(forwarded))
+            .await
+        {
+            Ok((status @ (200 | 400 | 404 | 409 | 426), body)) => Ok(Response {
+                body: body.into_bytes(),
+                ..Response::json_status(status, &Value::Null)
+            }),
+            _ => Ok(Response::text(503, "account_registry_unavailable")),
+        }
+    }
+
     /// One admin account request to the core (`/admin/accounts/<operation>`),
     /// vouched for with the admin secret: its body, or the core's status and
     /// refusal code.
     async fn admin(&self, operation: &str, body: Value) -> std::result::Result<String, Refused> {
+        let (status, body) = self.admin_answer(operation, body).await?;
+        if status / 100 != 2 {
+            return Err(Refused::Coded(status, refusal_code(&body)));
+        }
+        Ok(body)
+    }
+
+    /// [`Self::admin`]'s status and body, whatever the status.
+    async fn admin_answer(
+        &self,
+        operation: &str,
+        body: Value,
+    ) -> std::result::Result<(u16, String), Refused> {
         let core = &self.inner.core;
         let response = self
             .inner
@@ -1385,11 +1536,7 @@ impl Endpoint {
             .await
             .map_err(|error| Refused::Unreachable(error.to_string()))?;
         let status = response.status().as_u16();
-        let body = response.text().await.unwrap_or_default();
-        if status / 100 != 2 {
-            return Err(Refused::Coded(status, refusal_code(&body)));
-        }
-        Ok(body)
+        Ok((status, response.text().await.unwrap_or_default()))
     }
 
     /// Serves an upgraded sync socket (`<base>/apps/<id>/ws`): `request` is
@@ -1915,6 +2062,7 @@ impl Drop for SocketSlot {
 }
 
 enum Route {
+    PublishKey,
     SignIn,
     User,
     LinkChallenge,
