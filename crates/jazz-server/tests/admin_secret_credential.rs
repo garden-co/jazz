@@ -9,7 +9,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 #[tokio::test]
 async fn the_admin_secret_is_a_backend_credential() {
     let server = JazzServer::builder().start().await.expect("server starts");
-    let http = reqwest::Client::new();
+    let http = jazz_server::http_client();
     let bundles = format!(
         "{}/apps/{}/admin/bundles",
         server.base_url(),
@@ -107,7 +107,7 @@ async fn derives_the_backend_signing_key_from_the_admin_secret() {
     use base64::Engine as _;
     use hmac::{Hmac, Mac};
     let server = JazzServer::builder().start().await.expect("server starts");
-    let http = reqwest::Client::new();
+    let http = jazz_server::http_client();
     let url = format!(
         "{}/apps/{}/admin/backend-signing-key",
         server.base_url(),

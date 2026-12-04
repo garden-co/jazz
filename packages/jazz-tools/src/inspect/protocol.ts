@@ -176,6 +176,13 @@ export interface InspectWhoami {
    * client given an explicit `scope` names the app by that scope instead.
    */
   clientAppId: string;
+  /**
+   * The app id this app's browsers found new device accounts under and use
+   * as their end-to-end encryption domain, which they learn from the
+   * backend; null where the core can't found them under it (browsers then
+   * use their endpoint URL). A device account founded before keeps its own.
+   */
+  browserFoundingAppId?: string | null;
   by: string;
   via: InspectVia;
   write: boolean;
@@ -220,7 +227,28 @@ export interface InspectExplainAnswer {
    * redacted columns in this one: a clause's verdict tells about what it
    * reads.
    */
-  rows: { id: string; allowed: boolean; by?: number[]; row: Record<string, unknown> }[];
+  rows: {
+    id: string;
+    allowed: boolean;
+    by?: number[];
+    row: Record<string, unknown>;
+    /**
+     * For each inherited clause ("the row <column> points to allows read"),
+     * by its index: the parent row this row points to, whether `as` may read
+     * it, and by which of the parent table's clauses (see `inherited`). `id`
+     * is null when the row points nowhere. One level: explain the parent's
+     * table for its own parents.
+     */
+    via?: Record<number, { id: string | null; allowed: boolean; by?: number[] }>;
+  }[];
+  /**
+   * For each inherited clause, by its index: the parent table it reads and
+   * that table's read-policy clauses, which a row's `via` refers to.
+   */
+  inherited?: Record<
+    number,
+    { table: string; column: string; clauses: { index: number; text?: string }[] }
+  >;
   /** More rows matched than this answer carries. */
   truncated: boolean;
   /** Set when the table has no read policy (every row is denied). */

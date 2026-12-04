@@ -8,7 +8,8 @@
  *
  * ```ts
  * import { createJazz, durableObjects, jazzBackend, routeToJazzBackend } from "jazz-tools/backend";
- * export { JazzCore } from "jazz-tools/durable-object";
+ * import { createJazzCore } from "jazz-tools/durable-object";
+ * export const JazzCore = createJazzCore({ blobs: "sqlite" });
  *
  * export const JazzBackend = jazzBackend((env: Env) => {
  *   const jazz = createJazz({
@@ -23,8 +24,7 @@
  * with the bindings `JAZZ` (class `JazzCore`), `JAZZ_BACKEND` (class
  * `JazzBackend`) and the secret `JAZZ_CORE_SECRET`.
  */
-import type { WorkerdWebSocket } from "./core-transport.js";
-import type { Jazz, WsLikeSocket } from "./create-jazz.js";
+import { jazzBusy, type Jazz } from "./create-jazz.js";
 
 /** What the app's backend object runs: its Jazz, and its own routes. */
 export interface JazzBackendApp {
@@ -43,27 +43,112 @@ interface BackendNamespace {
 const BACKEND_OBJECT_NAME = "app";
 
 /**
+ * How long the backend object waits, once idle, before it closes its Jazz.
+ * Long enough that a page reload, a tab coming back or a burst of API calls
+ * reuses the open Jazz rather than opening a new one each time (an open asks
+ * the core for its app id, publishes the bundle and opens a session); short
+ * next to the 70 to 140 seconds Cloudflare waits before it evicts an idle
+ * object, so it adds little to the duration billed after the last browser
+ * leaves.
+ */
+const DEFAULT_IDLE_CLOSE_SECONDS = 30;
+
+export interface JazzBackendOptions {
+  /**
+   * How many seconds the backend object stays idle (no browser sockets, no
+   * requests in flight, no app subscriptions or open transactions on
+   * `jazz.db`, no writes still on their way to the core) before it closes
+   * its Jazz, so the object can be evicted and isn't billed. The next
+   * request opens a new one with `make`. Default 30.
+   */
+  idleCloseSeconds?: number;
+}
+
+/**
  * The app's backend object class: export it from the Worker (as
- * `JazzBackend`, bound as `JAZZ_BACKEND`). `make` runs once per object
- * instance, with the Worker's `env`.
+ * `JazzBackend`, bound as `JAZZ_BACKEND`). `make` runs with the Worker's
+ * `env` when the object first serves a request, and again after the object
+ * closed its Jazz for being idle.
+ *
+ * A Jazz holds a socket to its core, and an object with an outgoing socket
+ * open is never evicted. So once nothing uses it (no browser connected, no
+ * requests, no subscriptions or transactions the app holds on `jazz.db`) for
+ * `idleCloseSeconds`, the object closes its Jazz and forgets what `make`
+ * returned: keep the Jazz, and anything holding it, inside `make`. A request
+ * arriving meanwhile waits for the close, then gets a new Jazz. While any
+ * browser is connected the object stays awake, and billed.
  */
 export function jazzBackend<Env>(
   make: (env: Env) => JazzBackendApp,
+  options: JazzBackendOptions = {},
 ): new (ctx: unknown, env: Env) => { fetch(request: Request): Promise<Response> } {
+  const idleCloseSeconds = options.idleCloseSeconds ?? DEFAULT_IDLE_CLOSE_SECONDS;
+  if (
+    !(typeof idleCloseSeconds === "number" && idleCloseSeconds >= 0 && idleCloseSeconds < Infinity)
+  ) {
+    throw new TypeError(
+      `jazzBackend(): idleCloseSeconds must be a number of seconds, 0 or more; got ${JSON.stringify(idleCloseSeconds)}`,
+    );
+  }
+  const idleCloseMs = idleCloseSeconds * 1000;
+  // Checked this often while the object has a Jazz: socket closes reach
+  // the Jazz, not the object, so the object looks rather than being told.
+  const checkEveryMs = Math.min(Math.max(idleCloseMs / 4, 50), 5_000);
   return class JazzBackend {
     #app: JazzBackendApp | undefined;
+    /** The close of the previous Jazz, while it runs. */
+    #closing: Promise<void> | undefined;
+    /** Requests this object is serving now. */
+    #inFlight = 0;
+    /** When the object was last seen in use. */
+    #lastBusy = 0;
+    #timer: ReturnType<typeof setTimeout> | undefined;
     constructor(
       readonly ctx: unknown,
       readonly env: Env,
     ) {}
 
     async fetch(request: Request): Promise<Response> {
-      const app = (this.#app ??= make(this.env));
-      if (underBasePath(new URL(request.url).pathname, app.jazz.basePath)) {
-        return serveJazz(app.jazz, request);
+      this.#inFlight += 1;
+      try {
+        // A close under way finishes first: its Jazz is gone either way.
+        while (this.#closing) await this.#closing;
+        const app = (this.#app ??= make(this.env));
+        if (underBasePath(new URL(request.url).pathname, app.jazz.basePath)) {
+          return await serveJazz(app.jazz, request);
+        }
+        if (app.fetch) return await app.fetch(request);
+        return new Response("Not found", { status: 404 });
+      } finally {
+        this.#inFlight -= 1;
+        this.#lastBusy = Date.now();
+        this.#watch();
       }
-      if (app.fetch) return app.fetch(request);
-      return new Response("Not found", { status: 404 });
+    }
+
+    /** Look again in a while, unless a look is already due or there is no Jazz. */
+    #watch(): void {
+      if (this.#timer !== undefined || !this.#app) return;
+      this.#timer = setTimeout(() => {
+        this.#timer = undefined;
+        this.#closeIfIdle();
+      }, checkEveryMs);
+    }
+
+    #closeIfIdle(): void {
+      const app = this.#app;
+      if (!app || this.#closing) return;
+      const now = Date.now();
+      if (this.#inFlight > 0 || jazzBusy(app.jazz) !== undefined) this.#lastBusy = now;
+      if (now - this.#lastBusy < idleCloseMs) return this.#watch();
+      this.#app = undefined;
+      const closing = app.jazz
+        .close()
+        .catch((error: unknown) => console.error("jazz: the idle backend did not close", error))
+        .finally(() => {
+          if (this.#closing === closing) this.#closing = undefined;
+        });
+      this.#closing = closing;
     }
   };
 }
@@ -86,60 +171,12 @@ export function routeToJazzBackend(
 }
 
 /**
- * Answer a request under `jazz.basePath` inside a Durable Object: sync
- * sockets through a `WebSocketPair`, everything else through `jazz.handle`.
+ * Serve Jazz through its configured provider inside a Durable Object.
  */
 export async function serveJazz(jazz: Jazz, request: Request): Promise<Response> {
-  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return jazz.handle(request);
-  const Pair = (globalThis as { WebSocketPair?: new () => Record<0 | 1, WorkerdWebSocket> })
-    .WebSocketPair;
-  if (!Pair) throw new Error("serveJazz: no WebSocketPair here; it runs in a Cloudflare Worker");
-  const pair = new Pair();
-  const client = pair[0];
-  const server = pair[1];
-  // Binary messages as ArrayBuffers, not workerd's default Blobs.
-  server.binaryType = "arraybuffer";
-  server.accept();
-  jazz.acceptSocket(request, wsLike(server));
-  return new Response(null, { status: 101, webSocket: client } as ResponseInit);
+  return jazz.handle(request);
 }
 
 function underBasePath(pathname: string, basePath: string): boolean {
   return pathname === basePath || pathname.startsWith(`${basePath}/`);
-}
-
-const textEncoder = new TextEncoder();
-
-/**
- * workerd's server socket in the `ws` package's shape, which `acceptSocket`
- * takes. It has no `pause`/`resume`: workerd can't stop reading an accepted
- * socket. A client that ignores flow control still can't grow its session's
- * queue without bound: past `MAX_WAITING_SESSION_BYTES` its session ends.
- */
-function wsLike(ws: WorkerdWebSocket): WsLikeSocket {
-  const socket = {
-    send: (data: Uint8Array) => ws.send(data),
-    close: (code?: number, reason?: string) => {
-      try {
-        ws.close(code, reason);
-      } catch {
-        // Already closed.
-      }
-    },
-    on(event: "message" | "close" | "error", listener: (...args: never[]) => void) {
-      const call = listener as (...args: unknown[]) => void;
-      if (event === "message") {
-        // As the `ws` package hands them over: bytes, text included.
-        ws.addEventListener("message", ({ data }) =>
-          typeof data === "string" ? call(textEncoder.encode(data), false) : call(data, true),
-        );
-      } else if (event === "close") {
-        ws.addEventListener("close", () => call());
-      } else {
-        ws.addEventListener("error", (error) => call(error));
-      }
-      return socket;
-    },
-  };
-  return socket as WsLikeSocket;
 }

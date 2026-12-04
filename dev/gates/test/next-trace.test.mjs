@@ -14,6 +14,8 @@ test("a ready PR runs the Next.js trace test only when it touches what the test 
     "packages/jazz-tools/src/backend/create-jazz.ts",
     "packages/jazz-tools/src/backend/create-jazz-session.ts",
     "packages/jazz-tools/src/dev/codegen-napi.ts",
+    "packages/jazz-tools/src/dev/app-files.ts",
+    "packages/jazz-tools/scripts/stage-inspector-overlay.mjs",
     "crates/jazz-napi/src/lib.rs",
     "packages/jazz-tools/scripts/next-trace-napi.test.mjs",
     "dev/gates/next-trace.mjs",

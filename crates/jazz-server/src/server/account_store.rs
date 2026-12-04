@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::kv::HostSql;
 use crate::portable::accounts::{self as registry, unavailable};
 pub(crate) use crate::portable::accounts::{LoginOrRegisterResult, RegistryError};
+use crate::runtime::HostJob;
 
 pub(crate) struct StoredAccountRegistry {
     storage: HostSql,
@@ -25,15 +26,15 @@ impl StoredAccountRegistry {
     /// Open the registry in `storage`, creating its tables in a new file.
     pub(crate) fn open(storage: HostSql) -> Result<Self, RegistryError> {
         storage
-            .write(|conn| Ok(jazz::db::block_on(registry::open(conn))))
-            .map_err(unavailable)??;
+            .request(HostJob::OpenRegistry)
+            .map_err(unavailable)?;
         Ok(Self { storage })
     }
 
     /// Resolve current admission from committed state.
     pub(crate) fn login(&mut self, principal: &Principal) -> Result<Assignment, RegistryError> {
         self.storage
-            .read(|conn| Ok(jazz::db::block_on(registry::login(conn, principal))))
+            .read(|reader| reader.login(principal))
             .map_err(unavailable)?
     }
 
@@ -59,14 +60,8 @@ impl StoredAccountRegistry {
         &mut self,
         command: &AccountCommand,
     ) -> Result<AccountCommandResult, RegistryError> {
-        let command = command.clone();
         self.storage
-            .write(
-                move |conn| match jazz::db::block_on(registry::execute(conn, &command)) {
-                    Err(RegistryError::Unavailable(error)) => Err(registry::storage_error(error)),
-                    decided => Ok(decided),
-                },
-            )
+            .request(|reply| HostJob::ExecuteAccount(command.clone(), reply))
             .map_err(unavailable)?
     }
 
@@ -78,14 +73,12 @@ impl StoredAccountRegistry {
         principal: &Principal,
         before_ms: u64,
     ) -> Result<u64, RegistryError> {
-        let principal = principal.clone();
-        let now_ms = unix_now_ms();
         self.storage
-            .write(move |conn| {
-                jazz::db::block_on(registry::revoke_sessions(
-                    conn, &principal, before_ms, now_ms,
-                ))
-                .map_err(registry::storage_error)
+            .request(|reply| HostJob::RevokeSessions {
+                principal: principal.clone(),
+                before_ms,
+                now_ms: unix_now_ms(),
+                reply,
             })
             .map_err(unavailable)
     }
@@ -95,16 +88,9 @@ impl StoredAccountRegistry {
     pub(crate) fn backend_signing_key(
         &mut self,
     ) -> Result<crate::portable::backend_signing_key::Key, RegistryError> {
-        use crate::portable::backend_signing_key as signing;
         self.storage
-            .write(|conn| {
-                match jazz::db::block_on(signing::stored(conn, || signing::generate(Uuid::new_v4)))
-                {
-                    Err(RegistryError::Unavailable(error)) => Err(registry::storage_error(error)),
-                    decided => Ok(decided),
-                }
-            })
-            .map_err(unavailable)?
+            .request(HostJob::BackendSigningKey)
+            .map_err(unavailable)
     }
 
     /// The latest session revocation mark recorded for `principal`.
@@ -113,11 +99,7 @@ impl StoredAccountRegistry {
         principal: &Principal,
     ) -> Result<Option<u64>, RegistryError> {
         self.storage
-            .read(|conn| {
-                Ok(jazz::db::block_on(registry::sessions_revoked_before(
-                    conn, principal,
-                )))
-            })
+            .read(|reader| reader.sessions_revoked_before(principal))
             .map_err(unavailable)?
     }
 }
@@ -133,13 +115,57 @@ fn unix_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::portable::accounts::{REVOCATION_MARK_RETENTION_MS, storage_error};
+    use crate::portable::accounts::REVOCATION_MARK_RETENTION_MS;
+    use crate::portable::accounts::RegistryFounders;
     use jazz::account_registry::AccountError;
+    use jazz::db::AccountRegistryView;
+    use jazz::storage::{Cell, Cursor, SqlResult, Storage, TransactionBody, Value};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Poll;
 
     fn principal(subject: &str) -> Principal {
         Principal {
             issuer: "https://issuer.example".into(),
             subject: subject.into(),
+        }
+    }
+
+    /// Alice registers before the runtime opens and Bob afterwards. On either
+    /// provider, the read connection sees each assignment when its reply arrives.
+    #[test]
+    fn queued_account_writes_commit_on_the_idle_and_running_store() {
+        use crate::runtime::{AppStore, ManagedStore, NodeRole, StorageConfig};
+        use jazz::storage::managed_emulation::EmulatedObjectSql;
+        use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchema};
+
+        let backend = EmulatedObjectSql::open_in_memory().unwrap();
+        let managed = StorageConfig::managed(ManagedStore(Arc::new(move || {
+            Storage::from_connection(backend.clone().connect())
+        })));
+        for store in [
+            AppStore::memory().unwrap(),
+            AppStore::open(&managed).unwrap(),
+        ] {
+            let mut registry = StoredAccountRegistry::open(store.sql().unwrap()).unwrap();
+            let alice = principal("alice");
+            let first = registry.login_or_register(&alice).unwrap();
+            assert_eq!(registry.login(&alice).unwrap(), first.assignment);
+
+            let schema = jazz::schema::JazzSchema::new(
+                &SchemaBuilder::new()
+                    .table(TableSchema::builder("notes").column("body", ColumnType::Text))
+                    .build(),
+            )
+            .unwrap();
+            let _runtime = store.start_runtime(schema, NodeRole::Core, false).unwrap();
+            let bob = principal("bob");
+            let second = registry.login_or_register(&bob).unwrap();
+            assert_eq!(registry.login(&bob).unwrap(), second.assignment);
+            store.close().unwrap();
         }
     }
 
@@ -195,6 +221,209 @@ mod tests {
         assert_eq!(first.login(&principal("bob")).unwrap(), bob.assignment);
     }
 
+    // Read the same small SQLite fixture through the host SQL interface, where
+    // starting a query and advancing its cursor can both suspend.
+    struct SuspendingRegistrySql {
+        conn: Mutex<rusqlite::Connection>,
+        caller_resumed: Arc<AtomicBool>,
+    }
+
+    struct RegistryRows {
+        columns: Vec<String>,
+        rows: VecDeque<Vec<Value>>,
+        current: Option<Vec<Value>>,
+        caller_resumed: Arc<AtomicBool>,
+    }
+
+    async fn yield_to_caller(caller_resumed: &AtomicBool) {
+        // Require the caller to drive the next poll. A nested blocking
+        // executor reaches the assertion instead of hanging the test.
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                assert!(
+                    caller_resumed.load(Ordering::Relaxed),
+                    "the registry lookup must yield to its caller while waiting for SQL"
+                );
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                caller_resumed.store(false, Ordering::Relaxed);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    impl Cursor for RegistryRows {
+        async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
+            yield_to_caller(&self.caller_resumed).await;
+            self.current = self.rows.pop_front();
+            Ok(self.current.as_deref())
+        }
+
+        fn columns(&self) -> &[String] {
+            &self.columns
+        }
+    }
+
+    jazz::storage::test_host_connection!(RegistryConnection, SuspendingRegistrySql, RegistryRows);
+
+    impl SuspendingRegistrySql {
+        async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<RegistryRows> {
+            yield_to_caller(&self.caller_resumed).await;
+            let conn = self.conn.lock().unwrap();
+            let mut statement = conn.prepare_cached(sql)?;
+            let columns: Vec<_> = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let params = params.iter().map(jazz::storage::ToSql::as_cell);
+            let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+            let mut result = VecDeque::new();
+            while let Some(row) = rows.next()? {
+                let cells = (0..columns.len())
+                    .map(|index| row.get_ref(index).map(|cell| Value::from(Cell::from(cell))))
+                    .collect::<Result<_, _>>()?;
+                result.push_back(cells);
+            }
+            Ok(RegistryRows {
+                columns,
+                rows: result,
+                current: None,
+                caller_resumed: Arc::clone(&self.caller_resumed),
+            })
+        }
+
+        async fn execute(&self, _: &str, _: &[Value]) -> SqlResult<usize> {
+            unreachable!()
+        }
+
+        async fn execute_script(&self, _: &str) -> SqlResult<()> {
+            unreachable!()
+        }
+
+        async fn transaction(&self, _: TransactionBody<'_, Self>) -> SqlResult<()> {
+            unreachable!()
+        }
+
+        async fn last_insert_rowid(&self) -> SqlResult<i64> {
+            unreachable!()
+        }
+
+        async fn total_changes(&self) -> SqlResult<u64> {
+            unreachable!()
+        }
+
+        fn max_parameters(&self) -> usize {
+            2
+        }
+    }
+
+    fn check_registry_on_both_backends(
+        dir: &Path,
+        view: &RegistryFounders,
+        cases: [(AccountId, Option<bool>, bool); 4],
+    ) {
+        async fn check(
+            conn: &Storage<impl jazz::storage::SqlConnection + Send>,
+            view: &RegistryFounders,
+            cases: [(AccountId, Option<bool>, bool); 4],
+        ) {
+            for (account, founded_here, another_audience) in cases {
+                assert_eq!(
+                    view.founded_by_device_account(conn, account).await,
+                    Ok(founded_here)
+                );
+                assert_eq!(
+                    view.founded_for_another_audience(conn, account).await,
+                    Ok(another_audience)
+                );
+            }
+        }
+        let path = dir.join(crate::server::identity::STORE_FILE);
+        let open = || {
+            rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap()
+        };
+        let native = Storage::native(open());
+        let caller_resumed = Arc::new(AtomicBool::new(false));
+        let suspending = Storage::from_connection(
+            SuspendingRegistrySql {
+                conn: Mutex::new(open()),
+                caller_resumed: Arc::clone(&caller_resumed),
+            }
+            .connect(),
+        );
+        futures::executor::block_on(async {
+            check(&native, view, cases).await;
+            let mut check = std::pin::pin!(check(&suspending, view, cases));
+            std::future::poll_fn(|cx| {
+                let result = check.as_mut().poll(cx);
+                if result.is_pending() {
+                    caller_resumed.store(true, Ordering::Relaxed);
+                }
+                result
+            })
+            .await;
+            assert!(caller_resumed.load(Ordering::Relaxed));
+        });
+    }
+
+    /// Core checks who founded Alice's and Bob's accounts through this view.
+    /// A view-level test is needed to observe it yielding during SQL reads.
+    #[test]
+    fn the_founders_view_tells_device_account_founded_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::runtime::StorageConfig::data_dir(dir.path());
+        let store = crate::runtime::AppStore::open(&storage).unwrap();
+        let mut registry = StoredAccountRegistry::open(store.sql().unwrap()).unwrap();
+        let app = Uuid::from_bytes([7; 16]);
+        let external = registry
+            .login_or_register(&principal("alice"))
+            .unwrap()
+            .assignment
+            .account;
+        let founder = Principal {
+            issuer: jazz::identity::DEVICE_ACCOUNT_ISSUER.into(),
+            subject: Uuid::from_bytes([9; 16]).to_string(),
+        };
+        let AccountCommandResult::Assignment(founded) = registry
+            .execute(&AccountCommand::FoundDeviceAccount {
+                principal: founder,
+                app,
+            })
+            .unwrap()
+        else {
+            panic!("an assignment");
+        };
+        let AccountCommandResult::Assignment(other) = registry
+            .execute(&AccountCommand::FoundDeviceAccount {
+                principal: Principal {
+                    issuer: jazz::identity::DEVICE_ACCOUNT_ISSUER.into(),
+                    subject: Uuid::from_bytes([8; 16]).to_string(),
+                },
+                app: Uuid::from_bytes([8; 16]),
+            })
+            .unwrap()
+        else {
+            panic!("an assignment");
+        };
+        let view = RegistryFounders::new(app);
+        check_registry_on_both_backends(
+            dir.path(),
+            &view,
+            [
+                (founded.account, Some(true), false),
+                (other.account, Some(false), true),
+                (external, Some(false), false),
+                (AccountId(Uuid::from_bytes([3; 16])), None, false),
+            ],
+        );
+    }
+
     #[test]
     fn a_failed_lookup_read_leaves_the_registry_available() {
         let store = crate::runtime::AppStore::memory().unwrap();
@@ -234,14 +463,7 @@ mod tests {
             store
                 .sql()
                 .unwrap()
-                .read(|conn| {
-                    jazz::db::block_on(conn.query_row(
-                        "SELECT count(*) FROM _jazz_host_account_links",
-                        [],
-                        |row| row.get::<_, i64>(0),
-                    ))
-                    .map_err(storage_error)
-                })
+                .read(|reader| reader.link_count())
                 .unwrap()
         };
         assert_eq!(links(), 1);

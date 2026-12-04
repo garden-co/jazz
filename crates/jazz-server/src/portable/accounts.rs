@@ -19,7 +19,7 @@ use jazz::account_registry::{
     self, AccountCommand, AccountCommandResult, AccountError, AccountId, AccountState, Assignment,
     LinkIntent, Principal,
 };
-use jazz::storage::{OptionalExtension, SqlError, Storage, ToSql};
+use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -87,17 +87,24 @@ pub const REVOCATION_MARK_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Create the registry's tables in `storage` if they are missing. Reads
 /// nothing; run it once before the other operations.
-pub async fn open(storage: &Storage) -> Result<(), RegistryError> {
+pub async fn open(storage: &Storage<impl SqlConnection + Send>) -> Result<(), RegistryError> {
     storage
-        .scope("jazz_account_registry_open", async |storage| {
-            storage.execute_batch(CREATE).await.map_err(storage_error)
-        })
+        .scope("jazz_account_registry_open", create_tables)
         .await
         .map_err(unavailable)
 }
 
+pub(crate) async fn create_tables(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<(), jazz::db::Error> {
+    storage.execute_batch(CREATE).await.map_err(storage_error)
+}
+
 /// Resolve current admission from committed state.
-pub async fn login(storage: &Storage, principal: &Principal) -> Result<Assignment, RegistryError> {
+pub async fn login(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+) -> Result<Assignment, RegistryError> {
     account_registry::login(&mut Sql(storage), principal).await
 }
 
@@ -105,7 +112,7 @@ pub async fn login(storage: &Storage, principal: &Principal) -> Result<Assignmen
 /// assignment, as `new_account` (called only when one is created). Only an
 /// unassigned identity may register; revocation is never undone.
 pub async fn login_or_register(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     new_account: impl FnOnce() -> AccountId,
 ) -> Result<LoginOrRegisterResult, RegistryError> {
@@ -151,19 +158,27 @@ pub(crate) async fn login_or_register_by(
 /// Decide and write in one scope: the result is kept when it returns `Ok`,
 /// and a refused or failed command writes nothing.
 pub async fn execute(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     command: &AccountCommand,
 ) -> Result<AccountCommandResult, RegistryError> {
     storage
-        .scope(
-            "jazz_account_registry_command",
-            async |storage| match account_registry::apply(&mut Sql(storage), command).await {
-                Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
-                decided => Ok(decided),
-            },
-        )
+        .scope("jazz_account_registry_command", async |storage| {
+            apply_command(storage, command).await
+        })
         .await
         .map_err(unavailable)?
+}
+
+/// Apply inside the caller's transaction. Storage failures roll it back, while
+/// a registry decision is returned to the caller after the scope closes.
+pub(crate) async fn apply_command(
+    storage: &Storage<impl SqlConnection + Send>,
+    command: &AccountCommand,
+) -> Result<Result<AccountCommandResult, RegistryError>, jazz::db::Error> {
+    match account_registry::apply(&mut Sql(storage), command).await {
+        Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
+        decided => Ok(decided),
+    }
 }
 
 /// Record that `principal`'s sessions authenticated before `before_ms`
@@ -173,52 +188,63 @@ pub async fn execute(
 /// revocation never reads; recording a mark forgets those older than
 /// [`REVOCATION_MARK_RETENTION_MS`] before `now_ms` (this host's clock).
 pub async fn revoke_sessions(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     before_ms: u64,
     now_ms: u64,
 ) -> Result<u64, RegistryError> {
-    let forget_before = now_ms.saturating_sub(REVOCATION_MARK_RETENTION_MS);
     storage
         .scope("jazz_account_session_revocation", async |storage| {
-            async {
-                let mut statement = storage.prepare_cached(
-                    "DELETE FROM _jazz_host_account_session_revocations \
-                     WHERE revoked_before_ms < ?1",
-                )?;
-                statement.execute([signed(forget_before)?]).await
-            }
-            .await
-            .map_err(storage_error)?;
-            // No `RETURNING`: a Durable Object's SQL can't read the rows of
-            // a data-modifying statement. The scope reads its own write.
-            let before = signed(before_ms).map_err(storage_error)?;
-            async {
-                let mut statement = storage.prepare_cached(
-                    "INSERT INTO _jazz_host_account_session_revocations \
-                     (issuer, subject, revoked_before_ms) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT (issuer, subject) DO UPDATE SET revoked_before_ms = \
-                     max(revoked_before_ms, excluded.revoked_before_ms)",
-                )?;
-                statement
-                    .execute([&principal.issuer as &dyn ToSql, &principal.subject, &before])
-                    .await
-            }
-            .await
-            .map_err(storage_error)?;
-            stored_mark(storage, principal)
-                .await
-                .map_err(storage_error)?
-                .ok_or_else(|| storage_error("the recorded revocation mark is missing"))
+            record_revocation(storage, principal, before_ms, now_ms).await
         })
         .await
         .map_err(unavailable)
-        .and_then(unsigned)
+}
+
+pub(crate) async fn record_revocation(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    before_ms: u64,
+    now_ms: u64,
+) -> Result<u64, jazz::db::Error> {
+    let forget_before = now_ms.saturating_sub(REVOCATION_MARK_RETENTION_MS);
+    async {
+        let mut statement = storage.prepare(
+            "DELETE FROM _jazz_host_account_session_revocations \
+                     WHERE revoked_before_ms < ?1",
+            true,
+        )?;
+        statement.execute([signed(forget_before)?]).await
+    }
+    .await
+    .map_err(storage_error)?;
+    // No `RETURNING`: a Durable Object's SQL can't read the rows of
+    // a data-modifying statement. The scope reads its own write.
+    let before = signed(before_ms).map_err(storage_error)?;
+    async {
+        let mut statement = storage.prepare(
+            "INSERT INTO _jazz_host_account_session_revocations \
+                     (issuer, subject, revoked_before_ms) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (issuer, subject) DO UPDATE SET revoked_before_ms = \
+                     max(revoked_before_ms, excluded.revoked_before_ms)",
+            true,
+        )?;
+        statement
+            .execute([&principal.issuer as &dyn ToSql, &principal.subject, &before])
+            .await
+    }
+    .await
+    .map_err(storage_error)?;
+    let mark = stored_mark(storage, principal)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| storage_error("the recorded revocation mark is missing"))?;
+    unsigned(mark).map_err(storage_error)
 }
 
 /// The latest session revocation mark recorded for `principal`.
 pub async fn sessions_revoked_before(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
 ) -> Result<Option<u64>, RegistryError> {
     stored_mark(storage, principal)
@@ -235,11 +261,15 @@ pub fn session_revoked(mark: Option<u64>, authenticated_at_ms: u64) -> bool {
     mark.is_some_and(|before| before > authenticated_at_ms)
 }
 
-async fn stored_mark(storage: &Storage, principal: &Principal) -> Result<Option<i64>, SqlError> {
+async fn stored_mark(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+) -> Result<Option<i64>, SqlError> {
     async {
-        let mut statement = storage.prepare_cached(
+        let mut statement = storage.prepare(
             "SELECT revoked_before_ms FROM _jazz_host_account_session_revocations \
              WHERE issuer = ?1 AND subject = ?2",
+            true,
         )?;
         statement
             .query_row([&principal.issuer, &principal.subject], |row| {
@@ -252,9 +282,9 @@ async fn stored_mark(storage: &Storage, principal: &Principal) -> Result<Option<
 }
 
 /// The registry state in the store, inside one read or write.
-struct Sql<'a>(&'a Storage);
+struct Sql<'a, C>(&'a Storage<C>);
 
-impl AccountState for Sql<'_> {
+impl<C: SqlConnection> AccountState for Sql<'_, C> {
     type Error = RegistryError;
 
     async fn assignment(
@@ -262,9 +292,10 @@ impl AccountState for Sql<'_> {
         principal: &Principal,
     ) -> Result<Option<Assignment>, RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "SELECT account, active, manage_identities, generation \
                  FROM _jazz_host_account_identities WHERE issuer = ?1 AND subject = ?2",
+                true,
             )?;
             statement
                 .query_row([&principal.issuer, &principal.subject], |row| {
@@ -293,8 +324,9 @@ impl AccountState for Sql<'_> {
 
     async fn account_assigned(&mut self, account: AccountId) -> Result<bool, RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities WHERE account = ?1)",
+                true,
             )?;
             statement
                 .query_row([account.0.as_bytes()], |row| row.get(0))
@@ -306,10 +338,11 @@ impl AccountState for Sql<'_> {
 
     async fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "SELECT account, approver_issuer, approver_subject, approver_generation, \
                  candidate_issuer, candidate_subject, expires_at, completed \
                  FROM _jazz_host_account_links WHERE nonce = ?1",
+                true,
             )?;
             statement
                 .query_row([nonce.as_bytes()], |row| {
@@ -355,10 +388,11 @@ impl AccountState for Sql<'_> {
     ) -> Result<(), RegistryError> {
         let generation = signed(assignment.generation).map_err(unavailable)?;
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "INSERT OR REPLACE INTO _jazz_host_account_identities \
                  (issuer, subject, account, active, manage_identities, generation) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                true,
             )?;
             statement
                 .execute([
@@ -380,11 +414,12 @@ impl AccountState for Sql<'_> {
         let approver_generation = signed(link.approver_generation).map_err(unavailable)?;
         let expires_at = signed(link.expires_at).map_err(unavailable)?;
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "INSERT OR REPLACE INTO _jazz_host_account_links \
                  (nonce, account, approver_issuer, approver_subject, approver_generation, \
                  candidate_issuer, candidate_subject, expires_at, completed) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                true,
             )?;
             statement
                 .execute([
@@ -407,8 +442,9 @@ impl AccountState for Sql<'_> {
 
     async fn prune_links(&mut self, now: u64) -> Result<(), RegistryError> {
         async {
-            let mut statement = self.0.prepare_cached(
+            let mut statement = self.0.prepare(
                 "DELETE FROM _jazz_host_account_links WHERE completed = 0 AND expires_at <= ?1",
+                true,
             )?;
             statement.execute([signed(now)?]).await
         }
@@ -704,7 +740,7 @@ pub fn assignment_of(result: AccountCommandResult) -> Assignment {
 /// `resolve`: read-only administrative lookup; service authority can resolve
 /// an assignment but cannot create or link one.
 pub async fn resolve(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
 ) -> Result<AccountResponse, RouteFailure> {
     let assignment = login(storage, &request.identity)
@@ -720,7 +756,7 @@ pub async fn resolve(
 /// credential. Also answers whether the account was created, for a host
 /// that tells its live sessions.
 pub async fn login_or_register_route(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: IdentityRequest,
     new_account: impl FnOnce() -> AccountId,
 ) -> Result<(AccountResponse, bool), RouteFailure> {
@@ -737,7 +773,7 @@ pub async fn login_or_register_route(
 /// `found-local-first`, in the app `app_id` unless the request names
 /// another audience.
 pub async fn found_device_account(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: FoundDeviceAccountRequest,
     app_id: Uuid,
 ) -> Result<AccountResponse, RouteFailure> {
@@ -763,7 +799,7 @@ pub async fn found_device_account(
 /// signed in, or a local-first guest founded from its own key proof):
 /// linking never creates it.
 pub async fn link(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: LinkRequest,
     now_seconds: u64,
     fresh_nonce: impl FnOnce() -> Uuid,
@@ -786,7 +822,10 @@ pub async fn link(
 /// account, and revokes `target`, another of its identities, as the
 /// approver's own credential would. The assignment stays: the target can no
 /// longer sign in, and is never reassigned.
-pub async fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), RouteFailure> {
+pub async fn revoke(
+    storage: &Storage<impl SqlConnection + Send>,
+    request: RevokeRequest,
+) -> Result<(), RouteFailure> {
     execute(
         storage,
         &AccountCommand::Revoke {
@@ -805,7 +844,7 @@ pub async fn revoke(storage: &Storage, request: RevokeRequest) -> Result<(), Rou
 /// an older `authenticatedAt` ([`session_revoked`]). The assignment is
 /// untouched: the user signs in again as before.
 pub async fn revoke_sessions_route(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     request: RevokeSessionsRequest,
     now_ms: u64,
 ) -> Result<RevokeSessionsResponse, RouteFailure> {
@@ -819,6 +858,33 @@ pub async fn revoke_sessions_route(
     })
 }
 
+/// Treat an unreadable encryption status as encrypting so account checks
+/// still require a registry and refuse foreign founding where applicable.
+pub fn encrypts_or_unknown<E>(status: Result<bool, E>) -> bool {
+    status.unwrap_or(true)
+}
+
+/// The rule that an encrypting app serves only device accounts founded
+/// in its own namespace (E2EE protocol R5, R6): the registry keeps no record
+/// of which namespace founded an account, so an account founded for another
+/// audience could not be told from the app's own, and no account record is
+/// accepted for it. Founding one in `founding` (the namespace the founding
+/// names; `own` is the app's) is refused at the first point a host sees it,
+/// and the registry view refuses its records (`founded_for_another_audience`)
+/// for any that exist already. `encrypts` says whether the app has Jazz's
+/// system tables, asked only for a foreign namespace; a host that cannot tell
+/// answers true.
+pub fn refuse_foreign_founding(
+    own: Uuid,
+    founding: Uuid,
+    encrypts: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    if founding == own || !encrypts() {
+        return Ok(());
+    }
+    Err("an app that encrypts columns serves device accounts founded for its own app id only")
+}
+
 /// What a host needs besides the store to [`serve`] an account route.
 pub struct RouteContext<'a> {
     /// The app the core serves: where a local-first guest is founded when
@@ -829,6 +895,9 @@ pub struct RouteContext<'a> {
     /// A fresh random id: a new account, or a link nonce the request doesn't
     /// name.
     pub fresh_id: &'a mut dyn FnMut() -> Uuid,
+    /// Whether the app has Jazz's system tables ([`refuse_foreign_founding`]):
+    /// true when the host cannot tell.
+    pub encrypts: &'a dyn Fn() -> bool,
 }
 
 /// An account route's answer.
@@ -864,7 +933,7 @@ pub struct RouteEffects {
 /// refused with 400, one that is not the route's request with 422 (as
 /// native's request extraction does; the message text is this module's).
 pub async fn serve(
-    storage: &Storage,
+    storage: &Storage<impl SqlConnection + Send>,
     route: AccountRoute,
     body: &[u8],
     context: RouteContext<'_>,
@@ -893,7 +962,15 @@ pub async fn serve(
                 json(result)
             }
             AccountRoute::FoundDeviceAccount => {
-                let result = found_device_account(storage, parse(body)?, context.app_id).await;
+                let request: FoundDeviceAccountRequest = parse(body)?;
+                let result = match founding_app(request.audience.as_deref(), context.app_id)
+                    .and_then(|app| {
+                        refuse_foreign_founding(context.app_id, app, context.encrypts)
+                            .map_err(|body| refuse(400, body))
+                    }) {
+                    Ok(()) => found_device_account(storage, request, context.app_id).await,
+                    Err(failure) => Err(failure),
+                };
                 effects.assignments_changed = changed(&result);
                 json(result)
             }
@@ -973,6 +1050,109 @@ fn failed(failure: RouteFailure) -> RouteReply {
     }
 }
 
+/// The registry as core's checks beside the account tables' policies read
+/// it (E2EE protocol R5, R6). Core reads it on the store's own connection,
+/// inside the write's transaction: a second connection to a shared
+/// in-memory database, which has no write-ahead log, is locked out while
+/// the store's connection holds a write, and a Durable Object has one
+/// connection only. Every host installs this one view.
+pub struct RegistryFounders {
+    app: Uuid,
+}
+
+/// The identities of `account` in the registry's tables on `conn`, or none
+/// for a store whose registry never opened.
+async fn identities_of(
+    conn: &Storage<impl SqlConnection + Send>,
+    account: AccountId,
+) -> Result<Vec<(String, String)>, jazz::db::Error> {
+    let mut statement = conn
+        .prepare(
+            "SELECT issuer, subject FROM _jazz_host_account_identities WHERE account = ?1",
+            true,
+        )
+        .map_err(storage_error)?;
+    statement
+        .query_map([account.0.as_bytes()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .await
+        .map_err(storage_error)?
+        .collect::<Vec<_>>()
+        .await
+        .map_err(storage_error)
+}
+
+impl RegistryFounders {
+    pub fn new(app: Uuid) -> Self {
+        Self { app }
+    }
+
+    /// An account was founded by a device-account identity when one of its
+    /// device-account identities derives its id: linking a device-account
+    /// identity into another account keeps that account's id.
+    fn founded(
+        &self,
+        account: AccountId,
+        identities: Result<Vec<(String, String)>, jazz::db::Error>,
+    ) -> Result<Option<bool>, String> {
+        // A registry that cannot be read, a missing table included, is an
+        // error that refuses the write: never "an account nobody founded",
+        // which would let the session's issuer decide.
+        let identities =
+            identities.map_err(|error| format!("the account registry cannot be read: {error}"))?;
+        if identities.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(identities.iter().any(|(issuer, subject)| {
+            issuer == jazz::identity::DEVICE_ACCOUNT_ISSUER
+                && jazz::account_registry::device_account_id(self.app, subject) == account
+        })))
+    }
+}
+
+impl<C: jazz::storage::SqlConnection + Send> jazz::db::AccountRegistryView<C> for RegistryFounders {
+    fn founded_by_device_account<'a>(
+        &'a self,
+        store: &'a Storage<C>,
+        account: AccountId,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Option<bool>, String>> {
+        Box::pin(async move { self.founded(account, identities_of(store, account).await) })
+    }
+
+    /// An account whose identities are all device-account identities and
+    /// none of which derives its id in this app's namespace was founded for
+    /// another audience (`found-local-first` and a guest's first admission
+    /// may name one). An encrypting app does not serve such accounts: this rule is
+    /// the documented one (E2EE protocol R5, R6), and the founding routes
+    /// refuse to create them. An account with an external identity is not
+    /// told apart from one the app founded, so it reads as the app's.
+    fn founded_for_another_audience<'a>(
+        &'a self,
+        store: &'a Storage<C>,
+        account: AccountId,
+    ) -> futures::future::LocalBoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let identities = identities_of(store, account)
+                .await
+                .map_err(|error| format!("the account registry cannot be read: {error}"))?;
+            if identities.is_empty() {
+                return Ok(false);
+            }
+            let founded = identities.iter().any(|(issuer, subject)| {
+                issuer == jazz::identity::DEVICE_ACCOUNT_ISSUER
+                    && jazz::account_registry::device_account_id(self.app, subject) == account
+            });
+            if founded {
+                return Ok(false);
+            }
+            Ok(!identities
+                .iter()
+                .any(|(issuer, _)| issuer != jazz::identity::DEVICE_ACCOUNT_ISSUER))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The registry over the store any host gives it: the native SQLite
@@ -982,6 +1162,20 @@ mod tests {
 
     use super::*;
 
+    /// A host that cannot read its encryption status refuses Mallory's
+    /// foreign founding. Inject the error here to exercise the shared policy.
+    #[test]
+    fn unreadable_encryption_status_refuses_foreign_founding() {
+        let own = Uuid::from_u128(1);
+        let foreign = Uuid::from_u128(2);
+
+        assert!(refuse_foreign_founding(own, foreign, || encrypts_or_unknown(Err(()))).is_err());
+        assert!(
+            refuse_foreign_founding(own, foreign, || encrypts_or_unknown(Ok::<_, ()>(false)))
+                .is_ok()
+        );
+    }
+
     fn principal(subject: &str) -> Principal {
         Principal {
             issuer: "jazz:app:test".into(),
@@ -990,20 +1184,11 @@ mod tests {
     }
 
     /// Each test runs on both store owners, its registry freshly opened.
-    fn stores() -> [(&'static str, Storage); 2] {
-        let stores = [
-            ("native", Storage::open_in_memory().unwrap()),
-            (
-                "durable object emulation",
-                Storage::managed_emulation_in_memory().unwrap(),
-            ),
-        ];
-        for (_, storage) in &stores {
-            jazz::db::block_on(open(storage)).unwrap();
-            // Opening again finds the tables and keeps them.
-            jazz::db::block_on(open(storage)).unwrap();
-        }
-        stores
+    fn open_registry<C: SqlConnection + Send>(storage: Storage<C>) -> Storage<C> {
+        jazz::db::block_on(open(&storage)).unwrap();
+        // Opening again finds the tables and keeps them.
+        jazz::db::block_on(open(&storage)).unwrap();
+        storage
     }
 
     fn ids() -> impl FnMut() -> Uuid {
@@ -1015,7 +1200,7 @@ mod tests {
     }
 
     fn post(
-        storage: &Storage,
+        storage: &Storage<impl SqlConnection + Send>,
         route: &str,
         body: serde_json::Value,
         fresh_id: &mut dyn FnMut() -> Uuid,
@@ -1029,12 +1214,13 @@ mod tests {
                 app_id: Uuid::from_u128(0xa11),
                 now_ms,
                 fresh_id,
+                encrypts: &|| false,
             },
         ))
     }
 
     fn post_raw(
-        storage: &Storage,
+        storage: &Storage<impl SqlConnection + Send>,
         body: &[u8],
         fresh_id: &mut dyn FnMut() -> Uuid,
     ) -> (RouteReply, RouteEffects) {
@@ -1042,6 +1228,7 @@ mod tests {
             app_id: Uuid::nil(),
             now_ms: 0,
             fresh_id,
+            encrypts: &|| false,
         };
         jazz::db::block_on(serve(storage, AccountRoute::Resolve, body, context))
     }
@@ -1074,7 +1261,7 @@ mod tests {
     /// ```
     #[test]
     fn register_then_login_finds_the_same_account() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let alice = serde_json::json!({ "identity": principal("alice") });
             let (created, effects) = post(
@@ -1129,6 +1316,11 @@ mod tests {
             );
             assert_eq!(bob, text(404, "identity_not_assigned"), "{store}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// The backend links bob to alice's account with a nonce: bob resolves
@@ -1142,7 +1334,7 @@ mod tests {
     /// ```
     #[test]
     fn a_link_shares_one_account_and_its_nonce_is_single_use() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let (alice, _) = post(
                 &storage,
@@ -1190,6 +1382,11 @@ mod tests {
             );
             assert_eq!(merge, text(409, "identity_already_assigned"), "{store}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// alice revokes bob, another identity of her account: bob no longer
@@ -1198,7 +1395,7 @@ mod tests {
     /// app or the audience named.
     #[test]
     fn revoking_an_identity_is_permanent_and_founding_is_deterministic() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             post(
                 &storage,
@@ -1281,6 +1478,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// `jazz.revokeUser` for alice records a mark that refuses her sessions
@@ -1294,7 +1496,7 @@ mod tests {
     /// ```
     #[test]
     fn a_revocation_mark_refuses_an_older_admission() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let mut fresh_id = ids();
             let now = 10 * REVOCATION_MARK_RETENTION_MS;
             let (alice, bob) = (principal("alice"), principal("bob"));
@@ -1351,6 +1553,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A refused command writes nothing, also where the only transactions
@@ -1358,7 +1565,7 @@ mod tests {
     /// intent as it was, and the candidate unassigned.
     #[test]
     fn a_refused_command_writes_nothing() {
-        for (store, storage) in stores() {
+        fn check(store: &str, storage: Storage<impl SqlConnection + Send>) {
             let alice = principal("alice");
             jazz::db::block_on(login_or_register(&storage, &alice, || {
                 AccountId(Uuid::from_u128(1))
@@ -1394,6 +1601,11 @@ mod tests {
                 "{store}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A body that isn't JSON is refused 400, one that isn't the route's
@@ -1434,5 +1646,52 @@ mod tests {
             AccountRoute::RevokeSessions.authority(),
             RouteAuthority::Admin
         );
+    }
+
+    /// `found-local-first` for another audience is refused by an encrypting
+    /// app (E2EE protocol R5, R6), whether the audience is named or is
+    /// another namespace's app id; the app's own namespace, and any
+    /// namespace of an app that does not encrypt, are founded.
+    #[test]
+    fn found_device_account_in_another_namespace_is_refused_by_an_encrypting_app() {
+        let storage = Storage::open_in_memory().unwrap();
+        jazz::db::block_on(open(&storage)).unwrap();
+        let identity = |byte: u8| serde_json::json!({ "issuer": jazz::identity::DEVICE_ACCOUNT_ISSUER, "subject": Uuid::from_bytes([byte; 16]).to_string() });
+        let found = |body: serde_json::Value, encrypts: bool| {
+            let mut ids = Uuid::new_v4;
+            let (reply, _) = jazz::db::block_on(serve(
+                &storage,
+                AccountRoute::FoundDeviceAccount,
+                body.to_string().as_bytes(),
+                RouteContext {
+                    app_id: Uuid::from_u128(0xa11),
+                    now_ms: 0,
+                    fresh_id: &mut ids,
+                    encrypts: &|| encrypts,
+                },
+            ));
+            reply
+        };
+        let foreign =
+            serde_json::json!({ "identity": identity(1), "audience": "https://other.example" });
+        let refused = found(foreign.clone(), true);
+        assert_eq!(refused.status, 400, "{refused:?}");
+        assert!(
+            matches!(&refused.body, RouteBody::Text(text) if text.contains("its own app id only")),
+            "{refused:?}"
+        );
+        jazz::db::block_on(login(
+            &storage,
+            &serde_json::from_value(identity(1)).unwrap(),
+        ))
+        .expect_err("nothing was founded");
+
+        assert_eq!(
+            found(foreign, false).status,
+            200,
+            "an app without encryption"
+        );
+        let own = serde_json::json!({ "identity": identity(2) });
+        assert_eq!(found(own, true).status, 200, "the app's own namespace");
     }
 }

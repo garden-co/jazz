@@ -79,37 +79,68 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
     );
   }
 
+  const byline = (
+    <>
+      {page.data.author} ·{" "}
+      <time dateTime={new Date(page.data.date).toISOString().slice(0, 10)}>
+        {dateFormatter.format(new Date(page.data.date))}
+      </time>
+    </>
+  );
+
   return (
     <div className="w-full">
       <article className="home-container pb-24 pt-16 sm:pt-20">
-        <header className="blog-post-header">
-          <Text as="p" display="block" color="secondary">
-            <Link href="/blog" color="inherit">
-              Blog
-            </Link>
-          </Text>
-          <Heading level={1} type="display-2" className="mt-4">
-            {page.data.title}
-          </Heading>
-          {page.data.description ? (
-            <Text
-              as="p"
-              display="block"
-              type="large"
-              color="secondary"
-              weight="normal"
-              className="mt-4"
-            >
-              {page.data.description}
+        {page.data.image ? (
+          <header>
+            <Text as="p" display="block" color="secondary">
+              <Link href="/blog" color="inherit">
+                Blog
+              </Link>
             </Text>
-          ) : null}
-          <Text as="p" display="block" type="supporting" color="secondary" className="mt-6">
-            {page.data.author} ·{" "}
-            <time dateTime={new Date(page.data.date).toISOString().slice(0, 10)}>
-              {dateFormatter.format(new Date(page.data.date))}
-            </time>
-          </Text>
-        </header>
+            <div className="blog-post-hero mt-4">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={page.data.image} alt="" className="blog-post-hero-image" />
+              <div className="blog-post-hero-text">
+                <Heading level={1} type="display-2" color="inherit">
+                  {page.data.title}
+                </Heading>
+                {page.data.description ? (
+                  <p className="blog-post-hero-description">{page.data.description}</p>
+                ) : null}
+              </div>
+            </div>
+            <Text as="p" display="block" type="supporting" color="secondary" className="mt-4">
+              {byline}
+            </Text>
+          </header>
+        ) : (
+          <header className="blog-post-header">
+            <Text as="p" display="block" color="secondary">
+              <Link href="/blog" color="inherit">
+                Blog
+              </Link>
+            </Text>
+            <Heading level={1} type="display-2" className="mt-4">
+              {page.data.title}
+            </Heading>
+            {page.data.description ? (
+              <Text
+                as="p"
+                display="block"
+                type="large"
+                color="secondary"
+                weight="normal"
+                className="mt-4"
+              >
+                {page.data.description}
+              </Text>
+            ) : null}
+            <Text as="p" display="block" type="supporting" color="secondary" className="mt-6">
+              {byline}
+            </Text>
+          </header>
+        )}
         <Divider className="my-10" />
         <div className="blog-post-layout">
           <div className="docs-body blog-post-body">
@@ -164,5 +195,6 @@ export async function generateMetadata(props: {
   return {
     title: page.data.title,
     description: page.data.description,
+    ...(page.data.image ? { openGraph: { images: `/og/blog/${params.slug}` } } : {}),
   };
 }

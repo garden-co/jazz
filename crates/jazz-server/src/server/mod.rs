@@ -4,7 +4,7 @@ use std::thread;
 use crate::middleware::AuthConfig;
 use jazz::tools::AppId;
 
-mod account_store;
+pub(crate) mod account_store;
 mod accounts;
 mod builder;
 mod catalogue;
@@ -23,7 +23,8 @@ mod shutdown;
 #[cfg(feature = "embedded-server")]
 mod testing;
 
-pub use builder::{BlobStore, BuiltServer, ServerBuilder, StorageBackend};
+pub use crate::runtime::StorageBackend;
+pub use builder::{BlobStore, BuiltServer, PreparedServer, ServerBuilder};
 pub(crate) use catalogue::{ServerCatalogue, StoredCatalogue};
 pub(crate) use catalogue_storage::CatalogueStorage;
 #[cfg(feature = "embedded-server")]
@@ -125,6 +126,9 @@ pub struct ServerState {
     /// Tests: the shutdown finalizer panics.
     #[cfg(test)]
     panic_during_shutdown_for_test: std::sync::atomic::AtomicBool,
+    /// Tests: where the next deployment waits for its test.
+    #[cfg(any(test, feature = "test"))]
+    pub(crate) deploy_hooks: deployment::DeployHooks,
     pub shutdown: ShutdownController,
 }
 
@@ -319,7 +323,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::server::builder::{ServerBuilder, StorageBackend};
+    use crate::server::{ServerBuilder, StorageBackend};
     use jazz::tools::AppId;
 
     async fn build_test_state_with_shutdown_timeout(timeout: Duration) -> Arc<ServerState> {

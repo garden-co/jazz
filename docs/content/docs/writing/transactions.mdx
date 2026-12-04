@@ -294,6 +294,13 @@ write is valid only if the data you just read has not changed in a conflicting t
 In TypeScript, `wait()` takes no durability tier for a serializable transaction. It resolves if the
 authority accepts the transaction and rejects if the authority rejects it.
 
+Only what the transaction reads through `tx` is checked. A value your app read earlier through
+`db`, such as a row it renders, is not: a local-first read can return the copy the device holds
+while a newer version syncs in. If a write depends on a row's current value, read the row with
+`tx.one(...)` inside the transaction. A write made over an older version of a row than the authority
+holds is rejected as a conflict. But once the newer version has reached the device, a write builds
+on it and commits, even if your app computed the written value from the older one.
+
 Keep transactions small. Their cost grows faster than their size for now, so split a bulk import
 into transactions of 10 to 50 rows.
 

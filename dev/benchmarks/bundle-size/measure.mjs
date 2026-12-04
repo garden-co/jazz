@@ -2,11 +2,13 @@
 // Measures what Jazz adds to a web app's bundle, the way adopters see it: two
 // minimal Next.js apps, identical except for <JazzProvider>, built against a
 // published jazz-tools; the difference in gzipped JS the page loads before
-// first render is the thin client's cost. Also records the Wasm engine's size.
+// first render is the thin client's cost. Also records the size of both Wasm
+// engine builds: the full one, and the smaller one apps without end-to-end
+// encryption load.
 //
 // Usage: node dev/benchmarks/bundle-size/measure.mjs <jazz-tools version> <out.json>
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,9 +80,12 @@ const installed = JSON.parse(
   readFileSync(join(jazz.app, "node_modules/jazz-tools/package.json"), "utf8"),
 ).version;
 const wasmDir = join(jazz.app, "node_modules/jazz-wasm");
-const wasmFile = readdirSync(wasmDir, { recursive: true }).find((f) => String(f).endsWith(".wasm"));
-if (!wasmFile) throw new Error("jazz-wasm ships no .wasm file");
-const wasm = readFileSync(join(wasmDir, String(wasmFile)));
+const wasmFile = (path) => {
+  if (!existsSync(join(wasmDir, path))) throw new Error(`jazz-wasm ships no ${path}`);
+  return readFileSync(join(wasmDir, path));
+};
+const wasm = wasmFile("pkg/jazz_wasm_bg.wasm");
+const wasmPlain = wasmFile("plain/pkg/jazz_wasm_plain_bg.wasm");
 
 const result = {
   jazzToolsVersion: installed,
@@ -89,6 +94,8 @@ const result = {
   thinClientAddedGzipBytes: jazz.gzipBytes - base.gzipBytes,
   wasmGzipBytes: gz(wasm),
   wasmRawBytes: wasm.length,
+  wasmPlainGzipBytes: gz(wasmPlain),
+  wasmPlainRawBytes: wasmPlain.length,
 };
 writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
 console.log(result);
