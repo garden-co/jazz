@@ -1,4 +1,4 @@
-import type { JazzCore } from "./core-provider.js";
+import type { BackendLinkDemand, JazzCore } from "./core-provider.js";
 // The `vercel()` store: the app's core runs in a persistent Vercel Sandbox
 // in the app's own Vercel project, with its data on a Drive. The backend
 // creates the Sandbox on first use, wakes it when a request needs it and lets
@@ -309,6 +309,15 @@ export const isNotFound = (error: unknown): boolean => {
  * the wake's deadline, never read as a missing core (which would create one).
  */
 class LookupError extends Error {}
+
+/**
+ * The core's Sandbox no longer exists, and what asked for it may not create
+ * one: only a request, or app work on the backend's own link that needs
+ * the core, provisions a core. A reconnect nobody asked for never does, so
+ * a core deleted under a running instance (say, of a removed deployment) is
+ * never recreated around a fresh, empty Drive (#6372).
+ */
+class CoreGoneError extends Error {}
 
 /**
  * Whether `Sandbox.create` failed because a Sandbox of that name exists:
@@ -1770,8 +1779,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     return true;
   };
 
-  /** Resume (or create) the Sandbox and wait until the server answers. */
-  const wake = async (): Promise<{ sbx: SandboxHandle; base: string }> => {
+  /**
+   * Resume the Sandbox, or create it if `mayCreate`, and wait until the
+   * server answers.
+   */
+  const wake = async (mayCreate: boolean): Promise<{ sbx: SandboxHandle; base: string }> => {
     const t0 = performance.now();
     const deadline = t0 + WAKE_DEADLINE_MS;
     const healthFails: Record<string, number> = {};
@@ -1809,6 +1821,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
           // Before resuming, which starts its server: a core elsewhere is
           // never woken.
           if (existing) refuseRegionMove(`core ${name}`, existing.region, region);
+          if (!existing && !mayCreate) {
+            throw new CoreGoneError(
+              `vercel(): core ${name} no longer exists; a reconnect nobody asked for doesn't recreate it (a request does, as does app work that needs the core)`,
+            );
+          }
           steps.add(existing ? "resumed" : "created");
           sbx = existing
             ? await sdk.Sandbox.get({
@@ -2059,12 +2076,56 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     unreached.count >= UNREACHED_RECYCLE_COUNT &&
     Date.now() - unreached.since >= UNREACHED_RECYCLE_MS;
 
-  const ensure = (): Promise<NonNullable<typeof live>> => {
+  /** What app work on the backend's own link needs, as `createJazz` says (see `JazzCore.linkDemand`). */
+  let linkDemand: BackendLinkDemand | undefined;
+  /**
+   * Resolves once app work on the backend's own link needs the core (true):
+   * at once when it does now, else at the next work that does. With nothing
+   * saying (no `linkDemand`, while `createJazz` opens the link) it resolves
+   * at once (false); it also does when `signal` aborts.
+   *
+   * That link reconnects through this, so with nothing to do it never wakes
+   * a stopped core, as the warm instances of a removed deployment did for
+   * minutes (#6372). Only work that needs the core may create one that no
+   * longer exists: never a reconnect nobody asked for, which would bring
+   * back a deleted core with a fresh, empty Drive.
+   */
+  const demanded = (signal: AbortSignal) =>
+    new Promise<boolean>((resolve) => {
+      const demand = linkDemand;
+      if (!demand || signal.aborted) return resolve(false);
+      if (demand.needsServer()) return resolve(true);
+      const done = () => {
+        stop();
+        signal.removeEventListener("abort", done);
+        resolve(!signal.aborted);
+      };
+      const stop = demand.onServerDemand(done);
+      signal.addEventListener("abort", done, { once: true });
+    });
+
+  /**
+   * The core, awake. Only a request (`mayCreate`) creates a core that no
+   * longer exists; a reconnect of the backend's own session only resumes one.
+   * A request that joins a reconnect's wake which found no core wakes again.
+   */
+  const ensure = (mayCreate = true): Promise<NonNullable<typeof live>> => {
+    const joined = pending !== undefined && !pendingMayCreate;
+    const woken = ensureOnce(mayCreate);
+    if (!mayCreate || !joined) return woken;
+    return woken.catch((error: unknown) => {
+      if (error instanceof CoreGoneError) return ensureOnce(true);
+      throw error;
+    });
+  };
+  let pendingMayCreate = false;
+  const ensureOnce = (mayCreate: boolean): Promise<NonNullable<typeof live>> => {
     lastActivity = Date.now();
     if (live && !suspect && Date.now() - live.checkedAt < ENSURE_FRESH_MS)
       return Promise.resolve(live);
     if (failed && Date.now() - failed.at < START_FAILURE_HOLD_MS)
       return Promise.reject(failed.error);
+    if (!pending) pendingMayCreate = mayCreate;
     pending ??= (async () => {
       try {
         const running = live && !suspect ? await getRunning() : null;
@@ -2096,7 +2157,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
           if (current) await recycle(current, why);
         }
         const before = live?.sbx.currentSession().startedAt.getTime();
-        const { sbx, base } = await wake();
+        const { sbx, base } = await wake(mayCreate);
         suspect = false;
         // Connections that failed to reach an earlier session say nothing
         // about this one: stopping it for them would throw away the wake.
@@ -2313,15 +2374,24 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       void response.body?.cancel().catch(() => {});
       return takeResponseMemoryWarning(await send(again));
     },
-    WebSocket: wakingWebSocket(async () => (await ensure()).core, {
-      dropped: distrust,
-      unreached: connectionUnreached,
-      reached: connectionReached,
-    }),
+    // The backend's own session: its connections wait for app work that
+    // needs the core, and only such work may create one (see `demanded`).
+    WebSocket: wakingWebSocket(
+      async (mayCreate) => (await ensure(mayCreate)).core,
+      {
+        dropped: distrust,
+        unreached: connectionUnreached,
+        reached: connectionReached,
+      },
+      demanded,
+    ),
   });
 
   return {
     appId: first.appId,
+    linkDemand(demand) {
+      linkDemand = demand;
+    },
     ...route,
     adminSecret: first.core.adminSecret,
     backendSecret: first.core.backendSecret,
@@ -2446,8 +2516,11 @@ function resendable(request: Request, given?: unknown): boolean {
  * only waited for the wake), and `reached` once one opens.
  */
 function wakingWebSocket(
-  resolveCore: () => Promise<JazzCore>,
+  /** Wake the core; `mayCreate` lets the wake create it, when work needs it. */
+  resolveCore: (mayCreate: boolean) => Promise<JazzCore>,
   hooks: { dropped: () => void; unreached: () => void; reached: () => void },
+  /** Resolves once work needs the core (true), or nothing says (false); see `demanded` in `openVercelCore`. */
+  demanded: (signal: AbortSignal) => Promise<boolean>,
 ): WebSocketConstructor {
   return class WakingSocket implements DeferredConnectWebSocket {
     /** The client's handshake timeout runs only while a connection to the core is under way. */
@@ -2457,8 +2530,11 @@ function wakingWebSocket(
     private socket: WebSocket | undefined;
     private readonly listeners = new Map<string, Array<(event?: any) => void>>();
     private readonly path: string;
-    private readonly deadline = performance.now() + WAKE_DEADLINE_MS;
+    /** Set once work needs the core: waiting for work doesn't spend the wake's time. */
+    private deadline: number | undefined;
     private pause = 100;
+    /** Ends a wait for work when the client closes this socket. */
+    private readonly closing = new AbortController();
     /** Whether a connection to the core was made, not just waited for. */
     private tried = false;
 
@@ -2468,7 +2544,17 @@ function wakingWebSocket(
     }
 
     private connect(): void {
-      resolveCore().then(
+      void demanded(this.closing.signal).then((needed) => {
+        // Closed while it waited for work: it never wakes the core.
+        if (this.readyState >= 2) return;
+        this.deadline ??= performance.now() + WAKE_DEADLINE_MS;
+        this.reach(needed);
+      });
+    }
+
+    /** Wake the core (creating it only if work needs it), then connect to it. */
+    private reach(mayCreate: boolean): void {
+      resolveCore(mayCreate).then(
         (core) => {
           if (this.readyState >= 2) return;
           const Socket = core.clientTransport?.WebSocket ?? globalThis.WebSocket;
@@ -2508,7 +2594,7 @@ function wakingWebSocket(
 
     /** Connect again after a connection that never opened, if there is time left. */
     private retry(): boolean {
-      if (performance.now() + this.pause > this.deadline) return false;
+      if (performance.now() + this.pause > (this.deadline ?? 0)) return false;
       this.socket = undefined;
       // Waking again, under the wake deadline rather than the handshake timeout.
       this.emit("waking");
@@ -2532,6 +2618,7 @@ function wakingWebSocket(
 
     close(): void {
       if (this.readyState >= 2) return;
+      this.closing.abort();
       this.socket?.close();
       // A client gives up on a connection that doesn't open in time (its
       // handshake timeout): that one never reached the core either, if it
