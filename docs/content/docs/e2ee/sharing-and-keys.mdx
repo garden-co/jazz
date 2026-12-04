@@ -213,7 +213,7 @@ To move your app to 2:
 2. Run `npx jazz-tools migrations create --name <name>`, even if your schema hasn't changed. It
    moves the app to the newest system policies and prints a line saying so. In an app with
    `schema.ts`, it writes the version to `migrations/system-policies.ts`: commit that file with
-   your migrations. jazz-tools 2.0.0-beta.6 and older refuse an app with it, so they can't move
+   your migrations. jazz-tools 2.0.0-beta.7 and older refuse an app with it, so they can't move
    the app back. If the file goes missing, `generate` stops and says so, and the server refuses a
    deploy that would move the app back to 1.
 3. Run `npx jazz-tools generate` and deploy.

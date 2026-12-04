@@ -823,7 +823,7 @@ export function encryptionEntriesText(entries: Record<string, unknown>): string 
  * for its system tables that `migrations create` moved a `schema.ts` app to
  * ({@link recordedSystemPolicies}).
  *
- * It is a `.ts` file in `migrations/` so that jazz-tools 2.0.0-beta.6 and
+ * It is a `.ts` file in `migrations/` so that jazz-tools 2.0.0-beta.7 and
  * older, which load every such file as a migration and read nothing else
  * they don't know, refuse the app, naming the file, instead of writing it
  * back to the first release's version.
@@ -841,7 +841,7 @@ export function systemPoliciesText(version: number): string {
   return [
     "// Written by `jazz-tools migrations create`; don't edit it.",
     `// This app is on Jazz's system policies version ${version}, which needs jazz-tools newer`,
-    "// than 2.0.0-beta.6. Older versions refuse this file, so they can't move the app back.",
+    "// than 2.0.0-beta.7. Older versions refuse this file, so they can't move the app back.",
     `export default { systemPolicies: ${version} };`,
     "",
   ].join("\n");
