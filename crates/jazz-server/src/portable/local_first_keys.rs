@@ -5,9 +5,10 @@
 //! once ([`jazz::tools::identity::LocalFirstKeyPublish`]); every device of the
 //! account derives the same key, so a second publish of it is a no-op and a
 //! different key is refused. The key is kept per (subject, mechanism) in
-//! `_jazz_host_local_first_keys` (encoding: the mechanism's id and version
-//! beside the raw public key bytes, pinned by
-//! `jazz-types/tests/fixtures/local-first-composite-v1.json`).
+//! `_jazz_host_local_first_keys`: the mechanism's id and version beside the
+//! raw public key bytes. Both host tables are described in
+//! `dev/proofs/server-host-tables.md` and pinned by
+//! `fixtures/server-local-first-tables-v1/`.
 //!
 //! The stage ([`ClassicalKeys`]) is applied where the registry is reached:
 //! socket admission and the account routes a backend forwards. Only
