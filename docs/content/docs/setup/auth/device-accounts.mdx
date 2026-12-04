@@ -204,6 +204,60 @@ sign in to that account (`refresh()`) or migrate data explicitly; Jazz never mer
 [Other / Custom](/docs/setup/auth/custom#guests-who-sign-up) and
 [Lifecycle](/docs/setup/auth/backend#lifecycle) for failure and sign-out handling.
 
+## Post-quantum sign-in
+
+A device account's key is an Ed25519 key. Its secret also derives a post-quantum key: ML-DSA-65
+together with that Ed25519 key, where a signature counts only if both halves verify. The first time
+an updated client signs in, it publishes that key through your backend, then signs in with it from
+then on. Every client does this once updated: browser and Node, React Native and Expo, and native
+apps (Swift, Kotlin, Go). Every device of the account derives the same key from the same secret, so a
+restored key or a second device publishes again with no effect and signs in the same way. Nothing in
+your app code changes.
+
+Older clients keep signing in with Ed25519, and so does an updated one whose backend predates
+published keys. Which of those sign-ins your app still accepts is `localFirst.classicalKeys` on
+`createJazz`:
+
+```ts title="jazz.ts"
+export const jazz = createJazz({
+  // ...
+  localFirst: { classicalKeys: "unpublished-only" },
+});
+```
+
+- **`"accept"`** (the default): every device account may sign in with Ed25519 alone, published or
+  not. Nothing changes for older clients.
+- **`"unpublished-only"`**: only accounts that have never published a post-quantum key. Once a device
+  of an account has published, the account's other devices must sign in with that key: an older
+  client of that account is refused until it updates. Accounts that haven't published yet publish on
+  their next sign-in from an updated client.
+- **`"refuse"`**: no Ed25519-only sign-in at all, nor a first publish attested by Ed25519. A brand-new
+  device account still works (its first publish founds it). **An existing account that never
+  published can no longer sign in, from any client**: nothing left proves the key is theirs. Its user
+  either starts a new device account, or, if they had signed up, signs in with your auth and gets
+  their data through the account their sign-in is linked to.
+
+`await jazz.localFirst.keyCounts()` tells you how far the switch has gone before you tighten it:
+
+```ts
+const { total, published, unpublished, classicalKeys } = await jazz.localFirst.keyCounts();
+```
+
+The Inspector's Sessions page shows the same counts. Only counts are kept: nothing new about who.
+
+A refused sign-in answers HTTP 426 (`post_quantum_required`). An updated client reports it
+as an auth failure with reason `"update_required"` (and `LocalFirstUpdateRequiredError` from a sign-in
+that publishes): tell the user to update the app. An older client sees a plain failed sign-in.
+
+`createJazz` sends the setting to its core when it starts, whatever the store (`sqlite()`, `memory()`,
+`remote()`, `vercel()`, Durable Objects, Rivet), and the core keeps it with its data. If several
+backends share a core, give them the same value: each sends its own, and a backend warns when the
+core's differs from its own. Leaving the option unset sends nothing and keeps what the core has
+(`jazz.localFirst.keyCounts()` shows it).
+
+Under `"accept"` and `"unpublished-only"` an account is only as safe as Ed25519 for whoever can still
+sign in with it. Data encrypted end to end is not covered by this switch yet.
+
 ## Permissions by auth mode
 
 Use `session.user`, the account, for stable ownership. Use `session.identity`, the exact issuer and
