@@ -248,7 +248,8 @@ const UNKNOWN: &str = "Schema.Unknown";
 fn effect_of_kind(kind: &str, ty: &serde_json::Map<String, Value>) -> Result<String, String> {
     Ok(match kind {
         "string" => "Schema.String".into(),
-        "number" | "integer" => "Schema.Number".into(),
+        "number" => "Schema.Number".into(),
+        "integer" => "Schema.Int".into(),
         "boolean" => "Schema.Boolean".into(),
         "null" => "Schema.Null".into(),
         // `to_ts`'s arrays and tuples are mutable.
@@ -284,7 +285,7 @@ fn effect_object(ty: &serde_json::Map<String, Value>) -> Result<String, String> 
                 if required.contains(&name.as_str()) {
                     value
                 } else {
-                    format!("Schema.optionalKey({value})")
+                    format!("Schema.optional({value})")
                 }
             ));
         }
@@ -404,7 +405,7 @@ mod tests {
             ),
             (
                 json!({"type": "integer", "nullable": true}),
-                "Schema.NullOr(Schema.Number)",
+                "Schema.NullOr(Schema.Int)",
             ),
             (
                 json!({"enum": ["a", "b", 1, "a"]}),
@@ -430,7 +431,7 @@ mod tests {
             ),
             (
                 json!({"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "string"}}, "required": ["x"], "additionalProperties": false}),
-                "Schema.Struct({ x: Schema.Number, y: Schema.optionalKey(Schema.String) })",
+                "Schema.Struct({ x: Schema.Number, y: Schema.optional(Schema.String) })",
             ),
             (
                 json!({"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]}),

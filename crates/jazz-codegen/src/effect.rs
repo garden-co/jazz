@@ -4,8 +4,10 @@
 //! One Effect v4 `Schema.Struct` per table for its row (columns and computed
 //! fields) and one for its insert, plus the named field types (enums, typed
 //! JSON), under the names `jazz.generated.ts` gives their TS types. Each
-//! Schema's `Type` is exactly that TS type, so Effect code (Effect UI's
-//! Messages) can carry rows as Schemas. The module imports `Schema` from
+//! Schema's `Type` (and `Encoded`) is that TS type with its fields
+//! `readonly` (a `Schema.Struct`'s are; the TS rows' are mutable, and TS
+//! assignability ignores the difference both ways), so Effect code (Effect
+//! UI's Messages) can carry rows as Schemas. The module imports `Schema` from
 //! `effect` and nothing else, so a TS app that doesn't use Effect never
 //! needs it: the file is opt-in (`jazz-tools generate --effect-schema`), and
 //! once it's there `generate` keeps it current and `--check` checks it.
@@ -14,6 +16,12 @@
 //! (`Schema.Date`) and bytes a `Uint8Array` (`Schema.Uint8Array`), whose
 //! default JSON codecs (`Schema.toCodecJson`) encode them as an ISO string
 //! and base64.
+//!
+//! An insert field the insert may leave out is `Schema.optional`, which
+//! also takes the key present but `undefined`, as the TS `Insert` type does
+//! and as the runtime does (it skips `undefined`); `Schema.toCodecJson`
+//! writes such an `undefined` as `null`. An `int` column is a
+//! number checked as a signed 32-bit integer, the range the runtime stores.
 
 use std::fmt::Write as _;
 
@@ -120,7 +128,7 @@ pub fn generate(app: &App) -> Result<String, CodegenError> {
                 "{}: {}",
                 prop(&column.name),
                 if column.optional_on_insert() {
-                    format!("{IMPORTED}.optionalKey({value})")
+                    format!("{IMPORTED}.optional({value})")
                 } else {
                     value
                 }
@@ -172,7 +180,9 @@ pub(crate) fn schema(ty: &ColumnType, origin: &str) -> Result<String, CodegenErr
     Ok(match ty {
         ColumnType::Text | ColumnType::Uuid => format!("{IMPORTED}.String"),
         ColumnType::Boolean => format!("{IMPORTED}.Boolean"),
-        ColumnType::Integer | ColumnType::Double => format!("{IMPORTED}.Number"),
+        // What the runtime stores: a signed 32-bit integer.
+        ColumnType::Integer => format!("{IMPORTED}.Number.check({IMPORTED}.isInt32())"),
+        ColumnType::Double => format!("{IMPORTED}.Number"),
         ColumnType::BigInt => format!("{IMPORTED}.BigInt"),
         ColumnType::Timestamp => format!("{IMPORTED}.Date"),
         ColumnType::Bytea => format!("{IMPORTED}.Uint8Array"),
@@ -293,6 +303,7 @@ mod tests {
     const TODOS: &str = r#"{ "format": 1, "tables": { "todos": { "columns": {
         "title": "string",
         "done": { "type": "boolean", "default": false },
+        "count": { "type": "int", "default": 0 },
         "note": "string?",
         "status": { "enum": ["todo", "done"] },
         "tags": { "array": "string" },
@@ -310,12 +321,13 @@ mod tests {
         assert_eq!(
             body,
             r#"export const TodoStatus = Schema.Literals(["todo", "done"]);
-export const TodoPoint = Schema.Struct({ x: Schema.Number, y: Schema.optionalKey(Schema.Number) });
+export const TodoPoint = Schema.Struct({ x: Schema.Number, y: Schema.optional(Schema.Number) });
 
 export const Todo = Schema.Struct({
   id: Schema.String,
   title: Schema.String,
   done: Schema.Boolean,
+  count: Schema.Number.check(Schema.isInt32()),
   note: Schema.NullOr(Schema.String),
   status: TodoStatus,
   tags: Schema.mutable(Schema.Array(Schema.String)),
@@ -329,12 +341,13 @@ export const Todo = Schema.Struct({
 
 export const TodoInsert = Schema.Struct({
   title: Schema.String,
-  done: Schema.optionalKey(Schema.Boolean),
-  note: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  done: Schema.optional(Schema.Boolean),
+  count: Schema.optional(Schema.Number.check(Schema.isInt32())),
+  note: Schema.optional(Schema.NullOr(Schema.String)),
   status: TodoStatus,
   tags: Schema.mutable(Schema.Array(Schema.String)),
   at: Schema.Date,
-  blob: Schema.optionalKey(Schema.NullOr(Schema.Uint8Array)),
+  blob: Schema.optional(Schema.NullOr(Schema.Uint8Array)),
   big: Schema.BigInt,
   data: Schema.MutableJson,
   point: TodoPoint,
