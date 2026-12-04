@@ -61,6 +61,7 @@ pub(crate) async fn deploy_body(
                 #[cfg(any(test, feature = "test"))]
                 state.deploy_hooks.kept_read_queued();
             })
+            .await
             .map_err(DeployError::internal)?
             .into_iter()
             .collect(),
