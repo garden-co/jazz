@@ -8,30 +8,90 @@
 //! rows use too, and wait for it (at most the one runtime job or tick slice
 //! in progress). The store commits with `synchronous = FULL`, so a returned
 //! write is durable and `flush` has nothing left to do. Reads see what was
-//! committed when they begin, on a connection of their own: they never wait
-//! for the runtime.
+//! committed when they begin. Reads on a separate connection do not wait
+//! for the runtime. Reads on the store thread wait for preceding work.
 
 use std::sync::{Arc, mpsc};
 
+use crate::portable::accounts::{self, RegistryError};
+use jazz::account_registry::{Assignment, Principal};
+use jazz::db::Error;
 use jazz::host::HostReader;
 use jazz::host::{HostPair, HostTable, HostTables};
-use jazz::storage::Storage;
 
 /// Errors are reported as text: callers wrap them in their own error types.
 pub(crate) type KvResult<T> = Result<T, String>;
 
+/// Operations served by the independent committed-data connection.
+pub(crate) trait CommittedReader: Send + Sync {
+    fn close(&self);
+    fn catalogue(&self) -> Result<jazz::catalogue::CatalogueRows, Error>;
+    fn login(&self, principal: &Principal) -> Result<Result<Assignment, RegistryError>, Error>;
+    fn sessions_revoked_before(
+        &self,
+        principal: &Principal,
+    ) -> Result<Result<Option<u64>, RegistryError>, Error>;
+    #[cfg(test)]
+    fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+    #[cfg(test)]
+    fn prefix(&self, table: HostTable, prefix: &[u8]) -> Result<Vec<HostPair>, Error>;
+    #[cfg(test)]
+    fn link_count(&self) -> Result<i64, Error>;
+}
+impl<C: jazz::storage::SqlConnection + Send> CommittedReader for HostReader<C> {
+    fn close(&self) {
+        HostReader::close(self)
+    }
+    fn catalogue(&self) -> Result<jazz::catalogue::CatalogueRows, Error> {
+        HostReader::catalogue(self)
+    }
+    fn login(&self, principal: &Principal) -> Result<Result<Assignment, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(accounts::login(s, principal))))
+    }
+    fn sessions_revoked_before(
+        &self,
+        principal: &Principal,
+    ) -> Result<Result<Option<u64>, RegistryError>, Error> {
+        self.sql(|s| {
+            Ok(jazz::db::block_on(accounts::sessions_revoked_before(
+                s, principal,
+            )))
+        })
+    }
+    #[cfg(test)]
+    fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        HostReader::get(self, table, key)
+    }
+    #[cfg(test)]
+    fn prefix(&self, table: HostTable, prefix: &[u8]) -> Result<Vec<HostPair>, Error> {
+        HostReader::prefix(self, table, prefix)
+    }
+    #[cfg(test)]
+    fn link_count(&self) -> Result<i64, Error> {
+        self.sql(|s| {
+            jazz::db::block_on(s.query_row(
+                "SELECT count(*) FROM _jazz_host_account_links",
+                [],
+                |r| r.get(0),
+            ))
+            .map_err(|e| Error::new(jazz::db::ErrorCode::Storage, e.to_string()))
+        })
+    }
+}
+
 pub(crate) struct HostKv {
     table: HostTable,
-    /// Reads go here; servers only write through `HostKv` so far.
+    /// Reads go here, seeing what the store committed; servers only write
+    /// through `HostKv` and read through the store's thread, so far.
     #[cfg_attr(not(test), allow(dead_code))]
-    reader: Arc<HostReader>,
+    reader: Arc<dyn CommittedReader>,
     store: crate::runtime::HostSender,
 }
 
 impl HostKv {
     pub(crate) fn new(
         table: HostTable,
-        reader: Arc<HostReader>,
+        reader: Arc<dyn CommittedReader>,
         store: crate::runtime::HostSender,
     ) -> Self {
         Self {
@@ -46,16 +106,32 @@ impl HostKv {
         &self,
         f: impl FnOnce(&dyn HostTables, HostTable) -> Result<T, jazz::db::Error> + Send + 'static,
     ) -> KvResult<T> {
+        self.call_queued(f, || {})
+    }
+
+    /// [`Self::call`], running `queued` once `f` is queued on the store's
+    /// thread, before waiting for its answer.
+    fn call_queued<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn HostTables, HostTable) -> Result<T, jazz::db::Error> + Send + 'static,
+        queued: impl FnOnce(),
+    ) -> KvResult<T> {
         let (reply, answer) = mpsc::sync_channel(1);
         let table = self.table;
         self.store.send(Box::new(move |tables| {
             let _ = reply.send(f(tables, table).map_err(|error| error.to_string()));
         }))?;
+        queued();
         answer
             .recv()
             .map_err(|_| "server store closed before answering".to_owned())?
     }
 
+    /// The value at `key`, read on a connection of its own: what the store
+    /// has committed, without waiting for the store's thread (a held runtime
+    /// job does not delay it). On a shared in-memory database that
+    /// connection is locked out while the store's connection holds a write;
+    /// use [`Self::all_on_store`] where that can matter.
     #[cfg(test)]
     pub(crate) fn get(&self, key: &[u8]) -> KvResult<Option<Vec<u8>>> {
         self.reader
@@ -63,10 +139,37 @@ impl HostKv {
             .map_err(|error| error.to_string())
     }
 
+    /// Every pair of the table, read on the store's own connection in one
+    /// job. This waits for an open write rather than reading through a
+    /// second connection, which can be locked out on a memory store.
+    /// `queued` runs once the read is queued on the store's thread.
+    pub(crate) fn all_on_store(&self, queued: impl FnOnce()) -> KvResult<Vec<HostPair>> {
+        self.call_queued(
+            move |tables, table| jazz::db::block_on(tables.host_prefix(table, &[])),
+            queued,
+        )
+    }
+
+    /// Write `value` at `key` unless a value is there already: the value
+    /// in force afterwards, `None` when it is `value`.
+    #[cfg(test)]
+    pub(crate) fn put_if_absent(&self, key: &[u8], value: &[u8]) -> KvResult<Option<Vec<u8>>> {
+        let (key, value) = (key.to_vec(), value.to_vec());
+        self.call(move |tables, table| {
+            jazz::db::block_on(tables.host_put_if_absent(table, &key, &value))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete(&self, key: &[u8]) -> KvResult<()> {
+        let key = key.to_vec();
+        self.call(move |tables, table| jazz::db::block_on(tables.host_delete(table, &key)))
+    }
+
     /// Write every pair in one transaction: all or none.
     pub(crate) fn write_many(&self, pairs: &[HostPair]) -> KvResult<()> {
         let pairs = pairs.to_vec();
-        self.call(move |tables, table| tables.host_put_many(table, &pairs))
+        self.call(move |tables, table| jazz::db::block_on(tables.host_put_many(table, &pairs)))
     }
 
     /// Every pair whose key starts with `prefix`, in key order.
@@ -82,7 +185,7 @@ impl HostKv {
 /// [`HostKv`] writes: on the store's thread, in one savepoint, durable when
 /// they return. Reads run on the read-only connection.
 pub(crate) struct HostSql {
-    reader: Arc<HostReader>,
+    reader: Arc<dyn CommittedReader>,
     store: crate::runtime::HostSender,
     /// Tests: the next write commits and then reports an error, the
     /// ambiguous outcome a failed flush has.
@@ -94,7 +197,7 @@ pub(crate) struct HostSql {
 }
 
 impl HostSql {
-    pub(crate) fn new(reader: Arc<HostReader>, store: crate::runtime::HostSender) -> Self {
+    pub(crate) fn new(reader: Arc<dyn CommittedReader>, store: crate::runtime::HostSender) -> Self {
         Self {
             reader,
             store,
@@ -109,7 +212,7 @@ impl HostSql {
     /// when it began.
     pub(crate) fn read<T>(
         &self,
-        f: impl FnOnce(&Storage) -> Result<T, jazz::db::Error>,
+        f: impl FnOnce(&dyn CommittedReader) -> Result<T, jazz::db::Error>,
     ) -> KvResult<T> {
         #[cfg(test)]
         if self
@@ -118,34 +221,20 @@ impl HostSql {
         {
             return Err("injected read failure".to_owned());
         }
-        self.reader.sql(f).map_err(|error| error.to_string())
+        f(&*self.reader).map_err(|error| error.to_string())
     }
 
-    /// Run `f` on the store's thread in one savepoint and wait: what it
-    /// wrote is durable when this returns `Ok`, and nothing is written if
-    /// `f` fails.
-    pub(crate) fn write<T: Send + 'static>(
+    /// Queue a named write and wait for its transaction to finish.
+    pub(crate) fn request<T>(
         &self,
-        f: impl FnOnce(&Storage) -> Result<T, jazz::db::Error> + Send + 'static,
+        job: impl FnOnce(crate::runtime::WriteReply<T>) -> crate::runtime::HostJob,
     ) -> KvResult<T> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.store.send(Box::new(move |tables| {
-            let mut f = Some(f);
-            let mut out = None;
-            let committed = tables.host_sql(&mut |conn| {
-                let f = f.take().expect("a host write runs once");
-                out = Some(f(conn)?);
-                Ok(())
-            });
-            let _ = reply.send(
-                committed
-                    .map(|()| out.expect("a committed write answered"))
-                    .map_err(|error| error.to_string()),
-            );
-        }))?;
+        self.store.enqueue(job(reply))?;
         let written = answer
             .recv()
-            .map_err(|_| "server store closed before answering".to_owned())??;
+            .map_err(|_| "server store closed before answering".to_owned())?
+            .map_err(|error| error.to_string())?;
         #[cfg(test)]
         if self
             .fail_next_write

@@ -5,6 +5,7 @@
 //! failing to decode the whole catalogue message and dropping the link with
 //! it. A corrupt version still fails the message.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -187,7 +188,7 @@ fn an_undecodable_version_decodes_as_unsupported_and_keeps_its_bytes() {
 #[test]
 fn a_store_skips_a_version_it_cannot_read_and_keeps_syncing() {
     let server = open(0);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     // A version bob lacks and mirrors, beside the one he cannot read.
     block_on(server.admit_schema_with_lenses(with_note(), &[add_note()])).unwrap();
     let bob = open(1);
@@ -448,7 +449,7 @@ fn rows_written_under_a_skipped_version_reach_an_older_replica() {
         .with_migrations(vec![schema()], vec![add_where]),
     ))
     .unwrap();
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let bob = open(1);
     let (up, down) = jazz::db::duplex();
     let link = block_on(bob.connect_upstream(Box::new(NewerType { inner: up })));
@@ -511,4 +512,57 @@ fn rows_written_under_a_skipped_version_reach_an_older_replica() {
             Value::String("second".into())
         ]
     );
+}
+
+/// A build without encrypted text merges (the gate off, as every build
+/// before them) never admits a version with an encrypted text column (a
+/// `bytes` column with a text strategy), so it can never read such a
+/// column's rows as sent (SPEC 8 §8.1.1): its catalogue fails to decode,
+/// as any version that does not compile here does, and the schema is
+/// refused wherever this build meets it.
+#[cfg(not(feature = "e2ee-text-merge"))]
+#[test]
+fn a_build_without_text_merges_refuses_an_encrypted_text_column() {
+    use jazz::tools::{ColumnDescriptor, ColumnMergeStrategy, RowDescriptor, TableName};
+    let source = jazz::tools::Schema::from([(
+        TableName::new("notes"),
+        jazz::tools::TableSchema {
+            columns: RowDescriptor::new(vec![
+                ColumnDescriptor::new("title", ColumnType::Text),
+                ColumnDescriptor::new("body", ColumnType::Bytea)
+                    .merge_strategy(ColumnMergeStrategy::Text),
+            ]),
+            indexed_columns: None,
+            composite_indexes: Vec::new(),
+            policies: allow_all_policies(),
+            branch_by: Vec::new(),
+            history: Default::default(),
+        },
+    )]);
+    assert!(JazzSchema::new(&source).is_err(), "the schema is refused");
+    let json = serde_json::to_string(&source).unwrap();
+    assert!(
+        json.contains("Bytea") && json.to_lowercase().contains("text"),
+        "{json}"
+    );
+    assert!(
+        decode_message(&catalogue_bytes(newer(), &json)).is_err(),
+        "a catalogue holding it fails, so the version is never admitted"
+    );
+    // The same column without the strategy is an ordinary encrypted
+    // column: its version reads.
+    let mut plain = source.clone();
+    plain
+        .get_mut(&TableName::new("notes"))
+        .unwrap()
+        .columns
+        .columns[1]
+        .merge_strategy = None;
+    let id = JazzSchema::new(&plain).unwrap().version_id();
+    assert!(matches!(
+        decode_message(&catalogue_bytes(id, &serde_json::to_string(&plain).unwrap())),
+        Ok(SyncMessage::Catalogue(ref c)) if matches!(c.versions[0].schema, CatalogueSchema::Known(_))
+    ));
+    // And under the id the plain one has, the strategy still fails it.
+    assert!(decode_message(&catalogue_bytes(id, &json)).is_err());
 }

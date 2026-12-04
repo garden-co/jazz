@@ -1,5 +1,6 @@
 //! Jazz values in SQLite cells, the schema as SQLite sees it, and rows.
 
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -11,8 +12,10 @@ use crate::options::{Error, ErrorCode};
 use crate::records::{OwnedRecord, RecordDescriptor, Value, ValueType};
 use crate::result_tree::{ResultNode, ResultRelation};
 use crate::schema::JazzSchema;
+use crate::storage::Cell as ValueRef;
 use crate::tools::{PolicyExpr, TablePolicies};
-use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+#[cfg(feature = "sqlite")]
+use rusqlite::types::{ToSql, ToSqlOutput};
 
 pub(crate) fn unsupported(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Query, format!("{what} is not supported yet"))
@@ -22,59 +25,21 @@ pub(crate) fn query_error(what: impl std::fmt::Display) -> Error {
     Error::new(ErrorCode::Query, what.to_string())
 }
 
-/// One-row queries through the connection's statement cache. jazz-db asks
-/// the same few shapes per row (a row's state, an interned author), so
-/// re-parsing each one costs more than running it.
-pub(crate) trait CachedRow {
-    fn cached_row<T, P, F>(&self, sql: &str, params: P, f: F) -> rusqlite::Result<T>
-    where
-        P: crate::storage::Params,
-        F: FnOnce(&crate::storage::Row<'_>) -> rusqlite::Result<T>;
-}
-
-pub(crate) fn storage(error: rusqlite::Error) -> Error {
+pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
+    let error = error.into();
     // Only the large-value collation and functions interrupt a statement,
     // when a chunk it needs is not local (see `crate::large`).
-    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+    if matches!(error, crate::storage::SqlError::Backend { code: Some(code), .. } if code & 0xff == crate::storage::SQLITE_INTERRUPT)
+    {
         return crate::large::missing();
     }
     Error::new(ErrorCode::Storage, error.to_string())
 }
 
-/// Open `SAVEPOINT name`; [`end_savepoint`] closes it.
-pub(crate) fn begin_savepoint(conn: &Storage, name: &str) -> Result<(), Error> {
-    if conn.is_managed() {
-        return Err(not_on_managed_storage(name));
-    }
-    conn.execute_batch(&format!("SAVEPOINT {name}"))
-        .map_err(storage)?;
-    open_tag_undo(conn);
-    Ok(())
-}
-
-/// The typed refusal for what managed storage (a Durable Object's SQL)
-/// cannot do: keep savepoint `name` open past the call that opened it. A
-/// transaction handle's staged writes stay open between calls; on managed
-/// storage they are refused.
-pub(crate) fn not_on_managed_storage(name: &str) -> Error {
-    Error::new(
-        ErrorCode::Query,
-        format!(
-            "keeping a transaction open between calls (savepoint `{name}`) is not supported on \
-             managed storage (Durable Objects) yet: a core there only accepts finished transactions"
-        ),
-    )
-}
-
 /// Open a tag-undo log for a scope opening on `conn` ([`close_tag_undo`]
 /// closes it).
-pub(crate) fn open_tag_undo(conn: &Storage) {
-    TAG_UNDO.with(|undo| {
-        undo.borrow_mut()
-            .entry(undo_key(conn))
-            .or_default()
-            .push(Vec::new())
-    });
+pub(crate) fn open_tag_undo(key: usize) {
+    TAG_UNDO.with(|undo| undo.borrow_mut().entry(key).or_default().push(Vec::new()));
 }
 
 thread_local! {
@@ -85,13 +50,13 @@ thread_local! {
 }
 
 /// A store's key in [`TAG_UNDO`] ([`Storage::key`]).
-fn undo_key(conn: &Storage) -> usize {
+fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
     conn.key()
 }
 
 /// Drop `conn`'s undo logs as it closes: a savepoint left open dies with
 /// it, and a later connection may get its handle's address.
-pub(crate) fn forget_tag_undo(conn: &Storage) {
+pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
     TAG_UNDO.with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
     ROLLBACKS.with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
 }
@@ -104,7 +69,7 @@ thread_local! {
 }
 
 /// How many rollbacks `conn` has seen (see [`ROLLBACKS`]).
-pub(crate) fn rollbacks(conn: &Storage) -> u64 {
+pub(crate) fn rollbacks<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> u64 {
     ROLLBACKS.with(|rollbacks| {
         rollbacks
             .borrow()
@@ -120,13 +85,16 @@ pub(crate) fn note_rollback(key: usize) {
 }
 
 /// `conn`'s key for [`note_rollback`], for a hook that cannot borrow it.
-pub(crate) fn rollback_key(conn: &Storage) -> usize {
+pub(crate) fn rollback_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
     undo_key(conn)
 }
 
 /// Stored enum column `tags` is about to change on `conn`: the innermost
 /// open savepoint logs how it was, once, to put back if it rolls back.
-pub(crate) fn tags_changing(conn: &Storage, tags: &ColumnTags) {
+pub(crate) fn tags_changing<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tags: &ColumnTags,
+) {
     TAG_UNDO.with(|undo| {
         if let Some(frame) = undo
             .borrow_mut()
@@ -143,10 +111,9 @@ pub(crate) fn tags_changing(conn: &Storage, tags: &ColumnTags) {
 /// the enclosing savepoint's (the outermost's are committed); rolled back,
 /// its columns' tags are put back. `all` closes every open log (SQLite
 /// rolled the whole transaction back).
-pub(crate) fn close_tag_undo(conn: &Storage, kept: bool, all: bool) {
+pub(crate) fn close_tag_undo(key: usize, kept: bool, all: bool) {
     TAG_UNDO.with(|undo| {
         let mut undo = undo.borrow_mut();
-        let key = undo_key(conn);
         let Some(frames) = undo.get_mut(&key) else {
             return;
         };
@@ -176,44 +143,6 @@ pub(crate) fn close_tag_undo(conn: &Storage, kept: bool, all: bool) {
             undo.remove(&key);
         }
     });
-}
-
-/// Release `SAVEPOINT name` (`keep`), or roll back everything since it. SQLite
-/// rolls a whole transaction back by itself after some errors (a full disk,
-/// an I/O error); then the savepoint is gone and there is nothing to undo.
-pub(crate) fn end_savepoint(conn: &Storage, name: &str, keep: bool) -> Result<(), Error> {
-    let sql = if keep {
-        format!("RELEASE {name}")
-    } else {
-        format!("ROLLBACK TO {name}; RELEASE {name}")
-    };
-    match conn.execute_batch(&sql) {
-        Ok(()) => {
-            close_tag_undo(conn, keep, false);
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            Ok(())
-        }
-        Err(error) => {
-            // In autocommit mode SQLite already rolled everything back;
-            // otherwise the savepoint is still open (a busy RELEASE, say),
-            // and so is its log.
-            if conn.is_autocommit() {
-                close_tag_undo(conn, false, true);
-            }
-            // The `ROLLBACK TO` may have run before its `RELEASE` failed:
-            // counting one too many only drops a cache entry.
-            if !keep {
-                note_rollback(undo_key(conn));
-            }
-            if !keep && conn.is_autocommit() {
-                Ok(())
-            } else {
-                Err(storage(error))
-            }
-        }
-    }
 }
 
 /// One SQLite value, as bound or read. Text holds raw bytes, which SQLite
@@ -271,13 +200,7 @@ impl Sql {
 impl Sql {
     /// The value as SQLite holds it, borrowed.
     pub fn as_value_ref(&self) -> ValueRef<'_> {
-        match self {
-            Self::Null => ValueRef::Null,
-            Self::Integer(n) => ValueRef::Integer(*n),
-            Self::Real(n) => ValueRef::Real(*n),
-            Self::Text(bytes) => ValueRef::Text(bytes),
-            Self::Blob(bytes) => ValueRef::Blob(bytes),
-        }
+        self.as_ref()
     }
 }
 
@@ -293,15 +216,10 @@ impl From<ValueRef<'_>> for Sql {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl ToSql for Sql {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(self.as_ref()))
-    }
-}
-
-impl FromSql for Sql {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        Ok(Sql::from(value))
+        Ok(ToSqlOutput::Borrowed(self.as_ref().into()))
     }
 }
 
@@ -327,7 +245,7 @@ pub(crate) fn to_sql(value: &Value) -> Result<Option<Sql>, Error> {
         Value::String(v) => Sql::Text(v.as_bytes().to_vec()),
         Value::Bytes(v) => Sql::Blob(v.clone()),
         // A chunked cell names an epoch, which only a store has: descriptors
-        // are stored through `Inner::large_cell`.
+        // are stored through `Store::large_cell`.
         Value::Large(_) => return Err(unsupported("a large-value descriptor as a literal")),
         Value::Uuid(v) => Sql::Blob(v.as_bytes().to_vec()),
         Value::EnumTag(v) => Sql::Integer(*v as i64),
@@ -416,17 +334,17 @@ pub(crate) fn array_needle(sql: Sql) -> Sql {
 }
 
 /// Decode column `column`'s cell (see [`cell_from_sql`]).
-pub(crate) fn column_from_sql(
+pub(crate) async fn column_from_sql(
     column: &Column,
     cell: ValueRef<'_>,
     chunks: &crate::large::Chunks,
 ) -> Result<Option<Value>, Error> {
-    cell_from_sql(&column.ty, column.tags.as_ref(), cell, chunks)
+    cell_from_sql(&column.ty, column.tags.as_ref(), cell, chunks).await
 }
 
 /// Decode a cell of type `ty`: an enum column's (with `tags`) as its
 /// variant names, any other as [`from_sql`] does.
-pub(crate) fn cell_from_sql(
+pub(crate) async fn cell_from_sql(
     ty: &ValueType,
     tags: Option<&ColumnTags>,
     cell: ValueRef<'_>,
@@ -434,14 +352,14 @@ pub(crate) fn cell_from_sql(
 ) -> Result<Option<Value>, Error> {
     match tags {
         Some(tags) => enum_value(&tags.borrow(), ty, cell),
-        None => from_sql(ty, cell, chunks),
+        None => from_sql(ty, cell, chunks).await,
     }
 }
 
 /// Decode a SQLite cell by the column's declared type, reading a chunked
 /// large value's chunks. `None` is a NULL in a non-nullable column, which
 /// only an unwritten cell can hold.
-pub(crate) fn from_sql(
+pub(crate) async fn from_sql(
     ty: &ValueType,
     cell: ValueRef<'_>,
     chunks: &crate::large::Chunks,
@@ -449,17 +367,17 @@ pub(crate) fn from_sql(
     if let ValueType::Nullable(inner) = ty {
         return Ok(Some(match cell {
             ValueRef::Null => Value::Nullable(None),
-            cell => Value::Nullable(from_sql(inner, cell, chunks)?.map(Box::new)),
+            cell => Value::Nullable(Box::pin(from_sql(inner, cell, chunks)).await?.map(Box::new)),
         }));
     }
     match (ty, cell) {
         (ValueType::String, ValueRef::Text(_) | ValueRef::Integer(_)) => {
-            return Ok(String::from_utf8(chunks.materialize(cell)?)
+            return Ok(String::from_utf8(chunks.materialize(cell).await?)
                 .ok()
                 .map(Value::String));
         }
         (ValueType::Bytes, ValueRef::Blob(_) | ValueRef::Integer(_)) => {
-            return Ok(Some(Value::Bytes(chunks.materialize(cell)?)));
+            return Ok(Some(Value::Bytes(chunks.materialize(cell).await?)));
         }
         // An author record, read as a JSON array of its fields (see
         // `compile::column_sql`).
@@ -572,6 +490,10 @@ pub struct Column {
     pub tags: Option<ColumnTags>,
     /// How concurrent writes to the column merge at the authority.
     pub merge: crate::schema::MergeStrategy,
+    /// The merge-function version (`MERGE_FN`) a text-merging column merges
+    /// with (SPEC 4 `INV-HIST-24`): its schema's pin, else 1. Unused for
+    /// other strategies.
+    pub merge_fn: u32,
 }
 
 impl Column {
@@ -1113,6 +1035,78 @@ pub(crate) fn author_part(column: &str) -> Option<(&'static str, &'static str)> 
     })
 }
 
+/// The index on the stored creator code. A table has it when a policy
+/// checked on its rows compares the creator's account for equality, which
+/// then reads as a seek (see [`creator_checked`]).
+pub(crate) const CREATOR_INDEX: [&str; 1] = ["$createdBy"];
+
+/// The tables whose rows `policies` (table name -> its policies) check with
+/// `$createdBy.account = <value>` or `$createdBy = session.user`: the
+/// checks that compile to a seek on the creator code. A table's own
+/// `using` clauses (read, update, delete) check its rows; an `EXISTS` in
+/// any policy checks the rows of the table it names. Relation-form
+/// policies (`ExistsRel`) are not followed: their creator checks scan.
+/// Nor is a creator check under `NOT`: SQLite cannot seek a negated `IN`,
+/// so the index would cost every write and serve no read.
+pub(crate) fn creator_checked<'a>(
+    policies: impl IntoIterator<Item = (&'a str, &'a TablePolicies)>,
+) -> std::collections::BTreeSet<String> {
+    fn walk(
+        expr: &PolicyExpr,
+        table: &str,
+        own: bool,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        match expr {
+            PolicyExpr::Cmp {
+                column,
+                op: crate::tools::CmpOp::Eq,
+                value,
+            } if own && is_creator_seek(column, value) => {
+                out.insert(table.to_owned());
+            }
+            PolicyExpr::Exists { table, condition } => walk(condition, table, true, out),
+            PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+                for part in parts {
+                    walk(part, table, own, out);
+                }
+            }
+            PolicyExpr::Not(inner) => walk(inner, table, false, out),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for (table, policies) in policies {
+        for (expr, own) in [
+            (&policies.select.using, true),
+            (&policies.update.using, true),
+            (&policies.delete.using, true),
+            (&policies.insert.with_check, false),
+            (&policies.update.with_check, false),
+        ] {
+            if let Some(expr) = expr {
+                walk(expr, table, own, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `column = value` is one [`crate::compile`] reads as a seek on
+/// the creator code: the account against a session value or a literal, or
+/// the whole creator against `session.user`.
+fn is_creator_seek(column: &str, value: &crate::tools::PolicyValue) -> bool {
+    use crate::tools::PolicyValue;
+    match (column, value) {
+        ("$createdBy.account", PolicyValue::Literal(_)) => true,
+        ("$createdBy.account", PolicyValue::SessionRef(path)) => {
+            path.first().map(String::as_str) != Some("__jazz_outer_row")
+        }
+        ("$createdBy", PolicyValue::SessionRef(path)) => path == &["user"],
+        _ => false,
+    }
+}
+
 /// The stored author column behind a readable author record, and whether
 /// it is the whole author (else its identity alone).
 pub(crate) fn author_record(column: &str) -> Option<(&'static str, bool)> {
@@ -1150,6 +1144,7 @@ fn stored_provenance_columns() -> Vec<Column> {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
         })
         .collect()
 }
@@ -1233,6 +1228,7 @@ fn provenance_columns() -> Vec<Column> {
             variants: None,
             tags: None,
             merge: Default::default(),
+            merge_fn: 1,
         })
         .collect()
 }
@@ -1309,6 +1305,20 @@ impl Table {
 
     pub fn has_column(&self, name: &str) -> bool {
         name == "id" || self.column(name).is_some()
+    }
+
+    /// Inherited checks use USING for a missing UPDATE WITH CHECK.
+    pub fn inherited_clauses(
+        &self,
+        operation: crate::tools::Operation,
+    ) -> impl Iterator<Item = Option<&PolicyExpr>> {
+        let (clauses, count) = if operation == crate::tools::Operation::Update {
+            let [using, check] = self.policies.inherited_clauses(operation);
+            ([using, check.or(using)], 2)
+        } else {
+            ([self.policy(operation), None], 1)
+        };
+        clauses.into_iter().take(count)
     }
 
     /// The policy that gates `operation`, or `None` (deny).
@@ -1392,6 +1402,7 @@ impl Schema {
                             .get(&column.name)
                             .copied()
                             .unwrap_or_default(),
+                        merge_fn: table.effective_merge_fn(&column.name).unwrap_or(1),
                     }
                 })
                 .collect();
@@ -1750,6 +1761,7 @@ impl Table {
                     variants: None,
                     tags: None,
                     merge: Default::default(),
+                    merge_fn: 1,
                 })
                 .collect(),
             references: BTreeMap::new(),

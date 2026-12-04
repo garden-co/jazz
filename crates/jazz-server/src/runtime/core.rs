@@ -20,6 +20,9 @@
 //!   delivering input, and after taking output that brought a session back
 //!   under its egress budget (output held back past the budget then moves
 //!   on, as the native store thread is woken to tick).
+//! - **Tick when work comes due** ([`ServerCore::next_tick_in_ms`]), even
+//!   with no session open (a Durable Object alarm): a failed creator index
+//!   step is retried then.
 //! - **Tick periodically** while sessions are open, at least every
 //!   [`ServerCore::IDLE_TICK`] (a Durable Object alarm): time-based engine work runs
 //!   then (expiring staged large-value chunks, the slow-reader check).
@@ -37,8 +40,11 @@
 use super::*;
 
 /// The runtime's engine without a host thread (see the module docs).
-pub struct ServerCore {
-    owner: Owner,
+pub struct ServerCore<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    owner: Owner<C>,
     next_session: u64,
     edges: HashMap<ServerSession, CoreEdge>,
     /// The server's budget for split thin requests being joined.
@@ -58,7 +64,7 @@ struct CoreEdge {
     egress: Arc<Egress>,
 }
 
-impl ServerCore {
+impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
     /// How often a host ticks an idle core while sessions are open (see
     /// the module docs).
     pub const IDLE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -69,7 +75,7 @@ impl ServerCore {
     /// whether the store already holds one. `app` names it in logs.
     pub fn open(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
     ) -> Result<Self, String> {
@@ -89,7 +95,7 @@ impl ServerCore {
     /// one.
     pub fn open_with_chunk_store(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
@@ -98,33 +104,50 @@ impl ServerCore {
             .map_err(String::from)
     }
 
-    /// Initialize and publish a first deployment in the real store's scope.
-    /// No core is returned until initialization and catalogue admission commit.
+    /// Initialize and publish a first deployment in the real store's scope,
+    /// keeping `kept` (the first-time encryption declarations, checked as
+    /// [`Self::apply_catalogue_keeping`] checks them) in the same
+    /// transaction. For a core opened for an app, the account registry's
+    /// tables are made in that transaction too (a host whose registry lives
+    /// in this store, as a Durable Object's does), and the registry is
+    /// installed on the core. No core is returned until initialization,
+    /// catalogue admission and the registry's tables commit, together.
     pub fn open_deployment(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
         change: CatalogueChange,
+        kept: crate::portable::deployment::KeptValues,
     ) -> Result<Self, CatalogueApplyError> {
-        Self::open_on(schema, file, true, app, chunk_store, Some(change))
+        let mut core = Self::open_on(schema, file, true, app, chunk_store, Some((change, kept)))?;
+        // Its tables committed with the deployment; false for no app.
+        core.install_account_registry();
+        Ok(core)
     }
 
     fn open_on(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
-        initial: Option<CatalogueChange>,
+        initial: Option<(CatalogueChange, crate::portable::deployment::KeptValues)>,
     ) -> Result<Self, CatalogueApplyError> {
+        let registry_tables = initial.is_some() && app.is_some();
         Ok(Self {
-            owner: Owner::open_on(schema, file, any_stored_catalogue, app, initial, |config| {
-                match chunk_store {
+            owner: Owner::open_on(
+                schema,
+                file,
+                any_stored_catalogue,
+                app,
+                initial,
+                registry_tables,
+                |config| match chunk_store {
                     Some(store) => config.with_chunk_store(store).with_host_chunk_io(),
                     None => config,
-                }
-            })?,
+                },
+            )?,
             next_session: 1,
             edges: HashMap::new(),
             thin_ingress: Arc::new(tokio::sync::Semaphore::new(THIN_INGRESS_SERVER_BUDGET)),
@@ -132,8 +155,43 @@ impl ServerCore {
         })
     }
 
+    /// Install the account registry the checks beside the E2EE account
+    /// tables' policies read (see
+    /// [`crate::portable::accounts::RegistryFounders`]), for a host whose
+    /// registry lives in its own store. Needs the core opened with an app
+    /// name; false, and nothing installed, without one.
+    pub fn install_account_registry(&mut self) -> bool {
+        self.owner.install_registry()
+    }
+
+    /// Whether the app's schema has Jazz's E2EE system tables; an error
+    /// when the schema cannot be read.
+    pub fn encrypts(&self) -> Result<bool, String> {
+        Ok(self.owner.encrypts())
+    }
+
+    /// Refuse a core that serves an encrypting app without the account
+    /// registry its checks read installed, as native refuses to open one
+    /// (`Owner::open`).
+    pub fn require_account_registry(&self) -> Result<(), String> {
+        if self.owner.registry_missing() {
+            return Err(
+                "this app encrypts columns, which needs the account registry of \
+                 an app's store; this core has none installed"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the account registry the checks beside the E2EE account
+    /// tables' policies read is installed.
+    pub fn has_account_registry(&self) -> bool {
+        self.owner.registry_installed
+    }
+
     /// The core's store.
-    pub fn db(&self) -> &Db {
+    pub fn db(&self) -> &Db<C> {
         &self.owner.db
     }
 
@@ -165,13 +223,13 @@ impl ServerCore {
     fn settle(
         &mut self,
         session: ServerSession,
-        opened: Result<(), jazz::db::Error>,
+        opened: Result<(), SessionOpenError>,
     ) -> Result<ServerSession, SessionOpenError> {
         match opened {
             Ok(()) => Ok(session),
             Err(error) => {
                 self.edges.remove(&session);
-                Err(SessionOpenError::Refused(error))
+                Err(error)
             }
         }
     }
@@ -184,12 +242,36 @@ impl ServerCore {
         bundle: Option<jazz::catalogue::BundleId>,
         trust: CommitUnitTrust,
     ) -> Result<ServerSession, SessionOpenError> {
+        self.owner.paced(trust != CommitUnitTrust::TrustedBackend)?;
+        self.reopen_session(identity, claims, bundle, trust)
+    }
+
+    /// [`Self::open_session`] for a socket the host restores (a hibernated
+    /// one it reopens on waking), which is not a new connection: never
+    /// paced.
+    pub fn reopen_session(
+        &mut self,
+        identity: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+        bundle: Option<jazz::catalogue::BundleId>,
+        trust: CommitUnitTrust,
+    ) -> Result<ServerSession, SessionOpenError> {
         let served_as = trust.served_as(identity);
         let (session, output, egress) = self.new_edge();
         let opened = self
             .owner
             .open_session(session, served_as, claims, bundle, output, egress);
         self.settle(session, opened)
+    }
+
+    /// The wire features `session`'s link negotiated, before its first
+    /// message: the engine serves it by them (SPEC 8 §8.1.1).
+    pub fn set_session_features(
+        &mut self,
+        session: ServerSession,
+        features: jazz::wire::WireFeatures,
+    ) {
+        self.owner.set_session_features(session, features);
     }
 
     /// Observe accepted query registrations on a sync session whose host can hibernate.
@@ -262,7 +344,7 @@ impl ServerCore {
         let opened = self
             .owner
             .open_thin_session(session, served_as, claims, bundle, output, egress);
-        self.settle(session, opened)
+        self.settle(session, opened.map_err(SessionOpenError::Refused))
     }
 
     /// Queue a batch of inbound frames (each `postcard(SyncMessage)`) read
@@ -352,10 +434,20 @@ impl ServerCore {
     }
 
     /// Whether the core wants a tick now: input was accepted since the last
-    /// tick (a thin write's effects on other sessions move at a tick), or
-    /// output taken brought a session back under its egress budget.
+    /// tick (a thin write's effects on other sessions move at a tick),
+    /// output taken brought a session back under its egress budget, or the
+    /// store has a creator index to build ([`Db::creator_index_pending`]).
     pub fn wants_tick(&self) -> bool {
-        self.tick_wanted || self.inbound_pending()
+        self.tick_wanted || self.inbound_pending() || self.db().creator_index_pending()
+    }
+
+    /// How long an idle core can wait before it wants a tick for work that
+    /// comes due later (a creator index step retried after a failure, see
+    /// [`Db::creator_index_due_in_ms`]): `None` when it has none. A host
+    /// that ticks only on demand wakes then (a Durable Object, by its
+    /// alarm), as well as whenever [`Self::wants_tick`] says so.
+    pub fn next_tick_in_ms(&self) -> Option<u64> {
+        self.db().creator_index_due_in_ms()
     }
 
     /// `session`'s output so far, in order: frame batches to send, or the
@@ -413,9 +505,22 @@ impl ServerCore {
         change: CatalogueChange,
         supersedes: Option<jazz::catalogue::BundleId>,
     ) -> Result<(), CatalogueApplyError> {
-        let rows = self
-            .db()
-            .catalogue()
+        self.apply_catalogue_keeping(expected, change, &[], supersedes)
+    }
+
+    /// [`Self::apply_catalogue`], writing `kept` (host table entries) in
+    /// the same transaction as the change. A key already holding the same
+    /// value is left as it is; a key holding a different value fails the
+    /// whole change, which then leaves nothing behind
+    /// ([`jazz::db::Db::apply_catalogue_checked`]).
+    pub fn apply_catalogue_keeping(
+        &mut self,
+        expected: &crate::portable::catalogue::CatalogueIndex,
+        change: CatalogueChange,
+        kept: &[(jazz::host::HostTable, Vec<u8>, Vec<u8>)],
+        supersedes: Option<jazz::catalogue::BundleId>,
+    ) -> Result<(), CatalogueApplyError> {
+        let rows = jazz::db::block_on(self.db().catalogue())
             .map_err(|error| CatalogueApplyError::Failed(error.to_string()))?;
         if crate::portable::catalogue::CatalogueIndex::from_rows(&rows, None) != *expected {
             return Err(CatalogueApplyError::Rejected(
@@ -423,7 +528,7 @@ impl ServerCore {
                     .to_owned(),
             ));
         }
-        let (ended, result) = self.owner.apply_catalogue(change, supersedes);
+        let (ended, result) = self.owner.apply_catalogue_keeping(change, supersedes, kept);
         // Sessions that ended are gone even when a later step failed: the
         // host takes their error frames and closes their sockets, and a
         // tick moves what the change made visible.
@@ -460,6 +565,8 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    type SqliteCore = ServerCore<jazz::storage::DefaultConnection>;
+
     /// `notes` (open to all) and `locked` (no one may insert, except a
     /// trusted link served as SYSTEM).
     fn source() -> jazz::tools::public_schema::Schema {
@@ -485,9 +592,207 @@ mod tests {
             .build()
     }
 
-    fn core() -> ServerCore {
+    fn core() -> SqliteCore {
         let schema = JazzSchema::new(&source()).unwrap();
-        ServerCore::open(schema, StoreFile::memory().unwrap(), false, None).unwrap()
+        ServerCore::open(
+            schema,
+            jazz::db::block_on(StoreFile::memory()).unwrap(),
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// A core on `notes`, which only its creator's account reads, whose
+    /// store was just created: its ticks have a creator index to build.
+    fn creator_core() -> SqliteCore {
+        let own = TablePolicies::new()
+            .with_select(PolicyExpr::eq_session(
+                "$createdBy.account",
+                vec!["user".to_owned()],
+            ))
+            .with_insert(PolicyExpr::True);
+        let source = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("notes")
+                    .column("body", ColumnType::Bytea)
+                    .policies(own),
+            )
+            .build();
+        ServerCore::open(
+            JazzSchema::new(&source).unwrap(),
+            jazz::db::block_on(StoreFile::memory()).unwrap(),
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Whether a read of `notes` by its creator seeks the creator index.
+    fn creator_indexed(core: &SqliteCore) -> bool {
+        let alice = AuthorSubject::authenticated("urn:jazz:test", "alice")
+            .unwrap()
+            .with_account(jazz::account_registry::AccountId(uuid::Uuid::from_u128(
+                0xa,
+            )));
+        let prepared = core
+            .db()
+            .prepare_query(&jazz::query::Query::from("notes"))
+            .unwrap();
+        jazz::db::block_on(core.db().explain_query_plan(&prepared, Some(alice)))
+            .unwrap()
+            .1
+            .contains("notes__ix($createdBy)")
+    }
+
+    /// Tick while the core wants a tick, as a host that ticks on demand
+    /// does between wake-ups: how many ticks that took.
+    fn tick_while_wanted(core: &mut SqliteCore) -> usize {
+        let mut ticks = 0;
+        while core.wants_tick() {
+            assert!(ticks < 8, "still wants a tick after {ticks}: it spins");
+            core.tick();
+            ticks += 1;
+        }
+        ticks
+    }
+
+    /// A wall clock for the tests that step it (Unix ms).
+    const T0: i64 = 1_800_000_000_000;
+
+    /// An idle core whose store has a creator index to build wants a tick
+    /// until it is built, so a host that ticks only on demand (a Durable
+    /// Object with nothing else to do) still builds it; then it is idle.
+    ///
+    /// ```
+    /// open (notes read by creator) ──wants_tick──► tick ... ──► index used, idle
+    /// ```
+    #[test]
+    fn an_idle_core_ticks_until_its_creator_indexes_are_built() {
+        let mut core = creator_core();
+        assert!(!creator_indexed(&core));
+        assert!(tick_while_wanted(&mut core) > 0);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// A failed creator step is retried by time: the idle core wants no
+    /// tick until the retry is due (so a host that ticks on demand does
+    /// not spin), then wants one, and that tick builds the index.
+    ///
+    /// ```
+    /// T0       tick: refresh fails ──► idle
+    /// T0+999   idle
+    /// T0+1000  wants a tick ──tick──► index built, idle
+    /// ```
+    #[test]
+    fn an_idle_core_retries_a_failed_creator_step_when_it_is_due() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        jazz::db::fail_creator_refreshes_for_test(1);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 + 999));
+        assert!(!core.wants_tick(), "wants a tick before the retry is due");
+
+        core.db().set_clock_for_test(Some(T0 + 1_000));
+        assert!(tick_while_wanted(&mut core) > 0, "never retried");
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// Alice's creator index is built on the next tick when a clock set back
+    /// would otherwise leave a failed step waiting longer than the retry cap.
+    ///
+    /// ```
+    /// T0       tick: refresh fails ──► retry in 1 s
+    /// T0−60 s  clock set back ──tick──► Alice's index is built
+    /// ```
+    #[test]
+    fn the_creator_index_retry_is_due_after_the_clock_is_set_back() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        jazz::db::fail_creator_refreshes_for_test(1);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert_eq!(core.next_tick_in_ms(), Some(1_000));
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 - 60_000));
+        assert_eq!(core.next_tick_in_ms(), Some(0));
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// A tick that fails before its creator step (here every tick, at its
+    /// start) backs the step off as a failed step does: the core wants no
+    /// tick again until the retry is due, so the failure is not retried in
+    /// a tight loop. Once ticks succeed, the index is built.
+    ///
+    /// ```
+    /// T0       tick fails early ──► idle (no immediate tick)
+    /// T0+1000  tick fails early ──► idle
+    /// T0+3000  tick ok ──► index built
+    /// ```
+    #[test]
+    fn a_tick_that_fails_before_its_creator_step_backs_off() {
+        let mut core = creator_core();
+        core.db().set_clock_for_test(Some(T0));
+        core.db()
+            .fail_next_ticks_for_test([jazz::db::ErrorCode::Storage; 2]);
+        assert_eq!(tick_while_wanted(&mut core), 1);
+
+        core.db().set_clock_for_test(Some(T0 + 1_000));
+        assert_eq!(tick_while_wanted(&mut core), 1);
+        assert!(!creator_indexed(&core));
+
+        core.db().set_clock_for_test(Some(T0 + 2_999));
+        assert!(!core.wants_tick(), "the wait did not grow");
+        core.db().set_clock_for_test(Some(T0 + 3_000));
+        assert!(tick_while_wanted(&mut core) > 0);
+        assert!(creator_indexed(&core));
+        assert!(!core.wants_tick());
+        core.close();
+    }
+
+    /// A host that ticks only on demand (a Durable Object: it ticks while
+    /// the core wants a tick, then sets its alarm for
+    /// [`ServerCore::next_tick_in_ms`] and sleeps) retries a creator step
+    /// that keeps failing at growing intervals, up to the longest wait, and
+    /// builds the index once the failures stop. No sockets are open.
+    ///
+    /// ```
+    /// tick ✗ ─alarm 1s─► tick ✗ ─alarm 2s─► … ─alarm 60s─► tick ✓ index built, no alarm
+    /// ```
+    #[test]
+    fn an_on_demand_host_sets_its_alarm_for_each_creator_retry() {
+        let mut core = creator_core();
+        let mut now = T0;
+        core.db().set_clock_for_test(Some(now));
+        jazz::db::fail_creator_refreshes_for_test(8);
+        let mut alarms = Vec::new();
+        loop {
+            tick_while_wanted(&mut core);
+            let Some(delay) = core.next_tick_in_ms() else {
+                break;
+            };
+            assert!(delay > 0, "an alarm for now: the core spins");
+            alarms.push(delay);
+            assert!(alarms.len() <= 9, "alarms {alarms:?}");
+            // The alarm fires.
+            now += delay as i64;
+            core.db().set_clock_for_test(Some(now));
+        }
+        assert_eq!(
+            alarms,
+            [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        );
+        assert!(creator_indexed(&core));
+        core.close();
     }
 
     /// Alice initializes a managed store, then Bob's table blocks a later
@@ -498,15 +803,24 @@ mod tests {
     fn first_deployment_on_managed_storage_rolls_back_and_retries() {
         use jazz::storage::{Storage, managed_emulation::EmulatedObjectSql};
         let backend = EmulatedObjectSql::open_in_memory().unwrap();
-        let observer = Storage::from_backend(backend.clone());
-        observer
-            .execute_batch("CREATE TABLE tasks (v TEXT); INSERT INTO tasks VALUES ('bob')")
-            .unwrap();
-        let file = || StoreFile::from_storage(Storage::from_backend(backend.clone())).unwrap();
+        let observer = Storage::from_connection(backend.clone().connect());
+        jazz::db::block_on(
+            observer.execute_batch("CREATE TABLE tasks (v TEXT); INSERT INTO tasks VALUES ('bob')"),
+        )
+        .unwrap();
+        let file = || {
+            jazz::db::block_on(StoreFile::from_storage(Storage::from_connection(
+                backend.clone().connect(),
+            )))
+            .unwrap()
+        };
         let initial_file = file();
-        let before: i64 = observer
-            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
-            .unwrap();
+        let before: i64 = jazz::db::block_on(observer.query_row(
+            "SELECT count(*) FROM sqlite_master",
+            [],
+            |row| row.get(0),
+        ))
+        .unwrap();
         let source = source();
         let later = SchemaBuilder::new()
             .table(TableSchema::builder("tasks").column("body", ColumnType::Text))
@@ -524,19 +838,23 @@ mod tests {
             None,
             None,
             change,
+            Vec::new(),
         );
         assert!(matches!(result, Err(CatalogueApplyError::Rejected(_))));
         assert_eq!(
-            observer
-                .query_row("SELECT count(*) FROM sqlite_master", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
+            jazz::db::block_on(observer.query_row(
+                "SELECT count(*) FROM sqlite_master",
+                [],
+                |row| row.get::<_, i64>(0)
+            ))
+            .unwrap(),
             before
         );
         assert_eq!(
-            observer
-                .query_row("SELECT v FROM tasks", [], |row| row.get::<_, String>(0))
-                .unwrap(),
+            jazz::db::block_on(
+                observer.query_row("SELECT v FROM tasks", [], |row| row.get::<_, String>(0))
+            )
+            .unwrap(),
             "bob"
         );
         let retry = SchemaBuilder::new()
@@ -550,10 +868,11 @@ mod tests {
             },
             admit: vec![(schema.clone(), vec![])],
         };
-        let core = ServerCore::open_deployment(schema.clone(), file(), None, None, change).unwrap();
+        let core =
+            ServerCore::open_deployment(schema.clone(), file(), None, None, change, Vec::new())
+                .unwrap();
         assert!(
-            core.db()
-                .catalogue()
+            jazz::db::block_on(core.db().catalogue())
                 .unwrap()
                 .schemas
                 .iter()
@@ -562,9 +881,7 @@ mod tests {
         core.close();
         let reopened = ServerCore::open(schema, file(), true, None).unwrap();
         assert!(
-            reopened
-                .db()
-                .catalogue()
+            jazz::db::block_on(reopened.db().catalogue())
                 .unwrap()
                 .schemas
                 .iter()
@@ -578,7 +895,7 @@ mod tests {
     }
 
     fn thin_session(
-        core: &mut ServerCore,
+        core: &mut SqliteCore,
         identity: AuthorSubject,
         trust: CommitUnitTrust,
     ) -> ServerSession {
@@ -593,7 +910,7 @@ mod tests {
         session
     }
 
-    fn send_thin(core: &mut ServerCore, session: ServerSession, id: u64, op: jazz::thin::ThinOp) {
+    fn send_thin(core: &mut SqliteCore, session: ServerSession, id: u64, op: jazz::thin::ThinOp) {
         let request = jazz::thin::ThinRequest { id, op };
         assert!(
             core.receive_thin_request(session, request, 1024, false)
@@ -603,7 +920,7 @@ mod tests {
     }
 
     /// The thin answers in what the core has for `session`.
-    fn answers(core: &mut ServerCore, session: ServerSession) -> Vec<(u64, jazz::thin::ThinBody)> {
+    fn answers(core: &mut SqliteCore, session: ServerSession) -> Vec<(u64, jazz::thin::ThinBody)> {
         let mut assembler = jazz::thin::ThinAssembler::default();
         let mut out = Vec::new();
         for batch in core.take_output(session) {
@@ -934,10 +1251,10 @@ mod tests {
     /// `portable`, and apply the change, superseding other bundles when it
     /// publishes a new one.
     fn deploy(
-        core: &mut ServerCore,
+        core: &mut SqliteCore,
         request: crate::portable::deployment::DeployRequest,
     ) -> crate::portable::catalogue::DeploymentResponse {
-        let rows = core.db().catalogue().unwrap();
+        let rows = jazz::db::block_on(core.db().catalogue()).unwrap();
         let index = crate::portable::catalogue::CatalogueIndex::from_rows(&rows, None);
         let deployment = crate::portable::deployment::prepare(&index, request, 1_000)
             .unwrap_or_else(|error| panic!("deploy refused: {}", error.body));
@@ -978,7 +1295,7 @@ mod tests {
         let mut core = core();
         let request = deploy_request(&source());
         let index = crate::portable::catalogue::CatalogueIndex::from_rows(
-            &core.db().catalogue().unwrap(),
+            &jazz::db::block_on(core.db().catalogue()).unwrap(),
             None,
         );
         let expected = crate::portable::deployment::prepare(&index, deploy_request(&source()), 1)
@@ -998,8 +1315,7 @@ mod tests {
         assert!(response.changed);
         assert_eq!(bundle(&response), pinned);
         assert_eq!(
-            core.db()
-                .catalogue()
+            jazz::db::block_on(core.db().catalogue())
                 .unwrap()
                 .bundles
                 .iter()
@@ -1069,6 +1385,171 @@ mod tests {
         );
     }
 
+    /// Deploying a new schema version ends every sync session, pinned or
+    /// not, told to reconnect later: its client resumes, and is sent only
+    /// what changed, where restating its subscriptions in place would send
+    /// every result again. A thin session, which holds no replica to resume
+    /// from, stays. Deploying new permissions alone admits no version.
+    ///
+    /// ```text
+    /// deploy v1 ──► alice (pinned), backend (unpinned), thin
+    /// deploy v2 (adds a table) ──► alice, backend: NotReady/Later "schema changed"; thin stays
+    /// ```
+    #[test]
+    fn deploying_a_new_schema_version_ends_every_sync_session() {
+        let mut core = core();
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let alice = core
+            .open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        let backend = core
+            .open_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        let thin = core
+            .open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        core.tick();
+        for session in [alice, backend, thin] {
+            core.take_output(session);
+        }
+
+        let v1 = deploy_request(&source());
+        let mut next = source();
+        let extra = SchemaBuilder::new()
+            .table(
+                TableSchema::builder("extra")
+                    .column("body", ColumnType::Bytea)
+                    .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+            )
+            .build();
+        next.extend(extra);
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        assert!(deploy(&mut core, request).changed);
+
+        for session in [alice, backend] {
+            let ended = core.take_output(session);
+            let [.., Err(error)] = ended.as_slice() else {
+                panic!("expected the session's error, got {ended:?}");
+            };
+            assert_eq!(error.code, jazz::wire::WireErrorCode::NotReady);
+            assert_eq!(error.retry, jazz::wire::WireRetry::Later);
+            assert!(error.message.contains("schema changed"), "{error:?}");
+        }
+        assert!(
+            core.take_output(thin).iter().all(Result::is_ok),
+            "the thin session stays"
+        );
+    }
+
+    /// The sessions a schema change ended reopen a batch at a time: past
+    /// the batch, a sync session is told "not ready, later" (which a client
+    /// retries shortly); a thin session is not paced.
+    ///
+    /// ```text
+    /// 20 sessions ──► deploy v2 ──► all end
+    /// 20 reopen at once ──► 16 open, 4 Busy; a thin session opens
+    /// ```
+    #[test]
+    fn sessions_a_schema_change_ended_reopen_a_batch_at_a_time() {
+        let mut core = core();
+        let v1 = deploy_request(&source());
+        let first = bundle(&deploy(&mut core, deploy_request(&source())));
+        let open = |core: &mut SqliteCore| {
+            core.open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+        };
+        let sessions: Vec<_> = (0..20).map(|_| open(&mut core).unwrap()).collect();
+        core.tick();
+        for session in &sessions {
+            core.take_output(*session);
+        }
+
+        let mut next = source();
+        next.extend(
+            SchemaBuilder::new()
+                .table(
+                    TableSchema::builder("extra")
+                        .column("body", ColumnType::Bytea)
+                        .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+                )
+                .build(),
+        );
+        let mut request = deploy_request(&next);
+        request.migrations = vec![
+            jazz::tools::deployment::published::PublishMigrationRequest {
+                from_hash: v1.target_schema_hash.clone(),
+                to_hash: request.target_schema_hash.clone(),
+                forward: vec![jazz::tools::deployment::published::PublishTableLens {
+                    table: "extra".to_owned(),
+                    added: true,
+                    removed: false,
+                    renamed_from: None,
+                    operations: Vec::new(),
+                }],
+            },
+        ];
+        request.schemas.splice(0..0, v1.schemas);
+        let second = bundle(&deploy(&mut core, request));
+
+        let reopened: Vec<_> = (0..20)
+            .map(|_| {
+                core.open_session(
+                    alice(),
+                    BTreeMap::new(),
+                    Some(second),
+                    CommitUnitTrust::Session,
+                )
+            })
+            .collect();
+        assert_eq!(reopened.iter().filter(|opened| opened.is_ok()).count(), 16);
+        for refused in reopened.iter().filter_map(|opened| opened.as_ref().err()) {
+            assert!(matches!(refused, SessionOpenError::Busy(_)), "{refused:?}");
+        }
+        assert!(
+            core.open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .is_ok(),
+            "a thin session is not paced"
+        );
+    }
+
     /// Deploying the same request twice changes nothing the second time:
     /// it reports `changed: false`, publishes no artifacts, and ends no
     /// session pinned to the bundle.
@@ -1108,7 +1589,7 @@ mod tests {
     #[test]
     fn a_deployment_staged_on_a_catalogue_that_moved_is_refused() {
         let mut core = core();
-        let rows = core.db().catalogue().unwrap();
+        let rows = jazz::db::block_on(core.db().catalogue()).unwrap();
         let index = crate::portable::catalogue::CatalogueIndex::from_rows(&rows, None);
         let stale =
             crate::portable::deployment::prepare(&index, deploy_request(&source()), 1).unwrap();
@@ -1119,7 +1600,7 @@ mod tests {
             table.policies = TablePolicies::new().with_select(PolicyExpr::True);
         }
         assert!(deploy(&mut core, deploy_request(&other)).changed);
-        let moved = core.db().catalogue().unwrap();
+        let moved = jazz::db::block_on(core.db().catalogue()).unwrap();
 
         let refused = core
             .apply_catalogue(stale.staged.expected(), change, stale.staged.new_bundle())
@@ -1128,6 +1609,10 @@ mod tests {
             matches!(&refused, CatalogueApplyError::Rejected(message) if message.contains("catalogue changed")),
             "{refused:?}"
         );
-        assert_eq!(core.db().catalogue().unwrap(), moved, "nothing was applied");
+        assert_eq!(
+            jazz::db::block_on(core.db().catalogue()).unwrap(),
+            moved,
+            "nothing was applied"
+        );
     }
 }

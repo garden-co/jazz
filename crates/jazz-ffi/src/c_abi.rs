@@ -13,6 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use serde_json::{Value as Json, json};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::JazzError;
 use crate::core::{Core, Event, Opts, SubscriptionCore, parse_tx, write_tier};
@@ -32,9 +33,18 @@ pub type JazzCallback =
 fn error_json(error: &JazzError) -> String {
     let mut json = json!({ "kind": error.kind(), "message": error.to_string() });
     match error {
+        JazzError::Encryption { code, .. } => json["code"] = json!(code),
         JazzError::NoAccount { user_id, .. } => json["userId"] = json!(user_id),
         JazzError::Unsynced { pending, .. } => json["pending"] = json!(pending),
         JazzError::NoUser { status, .. } => json["status"] = json!(status),
+        JazzError::Interrupted {
+            interruption,
+            queued,
+            ..
+        } => {
+            json["reason"] = json!(interruption);
+            json["queued"] = json!(queued);
+        }
         JazzError::BundleMismatch { own, served, .. } => {
             json["own"] = json!(own);
             json["served"] = json!(served);
@@ -42,6 +52,18 @@ fn error_json(error: &JazzError) -> String {
         _ => {}
     }
     json.to_string()
+}
+
+/// The `"call"` (from `callBegin`) a call's args name, if any.
+fn call_id(args: &Json) -> Result<Option<u64>, FfiError> {
+    match args.get("call").filter(|call| !call.is_null()) {
+        None => Ok(None),
+        Some(call) => call
+            .as_str()
+            .and_then(|call| call.parse().ok())
+            .map(Some)
+            .ok_or_else(|| refused("args_json.call must be a call from callBegin")),
+    }
 }
 
 fn into_c(text: String) -> *mut c_char {
@@ -95,7 +117,7 @@ unsafe fn text<'a>(text: *const c_char, what: &str) -> Result<&'a str, FfiError>
 }
 
 /// # Safety
-/// `handle` is NULL or a handle from `jazz_open` not yet closed.
+/// `handle` is NULL or a handle not yet freed.
 unsafe fn handle<'a>(handle: *const JazzHandle) -> Result<&'a Core, FfiError> {
     // SAFETY: per the function's contract.
     unsafe { handle.as_ref() }
@@ -112,17 +134,8 @@ pub unsafe extern "C" fn jazz_open(
     config_json: *const c_char,
     err: *mut *mut c_char,
 ) -> *mut JazzHandle {
-    guarded(err, ptr::null_mut(), |contract| {
-        // SAFETY: per the function's contract.
-        let config = unsafe { text(config_json, "config_json") }?;
-        if let Some(version) = serde_json::from_str::<Json>(config)
-            .ok()
-            .and_then(|c| c.get("contract").and_then(Json::as_u64))
-        {
-            contract.set(version);
-        }
-        Ok(Box::into_raw(Box::new(JazzHandle(Core::open(config)?))))
-    })
+    // SAFETY: per the function's contract.
+    unsafe { open_host(config_json, None, None, err) }
 }
 
 /// Calls `method` (`all`, `one`, `insert`, `update`, `delete`, `account`,
@@ -134,7 +147,7 @@ pub unsafe extern "C" fn jazz_open(
 /// account id or `null`, `{tx}`, `null`, `null`.
 ///
 /// # Safety
-/// `handle` comes from `jazz_open` and is not closed; the strings are
+/// `handle` is not freed (it may be closed); the strings are
 /// NUL-terminated; `err` is NULL or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jazz_call(
@@ -158,6 +171,34 @@ pub unsafe extern "C" fn jazz_call(
         } else {
             crate::convert::parse(args, "args_json")?
         };
+        // Beside any other call, and on a closed handle too.
+        if method == "close" {
+            core.close_within(close_timeout(&args)?)?;
+            return Ok(into_c("null".into()));
+        }
+        // A call's control: cancelling and ending it run beside any call,
+        // and on a closed handle too.
+        match method {
+            "cancel" => {
+                let id = call_id(&args)?.ok_or_else(|| refused("cancel needs \"call\""))?;
+                core.control(id)?.cancel();
+                return Ok(into_c("null".into()));
+            }
+            "callEnd" => {
+                let id = call_id(&args)?.ok_or_else(|| refused("callEnd needs \"call\""))?;
+                core.call_end(id);
+                return Ok(into_c("null".into()));
+            }
+            "callBegin" => {
+                let id = core.call_begin(close_timeout(&args)?)?;
+                return Ok(into_c(json!({ "call": id.to_string() }).to_string()));
+            }
+            _ => {}
+        }
+        // The call obeys its control, if it names one.
+        let control = call_id(&args)?.map(|id| core.control(id)).transpose()?;
+        let _control = crate::core::Controlled::new(control);
+        core.ensure_open()?;
         let field = |name: &str| -> Result<&Json, FfiError> {
             args.get(name)
                 .ok_or_else(|| refused(format!("{method} needs \"{name}\" in args_json")))
@@ -366,12 +407,39 @@ pub unsafe extern "C" fn jazz_call(
                 core.tx_rollback(parse_tx(&string("tx")?)?)?;
                 "null".into()
             }
+            "memberAdd" => core.member_add(
+                &string("table")?,
+                &string("id")?,
+                &string("accountId")?,
+                Opts::parse(None, args.get("tier"), false)?.write_tier,
+            )?,
+            "memberList" => core.member_list(&string("table")?, &string("id")?)?,
+            "memberRemove" => core
+                .member_remove(&string("table")?, &string("id")?, &string("accountId")?)?
+                .to_string(),
+            "encryptionCall" => core.encryption_call(
+                &string("op")?,
+                &args.get("args").map(Json::to_string).unwrap_or_default(),
+            )?,
             "account" => Json::from(core.account()?).to_string(),
             "backendClient" => Json::from(core.backend_client()?).to_string(),
             other => return Err(refused(format!("unknown method {other:?}"))),
         };
         Ok(into_c(result))
     })
+}
+
+/// `"close"`'s `{"timeoutMs"?}`.
+fn close_timeout(args: &Json) -> Result<Option<std::time::Duration>, FfiError> {
+    match args.get("timeoutMs").filter(|timeout| !timeout.is_null()) {
+        None => Ok(None),
+        Some(timeout) => timeout
+            .as_u64()
+            .map(|ms| Some(std::time::Duration::from_millis(ms)))
+            .ok_or_else(|| {
+                refused("args_json.timeoutMs must be a non-negative whole number of milliseconds")
+            }),
+    }
 }
 
 struct Context(*mut c_void);
@@ -383,7 +451,7 @@ unsafe impl Send for Context {}
 /// own until `jazz_unsubscribe`.
 ///
 /// # Safety
-/// `handle` comes from `jazz_open` and is not closed; `query_json` is
+/// `handle` is not freed; `query_json` is
 /// NUL-terminated; `cb` and `ctx` stay valid, from any thread, until
 /// `jazz_unsubscribe` returns; `err` is NULL or writable.
 #[unsafe(no_mangle)]
@@ -398,6 +466,7 @@ pub unsafe extern "C" fn jazz_subscribe(
         // SAFETY: per the function's contract.
         let (core, query) = unsafe { (handle(handle_ptr)?, text(query_json, "query_json")?) };
         contract.set(core.contract);
+        core.ensure_open()?;
         let version = core.contract;
         // `{ "query": Q, "tier"? }`, or the query itself.
         let parsed = crate::convert::parse(query, "query_json")?;
@@ -464,6 +533,7 @@ pub unsafe extern "C" fn jazz_close(handle: *mut JazzHandle) {
         // SAFETY: per the function's contract.
         let handle = unsafe { Box::from_raw(handle) };
         let _ = handle.0.close();
+        handle.0.before_free();
     }));
 }
 
@@ -471,7 +541,9 @@ pub unsafe extern "C" fn jazz_close(handle: *mut JazzHandle) {
 /// client holds to reach the server. Returns 0; or -1 with `*err` set when
 /// writes were left unsent (memory storage, kind `"unsynced"` with
 /// `"pending"` under contract 2) or closing failed. The handle is closed and
-/// freed either way. `timeout_ms` 0 closes at once.
+/// freed either way; after a `"close"` call it only frees. `timeout_ms` 0
+/// waits for no writes, but is not instant: local work already started
+/// finishes, and stream sessions get up to 2 s to end (no hard limit).
 ///
 /// # Safety
 /// As [`jazz_close`]; `err` is NULL or writable.
@@ -488,9 +560,11 @@ pub unsafe extern "C" fn jazz_close_within(
         // SAFETY: per the function's contract.
         let handle = unsafe { Box::from_raw(handle) };
         contract.set(handle.0.contract);
-        handle
+        let closed = handle
             .0
-            .close_within(Some(std::time::Duration::from_millis(timeout_ms)))?;
+            .close_within(Some(std::time::Duration::from_millis(timeout_ms)));
+        handle.0.before_free();
+        closed?;
         Ok(0)
     })
 }
@@ -518,6 +592,7 @@ pub unsafe extern "C" fn jazz_for_user(
         // SAFETY: per the function's contract.
         let core = unsafe { handle(handle_ptr) }?;
         contract.set(core.contract);
+        core.ensure_open()?;
         // SAFETY: as above.
         let user_id = unsafe { text(user_id, "user_id") }?;
         let claims = if claims_json.is_null() {
@@ -536,7 +611,7 @@ pub unsafe extern "C" fn jazz_for_user(
 pub struct JazzSession(crate::session::SessionCore);
 
 /// # Safety
-/// `session` is NULL or a session from `jazz_session_open`, not yet closed.
+/// `session` is NULL or a session from `jazz_session_open`, not yet freed.
 unsafe fn session<'a>(
     session: *const JazzSession,
 ) -> Result<&'a crate::session::SessionCore, FfiError> {
@@ -580,7 +655,7 @@ pub unsafe extern "C" fn jazz_session_open(
         };
         let core = crate::session::SessionCore::open(config, tokens)?;
         if let Some(gate) = gate {
-            core.on_close(Box::new(move || gate.close()));
+            core.on_close(gate);
         }
         Ok(Box::into_raw(Box::new(JazzSession(core))))
     })
@@ -590,7 +665,7 @@ pub unsafe extern "C" fn jazz_session_open(
 /// its result as JSON.
 ///
 /// # Safety
-/// `session` comes from `jazz_session_open` and is not closed; the strings
+/// `session` is not freed (it may be closed); the strings
 /// are NUL-terminated; `err` is NULL or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jazz_session_call(
@@ -610,6 +685,26 @@ pub unsafe extern "C" fn jazz_session_call(
         } else {
             crate::convert::parse(args, "args_json")?
         };
+        // A call's control, as on a handle.
+        match method {
+            "cancel" => {
+                let id = call_id(&args)?.ok_or_else(|| refused("cancel needs \"call\""))?;
+                core.control(id)?.cancel();
+                return Ok(into_c("null".into()));
+            }
+            "callEnd" => {
+                let id = call_id(&args)?.ok_or_else(|| refused("callEnd needs \"call\""))?;
+                core.call_end(id);
+                return Ok(into_c("null".into()));
+            }
+            "callBegin" => {
+                let id = core.call_begin(close_timeout(&args)?)?;
+                return Ok(into_c(json!({ "call": id.to_string() }).to_string()));
+            }
+            _ => {}
+        }
+        let control = call_id(&args)?.map(|id| core.control(id)).transpose()?;
+        let _control = crate::core::Controlled::new(control);
         Ok(into_c(core.call(method, &args)?.to_string()))
     })
 }
@@ -688,6 +783,7 @@ pub unsafe extern "C" fn jazz_session_close(session: *mut JazzSession) {
         // SAFETY: per the function's contract.
         let session = unsafe { Box::from_raw(session) };
         let _ = session.0.close();
+        session.0.before_free();
     }));
 }
 
@@ -713,22 +809,64 @@ pub type JazzTokenCallback = Option<
     unsafe extern "C" fn(ctx: *mut c_void, reason: *const c_char, token: *mut *mut c_char) -> i32,
 >;
 
+/// A private store's callback (see the header): `request` is JSON text;
+/// returns 0 with `*payload` the result as JSON text, or non-zero with
+/// `*payload` the error (`conflict`, `wiped` or a message); `*payload` is a
+/// `malloc`ed string jazz zeroes and frees.
+pub type JazzStoreCallback = Option<
+    unsafe extern "C" fn(
+        ctx: *mut c_void,
+        request: *const c_char,
+        payload: *mut *mut c_char,
+    ) -> i32,
+>;
+
 unsafe extern "C" {
     fn free(pointer: *mut c_void);
 }
 
-/// A C host's token callback and its `ctx`, while its handle is open.
-type TokenGate = crate::gate::Gate<(
-    unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_char) -> i32,
-    TokenRef,
-)>;
+type Callback = unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_char) -> i32;
+type CallbackGate = crate::gate::Gate<(Callback, CallbackContext)>;
 
-/// A host's `ctx`, shared by the gated calls.
 #[derive(Clone, Copy)]
-struct TokenRef(*mut c_void);
-// SAFETY: the host promises `ctx` may be used from any thread (header).
-unsafe impl Send for TokenRef {}
-unsafe impl Sync for TokenRef {}
+struct CallbackContext(*mut c_void);
+// SAFETY: the host promises its context is valid on the callback's thread
+// while the gate is open (see the header).
+unsafe impl Send for CallbackContext {}
+unsafe impl Sync for CallbackContext {}
+
+fn call_host(
+    gate: &CallbackGate,
+    input: &str,
+    wipe_answer: bool,
+) -> Option<(bool, Option<String>)> {
+    gate.call(|&(cb, ctx)| {
+        let mut text = Zeroizing::new(Vec::with_capacity(input.len() + 1));
+        if !input.as_bytes().contains(&0) {
+            text.extend_from_slice(input.as_bytes());
+        }
+        text.push(0);
+        let mut payload = ptr::null_mut();
+        // SAFETY: the gate holds a live callback and context, and text ends in NUL.
+        let succeeded = unsafe { cb(ctx.0, text.as_ptr().cast(), &mut payload) } == 0;
+        let answer = if payload.is_null() {
+            None
+        } else {
+            // SAFETY: the callback returns a NUL-terminated malloc allocation.
+            unsafe {
+                let answer = CStr::from_ptr(payload);
+                let read = answer.to_string_lossy().into_owned();
+                if wipe_answer {
+                    std::slice::from_raw_parts_mut(payload.cast::<u8>(), answer.to_bytes().len())
+                        .zeroize();
+                }
+                free(payload.cast());
+                Some(read)
+            }
+        };
+        (succeeded, answer)
+    })
+}
 
 /// Opens an app as an end user who signs in with the app's bearer
 /// (`"auth": {"bearer": true}`): `token_cb` gives it.
@@ -743,63 +881,105 @@ pub unsafe extern "C" fn jazz_open_user(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut JazzHandle {
+    // SAFETY: per the function's contract.
+    unsafe { open_host(config_json, Some((token_cb, ctx)), None, err) }
+}
+
+/// A C host's token callback as a token provider, behind its handle's gate.
+fn host_tokens(
+    cb: Callback,
+    ctx: *mut c_void,
+) -> (crate::core::HostTokens, std::sync::Arc<CallbackGate>) {
+    let gate = std::sync::Arc::new(CallbackGate::new((cb, CallbackContext(ctx))));
+    let calling = gate.clone();
+    let host = crate::core::HostTokens(std::sync::Arc::new(move |reason: &str| {
+        match call_host(&calling, reason, false) {
+            Some((true, answer)) => Ok(answer),
+            Some((false, answer)) => {
+                Err(answer.unwrap_or_else(|| "the token callback failed".into()))
+            }
+            None => Err("the app is closed".into()),
+        }
+    }));
+    (host, gate)
+}
+
+/// Opens an app that declares end-to-end encryption as an end user (see the
+/// header). `token_cb` is NULL unless `"auth": {"bearer": true}`.
+///
+/// # Safety
+/// `config_json` is NUL-terminated; both callbacks and their contexts stay
+/// valid, from any thread, until `jazz_close` returns; `err` is NULL or
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jazz_open_encrypted(
+    config_json: *const c_char,
+    token_cb: JazzTokenCallback,
+    token_ctx: *mut c_void,
+    store_cb: JazzStoreCallback,
+    store_ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut JazzHandle {
+    // SAFETY: per the function's contract.
+    unsafe {
+        open_host(
+            config_json,
+            token_cb.map(|cb| (Some(cb), token_ctx)),
+            Some((store_cb, store_ctx)),
+            err,
+        )
+    }
+}
+
+/// # Safety
+/// The config and error slot are valid for the call, and callbacks and their
+/// contexts stay valid until the handle closes.
+unsafe fn open_host(
+    config_json: *const c_char,
+    tokens: Option<(JazzTokenCallback, *mut c_void)>,
+    store: Option<(JazzStoreCallback, *mut c_void)>,
+    err: *mut *mut c_char,
+) -> *mut JazzHandle {
     guarded(err, ptr::null_mut(), |contract| {
         // SAFETY: per the function's contract.
         let config = unsafe { text(config_json, "config_json") }?;
-        if let Some(version) = serde_json::from_str::<Json>(config)
-            .ok()
-            .and_then(|c| c.get("contract").and_then(Json::as_u64))
-        {
-            contract.set(version);
+        contract.set(crate::core::open_contract(config));
+        let store = store
+            .map(|(cb, ctx)| {
+                let cb = cb.ok_or_else(|| refused("the store callback is NULL"))?;
+                let gate = std::sync::Arc::new(CallbackGate::new((cb, CallbackContext(ctx))));
+                let calling = gate.clone();
+                let config = jazz_app_support::EncryptionConfig::store_calls(move |request| {
+                    let request = Zeroizing::new(request);
+                    call_host(&calling, &request, true)
+                        .map(|(ok, answer)| (ok, answer.unwrap_or_default()))
+                        .unwrap_or_else(|| (false, "the app is closed".to_owned()))
+                });
+                Ok::<_, FfiError>((config, gate))
+            })
+            .transpose()?;
+        let tokens = tokens
+            .map(|(cb, ctx)| {
+                let cb = cb.ok_or_else(|| refused("the token callback is NULL"))?;
+                let (host, gate) = host_tokens(cb, ctx);
+                let host: std::sync::Arc<dyn jazz_app_support::TokenProvider> =
+                    std::sync::Arc::new(host);
+                Ok::<_, FfiError>((host, gate))
+            })
+            .transpose()?;
+        let core = Core::open_with(
+            config,
+            tokens.as_ref().map(|(host, _)| host.clone()),
+            store.as_ref().map(|(calls, _)| calls.clone()),
+        )?;
+        if let Some((_, gate)) = tokens {
+            core.on_close(gate);
         }
-        let cb = token_cb.ok_or_else(|| refused("the token callback is NULL"))?;
-        let (host, gate) = host_tokens(cb, ctx);
-        let core = Core::open_with_tokens(config, Some(std::sync::Arc::new(host)))?;
-        // Closing waits for fetches in progress (but its own, when closed
-        // from inside the callback); no fetch calls the host after.
-        core.on_close(Box::new(move || gate.close()));
+        if let Some((_, gate)) = store {
+            core.on_close(gate);
+        }
         Ok(Box::into_raw(Box::new(JazzHandle(core))))
     })
-}
-
-/// A C host's token callback as a token provider, behind a gate its
-/// handle's (or session's) close shuts: the callback and its ctx while open;
-/// close waits for a fetch in progress and clears it, so no fetch calls the
-/// host after close returns (a late one fails, without signing anyone out).
-fn host_tokens(
-    cb: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_char) -> i32,
-    ctx: *mut c_void,
-) -> (crate::core::HostTokens, std::sync::Arc<TokenGate>) {
-    let gate: std::sync::Arc<TokenGate> =
-        std::sync::Arc::new(crate::gate::Gate::new((cb, TokenRef(ctx))));
-    let calling = gate.clone();
-    let host = crate::core::HostTokens(std::sync::Arc::new(move |reason: &str| {
-        calling
-            .call(|&(cb, ctx)| {
-                let reason = CString::new(reason).unwrap_or_default();
-                let mut token: *mut c_char = ptr::null_mut();
-                // SAFETY: per `jazz_open_user`'s contract, while the
-                // handle (this gate) is open.
-                let failed = unsafe { cb(ctx.0, reason.as_ptr(), &mut token) };
-                let text = if token.is_null() {
-                    None
-                } else {
-                    // SAFETY: the callback sets a NUL-terminated
-                    // `malloc`ed string.
-                    let text = unsafe { CStr::from_ptr(token) }
-                        .to_string_lossy()
-                        .into_owned();
-                    unsafe { free(token.cast()) };
-                    Some(text)
-                };
-                if failed != 0 {
-                    return Err(text.unwrap_or_else(|| "the token callback failed".into()));
-                }
-                Ok(text)
-            })
-            .unwrap_or_else(|| Err("the app is closed".into()))
-    }));
-    (host, gate)
 }
 
 /// A watch of session or sync states (opaque to C).
@@ -824,6 +1004,7 @@ pub unsafe extern "C" fn jazz_watch(
         // SAFETY: per the function's contract.
         let (core, what) = unsafe { (handle(handle_ptr)?, text(what, "what")?) };
         contract.set(core.contract);
+        core.ensure_open()?;
         let cb = cb.ok_or_else(|| refused("the callback is NULL"))?;
         let ctx = Context(ctx);
         let kind = CString::new(what).unwrap_or_default();

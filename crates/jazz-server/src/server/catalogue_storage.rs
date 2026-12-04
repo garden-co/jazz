@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use crate::kv::CommittedReader;
 use jazz::catalogue::CatalogueRows;
-use jazz::host::HostReader;
 
 pub(crate) type CatalogueStorageResult<T> = Result<T, CatalogueStorageError>;
 
@@ -23,13 +23,13 @@ impl std::error::Error for CatalogueStorageError {}
 /// own; writes run on the store's thread, on the connection the runtime's
 /// rows use too, and wait for it.
 pub(crate) struct CatalogueStorage {
-    reader: Arc<HostReader>,
+    reader: Arc<dyn CommittedReader>,
     #[cfg_attr(not(any(test, feature = "embedded-server")), allow(dead_code))]
     store: crate::runtime::HostSender,
 }
 
 impl CatalogueStorage {
-    pub(crate) fn new(reader: Arc<HostReader>, store: crate::runtime::HostSender) -> Self {
+    pub(crate) fn new(reader: Arc<dyn CommittedReader>, store: crate::runtime::HostSender) -> Self {
         Self { reader, store }
     }
 
@@ -47,8 +47,7 @@ impl CatalogueStorage {
         self.store
             .send(Box::new(move |tables| {
                 let _ = reply.send(
-                    tables
-                        .catalogue_put(&put)
+                    jazz::db::block_on(tables.catalogue_put(&put))
                         .map_err(|error| error.to_string()),
                 );
             }))

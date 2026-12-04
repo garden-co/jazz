@@ -30,20 +30,52 @@ teardown() {
   [ -n "$url" ] && [ "$url" = "${T4_BASE_URL:-}" ] && { echo "FAIL teardown: refusing to delete the production URL"; FAIL=1; url=; }
   case "$url" in https://jazz-eval-*.vercel.app) ;; "") ;; *) echo "FAIL teardown: refusing to delete deployment '$url'"; FAIL=1; url=;; esac
   if [ -n "$url" ]; then
-    t4_vercel rm --yes "$url" >> "$T4_WORK/teardown.log" 2>&1 && echo "PASS teardown: deployment $url removed" || { echo "FAIL teardown: deployment $url not removed (see teardown.log)"; FAIL=1; }
+    # `vercel rm` returns before the deployment stops serving ("0 of 1 done"), and while it serves, a request (or a
+    # warm instance) resumes the core. Wait until Vercel answers DEPLOYMENT_NOT_FOUND before stopping the core. Edge
+    # propagation took over 3 min in RC 45304195651 (gone within 7), so wait up to 10 min, logging every answer.
+    if t4_vercel rm --yes "$url" >> "$T4_WORK/teardown.log" 2>&1; then
+      answers=; start=$(date +%s); gone_at=
+      for i in $(seq 120); do
+        code=$(t4_curl -s -o /dev/null -D "$T4_WORK/deployment-headers" -w '%{http_code}' "$url/" || echo curl-error)
+        grep -qi '^x-vercel-error: DEPLOYMENT_NOT_FOUND' "$T4_WORK/deployment-headers" 2>/dev/null && [ "$code" = 404 ] && { gone_at=$(( $(date +%s) - start )); break; }
+        case " $answers " in *" $code "*) ;; *) answers="$answers $code"; echo "deployment $url answered $code at +$(( $(date +%s) - start ))s" >> "$T4_WORK/teardown.log";; esac
+        sleep 5
+      done
+      if [ -n "$gone_at" ]; then echo "PASS teardown: deployment $url removed (not found after ${gone_at}s${answers:+; answered$answers before})"
+      else echo "FAIL teardown: deployment $url still answers 10 min after removal (answered:$answers)"; FAIL=1; fi
+    else echo "FAIL teardown: deployment $url not removed (see teardown.log)"; FAIL=1; fi
   fi
   if [ -n "$core" ]; then
-    # --all: plain `sandbox ls` hides stopped sandboxes, which still have to go.
-    if t4_vercel sandbox ls --all --project "$VERCEL_PROJECT_ID" 2>/dev/null | grep -q "^$core "; then
-      t4_vercel sandbox rm --project "$VERCEL_PROJECT_ID" "$core" >> "$T4_WORK/teardown.log" 2>&1 && echo "PASS teardown: sandbox $core removed" || { echo "FAIL teardown: sandbox $core not removed (see teardown.log)"; FAIL=1; }
-    fi
-    # A Drive can't be deleted while a Sandbox holds it: wait (up to 3 min) until it shows no attached sandbox.
-    for i in $(seq 36); do
-      row=$(t4_vercel sandbox drives ls --project "$VERCEL_PROJECT_ID" --name-prefix "$core-data" 2>/dev/null | grep "^$core-data ")
-      [ -z "$row" ] || [ "$(echo "$row" | awk '{print $(NF-1)}')" = - ] && break; sleep 5
+    # `sandbox rm` returns before a running session ends: the session runs on, holds the Drive and snapshots itself
+    # when it stops (RC 45103746609). So stop the session first, then remove, then wait until the Sandbox is really
+    # gone and the Drive detached. Every wait is bounded (3 min) and a leftover still FAILs.
+    gone() { ! t4_vercel sandbox ls --all --project "$VERCEL_PROJECT_ID" 2>/dev/null | grep -q "^$core "; }
+    drive() { t4_vercel sandbox drives ls --project "$VERCEL_PROJECT_ID" --name-prefix "$core-data" 2>/dev/null | grep "^$core-data "; }
+    # Something can resume the core for minutes after its removal: in RC 45695884802 each round found a new, seconds-old
+    # session after the preview already answered DEPLOYMENT_NOT_FOUND (likely the removed deployment's warm function
+    # instances reconnecting). So keep stopping and removing until it has stayed gone for 60 s, for up to 10 min, and
+    # log every resume.
+    until_t=$(( $(date +%s) + 600 )); resumes=0
+    while :; do
+      if gone; then
+        stable=1; for i in $(seq 12); do sleep 5; gone || { stable=; break; }; done
+        [ -n "$stable" ] && break
+      fi
+      [ "$(date +%s)" -ge $until_t ] && break
+      resumes=$((resumes + 1)); echo "core $core listed (round $resumes): stop and remove" >> "$T4_WORK/teardown.log"
+      t4_vercel sandbox stop --project "$VERCEL_PROJECT_ID" "$core" >> "$T4_WORK/teardown.log" 2>&1 || true
+      t4_vercel sandbox rm --project "$VERCEL_PROJECT_ID" "$core" >> "$T4_WORK/teardown.log" 2>&1 || true
+      for i in $(seq 24); do gone && break; sleep 5; done
     done
-    if [ -z "$row" ]; then echo "PASS teardown: no drive $core-data left"
-    else t4_vercel sandbox drives rm --project "$VERCEL_PROJECT_ID" "$core-data" >> "$T4_WORK/teardown.log" 2>&1 && echo "PASS teardown: drive $core-data removed" || { echo "FAIL teardown: drive $core-data not removed (see teardown.log)"; FAIL=1; }; fi
+    gone && echo "PASS teardown: sandbox $core removed, and still gone 60 s later ($resumes round(s) of stop and remove)" || { echo "FAIL teardown: sandbox $core still coming back 10 min after removal ($resumes rounds; see teardown.log)"; FAIL=1; }
+    # A Drive can't be deleted while a session holds it: wait until it shows neither an attached sandbox nor session.
+    row=$(drive)
+    for i in $(seq 36); do [ -z "$row" ] || [ "$(echo "$row" | awk '{print $(NF-1) $NF}')" = -- ] && break; sleep 5; row=$(drive); done
+    if [ -n "$row" ]; then
+      t4_vercel sandbox drives rm --project "$VERCEL_PROJECT_ID" "$core-data" >> "$T4_WORK/teardown.log" 2>&1 || true
+      for i in $(seq 12); do row=$(drive); [ -z "$row" ] && break; sleep 5; done
+    fi
+    [ -z "$(drive)" ] && echo "PASS teardown: drive $core-data removed" || { echo "FAIL teardown: drive $core-data still there (see teardown.log)"; FAIL=1; }
   fi
   step "teardown end"; [ "$FAIL" = 0 ] || exit 1
 }

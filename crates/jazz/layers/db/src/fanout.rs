@@ -34,8 +34,12 @@
 //! an update or delete stamp, a recursive `INHERITS` chain) watches every
 //! table it reads whole, as do branch views.
 
+use super::e2ee_read::MissingReadKeys;
 use super::*;
+#[cfg(feature = "e2ee-client")]
+use crate::e2ee::{SpaceAddress, UnreadableCode};
 use crate::schema::history::{history_source_table, is_history_table};
+use crate::storage::SqlConnection;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -180,19 +184,23 @@ impl EventQueue {
         self.stale.is_some_and(|stale| stale.ahead == 0)
     }
 
-    /// The next event. A due coalesced reset reads as a reset of `rows`:
-    /// `None` when the group cannot be read now, and the reset then waits
-    /// for the next read instead of being lost.
-    pub(super) fn pop_front(&mut self, rows: Option<&[CurrentRow]>) -> Option<SubscriptionEvent> {
+    /// The next event. A due coalesced reset reads as a reset of `rows`,
+    /// which leave out `unreadable`: `None` when the group cannot be read
+    /// now, and the reset then waits for the next read instead of being
+    /// lost.
+    pub(super) fn pop_front(
+        &mut self,
+        result: Option<(&[CurrentRow], &Arc<[UnreadableRow]>)>,
+    ) -> Option<SubscriptionEvent> {
         if let Some(stale) = &mut self.stale {
             if stale.ahead > 0 {
                 stale.ahead -= 1;
                 return self.events.pop_front();
             }
-            let rows = rows?;
+            let (rows, unreadable) = result?;
             let Stale { settled, tier, .. } = *stale;
             self.stale = None;
-            let mut event = opening(rows);
+            let mut event = opening(rows, unreadable);
             if let SubscriptionEvent::Delta {
                 settled: s,
                 tier: t,
@@ -403,6 +411,64 @@ pub fn fail_rechecks_for_test(n: u32) {
     FAIL_RECHECKS.with(|cell| cell.set(n));
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_CREATOR_LOOKUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every lookup of a changed row's creator account on this thread
+/// fail, as a failed read of the author table would. For tests of the
+/// wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_creator_lookups_for_test(on: bool) {
+    FAIL_CREATOR_LOOKUPS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_ROW_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make every read of a changed row's stored images on this thread fail,
+/// as a failed read of the table would. For tests of the wake that follows.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_row_images_for_test(on: bool) {
+    FAIL_ROW_IMAGES.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_SESSION_FANOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make the next fan-out to session slot `slot` on this thread fail, as a
+/// storage failure while fanning out to it would. For tests that one
+/// session's failure ends that session alone, never the tick.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_session_fanout_for_test(slot: usize) {
+    FAIL_SESSION_FANOUT.with(|cell| cell.set(Some(slot)));
+}
+
+/// Whether the fan-out to `slot` is to fail now (see
+/// [`fail_session_fanout_for_test`]); once.
+pub(super) fn session_fanout_fails(slot: usize) -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        FAIL_SESSION_FANOUT.with(|cell| {
+            let fails = cell.get() == Some(slot);
+            if fails {
+                cell.set(None);
+            }
+            fails
+        })
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = slot;
+        false
+    }
+}
+
 fn policy_pins_enabled() -> bool {
     #[cfg(any(test, feature = "testing"))]
     {
@@ -451,6 +517,10 @@ struct GroupKey {
     /// The position the result reads as of: results of different upstream
     /// reads settle apart.
     position: String,
+    /// A rewritten query's residual (its filter and window on opened rows,
+    /// outside the SQL), as a digest: queries that differ only in it share
+    /// SQL but not rows.
+    residual: Option<[u8; 32]>,
 }
 
 /// Whose queue a member's events go to.
@@ -496,6 +566,13 @@ pub(super) struct Group {
     identity: Option<AuthorSubject>,
     read: ReadSpec,
     pub(super) rows: Vec<CurrentRow>,
+    /// The rows the result leaves out because the client's encryption
+    /// hooks could not open them, as of `rows` (protocol §4.3). Replaced
+    /// only when it changes, so a pointer comparison tells a change.
+    pub(super) unreadable: Arc<[UnreadableRow]>,
+    missing_read_keys: MissingReadKeys,
+    /// The list the members were last told ([`Group::push`]).
+    told_unreadable: Arc<[UnreadableRow]>,
     members: Vec<Member>,
     watches: Vec<Watch>,
     /// Per table watched as [`Watch::Evidence`], how its read policies
@@ -532,7 +609,7 @@ pub(super) struct Group {
     /// The stored tables the query reads: a cut is taken only while the
     /// store holds others' versions of them past the result's position.
     tables: BTreeSet<String>,
-    /// The cut the last run read through (see [`Inner::visible_read`]):
+    /// The cut the last run read through (see [`Store::visible_read`]):
     /// its position and the own commits past it, or `None` for the
     /// current state.
     applied: Option<(sync::Pos, usize)>,
@@ -544,7 +621,7 @@ pub(super) struct Group {
     /// (kept alive, so their address names them).
     by_root: Shares,
     /// `held` was counted in one pass over the rows and `by_root` is
-    /// empty: the shares are built (see [`Inner::share_held`]) only when a
+    /// empty: the shares are built (see [`Store::share_held`]) only when a
     /// re-check or a re-nest is about to change some rows, so a group that
     /// only re-runs pays one pass per run.
     shares_stale: bool,
@@ -567,17 +644,17 @@ pub(super) struct Group {
     /// whatever their images say.
     root_held: Option<HashSet<RowUuid>>,
     /// Its relation statements, kept across runs
-    /// ([`Inner::nest_relations_kept`]).
+    /// ([`Store::nest_relations_kept`]).
     plans: crate::db::RelationPlans,
     /// Its re-check's root statement, kept per number of ids
-    /// ([`Inner::root_plan`]).
+    /// ([`Store::root_plan`]).
     root_plans: RootPlans,
 }
 
 /// A re-check's root statement (the query narrowed to the changed ids),
 /// kept per number of ids. Kept only where the ids bind as one blob
 /// parameter each and nothing else of the statement depends on them
-/// ([`Inner::build_root_plan`]); `None` marks a count that does not, which
+/// ([`Store::build_root_plan`]); `None` marks a count that does not, which
 /// compiles as before. At most [`ROOT_PLANS_MAX`] counts are kept: past
 /// that the map starts over, so a result re-checking many distinct
 /// numbers of ids compiles as it would without it.
@@ -608,6 +685,179 @@ fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
 }
 
 type SortKey = Vec<(Sql, bool)>;
+
+/// Rows the store's live results hold, kept up to date as they change, for
+/// gauges and the memory warning: [`crate::db::Db::held_rows`].
+///
+/// Results are shared, so a row many subscriptions hold counts once. A
+/// result's rows count from when its edit ends ([`EditingGroup`]) until the
+/// store forgets it, at its next collection after its last subscription
+/// closed. Keeping it costs a few rows' sizes per edit, never a walk of the
+/// whole result: `bytes` estimates a result's size from at most
+/// [`HELD_BYTES_SAMPLE`] of its rows.
+#[derive(Debug, Default)]
+pub struct HeldRows {
+    rows: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl HeldRows {
+    /// Rows held by live results.
+    pub fn rows(&self) -> u64 {
+        self.rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An estimate of the memory those rows take: their cells' sizes, read
+    /// from a sample of each result's rows.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Move the totals from a result's last count to its new one.
+    fn recount(&self, from: (u64, u64), to: (u64, u64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Each result adds what it last counted and subtracts only that, so
+        // the totals never go below zero.
+        self.rows.fetch_add(to.0.wrapping_sub(from.0), Relaxed);
+        self.bytes.fetch_add(to.1.wrapping_sub(from.1), Relaxed);
+    }
+}
+
+/// Rows of a result whose sizes estimate its bytes.
+pub(super) const HELD_BYTES_SAMPLE: usize = 8;
+
+/// A result's held rows and their estimated bytes, from up to
+/// [`HELD_BYTES_SAMPLE`] rows spread over it.
+fn held_count(rows: &[CurrentRow]) -> (u64, u64) {
+    let len = rows.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let picks = len.min(HELD_BYTES_SAMPLE);
+    let sampled: u64 = (0..picks)
+        .map(|i| row_bytes(&rows[i * (len - 1) / picks.saturating_sub(1).max(1)]))
+        .sum();
+    (len as u64, sampled / picks as u64 * len as u64)
+}
+
+/// About the memory one held row takes: the row itself, its cells and what
+/// they own. Shared parts (types, the table name) count in full, so this
+/// errs high.
+fn row_bytes(row: &CurrentRow) -> u64 {
+    let cells: usize = row
+        .cells
+        .iter()
+        .map(|(name, value)| {
+            std::mem::size_of::<(String, Option<Value>)>()
+                + name.len()
+                + value.as_ref().map_or(0, value_heap_bytes)
+        })
+        .sum();
+    let joined = row.joined.len() * std::mem::size_of::<crate::values::JoinedRow>();
+    (std::mem::size_of::<CurrentRow>()
+        + cells
+        + joined
+        + row.writer.as_ref().map_or(0, |w| w.len())
+        + row.types.len() * std::mem::size_of::<ValueType>()) as u64
+}
+
+/// The heap bytes a value owns beyond its own size.
+fn value_heap_bytes(value: &Value) -> usize {
+    let values = |values: &[Value]| {
+        std::mem::size_of_val(values) + values.iter().map(value_heap_bytes).sum::<usize>()
+    };
+    match value {
+        Value::String(s) => s.len(),
+        Value::Bytes(b) => b.len(),
+        Value::Large(large) => std::mem::size_of_val(large.as_ref()),
+        Value::Tuple(items) | Value::Array(items) => values(items),
+        Value::Nullable(Some(inner)) => std::mem::size_of::<Value>() + value_heap_bytes(inner),
+        Value::Record(record) => record.raw().len(),
+        Value::Enum(e) => e.record().raw().len(),
+        _ => 0,
+    }
+}
+
+/// The running refresh owns the group across SQL awaits. A stream polling its
+/// opening sees the published group again when that refresh finishes.
+pub(super) struct GroupSlot {
+    group: RefCell<Option<Box<Group>>>,
+    /// The rows and bytes this result last added to `held`.
+    counted: std::cell::Cell<(u64, u64)>,
+    held: Arc<HeldRows>,
+}
+
+impl GroupSlot {
+    fn new(group: Group, held: Arc<HeldRows>) -> Self {
+        let slot = Self {
+            group: RefCell::new(Some(Box::new(group))),
+            counted: std::cell::Cell::new((0, 0)),
+            held,
+        };
+        slot.recount();
+        slot
+    }
+
+    /// Bring `held` up to this result's rows.
+    fn recount(&self) {
+        let Ok(group) = self.group.try_borrow() else {
+            return;
+        };
+        let Some(group) = group.as_deref() else {
+            return;
+        };
+        let now = held_count(&group.rows);
+        self.held.recount(self.counted.replace(now), now);
+    }
+
+    pub(super) fn published(&self) -> Option<std::cell::Ref<'_, Group>> {
+        std::cell::Ref::filter_map(self.group.try_borrow().ok()?, |group| group.as_deref()).ok()
+    }
+
+    pub(super) fn borrow(&self) -> std::cell::Ref<'_, Group> {
+        self.published().expect("the store owns group execution")
+    }
+
+    fn edit(&self) -> EditingGroup<'_> {
+        let group = self.group.take().expect("the store owns group execution");
+        EditingGroup {
+            slot: self,
+            group: Some(group),
+        }
+    }
+}
+
+struct EditingGroup<'a> {
+    slot: &'a GroupSlot,
+    group: Option<Box<Group>>,
+}
+
+impl std::ops::Deref for EditingGroup<'_> {
+    type Target = Group;
+    fn deref(&self) -> &Group {
+        self.group.as_deref().expect("group is returned on drop")
+    }
+}
+impl std::ops::DerefMut for EditingGroup<'_> {
+    fn deref_mut(&mut self) -> &mut Group {
+        self.group
+            .as_deref_mut()
+            .expect("group is returned on drop")
+    }
+}
+impl Drop for EditingGroup<'_> {
+    fn drop(&mut self) {
+        self.slot.group.replace(self.group.take());
+        // Every change to a result's rows happens in an edit.
+        self.slot.recount();
+    }
+}
+
+impl Drop for GroupSlot {
+    fn drop(&mut self) {
+        self.held.recount(self.counted.replace((0, 0)), (0, 0));
+    }
+}
 
 impl Group {
     /// Under a branch view over a base: what its head rows mask.
@@ -682,21 +932,28 @@ pub struct FanoutStats {
 #[derive(Default)]
 pub(super) struct Fanout {
     next: u64,
-    groups: HashMap<u64, Rc<RefCell<Group>>>,
+    groups: HashMap<u64, Rc<GroupSlot>>,
     by_key: HashMap<GroupKey, u64>,
     tables: HashMap<String, BTreeSet<u64>>,
     keys: HashMap<(String, String, String), BTreeSet<u64>>,
     key_columns: HashMap<String, BTreeSet<String>>,
     related: HashMap<String, BTreeSet<u64>>,
     evidence: HashMap<String, BTreeSet<u64>>,
-    stats: FanoutStats,
+    pub(super) stats: Rc<RefCell<FanoutStats>>,
     /// Bumped by every dropped stream, so `collect` scans only when needed.
     pub(super) dropped: Rc<std::cell::Cell<usize>>,
     /// Bumped by every coalesced backlog ([`EventQueue`]).
-    coalesced: Rc<std::cell::Cell<u64>>,
+    pub(super) coalesced: Rc<std::cell::Cell<u64>>,
     /// A local reader's backlog limit when its read sets none.
-    pub(super) backlog_limit: Option<NonZeroUsize>,
+    pub(super) backlog_limit: Rc<std::cell::Cell<Option<NonZeroUsize>>>,
+    /// Rows the live results hold, readable from any thread.
+    pub(super) held: Arc<HeldRows>,
 }
+
+/// The stored column a creator-account key watches. Its value is the
+/// creator's account, not the stored code: a reader may have no code when
+/// it subscribes, and an account has one code per login identity.
+const CREATOR_KEY: &str = "$createdBy";
 
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
@@ -813,6 +1070,11 @@ impl Fanout {
     fn drop_group(&mut self, gid: u64) {
         if let Some(group) = self.groups.remove(&gid) {
             let group = group.borrow();
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.kept_plans -= group.plans.hits;
+                stats.kept_root_plans -= group.root_plans.hits;
+            }
             // A refreshed group may have converged on a key another group
             // already owns: that owner's entry stays.
             if self.by_key.get(&group.key) == Some(&gid) {
@@ -868,20 +1130,6 @@ impl Fanout {
             .collect()
     }
 
-    pub(super) fn stats(&self) -> FanoutStats {
-        let (kept_plans, kept_root_plans) =
-            self.groups.values().fold((0, 0), |(plans, roots), group| {
-                let group = group.borrow();
-                (plans + group.plans.hits, roots + group.root_plans.hits)
-            });
-        FanoutStats {
-            coalesced: self.coalesced.get(),
-            kept_plans,
-            kept_root_plans,
-            ..self.stats.clone()
-        }
-    }
-
     /// Tell members whose remote answered, or settled them at a higher
     /// tier, without changing their rows.
     pub(super) fn flush_settled(&mut self) {
@@ -916,7 +1164,7 @@ impl Fanout {
     }
 }
 
-impl Inner {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The key subscriptions share a group by (see [`GroupKey`]).
     fn group_key(
         &self,
@@ -930,7 +1178,7 @@ impl Inner {
         let effective = identity.unwrap_or(self.identity.author);
         GroupKey {
             dormant,
-            renames: renames(prepared.schema.as_ref().unwrap_or(&self.owner)),
+            renames: renames(prepared.schema.as_ref().unwrap_or(&self.owner())),
             sql: compiled.sql.clone(),
             params: format!("{:?}", compiled.params),
             identity: (session_used || !prepared.query.array_subqueries.is_empty())
@@ -939,28 +1187,32 @@ impl Inner {
             partial: format!("{:?}", compiled.partial),
             splices: read.splices.clone(),
             position: format!("{:?}", read.position),
+            residual: prepared
+                .planned
+                .as_ref()
+                .map(|planned| planned.residual_key),
         }
     }
 
     /// Open a subscription: join the group with identical SQL, or start one.
-    pub(super) fn subscribe_member(
-        &mut self,
+    pub(super) async fn subscribe_member(
+        &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
         read: ReadSpec,
         settled: sync::SettledBy,
         backlog: Backlog,
         dormant: bool,
-    ) -> Result<(Queue, Weak<RefCell<Group>>), Error> {
+    ) -> Result<(Queue, Weak<GroupSlot>), Error> {
         let limit = match backlog {
             Backlog::Replica => None,
             Backlog::Reader(limit) => Some(
                 limit
-                    .or(self.fan.backlog_limit)
+                    .or(self.fan.borrow().backlog_limit.get())
                     .unwrap_or(DEFAULT_SUBSCRIPTION_BACKLOG_LIMIT),
             ),
         };
-        let coalesced = self.fan.coalesced.clone();
+        let coalesced = self.fan.borrow().coalesced.clone();
         let new_queue = |first: Option<SubscriptionEvent>| -> Queue {
             Rc::new(RefCell::new(EventQueue::new(
                 limit,
@@ -968,8 +1220,10 @@ impl Inner {
                 first,
             )))
         };
-        self.check_splices(&prepared.query, &read.splices)?;
-        let (compiled, session_used) = self.compile_tracked(prepared, identity, &read)?;
+        self.check_splices(prepared, &read.splices)?;
+        let namespace = self.read_namespace(prepared).await?;
+        let (compiled, session_used) =
+            self.compile_tracked(prepared, identity, &read, namespace)?;
         let key = self.group_key(prepared, identity, &read, &compiled, session_used, dormant);
         let now = settled.get();
         // `opened`: the member's queue starts with an opening.
@@ -986,8 +1240,8 @@ impl Inner {
             }),
         };
         let tier = settled.tier();
-        let open = |rows: &[CurrentRow]| {
-            let mut event = opening(rows);
+        let open = |rows: &[CurrentRow], unreadable: &Arc<[UnreadableRow]>| {
+            let mut event = opening(rows, unreadable);
             if let SubscriptionEvent::Delta {
                 settled, tier: t, ..
             } = &mut event
@@ -997,31 +1251,33 @@ impl Inner {
             }
             event
         };
-        if let Some(handle) = self
-            .fan
-            .by_key
-            .get(&key)
-            .and_then(|gid| self.fan.groups.get(gid))
-            .cloned()
-        {
-            let mut group = handle.borrow_mut();
+        let existing = {
+            let fan = self.fan.borrow();
+            fan.by_key
+                .get(&key)
+                .and_then(|gid| fan.groups.get(gid))
+                .cloned()
+        };
+        if let Some(handle) = existing {
+            let mut group = handle.edit();
             // While the group awaits chunks its rows may be stale: the
             // joiner opens with the group's next successful run instead.
             let opened = group.opened && !group.awaiting;
-            let queue = new_queue(opened.then(|| open(&group.rows)));
+            let queue = new_queue(opened.then(|| open(&group.rows, &group.unreadable)));
             group.members.push(member(&queue, opened));
-            self.fan.stats.shared_joins += 1;
+            self.fan.borrow().stats.borrow_mut().shared_joins += 1;
             return Ok((queue, Rc::downgrade(&handle)));
         }
-        let (gid, handle) = self.register_read_watches(prepared, identity, read, &compiled, key)?;
-        let mut group = handle.borrow_mut();
-        if !dormant && let Err(error) = self.open_registered_read(&mut group, &compiled) {
+        let (gid, handle) =
+            self.register_read_watches(prepared, identity, read, &compiled, key, namespace)?;
+        let mut group = handle.edit();
+        if !dormant && let Err(error) = self.open_registered_read(&mut group, &compiled).await {
             drop(group);
-            self.fan.drop_group(gid);
+            self.fan.borrow_mut().drop_group(gid);
             return Err(error);
         }
         let opened = group.opened;
-        let queue = new_queue(opened.then(|| open(&group.rows)));
+        let queue = new_queue(opened.then(|| open(&group.rows, &group.unreadable)));
         group.members.push(member(&queue, opened));
         Ok((queue, Rc::downgrade(&handle)))
     }
@@ -1029,20 +1285,21 @@ impl Inner {
     /// Register a new group's watches without executing its query or sending an opening.
     /// The caller has already checked for a shared group with this key.
     fn register_read_watches(
-        &mut self,
+        &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
         read: ReadSpec,
         compiled: &Compiled,
         key: GroupKey,
-    ) -> Result<(u64, Rc<RefCell<Group>>), Error> {
+        namespace: Option<[u8; 16]>,
+    ) -> Result<(u64, Rc<GroupSlot>), Error> {
         let tables = self.with_relation_tables(prepared, &compiled.tables)?;
         let (watches, correlations, evidence) =
             self.watch_plan(prepared, identity, &read, compiled)?;
         let root = prepared
             .schema
             .as_ref()
-            .unwrap_or(&self.owner)
+            .unwrap_or(&self.owner())
             .stored_table(
                 history_source_table(&prepared.query.table).unwrap_or(&prepared.query.table),
             )?
@@ -1051,62 +1308,74 @@ impl Inner {
         // refresh (`Group::rechecks`), as `refresh_where` rebuilds them.
         let recheck = recheckable(&prepared.query, &root, &read, compiled);
         let branches = view_branches(
-            prepared.schema.as_ref().unwrap_or(&self.owner),
+            prepared.schema.as_ref().unwrap_or(&self.owner()),
             &read,
             &watches,
         );
         let masks = view_masks(
-            prepared.schema.as_ref().unwrap_or(&self.owner),
+            prepared.schema.as_ref().unwrap_or(&self.owner()),
             prepared,
             &read,
             watches.iter().map(Watch::table),
         );
         let projected = order_projected(&prepared.query, compiled);
-        let includes = self.output_only_includes(prepared, identity, &read, compiled)?;
-        let gid = self.fan.next;
-        self.fan.next += 1;
-        self.fan.index(gid, &watches);
-        self.fan.by_key.insert(key.clone(), gid);
-        let handle = Rc::new(RefCell::new(Group {
-            key,
-            prepared: prepared.clone(),
-            root,
-            identity,
-            read,
-            rows: Vec::new(),
-            members: Vec::new(),
-            watches,
-            evidence,
-            recheck,
-            projected,
-            keys: Vec::new(),
-            includes,
-            awaiting: false,
-            opened: false,
-            branches,
-            masks,
-            tables,
-            applied: None,
-            correlations,
-            held: Vec::new(),
-            by_root: HashMap::new(),
-            shares_stale: true,
-            deferred: None,
-            #[cfg(any(test, feature = "testing"))]
-            oracle_before: None,
-            #[cfg(any(test, feature = "testing"))]
-            oracle_pushed: Vec::new(),
-            #[cfg(any(test, feature = "testing"))]
-            renest_follows: false,
-            root_held: None,
-            plans: crate::db::RelationPlans::default(),
-            root_plans: RootPlans::default(),
-        }));
-        self.fan.groups.insert(gid, handle.clone());
+        let includes = self.output_only_includes(prepared, identity, &read, compiled, namespace)?;
+        let gid = self.fan.borrow().next;
+        self.fan.borrow_mut().next += 1;
+        self.fan.borrow_mut().index(gid, &watches);
+        self.fan.borrow_mut().by_key.insert(key.clone(), gid);
+        let unreadable = Arc::default();
+        let held = self.fan.borrow().held.clone();
+        let handle = Rc::new(GroupSlot::new(
+            Group {
+                key,
+                prepared: prepared.clone(),
+                root,
+                identity,
+                read,
+                rows: Vec::new(),
+                members: Vec::new(),
+                told_unreadable: Arc::clone(&unreadable),
+                unreadable,
+                missing_read_keys: MissingReadKeys::new(),
+                watches,
+                evidence,
+                recheck,
+                projected,
+                keys: Vec::new(),
+                includes,
+                awaiting: false,
+                opened: false,
+                branches,
+                masks,
+                tables,
+                applied: None,
+                correlations,
+                held: Vec::new(),
+                by_root: HashMap::new(),
+                shares_stale: true,
+                deferred: None,
+                #[cfg(any(test, feature = "testing"))]
+                oracle_before: None,
+                #[cfg(any(test, feature = "testing"))]
+                oracle_pushed: Vec::new(),
+                #[cfg(any(test, feature = "testing"))]
+                renest_follows: false,
+                root_held: None,
+                plans: crate::db::RelationPlans::default(),
+                root_plans: RootPlans::default(),
+            },
+            held,
+        ));
+        self.fan.borrow_mut().groups.insert(gid, handle.clone());
         Ok((gid, handle))
     }
 
-    fn open_registered_read(&self, group: &mut Group, compiled: &Compiled) -> Result<(), Error> {
+    async fn open_registered_read(
+        &self,
+        group: &mut Group,
+        compiled: &Compiled,
+    ) -> Result<(), Error> {
         let prepared = &group.prepared;
         let identity = group.identity;
         // A replica missing chunks the result needs opens it once they
@@ -1114,23 +1383,48 @@ impl Inner {
         let visible = self.visible_read(&group.read, &group.tables);
         let applied = cut_of(&visible);
         let run = match &visible {
-            Cow::Borrowed(_) => self.execute(compiled, &prepared.query.table),
-            Cow::Owned(visible) => self
-                .compile(prepared, identity, visible)
-                .and_then(|compiled| self.execute(&compiled, &prepared.query.table)),
+            Cow::Borrowed(_) => self.execute(compiled, &prepared.query.table).await,
+            Cow::Owned(visible) => {
+                (async {
+                    let compiled = self.compile(
+                        prepared,
+                        identity,
+                        visible,
+                        self.read_namespace(prepared).await?,
+                    )?;
+                    self.execute(&compiled, &prepared.query.table).await
+                })
+                .await
+            }
         };
-        let (rows, awaiting) =
-            match run.and_then(|rows| self.nest_relations(prepared, identity, &visible, rows)) {
-                Ok(rows) => (rows, false),
-                Err(error) if crate::large::is_missing(&error) => (Vec::new(), true),
-                Err(error) => return Err(error),
-            };
+        let mut unreadable = Vec::new();
+        let (rows, awaiting) = match (async {
+            let mut rows = run?;
+            unreadable = Box::pin(self.open_read(
+                prepared,
+                &visible,
+                false,
+                &mut rows,
+                Some(&mut group.missing_read_keys),
+            ))
+            .await?;
+            self.nest_relations(prepared, identity, &visible, rows)
+                .await
+        })
+        .await
+        {
+            Ok(rows) => (rows, false),
+            Err(error) if crate::large::is_missing(&error) => (Vec::new(), true),
+            Err(error) => return Err(error),
+        };
+        group.unreadable = unreadable.into();
+        group.told_unreadable = Arc::clone(&group.unreadable);
         group.rows = rows;
         group.applied = applied;
         group.awaiting = awaiting;
         group.opened = !awaiting;
         Self::hold(group, false);
-        self.read_keys(group);
+        self.read_keys(group).await;
         Ok(())
     }
 
@@ -1143,16 +1437,21 @@ impl Inner {
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
         compiled: &Compiled,
+        namespace: Option<[u8; 16]>,
     ) -> Result<Vec<(String, String)>, Error> {
         let query = &prepared.query;
         if query.includes.iter().all(|include| include.require) {
             return Ok(Vec::new());
         }
-        let schema = prepared.schema.as_ref().unwrap_or(&self.owner);
+        let owner_schema = self.owner();
+        let schema = prepared.source_schema(&owner_schema);
         let root = schema.table(&query.table)?;
         let mut bare = prepared.clone();
         bare.query.includes.retain(|include| include.require);
-        let others = self.compile_tracked(&bare, identity, read)?.0.tables;
+        let others = self
+            .compile_tracked(&bare, identity, read, namespace)?
+            .0
+            .tables;
         let mut out = Vec::new();
         for include in query.includes.iter().filter(|include| !include.require) {
             let column = include.path.split('.').next().unwrap_or_default();
@@ -1178,8 +1477,9 @@ impl Inner {
         &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
+        namespace: Option<[u8; 16]>,
     ) -> Result<BTreeSet<String>, Error> {
-        self.read_dependencies_in(prepared, identity, &ReadSpec::default())
+        self.read_dependencies_in(prepared, identity, &ReadSpec::default(), namespace)
     }
 
     /// [`Self::read_dependencies`] of a read in `read`'s view.
@@ -1188,17 +1488,19 @@ impl Inner {
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
     ) -> Result<BTreeSet<String>, Error> {
-        let (compiled, _) = self.compile_tracked(prepared, identity, read)?;
+        let (compiled, _) = self.compile_tracked(prepared, identity, read, namespace)?;
         let mut tables = compiled.tables.clone();
         for watch in self.watch_plan(prepared, identity, read, &compiled)?.0 {
             tables.insert(watch.table().clone());
         }
         if let Some(author) = identity {
+            let owner_schema = self.owner();
             let policies = prepared
                 .schema
                 .as_ref()
-                .map_or(&*self.owner, |schema| schema.policy_schema());
+                .map_or(&*owner_schema, |schema| schema.policy_schema());
             for table in tables.clone() {
                 // Internal tables (history, branches) carry no policy.
                 if policies.by_stored(&table).is_some() {
@@ -1214,10 +1516,18 @@ impl Inner {
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
     ) -> Result<(Compiled, bool), Error> {
         let (policy, claims) = self.read_sessions(prepared, identity);
         let compiled = self
-            .read_ctx(prepared, policy.as_ref(), &claims, read)
+            .read_ctx(
+                &self.owner(),
+                prepared,
+                policy.as_ref(),
+                &claims,
+                read,
+                namespace,
+            )
             .compile_query(&prepared.query, read.include_deleted)?;
         self.refuse_latest_only_cut(&compiled, read)?;
         let used = claims.used.get() || policy.as_ref().is_some_and(|p| p.used.get());
@@ -1241,7 +1551,8 @@ impl Inner {
         ),
         Error,
     > {
-        let schema = prepared.schema.as_ref().unwrap_or(&self.owner);
+        let owner_schema = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner_schema);
         // Watches name stored tables and columns: changed rows do.
         let stored = |name: &str| schema.stored_table(name).map(str::to_owned);
         // Under a branch view, inherited rows read with the head's branch
@@ -1311,7 +1622,7 @@ impl Inner {
         let mut bare = prepared.clone();
         bare.query.array_subqueries.clear();
         let bare = self
-            .read_ctx(&bare, None, &claims, read)
+            .read_ctx(&self.owner(), &bare, None, &claims, read, None)
             .compile_query(&bare.query, read.include_deleted)?;
         structural.extend(bare.tables.iter().filter(|t| **t != root.stored).cloned());
         let root_reread = bare.sql.matches(&quote(&root.stored)).count() != 1;
@@ -1350,15 +1661,28 @@ impl Inner {
                     root.policy(Operation::Select)
                         .and_then(|p| row_pin(governing, p, &session))
                 })
-                .and_then(|(column, value)| {
+                .and_then(|(column, value, user)| {
                     let governing = policies.by_stored(&root.stored)?;
+                    // The creator's account, or the whole creator record,
+                    // against `session.user` compares by account, and keys
+                    // by the account, which a changed row's stored creator
+                    // code is read as (see `Store::images`): a row's creator
+                    // never changes, so a row by another account is never
+                    // in the result. Against anything else (a claim) the
+                    // record compares by its text: no key.
+                    if column == "$createdBy.account" || column == "$createdBy" {
+                        return user.then(|| (CREATOR_KEY.to_owned(), value));
+                    }
                     // As for a query key: only an application column is in
-                    // a changed row's image (`$createdBy.account` is not).
+                    // a changed row's image.
                     if !governing.columns.iter().any(|c| c.name == column) {
                         return None;
                     }
-                    let value =
-                        stored_canon(governing.column(&column), value, &self.kept_variants)?;
+                    let value = stored_canon(
+                        governing.column(&column),
+                        value,
+                        &self.kept_variants.borrow(),
+                    )?;
                     Some((governing.stored_name(&column).to_owned(), value))
                 });
             root_key(query, &prepared.binding)
@@ -1367,7 +1691,8 @@ impl Inner {
                 // `id`) would never be hit.
                 .filter(|(column, _)| root.columns.iter().any(|c| c.name == *column))
                 .and_then(|(column, value)| {
-                    let value = stored_canon(root.column(&column), value, &self.kept_variants)?;
+                    let value =
+                        stored_canon(root.column(&column), value, &self.kept_variants.borrow())?;
                     Some((root.stored_name(&column).to_owned(), value))
                 })
                 .or(policy_root_key)
@@ -1449,7 +1774,8 @@ impl Inner {
         if session.system {
             return Ok(evidence);
         }
-        let schema = prepared.schema.as_ref().unwrap_or(&self.owner);
+        let owner_schema = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner_schema);
         let policies = schema.policy_schema();
         for reader in readers {
             let Some(protected) = policies.by_stored(reader) else {
@@ -1459,7 +1785,7 @@ impl Inner {
             let mut walk = EvidenceWalk {
                 policies,
                 session: &session,
-                kept: &self.kept_variants,
+                kept: &self.kept_variants.borrow(),
                 out: Evidence::new(),
                 through: Vec::new(),
                 reader: reader.clone(),
@@ -1522,7 +1848,8 @@ impl Inner {
         {
             return Ok((BTreeSet::new(), Vec::new()));
         }
-        let schema = prepared.schema.as_ref().unwrap_or(&self.owner);
+        let owner_schema = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner_schema);
         let root = schema.table(&query.table)?;
         let mut refused = refused.clone();
         let mut levels: Vec<(Correlation, bool)> = Vec::new();
@@ -1581,7 +1908,7 @@ impl Inner {
     /// levels. After a run (`incremental` false) the rows are counted in
     /// one pass and no per-root shares are kept. After a re-check or a
     /// re-nest (`incremental`), whose rows had their shares built first
-    /// ([`Inner::share_held`]), only the shares of the root rows that
+    /// ([`Store::share_held`]), only the shares of the root rows that
     /// came, left or changed move.
     fn hold(group: &mut Group, incremental: bool) {
         if group.correlations.is_empty() {
@@ -1631,7 +1958,7 @@ impl Inner {
     }
 
     /// Wake the groups a commit's changed rows hit, re-run and diff them.
-    pub(super) fn dispatch(&mut self, mut changes: Vec<(String, RowUuid, Vec<u8>)>) {
+    pub(super) async fn dispatch(&self, mut changes: Vec<(String, RowUuid, Vec<u8>)>) {
         changes.sort();
         // Rows written more than once since the last dispatch (a
         // transaction's repeated writes, a replica applying several
@@ -1650,10 +1977,11 @@ impl Inner {
         let mut woken: BTreeMap<u64, Option<BTreeSet<RowUuid>>> = BTreeMap::new();
         // Per woken group: include targets that changed, as (root column, id).
         let mut targets: BTreeMap<u64, BTreeSet<(String, RowUuid)>> = BTreeMap::new();
-        let groups = &self.fan.groups;
+        let groups = &self.fan;
         let mut wake = |gids: &BTreeSet<u64>, table: &str, row: RowUuid, key: &[u8]| {
             for gid in gids {
-                let Some(group) = groups.get(gid) else {
+                let groups = groups.borrow();
+                let Some(group) = groups.groups.get(gid) else {
                     continue;
                 };
                 let group = group.borrow();
@@ -1690,16 +2018,30 @@ impl Inner {
             }
         };
         for (table, row, key) in &changes {
-            if let Some(groups) = self.fan.tables.get(table) {
+            if let Some(groups) = self.fan.borrow().tables.get(table) {
                 wake(groups, table, *row, key);
             }
-            let Some(columns) = self.fan.key_columns.get(table) else {
+            let Some(columns) = self.fan.borrow().key_columns.get(table).cloned() else {
                 continue;
             };
-            for image in self.images(table, *row, key, columns) {
+            for image in self.images(table, *row, key, &columns).await {
                 for (column, value) in image {
-                    if let Some(groups) = self.fan.keys.get(&(table.clone(), column, value)) {
-                        wake(groups, table, *row, key);
+                    let fan = self.fan.borrow();
+                    match value {
+                        Some(value) => {
+                            if let Some(groups) = fan.keys.get(&(table.clone(), column, value)) {
+                                wake(groups, table, *row, key);
+                            }
+                        }
+                        // The creator's account is unknown: every live
+                        // query keyed by a creator of the table wakes.
+                        None => {
+                            for ((t, c, _), groups) in &fan.keys {
+                                if t == table && *c == column {
+                                    wake(groups, table, *row, key);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1707,20 +2049,27 @@ impl Inner {
         let gone = std::mem::take(&mut *self.gone.borrow_mut());
         for image in &gone {
             let row = RowUuid::from_bytes(image.id);
-            if let Some(groups) = self.fan.tables.get(&image.table) {
+            if let Some(groups) = self.fan.borrow().tables.get(&image.table) {
                 wake(groups, &image.table, row, &image.key);
             }
-            let Some(columns) = self.fan.key_columns.get(&image.table) else {
+            let Some(columns) = self.fan.borrow().key_columns.get(&image.table).cloned() else {
                 continue;
             };
             for (column, cell) in &image.cells {
-                if columns.contains(column)
-                    && let Some(groups) = self.fan.keys.get(&(
-                        image.table.clone(),
-                        column.clone(),
-                        canon(&Sql::from(cell)),
-                    ))
-                {
+                // A dropped image carries its authors resolved: the creator
+                // key matches its account cell.
+                let column = match column.as_str() {
+                    "$createdBy.account" => CREATOR_KEY,
+                    column => column,
+                };
+                if !columns.contains(column) {
+                    continue;
+                }
+                if let Some(groups) = self.fan.borrow().keys.get(&(
+                    image.table.clone(),
+                    column.to_owned(),
+                    canon(&Sql::from(cell)),
+                )) {
                     wake(groups, &image.table, row, &image.key);
                 }
             }
@@ -1730,18 +2079,18 @@ impl Inner {
         let mut uncorrelated = 0;
         // Groups woken only by correlation, with the levels and parents
         // that matched: their roots stand, only the relations of the roots
-        // holding a match are nested again (see `Inner::renest`).
+        // holding a match are nested again (see `Store::renest`).
         let mut scoped: BTreeMap<u64, Vec<(usize, Hit)>> = BTreeMap::new();
         // Groups re-checking a held root row that some relation level also
         // holds (as a child or a parent): re-nested where it is held, after
         // the re-check, instead of a full run.
         let mut selfhits: BTreeMap<u64, Vec<(usize, Hit)>> = BTreeMap::new();
         let mut related = |table: &str, row: RowUuid, images: Option<&[Vec<(String, Sql)>]>| {
-            for gid in self.fan.related.get(table).into_iter().flatten() {
+            for gid in self.fan.borrow().related.get(table).into_iter().flatten() {
                 if woken.get(gid).is_some_and(Option::is_none) {
                     continue;
                 }
-                let Some(group) = self.fan.groups.get(gid) else {
+                let Some(group) = self.fan.borrow().groups.get(gid).cloned() else {
                     continue;
                 };
                 if group.borrow().key.dormant {
@@ -1792,32 +2141,34 @@ impl Inner {
             }
         };
         for (table, row, key) in &changes {
-            let Some(gids) = self.fan.related.get(table) else {
-                continue;
+            let columns: BTreeSet<String> = {
+                let fan = self.fan.borrow();
+                let Some(gids) = fan.related.get(table) else {
+                    continue;
+                };
+                gids.iter()
+                    .filter_map(|gid| fan.groups.get(gid))
+                    .flat_map(|group| {
+                        group
+                            .borrow()
+                            .correlations
+                            .iter()
+                            .filter(|level| level.table == *table && level.inner != "id")
+                            .map(|level| level.inner.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
             };
-            let columns: BTreeSet<String> = gids
-                .iter()
-                .filter_map(|gid| self.fan.groups.get(gid))
-                .flat_map(|group| {
-                    group
-                        .borrow()
-                        .correlations
-                        .iter()
-                        .filter(|level| level.table == *table && level.inner != "id")
-                        .map(|level| level.inner.clone())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
             let images = if columns.is_empty() {
                 Some(Vec::new())
             } else {
-                self.stored_images(table, *row, key, &columns)
+                self.stored_images(table, *row, key, &columns).await
             };
             let images = images.filter(|_| !repeated.contains(&(table.clone(), *row, key.clone())));
             related(table, *row, images.as_deref());
         }
         for image in &gone {
-            if self.fan.related.contains_key(&image.table) {
+            if self.fan.borrow().related.contains_key(&image.table) {
                 let cells: Vec<(String, Sql)> = image
                     .cells
                     .iter()
@@ -1834,11 +2185,11 @@ impl Inner {
         // occurrences on the table the row meets and changes under.
         let mut unread = 0;
         let mut evident = |table: &str, images: Option<&[Vec<(String, Sql)>]>, gone: bool| {
-            for gid in self.fan.evidence.get(table).into_iter().flatten() {
+            for gid in self.fan.borrow().evidence.get(table).into_iter().flatten() {
                 if woken.get(gid).is_some_and(Option::is_none) {
                     continue;
                 }
-                let Some(group) = self.fan.groups.get(gid) else {
+                let Some(group) = self.fan.borrow().groups.get(gid).cloned() else {
                     continue;
                 };
                 if group.borrow().key.dormant || evidenced(&group.borrow(), table, images, gone) {
@@ -1849,31 +2200,33 @@ impl Inner {
             }
         };
         for (table, row, key) in &changes {
-            let Some(gids) = self.fan.evidence.get(table) else {
-                continue;
+            let mut columns: BTreeSet<String> = {
+                let fan = self.fan.borrow();
+                let Some(gids) = fan.evidence.get(table) else {
+                    continue;
+                };
+                gids.iter()
+                    .filter_map(|gid| fan.groups.get(gid))
+                    .flat_map(|group| {
+                        group
+                            .borrow()
+                            .evidence
+                            .get(table)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|o| o.columns.iter().chain(o.pin.iter().map(|(c, _)| c)))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
             };
-            let mut columns: BTreeSet<String> = gids
-                .iter()
-                .filter_map(|gid| self.fan.groups.get(gid))
-                .flat_map(|group| {
-                    group
-                        .borrow()
-                        .evidence
-                        .get(table)
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|o| o.columns.iter().chain(o.pin.iter().map(|(c, _)| c)))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .collect();
             columns.insert("_state".to_owned());
-            let images = self.stored_images(table, *row, key, &columns);
+            let images = self.stored_images(table, *row, key, &columns).await;
             let images = images.filter(|_| !repeated.contains(&(table.clone(), *row, key.clone())));
             evident(table, images.as_deref(), false);
         }
         for image in &gone {
-            if self.fan.evidence.contains_key(&image.table) {
+            if self.fan.borrow().evidence.contains_key(&image.table) {
                 let cells: Vec<(String, Sql)> = image
                     .cells
                     .iter()
@@ -1882,8 +2235,8 @@ impl Inner {
                 evident(&image.table, Some(std::slice::from_ref(&cells)), true);
             }
         }
-        self.fan.stats.unevidenced += unread;
-        self.fan.stats.uncorrelated += uncorrelated;
+        self.fan.borrow().stats.borrow_mut().unevidenced += unread;
+        self.fan.borrow().stats.borrow_mut().uncorrelated += uncorrelated;
         // Woken any other way too (an evidence match after the
         // correlation one): those re-run below. Nothing else can enter
         // `woken` after `related`: root ids and include targets come from
@@ -1891,18 +2244,19 @@ impl Inner {
         scoped.retain(|gid, _| !woken.contains_key(gid));
         // A group refreshed only by a re-nest is woken too.
         let refreshed = woken.len() + scoped.len();
-        self.fan.stats.woken += refreshed as u64;
-        self.fan.stats.skipped += (self.fan.groups.len() - refreshed) as u64;
+        self.fan.borrow().stats.borrow_mut().woken += refreshed as u64;
+        self.fan.borrow().stats.borrow_mut().skipped +=
+            (self.fan.borrow().groups.len() - refreshed) as u64;
         let groups: Vec<_> = woken
             .into_iter()
-            .filter_map(|(gid, ids)| Some((gid, self.fan.groups.get(&gid).cloned()?, ids)))
+            .filter_map(|(gid, ids)| Some((gid, self.fan.borrow().groups.get(&gid).cloned()?, ids)))
             .collect();
         for (gid, group, ids) in groups {
-            let mut group = group.borrow_mut();
+            let mut group = group.edit();
             if group.key.dormant {
-                self.fan.activate(gid, &mut group);
-                self.reset_group(&mut group);
-                self.fan.stats.reran += 1;
+                self.fan.borrow_mut().activate(gid, &mut group);
+                self.reset_group(&mut group).await;
+                self.fan.borrow().stats.borrow_mut().reran += 1;
                 continue;
             }
             // Only include targets changed: the result's rows are as before.
@@ -1920,7 +2274,7 @@ impl Inner {
                 if pre_ids.is_some() {
                     group.deferred = Some(Vec::new());
                 }
-                let refreshed = self.refresh(&mut group, ids.as_ref());
+                let refreshed = self.refresh(&mut group, ids.as_ref()).await;
                 #[cfg(any(test, feature = "testing"))]
                 {
                     group.renest_follows = false;
@@ -1931,13 +2285,14 @@ impl Inner {
                 if let Some(hits) = selfhits.remove(&gid)
                     && matches!(refreshed, Refresh::Rechecked)
                 {
-                    if let Some(narrowly) = self.renest(&mut group, &hits) {
-                        self.fan.stats.renested += 1;
-                        self.fan.stats.renested_narrowly += u64::from(narrowly);
+                    if let Some(narrowly) = self.renest(&mut group, &hits).await {
+                        self.fan.borrow().stats.borrow_mut().renested += 1;
+                        self.fan.borrow().stats.borrow_mut().renested_narrowly +=
+                            u64::from(narrowly);
                         #[cfg(any(test, feature = "testing"))]
-                        oracle::compare(self, &group, "selfhit");
+                        oracle::compare(self, &group, "selfhit").await;
                     } else {
-                        self.refresh_group(&mut group, None);
+                        self.refresh_group(&mut group, None).await;
                         reran = true;
                     }
                 }
@@ -1950,9 +2305,9 @@ impl Inner {
                 #[cfg(any(test, feature = "testing"))]
                 oracle::finish(&mut group, !reran);
                 if reran {
-                    self.fan.stats.reran += 1;
+                    self.fan.borrow().stats.borrow_mut().reran += 1;
                 } else {
-                    self.fan.stats.rechecked += 1;
+                    self.fan.borrow().stats.borrow_mut().rechecked += 1;
                 }
             }
             if let Some(changed) = targets.remove(&gid) {
@@ -1960,22 +2315,22 @@ impl Inner {
             }
         }
         for (gid, hits) in scoped {
-            let Some(group) = self.fan.groups.get(&gid).cloned() else {
+            let Some(group) = self.fan.borrow().groups.get(&gid).cloned() else {
                 continue;
             };
-            let mut group = group.borrow_mut();
+            let mut group = group.edit();
             #[cfg(any(test, feature = "testing"))]
             oracle::begin(&mut group);
-            let renested = self.renest(&mut group, &hits);
+            let renested = self.renest(&mut group, &hits).await;
             if let Some(narrowly) = renested {
-                self.fan.stats.rechecked += 1;
-                self.fan.stats.renested += 1;
-                self.fan.stats.renested_narrowly += u64::from(narrowly);
+                self.fan.borrow().stats.borrow_mut().rechecked += 1;
+                self.fan.borrow().stats.borrow_mut().renested += 1;
+                self.fan.borrow().stats.borrow_mut().renested_narrowly += u64::from(narrowly);
                 #[cfg(any(test, feature = "testing"))]
-                oracle::compare(self, &group, "renest");
+                oracle::compare(self, &group, "renest").await;
             } else {
-                self.refresh_group(&mut group, None);
-                self.fan.stats.reran += 1;
+                self.refresh_group(&mut group, None).await;
+                self.fan.borrow().stats.borrow_mut().reran += 1;
             }
             #[cfg(any(test, feature = "testing"))]
             oracle::finish(&mut group, renested.is_some());
@@ -1988,16 +2343,64 @@ impl Inner {
     /// they can depend on session values.
     /// The active schema changed: every subscription re-runs and restates
     /// its rows (a reset), since their shape may have changed.
-    pub(super) fn reset_everything(&mut self) {
+    pub(super) async fn reset_everything(&self) {
         self.clear_check_plans();
-        self.refresh_where(|_| true, true);
+        self.refresh_where(|_| true, true).await;
+    }
+
+    /// Re-run the groups that read one of the stored tables `tables`: rows
+    /// the encryption hooks could not open before may open now, and arrive
+    /// as additions.
+    #[cfg(feature = "e2ee-client")]
+    pub(super) async fn refresh_reading(&self, tables: &BTreeSet<String>) {
+        self.refresh_where(
+            |group| group.tables.iter().any(|table| tables.contains(table)),
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "e2ee-client")]
+    pub(super) fn update_unreadable(
+        &self,
+        space: &SpaceAddress,
+        reason: impl Fn(&str) -> UnreadableCode,
+    ) {
+        let groups: Vec<_> = self
+            .fan
+            .borrow()
+            .groups
+            .values()
+            .filter(|group| group.borrow().missing_read_keys.contains_key(space))
+            .cloned()
+            .collect();
+        for group in groups {
+            let mut group = group.edit();
+            let missing = &group.missing_read_keys[space];
+            let changes: Vec<_> = group
+                .unreadable
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let code = reason(missing.get(&row.id)?).as_str();
+                    (code != row.code).then_some((index, code))
+                })
+                .collect();
+            if !changes.is_empty() {
+                let unreadable = Arc::make_mut(&mut group.unreadable);
+                for (index, code) in changes {
+                    unreadable[index].code = code;
+                }
+                group.flush_unreadable();
+            }
+        }
     }
 
     /// `author`'s claims changed: re-run only the groups whose policy or
     /// claim operands read them. A group with no policy identity takes its
     /// claims from this node's own author. Only request claims matching
     /// that effective author are fixed; unrelated scopes still use the registry.
-    pub(super) fn refresh_identity(&mut self, author: AuthorSubject) {
+    pub(super) async fn refresh_identity(&self, author: AuthorSubject) {
         let own = self.identity.author;
         self.refresh_where(
             |group| {
@@ -2005,42 +2408,48 @@ impl Inner {
                 effective == author && group.prepared.fixed_claims_for(effective).is_none()
             },
             false,
-        );
+        )
+        .await;
     }
 
-    fn refresh_where(&mut self, affected: impl Fn(&Group) -> bool, reset: bool) {
-        let groups: Vec<(u64, Rc<RefCell<Group>>)> = self
+    async fn refresh_where(&self, affected: impl Fn(&Group) -> bool, reset: bool) {
+        let groups: Vec<(u64, Rc<GroupSlot>)> = self
             .fan
+            .borrow()
             .groups
             .iter()
             .filter(|(_, g)| affected(&g.borrow()))
             .map(|(id, g)| (*id, g.clone()))
             .collect();
         for (gid, group) in groups {
-            let mut group = group.borrow_mut();
+            let mut group = group.edit();
             // A sync session's schema is renamed for the new version and
             // keeps whoever governs it: its bundle's policies when it is
             // pinned to one, else whichever schema is current now.
             if reset
                 && let Some(pinned) = &group.prepared.schema
                 && let Some(policies) = &pinned.policies_from
-                && let Some(governed) = self.regoverned(pinned.jazz.version_id(), policies)
+                && let Some(governed) = self.regoverned(pinned.version, policies)
             {
                 group.prepared.schema = Some(governed);
             }
             let old = std::mem::take(&mut group.watches);
-            self.fan.unindex(gid, &old);
+            self.fan.borrow_mut().unindex(gid, &old);
             // Correlations name stored columns and compare stored values,
             // which a schema change can rename or renumber: they are
             // rebuilt with the watches, and dropped (the tables watched
             // whole) when the watches cannot be.
             // The group is found by what it now compiles to: its old key
             // may name SQL (claim values, policies) it no longer runs.
-            if self.fan.by_key.get(&group.key) == Some(&gid) {
-                self.fan.by_key.remove(&group.key);
+            if self.fan.borrow().by_key.get(&group.key) == Some(&gid) {
+                self.fan.borrow_mut().by_key.remove(&group.key);
             }
             let (watches, correlations, evidence) = self
-                .compile_tracked(&group.prepared, group.identity, &group.read)
+                .read_namespace(&group.prepared)
+                .await
+                .and_then(|namespace| {
+                    self.compile_tracked(&group.prepared, group.identity, &group.read, namespace)
+                })
                 .and_then(|(compiled, session_used)| {
                     let plan =
                         self.watch_plan(&group.prepared, group.identity, &group.read, &compiled)?;
@@ -2052,7 +2461,11 @@ impl Inner {
                         session_used,
                         group.key.dormant,
                     );
-                    self.fan.by_key.entry(group.key.clone()).or_insert(gid);
+                    self.fan
+                        .borrow_mut()
+                        .by_key
+                        .entry(group.key.clone())
+                        .or_insert(gid);
                     Ok(plan)
                 })
                 .unwrap_or_else(|_| {
@@ -2065,7 +2478,7 @@ impl Inner {
                         .collect();
                     (watches, Vec::new(), HashMap::new())
                 });
-            self.fan.index(gid, &watches);
+            self.fan.borrow_mut().index(gid, &watches);
             group.watches = watches;
             group.evidence = evidence;
             group.correlations = correlations;
@@ -2078,12 +2491,12 @@ impl Inner {
             Self::hold(&mut group, false);
             let dormant = group.key.dormant;
             if dormant {
-                self.fan.activate(gid, &mut group);
+                self.fan.borrow_mut().activate(gid, &mut group);
             }
             if reset || dormant {
-                self.reset_group(&mut group);
+                self.reset_group(&mut group).await;
             } else {
-                self.refresh_group(&mut group, None);
+                self.refresh_group(&mut group, None).await;
             }
         }
     }
@@ -2091,69 +2504,107 @@ impl Inner {
     /// Old (pre-commit, from history) and new (current) values of the
     /// watched key columns of one changed row. "New" covers the row on every
     /// branch: a copy-on-write head row replaces, in a branch view, the base
-    /// row a subscription saw, so the base image must wake it too.
-    pub(super) fn images(
+    /// row a subscription saw, so the base image must wake it too. A value
+    /// is `None` when it could not be known (see [`Self::key_canon`]); when
+    /// the row could not be read at all, its creator is unknown.
+    pub(super) async fn images(
         &self,
         table: &str,
         row: RowUuid,
         key: &[u8],
         columns: &BTreeSet<String>,
-    ) -> Vec<Vec<(String, String)>> {
-        self.stored_images(table, row, key, columns)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|image| {
-                image
-                    .into_iter()
-                    .map(|(column, cell)| (column, canon(&cell)))
-                    .collect()
-            })
-            .collect()
+    ) -> Vec<Vec<(String, Option<String>)>> {
+        let mut images = Vec::new();
+        #[cfg(any(test, feature = "testing"))]
+        let failed = FAIL_ROW_IMAGES.with(std::cell::Cell::get);
+        #[cfg(not(any(test, feature = "testing")))]
+        let failed = false;
+        let stored = if failed {
+            None
+        } else {
+            self.stored_images(table, row, key, columns).await
+        };
+        let Some(stored) = stored else {
+            if columns.contains(CREATOR_KEY) {
+                images.push(vec![(CREATOR_KEY.to_owned(), None)]);
+            }
+            return images;
+        };
+        for image in stored {
+            let mut canons = Vec::with_capacity(image.len());
+            for (column, cell) in image {
+                let value = self.key_canon(&column, &cell).await;
+                canons.push((column, value));
+            }
+            images.push(canons);
+        }
+        images
+    }
+
+    /// A stored cell's canonical form as a key on `column` matches it: the
+    /// creator code as its account ([`CREATOR_KEY`]), anything else as
+    /// stored. `None` when the code's account could not be read: no key
+    /// can be named, so the caller wakes every creator key of the table.
+    async fn key_canon(&self, column: &str, cell: &Sql) -> Option<String> {
+        if column == CREATOR_KEY
+            && let Sql::Integer(code) = cell
+        {
+            #[cfg(any(test, feature = "testing"))]
+            if FAIL_CREATOR_LOOKUPS.with(std::cell::Cell::get) {
+                return None;
+            }
+            let (account, _, _) = self.author_parts(*code).await.ok()?;
+            return Some(canon(&Sql::Blob(account.as_bytes().to_vec())));
+        }
+        Some(canon(cell))
     }
 
     /// [`Self::images`] as stored cells; `None` when they could not be read.
-    fn stored_images(
+    async fn stored_images(
         &self,
         table: &str,
         row: RowUuid,
         key: &[u8],
         columns: &BTreeSet<String>,
     ) -> Option<Vec<Vec<(String, Sql)>>> {
-        let read = |sql: String,
-                    params: &[&dyn rusqlite::ToSql]|
-         -> Option<Vec<(i64, Vec<u8>, Vec<(String, Sql)>)>> {
-            let mut statement = self.conn.prepare_cached(&sql).ok()?;
+        let read = async |sql: String,
+                          params: &[&dyn crate::storage::ToSql]|
+               -> Option<Vec<(i64, Vec<u8>, Vec<(String, Sql)>)>> {
+            let mut statement = self.conn.prepare(&sql, true).ok()?;
             // Names from the first row: a cached `SELECT *` prepared before
             // its table gained a column names the old columns until a step
             // re-prepares it.
             let mut names: Vec<String> = Vec::new();
-            let rows = statement.query_map(params, |r| {
-                if names.is_empty() {
-                    names = (0..r.column_count())
-                        .map(|i| r.column_name(i).map(str::to_owned))
-                        .collect::<Result<_, _>>()?;
-                }
-                let mut seq = 0i64;
-                let mut branch = Vec::new();
-                let mut out = Vec::new();
-                for (i, name) in names.iter().enumerate() {
-                    if name == "_clock" {
-                        seq = r.get(i)?;
-                    } else if name == "_branch" {
-                        branch = r.get(i)?;
-                    } else if columns.contains(name) {
-                        out.push((name.clone(), r.get::<_, Sql>(i)?));
+            let rows = statement
+                .query_map(params, |r| {
+                    if names.is_empty() {
+                        names = (0..r.column_count())
+                            .map(|i| r.column_name(i).map(str::to_owned))
+                            .collect::<Result<_, _>>()?;
                     }
-                }
-                Ok((seq, branch, out))
-            });
-            rows.ok()?.collect::<Result<_, _>>().ok()
+                    let mut seq = 0i64;
+                    let mut branch = Vec::new();
+                    let mut out = Vec::new();
+                    for (i, name) in names.iter().enumerate() {
+                        if name == "_clock" {
+                            seq = r.get(i)?;
+                        } else if name == "_branch" {
+                            branch = r.get(i)?;
+                        } else if columns.contains(name) {
+                            out.push((name.clone(), r.get::<_, Sql>(i)?));
+                        }
+                    }
+                    Ok((seq, branch, out))
+                })
+                .await;
+            rows.ok()?.collect::<Vec<_>>().await.ok()
         };
         let id = row.0.as_bytes().to_vec();
         let current = read(
             format!("SELECT * FROM {} WHERE id = ?1", quote(table)),
             &[&id],
-        )?;
+        )
+        .await?;
         let seq = current
             .iter()
             .find(|(_, branch, _)| branch.as_slice() == key)
@@ -2166,7 +2617,8 @@ impl Inner {
                 crate::values::STATE_AS_SENT
             ),
             &[&id, &key, &seq],
-        )?;
+        )
+        .await?;
         Some(
             current
                 .into_iter()
@@ -2186,24 +2638,28 @@ impl Inner {
         identity: Option<AuthorSubject>,
         ids: &BTreeSet<RowUuid>,
         read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
     ) -> Option<Compiled> {
         // The sessions a compile would resolve anyway; the kept stamp is
         // compared with them where they stand.
         let sessions = self.read_sessions(prepared, identity);
         if !crate::db::PlanStamp::keep(
             &mut plans.stamp,
-            &self.plan_inputs(prepared, &sessions, read),
+            &self.plan_inputs(prepared, &sessions, read, namespace),
         ) {
             plans.by_count.clear();
         }
         let n = ids.len();
         let kept = match plans.by_count.get(&n) {
             Some(kept) => {
-                plans.hits += u64::from(kept.is_some());
+                if kept.is_some() {
+                    plans.hits += 1;
+                    self.fan.borrow().stats.borrow_mut().kept_root_plans += 1;
+                }
                 kept.clone()
             }
             None => {
-                let built = self.build_root_plan(prepared, identity, n, read);
+                let built = self.build_root_plan(prepared, identity, n, read, namespace);
                 if plans.by_count.len() >= ROOT_PLANS_MAX {
                     plans.by_count.clear();
                 }
@@ -2232,6 +2688,7 @@ impl Inner {
         identity: Option<AuthorSubject>,
         n: usize,
         read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
     ) -> Option<(Compiled, Vec<usize>)> {
         let sentinels = |tag: u8| -> Vec<[u8; 16]> {
             (0..n)
@@ -2247,7 +2704,7 @@ impl Inner {
                 .iter()
                 .map(|id| Value::Uuid(uuid::Uuid::from_bytes(*id)))
                 .collect();
-            self.compile(&narrowed_to(prepared, &ids), identity, read)
+            self.compile(&narrowed_to(prepared, &ids), identity, read, namespace)
                 .ok()
         };
         let (a, b) = (sentinels(0xa5), sentinels(0x5a));
@@ -2274,11 +2731,16 @@ impl Inner {
     /// rows; one that was full and shrank re-runs, since it never held the
     /// rows after it. `None` when the order cannot be compared from the
     /// rows (then the caller re-runs).
-    fn recheck_rows(
+    async fn recheck_rows(
         &self,
         group: &mut Group,
         ids: &BTreeSet<RowUuid>,
     ) -> Option<Result<Option<SubscriptionEvent>, Error>> {
+        // A rewritten query filters and windows its opened rows: only a
+        // full run applies that.
+        if group.prepared.planned.is_some() {
+            return None;
+        }
         #[cfg(any(test, feature = "testing"))]
         if FAIL_RECHECKS.with(|cell| {
             let left = cell.get();
@@ -2293,7 +2755,10 @@ impl Inner {
             if !projected {
                 return None;
             }
-            group.keys = match self.sort_keys(group, &order, projected, &group.rows)? {
+            group.keys = match self
+                .sort_keys(group, &order, projected, &group.rows)
+                .await?
+            {
                 Ok(keys) => keys,
                 Err(error) => return Some(Err(error)),
             };
@@ -2308,6 +2773,10 @@ impl Inner {
         // The same query narrowed to the changed ids, as a root filter, so
         // SQLite seeks them by primary key instead of sorting the view.
         let ids_as_values: Vec<Value> = ids.iter().map(|id| Value::Uuid(id.0)).collect();
+        let namespace = match self.read_namespace(&group.prepared).await {
+            Ok(namespace) => namespace,
+            Err(error) => return Some(Err(error)),
+        };
         let kept = if read.view.is_none() && read.cut.is_none() {
             self.root_plan(
                 &mut group.root_plans,
@@ -2315,6 +2784,7 @@ impl Inner {
                 group.identity,
                 ids,
                 &read,
+                namespace,
             )
         } else {
             None
@@ -2327,6 +2797,7 @@ impl Inner {
                             &narrowed_to(&group.prepared, &ids_as_values),
                             group.identity,
                             &read,
+                            namespace,
                         )
                         .ok();
                     assert!(
@@ -2341,27 +2812,77 @@ impl Inner {
                 &narrowed_to(&group.prepared, &ids_as_values),
                 group.identity,
                 &read,
+                namespace,
             ) {
                 Ok(compiled) => compiled,
                 Err(error) => return Some(Err(error)),
             },
         };
-        let fresh = match self.execute(&narrowed, &group.prepared.query.table) {
+        let mut fresh = match self.execute(&narrowed, &group.prepared.query.table).await {
             Ok(rows) => rows,
             Err(error) => return Some(Err(error)),
         };
+        // The changed rows leave toward the subscription's members: opened
+        // as a full run's are.
+        if self.e2ee_hooks().is_some() {
+            let mut missing_read_keys = MissingReadKeys::new();
+            let left_out = match Box::pin(self.open_read(
+                &group.prepared,
+                &read,
+                false,
+                &mut fresh,
+                Some(&mut missing_read_keys),
+            ))
+            .await
+            {
+                Ok(left_out) => left_out,
+                Err(error) => return Some(Err(error)),
+            };
+            // A page's window counted the rows it left out, which the
+            // result does not hold: only a full run places them.
+            if group.prepared.query.limit.is_some()
+                && (!left_out.is_empty() || !group.unreadable.is_empty())
+            {
+                return None;
+            }
+            // The changed rows' entries are replaced by what they read as now.
+            if !left_out.is_empty() || group.unreadable.iter().any(|row| ids.contains(&row.id)) {
+                let mut unreadable: Vec<UnreadableRow> = group
+                    .unreadable
+                    .iter()
+                    .filter(|row| !ids.contains(&row.id))
+                    .cloned()
+                    .collect();
+                unreadable.extend(left_out);
+                replace_unreadable(&mut group.unreadable, unreadable);
+                group.missing_read_keys.retain(|_, missing| {
+                    missing.retain(|id, _| !ids.contains(id));
+                    !missing.is_empty()
+                });
+                for (space, missing) in missing_read_keys {
+                    group
+                        .missing_read_keys
+                        .entry(space)
+                        .or_default()
+                        .extend(missing);
+                }
+            }
+        }
         // Relations of the changed roots only; the others' are unchanged.
-        let fresh = match self.nest_relations_kept(
-            &group.prepared,
-            group.identity,
-            &read,
-            fresh,
-            &mut group.plans,
-        ) {
+        let fresh = match self
+            .nest_relations_kept(
+                &group.prepared,
+                group.identity,
+                &read,
+                fresh,
+                &mut group.plans,
+            )
+            .await
+        {
             Ok(rows) => rows,
             Err(error) => return Some(Err(error)),
         };
-        let fresh_keys = match self.sort_keys(group, &order, projected, &fresh)? {
+        let fresh_keys = match self.sort_keys(group, &order, projected, &fresh).await? {
             Ok(keys) => keys,
             Err(error) => return Some(Err(error)),
         };
@@ -2504,7 +3025,7 @@ impl Inner {
     /// The sort keys of `rows` in the query's order (ties broken by id):
     /// from their cells when every order column is projected, else read
     /// back by id. `None` when a value cannot be compared from SQL.
-    fn sort_keys(
+    async fn sort_keys(
         &self,
         group: &Group,
         order: &[crate::query::OrderBy],
@@ -2518,7 +3039,8 @@ impl Inner {
             Some(crate::query::OrderDirection::Desc)
         );
         let id_key = |row: &CurrentRow| (Sql::Blob(row.id.0.as_bytes().to_vec()), tie_desc);
-        let schema = group.prepared.schema.as_ref().unwrap_or(&self.owner);
+        let owner_schema = self.owner();
+        let schema = group.prepared.source_schema(&owner_schema);
         if projected {
             // Cells sort as the compiled ORDER BY sorts them: an enum
             // variant by its tag, or its rank in a schema whose declaration
@@ -2595,18 +3117,20 @@ impl Inner {
             quote(&table.stored)
         );
         let ids = crate::compile::json_ids(rows.iter().map(|row| row.id.0.as_bytes().as_slice()));
-        let read = || -> rusqlite::Result<HashMap<Vec<u8>, Vec<Sql>>> {
-            let mut statement = self.conn.prepare_cached(&sql)?;
-            let found = statement.query_map([&ids], |r| {
-                let id: Vec<u8> = r.get(0)?;
-                let values = (1..=order.len())
-                    .map(|i| r.get::<_, Sql>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok((id, values))
-            })?;
-            found.collect()
+        let read = async || -> crate::storage::SqlResult<HashMap<Vec<u8>, Vec<Sql>>> {
+            let mut statement = self.conn.prepare(&sql, true)?;
+            let found = statement
+                .query_map([&ids], |r| {
+                    let id: Vec<u8> = r.get(0)?;
+                    let values = (1..=order.len())
+                        .map(|i| r.get::<_, Sql>(i))
+                        .collect::<crate::storage::SqlResult<Vec<_>>>()?;
+                    Ok((id, values))
+                })
+                .await?;
+            found.collect().await
         };
-        let mut found = match read() {
+        let mut found = match read().await {
             Ok(found) => found,
             Err(error) => return Some(Err(storage(error))),
         };
@@ -2632,56 +3156,82 @@ impl Inner {
     }
 
     /// Re-run every result that waited for large-value chunks.
-    pub(super) fn retry_awaiting(&self) {
-        for handle in self.fan.groups.values() {
-            let mut group = handle.borrow_mut();
+    pub(super) async fn retry_awaiting(&self) {
+        let awaiting: Vec<_> = self
+            .fan
+            .borrow()
+            .groups
+            .values()
+            .filter(|group| group.borrow().awaiting)
+            .cloned()
+            .collect();
+        for handle in awaiting {
+            let mut group = handle.edit();
             if !group.awaiting {
                 continue;
             }
             if group.opened {
-                self.refresh_group(&mut group, None);
+                self.refresh_group(&mut group, None).await;
             } else {
-                self.reset_group(&mut group);
+                self.reset_group(&mut group).await;
             }
         }
     }
 
-    /// A group's rows, with array relations nested in their cells.
-    fn group_rows(&self, group: &mut Group) -> Result<Vec<CurrentRow>, Error> {
+    /// A group's rows, with array relations nested in their cells, and
+    /// the rows the run left out because they could not be opened.
+    async fn group_rows(
+        &self,
+        group: &mut Group,
+    ) -> Result<(Vec<CurrentRow>, Vec<UnreadableRow>), Error> {
         let read = self.visible_read(&group.read, &group.tables);
         group.applied = cut_of(&read);
-        let rows = self.run(&group.prepared, group.identity, &read)?;
-        self.nest_relations_kept(
+        let mut rows = self.run(&group.prepared, group.identity, &read).await?;
+        let mut missing_read_keys = MissingReadKeys::new();
+        let unreadable = Box::pin(self.open_read(
             &group.prepared,
-            group.identity,
             &read,
-            rows,
-            &mut group.plans,
-        )
+            false,
+            &mut rows,
+            Some(&mut missing_read_keys),
+        ))
+        .await?;
+        let rows = self
+            .nest_relations_kept(
+                &group.prepared,
+                group.identity,
+                &read,
+                rows,
+                &mut group.plans,
+            )
+            .await?;
+        group.missing_read_keys = missing_read_keys;
+        Ok((rows, unreadable))
     }
 
     /// Re-run the live results whose cut moved: their read's settle rose,
     /// the connection's position did, or an own commit was accepted past
     /// them.
-    pub(super) fn refresh_visibility(&mut self) -> Result<(), Error> {
-        let groups: Vec<Rc<RefCell<Group>>> = self.fan.groups.values().cloned().collect();
+    pub(super) async fn refresh_visibility(&self) -> Result<(), Error> {
+        let groups: Vec<Rc<GroupSlot>> = self.fan.borrow().groups.values().cloned().collect();
         for group in groups {
-            let mut group = group.borrow_mut();
+            let mut group = group.edit();
             if group.read.position == Position::Current
                 || cut_of(&self.visible_read(&group.read, &group.tables)) == group.applied
             {
                 continue;
             }
-            self.refresh_group(&mut group, None);
+            self.refresh_group(&mut group, None).await;
         }
         Ok(())
     }
 
-    fn reset_group(&self, group: &mut Group) {
-        match self.group_rows(group) {
+    async fn reset_group(&self, group: &mut Group) {
+        match self.group_rows(group).await {
             Err(error) if crate::large::is_missing(&error) => group.awaiting = true,
-            Ok(rows) => {
+            Ok((rows, unreadable)) => {
                 group.awaiting = false;
+                group.set_unreadable(unreadable);
                 // Rows that left the result go out as removals before the
                 // re-opening: a reset tells local readers to replace their
                 // result, but a replica only drops rows it is told to (a
@@ -2707,11 +3257,12 @@ impl Inner {
                     }
                 }
                 group.opened = true;
-                group.push(opening(&rows));
+                let event = opening(&rows, &group.unreadable);
+                group.push(event);
                 group.rows = rows;
                 Self::hold(group, false);
                 group.keys.clear();
-                self.read_keys(group);
+                self.read_keys(group).await;
             }
             Err(error) => group.push(SubscriptionEvent::Rejected {
                 code: error.code,
@@ -2723,12 +3274,15 @@ impl Inner {
 
     /// Refuse splices of a column that is not a large-capable column of the
     /// query's table, or that it selects by JSON pointer.
-    fn check_splices(&self, query: &Query, columns: &[String]) -> Result<(), Error> {
+    fn check_splices(&self, prepared: &PreparedQuery, columns: &[String]) -> Result<(), Error> {
         if columns.is_empty() {
             return Ok(());
         }
+        let query = &prepared.query;
         let table = &query.table;
-        let t = self.schema.table(table)?;
+        let owner_schema = self.owner();
+        let schema = prepared.source_schema(&owner_schema);
+        let t = schema.table(table)?;
         for column in columns {
             if !t.column(column).is_some_and(crate::large::large_capable) {
                 return Err(crate::values::query_error(format!(
@@ -2751,7 +3305,7 @@ impl Inner {
     /// the version the result showed (`prior`). A change that cannot be
     /// computed here (a version no longer held, chunks still to arrive) is
     /// left out, and the reader takes the column whole.
-    fn add_splices(
+    async fn add_splices(
         &self,
         group: &Group,
         prior: &HashMap<RowUuid, CurrentRow>,
@@ -2761,6 +3315,15 @@ impl Inner {
         let SubscriptionEvent::Delta { updated, .. } = event else {
             return;
         };
+        if group.key.splices.is_empty() || updated.is_empty() {
+            return;
+        }
+        let owner_schema = self.owner();
+        let schema = group.prepared.source_schema(&owner_schema);
+        let Ok(table) = schema.table(&group.prepared.query.table) else {
+            return;
+        };
+        let policies = schema.policy_schema();
         for out in updated {
             let Some(before) = prior.get(&out.row.id) else {
                 continue;
@@ -2773,10 +3336,23 @@ impl Inner {
                 )
             };
             let (from, to) = (rank(before), rank(&out.row));
-            if from == to {
-                continue;
-            }
             for column in &group.key.splices {
+                // An encrypted text column's cells are effective values the
+                // hooks opened: its splices are diffed here, between them,
+                // never between stored ciphertexts (E2EE §5.7).
+                if self.sealed_text_column(&group.prepared.query.table, column) {
+                    if let (Some(old), Some(new)) =
+                        (cell_of(before, column), cell_of(&out.row, column))
+                        && old != new
+                        && let Some(splices) = page_splices(old, new)
+                    {
+                        out.splices.push((column.clone(), splices));
+                    }
+                    continue;
+                }
+                if from == to {
+                    continue;
+                }
                 let part = group
                     .prepared
                     .query
@@ -2798,19 +3374,17 @@ impl Inner {
                 }
                 // Read access is by the group's own policies: a pinned
                 // session's bundle, not the current schema.
-                let policies = group
-                    .prepared
-                    .schema
-                    .as_ref()
-                    .map_or(&*self.owner, |schema| schema.policy_schema());
-                if let Ok(splices) = self.value_delta(
-                    &group.prepared.query.table,
-                    out.row.id,
-                    column,
-                    (from, to),
-                    group.identity,
-                    policies,
-                ) {
+                if let Ok(splices) = self
+                    .value_delta(
+                        table,
+                        out.row.id,
+                        column,
+                        (from, to),
+                        group.identity,
+                        policies,
+                    )
+                    .await
+                {
                     out.splices.push((column.clone(), splices));
                 }
             }
@@ -2818,13 +3392,13 @@ impl Inner {
     }
 
     /// Bring a group's result up to date; true when it re-ran the query.
-    fn refresh_group(&self, group: &mut Group, ids: Option<&BTreeSet<RowUuid>>) -> bool {
-        matches!(self.refresh(group, ids), Refresh::Reran)
+    async fn refresh_group(&self, group: &mut Group, ids: Option<&BTreeSet<RowUuid>>) -> bool {
+        matches!(self.refresh(group, ids).await, Refresh::Reran)
     }
 
-    /// [`Inner::refresh_group`], telling a re-check that ended the
+    /// [`Store::refresh_group`], telling a re-check that ended the
     /// subscription (a rejection) from one that applied.
-    fn refresh(&self, group: &mut Group, ids: Option<&BTreeSet<RowUuid>>) -> Refresh {
+    async fn refresh(&self, group: &mut Group, ids: Option<&BTreeSet<RowUuid>>) -> Refresh {
         // The versions the result showed, which splices start from.
         let prior: HashMap<RowUuid, CurrentRow> = if group.key.splices.is_empty() {
             HashMap::new()
@@ -2836,21 +3410,22 @@ impl Inner {
             if relations {
                 Self::share_held(group);
             }
-            match self.recheck_rows(group, ids) {
+            match self.recheck_rows(group, ids).await {
                 Some(Ok(Some(mut event))) => {
-                    self.add_splices(group, &prior, &mut event);
+                    self.add_splices(group, &prior, &mut event).await;
                     group.push(event);
                     if relations {
                         Self::hold(group, true);
                         #[cfg(any(test, feature = "testing"))]
-                        oracle::compare(self, group, "recheck");
+                        oracle::compare(self, group, "recheck").await;
                     }
                     return Refresh::Rechecked;
                 }
                 Some(Ok(None)) => {
+                    group.flush_unreadable();
                     #[cfg(any(test, feature = "testing"))]
                     if relations {
-                        oracle::compare(self, group, "recheck");
+                        oracle::compare(self, group, "recheck").await;
                     }
                     return Refresh::Rechecked;
                 }
@@ -2867,8 +3442,8 @@ impl Inner {
                 None => {}
             }
         }
-        let rows = match self.group_rows(group) {
-            Ok(rows) => rows,
+        let (rows, unreadable) = match self.group_rows(group).await {
+            Ok(result) => result,
             Err(error) if crate::large::is_missing(&error) => {
                 group.awaiting = true;
                 return Refresh::Reran;
@@ -2884,12 +3459,16 @@ impl Inner {
             }
         };
         let was_awaiting = std::mem::take(&mut group.awaiting);
+        group.set_unreadable(unreadable);
         if let Some(mut event) = diff(&group.rows, &rows) {
-            self.add_splices(group, &prior, &mut event);
+            self.add_splices(group, &prior, &mut event).await;
             group.push(event);
         } else if was_awaiting {
             // Settlement withheld while waiting is published now.
             group.push(delta(false, Vec::new(), Vec::new(), Vec::new()));
+        } else {
+            // The rows stayed, but which ones are left out may not have.
+            group.flush_unreadable();
         }
         // Members that joined while the group waited saw no rows: they
         // open on the current ones (the deltas above went to the others).
@@ -2899,7 +3478,7 @@ impl Inner {
         group.rows = rows;
         Self::hold(group, false);
         group.keys.clear();
-        self.read_keys(group);
+        self.read_keys(group).await;
         Refresh::Reran
     }
 
@@ -2911,7 +3490,7 @@ impl Inner {
     /// and their order are unchanged. `Some(narrowly)` when done (whether
     /// only the relations on the hits' paths were read); `None`:
     /// undecided, re-run instead.
-    fn renest(&self, group: &mut Group, hits: &[(usize, Hit)]) -> Option<bool> {
+    async fn renest(&self, group: &mut Group, hits: &[(usize, Hit)]) -> Option<bool> {
         if group.awaiting || group.prepared.query.array_subqueries.is_empty() {
             return None;
         }
@@ -2983,18 +3562,22 @@ impl Inner {
                 || tree.values().any(|node| matches!(node, ScopeNode::Part(_)))
         });
         let nested = match &scope {
-            None => self.nest_relations_kept(
-                &group.prepared,
-                group.identity,
-                &read,
-                bare,
-                &mut group.plans,
-            ),
+            None => {
+                self.nest_relations_kept(
+                    &group.prepared,
+                    group.identity,
+                    &read,
+                    bare,
+                    &mut group.plans,
+                )
+                .await
+            }
             Some(scope) => {
                 let mut scoped = group.prepared.clone();
                 scoped.query.array_subqueries =
                     scope_prune(&group.prepared.query.array_subqueries, scope);
                 self.nest_relations_kept(&scoped, group.identity, &read, bare, &mut group.plans)
+                    .await
             }
         };
         let nested = nested.ok()?;
@@ -3074,7 +3657,7 @@ impl Inner {
         }
         if !updated.is_empty() {
             let mut event = delta(false, Vec::new(), updated, Vec::new());
-            self.add_splices(group, &prior, &mut event);
+            self.add_splices(group, &prior, &mut event).await;
             group.push(event);
         }
         Self::hold(group, true);
@@ -3083,18 +3666,18 @@ impl Inner {
 
     /// Reads the sort keys of a re-checkable group whose order is not
     /// shown, so they describe its rows as read (not after a later write).
-    fn read_keys(&self, group: &mut Group) {
+    async fn read_keys(&self, group: &mut Group) {
         if !group.recheck || group.projected {
             return;
         }
         let order = group.prepared.query.order_by.clone();
-        if let Some(Ok(keys)) = self.sort_keys(group, &order, false, &group.rows) {
+        if let Some(Ok(keys)) = self.sort_keys(group, &order, false, &group.rows).await {
             group.keys = keys;
         }
     }
 }
 
-/// How [`Inner::refresh`] brought a group up to date.
+/// How [`Store::refresh`] brought a group up to date.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refresh {
     /// Its changed root rows re-checked by id, in place.
@@ -3217,6 +3800,8 @@ fn compose(
         tier,
         // Composed from plain deltas only: never a coalesced reset.
         coalesced: false,
+        // Stamped when the composed delta is pushed.
+        unreadable: None,
     }]
 }
 
@@ -3251,6 +3836,19 @@ fn refresh_includes(group: &mut Group, changed: &BTreeSet<(String, RowUuid)>) {
 }
 
 impl Group {
+    /// The result now leaves out `unreadable` (see [`replace_unreadable`]).
+    fn set_unreadable(&mut self, unreadable: Vec<UnreadableRow>) {
+        replace_unreadable(&mut self.unreadable, unreadable);
+    }
+
+    /// Tell the members a changed unreadable list that no event since
+    /// carried (the rows themselves did not change), as an empty delta.
+    fn flush_unreadable(&mut self) {
+        if self.opened && !self.awaiting && !Arc::ptr_eq(&self.unreadable, &self.told_unreadable) {
+            self.push(delta(false, Vec::new(), Vec::new(), Vec::new()));
+        }
+    }
+
     /// Whether a root-only wake may be applied by re-checking its ids.
     /// With relations, a root row's write
     /// may change another root row's relation cells (a relation over the
@@ -3267,11 +3865,21 @@ impl Group {
     }
 
     /// Publish `event` to every member. A delta reaches only opened
-    /// members; an opening opens the others too.
-    fn push(&mut self, event: SubscriptionEvent) {
+    /// members; an opening opens the others too. A delta carries the
+    /// result's unreadable rows when they changed since the members were
+    /// last told them.
+    fn push(&mut self, mut event: SubscriptionEvent) {
         if let Some(deferred) = &mut self.deferred {
             deferred.push(event);
             return;
+        }
+        if let SubscriptionEvent::Delta { unreadable, .. } = &mut event {
+            if unreadable.is_none() && !Arc::ptr_eq(&self.unreadable, &self.told_unreadable) {
+                *unreadable = Some(Arc::clone(&self.unreadable));
+            }
+            if let Some(told) = unreadable {
+                self.told_unreadable = Arc::clone(told);
+            }
         }
         #[cfg(any(test, feature = "testing"))]
         if oracle::on() && self.oracle_before.is_some() {
@@ -3292,7 +3900,7 @@ impl Group {
         {
             return;
         }
-        let event = opening(rows);
+        let event = opening(rows, &self.unreadable);
         for member in &self.members {
             if member.joined.get() == Joined::AwaitingOpening {
                 Self::deliver(self.query(), member, event.clone());
@@ -3617,12 +4225,13 @@ fn root_hit(level: &Correlation, root: &CurrentRow, hit: &Hit) -> Option<bool> {
 /// that does, off unless a test turns it on for its thread: after a
 /// re-check of a group with relations, or a re-nest, the group's rows
 /// (ids, cells, deletion and declared types) must be the rows a full run
-/// reads now, and after every [`Inner::hold`] the kept counts must hold
+/// reads now, and after every [`Store::hold`] the kept counts must hold
 /// the keys a full count holds. A mismatch panics. The full run only
 /// reads; when it fails (missing chunks) nothing is compared.
 #[cfg(any(test, feature = "testing"))]
 mod oracle {
-    use super::{CurrentRow, Group, Inner, RowUuid, SubscriptionEvent, Value};
+    use super::{CurrentRow, Group, RowUuid, Store, SubscriptionEvent, Value};
+    use crate::storage::SqlConnection;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -3712,15 +4321,25 @@ mod oracle {
         );
     }
 
-    pub(super) fn compare(fanout: &Inner, group: &Group, label: &str) {
+    pub(super) async fn compare<Driver: SqlConnection + Send>(
+        fanout: &Store<Driver>,
+        group: &Group,
+        label: &str,
+    ) {
         // A re-nest follows this re-check: the rows are compared after it.
         if !on() || (group.renest_follows && label == "recheck") {
             return;
         }
         let read = fanout.visible_read(&group.read, &group.tables);
+        let Ok(rows) = fanout
+            .run_for_reader(&group.prepared, group.identity, &read, false)
+            .await
+        else {
+            return;
+        };
         let Ok(full) = fanout
-            .run(&group.prepared, group.identity, &read)
-            .and_then(|rows| fanout.nest_relations(&group.prepared, group.identity, &read, rows))
+            .nest_relations(&group.prepared, group.identity, &read, rows)
+            .await
         else {
             return;
         };
@@ -3874,6 +4493,7 @@ pub(crate) fn view_masks<'t>(
         }),
         cut: view.base_cut.clone(),
         splices: Vec::new(),
+        local_only: read.local_only,
     };
     let mut out: Vec<ViewMask> = Vec::new();
     let tables: Vec<String> = tables.into_iter().cloned().chain(root.clone()).collect();
@@ -3949,7 +4569,17 @@ fn sql_order(a: &[(Sql, bool)], b: &[(Sql, bool)]) -> std::cmp::Ordering {
     Ordering::Equal
 }
 
-pub(super) fn opening(rows: &[CurrentRow]) -> SubscriptionEvent {
+/// Replace a group's unreadable list with `unreadable` when it differs, so
+/// a pointer comparison tells a change (see [`Group::unreadable`]).
+fn replace_unreadable(slot: &mut Arc<[UnreadableRow]>, unreadable: Vec<UnreadableRow>) {
+    if **slot != *unreadable {
+        *slot = unreadable.into();
+    }
+}
+
+/// The opening (a reset) of a result of `rows`, which leaves out
+/// `unreadable`.
+pub(super) fn opening(rows: &[CurrentRow], unreadable: &Arc<[UnreadableRow]>) -> SubscriptionEvent {
     let added = rows
         .iter()
         .enumerate()
@@ -3960,7 +4590,11 @@ pub(super) fn opening(rows: &[CurrentRow]) -> SubscriptionEvent {
             splices: Vec::new(),
         })
         .collect();
-    delta(true, added, Vec::new(), Vec::new())
+    let mut event = delta(true, added, Vec::new(), Vec::new());
+    if let SubscriptionEvent::Delta { unreadable: u, .. } = &mut event {
+        *u = Some(Arc::clone(unreadable));
+    }
+    event
 }
 
 /// What identifies a result row across runs: its id, plus its seq for a
@@ -4188,6 +4822,7 @@ pub(super) fn policy_pins(
                     | PolicyExpr::ExistsRel { .. }
                     | PolicyExpr::Inherits { .. }
                     | PolicyExpr::InheritsReferencing { .. }
+                    | PolicyExpr::InheritsFrom { .. }
                     | PolicyExpr::Not(_)
                     | PolicyExpr::Or(_) => {
                         return false;
@@ -4205,9 +4840,11 @@ pub(super) fn policy_pins(
             }
             true
         }
+        // `InheritsFrom` reads another row, through a policy that can change.
         PolicyExpr::ExistsRel { .. }
         | PolicyExpr::Inherits { .. }
-        | PolicyExpr::InheritsReferencing { .. } => false,
+        | PolicyExpr::InheritsReferencing { .. }
+        | PolicyExpr::InheritsFrom { .. } => false,
         // Everything else reads only the protected row (and the session).
         _ => true,
     }
@@ -4409,6 +5046,39 @@ impl EvidenceWalk<'_> {
                     });
                 column(via_column, &mut columns) && self.inherit(source, *operation, columns, link)
             }
+            // The address columns are this row's; each candidate's rows are
+            // read by id through its policy for the operation (both update
+            // clauses for an update).
+            PolicyExpr::InheritsFrom {
+                operation,
+                table_column,
+                id_column,
+                tables,
+                branch_column,
+            } => {
+                if !column(table_column, own)
+                    || !column(id_column, own)
+                    || branch_column
+                        .as_deref()
+                        .is_some_and(|branch| !column(branch, own))
+                {
+                    return false;
+                }
+                for name in tables {
+                    let Ok(target) = self.policies.table(name) else {
+                        return false;
+                    };
+                    let clauses = target.inherited_clauses(*operation).flatten().collect();
+                    // No link: the address names the target row from this
+                    // row, as an `INHERITS` reference does.
+                    if !self.inherit_clauses(target, *operation, clauses, BTreeSet::new(), None) {
+                        return false;
+                    }
+                }
+                true
+            }
+            // Reads no row: false outside a write check.
+            PolicyExpr::InsertedByThisTransaction => true,
             PolicyExpr::ExistsRel { .. } => false,
         }
     }
@@ -4421,6 +5091,21 @@ impl EvidenceWalk<'_> {
         &mut self,
         table: &Table,
         operation: Operation,
+        columns: BTreeSet<String>,
+        link: Option<Link>,
+    ) -> bool {
+        let clauses = table.policy(operation).into_iter().collect();
+        self.inherit_clauses(table, operation, clauses, columns, link)
+    }
+
+    /// [`Self::inherit`] through `clauses`, all of which a row must pass
+    /// (an `InheritsFrom` update's two): a pin any of them requires bounds
+    /// the rows.
+    fn inherit_clauses(
+        &mut self,
+        table: &Table,
+        operation: Operation,
+        clauses: Vec<&PolicyExpr>,
         mut columns: BTreeSet<String>,
         link: Option<Link>,
     ) -> bool {
@@ -4429,19 +5114,23 @@ impl EvidenceWalk<'_> {
             add_evidence(&mut self.out, &table.stored, None);
             return true;
         }
-        let Some(policy) = table.policy(operation) else {
+        if clauses.is_empty() {
             // No policy: the inherited check is false whatever the rows.
             return true;
-        };
+        }
         self.through.push(key);
-        let read = self.walk(policy, table, &mut columns, &mut BTreeSet::new());
+        let read = clauses
+            .iter()
+            .all(|policy| self.walk(policy, table, &mut columns, &mut BTreeSet::new()));
         self.through.pop();
         if !read {
             return false;
         }
-        let pin = conjuncts(policy)
-            .into_iter()
-            .find_map(|c| value_pin(table, c, self.session, self.kept));
+        let pin = clauses.iter().find_map(|policy| {
+            conjuncts(policy)
+                .into_iter()
+                .find_map(|c| value_pin(table, c, self.session, self.kept))
+        });
         self.linked_occurrence(table, pin, columns, link);
         true
     }
@@ -4564,7 +5253,12 @@ pub(super) fn stored_pins(
 
 /// `column = session value` required of the protected row itself: the
 /// policy is that comparison, or a conjunction containing it.
-fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(String, String)> {
+/// Also whether the value is `session.user` itself.
+fn row_pin(
+    table: &Table,
+    policy: &PolicyExpr,
+    session: &Session,
+) -> Option<(String, String, bool)> {
     use crate::tools::PolicyValue;
     match policy {
         PolicyExpr::Cmp {
@@ -4575,7 +5269,7 @@ fn row_pin(table: &Table, policy: &PolicyExpr, session: &Session) -> Option<(Str
             session_value_for(path, table.column_type(column), session)
                 .as_ref()
                 .and_then(canon_value)
-                .map(|value| (column.clone(), value))
+                .map(|value| (column.clone(), value, path.as_slice() == ["user"]))
         }
         PolicyExpr::And(list) => list.iter().find_map(|p| row_pin(table, p, session)),
         _ => None,
@@ -4595,7 +5289,7 @@ fn session_value_for(path: &[String], ty: Option<&ValueType>, session: &Session)
 
 /// Every array relation level under a parent of `parent` (whose rows
 /// carry `columns`), depth first, each with whether it qualifies for a
-/// correlation watch on its own (see [`Inner::correlations`]).
+/// correlation watch on its own (see [`Store::correlations`]).
 fn relation_levels(
     schema: &Schema,
     parent: &Table,
@@ -5117,20 +5811,20 @@ mod event_queue_tests {
             before.push_back(one_row_delta(), "notes");
         }
         assert!(matches!(
-            before.pop_front(Some(&[])),
+            before.pop_front(Some((&[], &Arc::from([])))),
             Some(SubscriptionEvent::Rejected { .. })
         ));
-        assert!(is_reset(&before.pop_front(Some(&[]))));
-        assert!(before.pop_front(Some(&[])).is_none());
+        assert!(is_reset(&before.pop_front(Some((&[], &Arc::from([]))))));
+        assert!(before.pop_front(Some((&[], &Arc::from([])))).is_none());
 
         let mut after = queue(2);
         for _ in 0..3 {
             after.push_back(one_row_delta(), "notes");
         }
         after.push_back(rejected(), "notes");
-        assert!(is_reset(&after.pop_front(Some(&[]))));
+        assert!(is_reset(&after.pop_front(Some((&[], &Arc::from([]))))));
         assert!(matches!(
-            after.pop_front(Some(&[])),
+            after.pop_front(Some((&[], &Arc::from([])))),
             Some(SubscriptionEvent::Rejected { .. })
         ));
     }
@@ -5144,7 +5838,7 @@ mod event_queue_tests {
         assert!(queue.reset_due());
         assert!(queue.pop_front(None).is_none());
         assert!(queue.reset_due());
-        assert!(is_reset(&queue.pop_front(Some(&[]))));
+        assert!(is_reset(&queue.pop_front(Some((&[], &Arc::from([]))))));
         assert!(queue.is_empty());
     }
 }

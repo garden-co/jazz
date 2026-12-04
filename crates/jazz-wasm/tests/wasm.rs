@@ -174,6 +174,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
         token.clone(),
         app_id.to_owned(),
         claimed_author.clone(),
+        None,
     )
     .expect("open with a verified device-account proof");
 
@@ -190,6 +191,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
             app_id.to_owned(),
             claimed_author.clone(),
             None,
+            None,
         )
         .expect("the exact verified proof admits the local worker follower"),
     )
@@ -200,6 +202,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
             token,
             "wrong-app".to_owned(),
             claimed_author,
+            None,
             None,
         )
         .is_err());
@@ -318,6 +321,7 @@ async fn public_wasm_large_values_hydrate_before_read_and_subscription_encoding(
             None,
             None,
             None,
+            None,
         )
         .expect("begin text upload");
     await_promise(text_upload.push(text.as_bytes().to_vec())).await;
@@ -336,6 +340,7 @@ async fn public_wasm_large_values_hydrate_before_read_and_subscription_encoding(
             None,
             None,
             None,
+            None,
         )
         .expect("begin bytea upload");
     await_promise(bytes_upload.push(bytes.clone())).await;
@@ -348,6 +353,7 @@ async fn public_wasm_large_values_hydrate_before_read_and_subscription_encoding(
             cells,
             "json".to_owned(),
             Some("update".to_owned()),
+            None,
             None,
             None,
             None,

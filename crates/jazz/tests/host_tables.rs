@@ -2,6 +2,7 @@
 //! (a server's catalogue and account journal), reachable before a `Db`
 //! opens on the file and through it afterwards, on the one connection.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use jazz::db::{
@@ -130,4 +131,48 @@ fn unrelated_tables_survive_host_table_writes() {
             .unwrap(),
         7
     );
+}
+
+/// Alice writes through a store opened with a concrete driver. Bob's independent
+/// reader sees the committed pair and never sees the pair from the rolled-back scope.
+#[test]
+fn typed_providers_share_the_host_write_contract() {
+    use jazz::host::HostReader;
+    use jazz::storage::{SqlConnection, Storage, managed_emulation::EmulatedObjectSql};
+
+    fn check<C: SqlConnection>(writer: C, reader: C) {
+        let file = StoreFile::from_storage(Storage::from_connection(writer)).unwrap();
+        let reader = HostReader::from_storage(Storage::from_connection(reader));
+        file.host_put_many(JOURNAL, &[pair(b"alice", b"kept")])
+            .unwrap();
+        let error = file
+            .host_write::<()>("refused_write", async |storage| {
+                storage
+                    .execute(
+                        "INSERT INTO _jazz_host_journal (k, v) VALUES (?1, ?2)",
+                        [b"bob".as_slice(), b"refused"],
+                    )
+                    .await
+                    .unwrap();
+                Err(jazz::db::Error::new(
+                    jazz::db::ErrorCode::WriteRejected,
+                    "refused",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(error.code, jazz::db::ErrorCode::WriteRejected);
+        assert_eq!(
+            reader.prefix(JOURNAL, b"").unwrap(),
+            [pair(b"alice", b"kept")]
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.sqlite");
+    check(
+        rusqlite::Connection::open(&path).unwrap(),
+        rusqlite::Connection::open(&path).unwrap(),
+    );
+    let host = EmulatedObjectSql::open_in_memory().unwrap();
+    check(host.clone().connect(), host.connect());
 }

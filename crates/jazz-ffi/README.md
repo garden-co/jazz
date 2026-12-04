@@ -50,6 +50,13 @@ with small smoke programs ([`tests/kotlin`](tests/kotlin),
   "storage": "memory" | "persistent", "dataDir": "./data", "contract": 2 }
 ```
 
+An end user's persistent store, or a scoped backend client's, goes in
+`dataDir/<account>/`, so each user of one directory has their own. An app
+without a user, and a trusted backend client, keep theirs in `dataDir`
+itself. An app without a user refuses a store there that a signed-in user
+wrote (an earlier version kept users' stores there): open it as that user,
+or delete it.
+
 **Backend clients** (Go and Rust servers; TS's `createJazzClient` with a
 `credential`, see `docs/content/docs/setup/backend-client.mdx`): a trusted
 machine that syncs through the app's main backend, the TS `createJazz` that
@@ -72,6 +79,9 @@ backend decides what the client is, reported by `backend_client()` /
   two bundle ids) when the client's `permissions` aren't the ones the main
   backend serves: reopen it with the app's published
   `jazz.permissions.json`. Closing such a handle leaves its parent open.
+  The session is the parent's, shared by every user: `session_state`,
+  `refresh`, `link`, `sign_out` and watching the session fail with kind
+  `"notSupported"` on such a handle.
 - `"scoped"`: it acts as its one user; `for_user` is refused (`Refused`,
   kind `"refused"`), as on a `for_user` handle or any other app.
 
@@ -80,7 +90,8 @@ A token trusted neither way fails the open with `Refused`.
 writes the client holds (its `for_user` handles' too) to reach the backend,
 as TS's `close({ timeoutMs })` (10 000 there by default): with memory
 storage, writes still unsent fail it with `Unsynced { pending }` (kind
-`"unsynced"`), and the app closes all the same; `0` closes at once.
+`"unsynced"`), and the app closes all the same. `0` waits for no writes; it
+isn't instant (see "Closing").
 
 **End users** (contract v2): `"serverUrl"` is the app's Jazz endpoint (its
 backend's `createJazz` handler, never the core) and `"auth"` says who signs
@@ -128,6 +139,9 @@ Linking reopens the account on the bearer: `clientEpoch` moves on.
   `"replaced"`; `Closed` without contract 2): fetch the new one when
   `clientEpoch` changes. Its `shutdown` / `jazz_close` leaves the session
   open.
+- A client that ends by itself (its bearer names no one at a renewal or a
+  handle's `refresh`) signs the session out: `signed-out`, a new
+  `clientEpoch`, and the old handles `Replaced`.
 - `refresh()` (the app's auth changed: ask the bearer and follow),
   `create_device_account()`, `restore_device_account(key)`,
   `reopen_device_account()`, `link_device_account()`,
@@ -135,10 +149,65 @@ Linking reopens the account on the bearer: `clientEpoch` moves on.
   `retry()` (as `recovery` says); C `jazz_session_call(s, method, args)`.
 - `watch(listener)` / `jazz_session_watch`: each snapshot, the current one
   first, and a last `{"kind": "closed"}` when the session closes.
+- On a handle it gave, `sign_out` and `link` fail with kind `"notSupported"`
+  and leave the handle open: use the session's `sign_out` and
+  `link_device_account`.
 - `shutdown()` / `jazz_session_close`: closes the session; its handles fail
-  `Closed`, its watches end, and no token callback runs after.
+  `Closed` and its watches end. No C token callback runs after; a Swift or
+  Kotlin token provider already asked may outlive it (see "Closing").
 
 Not yet: deleting a session account's store through its handle (refused).
+
+## Closing
+
+Every close (`shutdown`, `shutdown_within`, C `"close"` and the functions
+that free) gives the calls in flight the same guarantees:
+
+- Calls waiting on the server or the network (`wait_for_sync`, a global
+  tier, remote reads, `for_user`, `link`, `refresh`) fail `Closed`: when the
+  write drain (`timeout_ms`) ends on a root handle, at once with `0` and on
+  a `for_user` or session handle. What they sent may still apply, and a
+  later refusal of it is still reported.
+- Local work already started finishes, with 30 s as its backstop, and
+  stream sessions get up to 2 s to end. So closing takes about `timeout_ms`,
+  plus that: `0` is not instant. Nor is that a hard limit: work can't be
+  interrupted while it runs, and closing also waits for the store to close
+  (but not for a host name lookup in progress). Don't close on a UI thread.
+- A `for_user` or session handle closes only itself, and rolls back what it
+  began.
+- A session doesn't wait for the operation in flight, which fails `Closed`
+  and installs no client; an open it interrupted gets up to 2 s to let go of
+  its store. `Replaced` is only for a session that goes on: closing is
+  always `Closed`, and wins when both hold.
+- On the C ABI, closing waits for a token callback that is running, as the
+  host frees its `ctx` after: hosts make theirs cancellable. Through UniFFI
+  (Swift, Kotlin) it doesn't wait: a token provider already asked may still
+  run after `shutdown` returns, and what it gives is dropped.
+
+On the C ABI, `jazz_close`, `jazz_close_within` and `jazz_session_close`
+free, so nothing may run beside them. To close with calls in flight:
+
+1. `jazz_call(h, "close", {"timeoutMs"?})`, or
+   `jazz_session_call(s, "close", {})`: closes without freeing, beside any
+   other call, and again if need be. Keep its error (`unsynced`, say).
+2. Start no more calls, and wait for every call in flight, other closes
+   included.
+3. Free with `jazz_close` or `jazz_session_close`.
+4. Only then free the token callback's `ctx`.
+
+From inside a token callback do step 1 only and the rest later from
+another thread: waiting there deadlocks.
+
+The private store's callback (or UniFFI `PrivateStore`) runs on the
+client's own thread, which every other call waits for: from inside it, call
+nothing on the handle but `"close"` (UniFFI `shutdown`). There it waits for
+nothing and returns at once: the handle is closed, its calls fail `Closed`,
+no store or token callback starts after this one, and the client stops once
+the callback returns. It ignores a `timeoutMs` (UniFFI `shutdown_within`):
+nothing drains, so the writes it asks for and loses (memory storage,
+unsent) fail it `Unsynced { pending }` at once, mapped as any close's
+(`"unsynced"` in C, `Io` without contract 2). Free the handle later, from
+another thread.
 
 ## Lifecycle (as TS's)
 
@@ -146,11 +215,17 @@ Not yet: deleting a session account's store through its handle (refused).
   transaction (TS's default `transaction`). Its writes commit together and
   merge with concurrent ones, and its commit is never refused as a
   conflict. `begin()` / `txBegin {}` stays serializable.
+- **One open app per `dataDir`:** opening a persistent store another app
+  has open, in this process or another, is refused (kind `"refused"`): the
+  engine is its file's only writer. An open that follows a close, sign-out
+  or last drop in this process waits up to 5 s for it to finish. Share the
+  one handle, or give each app a `dataDir` of its own.
 - `disconnect()` / `reconnect()` (C `"disconnect"`, `"reconnect"`): leave
   the server, with local reads and writes going on, then resume sync.
 - `delete_client_storage()` / `"deleteClientStorage"`: closes the app and
-  deletes its local store, so the next open starts empty. It is refused,
-  and the app left open, while another open app holds the same `dataDir`.
+  deletes its local store, so the next open starts empty; open transactions
+  roll back and uploads abort first. The store stays locked until it is
+  gone.
   On the C ABI, free the handle with `jazz_close` afterwards, as after
   `signOut`.
 - `watch_mutation_errors(listener)` / `jazz_watch(h, "mutationErrors", …)`:
@@ -226,7 +301,7 @@ columns (`merge: "text"`) take plain string writes.
 - **Tiers:** reads and subscriptions take `"local"`, `"localFirst"`
   (default) or `"remote"`; writes and commits take `"local"` or `"global"`,
   the durability they wait for (`"edge"` is refused). UniFFI: `all_at`,
-  `one_at`, `insert_at`, `update_at`, `delete_at`, `subscribe_at`. C ABI:
+  `one_at`, `insert_at`, `update_at`, `delete_at`, `upsert_at`, `subscribe_at`. C ABI:
   `"tier"` in the args, or `{"query", "tier"}` for `jazz_subscribe`.
 - **waitForSync:** UniFFI `wait_for_sync(tier)`, C ABI `waitForSync {tier}`:
   returns once every write committed so far reaches `tier` (`local` returns
@@ -261,7 +336,9 @@ columns (`merge: "text"`) take plain string writes.
   `upsert {table, id, row}` write the row with this id: for a new id an
   insert (`row` then needs every required column, else `missing required
   field`), for an existing row the columns `row` names (a partial row
-  updates).
+  updates). At a tier (UniFFI `upsert_at(table, id, row, tier)`, C ABI
+  `"tier"`) they return once the write reached it, with the row as written
+  here: not as someone else may have changed it by then.
   `restore(table, id, patch?)` / `restore {table, id, patch?}` brings back a
   deleted row as it was, or with `patch` (a whole row) as its content; a
   patch naming another row's `id` is refused. Both
@@ -329,7 +406,7 @@ closes, each open subscription gets one last error, `Closed`
 callback is running, so the host may free `ctx` right after. Called from
 inside the callback, it doesn't wait. A subscription may be freed before or
 after `jazz_close`. No call on a handle may run concurrently with, or follow,
-its `jazz_close`.
+its `jazz_close`: with calls in flight, use `"close"` first (see "Closing").
 
 Listeners run on a thread owned by the subscription, so they may call back
 into the handle. Every method blocks and is safe to call from any thread.
@@ -352,3 +429,91 @@ reads and writes the stored values.
 
 Writes are local-first, as in jazz-app-support. A write that the server's permissions
 refuse is not refused by the call. It just never syncs.
+
+## End-to-end encryption
+
+An app that declares encrypted columns opens with a private store the host supplies: `JazzHandle.open_with_store`
+(UniFFI) or `jazz_open_encrypted` (C ABI) take a callback that answers the store's requests. UniFFI
+uses typed methods, with unsigned 64-bit revisions and incarnations and byte buffers. The config's
+`"environment"` names the deployment's environment (default `dev`). Opening such an app any other way is
+refused, naming the option. A device's schema has the plaintext types of its encrypted columns, so rows go
+in and out as ordinary JSON; writes of a space whose key the device does not hold yet wait for it
+(ten seconds at most). The store is called on the client's thread, one request at a time.
+
+The required UniFFI `load_all(scope, incarnation)` reads a single snapshot at startup. The host
+checks the scope marker in the same transaction as the document read and returns
+`PrivateStoreError::Wiped` if the scope is absent or its incarnation differs. An intact scope with
+no documents returns an empty sequence. Each document carries the name, bytes and revision from
+that snapshot. Jazz authenticates the records and uses the revisions for later saves.
+
+The UniFFI scope snapshot v1 result is a sequence of `ScopeDocument` records in field order
+`doc` (UTF-8), `bytes` (raw byte sequence), `revision` (unsigned 64-bit). The sequence, string
+and byte lengths are 32-bit big-endian and the revision is 64-bit big-endian. This adds a required
+method to the prerelease UniFFI callback interface. Regenerate the bindings with the matching
+library and update Swift and Kotlin stores together. The on-disk private-store formats are unchanged.
+
+A C callback request is JSON text `{ "op": ..., ... }`. Bytes are base64. Numbers that may exceed 2^53 use decimal text.
+
+| `op`        | Fields                                                    | Answer (JSON)                        |
+| ----------- | --------------------------------------------------------- | ------------------------------------ |
+| `openScope` | `scope`                                                   | the incarnation, as text             |
+| `load`      | `scope`, `doc`                                            | `{ "bytes", "revision" }`, or `null` |
+| `save`      | `scope`, `incarnation`, `doc`, `bytes`, `expected`/`null` | the new revision, as text            |
+| `list`      | `scope`                                                   | the document names                   |
+| `delete`    | `scope`                                                   | `null`                               |
+| `protect`   | `secret`                                                  | the protected blob, base64           |
+| `unprotect` | `blob`                                                    | the secret, base64                   |
+
+The C callback can opt into the existing `loadAllV1` encoding. When the `openScope` request
+includes `"loadAll":"v1"`, a host that supports it answers with
+`{"incarnation":"…","loadAll":"v1"}`. Jazz then sends `loadAllV1` with `scope` and `incarnation`.
+Return a JSON array of `{"doc":"…","bytes":"…","revision":"…"}` objects, or answer
+`wiped` for a missing or changed scope. Hosts that answer `openScope` with the incarnation
+as text continue to receive single-document requests.
+
+An answer is ok with its JSON, or not ok with `conflict` (the document's revision is not `expected`), `wiped`
+(the scope is not of that incarnation) or a message.
+
+Use `encryption_call(op, args_json)` for the runtime operations below. In C, pass `"encryptionCall"` to
+`jazz_call` with `{"op", "args"?}`.
+
+| Operations                                                                                | Purpose                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `waitUntilReady`, `state`, `reports`                                                      | Wait for account startup, inspect the loop, or drain pending reports as JSON objects. `waitUntilReady` takes an optional non-negative integer `timeoutMs` (default 30,000). |
+| `ready`, `resetAccount`                                                                   | Verify the account on demand, or reset it when the app enables account reset.                                                                                               |
+| `deviceId`, `devices`                                                                     | Read this device or list the account's devices.                                                                                                                             |
+| `challenge`, `answer`, `approvalCode`, `approve`                                          | Approve a device after comparing codes.                                                                                                                                     |
+| `remove`, `requestRemoval`, `completeRemovals`                                            | Remove a device or process removal requests.                                                                                                                                |
+| `recoveryCreate`, `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList` | Manage recovery. Register and restore accept a 24-word `phrase` or a 64-character hexadecimal `secret`.                                                                     |
+| `keysDeliver`, `keysRotate`, `keysRecoverRotation`                                        | Deliver keys or rotate a space's key.                                                                                                                                       |
+| `spaceRow`                                                                                | Resolve the address of a space. Pass its `table` and row `id`, then use the returned `scopeId` and `identifier` in the member row.                                          |
+| `prepareSpace`, `retryWithCurrentKey`                                                     | Prepare a space for a write or retry the write with the current key.                                                                                                        |
+| `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |
+
+`keysRotate` returns `{"delivered": number}` with the number of deliveries in the
+transaction that commits the new key, up to 100. The runtime delivers the key to the
+remaining members in the background. A failure in this pass produces a `delivery-failed`
+report with the space and reason.
+
+An encryption failure carries a `code` field. Store and database failures have the I/O kind. Other
+encryption failures have the refusal kind. A session (`jazz_session_open`) takes no store yet.
+
+### Space membership
+
+Pass the name of the table declared as the encryption scope and the space row's ID.
+Use `member_add(table, id, account_id, tier)`, `member_list(table, id)` and
+`member_remove(table, id, account_id)` on the UniFFI handle. In C, use these
+`jazz_call` methods:
+
+| Method         | Arguments                                 | Result                 |
+| -------------- | ----------------------------------------- | ---------------------- |
+| `memberAdd`    | `{ "table", "id", "accountId", "tier"? }` | Member row             |
+| `memberList`   | `{ "table", "id" }`                       | Visible member rows    |
+| `memberRemove` | `{ "table", "id", "accountId" }`          | Number of rows removed |
+
+A member row contains `id`, `scopeId`, `identifier` (the space row ID) and `accountId`.
+Add settles like an insert, with optional `local` or `global` durability. Adding an account that
+is already a member returns its existing row and writes nothing. Remove deletes
+the account's visible rows for the space in a serializable transaction and waits for
+the authority to accept it. A count of zero means there were no matching rows visible
+to the caller.

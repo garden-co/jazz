@@ -4,9 +4,9 @@ import JazzFFI
 /// Why a Jazz call failed.
 public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
     /// Refused: validation, permissions, or not supported yet.
-    case refused(String)
+    case refused(String, encryptionCode: String? = nil)
     /// Storage or network.
-    case io(String)
+    case io(String, encryptionCode: String? = nil)
     /// The client was closed.
     case closed
     /// A row or delta didn't decode into the bindings' types (stale bindings?).
@@ -18,8 +18,14 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
     case notSupported(String)
     /// A serializable transaction lost to another write: retrying may succeed.
     case conflict(String)
-    /// The calling task was cancelled.
+    /// The calling task was cancelled. A wait on the server it ended
+    /// changed nothing; a write it ended before the write was saved
+    /// locally wasn't made.
     case cancelled
+    /// The calling task was cancelled after the write was saved locally:
+    /// it stays queued and may still reach the server. Don't retry it; a
+    /// later refusal reaches `mutationErrors`.
+    case stillQueued(String)
     /// A `JazzSession`'s client kept past a change of user (or a sign-out):
     /// get the current one with `session.client()`.
     case replaced(String)
@@ -28,14 +34,15 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .refused(let message): return "refused: \(message)"
-        case .io(let message): return "io: \(message)"
+        case .refused(let message, _): return "refused: \(message)"
+        case .io(let message, _): return "io: \(message)"
         case .closed: return "closed"
         case .decoding(let message): return "decoding: \(message)"
         case .permissionDenied(let message): return "permission denied: \(message)"
         case .notSupported(let message): return "not supported yet: \(message)"
         case .conflict(let message): return "conflict: \(message)"
         case .cancelled: return "cancelled"
+        case .stillQueued(let message): return "still queued: \(message)"
         case .replaced(let message): return "replaced: \(message)"
         case .noUser(let message): return "no user: \(message)"
         }
@@ -58,6 +65,8 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
         switch error {
         case .Refused(let message): return JazzError.refused(message)
         case .Io(let message): return JazzError.io(message)
+        case .Encryption(let code, let reason, let io):
+            return io ? JazzError.io(reason, encryptionCode: code) : JazzError.refused(reason, encryptionCode: code)
         case .Closed: return JazzError.closed
         case .Permission(let message): return JazzError.permissionDenied(message)
         case .NotSupported(let message): return JazzError.notSupported(message)
@@ -71,6 +80,9 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
         case .NoUser(_, let message): return JazzError.noUser(message)
         // A trusted backend client's: a Swift app never opens one.
         case .BundleMismatch(_, _, let message): return JazzError.refused(message)
+        // A call its task's cancellation cut short (`Client.controlled`).
+        case .Interrupted(_, let queued, let message):
+            return queued ? JazzError.stillQueued(message) : JazzError.cancelled
         }
     }
 }
@@ -82,9 +94,16 @@ public struct Config: Sendable {
     public var storage: Storage
     public var appId: String?
     public var serverUrl: String?
+    /// Where a persistent store goes. An end user's is in
+    /// `dataDir/<account>/`, so each user of one directory has their own; an
+    /// app without a user refuses a store in `dataDir` itself that a
+    /// signed-in user wrote.
     public var dataDir: String?
     /// An end user signing in through the app's Jazz endpoint (`serverUrl`).
     public var auth: Auth?
+    /// Where this device keeps its encryption keys, for an app that declares
+    /// end-to-end encryption (an app that does is refused without it).
+    public var encryption: EncryptionConfig?
 
     /// Swift apps are clients (`.client`, `.local`); the app's backend runs
     /// in TypeScript (`createJazz`).
@@ -150,6 +169,12 @@ public struct Config: Sendable {
         case .bearer?: object["auth"] = .object(["bearer": .bool(true)])
         case nil: break
         }
+        if let encryption {
+            object["environment"] = .string(encryption.environment)
+            if !encryption.addCreatorAsMember {
+                object["addCreatorAsMember"] = .bool(false)
+            }
+        }
         return try Coding.json(JSONValue.object(object))
     }
 }
@@ -198,7 +223,15 @@ public final class Client: Sendable {
     {
         let json = try config.json(app: app)
         let handle: JazzHandle
-        if case .bearer(let tokens)? = config.auth {
+        if let encryption = config.encryption {
+            let store = StoreBridge(encryption.store)
+            var provider: Tokens?
+            if case .bearer(let tokens)? = config.auth { provider = Tokens(tokens) }
+            let tokens = provider
+            handle = try await run {
+                try JazzHandle.openWithStore(configJson: json, store: store, tokens: tokens)
+            }
+        } else if case .bearer(let tokens)? = config.auth {
             let provider = Tokens(tokens)
             handle = try await run { try JazzHandle.openWithTokens(configJson: json, tokens: provider) }
         } else {
@@ -210,7 +243,7 @@ public final class Client: Sendable {
     /// The signed-in user's account id (`session.user` in permissions).
     public func account() async throws -> Jazz.ID {
         try await Self.typed {
-            guard let account = try await Self.run({ try self.handle.account() }) else {
+            guard let account = try await self.controlled( { handle in try handle.account() }) else {
                 throw JazzError.refused("no one is signed in")
             }
             return account
@@ -221,8 +254,8 @@ public final class Client: Sendable {
     public func all<R>(_ query: Query<R>, tier: ReadTier? = nil) async throws -> [R] {
         try await Self.typed {
             let json = try query.json()
-            let rows = try await Self.run {
-                if let tier { try self.handle.allAt(queryJson: json, tier: tier.rawValue) } else { try self.handle.all(queryJson: json) }
+            let rows = try await self.controlled { handle in
+                if let tier { try handle.allAt(queryJson: json, tier: tier.rawValue) } else { try handle.all(queryJson: json) }
             }
             return try Coding.decode([R].self, rows, userInfo)
         }
@@ -235,7 +268,7 @@ public final class Client: Sendable {
     {
         try await Self.typed {
             let json = try selection.json()
-            let rows = try await Self.run { try self.handle.all(queryJson: json) }
+            let rows = try await self.controlled { handle in try handle.all(queryJson: json) }
             return try Coding.decode([T].self, rows, userInfo)
         }
     }
@@ -245,8 +278,8 @@ public final class Client: Sendable {
         try await Self.typed {
             let json = try query.json()
             guard
-                let row = try await Self.run({
-                    if let tier { try self.handle.oneAt(queryJson: json, tier: tier.rawValue) } else { try self.handle.one(queryJson: json) }
+                let row = try await self.controlled( { handle in
+                    if let tier { try handle.oneAt(queryJson: json, tier: tier.rawValue) } else { try handle.one(queryJson: json) }
                 })
             else {
                 return nil
@@ -260,11 +293,11 @@ public final class Client: Sendable {
     public func insert<I: Insert>(_ row: I, tier: WriteTier? = nil) async throws -> I.Row {
         try await Self.typed {
             let json = try Coding.json(row, userInfo)
-            let inserted = try await Self.run {
+            let inserted = try await self.controlled { handle in
                 if let tier {
-                    try self.handle.insertAt(table: I.Row.table, rowJson: json, tier: tier.rawValue)
+                    try handle.insertAt(table: I.Row.table, rowJson: json, tier: tier.rawValue)
                 } else {
-                    try self.handle.insert(table: I.Row.table, rowJson: json)
+                    try handle.insert(table: I.Row.table, rowJson: json)
                 }
             }
             return try Coding.decode(I.Row.self, inserted, userInfo)
@@ -277,11 +310,11 @@ public final class Client: Sendable {
     {
         try await Self.typed {
             let json = try Coding.json(patch, userInfo)
-            try await Self.run {
+            try await self.controlled { handle in
                 if let tier {
-                    try self.handle.updateAt(table: P.Row.table, id: id, patchJson: json, tier: tier.rawValue)
+                    try handle.updateAt(table: P.Row.table, id: id, patchJson: json, tier: tier.rawValue)
                 } else {
-                    try self.handle.update(table: P.Row.table, id: id, patchJson: json)
+                    try handle.update(table: P.Row.table, id: id, patchJson: json)
                 }
             }
         }
@@ -298,11 +331,11 @@ public final class Client: Sendable {
         async throws
     {
         try await Self.typed {
-            try await Self.run {
+            try await self.controlled { handle in
                 if let tier {
-                    try self.handle.deleteAt(table: R.table, id: id, tier: tier.rawValue)
+                    try handle.deleteAt(table: R.table, id: id, tier: tier.rawValue)
                 } else {
-                    try self.handle.delete(table: R.table, id: id)
+                    try handle.delete(table: R.table, id: id)
                 }
             }
         }
@@ -315,7 +348,7 @@ public final class Client: Sendable {
     /// Returns once every write made so far has reached `tier`.
     public func waitForSync(_ tier: WriteTier = .global) async throws {
         try await Self.typed {
-            try await Self.run { try self.handle.waitForSync(tier: tier.rawValue) }
+            try await self.controlled { handle in try handle.waitForSync(tier: tier.rawValue) }
         }
     }
 
@@ -324,11 +357,13 @@ public final class Client: Sendable {
     /// and rolls back when it throws, rethrowing that error. Inside, reads
     /// see the transaction's own writes. Its writes commit together and
     /// merge with concurrent ones, so its commit is never a conflict; it
-    /// works offline. Don't let `tx` escape `body`.
+    /// works offline. `body` runs on the caller's actor, so it can be
+    /// main-actor code. Don't let `tx` escape `body`.
     public func transaction<T: Sendable>(
-        commit tier: WriteTier? = nil, _ body: (Transaction) async throws -> T
+        commit tier: WriteTier? = nil, isolation: isolated (any Actor)? = #isolation,
+        _ body: (Transaction) async throws -> T
     ) async throws -> T {
-        try await run(transaction: { try self.handle.beginMergeable() }, commit: tier, body)
+        try await run(transaction: { try $0.beginMergeable() }, commit: tier, body)
     }
 
     /// Runs `body` in a serializable transaction (TS's
@@ -337,16 +372,28 @@ public final class Client: Sendable {
     /// `JazzError.conflict` means another write won: running the
     /// transaction again may succeed.
     public func serializableTransaction<T: Sendable>(
-        commit tier: WriteTier? = nil, _ body: (Transaction) async throws -> T
+        commit tier: WriteTier? = nil, isolation: isolated (any Actor)? = #isolation,
+        _ body: (Transaction) async throws -> T
     ) async throws -> T {
-        try await run(transaction: { try self.handle.begin() }, commit: tier, body)
+        try await run(transaction: { try $0.begin() }, commit: tier, body)
     }
 
+    /// Runs on the caller's actor (`isolation`), so `body` may be a closure
+    /// of main-actor code, as in a SwiftUI view. A task cancelled before
+    /// the commit rolls back; once the commit has begun, it stands (a
+    /// cancelled wait for its tier throws `stillQueued`).
     func run<T: Sendable>(
-        transaction begin: @escaping @Sendable () throws -> JazzFFI.Transaction,
-        commit tier: WriteTier?, _ body: (Transaction) async throws -> T
+        transaction begin: @escaping @Sendable (JazzHandle) throws -> JazzFFI.Transaction,
+        commit tier: WriteTier?, isolation: isolated (any Actor)? = #isolation,
+        _ body: (Transaction) async throws -> T
     ) async throws -> T {
-        let ffi = try await Self.typed { try await Self.run(begin) }
+        if _Concurrency.Task.isCancelled { throw JazzError.cancelled }
+        // One control for the transaction: its commit obeys it.
+        let control = CallControl(timeoutMs: nil)
+        let view = handle.controlled(control: control)
+        // Not `typed`: its closure would leave the caller's actor.
+        let ffi: JazzFFI.Transaction
+        do { ffi = try await Self.run { try begin(view) } } catch { throw JazzError.wrap(error) }
         let tx = Transaction(ffi, implementations: implementations)
         let result: T
         do {
@@ -355,7 +402,19 @@ public final class Client: Sendable {
             try? await Self.run { try ffi.rollback() }
             throw error
         }
-        try await Self.typed { try await Self.run { try ffi.commit(tier: tier?.rawValue) } }
+        if _Concurrency.Task.isCancelled {
+            try? await Self.run { try ffi.rollback() }
+            throw JazzError.cancelled
+        }
+        do {
+            try await withTaskCancellationHandler {
+                try await Self.run { try ffi.commit(tier: tier?.rawValue) }
+            } onCancel: {
+                control.cancel()
+            }
+        } catch {
+            throw JazzError.wrap(error)
+        }
         return result
     }
 
@@ -446,6 +505,22 @@ public final class Client: Sendable {
             return try await body()
         } catch {
             throw JazzError.wrap(error)
+        }
+    }
+
+    /// Runs a blocking jazz-ffi call through a view of the handle that the
+    /// calling task's cancellation ends (TS's and Kotlin's cancellable
+    /// waits): a wait on the server stops at once, throwing `cancelled`,
+    /// or `stillQueued` for a write already saved locally. A task cancelled
+    /// before the call starts nothing.
+    func controlled<T: Sendable>(_ call: @escaping @Sendable (JazzHandle) throws -> T) async throws -> T {
+        if _Concurrency.Task.isCancelled { throw JazzError.cancelled }
+        let control = CallControl(timeoutMs: nil)
+        let view = handle.controlled(control: control)
+        return try await withTaskCancellationHandler {
+            try await Self.run { try call(view) }
+        } onCancel: {
+            control.cancel()
         }
     }
 

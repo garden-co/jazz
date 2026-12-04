@@ -4,6 +4,7 @@
 //! Queries compare it by cell, never by content (SPEC 19.5).
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -646,7 +647,7 @@ fn sqlite_rolling_back_an_append_keeps_the_committed_value() {
                 Default::default(),
             )
             .await?;
-        db.rollback_sqlite_transaction_for_test();
+        jazz::db::block_on(db.rollback_sqlite_transaction_for_test());
         Err(jazz::db::Error::new(
             jazz::db::ErrorCode::Storage,
             "disk I/O error".to_owned(),
@@ -1175,6 +1176,46 @@ fn idle_ticks_run_no_reclaim_pass_until_something_is_released() {
     assert!(
         db.large_value_reclaim_passes_for_test() <= passes + 1,
         "once the queue is empty, idle ticks run no pass"
+    );
+}
+
+/// Writes that hold no large value run no reclaim pass, though each
+/// changes rows: a pass opens a transaction and runs several statements,
+/// which a server would otherwise pay after every such write. A large
+/// value released later is still reclaimed: see
+/// `idle_ticks_run_no_reclaim_pass_until_something_is_released`.
+///
+/// ```
+/// alice writes small notes, tick after each   no pass: nothing to free
+/// ```
+///
+/// White-box on purpose: the pass count is the contract, which no read
+/// observes.
+#[test]
+fn writes_without_large_values_run_no_reclaim_pass() {
+    let db = db();
+    insert(&db, 1, &text(60, LARGE), b"");
+    block_on(db.tick()).unwrap();
+    let passes = db.large_value_reclaim_passes_for_test();
+    for n in 0..10u8 {
+        block_on(db.insert(
+            "notes",
+            BTreeMap::from([(
+                "doc".to_owned(),
+                Value::String(serde_json::json!({ "n": n }).to_string()),
+            )]),
+            InsertOptions {
+                row_id: Some(row(100 + n)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        block_on(db.tick()).unwrap();
+    }
+    assert_eq!(
+        db.large_value_reclaim_passes_for_test(),
+        passes,
+        "small writes leave nothing to reclaim"
     );
 }
 

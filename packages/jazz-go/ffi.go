@@ -43,10 +43,13 @@ var ffi struct {
 	stringFree  func(s uintptr)
 	generateKey func(err *uintptr) uintptr
 	malloc      func(n uintptr) uintptr
+	threadSelf  func() uintptr
+
+	// End-to-end encryption, nil with a libjazz_ffi that predates it.
+	openEncrypted func(config *byte, tokenCb uintptr, tokenCtx uintptr, storeCb uintptr, storeCtx uintptr, err *uintptr) uintptr
 
 	// Backend-client calls, nil with a libjazz_ffi that predates them.
-	forUser     func(h uintptr, userID, claims *byte, err *uintptr) uintptr
-	closeWithin func(h uintptr, timeoutMs uint64, err *uintptr) int32
+	forUser func(h uintptr, userID, claims *byte, err *uintptr) uintptr
 
 	// Sessions, nil with a libjazz_ffi that predates them.
 	sessionOpen  func(config *byte, cb uintptr, ctx uintptr, err *uintptr) uintptr
@@ -56,7 +59,7 @@ var ffi struct {
 	sessionClose func(s uintptr)
 
 	// The C callbacks, made once: each gets a Go id as its ctx.
-	subscriptionCallback, tokenCallback uintptr
+	subscriptionCallback, tokenCallback, storeCallback uintptr
 }
 
 // loadFFI loads the library and binds the C ABI, once.
@@ -91,8 +94,9 @@ func bind() error {
 		purego.RegisterFunc(fn, sym)
 	}
 	for name, fn := range map[string]any{
-		"jazz_for_user": &ffi.forUser, "jazz_close_within": &ffi.closeWithin,
-		"jazz_session_open": &ffi.sessionOpen, "jazz_session_call": &ffi.sessionCall,
+		"jazz_for_user":       &ffi.forUser,
+		"jazz_open_encrypted": &ffi.openEncrypted,
+		"jazz_session_open":   &ffi.sessionOpen, "jazz_session_call": &ffi.sessionCall,
 		"jazz_session_jazz": &ffi.sessionJazz, "jazz_session_watch": &ffi.sessionWatch,
 		"jazz_session_close": &ffi.sessionClose,
 	} {
@@ -101,8 +105,10 @@ func bind() error {
 		}
 	}
 	purego.RegisterLibFunc(&ffi.malloc, libc, "malloc")
+	purego.RegisterLibFunc(&ffi.threadSelf, libc, "pthread_self")
 	ffi.subscriptionCallback = purego.NewCallback(onSubscription)
 	ffi.tokenCallback = purego.NewCallback(onToken)
+	ffi.storeCallback = purego.NewCallback(onStore)
 	return nil
 }
 

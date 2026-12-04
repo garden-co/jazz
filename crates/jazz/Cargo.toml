@@ -23,14 +23,24 @@ path = "src/lib.rs"
 [features]
 # Jazz is the common semantic library. Process and target shells select
 # transport and compression capabilities explicitly.
-default = []
-runtime = ["dep:jsonwebtoken", "dep:tokio", "jazz-model/runtime"]
+default = ["sqlite"]
+sqlite = ["jazz-db/sqlite"]
+runtime = ["sqlite", "dep:jsonwebtoken", "dep:tokio", "jazz-model/runtime"]
 # See jazz-db's `sql-trace`.
 sql-trace = ["jazz-db/sql-trace"]
 # See jazz-db's `durable-object-limits`.
 durable-object-limits = ["jazz-db/durable-object-limits"]
 # See jazz-db's `managed-storage-emulation`.
 managed-storage-emulation = ["testing", "jazz-db/managed-storage-emulation"]
+# See jazz-db's `e2ee-client`.
+e2ee-client = ["jazz-db/e2ee-client"]
+# Encrypted text merges (E2EE §5.7), until they ship: the deploy accepts a
+# text strategy on an encrypted `string` column only with this on.
+e2ee-text-merge = [
+  "jazz-db/e2ee-text-merge",
+  "jazz-model/e2ee-text-merge",
+  "jazz-protocol/e2ee-text-merge",
+]
 testing = [
   "runtime",
   "jazz-types/testing",
@@ -54,6 +64,7 @@ jazz-types.workspace = true
 jazz-model.workspace = true
 jazz-protocol.workspace = true
 jazz-db.workspace = true
+jazz-text.workspace = true
 bytes = "1"
 jazz-compression.workspace = true
 postcard = { version = "1.1.3", features = ["alloc"] }
@@ -89,6 +100,8 @@ jsonschema = { version = "0.42", default-features = false }
 divan.workspace = true
 jazz-benchmark-guard = { path = "../benchmark-guard" }
 hdrhistogram = "7.5.4"
+# The reference merge, for tests that derive encrypted text merges.
+jazz-text.workspace = true
 tempfile = "3.27.0"
 tar = "0.4"
 libc = "0.2"
@@ -96,7 +109,6 @@ criterion = "0.5"
 flate2 = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 insta = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto", "use_pem"] }
 futures = "0.3"
 tokio = { version = "1", features = [
@@ -127,6 +139,10 @@ harness = false
 name = "fanout_policy_tables"
 harness = false
 
+[[bench]]
+name = "open_lineage"
+harness = false
+
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
@@ -138,3 +154,7 @@ path = "tests/durable_file.rs"
 [[test]]
 name = "maintained_differential"
 path = "tests/maintained_differential.rs"
+
+[[test]]
+name = "pinned_policy_differential"
+path = "tests/pinned_policy_differential.rs"

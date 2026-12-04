@@ -11,6 +11,10 @@ rust-version.workspace = true
 include = ["src/**", "build.rs", "README.md"]
 
 [features]
+# End-to-end encryption for device apps (`Config::encryption`: the runtime
+# over a private store the app supplies) and keyless backends. Off, an app
+# that declares encryption is refused.
+e2ee-client = ["dep:jazz-e2ee-client", "jazz/e2ee-client"]
 # Unstable, not part of a release yet: the app's Jazz endpoint (`endpoint`),
 # a native main server for an app's users. Run main backends with TS
 # `createJazz`.
@@ -31,12 +35,15 @@ test-relay = [
 ]
 
 [dependencies]
+# Reads an old store's authors before the engine opens it.
+rusqlite = "0.40"
 axum = { version = "0.8.9", optional = true, default-features = false, features = [
   "http1",
   "tokio",
   "ws",
 ] }
 jazz = { workspace = true, features = ["runtime"] }
+jazz-e2ee-client = { workspace = true, optional = true }
 jazz-native-transport.workspace = true
 base64 = "0.22"
 jazz-text.workspace = true
@@ -44,7 +51,7 @@ futures-core = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 hmac = { version = "0.12", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", optional = true }
@@ -58,6 +65,15 @@ tokio-tungstenite = { version = "0.29", optional = true, default-features = fals
 # Only for the `test-relay` feature (the `jazz-app-test-relay` bin).
 futures = { version = "0.3", optional = true }
 
+# The store's and a new device key's locks on Android, where std's file
+# locks are "not supported" (`lifecycle::flock`).
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+# `lifecycle::flock`'s tests run it on Linux, beside std's lock.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "jazz-app-test-relay"
 path = "src/bin/jazz-app-test-relay.rs"
@@ -68,6 +84,9 @@ name = "test_relay_bin"
 required-features = ["test-relay"]
 
 [dev-dependencies]
+# Signs device-account proofs of a chosen length (the founding route's cap).
+ed25519-dalek = "2"
+jazz-e2ee-client = { workspace = true, features = ["testing"] }
 hmac = "0.12"
 sha2 = "0.10"
 jazz-codegen = { path = "../jazz-codegen" }
@@ -75,8 +94,11 @@ jazz-server = { path = "../jazz-server", features = ["test"] }
 futures = "0.3"
 postcard = { version = "1.1.3", features = ["alloc"] }
 rusqlite = "0.40"
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio = { version = "1", features = [
   "rt-multi-thread",
   "macros",
@@ -97,3 +119,7 @@ required-features = ["axum"]
 [[test]]
 name = "endpoint"
 required-features = ["unstable-endpoint"]
+
+[[test]]
+name = "endpoint_browser_founding"
+required-features = ["unstable-endpoint", "e2ee-client"]

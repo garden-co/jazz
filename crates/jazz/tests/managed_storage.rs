@@ -10,6 +10,7 @@
 //! restarts.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -20,12 +21,12 @@ use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
 use jazz::records::Value;
 use jazz::storage::Storage;
-use jazz::storage::managed_emulation::EmulatedObjectSql;
+use jazz::storage::managed_emulation::{EmulatedConnection, EmulatedObjectSql};
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
 use common::{allow_all_policies, compile_schema};
 
-fn open_on(sql: EmulatedObjectSql) -> Db {
+fn open_on(sql: EmulatedObjectSql) -> Db<EmulatedConnection> {
     let schema = compile_schema(
         &SchemaBuilder::new()
             .table(
@@ -45,7 +46,7 @@ fn open_on(sql: EmulatedObjectSql) -> Db {
                 author: AuthorSubject::SYSTEM,
             },
         ),
-        Storage::from_backend(sql),
+        Storage::from_connection(sql.connect()),
     ))
     .unwrap()
 }
@@ -64,7 +65,7 @@ fn row(id: u8) -> InsertOptions {
     }
 }
 
-fn seats(db: &Db) -> Vec<CurrentRow> {
+fn seats(db: &Db<EmulatedConnection>) -> Vec<CurrentRow> {
     let prepared = db.prepare_query(&Query::from("seats")).unwrap();
     block_on(db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly))).unwrap()
 }
@@ -209,7 +210,7 @@ fn a_transaction_handles_stage_is_refused_on_managed_storage() {
 /// ```
 #[test]
 fn a_write_failing_partway_leaves_nothing_on_managed_storage() {
-    use jazz::storage::Backend as _;
+    use jazz::storage::Cursor as _;
     let sql = EmulatedObjectSql::open_in_memory().unwrap();
     let db = open_on(sql.clone());
     let mut first = seat("A", false);

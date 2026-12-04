@@ -95,19 +95,32 @@ const benchmarkSmokeMode = (mode) => {
   assert.notEqual(endIndex, -1, `unterminated --${mode} benchmark smoke mode`);
   return benchmarkSmokeGate.slice(startIndex + start.length, endIndex);
 };
+// The text merge corpus must pass natively on each OS a client runs on, so
+// these two run on Blacksmith's macOS and Windows runners.
+const nonLinuxRunners = {
+  "test-text-merge-corpus-macos": "blacksmith-6vcpu-macos-15",
+  "test-text-merge-corpus-windows": "blacksmith-8vcpu-windows-2025",
+};
 const assertUsesBlacksmithRunner = (jobName, jobSource) => {
+  if (Object.hasOwn(nonLinuxRunners, jobName)) {
+    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}\n`));
+    return;
+  }
   const cpu = [
     "lint",
     "test-rust-workspace",
     "test-storage-compat",
     "test-durable-object-limits",
+    "test-wasm-durable-object",
     "test-ts",
     "test-react-native",
     "test-go",
     "test-go-ts-backend",
     "test-crates-package",
     "test-jazz-ffi-bindings",
+    "test-kotlin",
     "test-kotlin-android",
+    "test-kotlin-android-emulator",
     "warm-native-builds",
   ].includes(jobName)
     ? 16
@@ -120,6 +133,8 @@ const rnNativeArtifactPushPaths = [
   "Cargo.toml",
   "crates/jazz/**",
   "crates/jazz-compression/**",
+  "crates/jazz-e2ee/**",
+  "crates/jazz-e2ee-client/**",
   "crates/jazz-native-relay/**",
   "crates/jazz-native-transport/**",
   "crates/jazz-rn/**",
@@ -193,12 +208,14 @@ const assertSuiteS3ConfigurationBoundary = (source) => {
     "test-rust-workspace",
     "test-storage-compat",
     "test-durable-object-limits",
+    "test-wasm-durable-object",
     "test-ts",
     "test-go",
     "test-go-ts-backend",
     "test-crates-package",
     "test-jazz-ffi-bindings",
     "test-kotlin-android",
+    "test-kotlin-android-emulator",
   ]) {
     const parsedJob = document.jobs[name];
     assert.equal(parsedJob.env, undefined, `${name} must not configure S3 at job scope`);
@@ -284,7 +301,7 @@ const assertEntryCacheTrustBoundary = (source) => {
   );
   assert.equal(
     warm.if,
-    "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.main-coverage.outputs.covered == 'true'",
+    "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.main-coverage.outputs.covered == 'true' && needs.main-coverage.outputs.head == 'true'",
   );
   assert.deepEqual(warm.needs, ["main-coverage"]);
   assert.deepEqual(warm.permissions, { contents: "read", "id-token": "write", packages: "read" });
@@ -395,7 +412,7 @@ const assertEntryCacheTrustBoundary = (source) => {
     contents: "read",
     statuses: "read",
   });
-  assert.equal(mainCoverage.steps.length, 2);
+  assert.equal(mainCoverage.steps.length, 3);
   assert.equal(
     mainCoverage.steps[0].uses,
     "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
@@ -403,6 +420,10 @@ const assertEntryCacheTrustBoundary = (source) => {
   assert.equal(mainCoverage.steps[0].with["persist-credentials"], false);
   assert.match(mainCoverage.steps[1].run, /dev\/ci\/main-push-coverage\.sh /);
   assert.match(mainCoverage.steps[1].run, /echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"/);
+  // Only the push still at main's head warms, so a landed group's
+  // per-PR pushes do not race each other for one native cache key.
+  assert.match(mainCoverage.steps[2].run, /repos\/\$\{REPO\}\/git\/ref\/heads\/main/);
+  assert.match(mainCoverage.steps[2].run, /echo "head=true" >> "\$\{GITHUB_OUTPUT\}"/);
 
   // Only dispatched runs may write a commit status, and only test-rust's own.
   assert.deepEqual(Object.keys(dispatchedStatus).sort(), [
@@ -430,14 +451,30 @@ const assertEntryCacheTrustBoundary = (source) => {
     "steps",
     "timeout-minutes",
   ]);
-  assert.match(fullSuiteStatus.if, /^always\(\) && needs\.test-rust\.result == 'success' && \(/);
+  // full-suite reads the suite results directly (test-rust's own success per
+  // event), so the merge group's tail skips one job hop.
+  assert.match(fullSuiteStatus.if, /^always\(\) && \(\n/);
+  assert.match(
+    fullSuiteStatus.if,
+    /github\.event_name == 'workflow_dispatch' && needs\.untrusted\.result == 'success' && needs\.trusted\.result == 'skipped' \|\|\n/,
+  );
+  assert.match(
+    fullSuiteStatus.if,
+    /github\.event_name == 'push' && needs\.trusted\.result == 'success' \|\|\n/,
+  );
   assert.match(
     fullSuiteStatus.if,
     /github\.event_name == 'pull_request' && needs\.trusted\.result == 'success' && github\.base_ref == 'release'\n/,
   );
   assert.doesNotMatch(fullSuiteStatus.if, /head_ref/);
-  assert.doesNotMatch(fullSuiteStatus.if, /needs\.untrusted/);
-  assert.deepEqual(fullSuiteStatus.needs, ["trusted", "test-rust"]);
+  // An untrusted suite result counts for dispatches only: a pull request's
+  // untrusted (fast-scope) run must never post full-suite.
+  assert.equal([...fullSuiteStatus.if.matchAll(/needs\.untrusted/g)].length, 1);
+  assert.match(
+    fullSuiteStatus.if,
+    /github\.event_name == 'workflow_dispatch' && needs\.untrusted\./,
+  );
+  assert.deepEqual(fullSuiteStatus.needs, ["untrusted", "trusted"]);
   assert.deepEqual(fullSuiteStatus.permissions, { contents: "read", statuses: "write" });
   assert.equal(fullSuiteStatus.steps.length, 2);
   assert.equal(
@@ -655,7 +692,7 @@ test("Rust tool installation is pinned, allowlisted, and action-download indepen
     ["cargo-nextest@0.9.143", "cargo-nextest", "0.9.143", true],
     // cargo-zigbuild is needed only for hosted Linux package cross-builds;
     // the provisioned bundle intentionally does not include Zig.
-    ["cargo-zigbuild@0.20.1", "cargo-zigbuild", "0.20.1", false],
+    ["cargo-zigbuild@0.24.1", "cargo-zigbuild", "0.24.1", false],
     ["wasm-pack@0.13.1", "wasm-pack", "0.13.1", true],
   ]) {
     if (provisioned)
@@ -691,7 +728,7 @@ test("Rust tool installation is pinned, allowlisted, and action-download indepen
   assert.doesNotMatch(installRustToolScript, /rm -rf/);
   assert.match(installRustToolScript, /echo "\$\{install_root\}\/bin" >> "\$\{GITHUB_PATH/);
   assert.match(setupBuildAction, /tool: sccache@0\.15\.0/);
-  assert.match(packageBuild, /tool: cargo-zigbuild@0\.20\.1/);
+  assert.match(packageBuild, /tool: cargo-zigbuild@0\.24\.1/);
   assert.throws(
     () => assert.match(installRustToolScript.replace(" --locked", ""), / --locked/),
     /--locked/,
@@ -753,13 +790,13 @@ test("trusted runners consume the validated immutable tool bundle", () => {
   assert.match(setupBuildAction, /steps\.provisioned-tools\.outputs\.active != 'true'/);
   assert.match(installRustTool, /steps\.provisioned-tool\.outputs\.active != 'true'/);
   assert.match(toolBundleValidator, /BUNDLE_ROOT = "\/opt\/jazz-ci\/toolchains\/v1"/);
-  for (const value of ["1.93.1", "0.15.0", "0.9.143", "0.13.1", "0.2.117"]) {
+  for (const value of ["1.100.0", "0.15.0", "0.9.143", "0.13.1", "0.2.117"]) {
     assert.match(toolBundleValidator, new RegExp(value.replaceAll(".", "\\.")));
   }
   assert.match(setupBuildAction, /sccache --show-stats/);
   assert.match(
     setupBuildAction,
-    /echo "RUSTC=\/opt\/jazz-ci\/toolchains\/v1\/rustup\/toolchains\/1\.93\.1-x86_64-unknown-linux-gnu\/bin\/rustc" >> "\$\{GITHUB_ENV\}"/,
+    /echo "RUSTC=\/opt\/jazz-ci\/toolchains\/v1\/rustup\/toolchains\/1\.100\.0-x86_64-unknown-linux-gnu\/bin\/rustc" >> "\$\{GITHUB_ENV\}"/,
   );
   assert.match(setupBuildAction, /Jobs are clients only/);
   assert.match(
@@ -821,7 +858,7 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   assert.match(aggregate, /if: always\(\)/);
   assert.match(
     aggregate,
-    /needs:\s*\[\s*test-rust-workspace,\s*test-storage-compat,\s*test-durable-object-limits,\s*test-jazz-ffi-bindings,\s*test-crates-package,\s*test-kotlin,\s*test-kotlin-android,?\s*\]/,
+    /needs:\s*\[\s*test-rust-workspace,\s*test-storage-compat,\s*test-durable-object-limits,\s*test-jazz-ffi-bindings,\s*test-crates-package,\s*test-kotlin,\s*test-kotlin-android,\s*test-kotlin-android-emulator,\s*text-merge-changes,\s*test-text-merge-corpus-macos,\s*test-text-merge-corpus-windows,?\s*\]/,
   );
   assert.match(aggregate, /test "\$\{WORKSPACE_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{STORAGE_COMPAT_RESULT\}" = success/);
@@ -830,6 +867,16 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   assert.match(aggregate, /test "\$\{CRATES_PACKAGE_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{KOTLIN_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_RESULT\}" = success/);
+  assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_EMULATOR_RESULT\}" = success/);
+  // The macOS and Windows text merge corpus jobs run unless the change
+  // detection succeeded and said the merge is unchanged; the aggregate's
+  // handling of their outcomes is executed in the test below.
+  for (const corpus of ["test-text-merge-corpus-macos", "test-text-merge-corpus-windows"])
+    assert.equal(
+      parse(workflowSuite).jobs[corpus].if,
+      "${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}",
+      `${corpus} runs unless the detection succeeded and said "unchanged"`,
+    );
   assert.throws(
     () => assert.match(localCi.replace("--exact --ignored", "--ignored"), /--exact --ignored/),
     /exact/,
@@ -960,12 +1007,14 @@ test("shared Rust cache writes are main and merge-group only while trusted PRs r
     "test-rust-workspace",
     "test-storage-compat",
     "test-durable-object-limits",
+    "test-wasm-durable-object",
     "test-ts",
     "test-go",
     "test-go-ts-backend",
     "test-crates-package",
     "test-jazz-ffi-bindings",
     "test-kotlin-android",
+    "test-kotlin-android-emulator",
   ]) {
     const source = job(name);
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN \}\}/);
@@ -1665,7 +1714,7 @@ test("TypeScript CI overlaps independent Node and browser suites after one artif
   assert.match(runner, /public export surface is incomplete/);
   assert.match(runner, /producer receipt is checked before either suite starts/);
   assert.match(runner, /correctness-artifact-producer\.mjs/);
-  assert.match(runner, /--concurrency=3/);
+  assert.match(runner, /--concurrency-limit=3\b/);
   assert.match(
     runner,
     /browser_tests_command=.*pnpm --parallel --filter jazz-tools --filter inspector --filter band-chat-nextjs-betterauth --filter record-player-next-betterauth --filter auth-workos-chat test:browser/,
@@ -1881,7 +1930,7 @@ test("missing public exports or inspector assets prevent both TypeScript suites 
     // The real runner and verifier resolve from cwd, so this is a controlled
     // checkout rather than a mutation of the developer's generated dist. Lint
     // CI deliberately has no Jazz Tools build before it runs this contract.
-    for (const source of ["run-ts-tests.sh", "verify-jazz-tools-exports.mjs"])
+    for (const source of ["run-ts-tests.sh", "with-test-env.sh", "verify-jazz-tools-exports.mjs"])
       write(`dev/gates/${source}`, fs.readFileSync(path.join(root, "dev/gates", source), "utf8"));
     write("dev/artifacts/correctness-artifact-producer.mjs", "process.exit(0);\n");
     write("crates/jazz-napi/package.json", JSON.stringify({ type: "commonjs" }));
@@ -2189,6 +2238,7 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     "test-rust-workspace",
     "test-storage-compat",
     "test-durable-object-limits",
+    "test-wasm-durable-object",
     "test-ts",
     "test-react-native",
     "test-jazz-ffi-bindings",
@@ -2197,6 +2247,8 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     "test-go-ts-backend",
     "test-kotlin",
     "test-kotlin-android",
+    "test-kotlin-android-emulator",
+    "text-merge-changes",
   ])
     assert.equal(
       suite.jobs[name].if,
@@ -2219,12 +2271,17 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
       "test-jazz-ffi-bindings",
       "test-kotlin",
       "test-kotlin-android",
+      "test-kotlin-android-emulator",
       "test-next-trace",
       "test-react-native",
       "test-rust",
       "test-rust-workspace",
       "test-storage-compat",
+      "test-text-merge-corpus-macos",
+      "test-text-merge-corpus-windows",
       "test-ts",
+      "test-wasm-durable-object",
+      "text-merge-changes",
       "warm-native-builds",
     ],
     "a new suite job must declare which scope runs it",
@@ -2430,4 +2487,45 @@ test("the native build cache key's hashFiles is evaluated only before setup", ()
   ).step;
   assert.equal(warmRestore.id, "native-builds");
   assert.doesNotMatch(save.with.key, /hashFiles/);
+});
+
+test("the Rust aggregate fails when either text merge corpus job fails, and skips pass only on a detected no-change", () => {
+  // Executes the aggregate's own script as GitHub runs it (bash -e -o
+  // pipefail) over the outcomes that matter, rather than matching its text.
+  const step = parse(workflowSuite).jobs["test-rust"].steps.find(
+    ({ name }) => name === "Require all Rust partitions",
+  );
+  const passing = Object.fromEntries(
+    Object.keys(step.env)
+      .filter((name) => name.endsWith("_RESULT"))
+      .map((name) => [name, "success"]),
+  );
+  const run = (overrides) =>
+    spawnSync("bash", ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step.run], {
+      env: { PATH: process.env.PATH, ...passing, TEXT_MERGE_CHANGED: "true", ...overrides },
+      encoding: "utf8",
+    }).status;
+  assert.equal(run({}), 0, "everything passed");
+  for (const os of ["MACOS", "WINDOWS"]) {
+    const job = `TEXT_MERGE_CORPUS_${os}_RESULT`;
+    for (const outcome of ["failure", "cancelled", ""])
+      assert.notEqual(run({ [job]: outcome }), 0, `${job}=${outcome || "(empty)"} must fail`);
+    assert.notEqual(run({ [job]: "skipped" }), 0, `${job} skipped on a detected change`);
+    assert.notEqual(
+      run({ [job]: "skipped", TEXT_MERGE_CHANGED: "false", TEXT_MERGE_CHANGES_RESULT: "failure" }),
+      0,
+      `${job} skipped after a failed detection`,
+    );
+  }
+  const unchanged = {
+    TEXT_MERGE_CHANGED: "false",
+    TEXT_MERGE_CORPUS_MACOS_RESULT: "skipped",
+    TEXT_MERGE_CORPUS_WINDOWS_RESULT: "skipped",
+  };
+  assert.equal(run(unchanged), 0, "both skipped on a detected no-change");
+  assert.notEqual(
+    run({ ...unchanged, TEXT_MERGE_CORPUS_MACOS_RESULT: "failure" }),
+    0,
+    "macOS failed while Windows skipped",
+  );
 });

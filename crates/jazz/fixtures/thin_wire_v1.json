@@ -72,6 +72,10 @@
     {
       "name": "abortStream",
       "frame_hex": "04121107"
+    },
+    {
+      "name": "updateLargeValuesWithOptions",
+      "frame_hex": "04131205746f646f73111111111111111111111111111111110109025b5d167b2268656164223a7b2276616c756573223a7b7d7d7d010474782d31"
     }
   ],
   "responses": [

@@ -42,13 +42,15 @@ pub(crate) enum Command {
     Shutdown(oneshot::Sender<Result<()>>, std::time::Duration),
 }
 
-/// How long [`Jazz::shutdown`] lets the calls already made run before it
-/// cancels them.
+/// How long [`Jazz::shutdown`] lets the local work of the calls already
+/// made run before it cancels them: the backstop, as their waits on the
+/// server end when it begins. Not a hard limit: it can't interrupt work
+/// that doesn't yield.
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long shutdown waits for the backend to answer the requests that end
 /// the client's HTTP stream sessions (see `HttpStreamFallbackConnector::settle`).
-const STREAM_SESSION_END: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const STREAM_SESSION_END: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The issuer `createJazz` names the users a backend acts as by.
 const BACKEND_ISSUER: &str = "jazz:backend";
@@ -71,6 +73,11 @@ pub struct Jazz {
     /// The tier this handle's writes wait for ([`Jazz::durable`]); `None`
     /// returns once a write is committed locally.
     pub(crate) durability: Option<DurabilityTier>,
+    /// Ends this handle's calls' waits on the server once any reads true
+    /// ([`Jazz::ending_waits_with`]).
+    pub(crate) waits_end: Vec<watch::Receiver<bool>>,
+    /// Cuts this handle's calls short ([`Jazz::controlled`]).
+    pub(crate) control: Option<crate::CallControl>,
 }
 
 #[cfg_attr(not(feature = "unstable-endpoint"), allow(dead_code))]
@@ -96,9 +103,17 @@ pub(crate) struct Info {
     pub(crate) backend_client: Option<crate::backend_client::BackendClientLink>,
     /// The store keeps nothing past the process.
     pub(crate) memory: bool,
-    /// Its [`crate::JazzSession`] replaced it: calls fail with
-    /// [`Error::Replaced`], not [`Error::Stopped`].
-    pub(crate) replaced: std::sync::atomic::AtomicBool,
+    /// How this client takes part in end-to-end encryption.
+    pub(crate) encryption: crate::encryption::Participation,
+    /// The app's encryption declarations, for a device's plain view of the
+    /// schema ([`Jazz::plain_schema`]).
+    pub(crate) declarations: Option<Arc<jazz::tools::public_schema::E2eeDeclarations>>,
+    /// Its client's run, for whoever opens or deletes its store.
+    pub(crate) life: Arc<crate::lifecycle::Life>,
+    /// Its [`crate::JazzSession`] replaced it, with that session's closing
+    /// signal: calls fail with [`Error::Replaced`] while the session goes
+    /// on, and with [`Error::Stopped`] once it closes.
+    pub(crate) replaced: std::sync::OnceLock<watch::Receiver<bool>>,
 }
 
 /// A backend's way to the core, for the endpoint it serves its users with.
@@ -136,7 +151,19 @@ impl Jazz {
         config: Config,
         implementations: Implementations,
     ) -> Result<Self> {
-        Self::open_as(files, config, implementations, Link::Own).await
+        Self::open_as(files, config, implementations, Link::Own, None).await
+    }
+
+    /// [`Jazz::open`], with `ended` dropped once the client's thread has
+    /// let go of the store: how a session that abandons the opening knows
+    /// that it has.
+    pub(crate) async fn open_tracked(
+        files: AppFiles,
+        config: Config,
+        ended: oneshot::Sender<()>,
+    ) -> Result<Self> {
+        let implementations = Implementations::default();
+        Self::open_as(files, config, implementations, Link::Own, Some(ended)).await
     }
 
     /// The client a backend's endpoint acts for its users with
@@ -160,6 +187,7 @@ impl Jazz {
             config,
             self.info.implementations.clone(),
             Link::TrustedForUsers,
+            None,
         )
         .await
     }
@@ -169,6 +197,7 @@ impl Jazz {
         config: Config,
         implementations: Implementations,
         link: Link,
+        ended: Option<oneshot::Sender<()>>,
     ) -> Result<Self> {
         let files = match config.backend.as_ref().and_then(|b| b.permissions.clone()) {
             Some(permissions) => files.with_permissions(permissions),
@@ -227,25 +256,29 @@ impl Jazz {
             Storage::Dir(dir) => Some(dir.clone()),
             Storage::Memory => None,
         };
-        // Held until the client has stopped: `delete_client_storage` won't
-        // pull the store from under this app.
-        let store = storage_dir
-            .as_deref()
-            .map(crate::lifecycle::StoreDir::hold)
-            .transpose()?;
         let opened_with = config
             .backend
             .is_some()
             .then(|| (files.clone(), config.clone()));
         let (commands, receiver) = mpsc::unbounded_channel();
+        let life = crate::lifecycle::Life::new(&commands);
         let (ready, opened) = oneshot::channel();
         std::thread::Builder::new()
             .name("jazz-client".into())
             .spawn({
                 // The session stops the client through this, without keeping
                 // it alive: it stops with its last handle all the same.
-                let stopper = commands.downgrade();
-                move || run(files, config, link, store, receiver, ready, stopper)
+                let stopper = Stopper {
+                    commands: commands.downgrade(),
+                    life: life.clone(),
+                };
+                let dir = storage_dir.clone();
+                move || {
+                    let _ended = Ended(stopper.life.clone());
+                    run(files, config, link, dir, receiver, ready, stopper);
+                    // After the store.
+                    drop(ended);
+                }
             })
             .map_err(|error| Error::Config(format!("cannot start the client thread: {error}")))?;
         let Opened {
@@ -256,6 +289,9 @@ impl Jazz {
             backend,
             backend_client,
             memory,
+            encryption,
+            declarations,
+            storage_dir,
         } = opened.await.map_err(|_| Error::Stopped)??;
         Ok(Self {
             commands,
@@ -266,17 +302,22 @@ impl Jazz {
                 serverless,
                 default_read,
                 storage_dir,
+                life,
                 session,
                 sync,
                 backend,
                 opened_with,
                 backend_client,
                 memory,
-                replaced: std::sync::atomic::AtomicBool::new(false),
+                encryption,
+                declarations,
+                replaced: std::sync::OnceLock::new(),
             }),
             scope: None,
             for_user: false,
             durability: None,
+            waits_end: Vec::new(),
+            control: None,
         })
     }
 
@@ -304,12 +345,23 @@ impl Jazz {
             scope: Some(Arc::new(session)),
             for_user: true,
             durability: self.durability,
+            waits_end: self.waits_end.clone(),
+            control: self.control.clone(),
         }
     }
 
     /// Whether this handle acts for one of the backend's users.
     pub fn acts_for_user(&self) -> bool {
         self.for_user
+    }
+
+    /// The catalogue identity of table `table`, which a member row's
+    /// `scopeId` holds for its space table (see
+    /// [`JazzClient::table_identity`]).
+    pub async fn table_identity(&self, table: &str) -> Result<ObjectId> {
+        let table = table.to_owned();
+        self.with_client(move |client| async move { Ok(client.table_identity(&table).await?) })
+            .await
     }
 
     /// Runs `job` with the untyped client on its thread: for what the typed
@@ -320,45 +372,151 @@ impl Jazz {
         Fut: Future<Output = Result<R>> + 'static,
         R: Send + 'static,
     {
+        let control = self.control.clone();
+        if let Some(reason) = control.as_ref().and_then(crate::CallControl::interruption) {
+            // Cut short before it started: it does nothing.
+            return Err(Error::Interrupted { reason });
+        }
         let (reply, answer) = oneshot::channel();
         let scope = self.scope.clone();
+        // Dropping this call (as `tokio::time::timeout` drops it) ends its
+        // waits on the server on the client's thread: the job ends, what it
+        // wrote may still apply, and a refusal of it is still reported.
+        let (mut dropped, call_ends) = crate::control::EndOnDrop::new();
+        let mut waits_end = self.waits_end.clone();
+        waits_end.push(call_ends);
+        waits_end.extend(control.as_ref().map(crate::CallControl::signal));
+        let timer = control.clone();
         let job: Job = Box::new(move |client| {
             let client = match scope {
                 Some(session) => client.for_session((*session).clone()),
                 None => client,
             };
+            let client = waits_end
+                .into_iter()
+                .fold(client, |client, ends| client.ending_waits_with(ends));
             Box::pin(async move {
+                // The control's deadline, kept on this thread.
+                let timer = timer.map(|control| tokio::task::spawn_local(control.time_out()));
                 // A panic in the job is its caller's error, not the end of
                 // the client: the other jobs and the client run on.
                 // Calling `job` happens inside the guard too: a closure
                 // that panics before returning its future is caught.
-                let result = std::panic::AssertUnwindSafe(async move { job(client).await })
-                    .catch_unwind()
+                let refusals = crate::writes::Heard::default();
+                let result = refusals
+                    .collect(
+                        std::panic::AssertUnwindSafe(async move { job(client).await })
+                            .catch_unwind(),
+                    )
                     .await
                     .unwrap_or_else(|panic| Err(Error::Panicked(panic_message(&*panic))));
-                let _ = reply.send(result);
+                if let Some(timer) = timer {
+                    timer.abort();
+                }
+                // A caller that stopped waiting didn't hear what its
+                // durable waits reported (`Heard`).
+                let committed = refusals.committed();
+                refusals.replied(reply.send((result, committed)).is_ok());
             })
         });
         self.commands
             .send(Command::Run(job))
             .map_err(|_| self.stopped())?;
-        answer.await.map_err(|_| self.stopped())?
+        let (answer, committed) = answer.await.map_err(|_| self.stopped())?;
+        dropped.disarm();
+        let interrupted = control.as_ref().and_then(crate::CallControl::interruption);
+        match (answer, interrupted) {
+            // A wait on the server, ended by the call's control.
+            (
+                Err(Error::Stopped | Error::Jazz(jazz::tools::JazzError::ChannelClosed)),
+                Some(reason),
+            ) => {
+                if committed {
+                    Err(Error::StillQueued { reason })
+                } else {
+                    Err(Error::Interrupted { reason })
+                }
+            }
+            // A wait on the server, ended as the client (or handle) closes.
+            (Err(Error::Stopped | Error::Jazz(jazz::tools::JazzError::ChannelClosed)), _) => {
+                Err(self.stopped())
+            }
+            (answer, _) => answer,
+        }
     }
 
     /// Why calls fail now that the client stopped.
     fn stopped(&self) -> Error {
-        if self.info.replaced.load(std::sync::atomic::Ordering::SeqCst) {
-            Error::Replaced
-        } else {
-            Error::Stopped
+        match self.info.replaced.get() {
+            // Replaced only while its session goes on: closed wins.
+            Some(session_closing) if !*session_closing.borrow() => Error::Replaced,
+            _ => Error::Stopped,
         }
     }
 
-    /// Its [`crate::JazzSession`] is replacing it.
-    pub(crate) fn mark_replaced(&self) {
-        self.info
-            .replaced
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    /// Its [`crate::JazzSession`] is replacing it (or closing it, as
+    /// `session_closing` then reads).
+    pub(crate) fn mark_replaced(&self, session_closing: watch::Receiver<bool>) {
+        let _ = self.info.replaced.set(session_closing);
+    }
+
+    /// Whether the caller runs on this app's client thread: inside a
+    /// callback the client makes there (a foreign private store's), where
+    /// waiting for the client deadlocks, as it waits for the caller. Not
+    /// public API.
+    #[doc(hidden)]
+    pub fn on_client_thread(&self) -> bool {
+        CLIENT_THREAD.get() == Arc::as_ptr(&self.info.life) as usize
+    }
+
+    /// On this app's client thread ([`Self::on_client_thread`]), the writes
+    /// a [`Self::close`] with `timeout` would report lost now, without
+    /// waiting for them: [`Error::Unsynced`]'s `pending`, by its rule (a
+    /// store in memory, a server, and a non-zero `timeout`, which asks for
+    /// them). `None` when it would lose none, or off that thread. Not
+    /// public API.
+    #[doc(hidden)]
+    pub fn unsynced_here(&self, timeout: std::time::Duration) -> Option<usize> {
+        if self.for_user
+            || !self.on_client_thread()
+            || timeout.is_zero()
+            || !self.info.memory
+            || self.info.serverless
+        {
+            return None;
+        }
+        CLIENT_HERE
+            .with(|here| here.borrow().as_ref().map(JazzClient::pending_uploads))
+            .filter(|pending| *pending > 0)
+    }
+
+    /// This handle with its calls' waits on the server ended once `ends`
+    /// reads true: for a binding's handle that closes while the client
+    /// lives on. Not public API.
+    #[doc(hidden)]
+    pub fn ending_waits_with(mut self, ends: watch::Receiver<bool>) -> Self {
+        self.waits_end.push(ends);
+        self
+    }
+
+    /// This handle, with its calls cut short by `control`: cancelled, or
+    /// at its deadline. A view on the same app (its clones share the
+    /// control); a binding makes one per suspending call. See
+    /// [`crate::CallControl`].
+    pub fn controlled(&self, control: crate::CallControl) -> Jazz {
+        Jazz {
+            control: Some(control),
+            ..self.clone()
+        }
+    }
+
+    /// Whether an end user's client still runs: it didn't sign out, and
+    /// wasn't stopped.
+    pub(crate) fn is_live(&self) -> bool {
+        !self.commands.is_closed()
+            && !self.session().is_some_and(|session| {
+                matches!(session.state(), crate::session::SessionState::SignedOut)
+            })
     }
 
     /// Sends `job` to the client's thread without waiting for it: for
@@ -412,13 +570,18 @@ impl Jazz {
     /// Inserts a row. Returns it as stored, once committed locally (or, on
     /// a [`Jazz::durable`] handle, once it reached that tier).
     ///
-    /// Like every write, it is sent to the client's thread when called:
-    /// dropping the returned future doesn't undo or cancel it.
+    /// Like every write, it is sent to the client's thread when called.
+    /// Dropping the returned future (as `tokio::time::timeout` does) ends
+    /// its wait for a tier on that thread, but doesn't undo the write: once
+    /// committed locally it may still apply, and a refusal of it is
+    /// reported to [`Jazz::mutation_errors`] and the next
+    /// [`Jazz::wait_for_sync`]. To learn that a call was cut short, make it
+    /// through [`Jazz::controlled`] instead.
     pub async fn insert<N: Insert>(&self, new: N) -> Result<N::Row> {
         let implementations = self.info.implementations.clone();
         let settle = self.settler()?;
         self.with_client(move |client| async move {
-            let (row, written) = insert(&client, new, &implementations)?;
+            let (row, written) = insert_waiting(&client, new, &implementations).await?;
             settle.settle(&client, written).await?;
             Ok(row)
         })
@@ -431,7 +594,10 @@ impl Jazz {
         let settle = self.settler()?;
         self.with_client(move |client| async move {
             let cells = update.into_cells(&implementations)?;
-            let written = client.update(<U::Row as Table>::NAME, id, cells)?;
+            let written = crate::encryption::with_key_wait(&client, || {
+                client.update(<U::Row as Table>::NAME, id, cells.clone())
+            })
+            .await?;
             settle.settle(&client, written).await
         })
         .await
@@ -441,7 +607,8 @@ impl Jazz {
     pub async fn delete<T: Table>(&self, id: ObjectId) -> Result<()> {
         let settle = self.settler()?;
         self.with_client(move |client| async move {
-            let written = client.delete(T::NAME, id)?;
+            let written =
+                crate::encryption::with_key_wait(&client, || client.delete(T::NAME, id)).await?;
             settle.settle(&client, written).await
         })
         .await
@@ -481,13 +648,21 @@ impl Jazz {
         Ok(Subscription::new(receiver, self.clone()))
     }
 
-    /// Stops the client for every clone: the calls already made finish
-    /// first (for up to 30 seconds, after which they fail with
-    /// [`Error::Stopped`]), then open subscriptions end. Calls made once
+    /// Stops the client for every clone. The calls already made that wait
+    /// on the server or the network (`wait_for_sync`, a global tier, a
+    /// remote read) fail with [`Error::Stopped`] at once, though what they
+    /// sent may still apply; their local work finishes first (for up to 30
+    /// seconds, after which it fails with [`Error::Stopped`] too), then
+    /// open subscriptions end. Calls made once
     /// shutdown has begun, including from a call still finishing, fail
     /// with [`Error::Stopped`]. Call it before the process exits when the app
     /// keeps a persistent store ([`crate::Storage::Dir`]), so its last
     /// writes are flushed and the store closed.
+    ///
+    /// The 30 seconds are not a hard limit: work that doesn't yield isn't
+    /// interrupted, and shutdown also waits for the store to close. It
+    /// doesn't wait for a host name lookup in progress, nor for the token
+    /// provider's own threads or tasks.
     ///
     /// On a handle acting for a user ([`Jazz::for_user`], or
     /// `Endpoint::for_user`) it does nothing: the client it shares stops
@@ -508,15 +683,32 @@ impl Jazz {
         if self.for_user {
             return Ok(());
         }
+        self.begin_stopping();
         let (reply, done) = oneshot::channel();
-        if self
-            .commands
-            .send(Command::Shutdown(reply, session_end))
-            .is_err()
-        {
-            return Ok(());
+        let outcome = match self.commands.send(Command::Shutdown(reply, session_end)) {
+            Ok(()) => done.await.ok(),
+            // Already stopping.
+            Err(_) => None,
+        };
+        match outcome {
+            Some(result) => result,
+            // Another caller's shutdown, or the client's own stop: this one
+            // too returns only once the store is let go of.
+            None => {
+                self.info.life.ended().await;
+                Ok(())
+            }
         }
-        done.await.unwrap_or(Ok(()))
+    }
+
+    /// Says the client is about to stop, so that an open of its store waits
+    /// for it instead of being refused: for a binding whose close does more
+    /// before it calls [`Jazz::shutdown`]. Not public API.
+    #[doc(hidden)]
+    pub fn begin_stopping(&self) {
+        if !self.for_user {
+            self.info.life.stop();
+        }
     }
 }
 
@@ -580,11 +772,51 @@ pub(crate) fn insert<N: Insert>(
 ) -> Result<(N::Row, Option<TransactionId>)> {
     let name = <N::Row as Table>::NAME;
     let (id, values, written) = client.insert(name, new.into_cells(implementations)?)?;
+    inserted::<N>(client, id, values, written, implementations)
+}
+
+/// [`insert`], waiting for the key of an encrypted space this device does not
+/// hold yet (see [`crate::encryption::with_key_wait`]).
+pub(crate) async fn insert_waiting<N: Insert>(
+    client: &JazzClient,
+    new: N,
+    implementations: &Implementations,
+) -> Result<(N::Row, Option<TransactionId>)> {
+    let name = <N::Row as Table>::NAME;
+    let cells = new.into_cells(implementations)?;
+    // A space may use the row's own ID to look up its encryption key.
+    let row_id = ObjectId::new();
+    let (id, values, written) = crate::encryption::with_key_wait(client, || {
+        client.insert_with_id(name, *row_id.uuid(), cells.clone())
+    })
+    .await?;
+    inserted::<N>(client, id, values, written, implementations)
+}
+
+fn inserted<N: Insert>(
+    client: &JazzClient,
+    id: ObjectId,
+    values: Vec<jazz::tools::Value>,
+    written: Option<TransactionId>,
+    implementations: &Implementations,
+) -> Result<(N::Row, Option<TransactionId>)> {
+    let fields = inserted_fields(client, <N::Row as Table>::NAME, values)?;
+    Ok((table::decode(id, fields, implementations)?, written))
+}
+
+/// Names an insert's returned values using the stored schema's column order,
+/// including any internal columns absent from the app's plaintext schema.
+#[doc(hidden)]
+pub fn inserted_fields(
+    client: &JazzClient,
+    name: &str,
+    values: Vec<jazz::tools::Value>,
+) -> Result<Vec<jazz::tools::QueryResultField>> {
     let schema = client.schema()?;
     let table = schema
         .get(&TableName::new(name))
         .ok_or_else(|| Error::App(format!("the app has no table {name}")))?;
-    let fields = table
+    Ok(table
         .columns
         .columns
         .iter()
@@ -593,8 +825,7 @@ pub(crate) fn insert<N: Insert>(
             name: column.name.as_str().to_owned(),
             value,
         })
-        .collect();
-    Ok((table::decode(id, fields, implementations)?, written))
+        .collect())
 }
 
 pub(crate) fn decode_result<T: Row>(
@@ -606,6 +837,23 @@ pub(crate) fn decode_result<T: Row>(
         message: "a joined result is not a row".into(),
     })?;
     table::decode(id, row.fields, implementations)
+}
+
+/// How a client's session stops it.
+struct Stopper {
+    /// Weak: it doesn't keep the client alive.
+    commands: mpsc::WeakUnboundedSender<Command>,
+    life: Arc<crate::lifecycle::Life>,
+}
+
+/// The client's thread, as [`crate::lifecycle::Life`] knows it: ended when
+/// dropped, however the thread ends.
+struct Ended(Arc<crate::lifecycle::Life>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.end();
+    }
 }
 
 /// Which link a backend opens.
@@ -623,11 +871,17 @@ fn run(
     files: AppFiles,
     config: Config,
     link: Link,
-    store: Option<crate::lifecycle::StoreDir>,
+    storage_dir: Option<std::path::PathBuf>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ready: oneshot::Sender<Result<Opened>>,
-    stopper: mpsc::WeakUnboundedSender<Command>,
+    stopper: Stopper,
 ) {
+    // Held by `connect` once it knows whose store it opens, before anything
+    // reads the store's node id or opens SQLite; let go of after the
+    // runtime.
+    let store = std::rc::Rc::new(std::cell::RefCell::new(None::<crate::lifecycle::StoreDir>));
+    let life = stopper.life.clone();
+    CLIENT_THREAD.set(Arc::as_ptr(&life) as usize);
     let client_serverless = config.server_url.is_none();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -635,6 +889,7 @@ fn run(
     {
         Ok(runtime) => runtime,
         Err(error) => {
+            drop(store);
             let _ = ready.send(Err(Error::Config(format!(
                 "cannot start the client runtime: {error}"
             ))));
@@ -642,31 +897,56 @@ fn run(
         }
     };
     let local = tokio::task::LocalSet::new();
+    let held = store.clone();
     let stopped = local.block_on(&runtime, async move {
         // Clients of a main backend may sync over its HTTP stream, whose
         // sessions end with a request on this runtime: shutdown waits for
         // it (`settle`), before the runtime goes.
         let endpoint_connector =
             Arc::new(jazz_native_transport::HttpStreamFallbackConnector::new());
-        let (client, opened) = match connect(
-            files,
-            config,
-            link,
-            stopper,
-            Arc::clone(&endpoint_connector),
-        )
-        .await
-        {
-            Ok(opened) => opened,
-            Err(error) => {
-                let _ = ready.send(Err(error));
-                return None;
+        // Borrowed only while polled: the hold's check and the select's
+        // both read it.
+        let ready = std::cell::RefCell::new(ready);
+        let abandoned = || ready.borrow().is_closed();
+        let place = Place {
+            root: storage_dir,
+            life: &life,
+            abandoned: &abandoned,
+            store: &held,
+            dir: None,
+        };
+        let connected = tokio::select! {
+            biased;
+            connected = connect(
+                files,
+                config,
+                link,
+                stopper,
+                Arc::clone(&endpoint_connector),
+                place,
+            ) => connected,
+            // Nobody waits for the open any more (its session closed): it
+            // asks the provider and the network nothing further, and lets
+            // go of the store.
+            () = std::future::poll_fn(|cx| ready.borrow_mut().poll_closed(cx)) => {
+                return End::Abandoned;
             }
         };
+        let ready = ready.into_inner();
+        let (client, opened) = match connected {
+            Ok(opened) => opened,
+            // Answered below, with the store let go of.
+            Err(error) => return End::Failed(ready, error),
+        };
+        CLIENT_HERE.with(|here| *here.borrow_mut() = Some(client.clone()));
+        #[cfg(feature = "e2ee-client")]
+        if opened.encryption == crate::encryption::Participation::Device {
+            crate::encryption::spawn_start();
+        }
         if ready.send(Ok(opened)).is_err() {
             let _ = client.shutdown().await;
             endpoint_connector.settle(STREAM_SESSION_END).await;
-            return None;
+            return End::Abandoned;
         }
         // Refused writes no durable wait claimed go to `mutation_errors`.
         if !client_serverless {
@@ -696,9 +976,14 @@ fn run(
                 Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
             }
         }
+        // What waits on the server or the network ends here, on this
+        // thread, so each wait's own bookkeeping runs; what is left to
+        // drain is local work.
+        client.end_waits();
         // Nothing new starts: a call made from here on (even by a job that
         // is draining) fails with `Stopped` instead of waiting on a job
         // that never runs.
+        life.stop();
         commands.close();
         let drain = async {
             let mut open = true;
@@ -718,8 +1003,8 @@ fn run(
                 }
             }
         };
-        // The jobs already started finish, within a limit: a remote read
-        // waiting on an unreachable server must not hold shutdown forever.
+        // Local work already started finishes. The limit is the backstop
+        // for work that doesn't.
         if tokio::time::timeout(SHUTDOWN_DRAIN, drain).await.is_err() {
             jobs.abort_all();
             while jobs.join_next().await.is_some() {}
@@ -727,19 +1012,28 @@ fn run(
         // No job is left: roll back the transactions still open while the
         // client runs, so none is dropped with the thread's locals.
         crate::transaction::roll_back_parked();
+        crate::lifecycle::run_before_stop(&client).await;
+        CLIENT_HERE.with(|here| here.borrow_mut().take());
         let result = client.shutdown().await;
         endpoint_connector.settle(session_end).await;
-        Some((result, stopped))
+        End::Stopped(result, stopped)
     });
     // The store's connections close with the last clone of the client, and
     // the tasks holding clones go with the `LocalSet`: only once both are
     // gone is the store closed, for `delete_client_storage` to remove (a
     // file it unlinks while SQLite still maps it is a SIGBUS).
     drop(local);
-    drop(runtime);
+    // Without waiting for its blocking tasks: a host name lookup has no
+    // timeout, and none of them holds the store.
+    runtime.shutdown_background();
     drop(store);
-    let Some((result, stopped)) = stopped else {
-        return;
+    let (result, stopped) = match stopped {
+        End::Stopped(result, replies) => (result, replies),
+        End::Abandoned => return,
+        End::Failed(ready, error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
     };
     let failure = result.as_ref().err().map(ToString::to_string);
     let mut replies = stopped.into_iter();
@@ -753,6 +1047,22 @@ fn run(
             Some(error) => Err(Error::Server(format!("shutting down: {error}"))),
         });
     }
+}
+
+thread_local! {
+    /// On a client's thread, its run's [`crate::lifecycle::Life`] (by
+    /// address): what [`Jazz::on_client_thread`] reads.
+    static CLIENT_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// On a client's thread, its client while it runs: what
+    /// [`Jazz::unsynced_here`] counts.
+    static CLIENT_HERE: std::cell::RefCell<Option<JazzClient>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How a client's run ended.
+enum End {
+    Failed(oneshot::Sender<Result<Opened>>, Error),
+    Abandoned,
+    Stopped(jazz::tools::Result<()>, Vec<oneshot::Sender<Result<()>>>),
 }
 
 pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
@@ -771,18 +1081,42 @@ struct Opened {
     backend: Option<BackendLink>,
     backend_client: Option<crate::backend_client::BackendClientLink>,
     memory: bool,
+    encryption: crate::encryption::Participation,
+    declarations: Option<Arc<jazz::tools::public_schema::E2eeDeclarations>>,
+    /// The dir of the store held (`<dir>/<account>/` for a user).
+    storage_dir: Option<std::path::PathBuf>,
 }
 
 async fn connect(
     files: AppFiles,
     config: Config,
     link_kind: Link,
-    stopper: mpsc::WeakUnboundedSender<Command>,
+    stopper: Stopper,
     // A main backend (TS `createJazz`) may not upgrade sockets where it is
     // hosted: its clients fall back to its HTTP stream, as TS clients do.
     endpoint_connector: Arc<jazz_native_transport::HttpStreamFallbackConnector>,
+    mut place: Place<'_>,
 ) -> Result<(JazzClient, Opened)> {
-    let mut loaded = files.load()?;
+    // A client with encryption hooks reads the app's declarations too.
+    #[cfg(feature = "e2ee-client")]
+    let environment = config
+        .encryption
+        .as_ref()
+        .map_or("dev".to_owned(), |encryption| {
+            encryption.environment.clone()
+        });
+    #[cfg(feature = "e2ee-client")]
+    let mut loaded = files.load(Some((config.app_id, &environment)))?;
+    #[cfg(not(feature = "e2ee-client"))]
+    let mut loaded = files.load(None)?;
+    let plan = crate::encryption::Plan::new(loaded.declarations.take(), &config);
+    let backend_side = config.backend.is_some() || matches!(config.user, Some(Auth::Credential(_)));
+    let participation = plan.participation(backend_side);
+    // Only an end user's device holds keys; a client with no user (local
+    // only) has no account to hold them for.
+    if participation == crate::encryption::Participation::Device && config.user.is_none() {
+        return Err(Error::App(crate::encryption::NEEDS_DEVICE.to_owned()));
+    }
     // The endpoint's client evaluates the sessions it acts for locally too:
     // its schema carries the permissions the backend publishes, as
     // `createJazz`'s backend session compiles them. Policies are not part
@@ -857,6 +1191,8 @@ async fn connect(
                 credential,
                 endpoint,
                 own_bundle,
+                &plan,
+                &mut place,
             )
             .await?;
             if !user.account.is_system() {
@@ -866,21 +1202,41 @@ async fn connect(
             (client, Some((user, credential)))
         }
         (Some(auth), Some(endpoint)) => {
-            let (client, user, credential) =
-                connect_user(context, endpoint_connector, auth, endpoint).await?;
+            let (client, user, credential) = connect_user(
+                context,
+                endpoint_connector,
+                auth,
+                endpoint,
+                &plan,
+                &mut place,
+            )
+            .await?;
             admitted = Some(user.account);
             (client, Some((user, credential)))
         }
-        _ if context.server_url.is_empty() => (JazzClient::connect(context).await?, None),
-        _ => (
-            JazzClient::connect_with_native_transport(context, connector).await?,
-            None,
-        ),
+        // An app with no user: its store at the dir, which mustn't be a
+        // user's an earlier version kept there.
+        _ if context.server_url.is_empty() => {
+            place.hold(&mut context, Owner::Nobody)?;
+            (
+                JazzClient::connect_with(context, None, None, plan.keyless()).await?,
+                None,
+            )
+        }
+        // The app's backend.
+        _ => {
+            place.hold(&mut context, Owner::Machine)?;
+            (
+                JazzClient::connect_with(context, Some(connector), None, plan.keyless()).await?,
+                None,
+            )
+        }
     };
     let sync = user_session::watch_sync(client.clone());
     let session = user.map(|(user, credential)| {
         let stop = Box::new(move || {
-            if let Some(commands) = stopper.upgrade() {
+            stopper.life.stop();
+            if let Some(commands) = stopper.commands.upgrade() {
                 let (reply, _) = oneshot::channel();
                 let _ = commands.send(Command::Shutdown(reply, STREAM_SESSION_END));
             }
@@ -904,8 +1260,59 @@ async fn connect(
             backend: link,
             backend_client,
             memory,
+            encryption: participation,
+            declarations: plan.declarations(),
+            storage_dir: place.dir,
         },
     ))
+}
+
+/// Whose store an open holds.
+pub(crate) enum Owner {
+    /// An app with no user and no server.
+    Nobody,
+    /// The app's backend, or a trusted backend client: the dir itself.
+    Machine,
+    /// An end user or a scoped backend client: `<dir>/<account>/`.
+    Account(AccountId),
+}
+
+/// Where the store goes, held once the open knows whose it is.
+pub(crate) struct Place<'a> {
+    /// `Storage::Dir`'s dir; `None` for memory.
+    root: Option<std::path::PathBuf>,
+    life: &'a Arc<crate::lifecycle::Life>,
+    abandoned: &'a dyn Fn() -> bool,
+    store: &'a std::cell::RefCell<Option<crate::lifecycle::StoreDir>>,
+    /// The dir held.
+    dir: Option<std::path::PathBuf>,
+}
+
+impl Place<'_> {
+    /// Holds `owner`'s store and points `context` at it. Each account keeps
+    /// its own: a client never reads another user's rows, nor uploads their
+    /// pending writes as its own. A store an earlier version kept at the
+    /// dir itself is left as it is.
+    pub(crate) fn hold(&mut self, context: &mut AppContext, owner: Owner) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let dir = match &owner {
+            Owner::Account(account) => root.join(account.0.to_string()),
+            Owner::Nobody | Owner::Machine => root.clone(),
+        };
+        let Some(store) = crate::lifecycle::StoreDir::hold(&dir, self.life, self.abandoned)? else {
+            // Nobody waits for the open any more.
+            return Err(Error::Stopped);
+        };
+        *self.store.borrow_mut() = Some(store);
+        if matches!(owner, Owner::Nobody) {
+            crate::lifecycle::refuse_a_users_store(&dir)?;
+        }
+        context.data_dir = dir.clone();
+        self.dir = Some(dir);
+        Ok(())
+    }
 }
 
 /// Connects as an end user through the app's Jazz endpoint, as a browser
@@ -917,14 +1324,19 @@ async fn connect_user(
     connector: Arc<jazz_native_transport::HttpStreamFallbackConnector>,
     auth: Auth,
     endpoint: &str,
+    plan: &crate::encryption::Plan,
+    place: &mut Place<'_>,
 ) -> Result<(JazzClient, User, Credential)> {
     let app = context.app_id;
     match auth {
         Auth::Device(key) => {
             let account = key.account(app);
+            place.hold(&mut context, Owner::Account(account))?;
             context.jwt_token = Some(key.mint(app, DEVICE_TOKEN_TTL_SECS)?);
             context.account_id = Some(account);
-            let client = JazzClient::connect_with_native_transport(context, connector).await?;
+            let encryption = plan.device(account, Some(&key)).await?;
+            let client =
+                JazzClient::connect_with(context, Some(connector), None, encryption).await?;
             let user = User {
                 account,
                 issuer: jazz::tools::identity::DEVICE_ACCOUNT_ISSUER.to_owned(),
@@ -940,17 +1352,31 @@ async fn connect_user(
                 .token(TokenReason::Connect)
                 .await?
                 .ok_or(Error::SignedOut)?;
-            let signed_in = backend::sign_in(endpoint, app, &token)
-                .await?
-                .ok_or(Error::SignedOut)?;
-            let mut session = Session::new(&signed_in.identity.issuer, &signed_in.identity.subject)
-                .with_claims(signed_in.claims.clone());
-            session.account_id = Some(signed_in.account);
-            context.account_id = Some(signed_in.account);
-            context.backend_session = Some(session);
-            let client =
-                JazzClient::connect_with_native_transport_bearer(context, connector, token.clone())
-                    .await?;
+            let signed_in = match backend::try_sign_in(endpoint, app, &token).await? {
+                backend::SignIn::SignedIn(signed_in) => signed_in,
+                backend::SignIn::NoOne => return Err(Error::SignedOut),
+                backend::SignIn::Refused(error) | backend::SignIn::Failing(error) => {
+                    return Err(error);
+                }
+                backend::SignIn::Unreachable(error) => {
+                    return open_offline(
+                        context, connector, provider, token, endpoint, plan, place, error,
+                    )
+                    .await;
+                }
+            };
+            // Remembered for opening offline later: a store that can't keep
+            // it still opens now.
+            if let Some(root) = &place.root {
+                let _ = crate::remembered::record(
+                    root,
+                    &token,
+                    signed_in.account,
+                    &signed_in.identity.issuer,
+                    &signed_in.identity.subject,
+                    &signed_in.claims,
+                );
+            }
             let user = User {
                 account: signed_in.account,
                 issuer: signed_in.identity.issuer,
@@ -958,9 +1384,110 @@ async fn connect_user(
                 claims: signed_in.claims,
                 kind: UserKind::Backend,
             };
-            Ok((client, user, Credential::Bearer { provider, token }))
+            let client =
+                connect_bearer(context, connector, &user, &token, plan, place, false).await?;
+            Ok((
+                client,
+                user,
+                Credential::Bearer {
+                    provider,
+                    token,
+                    unverified: None,
+                },
+            ))
         }
     }
+}
+
+/// Opens the bearer's user's store, connecting with `token`; `held`: with
+/// nothing reaching the server until the session releases it.
+async fn connect_bearer(
+    mut context: AppContext,
+    connector: Arc<jazz_native_transport::HttpStreamFallbackConnector>,
+    user: &User,
+    token: &str,
+    plan: &crate::encryption::Plan,
+    place: &mut Place<'_>,
+    held: bool,
+) -> Result<JazzClient> {
+    let mut session = Session::new(&user.issuer, &user.subject).with_claims(user.claims.clone());
+    session.account_id = Some(user.account);
+    context.account_id = Some(user.account);
+    context.backend_session = Some(session);
+    place.hold(&mut context, Owner::Account(user.account))?;
+    // The device's keys are in its private store here, so an app that
+    // declares encryption opens offline too.
+    let encryption = plan.device(user.account, None).await?;
+    let token = token.to_owned();
+    Ok(if held {
+        JazzClient::connect_with_held(context, connector, token, encryption).await?
+    } else {
+        JazzClient::connect_with(context, Some(connector), Some(token), encryption).await?
+    })
+}
+
+/// The bearer's user, opened with no network: their store as the account
+/// the bearer's `iss`/`sub` last signed in as on this device. The bearer is
+/// not verified, so it only opens a store already here (anyone with the
+/// files can read it). The client reaches the server only once the session
+/// signs the bearer in again as that account; until then nothing uploads,
+/// and writes queue.
+#[allow(clippy::too_many_arguments)]
+async fn open_offline(
+    context: AppContext,
+    connector: Arc<jazz_native_transport::HttpStreamFallbackConnector>,
+    provider: crate::auth::Bearer,
+    token: String,
+    endpoint: &str,
+    plan: &crate::encryption::Plan,
+    place: &mut Place<'_>,
+    unreachable: String,
+) -> Result<(JazzClient, User, Credential)> {
+    let cannot = |why: &str| {
+        Error::Server(format!(
+            "signing in: {unreachable}; opening offline needs an earlier sign-in with this \
+             bearer's user on this device ({why})"
+        ))
+    };
+    let Some(root) = place.root.clone() else {
+        return Err(cannot("the store is in memory"));
+    };
+    if crate::remembered::token_identity(&token).is_none() {
+        return Err(cannot("the bearer is not a JWT"));
+    }
+    let Some(remembered) = crate::remembered::lookup(&root, &token) else {
+        return Err(cannot("no sign-in remembered"));
+    };
+    if !root
+        .join(remembered.account.0.to_string())
+        .join("jazz.sqlite")
+        .exists()
+    {
+        return Err(cannot("their store is gone"));
+    }
+    let user = User {
+        account: remembered.account,
+        issuer: remembered.issuer,
+        subject: remembered.subject,
+        claims: remembered.claims,
+        kind: UserKind::Backend,
+    };
+    let app = context.app_id;
+    let client = connect_bearer(context, connector, &user, &token, plan, place, true).await?;
+    let unverified = crate::session::Unverified {
+        endpoint: endpoint.to_owned(),
+        app,
+        root,
+    };
+    Ok((
+        client,
+        user,
+        Credential::Bearer {
+            provider,
+            token,
+            unverified: Some(unverified),
+        },
+    ))
 }
 
 #[allow(dead_code)]

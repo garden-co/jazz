@@ -56,16 +56,20 @@ pub const RUNTIME: &str = "jazz-kotlin";
 /// The Android runtime (which brings [`RUNTIME`] with it).
 pub const ANDROID_RUNTIME: &str = "jazz-kotlin-android";
 
+/// The JVM runtime's own coordinate (Kotlin Multiplatform's JVM variant of
+/// [`RUNTIME`]), which Maven builds depend on directly.
+pub const JVM_RUNTIME: &str = "jazz-kotlin-jvm";
+
 /// Whether `build` (a `build.gradle.kts`, or a Groovy `build.gradle`) is a
-/// Kotlin Jazz app's: it depends on the `jazz-kotlin` or `jazz-kotlin-android`
-/// runtime, by coordinate or as a release's jar or AAR.
+/// Kotlin Jazz app's: it depends on the `jazz-kotlin`, `jazz-kotlin-jvm` or
+/// `jazz-kotlin-android` runtime, by coordinate or as a release's jar or AAR.
 pub fn is_app_build(build: &str) -> bool {
     build
         .lines()
         .map(|line| line.split("//").next().unwrap_or(""))
         .any(|line| {
             // `"tools.jazz:jazz-kotlin"`, `'tools.jazz:jazz-kotlin:<version>'`, …
-            [RUNTIME, ANDROID_RUNTIME].iter().any(|runtime| {
+            [RUNTIME, JVM_RUNTIME, ANDROID_RUNTIME].iter().any(|runtime| {
                 ['"', '\'', ':']
                     .iter()
                     .any(|end| line.contains(&format!(":{runtime}{end}")))
@@ -556,27 +560,29 @@ impl<'a> Writer<'a> {
         }
         out.push_str(")\n\n");
 
-        // Patches.
-        let _ = writeln!(
-            out,
-            "/** Changes to a row of `{}`: columns not set are left as they are. */",
-            doc(&table.name)
-        );
-        let _ = writeln!(out, "public class {patch} : tools.jazz.Patch() {{");
-        let mut members = BTreeSet::new();
-        for f in &fields {
-            members.insert(f.ident.clone());
+        // Patches: none for a table whose rows never change.
+        if table.updatable {
             let _ = writeln!(
                 out,
-                "    /** Sets `{}`. */\n    public fun {}(value: {}): {patch} = apply {{ set({}, value, {}) }}",
-                doc(&f.column.name),
-                f.ident,
-                plain_type(&f.ty.ty),
-                string_literal(&f.column.name),
-                f.ty.ser
+                "/** Changes to a row of `{}`: columns not set are left as they are. */",
+                doc(&table.name)
             );
+            let _ = writeln!(out, "public class {patch} : tools.jazz.Patch() {{");
+            let mut members = BTreeSet::new();
+            for f in &fields {
+                members.insert(f.ident.clone());
+                let _ = writeln!(
+                    out,
+                    "    /** Sets `{}`. */\n    public fun {}(value: {}): {patch} = apply {{ set({}, value, {}) }}",
+                    doc(&f.column.name),
+                    f.ident,
+                    plain_type(&f.ty.ty),
+                    string_literal(&f.column.name),
+                    f.ty.ser
+                );
+            }
+            out.push_str("}\n\n");
         }
-        out.push_str("}\n\n");
 
         // The table object.
         let _ = writeln!(
@@ -584,11 +590,20 @@ impl<'a> Writer<'a> {
             "/** Table `{}`: its columns, and queries with `query()`. */",
             doc(&table.name)
         );
+        let table_type = if table.updatable {
+            format!("Table<{row}, {insert}, {patch}>")
+        } else {
+            format!("BaseTable<{row}, {insert}>")
+        };
         let _ = writeln!(
             out,
-            "public object {object} : tools.jazz.Table<{row}, {insert}, {patch}>(\n    {},\n    {row}.serializer(),\n    {insert}.serializer(),\n    ::{patch},\n) {{",
+            "public object {object} : tools.jazz.{table_type}(\n    {},\n    {row}.serializer(),\n    {insert}.serializer(),",
             string_literal(&table.name)
         );
+        if table.updatable {
+            let _ = writeln!(out, "    ::{patch},");
+        }
+        out.push_str(") {\n");
         out.push_str("    /** The row's id. */\n    public val id: tools.jazz.Column<kotlin.String> =\n        tools.jazz.Column(\"id\", kotlinx.serialization.serializer<kotlin.String>())\n");
         // The public members of `tools.jazz.Table` (and `Any`): a column of
         // that name gets `Column` after it.
@@ -904,12 +919,7 @@ pub(crate) fn read(bindings: &str) -> Result<crate::bindings::Recorded, CodegenE
     }
     let app = App::load(file.as_bytes())
         .map_err(|error| unusable(&format!("its `APP` no longer loads ({error})")))?;
-    Ok(crate::bindings::Recorded {
-        source,
-        format,
-        current: app.compiled.current,
-        current_schema: app.compiled.current_schema().clone(),
-    })
+    Ok(crate::bindings::Recorded::from_app(app, format))
 }
 
 /// A Kotlin string literal for `text`.
@@ -1086,6 +1096,10 @@ mod tests {
         ));
         assert!(is_app_build(
             "implementation(files(\"libs/jazz-kotlin-android-2.0.0-alpha.66.aar\"))"
+        ));
+        // The JVM variant's own coordinate (Maven, no module metadata).
+        assert!(is_app_build(
+            "implementation(\"tools.jazz:jazz-kotlin-jvm:2.0.0-beta.2\")"
         ));
         // The Android runtime's coordinate.
         assert!(is_app_build(

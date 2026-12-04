@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkLockstep } from "./check-lockstep-versions.mjs";
-import { publishPlan } from "./rust-crates.mjs";
+import { closureOf, publishPlan } from "./rust-crates.mjs";
 
 const V = "2.0.0-alpha.7";
 
@@ -46,6 +46,8 @@ function workspace(version = V) {
       ["jazz-codegen", "*", "dev"],
     ]),
     pkg("jazz-ffi", V, [["jazz-app-support", `=${V}`]]),
+    pkg("jazz-server", V, [["jazz-core", `=${V}`]]),
+    pkg("jazz-rivet", V, [["jazz-server", `=${V}`]]),
     pkg("jazz-tools", version, [
       ["jazz-core", `=${V}`],
       ["jazz-codegen", `=${V}`],
@@ -80,6 +82,7 @@ test("orders the closure so every crate follows its dependencies", () => {
     ["jazz-ruzstd", "jazz-core"],
     ["jazz-core", "jazz-app-support"],
     ["jazz-app-support", "jazz-ffi"],
+    ["jazz-server", "jazz-rivet"],
     ["jazz-codegen", "jazz-tools"],
   ])
     assert.ok(plan.order.indexOf(before) < plan.order.indexOf(after), `${before} < ${after}`);
@@ -123,4 +126,23 @@ test("reports crates behind a bumped npm version, and the Go constant", () => {
   );
   assert.ok(problems.some((p) => p.startsWith("Go packages/jazz-go/version.go")));
   assert.ok(!problems.some((p) => p.includes("jazz-ruzstd is")));
+});
+
+test("closureOf is a root and the published crates it ships with, in publish order", () => {
+  const plan = publishPlan(metadata(workspace()));
+  assert.deepEqual(closureOf(plan, "jazz-rivet"), [
+    "jazz-ruzstd",
+    "jazz-types",
+    "jazz-core",
+    "jazz-server",
+    "jazz-rivet",
+  ]);
+  // A dev dependency doesn't ship: jazz-app-support's on jazz-codegen.
+  assert.deepEqual(closureOf(plan, "jazz-app-support"), [
+    "jazz-ruzstd",
+    "jazz-types",
+    "jazz-core",
+    "jazz-app-support",
+  ]);
+  assert.throws(() => closureOf(plan, "jazz-sim"), /jazz-sim is not a published crate/);
 });

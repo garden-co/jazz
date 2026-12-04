@@ -1,5 +1,31 @@
 # jazz-napi
 
+## 2.0.0-beta.7
+
+### Patch Changes
+
+- 3e2fc93: Native clients and the server now use reqwest 0.13. They trust the same certificate authorities as before: native clients trust the operating system's roots that parse beside the webpki roots, and still open when the OS store is empty, missing or holds nothing usable; the server trusts the webpki roots. A Rust program that also depends on a crate turning on reqwest 0.12's native-roots feature (such as rivetkit) no longer changes which roots Jazz's clients trust or makes them fail to build.
+
+## 2.0.0-beta.6
+
+### Patch Changes
+
+- 131e72e: **Breaking:** the experimental `jazz-tools/e2ee`, `jazz-tools/e2ee/browser` and `jazz-tools/e2ee/native` crypto entry points are removed ahead of end-to-end encryption's Rust implementation, which every binding will share. They were published in jazz-tools 2.0.0-alpha.60 through alpha.66 but never documented or supported. `jazz-napi` drops the libsodium functions behind them (`e2eeSodium*`, `E2eeSodiumStream`) and its `libsodium-sys-stable` dependency, and `libsodium` and `libsodium-wrappers` are no longer development dependencies of jazz-tools.
+
+## 2.0.0-beta.5
+
+## 2.0.0-beta.4
+
+### Patch Changes
+
+- a898ebb: A Vercel Function using `jazz-tools/backend` fits Vercel's 250 MB limit again: `jazz-napi` no longer bundles every platform's binary; npm installs only yours. If it's missing (optional dependencies omitted, or `node_modules` created on another platform), the error names the `@garden-co/jazz-napi-<platform>` package to install.
+
+## 2.0.0-beta.3
+
+## 2.0.0-beta.2
+
+## 2.0.0-beta.1
+
 ## 2.0.0-beta.0
 
 ## 2.0.0-alpha.70

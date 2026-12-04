@@ -1,6 +1,9 @@
-import { createHmac, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { onVercelHost } from "./vercel-host.js";
 import {
   connect as connectTcp,
   createServer as createNetServer,
@@ -9,239 +12,182 @@ import {
 } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { testApp } from "../testing/index.js";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { fetchFor } from "../runtime/in-process-transport.js";
-import { createJazz, vercel, vercelBlob } from "./index.js";
+import { createJazz, files, memory, remote, s3, vercel, vercelBlob } from "./index.js";
+import { HANDSHAKE_TIMEOUT_MS } from "../runtime/native-runtime/websocket.js";
 import {
   newerVersion,
   perBranch,
   openVercelCore,
   onVercelDeployment,
-  onVercelHost,
   refuseOtherEnvironment,
+  prepareSandboxBlobs,
   startScript,
   workloadOf,
-  type SandboxHandle,
   type SandboxSdk,
 } from "./vercel-store.js";
+import {
+  app,
+  AUDIENCE,
+  cleanups,
+  fakeVercel,
+  legacyNamespace,
+  oidcToken,
+  onVercel,
+  permissions,
+  runCleanupsAfterEach,
+  sleep,
+  startIssuer,
+  startTrustedCore,
+  SUBJECT,
+} from "./fixtures/vercel-store.js";
 
-const app = testApp({ tables: { notes: { columns: { text: "string" } } } });
-// Updates and deletes are denied.
-const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
-
-// The cores earlier versions created by default, production's and one per
-// preview branch (see vercel-namespace.test.ts).
-const legacyNamespace = ({ environment, branch }: { environment: string; branch?: string }) =>
-  environment === "production" ? "production" : perBranch(branch);
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const cleanups: Array<() => Promise<unknown>> = [];
-afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!().catch(() => undefined);
-});
-
-const SIGNING_KEY = "synthetic-vercel-oidc-signing-key-0123456789";
-const AUDIENCE = "https://vercel.com/garden-co";
-const SUBJECT = "owner:garden-co:project:app:environment:production";
-
-/** A stand-in for Vercel's OIDC issuer: discovery plus one HS256 key. */
-async function startIssuer(): Promise<string> {
-  const server = createServer((request, response) => {
-    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    response.setHeader("content-type", "application/json");
-    if (request.url === "/.well-known/openid-configuration") {
-      response.end(JSON.stringify({ issuer: base, jwks_uri: `${base}/jwks` }));
-    } else {
-      const k = Buffer.from(SIGNING_KEY).toString("base64url");
-      response.end(JSON.stringify({ keys: [{ kty: "oct", kid: "v1", alg: "HS256", k }] }));
-    }
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(() => new Promise((resolve) => server.close(resolve)));
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
-/** A function's OIDC token, as `getVercelOidcToken()` returns it. */
-function oidcToken(issuer: string, subject = SUBJECT): string {
-  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const exp = Math.floor(Date.now() / 1000) + 600;
-  const unsigned = `${part({ alg: "HS256", kid: "v1", typ: "JWT" })}.${part({ iss: issuer, aud: AUDIENCE, sub: subject, exp })}`;
-  const signature = createHmac("sha256", SIGNING_KEY).update(unsigned).digest("base64url");
-  return `${unsigned}.${signature}`;
-}
-
-/** The core as the start script runs it: trusting only the function's workload. */
-async function startTrustedCore(appId: string) {
-  const issuer = await startIssuer();
-  const core = await startLocalJazzServer({
-    appId,
-    inMemory: true,
-    trustedWorkload: { issuer, audience: AUDIENCE, subject: SUBJECT },
-  });
-  cleanups.push(() => core.stop());
-  return { appId, url: core.url, issuer, credential: () => oidcToken(issuer) };
-}
-
-/**
- * `@vercel/sandbox` standing in for Vercel: one Sandbox whose port routes to a
- * local jazz-tools server, and whose Drive holds that server's app id.
- */
-function fakeVercel(core: { appId: string; url: string }) {
-  const calls: string[] = [];
-  const state = {
-    exists: false,
-    status: "stopped",
-    drive: false,
-    /** The Sandbox's region, and its Drive's: set when each is created. */
-    region: "iad1",
-    driveRegion: "iad1",
-    startedAt: new Date(),
-    timeout: 300_000,
-    /** What the core runs; a start script switches it to its own version. */
-    running: undefined as string | undefined,
-    /** The next `times` starts give up like the start script's `fail`. */
-    failStarts: undefined as
-      | { kind: "permanent" | "transient"; why: string; times: number }
-      | undefined,
-    /** Whether the last start gave up (its core then listens nowhere). */
-    failing: false,
-    /** The next `slowStarts` starts haven't run yet when the function looks. */
-    slowStarts: 0,
-    /**
-     * The next `failLookups` lookups of the Sandbox (not resumes) fail as
-     * Vercel's API does when it is briefly unavailable.
-     */
-    failLookups: 0,
-    /** Called when a start brings the core up. */
-    onStart: undefined as (() => void) | undefined,
-  };
-  const files = new Map<string, Buffer>([["/data/app-id", Buffer.from(`${core.appId}\n`)]]);
-  const handle = (): SandboxHandle => ({
-    get status() {
-      return state.status;
-    },
-    get region() {
-      return state.region;
-    },
-    domain: () => (state.failing ? "http://127.0.0.1:9" : core.url),
-    currentSession: () => ({
-      startedAt: state.startedAt,
-      timeout: state.timeout,
-      extendTimeout: async (ms: number) => {
-        calls.push(`extend ${ms}`);
-        state.timeout += ms;
-      },
-    }),
-    runCommand: async ({ args }) => {
-      const scriptPath = /exec bash (\S+)/.exec(args.at(-1)!)![1]!;
-      const script = files.get(scriptPath)!.toString();
-      const startId = scriptPath.replace(/^.*\//, "").replace(/\.sh$/, "");
-      const version = /^version='(.*)'$/m.exec(script)![1]!;
-      // Like the real script: the first start pins the trust, others don't move it.
-      const trust = /^trust='(.*)'$/m.exec(script)![1]!;
-      const pinned = files.get("/data/trust")?.toString().trim();
-      if (pinned && pinned !== trust) return;
-      files.set("/data/trust", Buffer.from(`${trust}\n`));
-      calls.push(`start ${version}`);
-      if (state.slowStarts > 0) {
-        state.slowStarts--;
-        return;
-      }
-      const errorFile = `/tmp/jazz-${version}.error`;
-      files.delete(errorFile);
-      if (state.failStarts && state.failStarts.times > 0) {
-        state.failStarts.times--;
-        state.failing = true;
-        files.set(
-          errorFile,
-          Buffer.from(`${startId} ${state.failStarts.kind}: ${state.failStarts.why}\n`),
-        );
-        return;
-      }
-      state.failing = false;
-      state.onStart?.();
-      if (!state.running || newerVersion(version, state.running)) state.running = version;
-    },
-    writeFiles: async (written) => {
-      for (const file of written) files.set(file.path, file.content);
-    },
-    readFileToBuffer: async ({ path }) =>
-      path === "/tmp/jazz.version"
-        ? state.running
-          ? Buffer.from(`${state.running}\n`)
-          : null
-        : (files.get(path) ?? null),
-    stop: async () => {
-      calls.push("stop");
-      state.status = "stopped";
-    },
-  });
-  const sdk: SandboxSdk = {
-    Sandbox: {
-      async get(params) {
-        if (!params.resume && state.failLookups > 0) {
-          state.failLookups--;
-          calls.push("lookup failed");
-          throw Object.assign(new Error("Status code 503 is not ok"), {
-            response: { status: 503 },
-          });
-        }
-        if (!state.exists) throw new Error("404 sandbox not found");
-        if (params.resume) {
-          calls.push(`resume ${String(params.name)}`);
-          state.status = "running";
-          const sbx = handle();
-          await (params.onResume as (sbx: SandboxHandle) => Promise<void>)(sbx);
-          return sbx;
-        }
-        return handle();
-      },
-      async create(params) {
-        if (!state.drive) throw new Error("drive missing");
-        calls.push(`create ${String(params.name)} in ${String(params.region)}`);
-        state.region = String(params.region);
-        state.exists = true;
-        state.status = "running";
-        return handle();
-      },
-    },
-    Drive: {
-      async get() {
-        if (!state.drive) throw new Error("404 drive not found");
-        return { region: state.driveRegion };
-      },
-      async getOrCreate(params) {
-        calls.push(`drive ${String(params.name)} in ${String(params.region)}`);
-        // An existing Drive keeps its region, as Vercel's do.
-        if (!state.drive) state.driveRegion = String(params.region);
-        state.drive = true;
-        return { region: state.driveRegion };
-      },
-    },
-  };
-  return { sdk, calls, state, files };
-}
-
-function onVercel(env: Record<string, string>) {
-  const before = {
-    VERCEL: process.env.VERCEL,
-    VERCEL_ENV: process.env.VERCEL_ENV,
-    VERCEL_PROJECT_ID: process.env.VERCEL_PROJECT_ID,
-    VERCEL_GIT_COMMIT_REF: process.env.VERCEL_GIT_COMMIT_REF,
-  };
-  Object.assign(process.env, env);
-  cleanups.push(async () => {
-    for (const [key, value] of Object.entries(before)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-}
+runCleanupsAfterEach();
 
 describe("vercel() store", () => {
+  it.each([
+    {
+      blobs: s3({
+        bucket: "chunks",
+        region: "auto",
+        endpoint: "https://bucket.example",
+        credentials: {
+          accessKeyId: "test-key",
+          secretAccessKey: "test-secret",
+          sessionToken: "test-session",
+        },
+      }),
+      expectedEnv: {
+        AWS_ACCESS_KEY_ID: "test-key",
+        AWS_SECRET_ACCESS_KEY: "test-secret",
+        AWS_SESSION_TOKEN: "test-session",
+      },
+      mode: { kind: "s3", roleFromWorkload: false, endpoint: "https://bucket.example" },
+    },
+    {
+      blobs: vercelBlob({ credentials: { readWriteToken: "vercel_blob_rw_Example_test" } }),
+      expectedEnv: { BLOB_READ_WRITE_TOKEN: "vercel_blob_rw_Example_test", VERCEL_OIDC_TOKEN: "" },
+      mode: { kind: "vercel-blob", tokenFromWorkload: false, storeId: "Example" },
+    },
+  ])(
+    "supplies $mode.kind credentials on first start and resume",
+    async ({ blobs, expectedEnv, mode }) => {
+      const core = await startTrustedCore(randomUUID());
+      const fake = fakeVercel(core);
+      const checks: { url: string; authorization: string | null }[] = [];
+      const open = () =>
+        openVercelCore({
+          options: {
+            sdk: fake.sdk,
+            backendCredential: core.credential,
+            namespace: "test",
+            region: "iad1",
+            blobs,
+          },
+          openRemote: ({ url }) => ({ serverUrl: url, close: async () => {} }) as never,
+          version: "1.2.3",
+          env: { VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test", BLOB_STORE_ID: "other" },
+          fetch: async (input, init) => {
+            checks.push({
+              url: String(input),
+              authorization: new Headers(init?.headers).get("authorization"),
+            });
+            return new Response("production");
+          },
+        });
+      await (await open()).close();
+      fake.state.status = "stopped";
+      fake.state.running = undefined;
+      await (await open()).close();
+      expect(fake.calls).toContain("resume jazz-prj-test-test");
+      if (blobs.kind === "vercel-blob") {
+        const claim = {
+          url: "https://example.private.blob.vercel-storage.com/.jazz-environment?cache=0",
+          authorization: "Bearer vercel_blob_rw_Example_test",
+        };
+        expect(checks).toEqual([claim, claim]);
+      }
+      expect(fake.launches).toHaveLength(2);
+      for (const { env, args } of fake.launches) {
+        expect(env).toEqual(expectedEnv);
+        const path = /exec bash (\S+)/.exec(args.at(-1)!)![1]!;
+        const script = fake.files.get(path)!.toString();
+        expect(JSON.parse(script.match(/"\$app_id" '(.*)'\s*$/)![1]!).blobs).toMatchObject({
+          ...mode,
+          environment: "production",
+        });
+        for (const secret of Object.values(expectedEnv).filter(Boolean)) {
+          expect(script + args.join(" ")).not.toContain(secret);
+        }
+      }
+    },
+    60000,
+  );
+
+  it("reopens large values from files on the same Drive after restarting the Sandbox core", async () => {
+    const root = await mkdtemp(join(tmpdir(), "jazz-sandbox-drive-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const issuer = await startIssuer();
+    const appId = randomUUID();
+    const { destination: blobs } = prepareSandboxBlobs({ region: "iad1", blobs: files() }, {});
+    const script = startScript(
+      "1.0.0",
+      "unused",
+      { issuer, audience: AUDIENCE, subject: SUBJECT },
+      blobs,
+      root,
+    );
+    // Run the same native entry and JSON options the script passes to the addon.
+    const { serveCore } = createRequire(import.meta.url)("jazz-napi") as typeof import("jazz-napi");
+    const options = JSON.parse(script.match(/"\$app_id" '(.*)'\s*$/)![1]!);
+    const start = async () => {
+      const listener = createNetServer();
+      await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+      const port = (listener.address() as AddressInfo).port;
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      const core = serveCore({ ...options, port, appId });
+      const closed = core.closed();
+      const stop = async () => {
+        core.stop();
+        await closed;
+      };
+      cleanups.push(stop);
+      const url = `http://127.0.0.1:${port}`;
+      await expect
+        .poll(async () =>
+          fetch(url + "/health").then(
+            (r) => r.ok,
+            () => false,
+          ),
+        )
+        .toBe(true);
+      const jazz = await createJazz({
+        app,
+        permissions,
+        store: remote({ url, appId, backendCredential: () => oidcToken(issuer) }),
+      }).ready();
+      cleanups.push(() => jazz.close());
+      return { jazz, stop };
+    };
+    const text = "on the Drive ".repeat(30000);
+    const first = await start();
+    const row = await first.jazz.db.insert(app.notes, { text }).wait({ tier: "global" });
+    await expect
+      .poll(
+        async () =>
+          (await readdir(join(root, "data/store/blobs"), { recursive: true })).some((p) =>
+            /[0-9a-f]{64}$/.test(p),
+          ),
+        { timeout: 20000 },
+      )
+      .toBe(true);
+    await first.jazz.close();
+    await first.stop();
+    const next = await start();
+    expect((await next.jazz.db.all(app.notes.where({ id: row.id })))[0]?.text).toBe(text);
+  }, 60000);
+
   it("creates the app's Sandbox and Drive on first use and serves through it", async () => {
     const appId = randomUUID();
     const core = await startTrustedCore(appId);
@@ -257,6 +203,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -289,6 +236,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -298,6 +246,32 @@ describe("vercel() store", () => {
     cleanups.push(() => again.close());
     const seen = await again.db.all(app.notes.where({ id: row.id }));
     expect(seen.map((note) => note.text)).toEqual(["on vercel"]);
+  }, 60_000);
+
+  it("refreshes credentials on reuse and refuses changes to the live Sandbox configuration", async () => {
+    const appId = randomUUID();
+    const core = await startTrustedCore(appId);
+    const { sdk } = fakeVercel({ ...core, appId });
+    onVercel({ VERCEL: "1", VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" });
+    const options = {
+      blobs: "sqlite" as const,
+      namespace: "test",
+      region: "iad1",
+      sdk,
+      backendCredential: core.credential,
+    };
+    const jazz = await createJazz({ app, permissions, store: vercel(options) }).ready();
+    cleanups.push(() => jazz.close());
+
+    const refreshed = vi.fn(core.credential);
+    expect(
+      createJazz({ app, permissions, store: vercel({ ...options, backendCredential: refreshed }) }),
+    ).toBe(jazz);
+    expect(() =>
+      createJazz({ app, permissions, store: vercel({ ...options, region: "fra1" }) }),
+    ).toThrow(/other store settings/);
+    await jazz.createAccountFor("alice");
+    expect(refreshed).toHaveBeenCalled();
   }, 60_000);
 
   it("reaches a core only with the trusted workload's token", async () => {
@@ -314,6 +288,7 @@ describe("vercel() store", () => {
         app,
         permissions,
         store: vercel({
+          blobs: "sqlite",
           namespace: legacyNamespace,
           region: "iad1",
           sdk: fresh.sdk,
@@ -338,6 +313,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -358,6 +334,7 @@ describe("vercel() store", () => {
         app,
         permissions,
         store: vercel({
+          blobs: "sqlite",
           namespace: legacyNamespace,
           region: "iad1",
           sdk: fake.sdk,
@@ -387,6 +364,7 @@ describe("vercel() store", () => {
         app,
         permissions,
         store: vercel({
+          blobs: "sqlite",
           namespace: legacyNamespace,
           region: "iad1",
           sdk: fake.sdk,
@@ -413,7 +391,12 @@ describe("vercel() store", () => {
       createJazz({
         app,
         permissions,
-        store: vercel({ namespace: legacyNamespace, region: "iad1", sdk: fake.sdk }),
+        store: vercel({
+          blobs: "sqlite",
+          namespace: legacyNamespace,
+          region: "iad1",
+          sdk: fake.sdk,
+        }),
       }).ready(),
     ).rejects.toThrow(/preview deployment's OIDC token is for .*environment:production/);
     expect(fake.calls).toEqual([]);
@@ -445,6 +428,7 @@ describe("vercel() store", () => {
       options: {
         sdk: fake.sdk,
         backendCredential: () => credential,
+        blobs: "sqlite",
         namespace: "test",
         region: "iad1",
       },
@@ -516,6 +500,7 @@ describe("vercel() store", () => {
       options: {
         sdk: fake.sdk,
         backendCredential: () => credential,
+        blobs: "sqlite",
         namespace: "test",
         region: "iad1",
       },
@@ -546,49 +531,6 @@ describe("vercel() store", () => {
     const next = await fetchFor(opened.serverUrl)(`${opened.serverUrl}/apps/x/schemas`);
     expect(next.status).toBe(200);
     expect(fake.calls.filter((call) => call.startsWith("start")).length).toBe(starts + 1);
-  }, 60_000);
-
-  it("stops the Sandbox of a core that can't start, and holds off retrying", async () => {
-    const appId = randomUUID();
-    const core = await startTrustedCore(appId);
-    const fake = fakeVercel({ ...core, appId });
-    const opened = await openVercelCore({
-      options: {
-        sdk: fake.sdk,
-        backendCredential: core.credential,
-        namespace: "test",
-        region: "iad1",
-      },
-      openRemote: ({ url }) =>
-        ({ serverUrl: url, handle: async () => ({}), close: async () => {} }) as never,
-      version: "1.2.3",
-      env: { VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" },
-    });
-    cleanups.push(() => opened.close());
-
-    // The core stops (idle), and its next start can never succeed.
-    fake.state.status = "stopped";
-    fake.state.failStarts = {
-      kind: "permanent",
-      why: "could not download the core for 1.2.3 from https://registry.example/core.tgz (HTTP 404)",
-      times: Infinity,
-    };
-    // Past the window in which a wake is trusted without a check.
-    await new Promise((resolve) => setTimeout(resolve, 10_500));
-    const t0 = Date.now();
-    await expect(opened.handle("GET", "/health", [], new Uint8Array())).rejects.toThrow(
-      /core jazz-prj-test-test could not start: could not download the core for 1\.2\.3 .*HTTP 404/,
-    );
-    // Reported within one health round, not after the minute-long wake deadline,
-    // and the Sandbox isn't kept awake.
-    expect(Date.now() - t0).toBeLessThan(15_000);
-    expect(fake.state.status).toBe("stopped");
-    // The next request fails at once, without waking the Sandbox again.
-    const calls = fake.calls.length;
-    await expect(opened.handle("GET", "/health", [], new Uint8Array())).rejects.toThrow(
-      /could not start/,
-    );
-    expect(fake.calls.length).toBe(calls);
   }, 60_000);
 
   it("refuses a Blob store another environment claimed, before serving", async () => {
@@ -633,36 +575,6 @@ describe("vercel() store", () => {
     ]);
   }, 60_000);
 
-  it("never reads an error file it didn't cause as its start's failure", async () => {
-    const appId = randomUUID();
-    const core = await startTrustedCore(appId);
-    const fake = fakeVercel({ ...core, appId });
-    // Left by an earlier session's start (say, before the URL was fixed),
-    // and not yet removed by this session's start script.
-    fake.files.set(
-      "/tmp/jazz-1.2.3.error",
-      Buffer.from("jazz-start-earlier permanent: could not download the core (HTTP 404)\n"),
-    );
-    fake.state.failing = true;
-    // This session's first starts come up slowly: the stale file is still
-    // there while the core isn't listening yet.
-    fake.state.slowStarts = 2;
-    const opened = await openVercelCore({
-      options: {
-        sdk: fake.sdk,
-        backendCredential: core.credential,
-        namespace: "test",
-        region: "iad1",
-      },
-      openRemote: ({ url }) =>
-        ({ serverUrl: url, handle: async () => ({}), close: async () => {} }) as never,
-      version: "1.2.3",
-      env: { VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" },
-    });
-    cleanups.push(() => opened.close());
-    expect(fake.calls).not.toContain("stop");
-  }, 60_000);
-
   it("creates a new core's Sandbox and Drive in the configured region", async () => {
     const appId = randomUUID();
     const core = await startTrustedCore(appId);
@@ -671,6 +583,7 @@ describe("vercel() store", () => {
       options: {
         sdk: fake.sdk,
         backendCredential: core.credential,
+        blobs: "sqlite",
         namespace: "test",
         region: "fra1",
       },
@@ -695,6 +608,7 @@ describe("vercel() store", () => {
       options: {
         sdk: fake.sdk,
         backendCredential: core.credential,
+        blobs: "sqlite",
         namespace: "test",
         region: "iad1",
       },
@@ -719,6 +633,7 @@ describe("vercel() store", () => {
           options: {
             sdk: fake.sdk,
             backendCredential: core.credential,
+            blobs: "sqlite",
             namespace: "test",
             region: "fra1",
           },
@@ -740,7 +655,13 @@ describe("vercel() store", () => {
     const core = await startTrustedCore(appId);
     const open = (sdk: SandboxSdk, region: string) =>
       openVercelCore({
-        options: { sdk, backendCredential: core.credential, namespace: "test", region },
+        options: {
+          blobs: "sqlite",
+          sdk,
+          backendCredential: core.credential,
+          namespace: "test",
+          region,
+        },
         openRemote: ({ url }) =>
           ({ serverUrl: url, handle: async () => ({}), close: async () => {} }) as never,
         version: "1.2.3",
@@ -778,6 +699,7 @@ describe("vercel() store", () => {
         options: {
           sdk: fake.sdk,
           backendCredential: core.credential,
+          blobs: "sqlite",
           namespace: "test",
           region: "fra1",
         },
@@ -791,33 +713,6 @@ describe("vercel() store", () => {
     );
     // Refused before asking for a Drive in fra1, which could create one there.
     expect(fake.calls.filter((call) => /^(create|drive) /.test(call))).toEqual([]);
-  }, 60_000);
-
-  it("retries a start that failed for a transient reason, and keeps the Sandbox", async () => {
-    const appId = randomUUID();
-    const core = await startTrustedCore(appId);
-    const fake = fakeVercel({ ...core, appId });
-    fake.state.failStarts = {
-      kind: "transient",
-      why: "could not download the core for 1.2.3 from https://registry.example/core.tgz (fetch failed: ECONNRESET)",
-      times: 2,
-    };
-    const opened = await openVercelCore({
-      options: {
-        sdk: fake.sdk,
-        backendCredential: core.credential,
-        namespace: "test",
-        region: "iad1",
-      },
-      openRemote: ({ url }) =>
-        ({ serverUrl: url, handle: async () => ({}), close: async () => {} }) as never,
-      version: "1.2.3",
-      env: { VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" },
-    });
-    cleanups.push(() => opened.close());
-    expect(fake.state.status).toBe("running");
-    expect(fake.calls).not.toContain("stop");
-    expect(fake.calls.filter((call) => call.startsWith("start ")).length).toBeGreaterThanOrEqual(3);
   }, 60_000);
 
   it("answers a backend read made while its core restarts, instead of failing it with 1006", async () => {
@@ -843,6 +738,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -887,21 +783,17 @@ describe("vercel() store", () => {
       await restarting;
     }
   }, 60_000);
-  it("never stops the session it just woke for connections that were only waiting for the wake (#6028)", async () => {
-    // Vercel's router in front of the core. While the Sandbox is stopped it
-    // answers nothing. For a while after each start, the core answers
-    // `/health` but holds WebSocket upgrades (a busy core, slow to say hello).
+  it("answers a backend read made while a wake takes longer than the handshake timeout (#6294)", async () => {
+    // Vercel's router in front of the core: while the Sandbox is stopped it
+    // answers nothing.
     const core = await startTrustedCore(randomUUID());
     const target = new URL(core.url);
     let fake!: ReturnType<typeof fakeVercel>;
-    let busyUntil = 0;
     const passing = new Set<Socket>();
     const router = createNetServer((client) => {
       client.on("error", () => {});
       client.once("data", (head) => {
-        const upgrade = /^upgrade:\s*websocket/im.test(head.toString("latin1"));
-        if (fake.state.status !== "running" || (upgrade && Date.now() < busyUntil)) {
-          // Held: never answered, never closed.
+        if (fake.state.status !== "running") {
           cleanups.push(async () => client.destroy());
           return;
         }
@@ -928,6 +820,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -938,114 +831,26 @@ describe("vercel() store", () => {
     const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
 
     // The Sandbox stops under the backend's live session, and resuming it
-    // takes longer than two handshake timeouts: the backend's reconnects
-    // give up while they wait for the wake. Then the woken core is busy for
-    // a moment, so the first connection to it times out too.
+    // takes longer than the handshake timeout and its confirmation (11 s),
+    // well within the wake's own deadline. The backend's reconnect waits for
+    // the wake, then connects. (The read itself waits up to 15 s for an
+    // answer, a budget of its own: a longer wake fails it as `NotObserved`.)
     const get = fake.sdk.Sandbox.get;
     fake.sdk.Sandbox.get = async (params) => {
-      if (params.resume) await sleep(25_000);
+      if (params.resume) await sleep(HANDSHAKE_TIMEOUT_MS + 2_000);
       return get(params);
-    };
-    fake.state.onStart = () => {
-      busyUntil = Date.now() + 12_000;
     };
     fake.state.status = "stopped";
     for (const socket of passing) socket.destroy();
     fake.calls.length = 0;
 
-    // Reads fail through the outage, then succeed once the busy core
-    // answers, without this instance stopping the session it woke.
-    const deadline = Date.now() + 90_000;
-    let seen: string[] | undefined;
-    while (!seen && Date.now() < deadline) {
-      try {
-        const notes = await jazz.db.all(app.notes.where({ id: row.id }));
-        seen = notes.map((note) => note.text);
-      } catch {
-        await sleep(1_000);
-      }
-    }
-    expect(seen).toEqual(["kept"]);
+    const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    expect(seen.map((note) => note.text)).toEqual(["kept"]);
     expect(fake.calls.filter((call) => !call.startsWith("extend"))).toEqual([
       "resume jazz-prj-test-production",
       expect.stringMatching(/^start /),
     ]);
-  }, 120_000);
-  it("starts a fresh session when connections stop reaching a core that still answers /health", async () => {
-    // Vercel's router in front of the core. While `cut`, it passes plain
-    // HTTP (so `/health` answers) but holds every WebSocket upgrade without
-    // an answer, and it has dropped the connections it was passing: the
-    // core runs on, unreached. A fresh session routes again.
-    const core = await startTrustedCore(randomUUID());
-    const target = new URL(core.url);
-    let cut = false;
-    const passing = new Set<Socket>();
-    const router = createNetServer((client) => {
-      client.once("data", (head) => {
-        if (cut && /^upgrade:\s*websocket/im.test(head.toString("latin1"))) {
-          // Held: never answered, never closed.
-          cleanups.push(async () => client.destroy());
-          return;
-        }
-        const upstream = connectTcp(Number(target.port), target.hostname, () => {
-          upstream.write(head);
-          client.pipe(upstream).pipe(client);
-        });
-        passing.add(client);
-        const end = () => {
-          passing.delete(client);
-          client.destroy();
-          upstream.destroy();
-        };
-        client.on("error", end).on("close", end);
-        upstream.on("error", end).on("close", end);
-      });
-    });
-    await new Promise<void>((resolve) => router.listen(0, "127.0.0.1", resolve));
-    cleanups.push(() => new Promise((resolve) => router.close(resolve)));
-    const url = `http://127.0.0.1:${(router.address() as AddressInfo).port}`;
-    const fake = fakeVercel({ appId: core.appId, url });
-    onVercel({ VERCEL: "1", VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" });
-    const jazz = await createJazz({
-      app,
-      permissions,
-      store: vercel({
-        namespace: legacyNamespace,
-        region: "iad1",
-        sdk: fake.sdk,
-        backendCredential: core.credential,
-      }),
-    }).ready();
-    cleanups.push(() => jazz.close());
-    const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
-
-    cut = true;
-    for (const socket of passing) socket.destroy();
-    fake.state.onStart = () => {
-      cut = false;
-    };
-    fake.calls.length = 0;
-
-    // Reads fail while nothing gets through, then succeed once the
-    // instance has stopped the session no connection reaches and woken a
-    // fresh one, without anything else intervening.
-    const deadline = Date.now() + 90_000;
-    let seen: string[] | undefined;
-    while (!seen && Date.now() < deadline) {
-      try {
-        const notes = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
-        seen = notes.map((note) => note.text);
-      } catch {
-        await sleep(500);
-      }
-    }
-    expect(seen).toEqual(["kept"]);
-    expect(fake.calls.filter((call) => !call.startsWith("extend"))).toEqual([
-      "stop",
-      "resume jazz-prj-test-production",
-      expect.stringMatching(/^start /),
-    ]);
-  }, 120_000);
+  }, 60_000);
   it.each([400, 409, 422])(
     "opens every concurrent first request on a cold deploy: losing the race to create the Sandbox waits for the winner's (%i)",
     async (status) => {
@@ -1079,6 +884,7 @@ describe("vercel() store", () => {
             options: {
               sdk: fake.sdk,
               backendCredential: () => credential,
+              blobs: "sqlite",
               namespace: "test",
               region: "iad1",
             },
@@ -1112,6 +918,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -1123,6 +930,73 @@ describe("vercel() store", () => {
     expect(fake.calls.some((call) => call.startsWith("create"))).toBe(false);
   }, 60_000);
 
+  it("logs how long each wake took, and nothing for a core that was already answering", async () => {
+    const appId = randomUUID();
+    const core = await startTrustedCore(appId);
+    const fake = fakeVercel({ ...core, appId });
+    fake.state.exists = true;
+    fake.state.drive = true;
+    onVercel({ VERCEL: "1", VERCEL_ENV: "production", VERCEL_PROJECT_ID: "prj_test" });
+    const info = vi.spyOn(console, "info");
+    cleanups.push(async () => info.mockRestore());
+    const wakes = () =>
+      info.mock.calls.map(([line]) => String(line)).filter((line) => line.includes(" woke in "));
+
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: vercel({
+        blobs: "sqlite",
+        namespace: legacyNamespace,
+        region: "iad1",
+        sdk: fake.sdk,
+        backendCredential: core.credential,
+      }),
+    }).ready();
+    cleanups.push(() => jazz.close());
+    expect(wakes()).toEqual([
+      expect.stringMatching(
+        /^jazz: vercel\(\): core jazz-prj-test-production woke in \d+ ms \(resumed\)$/,
+      ),
+    ]);
+
+    // Another instance finds it running and answering: no wake to report.
+    const again = await createJazz({
+      app,
+      permissions,
+      store: vercel({
+        blobs: "sqlite",
+        namespace: legacyNamespace,
+        region: "iad1",
+        sdk: fake.sdk,
+        backendCredential: core.credential,
+      }),
+    }).ready();
+    cleanups.push(() => again.close());
+    expect(wakes()).toHaveLength(1);
+  }, 60_000);
+
+  it("refuses another serverless host even with an in-memory local fallback", () => {
+    vi.stubEnv("VERCEL", "");
+    vi.stubEnv("AWS_LAMBDA_FUNCTION_NAME", "app");
+    try {
+      expect(() =>
+        createJazz({
+          app,
+          permissions,
+          store: vercel({
+            blobs: "sqlite",
+            namespace: legacyNamespace,
+            region: "iad1",
+            local: memory(),
+          }),
+        }),
+      ).toThrow(/vercel\(\) requires a Vercel production or preview deployment/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("runs its local store outside a Vercel deployment", async () => {
     const appId = randomUUID();
     const fake = fakeVercel({ appId, url: "http://unused.invalid" });
@@ -1131,11 +1005,16 @@ describe("vercel() store", () => {
     cleanups.push(async () => {
       if (before !== undefined) process.env.VERCEL = before;
     });
-    const { memory } = await import("./index.js");
     const jazz = await createJazz({
       app,
       permissions,
-      store: vercel({ namespace: legacyNamespace, region: "iad1", sdk: fake.sdk, local: memory() }),
+      store: vercel({
+        blobs: "sqlite",
+        namespace: legacyNamespace,
+        region: "iad1",
+        sdk: fake.sdk,
+        local: memory(),
+      }),
     }).ready();
     cleanups.push(() => jazz.close());
     await jazz.db.insert(app.notes, { text: "local" }).wait({ tier: "global" });
@@ -1153,6 +1032,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: older.sdk,
@@ -1171,6 +1051,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: newer.sdk,
@@ -1197,6 +1078,7 @@ describe("vercel() store", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,

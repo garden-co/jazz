@@ -1,5 +1,25 @@
 # jazz-rn-android
 
+## 2.0.0-beta.7
+
+## 2.0.0-beta.6
+
+### Patch Changes
+
+- 6dc3b1e: React Native and Expo device accounts work on apps that encrypt, and share encrypted spaces with the app's Node and browser clients. Like a browser, an RN or Expo app with no `scope` now learns its app's id from its backend (`createJazz`, when its core supports it), keeps it in its account store, and founds new device accounts under it. Native admission checks the account against that id, the native sync connection states it beside the account's token for the backend to vouch for, and it is the account's end-to-end encryption domain. The founding route takes no credential, so it answers in bearer and cookie modes alike. Device accounts founded before keep their endpoint namespace and their account ids, and on-device storage stays on the endpoint scope. On its first run offline, an app that encrypts waits to reach its backend once before it founds its device account. When the server refuses the account's credential (any refusal but an expired or missing one), `db.encryption.ready()` on React Native and Expo now fails at once with the server's reason, as in a browser, instead of after its timeout: the native relay wakes the app when its upstream refuses the credential. A user the app's backend signs in on React Native or Expo encrypts under the app id its backend named, as in a browser. A device key restored on an RN or Expo device (`restoreDeviceAccount(key)`) opens the account it was founded as, as in a browser: its backend says where, and offline it rejects with `device_account_restore_needs_backend`, as in a browser.
+
+  The native relay ABI is now 8 (`2.0.0-beta.5` shipped ABI 6). A `jazz-tools` bundle running over a native build of another Jazz version, such as a beta.5 binary under an over-the-air update, now fails at startup with a typed `NativeRelayVersionMismatchError` (exported from `jazz-tools/react-native` and `jazz-tools/expo`) that names both ABIs, rather than a generic refusal. Rebuild the native app with matching `jazz-tools` and `jazz-rn` versions.
+
+## 2.0.0-beta.5
+
+## 2.0.0-beta.4
+
+## 2.0.0-beta.3
+
+## 2.0.0-beta.2
+
+## 2.0.0-beta.1
+
 ## 2.0.0-beta.0
 
 ## 2.0.0-alpha.70

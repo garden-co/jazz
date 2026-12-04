@@ -7,6 +7,9 @@ import { PostcardReader, PostcardWriter } from "../runtime/native-runtime/native
 
 /** `FEATURE_THIN_RESULTS` in `crates/jazz/layers/protocol/src/wire.rs`. */
 export const FEATURE_THIN_RESULTS = 1 << 10;
+/** `FEATURE_THIN_VIEW_PARTIAL_UPDATES`: the server serves
+ * `updateLargeValuesWithOptions` (partial-value updates through a branch view). */
+export const FEATURE_THIN_VIEW_PARTIAL_UPDATES = 1 << 16;
 
 /** `MAX_THIN_MESSAGE_BYTES` in `crates/jazz/layers/protocol/src/thin.rs`:
  * the most one thin request or response may take, split into parts. */
@@ -80,7 +83,17 @@ export type ThinOp =
     }
   | { type: "streamChunk"; stream: number; chunk: Uint8Array }
   | { type: "finishStream"; stream: number }
-  | { type: "abortStream"; stream: number };
+  | { type: "abortStream"; stream: number }
+  | {
+      /** Sent only over a link that negotiated `FEATURE_THIN_VIEW_PARTIAL_UPDATES`. */
+      type: "updateLargeValuesWithOptions";
+      table: string;
+      row: Uint8Array;
+      patch: Uint8Array;
+      mutations: readonly unknown[];
+      options: object;
+      transaction?: string;
+    };
 
 export type ThinBody =
   | { type: "ok" }
@@ -116,6 +129,7 @@ const OP_INDEX: Record<ThinOp["type"], number> = {
   streamChunk: 15,
   finishStream: 16,
   abortStream: 17,
+  updateLargeValuesWithOptions: 18,
 };
 
 const encoder = new TextEncoder();
@@ -129,6 +143,26 @@ function json(value: unknown): Uint8Array {
   );
 }
 
+declare const admitted: unique symbol;
+
+/**
+ * A request the thin client's encrypted-column guard admitted
+ * (`thin/encrypted-guard.ts`), the only place one is made: it holds no
+ * plaintext of an end-to-end encrypted column. The thin runtime sends only
+ * these, through {@link encodeAdmittedThinRequest}.
+ */
+export type ThinRequest = ThinOp & { readonly [admitted]: true };
+
+/** {@link encodeThinRequest} for a request the guard admitted. */
+export function encodeAdmittedThinRequest(id: number, request: ThinRequest): Uint8Array {
+  return encodeThinRequest(id, request);
+}
+
+/**
+ * Encode any thin request, for fixtures and relays that carry requests
+ * already made. The thin runtime sends through
+ * {@link encodeAdmittedThinRequest} instead.
+ */
 export function encodeThinRequest(id: number, op: ThinOp): Uint8Array {
   const writer = new PostcardWriter();
   writer.u64(WIRE_FRAME_THIN_REQUEST);
@@ -223,6 +257,14 @@ export function encodeThinRequest(id: number, op: ThinOp): Uint8Array {
     case "finishStream":
     case "abortStream":
       writer.u64(op.stream);
+      break;
+    case "updateLargeValuesWithOptions":
+      writer.string(op.table);
+      writer.bytes(rowId(op.row), false);
+      writer.bytes(op.patch);
+      writer.bytes(json(op.mutations));
+      writer.bytes(json(op.options));
+      transaction(writer, op.transaction);
       break;
   }
   return writer.finish();

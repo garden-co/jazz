@@ -79,6 +79,15 @@ const REQUESTS: Record<string, ThinOp> = {
   streamChunk: { type: "streamChunk", stream: 7, chunk: text("chunk") },
   finishStream: { type: "finishStream", stream: 7 },
   abortStream: { type: "abortStream", stream: 7 },
+  updateLargeValuesWithOptions: {
+    type: "updateLargeValuesWithOptions",
+    table: "todos",
+    row: ROW,
+    patch: bytes(9),
+    mutations: [],
+    options: { head: { values: {} } },
+    transaction: "tx-1",
+  },
 };
 
 const RESPONSES: Record<string, ThinBody> = {

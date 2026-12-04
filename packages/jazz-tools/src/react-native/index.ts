@@ -23,6 +23,7 @@ export {
   useJazzClient,
 } from "./provider.js";
 export { useAll, useAllSuspense, type UseAllResult, type UseAllSuspenseResult } from "./use-all.js";
+export { unreadableRows, type UnreadableRow } from "../encryption/unreadable.js";
 export { useOne, useOneSuspense, type UseOneResult, type UseOneSuspenseResult } from "./use-one.js";
 export type { QueryOptions, RuntimeSourcesConfig } from "../runtime/index.js";
 // jazz.generated.ts imports bindApp from "jazz-tools", which resolves here on React Native.
@@ -42,6 +43,7 @@ export {
   REACT_NATIVE_NATIVE_RELAY_REQUIRED_ERROR,
   REACT_NATIVE_UNSUPPORTED_ERROR,
   REACT_NATIVE_WEB_UNSUPPORTED_ERROR,
+  NativeRelayVersionMismatchError,
 } from "./errors.js";
 export {
   UnsupportedStorageCodecsError,
@@ -73,3 +75,19 @@ export type {
   Relationship,
   Relationships,
 } from "../relationships.js";
+
+export {
+  memoryPrivateStore,
+  PrivateStoreConflictError,
+  PrivateStoreWipedError,
+  EncryptionError,
+  EncryptionNotDeclaredError,
+  EncryptionStoreRequiredError,
+} from "../encryption/index.js";
+export type {
+  DeliveryOutcome,
+  Encryption,
+  EncryptionReport,
+  PrivateStore,
+  StoredDocument,
+} from "../encryption/index.js";
