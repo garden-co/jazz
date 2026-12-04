@@ -2,7 +2,11 @@ use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::deployment::artifact::{load_app, system_tables::MEMBERS};
+use jazz::tools::deployment::artifact::load_app;
+use jazz::tools::deployment::artifact::system_tables::{
+    MEMBERS, TEST_EVENTS, latest_released_system_tables_version, system_tables_version,
+    test_fixture_system_tables_version, with_system_tables_version,
+};
 use jazz::tools::deployment::{
     DeploymentCatalogue, DeploymentRequest, prepare_encrypted_deployment,
 };
@@ -23,7 +27,10 @@ fn upgraded_file() -> String {
         unreachable!()
     };
     fields.extend([
-        ("systemTablesVersion".into(), json::Json::Number("2".into())),
+        (
+            "systemTablesVersion".into(),
+            json::Json::Number(test_fixture_system_tables_version().to_string()),
+        ),
         (
             "history".into(),
             json::Json::object(vec![("legacy", history)]),
@@ -34,6 +41,46 @@ fn upgraded_file() -> String {
         ),
     ]);
     json::print(&json::Json::Object(fields))
+}
+
+/// A new release takes the next version number, never the test fixture's:
+/// every released version comes first, and the fixture follows the newest,
+/// adding to it. So a file that records a released version never names the
+/// fixture's tables.
+#[test]
+fn the_test_fixture_follows_the_newest_release() {
+    use jazz::tools::Schema;
+    let latest = latest_released_system_tables_version();
+    let fixture = test_fixture_system_tables_version();
+    assert_eq!(fixture, latest + 1);
+    let tables = |version| with_system_tables_version(&Schema::new(), version).unwrap();
+    for version in 1..=fixture {
+        assert_eq!(
+            system_tables_version(&tables(version)).unwrap(),
+            Some(version)
+        );
+        let label = tables(version)[&TableName::from(MEMBERS)]
+            .columns
+            .column("label")
+            .is_some();
+        let events = tables(version).contains_key(&TableName::from(TEST_EVENTS));
+        assert_eq!(
+            (label, events),
+            (version == fixture, version == fixture),
+            "version {version}"
+        );
+    }
+    let newest = tables(latest);
+    let extended = tables(fixture);
+    for (name, table) in newest.iter() {
+        let columns = &extended[name].columns.columns;
+        assert_eq!(
+            &columns[..table.columns.columns.len()],
+            &table.columns.columns[..]
+        );
+    }
+    assert_eq!(system_tables_version(&Schema::new()).unwrap(), None);
+    assert!(with_system_tables_version(&Schema::new(), fixture + 1).is_err());
 }
 
 /// Alice's generated v1 bundle re-renders byte for byte with its shipped schema hash.
@@ -121,7 +168,7 @@ fn an_authored_system_table_lens_is_refused() {
 #[test]
 fn a_source_migration_cannot_downgrade_the_system_tables() {
     let mut file: serde_json::Value = serde_json::from_str(&upgraded_file()).unwrap();
-    file["history"]["legacy"]["systemTablesVersion"] = json!(2);
+    file["history"]["legacy"]["systemTablesVersion"] = json!(test_fixture_system_tables_version());
     file["systemTablesVersion"] = json!(1);
     let error = load_app(file.to_string().as_bytes()).unwrap_err();
     assert!(error.to_string().contains("cannot downgrade"), "{error}");

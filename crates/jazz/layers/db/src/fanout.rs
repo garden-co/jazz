@@ -1529,7 +1529,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         let used = claims.used.get() || policy.as_ref().is_some_and(|p| p.used.get());
         Ok((compiled, used))
     }
@@ -4492,6 +4492,7 @@ pub(crate) fn view_masks<'t>(
             base_cut: None,
         }),
         cut: view.base_cut.clone(),
+        in_transaction: read.in_transaction,
         splices: Vec::new(),
         local_only: read.local_only,
     };

@@ -52,6 +52,8 @@ export function printSchemaTs(
   for (const [key, value] of Object.entries(app.encryption ?? {})) {
     if (key === "allowAccountReset" && typeof value === "boolean") {
       schemaOptions = `, { encryption: { allowAccountReset: ${value} } }`;
+    } else if (key === "systemPolicies" && isVersion(value)) {
+      // Recorded in the current version's snapshot sidecar (printMigrations), not in schema.ts.
     } else {
       unsupported.push({
         path: `encryption.${key}`,
@@ -59,7 +61,9 @@ export function printSchemaTs(
         reason:
           key === "allowAccountReset"
             ? "allowAccountReset must be a boolean"
-            : "Printing this app-wide encryption setting is not supported yet",
+            : key === "systemPolicies"
+              ? "systemPolicies must be a positive integer"
+              : "Printing this app-wide encryption setting is not supported yet",
       });
     }
   }
@@ -95,4 +99,9 @@ export function printSchemaTs(
     files["schema.ts"] = `${schemaTs}\n${printed.code}`;
   }
   return { files, unsupported };
+}
+
+/** A system tables or system policies version: a positive integer. */
+export function isVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }

@@ -320,6 +320,14 @@ impl From<DeploymentError> for DeployError {
                 "drops_history",
                 serde_json::json!({"target":target.to_string(),"tables":tables.iter().map(|t| t.as_str()).collect::<Vec<_>>()}),
             ),
+            UnsupportedSystemPolicies { version, newest } => (
+                jazz::tools::deployment::artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_CODE,
+                serde_json::json!({"version":version,"newest":newest}),
+            ),
+            OlderSystemPolicies { version, deployed } => (
+                "older_system_policies",
+                serde_json::json!({"version":version,"deployed":deployed}),
+            ),
         };
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -512,6 +520,13 @@ pub fn prepare_encrypted(
             allow_dropping_history: request.allow_dropping_history,
         },
         &declared,
+    )?;
+    deployment::check_system_policies_not_lowered(
+        index
+            .published_bundles()
+            .iter()
+            .map(|bundle| (bundle.id, &bundle.permissions)),
+        &prepared,
     )?;
     let mut staged = index
         .stage_deployment(&prepared, now)

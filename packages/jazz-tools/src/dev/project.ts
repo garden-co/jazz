@@ -90,6 +90,7 @@ async function coverageWarnings(app: string, permissions: string): Promise<strin
  */
 export async function generateApp(options: GenerateOptions): Promise<GenerateResult> {
   const app = await loadTsApp(options.cwd, { loadModule: options.loadModule });
+  await refuseOlderSystemPolicies(app);
   const files = await writtenFiles(app);
   const warnings = [...app.warnings, ...(await coverageWarnings(files.app, files.permissions))];
   const targets: [string, string][] = [
@@ -165,6 +166,45 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   };
 }
 
+/** The system policies version an app file names: 1, the first release's, when it names none. */
+function systemPoliciesOf(app: { encryption?: Record<string, unknown> } | undefined): number {
+  const version = app?.encryption?.systemPolicies;
+  return typeof version === "number" && Number.isInteger(version) && version >= 1 ? version : 1;
+}
+
+/**
+ * Refuses, even with `--force` or `--check`, to replace a `jazz.app.json` on
+ * a later system policies version than the app's TS gives: an app never
+ * moves back, and the server refuses a deploy that would. This happens when
+ * `migrations/system-policies.ts`, the only record of a `schema.ts` app's
+ * version, was deleted or edited.
+ */
+async function refuseOlderSystemPolicies(app: TsApp): Promise<void> {
+  const path = join(app.dir, APP_FILE);
+  if (!existsSync(path)) return;
+  let existing: { encryption?: Record<string, unknown> } | undefined;
+  try {
+    existing = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    return;
+  }
+  const before = systemPoliciesOf(existing);
+  const after = systemPoliciesOf(app.app);
+  if (after >= before) return;
+  const { SYSTEM_POLICIES_FILE } = await migrationsTooling();
+  const marker = `migrations/${SYSTEM_POLICIES_FILE}`;
+  const found = existsSync(join(app.dir, MIGRATIONS_DIR, SYSTEM_POLICIES_FILE))
+    ? `${marker} records version ${after}`
+    : `${marker} is missing`;
+  throw Object.assign(
+    new Error(
+      `${shown(app.dir, APP_FILE)} is on Jazz's system policies version ${before}, but ${found}, so this would move the app back to version ${after}. ` +
+        `An app never moves back, and the server refuses it. Restore ${marker} from version control, or run \`jazz-tools migrations create --name <name>\` to write it again.`,
+    ),
+    { code: "JAZZ_SYSTEM_POLICIES_MOVED_BACK" },
+  );
+}
+
 /** Whether two JSON texts hold the same value, keys in the same order (line endings and layout aside). */
 function sameJson(left: string, right: string): boolean {
   try {
@@ -177,7 +217,9 @@ function sameJson(left: string, right: string): boolean {
 /**
  * An app without snapshots gets one of its current schema, as alpha.64's
  * `validate` wrote it: the baseline the first `migrations create` diffs
- * against, so a schema change can always be migrated.
+ * against, so a schema change can always be migrated. It records no system
+ * policies version: `generate` never moves an app (`migrations create` does),
+ * so the app file it just wrote stays current.
  */
 async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise<void> {
   const tooling = await migrationsTooling();
@@ -187,6 +229,7 @@ async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise
     migrationsDir,
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     loadModule: loadModule ?? (await import("../schema-loader.js")).loadModule,
+    baselineOnly: true,
   });
 }
 
@@ -200,7 +243,10 @@ export interface CreateMigrationOptions {
 
 export interface CreateMigrationResult {
   dir: string;
-  /** Whether a migration was written (false: the schema is the latest snapshot's). */
+  /**
+   * Whether anything was written (false: the schema is the latest snapshot's
+   * and the app is on the newest system tables and system policies).
+   */
   changed: boolean;
   /** The migration stub written, if any. */
   file?: string;
@@ -208,6 +254,8 @@ export interface CreateMigrationResult {
   snapshot?: string;
   /** What the stub leaves to resolve. */
   todos: string[];
+  /** That the app moved to newer system tables or system policies. */
+  note?: string;
 }
 
 /**
@@ -239,6 +287,7 @@ export async function createAppMigration(
     ...(result.file ? { file: join(migrationsDir, result.file) } : {}),
     ...(result.snapshot ? { snapshot: join(migrationsDir, result.snapshot) } : {}),
     todos: result.todos ?? [],
+    ...(result.note ? { note: result.note } : {}),
   };
 }
 

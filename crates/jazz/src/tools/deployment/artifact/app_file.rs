@@ -107,7 +107,7 @@ pub const MIGRATION_KEYS: &[&str] = &[
 pub const TRANSFORM_KEYS: &[&str] = &["stored", "view"];
 pub const COMPUTED_KEYS: &[&str] = &["type", "from"];
 pub const VERSION_KEYS: &[&str] = &["tables", "systemTablesVersion"];
-pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms"];
+pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms", "systemPolicies"];
 pub const ENCRYPTION_KEYS: &[&str] = &["space", "scope", "columns", "equality"];
 pub const ENCRYPTED_COLUMN_KEYS: &[&str] = &["type", "sealedType", "default"];
 
@@ -803,12 +803,27 @@ fn read_settings(value: &Json, path: &str) -> Result<EncryptionSettings, Refusal
             ));
         }
     };
+    let system_policies = match value.get("systemPolicies") {
+        None => EncryptionSettings::default().system_policies,
+        Some(value) => {
+            let path = format!("{path}.systemPolicies");
+            let version = match value {
+                Json::Number(number) => number.parse::<u32>().ok().filter(|n| *n > 0),
+                _ => None,
+            }
+            .ok_or_else(|| refuse(&path, "expected a positive integer"))?;
+            // A version newer than this loader's is refused as unsupported
+            // once the file is read (`read_app`), not as a malformed file.
+            version
+        }
+    };
     Ok(EncryptionSettings {
         allow_account_reset,
         mechanisms: value
             .get("mechanisms")
             .map(|value| to_serde(value, &format!("{path}.mechanisms")))
             .transpose()?,
+        system_policies,
     })
 }
 
@@ -1445,6 +1460,12 @@ pub fn write(
         }
         if let Some(mechanisms) = &settings.mechanisms {
             fields.push(("mechanisms".to_string(), from_serde(mechanisms)));
+        }
+        if settings.system_policies != EncryptionSettings::default().system_policies {
+            fields.push((
+                "systemPolicies".to_string(),
+                Json::Number(settings.system_policies.to_string()),
+            ));
         }
         top.push(("encryption".into(), Json::Object(fields)));
     }

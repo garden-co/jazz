@@ -587,13 +587,17 @@ export declare function compileApp(appJson: string): string
 export interface CreatedMigration {
   /** The new `jazz.app.json` text. */
   app: string
-  /** Whether a version and migration were added. */
+  /**
+   * Whether a version and migration were added. Without one, `app` may
+   * still differ: an encrypted app moved to newer system policies.
+   */
   changed: boolean
   /** JSON paths of the `"TODO: …"` strings left for the author. */
   todos: Array<string>
   /**
    * Why nothing was written, when it isn't simply that nothing changed
-   * (an index-only edit).
+   * (an index-only edit); or that the app moved to newer system tables
+   * or system policies.
    */
   note?: string
 }
@@ -743,6 +747,19 @@ export interface JazzCoreSocketEvent {
  */
 export type JsonValue =
   any
+
+/**
+ * The newest version of the policies Jazz derives for its system tables
+ * (`encryption.systemPolicies`): what `migrations create` moves an
+ * encrypted app to.
+ */
+export declare function latestSystemPolicies(): number
+
+/**
+ * The newest system tables version (`systemTablesVersion`): what
+ * `migrations create` moves an encrypted app to.
+ */
+export declare function latestSystemTablesVersion(): number
 
 /**
  * Read and check an app's `jazz.app.json` (`app`) and
@@ -902,6 +919,13 @@ export interface SubscriptionServerFailureReason {
    */
   errorCode: string
 }
+
+/**
+ * The system tables version a schema in the engine's JSON form
+ * (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+ * that match no version this Jazz knows.
+ */
+export declare function systemTablesVersion(engineSchemaJson: string): number | null
 
 /**
  * One step a [`NapiThinRouter`] releases: a message for the core, or a
