@@ -266,12 +266,21 @@ struct Recorded {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     wire: Rc<RefCell<Vec<u8>>>,
     refusals: Option<ReadRefusals>,
+    /// Changes each message before it is sent, as another build would
+    /// have sent it.
+    rewrite: Option<Rewrite>,
 }
+
+pub type Rewrite = fn(SyncMessage) -> SyncMessage;
 
 type ReadRefusals = Rc<RefCell<BTreeMap<String, &'static str>>>;
 
 impl Transport for Recorded {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        let message = match self.rewrite {
+            Some(rewrite) => rewrite(message),
+            None => message,
+        };
         for frame in encode_frames(message.clone())? {
             self.wire.borrow_mut().extend(frame);
         }
@@ -311,6 +320,16 @@ pub fn link_as_refusing_reads(
     who: AuthorSubject,
     refusals: Option<ReadRefusals>,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    link_with(client, server, who, refusals, None)
+}
+
+fn link_with(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    refusals: Option<ReadRefusals>,
+    rewrite: Option<Rewrite>,
+) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -319,6 +338,7 @@ pub fn link_as_refusing_reads(
         inbound: down.clone(),
         wire: wire.clone(),
         refusals,
+        rewrite: None,
     })));
     jazz::db::block_on(server.accept_subscriber(
         Box::new(Recorded {
@@ -326,8 +346,43 @@ pub fn link_as_refusing_reads(
             inbound: up,
             wire: wire.clone(),
             refusals: None,
+            rewrite,
         }),
         who,
+    ))
+    .unwrap();
+    (link, wire)
+}
+
+/// `client` connected to `server` as `who`'s session pinned to `bundle`:
+/// the server checks its writes by that bundle's policies.
+pub fn link_pinned(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    bundle: jazz::catalogue::BundleId,
+) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let wire = Rc::new(RefCell::new(Vec::new()));
+    let link = block_on(client.connect_upstream(Box::new(Recorded {
+        out: up.clone(),
+        inbound: down.clone(),
+        wire: wire.clone(),
+        refusals: None,
+        rewrite: None,
+    })));
+    block_on(server.accept_pinned_subscriber(
+        Box::new(Recorded {
+            out: down,
+            inbound: up,
+            wire: wire.clone(),
+            refusals: None,
+            rewrite: None,
+        }),
+        who,
+        None,
+        Some(bundle),
     ))
     .unwrap();
     (link, wire)
@@ -658,10 +713,15 @@ impl FaultyStore {
 /// The app's schema with the system tables and the policies Jazz derives
 /// for them from the declarations, under the app-wide `settings`.
 pub fn secure_schema_with(settings: &EncryptionSettings) -> JazzSchema {
+    secure_schema_at(settings, 1)
+}
+
+/// The secure schema with the system tables of `version`.
+pub fn secure_schema_at(settings: &EncryptionSettings, version: usize) -> JazzSchema {
     use jazz::tools::deployment::artifact::system_tables::{
-        derive_e2ee_policies, with_e2ee_fragment,
+        derive_e2ee_policies, with_system_tables_version,
     };
-    let mut schema = with_e2ee_fragment(&app_schema());
+    let mut schema = with_system_tables_version(&app_schema(), version).unwrap();
     for (table, policies) in
         derive_e2ee_policies(&schema, &declarations().tables, settings).unwrap()
     {
@@ -695,7 +755,16 @@ pub fn device_account(seed: u8) -> (AuthorSubject, jazz_e2ee::protocol::derive::
 
 /// The authority of the secure schema, in memory or at `path`.
 pub fn secure_authority_with(settings: &EncryptionSettings, path: Option<&Path>) -> Db {
-    let config = DbConfig::new(secure_schema_with(settings), identity(0));
+    secure_authority_at(settings, 1, path)
+}
+
+/// The authority of the secure schema at system tables `version`.
+pub fn secure_authority_at(
+    settings: &EncryptionSettings,
+    version: usize,
+    path: Option<&Path>,
+) -> Db {
+    let config = DbConfig::new(secure_schema_at(settings, version), identity(0));
     let server = match path {
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
@@ -754,8 +823,54 @@ pub fn recorded_session(
     node: u8,
     path: Option<&Path>,
 ) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
-    let config = DbConfig::new(
+    session_with(client, server, who, settings, node, path, None)
+}
+
+/// [`recorded_session`], with every message from `server` passed through
+/// `rewrite`.
+pub fn session_with(
+    client: &E2eeClient,
+    server: &Db,
+    who: AuthorSubject,
+    settings: &EncryptionSettings,
+    node: u8,
+    path: Option<&Path>,
+    rewrite: Option<Rewrite>,
+) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
+    session_on(
+        client,
+        server,
+        who,
         secure_schema_with(settings),
+        node,
+        path,
+        rewrite,
+    )
+}
+
+/// [`recorded_session`] on the client schema `schema`.
+pub fn recorded_session_with(
+    client: &E2eeClient,
+    server: &Db,
+    who: AuthorSubject,
+    schema: JazzSchema,
+    node: u8,
+    path: Option<&Path>,
+) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
+    session_on(client, server, who, schema, node, path, None)
+}
+
+fn session_on(
+    client: &E2eeClient,
+    server: &Db,
+    who: AuthorSubject,
+    schema: JazzSchema,
+    node: u8,
+    path: Option<&Path>,
+    rewrite: Option<Rewrite>,
+) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
+    let config = DbConfig::new(
+        schema,
         DbIdentity {
             node: NodeUuid::from_bytes([node; 16]),
             author: who,
@@ -766,7 +881,7 @@ pub fn recorded_session(
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
     };
-    let (link, wire) = link_as(&db, server, who);
+    let (link, wire) = link_with(&db, server, who, None, rewrite);
     pump(server, &db);
     assert!(
         jazz::db::block_on(client.prepare(&db)).unwrap(),

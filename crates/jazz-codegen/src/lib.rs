@@ -38,6 +38,8 @@ pub(crate) const EDIT_NOTE: &str = "Edit schema.ts and run `npx jazz-tools gener
 pub struct CodegenError {
     message: String,
     unsupported: bool,
+    /// The app file asks for system policies newer than this Jazz derives.
+    unsupported_system_policies: bool,
 }
 
 impl std::error::Error for CodegenError {}
@@ -53,6 +55,7 @@ impl CodegenError {
         Self {
             message: message.into(),
             unsupported: false,
+            unsupported_system_policies: false,
         }
     }
 
@@ -61,12 +64,15 @@ impl CodegenError {
         Self {
             message: message.into(),
             unsupported: true,
+            unsupported_system_policies: false,
         }
     }
 
     pub(crate) fn from_artifact(error: ArtifactError) -> Self {
         Self {
             unsupported: error.is_unsupported(),
+            unsupported_system_policies: error.kind()
+                == jazz::tools::deployment::artifact::ArtifactErrorKind::UnsupportedSystemPolicies,
             message: error.to_string(),
         }
     }
@@ -79,6 +85,13 @@ impl CodegenError {
     /// `error.code` `JAZZ_APP_FILES_UNSUPPORTED`, as the loaders do.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported
+    }
+
+    /// Whether the app file asks for system policies newer than this Jazz
+    /// derives: bindings give it `error.code`
+    /// `JAZZ_UNSUPPORTED_SYSTEM_POLICIES`, as the loaders do.
+    pub fn is_unsupported_system_policies(&self) -> bool {
+        self.unsupported_system_policies
     }
 }
 

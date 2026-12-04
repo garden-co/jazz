@@ -198,6 +198,47 @@ key that no member's device still holds stay unreadable. See
 [rotation and removal](https://github.com/garden-co/jazz/blob/main/crates/jazz/SPEC/E2EE_PROTOCOL.md#35-rotation-and-removal)
 in the spec.
 
+## Old key deliveries
+
+Each rotation sends the new key to every member. The new key also opens the older versions, so
+Jazz deletes the older deliveries. This is called compaction.
+
+Compaction needs `encryption.systemPolicies` 2 in `jazz.app.json`. An app without that setting is
+on 1, which keeps every delivery. On 1, Jazz doesn't compact, and `compact` throws an error that
+says what to do. `generate` never changes the version.
+
+To move your app to 2:
+
+1. Upgrade your Jazz server.
+2. Run `npx jazz-tools migrations create --name <name>`, even if your schema hasn't changed. It
+   moves the app to the newest system policies and prints a line saying so. In an app with
+   `schema.ts`, it writes the version to `migrations/system-policies.ts`: commit that file with
+   your migrations. jazz-tools 2.0.0-beta.7 and older refuse an app with it, so they can't move
+   the app back. If the file goes missing, `generate` stops and says so, and the server refuses a
+   deploy that would move the app back to 1.
+3. Run `npx jazz-tools generate` and deploy.
+
+Clients built before the move keep working, and don't compact. Clients built after it do.
+
+After a rotation, once the new key is delivered, the account that rotated deletes the deliveries
+of the key it replaced. If it goes offline first, it finishes on a later delivery pass. If this
+fails, `onReport` receives `compaction-failed`.
+
+For spaces rotated before your app had compaction, or when the account that rotated never comes
+back, any member can call `compact` from TypeScript. One call does a limited amount of work, so
+repeat it until `complete` is `true`:
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-compact-ts
+</include>
+
+The server refuses a member's delete of a current member's newest delivery. Writes from your
+backend skip this check, so backend code can delete any delivery. Deliveries of a version a recovery
+rotation skipped are kept. The server can't check that a newer delivery or key change is genuine,
+so a malicious member can leave someone waiting for a key until the next rotation. A deleted
+delivery never gives anyone a key. Deleted deliveries are removed from the server after 30 days
+(`JAZZ_PURGE_HORIZON_MS`).
+
 ## Watch for failures
 
 If Jazz can't change the key before a write, the write still goes ahead under the old key, which
@@ -211,6 +252,8 @@ the removed member may hold. Listen for this with `onReport`:
 - `rotation-failed`: the key wasn't changed before a write. The next write tries again. After a
   permission refusal, this client stops trying for the session.
 - `delivery-failed`: Jazz couldn't deliver keys to the space's members. It tries again later.
+- `compaction-failed`: Jazz couldn't delete the deliveries of a replaced key. See
+  [old key deliveries](#old-key-deliveries).
 
 ## On the backend
 

@@ -81,6 +81,11 @@ pub enum ArtifactErrorKind {
     /// The input is fine, but the files can't express it (yet): the writer
     /// refuses rather than write something that reads back differently.
     Unsupported,
+    /// The file asks for system policies newer than this Jazz derives
+    /// (`encryption.systemPolicies`): upgrade Jazz. Bindings give it
+    /// `error.code`
+    /// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
+    UnsupportedSystemPolicies,
 }
 
 /// The JavaScript `error.code` bindings give an
@@ -543,6 +548,7 @@ pub fn load_backend(bound: &[u8], permissions: &[u8]) -> Result<LoadedApp, Artif
         return Err(refuse(format!("no schema {current}, the current one")));
     }
     let encryption = bound.schema.encryption.unwrap_or_default();
+    check_system_policies(&encryption.settings)?;
     // A version after one that has the system tables keeps them whether or
     // not it declares encryption, as the loaders of the app file add them.
     let follows_carrier: Vec<SchemaHash> = bound
@@ -975,6 +981,14 @@ pub fn schema_hash(schema_json: &[u8]) -> Result<SchemaHash, ArtifactError> {
     Ok(SchemaHash::compute(&structural(schema)))
 }
 
+/// [`system_tables::system_tables_version`] of a schema in the engine's JSON
+/// form, as [`schema_hash`] reads it.
+pub fn system_tables_version_json(schema_json: &[u8]) -> Result<Option<usize>, ArtifactError> {
+    let schema: Schema = serde_json::from_slice(schema_json)
+        .map_err(|error| ArtifactError::new(format!("not an engine schema: {error}")))?;
+    system_tables::system_tables_version(&schema).map_err(ArtifactError::new)
+}
+
 /// [`super::schemas_are_compatible`] of two schemas in the engine's JSON
 /// form, as [`schema_hash`] reads them.
 pub fn schemas_are_compatible(left_json: &[u8], right_json: &[u8]) -> Result<bool, ArtifactError> {
@@ -1208,10 +1222,47 @@ fn declarations_for_versions(
     }
 }
 
+/// Refuses a system policies version newer than this loader derives, as
+/// unsupported: the loader is older than the app.
+fn check_system_policies(
+    settings: &crate::tools::public_schema::EncryptionSettings,
+) -> Result<(), ArtifactError> {
+    system_tables::supports_system_policies(settings.system_policies).map_err(|unsupported| {
+        ArtifactError {
+            kind: ArtifactErrorKind::UnsupportedSystemPolicies,
+            ..ArtifactError::new(format!(
+                "encryption.systemPolicies: {}",
+                unsupported.message("loader")
+            ))
+        }
+    })
+}
+
 fn read_app(json: &[u8]) -> Result<app_file::AppFile, ArtifactError> {
     let root = read_version(APP_FILE, json)?;
     refuse_todos(&root)?;
-    app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))
+    let file = app_file::read(&root).map_err(|refusal| ArtifactError::at(APP_FILE, refusal))?;
+    if let Some(settings) = &file.settings {
+        check_system_policies(settings)?;
+    }
+    // As the deploy refuses it: system policies apply to Jazz's system
+    // tables, which only an app with encrypted tables has.
+    if let Some(settings) = &file.settings
+        && settings.system_policies
+            != crate::tools::public_schema::EncryptionSettings::default().system_policies
+        && file.current_encryption.is_empty()
+        && file
+            .history_encryption
+            .iter()
+            .all(|entries| entries.is_empty())
+    {
+        return Err(ArtifactError::new(format!(
+            "encryption.systemPolicies: {} applies to Jazz's system tables, which an app \
+             without encrypted tables doesn't have: leave it out",
+            settings.system_policies
+        )));
+    }
+    Ok(file)
 }
 
 /// A string value starting with this is a decision `jazz-tools migrations

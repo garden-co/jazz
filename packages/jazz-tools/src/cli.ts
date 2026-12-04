@@ -372,18 +372,28 @@ export async function createMigration(options: CreateMigrationOptions): Promise<
     cwd: options.schemaDir,
     name: options.name ?? "",
   });
+  if (!result.file && result.note && !result.snapshot) {
+    console.log(
+      `No schema changes since the latest snapshot in migrations/snapshots. It ${result.note}.`,
+    );
+    console.log("Run `jazz-tools generate` and commit the results.");
+    console.log(DEPLOY_NOTE);
+    return null;
+  }
   if (!result.file) {
     console.log(
       result.snapshot
         ? `Wrote the snapshot ${relative(process.cwd(), result.snapshot) || result.snapshot}: no migration is needed for this change.`
         : "No schema changes since the latest snapshot in migrations/snapshots: no migration needed.",
     );
+    if (result.note) console.log(`It ${result.note}.`);
     return null;
   }
   const file = relative(process.cwd(), result.file) || result.file;
   console.log(
     `Wrote the migration ${file}${result.snapshot ? ` and the snapshot ${relative(process.cwd(), result.snapshot) || result.snapshot}` : ""}.`,
   );
+  if (result.note) console.log(`It ${result.note}.`);
   if (result.todos.length > 0) {
     console.log("");
     console.log(

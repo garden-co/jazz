@@ -97,6 +97,8 @@ mod fanout_correlation;
 mod fanout_differential;
 #[path = "../fanout_policy_pins.rs"]
 mod fanout_policy_pins;
+#[path = "../first_release_pins.rs"]
+mod first_release_pins;
 #[path = "../flat_joins.rs"]
 mod flat_joins;
 #[path = "../follow_memo.rs"]
@@ -185,6 +187,8 @@ mod pre_sync_writes;
 mod prepared_claim_routing;
 #[path = "../provenance.rs"]
 mod provenance;
+#[path = "../purged_deletions.rs"]
+mod purged_deletions;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
@@ -311,6 +315,8 @@ mod sync_wire_corpus;
 mod sync_write_only;
 #[path = "../system_only_policy_nodes.rs"]
 mod system_only_policy_nodes;
+#[path = "../system_policies.rs"]
+mod system_policies;
 #[path = "../system_table_joins.rs"]
 mod system_table_joins;
 #[path = "../system_table_row_id_joins.rs"]

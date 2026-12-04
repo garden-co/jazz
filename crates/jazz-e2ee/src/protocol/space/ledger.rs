@@ -122,6 +122,19 @@ impl SpaceLedger {
         }
     }
 
+    /// Whether the read holds every delivery of `epoch` addressed to
+    /// `account`.
+    pub(crate) fn covers(&self, account: &str, epoch: &str) -> bool {
+        match &self.kind {
+            ReadKind::WholeSpace => true,
+            ReadKind::OneAccount(filtered) => filtered == account,
+            ReadKind::Epochs {
+                account: filtered,
+                epochs,
+            } => epochs.contains(epoch) && filtered.as_ref().is_none_or(|id| id == account),
+        }
+    }
+
     /// The account a one-account read was filtered for; `None` for a read
     /// of the whole space.
     pub fn filtered_for(&self) -> Option<&str> {
