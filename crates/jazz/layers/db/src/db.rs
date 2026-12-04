@@ -83,6 +83,8 @@ mod e2ee_write;
 #[path = "waiting_read.rs"]
 mod waiting_read;
 pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
+#[path = "row_history.rs"]
+pub(crate) mod row_history;
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -93,6 +95,7 @@ use crate::values::{
     AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, author_key,
     cell_from_sql, column_from_sql, quote, storage, to_sql, unsupported,
 };
+pub use row_history::{HistoryTruncation, MAX_TRUNCATED_ROWS};
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
@@ -2387,6 +2390,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 non_durable: Default::default(),
                 pins_required: Default::default(),
                 pruned_txs: std::cell::Cell::new(None),
+                row_history: std::cell::Cell::new(None),
                 reopenable,
                 seed_floor: Default::default(),
                 slow: Default::default(),
@@ -11944,6 +11948,9 @@ struct Store<
     /// Whether `_jazz_pruned_txs` exists, as last read (see
     /// `sync::has_pruned_txs`).
     pruned_txs: std::cell::Cell<Option<sync::Known>>,
+    /// Whether `_jazz_row_history` exists, as last read (see
+    /// `row_history::Store::has_row_history`).
+    row_history: std::cell::Cell<Option<sync::Known>>,
     /// Sessions the server ended, with why, until the host takes them
     /// ([`Db::take_closed_subscribers`]). Kept only for a host that does
     /// ([`Db::track_closed_subscribers`]), so that one which never takes

@@ -111,6 +111,8 @@ mod gather_policy_double_ref;
 mod held_rows;
 #[path = "../history_reads.rs"]
 mod history_reads;
+#[path = "../history_truncation.rs"]
+mod history_truncation;
 #[path = "../host_tables.rs"]
 mod host_tables;
 #[path = "../include_live.rs"]

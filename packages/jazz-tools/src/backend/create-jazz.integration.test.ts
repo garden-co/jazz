@@ -3899,6 +3899,40 @@ describe("createJazz", () => {
     cleanups.push(() => again.close());
   }, 60_000);
 
+  it("truncates a row's history and keeps its current value", async () => {
+    const appId = randomUUID();
+    const core = await startLocalJazzServer({ appId, inMemory: true });
+    cleanups.push(() => core.stop());
+    const store = remote({ url: core.url, appId, secret: core.adminSecret });
+    const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    const owner = randomUUID();
+    const todo = await jazz.db
+      .insert(app.todos, { title: "call +1 555 0100", owner })
+      .wait({ tier: "global" });
+    const other = await jazz.db
+      .insert(app.todos, { title: "keep my history", owner })
+      .wait({ tier: "global" });
+    for (const id of [todo.id, other.id]) {
+      await jazz.db.update(app.todos, id, { title: "redacted" }).wait({ tier: "global" });
+    }
+
+    const truncation = await jazz.truncateHistory(app.todos, [todo.id, randomUUID()]);
+
+    expect(truncation.rows).toEqual([todo.id]);
+    expect(truncation.versionsDeleted).toBe(1);
+    expect(typeof truncation.operation).toBe("string");
+    expect((await jazz.db.all(app.todos)).map((row) => row.title)).toEqual([
+      "redacted",
+      "redacted",
+    ]);
+    // Truncating again finds nothing left to delete.
+    expect((await jazz.truncateHistory(app.todos, [todo.id])).versionsDeleted).toBe(0);
+    await expect(jazz.truncateHistory("no_such_table", [todo.id])).rejects.toMatchObject({
+      status: 400,
+    });
+  }, 60_000);
+
   it.each([
     ["has no route for bundles", 404, /predates per-deployment permissions bundles/],
     ["publishes no bundle", 200, /did not publish a permissions bundle/],
