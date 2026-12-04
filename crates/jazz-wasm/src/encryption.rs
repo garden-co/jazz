@@ -170,6 +170,7 @@ impl SessionProof {
                 app_id: self.app_id.as_deref().unwrap_or(app_id),
                 founding: self.founding.as_deref(),
                 claimed_author,
+                published_key: None,
             },
             _ => OpenAs::Untrusted,
         }

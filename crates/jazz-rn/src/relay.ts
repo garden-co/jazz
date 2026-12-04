@@ -44,6 +44,8 @@ export type NativeForegroundRuntimeFactory = {
     audience: string,
     ttlSeconds: number,
     nowSeconds: number,
+    /** The composite token, for an identity whose key its backend holds. */
+    composite?: boolean,
   ): string;
   /** Stateless text anchors and ranges: a JSON request in, JSON out. */
   textAnchors?(requestJson: string): string;

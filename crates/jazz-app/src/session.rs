@@ -380,6 +380,8 @@ pub(crate) enum Credential {
     Device {
         key: DeviceKey,
         app: AppId,
+        /// Its composite key is published: it signs in with that only.
+        composite: bool,
     },
     Bearer {
         provider: Bearer,
@@ -479,6 +481,7 @@ struct Linking {
     endpoint: String,
     app: AppId,
     key: DeviceKey,
+    composite: bool,
     /// The client's runtime: the link's requests run there, whatever the
     /// caller's executor.
     runtime: tokio::runtime::Handle,
@@ -579,7 +582,14 @@ impl Session {
         let request = {
             let (linking, bearer) = (linking.clone(), bearer.to_owned());
             async move {
-                crate::backend::link(&linking.endpoint, linking.app, &bearer, &linking.key).await
+                crate::backend::link(
+                    &linking.endpoint,
+                    linking.app,
+                    &bearer,
+                    &linking.key,
+                    linking.composite,
+                )
+                .await
             }
         };
         // Dropped with this call, which aborts the request.
@@ -655,10 +665,15 @@ pub(crate) fn start(
     stop: Stop,
 ) -> Session {
     let linking = match &credential {
-        Credential::Device { key, app } => Some(std::sync::Arc::new(Linking {
+        Credential::Device {
+            key,
+            app,
+            composite,
+        } => Some(std::sync::Arc::new(Linking {
             endpoint: endpoint.to_owned(),
             app: *app,
             key: key.clone(),
+            composite: *composite,
             runtime: tokio::runtime::Handle::current(),
         })),
         Credential::Bearer { .. } => None,
@@ -932,9 +947,13 @@ impl Machine {
     ) -> ControlFlow<()> {
         let replies = reply.into_iter().collect();
         match &self.credential {
-            Credential::Device { key, app } => {
+            Credential::Device {
+                key,
+                app,
+                composite,
+            } => {
                 let renewed = key
-                    .mint(*app, DEVICE_TOKEN_TTL_SECS)
+                    .mint(*app, DEVICE_TOKEN_TTL_SECS, *composite)
                     .and_then(|token| Ok(self.client.update_auth_token(token)?));
                 self.renewed(reason, renewed, replies);
                 ControlFlow::Continue(())

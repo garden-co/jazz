@@ -155,8 +155,17 @@ impl App {
         service: &str,
         configure: impl FnOnce(Endpoint) -> Endpoint,
     ) -> Self {
+        Self::start_on(|server| server, files, service, configure).await
+    }
+
+    async fn start_on(
+        server: impl FnOnce(jazz_server::JazzServerBuilder) -> jazz_server::JazzServerBuilder,
+        files: AppFiles,
+        service: &str,
+        configure: impl FnOnce(Endpoint) -> Endpoint,
+    ) -> Self {
         let app_id = AppId::random();
-        let server = JazzServer::builder()
+        let server = server(JazzServer::builder())
             .with_app_id(app_id)
             .start()
             .await
@@ -491,6 +500,67 @@ async fn a_device_account_syncs_when_the_app_lets_it_in() {
             .contains(&Admitted::DeviceAccount)
     );
     phone.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// Where the app refuses Ed25519 sign-in, a device account publishes its
+/// composite key on its first open, marks that in its store, and syncs
+/// signing in with the composite key; it opens again the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_account_publishes_its_key_and_syncs_where_ed25519_is_refused() {
+    let app = App::start_on(
+        |server| {
+            server
+                .with_classical_keys(jazz_server::portable::local_first_keys::ClassicalKeys::Refuse)
+        },
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        "todo-service",
+        |endpoint| endpoint,
+    )
+    .await;
+    let key = DeviceKey::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        app.user(Auth::Device(key.clone()))
+            .storage(jazz_app_support::Storage::Dir(dir.path().to_owned()))
+    };
+    let phone = Jazz::open(client_files(), config())
+        .await
+        .expect("open as a device account");
+    let mark = dir
+        .path()
+        .join(key.account(app.app_id).0.to_string())
+        .join("local-first-key-published");
+    assert!(mark.exists(), "the published key is marked in the store");
+    let todo = phone
+        .insert(NewTodo::new("From the phone", false))
+        .await
+        .unwrap();
+    let seen = eventually(async || {
+        let rows = app
+            .backend
+            .all_with(todos::query(), ReadTier::Remote)
+            .await
+            .unwrap();
+        (!rows.is_empty()).then_some(rows)
+    })
+    .await;
+    assert_eq!(seen, vec![todo]);
+    phone.shutdown().await.unwrap();
+    let again = Jazz::open(client_files(), config())
+        .await
+        .expect("open again");
+    again.insert(NewTodo::new("Again", false)).await.unwrap();
+    eventually(async || {
+        let rows = app
+            .backend
+            .all_with(todos::query(), ReadTier::Remote)
+            .await
+            .unwrap();
+        (rows.len() == 2).then_some(())
+    })
+    .await;
+    again.shutdown().await.unwrap();
     app.stop().await;
 }
 
@@ -2838,4 +2908,137 @@ async fn a_browsers_thin_transaction_commits_under_its_founding() {
         let () = seen;
     }
     app.stop().await;
+}
+
+/// Under "refuse", a device account publishes its composite key through the
+/// endpoint (founding its account; the same key again answers the same
+/// account, another key 409), then proves itself with the composite only:
+/// its composite founding proof (larger than an Ed25519 one) is read, and its
+/// composite link proof links, the endpoint forwarding what proved it. The
+/// same identity's Ed25519 link proof is refused with 426.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() {
+    use jazz_app_support::jazz::tools::identity::{
+        mint_jazz_composite_token_at, sign_device_account_challenge_composite,
+        sign_local_first_key_publish, sign_local_first_key_publish_with_ml_dsa_seed,
+    };
+    let app_id = AppId::random();
+    let server = JazzServer::builder()
+        .with_app_id(app_id)
+        .with_classical_keys(jazz_server::portable::local_first_keys::ClassicalKeys::Refuse)
+        .start()
+        .await
+        .expect("start a Jazz server");
+    let backend = Jazz::open(
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        Config::new(app_id)
+            .server(server.base_url())
+            .backend(Backend::new(
+                server.backend_secret(),
+                server.admin_secret(),
+                "todo-service",
+            )),
+    )
+    .await
+    .expect("open the app's backend");
+    let endpoint = Endpoint::new(&backend, authenticate).unwrap();
+    let path = |route: &str| format!("/jazz/apps/{app_id}/{route}");
+    let post = async |route: &str, body: Vec<u8>| {
+        let mut request = Request::new("POST", path(route));
+        request.body = body;
+        endpoint.handle(request).await
+    };
+
+    let key = DeviceKey::generate().unwrap();
+    let seed = seed_of(&key);
+    let publish = sign_local_first_key_publish(&seed, &app_id.to_string(), now()).unwrap();
+    let first = post(
+        "accounts/local-first-key",
+        serde_json::to_vec(&publish).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        first.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let first: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(first["account"], json!(key.account(app_id).0.to_string()));
+    let again = post(
+        "accounts/local-first-key",
+        serde_json::to_vec(&publish).unwrap(),
+    )
+    .await;
+    assert_eq!(again.status, 200);
+    let other =
+        sign_local_first_key_publish_with_ml_dsa_seed(&seed, &[1; 32], &app_id.to_string(), now())
+            .unwrap();
+    let conflict = post(
+        "accounts/local-first-key",
+        serde_json::to_vec(&other).unwrap(),
+    )
+    .await;
+    assert_eq!(conflict.status, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&conflict.body).unwrap(),
+        json!({ "error": "local_first_key_conflict" })
+    );
+
+    let token = mint_jazz_composite_token_at(&seed, &app_id.to_string(), 3600, now()).unwrap();
+    assert!(token.len() > 4096, "a composite proof outgrows the old cap");
+    let founding = post("accounts/founding", token.into_bytes()).await;
+    assert_eq!(founding.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&founding.body).unwrap()["founded"],
+        json!("app")
+    );
+
+    let challenge = challenge_for_app(&endpoint, &path, "ruth").await;
+    let link = |proof: String, challenge: String| {
+        let mut request = Request::new("POST", path("accounts/backend-link"))
+            .header("authorization", "Bearer token-ruth");
+        request.body =
+            serde_json::to_vec(&json!({ "challenge": challenge, "proof": proof })).unwrap();
+        endpoint.handle(request)
+    };
+    let refused = link(sign(&seed, &challenge), challenge.clone()).await;
+    assert_eq!(refused.status, 426, "an Ed25519 link proof under refuse");
+    let linked = link(
+        sign_device_account_challenge_composite(&seed, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        linked.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&linked.body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&linked.body).unwrap()["account"],
+        first["account"]
+    );
+    endpoint.shutdown().await.unwrap();
+    backend.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
+/// A link challenge the endpoint issues for `user`.
+async fn challenge_for_app(
+    endpoint: &Endpoint,
+    path: &dyn Fn(&str) -> String,
+    user: &str,
+) -> String {
+    let issued = endpoint
+        .handle(
+            Request::new("POST", path("accounts/backend-link/challenge"))
+                .header("authorization", format!("Bearer token-{user}")),
+        )
+        .await;
+    assert_eq!(issued.status, 200);
+    serde_json::from_slice::<Value>(&issued.body).unwrap()["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }

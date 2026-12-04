@@ -40,6 +40,8 @@ export {
   type InspectGrant,
   type InspectHook,
   type InspectorOptions,
+  type ClassicalKeys,
+  type LocalFirstKeyCounts,
 } from "./create-jazz.js";
 export { rivet } from "./rivet-provider.js";
 export { durableObjects } from "./durable-objects-provider.js";
