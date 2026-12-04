@@ -586,7 +586,7 @@ describe("thin client", () => {
     await expect
       .poll(() => db.getSyncStatus().link.state, { timeout: 5_000 })
       .not.toBe("connected");
-    // The next link negotiates an older core's features: no bit 16.
+    // The next link negotiates an older core's features: no bit 18.
     vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
     const edit = db.update(
       app.documents,

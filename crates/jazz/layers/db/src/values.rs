@@ -49,6 +49,16 @@ thread_local! {
         RefCell::default();
 }
 
+/// Whether the innermost open scope of the store with `key` is its
+/// outermost: closing it commits.
+pub(crate) fn is_outermost(key: usize) -> bool {
+    TAG_UNDO.with(|undo| {
+        undo.borrow()
+            .get(&key)
+            .is_some_and(|frames| frames.len() == 1)
+    })
+}
+
 /// A store's key in [`TAG_UNDO`] ([`Storage::key`]).
 fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
     conn.key()
@@ -58,6 +68,7 @@ fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
 /// it, and a later connection may get its handle's address.
 pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
     TAG_UNDO.with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
+    crate::ix::forget(conn);
     ROLLBACKS.with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
 }
 
@@ -378,6 +389,14 @@ pub(crate) async fn from_sql(
         }
         (ValueType::Bytes, ValueRef::Blob(_) | ValueRef::Integer(_)) => {
             return Ok(Some(Value::Bytes(chunks.materialize(cell).await?)));
+        }
+        // A vector cell is its `f32le/1` bytes inline, never a large value.
+        (ValueType::Vector(_), ValueRef::Blob(bytes)) => {
+            return Ok(Some(Value::Bytes(bytes.to_vec())));
+        }
+        // A point cell is its 16 `point-f64le/1` bytes inline.
+        (ValueType::Point, ValueRef::Blob(bytes)) => {
+            return Ok(Some(Value::Bytes(bytes.to_vec())));
         }
         // An author record, read as a JSON array of its fields (see
         // `compile::column_sql`).

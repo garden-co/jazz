@@ -91,6 +91,7 @@ fn schema() -> JazzSchema {
             Vec::new()
         },
         history: Default::default(),
+        specialised_indexes: Vec::new(),
     };
     // Only the row's owner reads, updates or deletes it.
     let owner_only = || {

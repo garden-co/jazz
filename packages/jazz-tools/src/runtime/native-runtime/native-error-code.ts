@@ -76,6 +76,14 @@ export type NativeCoreErrorReason =
   | "schema_version_not_deployed"
   | "identity_mismatch"
   | "schema_version_unsupported"
+  | "index_server_only"
+  | "index_search_unsupported_upstream"
+  | "index_building"
+  | "vector_search_unbounded"
+  | "vector_candidates_over_cap"
+  | "index_declaration_mismatch"
+  | "search_query_too_long"
+  | "search_too_broad"
   // The write needs a text merge by a merge-function version this server's
   // build doesn't implement (its column is pinned to a newer one).
   | "unsupported_merge_function"
@@ -111,6 +119,14 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "predecessor_rejected",
   "schema_version_not_deployed",
   "identity_mismatch",
+  "index_server_only",
+  "index_search_unsupported_upstream",
+  "index_building",
+  "vector_search_unbounded",
+  "vector_candidates_over_cap",
+  "index_declaration_mismatch",
+  "search_query_too_long",
+  "search_too_broad",
   "schema_version_unsupported",
   "unsupported_merge_function",
   "key-pending",

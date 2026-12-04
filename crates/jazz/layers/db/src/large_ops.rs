@@ -385,12 +385,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             view: self.write_view(&cell.target).await?,
             ..ReadSpec::default()
         };
-        let compiled = self.compile(
-            &cell.query,
-            identity,
-            &read,
-            self.read_namespace(&cell.query).await?,
-        )?;
+        let compiled = self
+            .compile(
+                &cell.query,
+                identity,
+                &read,
+                self.read_namespace(&cell.query).await?,
+            )
+            .await?;
         let value: Option<Sql> = (async {
             let mut statement = self.conn.prepare(&compiled.sql, true)?;
             {

@@ -1,5 +1,6 @@
 //! The `Db` facade: Jazz's public database API over one SQLite connection.
 
+use crate::ix::Kind as _;
 #[cfg(feature = "sqlite")]
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
@@ -1325,6 +1326,14 @@ pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
 }
 
+/// Count what `statement` ran since it last did into
+/// [`take_vm_steps_for_test`].
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn count_vm_steps<C: SqlConnection>(statement: &crate::storage::Statement<'_, C>) {
+    let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+    VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+}
+
 /// The application tables a store holds, by their stored columns.
 async fn stored_schema<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
@@ -2414,6 +2423,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
+            inner.ensure_indexes().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
             // An open does no creator index work, not even reading the
@@ -2526,6 +2536,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 (*id, error)
             })
             .collect()
+    }
+
+    /// The specialised indexes whose last build batch failed, as (table,
+    /// index, why). Each is retried every tick; until it succeeds, searches
+    /// of that index say it is building.
+    pub fn index_build_errors(&self) -> Vec<(String, String, Error)> {
+        crate::ix::build_errors(&self.inner.without_overlay().conn)
     }
 
     /// This store's own commits the authority refused, with their payloads,
@@ -2870,6 +2887,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
+            // One bounded batch of any index still building (SPEC 20.3).
+            self.inner.without_overlay().build_indexes_step().await?;
         }
         let pumped = self.pump_chunk_store().await;
         // Last, and never failing the tick: a creator index is an
@@ -3547,12 +3566,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<(String, String), Error> {
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
-        let compiled = inner.compile(
-            prepared,
-            identity,
-            &ReadSpec::default(),
-            inner.read_namespace(prepared).await?,
-        )?;
+        let compiled = inner
+            .compile(
+                prepared,
+                identity,
+                &ReadSpec::default(),
+                inner.read_namespace(prepared).await?,
+            )
+            .await?;
         let mut statement = inner
             .conn
             .prepare(&format!("EXPLAIN QUERY PLAN {}", compiled.sql), false)
@@ -3786,6 +3807,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if let Some(planned) = &planned {
             shape.push_str(&format!("{:?}{:?}", planned.epochs, planned.residual_key));
         }
+        // A search names the declaration it was written against (SPEC 20.4):
+        // the preparing schema's, unless the query already carries one.
+        let declared = crate::ix::with_declaration(query, &schema);
+        let query = declared.as_ref().unwrap_or(query);
         let shape = jazz_types::sha256::hash(shape.as_bytes());
         let bound = jazz_types::sha256::hash(format!("{binding:?}").as_bytes());
         let key = (short(shape), short(bound));
@@ -3796,6 +3821,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // included, so their metadata columns are accepted). Once per
             // shape: reads, fanout and paging don't validate again.
             let session = Session::system();
+            Ctx::new(&schema, None, &session, &binding).validate_root_operators(query)?;
             Ctx::new(&schema, None, &session, &binding).compile_query(query, true)?;
             Ctx::new(&schema, None, &session, &binding).validate_prepared(query)?;
             if validated.len() >= VALIDATED_SHAPES_MAX {
@@ -4001,6 +4027,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .flatten();
         if reach.is_some() {
             self.remote_shape(&prepared.query)?;
+        }
+        // A `Remote` search needs an upstream that offered index search
+        // (SPEC 20.4, 20.11).
+        if let Some(search) = crate::ix::search_of(&prepared.query)
+            && opts.tier == ReadTier::Remote
+            && self.upstream_supports(jazz_protocol::wire::FEATURE_SPECIALISED_INDEXES)
+                == Some(false)
+        {
+            return Err(crate::ix::unsupported_upstream(
+                &prepared.query.table,
+                &search.index,
+            ));
         }
         let view = opts.read_view.source.clone();
         let attached = match reach {
@@ -6099,12 +6137,33 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
     }
 
-    fn compile(
+    async fn compile(
         &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
         namespace: Option<[u8; 16]>,
+    ) -> Result<Compiled, Error> {
+        let (policy, claims) = self.read_sessions(prepared, identity);
+        let planned = match crate::ix::search_of(&prepared.query) {
+            None => None,
+            Some(search) => Some(
+                self.plan_search(prepared, policy.as_ref(), &claims, read, namespace, search)
+                    .await?,
+            ),
+        };
+        self.compile_planned(prepared, identity, read, namespace, planned)
+    }
+
+    /// [`Self::compile`] with the query's search already planned (`None`
+    /// for a query without one).
+    pub(crate) fn compile_planned(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
+        planned: Option<crate::ix::Planned>,
     ) -> Result<Compiled, Error> {
         let (policy, claims) = self.read_sessions(prepared, identity);
         let compiled = self
@@ -6116,9 +6175,256 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 read,
                 namespace,
             )
+            .with_search(planned)
             .compile_query(&prepared.query, read.include_deleted)?;
         self.refuse_latest_only_cut(&compiled, read)?;
         Ok(compiled)
+    }
+
+    /// Bring the store's specialised indexes in line with the current
+    /// schema and replica-ness, once per change of either (SPEC 20.1): a
+    /// new or changed index is created building, a removed one dropped.
+    pub(crate) async fn ensure_indexes(&self) -> Result<(), Error> {
+        let registry = crate::ix::registry(&self.conn);
+        let owner = self.owner();
+        let want = (owner.jazz.version_id(), self.client().is_some());
+        {
+            let mut registry = registry.borrow_mut();
+            if registry.reconciled == Some(want) {
+                return Ok(());
+            }
+            registry.chunks = Some(self.chunks.clone());
+        }
+        self.conn
+            .scope("jazz_ix", async |conn| {
+                crate::ix::reconcile(conn, &owner, want.1).await
+            })
+            .await?;
+        registry.borrow_mut().reconciled = Some(want);
+        Ok(())
+    }
+
+    /// Build one batch of the first index still building whose batch
+    /// succeeds. A failed one is reported ([`Db::index_build_errors`]) and
+    /// retried at a later tick: it stops neither this tick nor the other
+    /// indexes' builds.
+    pub(crate) async fn build_indexes_step(&self) -> Result<(), Error> {
+        self.ensure_indexes().await?;
+        for index in crate::ix::building_indexes(&self.conn).await? {
+            if self.build_index_batch(&index).await.is_ok() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Build `index`'s next batch in a scope of its own (a transaction of
+    /// its own outside any other), and record how it went. Whether there
+    /// was one to take.
+    async fn build_index_batch(&self, index: &crate::ix::Index) -> Result<bool, Error> {
+        let built = self
+            .conn
+            .scope("jazz_ix_build", async |conn| {
+                crate::ix::build_batch(conn, index).await
+            })
+            .await;
+        crate::ix::batch_ended(&self.conn, index, built.as_ref().err());
+        built
+    }
+
+    /// Plan `search` for a read of `prepared` (SPEC 20.4-20.5): the index
+    /// it reads must be maintained here and built (a client builds it now;
+    /// the authority refuses, retryably), its queue drained, and a
+    /// Rust-scored kind's candidates scored.
+    pub(crate) async fn plan_search(
+        &self,
+        prepared: &PreparedQuery,
+        policy: Option<&Session>,
+        claims: &Session,
+        read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
+        search: &crate::query::IndexSearch,
+    ) -> Result<crate::ix::Planned, Error> {
+        self.ensure_indexes().await?;
+        let owner = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner);
+        let table = schema.table(&prepared.query.table)?;
+        let index = crate::ix::index_for(&self.conn, table, search)?;
+        // The search is planned under the declaration it names, or else the
+        // reading schema's; the maintained index must have that declaration.
+        let named = crate::ix::with_declaration(&prepared.query, schema);
+        let search = named
+            .as_ref()
+            .and_then(crate::ix::search_of)
+            .unwrap_or(search);
+        crate::ix::check_declaration(&index, search)?;
+        if crate::ix::has_queued(&self.conn).await? {
+            self.conn
+                .scope("jazz_ix_drain", async |conn| crate::ix::drain(conn).await)
+                .await?;
+        }
+        let authority = self.authority.get();
+        while !crate::ix::is_ready(&self.conn, &index.stored, &index.decl.name).await? {
+            if authority {
+                return Err(crate::ix::building(&table.name, &index.decl.name));
+            }
+            // Its own batches only: no other index's build is waited on.
+            // Without one to take it stays unbuilt, and is never read so.
+            if !self.build_index_batch(&index).await? {
+                return Err(crate::ix::building(&table.name, &index.decl.name));
+            }
+        }
+        // A search over its kind's caps is refused before it runs (SPEC
+        // 20.12). They are counted once the index is built and its queue
+        // drained, so from the rows as they are now, and only from those
+        // the reader may read (SPEC 20.7).
+        let readable = if index.kind.capped() {
+            self.read_ctx(&owner, prepared, policy, claims, read, namespace)
+                .compile_readable(&prepared.query)?
+        } else {
+            None
+        };
+        index
+            .kind
+            .admit(&self.conn, &index.prefix, &search.op, readable.as_ref())
+            .await?;
+        if !crate::ix::is_scored(&index.decl.kind) {
+            return Ok(crate::ix::Planned::Sql {
+                index,
+                op: search.op.clone(),
+            });
+        }
+        let cap = crate::ix::vector_cap();
+        let (scorer, sql, params) = self.scored_candidates(
+            prepared,
+            policy,
+            claims,
+            read,
+            namespace,
+            &index,
+            search,
+            cap + 1,
+        )?;
+        // Filter-first (SPEC 20.5): a node answering for others (the
+        // authority, a relay or server serving subscribers) scores only rows
+        // the query's clauses narrow through a B-tree index, or the search
+        // would cost in proportion to the table (`INV-IX-4`). A node
+        // answering its own queries scores its replica, under the cap.
+        let answers_for_others = authority || !self.sessions.borrow().is_empty();
+        if answers_for_others && !crate::ix::narrows(table, &prepared.query) {
+            return Err(crate::ix::vector_unbounded(&table.name, &index.decl.name));
+        }
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
+        let mut rows = statement
+            .query(params_from_iter(params.iter()))
+            .await
+            .map_err(storage)?;
+        let mut scored = Vec::new();
+        while let Some(row) = rows.next().await.map_err(storage)? {
+            if scored.len() == cap {
+                return Err(crate::ix::candidates_over_cap(
+                    &table.name,
+                    &index.decl.name,
+                ));
+            }
+            let rid: i64 = row.get(0).map_err(storage)?;
+            let id: Vec<u8> = row.get(1).map_err(storage)?;
+            let score = scorer.score(row.get_ref(2).map_err(storage)?)?;
+            scored.push((score, id, rid));
+        }
+        drop(rows);
+        #[cfg(any(test, feature = "testing"))]
+        count_vm_steps(&statement);
+        Ok(crate::ix::Planned::Bound(crate::ix::top_k(
+            scored,
+            scorer.k(),
+        )))
+    }
+
+    /// A Rust-scored search's scorer, and the statement reading at most
+    /// `limit` of its candidates: the rows the reader may read that the
+    /// query's other clauses keep.
+    #[allow(clippy::too_many_arguments)]
+    fn scored_candidates(
+        &self,
+        prepared: &PreparedQuery,
+        policy: Option<&Session>,
+        claims: &Session,
+        read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
+        index: &crate::ix::Index,
+        search: &crate::query::IndexSearch,
+        limit: usize,
+    ) -> Result<(Box<dyn crate::ix::Scorer>, String, Vec<Sql>), Error> {
+        let scorer = match index.kind.plan(&index.prefix, &search.op, None, &mut |_| {
+            unreachable!("a Rust-scored kind binds nothing")
+        })? {
+            crate::ix::Candidates::Scored(scorer) => scorer,
+            crate::ix::Candidates::Sql(_) => {
+                return Err(crate::values::query_error(
+                    "a vector kind planned SQL candidates",
+                ));
+            }
+        };
+        let (part, column) = scorer.payload();
+        let shadow = crate::ix::shadow(&index.prefix, part);
+        let (sql, params) = self
+            .read_ctx(&self.owner(), prepared, policy, claims, read, namespace)
+            .compile_candidates(&prepared.query, &shadow, column, limit)?;
+        Ok((scorer, sql, params))
+    }
+
+    /// The candidate cap of a live nearest search whose changed rows are
+    /// re-checked alone (SPEC 20.8): that scores only those rows, so the
+    /// cap is counted here, over the whole query, at every change. A live
+    /// search is then refused at the readable change that takes it over,
+    /// never at a later one that happens to re-run it.
+    pub(crate) async fn admit_recheck(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
+    ) -> Result<(), Error> {
+        let Some(search) = crate::ix::search_of(&prepared.query) else {
+            return Ok(());
+        };
+        let owner = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner);
+        let table = schema.table(&prepared.query.table)?;
+        let index = crate::ix::index_for(&self.conn, table, search)?;
+        // (A kind that plans in SQL is admitted whenever it is planned.)
+        if !crate::ix::is_scored(&index.decl.kind) {
+            return Ok(());
+        }
+        let (policy, claims) = self.read_sessions(prepared, identity);
+        let cap = crate::ix::vector_cap();
+        let (_, sql, params) = self.scored_candidates(
+            prepared,
+            policy.as_ref(),
+            &claims,
+            read,
+            namespace,
+            &index,
+            search,
+            cap + 1,
+        )?;
+        let candidates: i64 = self
+            .conn
+            .query_row(
+                &format!("SELECT count(*) FROM ({sql})"),
+                params_from_iter(params.iter()),
+                |r| r.get(0),
+            )
+            .await
+            .map_err(storage)?;
+        if candidates as usize > cap {
+            return Err(crate::ix::candidates_over_cap(
+                &table.name,
+                &index.decl.name,
+            ));
+        }
+        Ok(())
     }
 
     /// A read at a past cut (a serializable snapshot, a snapshot reference,
@@ -6273,13 +6579,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         read: &ReadSpec,
     ) -> Result<(Compiled, BTreeSet<String>), Error> {
         let namespace = self.read_namespace(prepared).await?;
-        let mut compiled = self.compile(prepared, identity, read, namespace)?;
+        let mut compiled = self.compile(prepared, identity, read, namespace).await?;
         // Array relations are part of a subscription's dependencies, and
         // of the tables its cut is decided over.
         let tables = self.with_relation_tables(prepared, &compiled.tables)?;
         let visible = self.visible_read(read, &tables);
         if let std::borrow::Cow::Owned(visible) = &visible {
-            compiled = self.compile(prepared, identity, visible, namespace)?;
+            compiled = self.compile(prepared, identity, visible, namespace).await?;
         }
         Ok((compiled, tables))
     }
@@ -6616,7 +6922,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let namespace = self.read_namespace(prepared).await?;
         let visible;
         let read = if read.position != Position::Current && read.cut.is_none() {
-            let compiled = self.compile(prepared, identity, read, namespace)?;
+            let compiled = self.compile(prepared, identity, read, namespace).await?;
             let tables = self.with_relation_tables(prepared, &compiled.tables)?;
             visible = self.visible_read(read, &tables).into_owned();
             &visible
@@ -7644,6 +7950,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             extra: Vec::new(),
             overlay: Some(overlay),
             inserted: Arc::default(),
+            derived: false,
         };
         let session = self.session(author);
         let (sql, params, _) = self
@@ -8082,6 +8389,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 extra: Vec::new(),
                 overlay: Some(CutOverlay::Grounded(grounded.clone())),
                 inserted: inserted.clone(),
+                derived: false,
             };
             let mut passed = Vec::new();
             let mut failed = Vec::new();
@@ -8401,6 +8709,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     key: check.key.clone(),
                 }),
                 inserted: inserted.clone(),
+                derived: false,
             };
             if !self
                 .write_check_holds(&check.schema, check, cut, evidence)
@@ -8478,6 +8787,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             extra: Vec::new(),
             overlay: None,
             inserted: Arc::default(),
+            derived: false,
         };
         Ok(self
             .existing_at(&table.stored, row, key, Some(&cut))
@@ -8532,6 +8842,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             extra: Vec::new(),
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
+            derived: false,
         };
         self.holds_as_of(active_schema, table, row, key, cut, policy)
             .await

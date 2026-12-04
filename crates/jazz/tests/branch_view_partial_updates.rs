@@ -61,6 +61,7 @@ fn schema() -> JazzSchema {
             policies: owner_or_unowned(),
             branch_by: vec!["branch_id".into()],
             history: Default::default(),
+            specialised_indexes: Vec::new(),
         },
     )]))
 }

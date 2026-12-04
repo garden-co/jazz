@@ -414,6 +414,10 @@ pub fn encrypted_value_type(ty: &ColumnType) -> Result<ValueType, &'static str> 
             return Err("the encrypted cell type cannot encode a payload enum");
         }
         ColumnType::Row { .. } => return Err("the encrypted cell type cannot encode a row"),
+        ColumnType::Vector { .. } => {
+            return Err("the encrypted cell type cannot encode a vector");
+        }
+        ColumnType::Point => return Err("the encrypted cell type cannot encode a point"),
         ColumnType::ScalarEnum { .. } => {
             return Err("the encrypted cell type cannot encode a catalogue scalar enum");
         }
@@ -476,6 +480,8 @@ fn without_equality_encoding(column_type: &ColumnType) -> Option<String> {
             without_equality_encoding(element).map(|inner| format!("array of {inner}"))
         }
         ColumnType::Row { .. } => Some("row".to_owned()),
+        ColumnType::Vector { .. } => Some("vector".to_owned()),
+        ColumnType::Point => Some("point".to_owned()),
         ColumnType::TransactionId => Some("transaction-ID".to_owned()),
         ColumnType::LegacyEnumPayload { .. } => Some("payload enum".to_owned()),
         ColumnType::ScalarEnum { .. } => Some("catalogue scalar enum".to_owned()),

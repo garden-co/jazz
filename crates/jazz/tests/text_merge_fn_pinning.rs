@@ -110,6 +110,7 @@ fn a_deploy_refuses_a_column_pinned_to_an_unimplemented_version() {
                 policies: Default::default(),
                 branch_by: Vec::new(),
                 history: Default::default(),
+                specialised_indexes: Vec::new(),
             },
         )])
     };

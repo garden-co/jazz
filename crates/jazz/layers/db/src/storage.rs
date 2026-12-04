@@ -199,6 +199,7 @@ impl<C: SqlConnection> Storage<C> {
             open: false,
         };
         let mut result = None;
+        let mut undrained = None;
         // A scope can enclose an entire Jazz operation, including nested scopes.
         // Erase its future here to bound the size of the database operation's future.
         let transaction: futures::future::LocalBoxFuture<'_, _> =
@@ -209,12 +210,26 @@ impl<C: SqlConnection> Storage<C> {
                     provider,
                     key: self.key,
                 });
-                let outcome = f(scoped.as_ref().unwrap_or(self)).await;
+                let handle = scoped.as_ref().unwrap_or(self);
+                let mut outcome = f(handle).await;
+                // The outermost scope's rows reach the specialised indexes
+                // before it commits, or it does not commit (SPEC 20.3,
+                // `INV-IX-2`).
+                if matches!(outcome, Scoped::Keep(_))
+                    && crate::values::is_outermost(self.key)
+                    && let Err(error) = crate::ix::drain(handle).await
+                {
+                    undrained = Some(error);
+                    outcome = outcome.undone();
+                }
                 let keep = matches!(outcome, Scoped::Keep(_));
                 result = Some(outcome);
                 keep
             }));
         transaction.await?;
+        if let Some(error) = undrained {
+            return Err(error);
+        }
         match result.expect("a scope's body ran") {
             Scoped::Keep(value) => {
                 crate::values::close_tag_undo(self.key, true, false);
@@ -541,6 +556,15 @@ pub enum Scoped<T> {
     Keep(T),
     /// Undo it.
     Undo(T),
+}
+
+impl<T> Scoped<T> {
+    /// The same value, undone.
+    pub(crate) fn undone(self) -> Self {
+        match self {
+            Scoped::Keep(value) | Scoped::Undo(value) => Scoped::Undo(value),
+        }
+    }
 }
 
 #[cfg(feature = "sqlite")]

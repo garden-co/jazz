@@ -38,6 +38,7 @@ use super::e2ee_read::MissingReadKeys;
 use super::*;
 #[cfg(feature = "e2ee-client")]
 use crate::e2ee::{SpaceAddress, UnreadableCode};
+use crate::ix::Kind as _;
 use crate::schema::history::{history_source_table, is_history_table};
 use crate::storage::SqlConnection;
 use std::borrow::Cow;
@@ -1222,8 +1223,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         self.check_splices(prepared, &read.splices)?;
         let namespace = self.read_namespace(prepared).await?;
-        let (compiled, session_used) =
-            self.compile_tracked(prepared, identity, &read, namespace)?;
+        let (compiled, session_used) = self
+            .compile_tracked(prepared, identity, &read, namespace)
+            .await?;
         let key = self.group_key(prepared, identity, &read, &compiled, session_used, dormant);
         let now = settled.get();
         // `opened`: the member's queue starts with an opening.
@@ -1386,12 +1388,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Cow::Borrowed(_) => self.execute(compiled, &prepared.query.table).await,
             Cow::Owned(visible) => {
                 (async {
-                    let compiled = self.compile(
-                        prepared,
-                        identity,
-                        visible,
-                        self.read_namespace(prepared).await?,
-                    )?;
+                    let compiled = self
+                        .compile(
+                            prepared,
+                            identity,
+                            visible,
+                            self.read_namespace(prepared).await?,
+                        )
+                        .await?;
                     self.execute(&compiled, &prepared.query.table).await
                 })
                 .await
@@ -1449,7 +1453,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut bare = prepared.clone();
         bare.query.includes.retain(|include| include.require);
         let others = self
-            .compile_tracked(&bare, identity, read, namespace)?
+            .compile_tracked_with(&bare, identity, read, namespace, None)?
             .0
             .tables;
         let mut out = Vec::new();
@@ -1490,7 +1494,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         read: &ReadSpec,
         namespace: Option<[u8; 16]>,
     ) -> Result<BTreeSet<String>, Error> {
-        let (compiled, _) = self.compile_tracked(prepared, identity, read, namespace)?;
+        let (compiled, _) = self.compile_tracked_with(prepared, identity, read, namespace, None)?;
         let mut tables = compiled.tables.clone();
         for watch in self.watch_plan(prepared, identity, read, &compiled)?.0 {
             tables.insert(watch.table().clone());
@@ -1511,12 +1515,34 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
-    fn compile_tracked(
+    async fn compile_tracked(
         &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
         read: &ReadSpec,
         namespace: Option<[u8; 16]>,
+    ) -> Result<(Compiled, bool), Error> {
+        let (policy, claims) = self.read_sessions(prepared, identity);
+        let planned = match crate::ix::search_of(&prepared.query) {
+            None => None,
+            Some(search) => Some(
+                self.plan_search(prepared, policy.as_ref(), &claims, read, namespace, search)
+                    .await?,
+            ),
+        };
+        self.compile_tracked_with(prepared, identity, read, namespace, planned)
+    }
+
+    /// [`Self::compile_tracked`] with the search already planned. Without a
+    /// plan a search compiles with an empty candidate relation, which reads
+    /// the same tables: what dependency analysis wants.
+    fn compile_tracked_with(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+        namespace: Option<[u8; 16]>,
+        planned: Option<crate::ix::Planned>,
     ) -> Result<(Compiled, bool), Error> {
         let (policy, claims) = self.read_sessions(prepared, identity);
         let compiled = self
@@ -1528,6 +1554,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 read,
                 namespace,
             )
+            .with_search(planned)
             .compile_query(&prepared.query, read.include_deleted)?;
         self.refuse_latest_only_cut(&compiled, read)?;
         let used = claims.used.get() || policy.as_ref().is_some_and(|p| p.used.get());
@@ -1685,7 +1712,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     )?;
                     Some((governing.stored_name(&column).to_owned(), value))
                 });
+            // A text search's caps count every readable row holding its
+            // words, whatever the query's other filters say: a write outside
+            // the filter's key still has to wake it, or a later write would
+            // decide when it is refused (SPEC 20.7). The key the read policy
+            // pins stays: rows outside it are not readable.
+            let counts_past_filters = crate::ix::search_of(query)
+                .is_some_and(|search| matches!(search.op, crate::query::IndexOp::Match { .. }));
             root_key(query, &prepared.binding)
+                .filter(|_| !counts_past_filters)
                 // Only an application column is in a changed row's image;
                 // a key on anything else (`$createdBy.identity.subject`,
                 // `id`) would never be hit.
@@ -2444,40 +2479,39 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if self.fan.borrow().by_key.get(&group.key) == Some(&gid) {
                 self.fan.borrow_mut().by_key.remove(&group.key);
             }
-            let (watches, correlations, evidence) = self
-                .read_namespace(&group.prepared)
-                .await
-                .and_then(|namespace| {
-                    self.compile_tracked(&group.prepared, group.identity, &group.read, namespace)
-                })
-                .and_then(|(compiled, session_used)| {
-                    let plan =
-                        self.watch_plan(&group.prepared, group.identity, &group.read, &compiled)?;
-                    group.key = self.group_key(
-                        &group.prepared,
-                        group.identity,
-                        &group.read,
-                        &compiled,
-                        session_used,
-                        group.key.dormant,
-                    );
-                    self.fan
-                        .borrow_mut()
-                        .by_key
-                        .entry(group.key.clone())
-                        .or_insert(gid);
-                    Ok(plan)
-                })
-                .unwrap_or_else(|_| {
-                    let watches = old
-                        .into_iter()
-                        .map(|watch| match watch {
-                            Watch::Related(table) | Watch::Evidence(table) => Watch::Table(table),
-                            watch => watch,
-                        })
-                        .collect();
-                    (watches, Vec::new(), HashMap::new())
-                });
+            let rebuilt: Result<_, Error> = async {
+                let namespace = self.read_namespace(&group.prepared).await?;
+                let (compiled, session_used) = self
+                    .compile_tracked(&group.prepared, group.identity, &group.read, namespace)
+                    .await?;
+                let plan =
+                    self.watch_plan(&group.prepared, group.identity, &group.read, &compiled)?;
+                group.key = self.group_key(
+                    &group.prepared,
+                    group.identity,
+                    &group.read,
+                    &compiled,
+                    session_used,
+                    group.key.dormant,
+                );
+                self.fan
+                    .borrow_mut()
+                    .by_key
+                    .entry(group.key.clone())
+                    .or_insert(gid);
+                Ok(plan)
+            }
+            .await;
+            let (watches, correlations, evidence) = rebuilt.unwrap_or_else(|_| {
+                let watches = old
+                    .into_iter()
+                    .map(|watch| match watch {
+                        Watch::Related(table) | Watch::Evidence(table) => Watch::Table(table),
+                        watch => watch,
+                    })
+                    .collect();
+                (watches, Vec::new(), HashMap::new())
+            });
             self.fan.borrow_mut().index(gid, &watches);
             group.watches = watches;
             group.evidence = evidence;
@@ -2704,8 +2738,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .iter()
                 .map(|id| Value::Uuid(uuid::Uuid::from_bytes(*id)))
                 .collect();
-            self.compile(&narrowed_to(prepared, &ids), identity, read, namespace)
-                .ok()
+            self.compile_planned(
+                &narrowed_to(prepared, &ids),
+                identity,
+                read,
+                namespace,
+                None,
+            )
+            .ok()
         };
         let (a, b) = (sentinels(0xa5), sentinels(0x5a));
         let (plan_a, plan_b) = (compile(&a)?, compile(&b)?);
@@ -2749,7 +2789,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }) {
             return Some(Err(Error::new(ErrorCode::Query, "re-check failed (test)")));
         }
-        let order = group.prepared.query.order_by.clone();
+        let order = effective_order(&group.prepared.query);
         let projected = group.projected;
         if group.keys.len() != group.rows.len() {
             if !projected {
@@ -2777,7 +2817,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Ok(namespace) => namespace,
             Err(error) => return Some(Err(error)),
         };
-        let kept = if read.view.is_none() && read.cut.is_none() {
+        // A search's statement is planned anew each time (SPEC 20.8): it
+        // binds what planning read (the changed rows' scores, the caps'
+        // admission), which no stamp of schema and sessions covers.
+        let kept = if read.view.is_none()
+            && read.cut.is_none()
+            && crate::ix::search_of(&group.prepared.query).is_none()
+        {
             self.root_plan(
                 &mut group.root_plans,
                 &group.prepared,
@@ -2799,6 +2845,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             &read,
                             namespace,
                         )
+                        .await
                         .ok();
                     assert!(
                         fresh.is_some_and(|fresh| crate::db::same_compiled(&kept, &fresh)),
@@ -2808,12 +2855,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 kept
             }
-            None => match self.compile(
-                &narrowed_to(&group.prepared, &ids_as_values),
-                group.identity,
-                &read,
-                namespace,
-            ) {
+            None => match self
+                .compile(
+                    &narrowed_to(&group.prepared, &ids_as_values),
+                    group.identity,
+                    &read,
+                    namespace,
+                )
+                .await
+            {
                 Ok(compiled) => compiled,
                 Err(error) => return Some(Err(error)),
             },
@@ -2868,6 +2918,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
         }
+        // (After the narrowed plan, which drained the index's queue.)
+        if let Err(error) = self
+            .admit_recheck(&group.prepared, group.identity, &read, namespace)
+            .await
+        {
+            return Some(Err(error));
+        }
         // Relations of the changed roots only; the others' are unchanged.
         let fresh = match self
             .nest_relations_kept(
@@ -2895,7 +2952,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .filter(|(_, row)| ids.contains(&row.id))
             .map(|(i, row)| (row.id, (i, row.clone(), group.keys[i].clone())))
             .collect();
-        let limit = group.prepared.query.limit;
+        // A nearest search's window holds its `k` best at most.
+        let limit = match nearest_k(&group.prepared.query) {
+            Some(k) => Some(group.prepared.query.limit.map_or(k, |limit| limit.min(k))),
+            None => group.prepared.query.limit,
+        };
         let page_ids_before: Vec<RowUuid> = if limit.is_some() {
             group.rows.iter().map(|row| row.id).collect()
         } else {
@@ -3099,28 +3160,76 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if !table.branch_by.is_empty() {
             return None;
         }
-        let mut columns = String::new();
-        for by in order {
-            match crate::compile::column_sql(table, "t", &by.column) {
-                Ok(sql) => {
-                    let sql = table
-                        .column(&by.column)
-                        .and_then(|column| column.rank_sql(&sql))
-                        .unwrap_or(sql);
-                    columns.push_str(&format!(", {sql}"));
-                }
-                Err(error) => return Some(Err(error)),
-            }
-        }
-        let sql = format!(
-            "SELECT t.id{columns} FROM {} AS t WHERE t.id IN (SELECT unhex(value) FROM json_each(?1))",
-            quote(&table.stored)
-        );
         let ids = crate::compile::json_ids(rows.iter().map(|row| row.id.0.as_bytes().as_slice()));
+        let (sql, params) = match crate::ix::search_of(&group.prepared.query) {
+            // A search's keys read its score (SPEC 20.8), which depends on
+            // the row alone.
+            Some(search) => {
+                let (_, claims) = self.read_sessions(&group.prepared, group.identity);
+                // Each row's score depends on the row alone: plan the search
+                // over just these rows, so a nearest search scores them and
+                // no other (SPEC 20.8).
+                let mut narrowed = group.prepared.clone();
+                narrowed.query.filters.push(crate::query::Predicate::In(
+                    crate::query::Operand::Column("id".to_owned()),
+                    rows.iter()
+                        .map(|row| crate::query::Operand::Literal(Value::Uuid(row.id.0)))
+                        .collect(),
+                ));
+                let namespace = match self.read_namespace(&group.prepared).await {
+                    Ok(namespace) => namespace,
+                    Err(error) => return Some(Err(error)),
+                };
+                let planned = match self
+                    .plan_search(&narrowed, None, &claims, &group.read, namespace, search)
+                    .await
+                {
+                    Ok(planned) => planned,
+                    Err(error) => return Some(Err(error)),
+                };
+                match self
+                    .read_ctx(
+                        &self.owner(),
+                        &group.prepared,
+                        None,
+                        &claims,
+                        &group.read,
+                        namespace,
+                    )
+                    .with_search(Some(planned))
+                    .compile_sort_keys(&group.prepared.query, order, ids)
+                {
+                    Ok(compiled) => compiled,
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+            None => {
+                let mut columns = String::new();
+                for by in order {
+                    match crate::compile::column_sql(table, "t", &by.column) {
+                        Ok(sql) => {
+                            let sql = table
+                                .column(&by.column)
+                                .and_then(|column| column.rank_sql(&sql))
+                                .unwrap_or(sql);
+                            columns.push_str(&format!(", {sql}"));
+                        }
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                (
+                    format!(
+                        "SELECT t.id{columns} FROM {} AS t WHERE t.id IN (SELECT unhex(value) FROM json_each(?1))",
+                        quote(&table.stored)
+                    ),
+                    vec![ids],
+                )
+            }
+        };
         let read = async || -> crate::storage::SqlResult<HashMap<Vec<u8>, Vec<Sql>>> {
             let mut statement = self.conn.prepare(&sql, true)?;
             let found = statement
-                .query_map([&ids], |r| {
+                .query_map(crate::storage::params_from_iter(params.iter()), |r| {
                     let id: Vec<u8> = r.get(0)?;
                     let values = (1..=order.len())
                         .map(|i| r.get::<_, Sql>(i))
@@ -3670,7 +3779,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if !group.recheck || group.projected {
             return;
         }
-        let order = group.prepared.query.order_by.clone();
+        let order = effective_order(&group.prepared.query);
         if let Some(Ok(keys)) = self.sort_keys(group, &order, false, &group.rows).await {
             group.keys = keys;
         }
@@ -4389,7 +4498,19 @@ pub fn set_fanout_oracle_for_test(on: bool) {
 /// relations again, and what a write elsewhere does to the others' is
 /// the correlation watches' to find (see [`Group::rechecks`]).
 fn recheckable(query: &Query, root: &str, read: &ReadSpec, compiled: &Compiled) -> bool {
-    !is_history_table(&query.table)
+    // A search is rechecked like any filter, its changed rows scored alone
+    // and spliced in by (score, id) (SPEC 20.8). A nearest search's `k` is
+    // its window's limit: a row that beats the window's last enters and the
+    // k-th leaves; a member that gets worse or leaves a full window re-runs.
+    // Its window is in score order only, so another order re-runs.
+    !crate::ix::search_of(query).is_some_and(|search| {
+        matches!(search.op, crate::query::IndexOp::Nearest { .. })
+            && !query.order_by.is_empty()
+            && query
+                .order_by
+                .iter()
+                .any(|by| by.column != crate::query::SCORE_COLUMN)
+    }) && !is_history_table(&query.table)
         && query.relation.is_none()
         && query.offset == 0
         && query.aggregate.is_none()
@@ -4524,9 +4645,30 @@ pub(crate) fn view_masks<'t>(
     out
 }
 
-/// Whether every order column of a query is among its shown columns.
+/// A nearest search's `k`.
+fn nearest_k(query: &Query) -> Option<usize> {
+    match &crate::ix::search_of(query)?.op {
+        crate::query::IndexOp::Nearest { k, .. } => Some(*k as usize),
+        _ => None,
+    }
+}
+
+/// A query's order as its SQL applies it: a search without an explicit
+/// order orders by `$score` (SPEC 20.4).
+pub(crate) fn effective_order(query: &Query) -> Vec<crate::query::OrderBy> {
+    if query.order_by.is_empty() && crate::ix::search_of(query).is_some() {
+        return vec![crate::query::OrderBy {
+            column: crate::query::SCORE_COLUMN.to_owned(),
+            direction: crate::query::OrderDirection::Asc,
+        }];
+    }
+    query.order_by.clone()
+}
+
+/// Whether every order column of a query is among its shown columns
+/// (`$score` never is).
 fn order_projected(query: &Query, compiled: &Compiled) -> bool {
-    query.order_by.iter().all(|key| {
+    effective_order(query).iter().all(|key| {
         key.column == "id"
             || compiled
                 .projection

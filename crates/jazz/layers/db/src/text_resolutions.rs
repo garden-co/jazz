@@ -373,6 +373,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             extra: Vec::new(),
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
+            derived: false,
         };
         let binding = BTreeMap::new();
         let claims = Session::default();

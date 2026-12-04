@@ -537,6 +537,7 @@ fn a_build_without_text_merges_refuses_an_encrypted_text_column() {
             policies: allow_all_policies(),
             branch_by: Vec::new(),
             history: Default::default(),
+            specialised_indexes: Vec::new(),
         },
     )]);
     assert!(JazzSchema::new(&source).is_err(), "the schema is refused");

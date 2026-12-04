@@ -134,6 +134,7 @@ fn table(columns: &[Col], single: &[&str], composite: &[&[&str]]) -> TableSchema
         policies: TablePolicies::default(),
         branch_by: Vec::new(),
         history: HistoryRetention::Full,
+        specialised_indexes: Vec::new(),
     }
 }
 
