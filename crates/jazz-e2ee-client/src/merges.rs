@@ -319,15 +319,49 @@ impl Deriver<'_> {
                 }
                 None => Ok(Input::Unreadable),
             },
-            None => match &mark.inputs {
-                Some(inputs) => self.derived(&key, inputs),
-                // Core gathered nothing below a mark this client said it
-                // holds the value of.
-                None => Ok(match self.state.borrow().cached(&key) {
-                    Some(value) => Input::Value(value),
-                    None => Input::Pending,
-                }),
-            },
+            None => {
+                let derived = match &mark.inputs {
+                    Some(inputs) => self.derived(&key, inputs)?,
+                    // Core gathered nothing below a mark this client said
+                    // it holds the value of.
+                    None => match self.state.borrow().cached(&key) {
+                        Some(value) => Input::Value(value),
+                        None => Input::Pending,
+                    },
+                };
+                // A read at a cut (a serializable transaction's snapshot)
+                // that cannot derive the mark (an input not held, or one
+                // this client lacks the key or format for) takes the
+                // resolution stored after the cut: a mark at or before the
+                // cut has one effective value whenever its resolution
+                // arrives (protocol §5.7 "Branches"). One that derives
+                // keeps its snapshot's value. They differ only for a wrong
+                // resolution (`merge-mismatch`), whose treatment follows
+                // the stored-resolution-wins decision (§5.7).
+                match (&mark.after_cut, derived) {
+                    (Some(later), derived @ (Input::Pending | Input::Blocked(_))) => {
+                        Ok(match self.stored_resolution(later)? {
+                            Input::Value(value) => Input::Value(value),
+                            Input::Unreadable if matches!(later, MergeResolution::Unreadable) => {
+                                Input::Unreadable
+                            }
+                            // It does not open here either.
+                            _ => derived,
+                        })
+                    }
+                    (_, derived) => Ok(derived),
+                }
+            }
+        }
+    }
+
+    /// What a stored resolution gives, opened, without checking it against
+    /// a derivation.
+    fn stored_resolution(&self, resolution: &MergeResolution) -> Result<Input, ContentError> {
+        match resolution {
+            MergeResolution::Merged(stored) => self.open(Some(stored)),
+            // `sent` did not decrypt: the stored bytes stand.
+            MergeResolution::Unreadable => Ok(Input::Unreadable),
         }
     }
 
