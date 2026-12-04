@@ -107,6 +107,9 @@ impl AuthFailureReason {
             WireErrorReason::Invalid | WireErrorReason::Reauthenticate => Self::Invalid,
             WireErrorReason::Disabled => Self::Disabled,
             WireErrorReason::Revoked => Self::Revoked,
+            // Terminal until the app is updated: no Ed25519 credential the
+            // client can make fixes it. Its message names the code.
+            WireErrorReason::PostQuantumRequired => Self::Disabled,
         }
     }
 

@@ -145,6 +145,9 @@ pub enum WireErrorReason {
     /// A planned re-authentication: the session reached the expiry the
     /// app's auth gave it; connect again (tag 5).
     Reauthenticate,
+    /// The app accepts only post-quantum (composite) sign-in for this
+    /// local-first account; an Ed25519-only client must update (tag 6).
+    PostQuantumRequired,
 }
 
 impl WireErrorReason {
@@ -157,6 +160,7 @@ impl WireErrorReason {
             3 => Self::Disabled,
             4 => Self::Revoked,
             5 => Self::Reauthenticate,
+            6 => Self::PostQuantumRequired,
             _ => return None,
         })
     }
