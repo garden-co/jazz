@@ -5334,7 +5334,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         current: bool,
     ) -> Result<(), Error> {
         let (physical, names) = (self.physical(), self.names());
-        let deferred = self.deferred_ddl.borrow().clone();
+        let deferred = self.deferred_ddl.borrow().as_ref().map(|d| d.mark());
         let tags = self.names().tags().snapshot();
         let conn = self.conn.clone();
         let written = conn
@@ -5344,9 +5344,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await;
         if written.is_err() {
             self.physical.replace(physical);
+            if let (Some(kept), Some(mark)) = (&mut *self.deferred_ddl.borrow_mut(), deferred) {
+                kept.rollback(mark);
+            }
             #[cfg(any(test, feature = "testing"))]
-            crate::values::note_deferred_tables(self.conn.key(), deferred.as_ref());
-            self.deferred_ddl.replace(deferred);
+            crate::values::note_deferred_tables(
+                self.conn.key(),
+                self.deferred_ddl.borrow().as_ref(),
+            );
             self.names.replace(names);
             self.names().tags().restore(tags);
         }

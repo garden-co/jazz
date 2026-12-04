@@ -1751,6 +1751,7 @@ impl UnionDdl<'_> {
     fn add_column(&mut self, table: &str, definition: String) {
         match self {
             Self::Deferred(deferred) if deferred.created.iter().any(|t| t.stored == table) => {
+                deferred.added_order.push(table.to_owned());
                 deferred
                     .added
                     .entry(table.to_owned())
@@ -1796,8 +1797,19 @@ pub(crate) struct DeferredDdl {
     /// Column definitions (with their defaults) added to each created
     /// stored table afterwards, in order.
     added: BTreeMap<String, Vec<String>>,
+    /// The table of each entry of `added`, in the order they were pushed,
+    /// so a failed admission can take its own back.
+    added_order: Vec<String>,
     /// Everything else, in order, to run after the tables exist.
     after: String,
+}
+
+/// How much a [`DeferredDdl`] held at a point, to return to it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeferredMark {
+    created: usize,
+    added: usize,
+    after: usize,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -1847,6 +1859,30 @@ pub(crate) fn refuse_deferred_tables(key: usize, sql: &str) {
 }
 
 impl DeferredDdl {
+    /// What is kept now: cheap, where cloning copies every table.
+    pub(crate) fn mark(&self) -> DeferredMark {
+        DeferredMark {
+            created: self.created.len(),
+            added: self.added_order.len(),
+            after: self.after.len(),
+        }
+    }
+
+    /// Drop everything kept since `mark`. DDL is only ever appended.
+    pub(crate) fn rollback(&mut self, mark: DeferredMark) {
+        self.created.truncate(mark.created);
+        while self.added_order.len() > mark.added {
+            let table = self.added_order.pop().expect("longer than the mark");
+            if let Some(columns) = self.added.get_mut(&table) {
+                columns.pop();
+                if columns.is_empty() {
+                    self.added.remove(&table);
+                }
+            }
+        }
+        self.after.truncate(mark.after);
+    }
+
     pub(crate) fn script(&self) -> String {
         let mut script = String::new();
         for table in &self.created {
