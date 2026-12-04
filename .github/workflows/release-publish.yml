@@ -385,6 +385,13 @@ jobs:
             gh run download "${RUN}" -n "${name}" -D "art/${name}"
           done
 
+      - name: Verify the Rivet release binary
+        if: needs.resolve.outputs.mode == 'release-artifacts'
+        run: |
+          gh run download "${RUN}" -n release-rivet -D art/release-rivet
+          cd art/release-rivet
+          sha256sum --strict -c jazz-rivet-linux-x64.sha256
+
       - name: npm tarballs
         run: node dev/release-publish/npm-publish.mjs art/release-npm "${VERSION}" --check
 
@@ -641,6 +648,11 @@ jobs:
           done
           mkdir -p assets
           cp art/release-server/jazz-tools-linux-x64 art/release-server/jazz-tools-linux-arm64 art/release-server/SHA256SUMS assets/
+          # Legacy dry runs predate the Rivet release artifact.
+          if [ "${{ needs.resolve.outputs.mode }}" = release-artifacts ]; then
+            gh run download "${RUN}" -n release-rivet -D art/release-rivet
+            cp art/release-rivet/jazz-rivet-linux-x64{,.sha256} assets/
+          fi
           cp art/release-languages/* assets/
           cp art/release-swift/JazzFFI.xcframework.zip assets/
           ls -la assets
@@ -1084,7 +1096,7 @@ jobs:
       - name: Publish the draft as Latest
         run: |
           set -euo pipefail
-          required=(jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
+          required=(jazz-rivet-linux-x64 jazz-rivet-linux-x64.sha256 jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
             jazz-ffi-bindings.tar.gz "jazz-kotlin-${VERSION}.jar" "jazz-kotlin-android-${VERSION}.aar" JazzFFI.xcframework.zip
             libjazz_ffi-linux-x86_64.tar.gz libjazz_ffi-linux-aarch64.tar.gz libjazz_ffi-darwin-aarch64.tar.gz
             libjazz_ffi-darwin-x86_64.tar.gz libjazz_ffi-windows-x86_64.tar.gz)

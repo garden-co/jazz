@@ -48,8 +48,6 @@ Know these before you choose Rivet:
   gracefully, is back in under a second. If the core process is killed instead, Rivet takes about
   13 to 20 seconds in our tests to notice and restart the actor, and requests wait until then. Stop
   the core with `SIGTERM` when you can.
-- **You build the core from source.** `jazz-rivet` is installed with `cargo install`, which needs a
-  Rust toolchain. There are no prebuilt binaries yet.
 
 ## Running Jazz locally
 
@@ -140,12 +138,17 @@ Use the same HTTP server as in local development. Set `JAZZ_RIVET_ENDPOINT` to t
 
 ### Package both processes
 
-Add a Rust build stage to your app’s Dockerfile. Replace `<jazz-tools-version>` with the version installed in the TypeScript app.
+For a Linux x64 deployment, add this download stage to your app’s Dockerfile. Set `JAZZ_VERSION` to the exact version of `jazz-tools` installed in your app. The stage fetches the compiled core from the matching GitHub Release and checks its SHA-256 digest.
 
 ```dockerfile
-FROM rust:1.100.0-bookworm AS jazz-core
-RUN apt-get update && apt-get install -y --no-install-recommends clang cmake
-RUN cargo install --locked --root /opt/jazz "jazz-rivet@<jazz-tools-version>"
+FROM debian:bookworm-slim AS jazz-core
+ARG JAZZ_VERSION=<jazz-tools-version>
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+RUN base="https://github.com/garden-co/jazz/releases/download/v${JAZZ_VERSION}" \
+    && curl -fsSLO "$base/jazz-rivet-linux-x64" \
+    && curl -fsSLO "$base/jazz-rivet-linux-x64.sha256" \
+    && sha256sum -c jazz-rivet-linux-x64.sha256 \
+    && install -m 755 jazz-rivet-linux-x64 /usr/local/bin/jazz-rivet
 ```
 
 The container has one entry point for both commands. Save this as `start.sh`, replacing `node server.mjs` with your HTTP server’s start command. The script forwards shutdown signals and stops the other process if either exits.
@@ -168,10 +171,12 @@ shutdown
 exit "$status"
 ```
 
-In the final Node stage, after installing your app (including `ws`) and building its server, copy in the executable and the startup script.
+Use a Linux x64 Node runtime based on Debian Bookworm, such as `node:24-bookworm-slim`. In the final stage, after installing your app (including `ws`) and building its server, copy in the executable and the startup script.
 
 ```dockerfile
-COPY --from=jazz-core /opt/jazz/bin/jazz-rivet /usr/local/bin/jazz-rivet
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=jazz-core /usr/local/bin/jazz-rivet /usr/local/bin/jazz-rivet
 COPY --chmod=755 start.sh /usr/local/bin/start-jazz
 ENTRYPOINT ["/usr/local/bin/start-jazz"]
 ```

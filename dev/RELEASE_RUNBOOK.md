@@ -259,7 +259,8 @@ needs as crates.io will get them (`publish-crates.mjs --package <dir> jazz-rivet
 installs it from those files with `cargo install --locked`, offline and outside the
 workspace (`dev/scripts/install-packaged-crate.mjs`). Its `release-rivet` artifact holds
 the `.crate` files, that `jazz-rivet-linux-x64` and `SHA256SUMS-rivet`, and the adopter
-gate's `rivet` check runs that binary with the RC's `rivet()` backend.
+gate runs that binary with the RC backend on Node 24 Bookworm slim. The RC and final
+GitHub Releases attach the same binary and its standalone `jazz-rivet-linux-x64.sha256`.
 
 `release-publish.yml` publishes the crates (its `crates` leg, in the `publish`
 environment, with the other legs). Before the approval its `crates-verify` job

@@ -17,7 +17,7 @@ name: Release artifacts
 #   release-rivet      crates/*.crate: jazz-rivet and the Jazz crates it needs,
 #                      packaged as crates.io gets them; jazz-rivet-linux-x64,
 #                      installed from those files with `cargo install --locked`
-#                      (glibc, for the gate's adopter check, not for users yet);
+#                      (Linux x64 with glibc), jazz-rivet-linux-x64.sha256;
 #                      SHA256SUMS-rivet
 #   release-manifest   manifest.json: sha, tree, version, run, publish order,
 #                      every file's artifact and sha256
@@ -166,17 +166,12 @@ jobs:
       # give the same checksum.
       reproduce: ${{ needs.resolve.outputs.release == 'true' }}
 
-  # The Rivet core reaches users only as `cargo install --locked
-  # jazz-rivet@<version>` from crates.io, after the final publish. Here it is
-  # packaged as crates.io will get it (publish-crates.mjs, the code publish
-  # runs) and installed from those .crate files the way users install it,
-  # offline, outside the workspace (install-packaged-crate.mjs), so the RC
-  # gate runs the core users will build. No cache: a release build compiles
-  # from the packages alone.
+  # Build once from the packaged crates for both the adopter gate and GitHub Releases.
   rivet:
     name: Package and install jazz-rivet
     needs: resolve
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    # Build against a glibc baseline compatible with Debian Bookworm.
+    runs-on: blacksmith-16vcpu-ubuntu-2204
     timeout-minutes: 40
     permissions:
       contents: read
@@ -211,6 +206,7 @@ jobs:
           cp "${RUNNER_TEMP}/rivet-root/bin/jazz-rivet" "${out}/jazz-rivet-linux-x64"
           test -s "${out}/crates/jazz-rivet-${VERSION}.crate"
           cd "${out}"
+          sha256sum jazz-rivet-linux-x64 > jazz-rivet-linux-x64.sha256
           find . -type f ! -name SHA256SUMS-rivet | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS-rivet
           cat SHA256SUMS-rivet
 
@@ -406,6 +402,7 @@ jobs:
             out/release-languages/*
             out/release-swift/*
             out/release-rivet/jazz-rivet-linux-x64
+            out/release-rivet/jazz-rivet-linux-x64.sha256
             out/release-rivet/SHA256SUMS-rivet
             out/release-rivet/crates/*.crate
             out/manifest.json
