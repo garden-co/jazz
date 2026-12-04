@@ -1,7 +1,8 @@
-// jazz.effect.generated.ts's Schemas have exactly the types of
-// jazz.generated.ts's, for an app with every column kind, typed JSON,
-// enums, transforms and computed fields (apps/effect-schema). Typechecked
-// by `build:test`; never run.
+// jazz.effect.generated.ts's Schemas have the types of jazz.generated.ts's
+// (up to `readonly` fields, which assignability ignores), for an app with
+// every column kind, typed JSON, enums, transforms and computed fields
+// (apps/effect-schema). Typechecked by `build:test`; never run.
+// effect-schemas.test.ts checks what they decode.
 import type { Schema } from "effect";
 import type * as Ts from "./apps/effect-schema/jazz.generated.js";
 import * as Effect from "./apps/effect-schema/jazz.effect.generated.js";

@@ -64,14 +64,26 @@ export const Task = Schema.Struct({
 
 export const TaskInsert = Schema.Struct({
   title: Schema.String,
-  status: Schema.optionalKey(TaskStatus),
-  dueAt: Schema.optionalKey(Schema.NullOr(Schema.Date)),
+  status: Schema.optional(TaskStatus),
+  dueAt: Schema.optional(Schema.NullOr(Schema.Date)),
   tags: Schema.mutable(Schema.Array(Schema.String)),
 });
 ```
 
-Each Schema's `Type` is the TypeScript type of the same name, so a row from a query decodes as it
-is. Timestamps are `Schema.Date` and bytes `Schema.Uint8Array`; their JSON codec
+Each Schema's `Type` is the TypeScript type of the same name, except that its fields are
+`readonly`. Decoding a row from a query checks it, and what it returns can differ from the row:
+
+- Keys the Schema doesn't declare are dropped: the relations an `.include()` added, and
+  [magic columns](/docs/reading/metadata) such as `$createdAt`.
+- A timestamp column holding an invalid `Date` fails to decode.
+
+An insert field you may leave out (a nullable column or one with a default) is `Schema.optional`, so
+it also accepts the key set to `undefined`, as `insert` does: `{ dueAt: done ? at : undefined }`
+decodes. Note that the JSON codec writes an explicit `undefined` as `null`, which for a nullable
+column decodes back as `null`, not as left out. An `int` column's Schema checks for a signed 32-bit
+integer, the range Jazz stores.
+
+Timestamps are `Schema.Date` and bytes `Schema.Uint8Array`; their JSON codec
 (`Schema.toCodecJson`) encodes them as ISO strings and base64. Columns with a transform get the
 Schema of the transform's `view` type, and computed fields are part of the row. A JSON Schema the
 generator can't express as an Effect Schema yet (`allOf`, object or array `const` values) makes
