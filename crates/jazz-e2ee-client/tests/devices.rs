@@ -1810,7 +1810,7 @@ fn the_host_only_rereads_the_account_for_a_pending_removal() {
             }
         });
         let verification = take_ledger_tables();
-        assert_eq!(verification.len(), 15, "{verification:?}");
+        assert_eq!(verification.len(), 16, "{verification:?}");
 
         drive(
             &server,
@@ -1834,7 +1834,7 @@ fn the_host_only_rereads_the_account_for_a_pending_removal() {
         });
         let removal = take_ledger_tables();
         assert_eq!(
-            removal.get(..30),
+            removal.get(..32),
             Some(
                 [verification.as_slice(), verification.as_slice()]
                     .concat()
@@ -3840,7 +3840,7 @@ fn rewriting_a_registered_roots_delivery_commits_nothing() {
             )
             .unwrap();
             pump(&server, &first.db);
-            assert_eq!(count(&server, "__e2ee_commitments"), 1);
+            assert_eq!(slh_dsa_commitments(&server), 1);
             std::mem::forget(first);
         }
         delete_rows(&path, "__e2ee_recovery_deliveries");
@@ -3857,7 +3857,7 @@ fn rewriting_a_registered_roots_delivery_commits_nothing() {
         .unwrap();
         pump(&server, &again.db);
         assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
-        assert_eq!(count(&server, "__e2ee_commitments"), 1);
+        assert_eq!(slh_dsa_commitments(&server), 1);
     });
 }
 
@@ -3891,7 +3891,7 @@ fn a_recovery_delivery_of_an_unsupported_format_is_written_again() {
             )
             .unwrap();
             pump(&server, &first.db);
-            assert_eq!(count(&server, "__e2ee_commitments"), 1);
+            assert_eq!(slh_dsa_commitments(&server), 1);
             std::mem::forget(first);
         }
         let unsupported = jazz_e2ee::envelope::encode(
@@ -3925,7 +3925,7 @@ fn a_recovery_delivery_of_an_unsupported_format_is_written_again() {
         pump(&server, &again.db);
         assert!(sealed.get(), "the delivery is sealed again");
         assert_eq!(count(&server, "__e2ee_recovery_deliveries"), 1);
-        assert_eq!(count(&server, "__e2ee_commitments"), 1);
+        assert_eq!(slh_dsa_commitments(&server), 1);
     });
 }
 
@@ -4220,7 +4220,7 @@ fn an_open_space_stays_ready_to_write_between_messages() {
     });
 }
 
-const FIRST_LOAD_TABLES: [&str; 26] = [
+const FIRST_LOAD_TABLES: [&str; 28] = [
     "__e2ee_account_identities",
     "__e2ee_device_requests",
     "__e2ee_device_challenges",
@@ -4235,6 +4235,7 @@ const FIRST_LOAD_TABLES: [&str; 26] = [
     "__e2ee_recovery_roots",
     "__e2ee_account_keys",
     "__e2ee_device_removal_requests",
+    "__e2ee_commitments",
     "__e2ee_device_keys",
     "__e2ee_spaces",
     "__e2ee_space_successors",
@@ -4245,6 +4246,7 @@ const FIRST_LOAD_TABLES: [&str; 26] = [
     "__e2ee_recovery_roots",
     "__e2ee_account_keys",
     "__e2ee_device_removal_requests",
+    "__e2ee_commitments",
     "__e2ee_device_keys",
     "__e2ee_space_deliveries",
 ];
@@ -4364,7 +4366,7 @@ fn approved_device_first_load_takes_eight_authority_waves() {
     approved_reader_test(|server, second, space, wire, _| {
         let waves = first_load(server, second, space, wire);
         let widths: Vec<_> = waves.iter().map(Vec::len).collect();
-        assert_eq!(widths, [1, 13, 1, 1, 2, 6, 1, 1]);
+        assert_eq!(widths, [1, 14, 1, 1, 2, 7, 1, 1]);
     });
 }
 
@@ -4425,18 +4427,18 @@ fn approved_device_first_load_keeps_its_reads_plaintext_and_refusal() {
         for read in [0, 1, 2, 3, 4, 5, 7] {
             assert!(filtered_columns(read).is_empty());
         }
-        for read in [6].into_iter().chain(8..14).chain(18..24) {
+        for read in [6].into_iter().chain(8..15).chain(19..26) {
             assert_eq!(filtered_columns(read), ["accountId"]);
         }
-        for read in [14, 24] {
+        for read in [15, 26] {
             assert_eq!(filtered_columns(read), ["deviceId"]);
         }
-        for read in [15, 16] {
+        for read in [16, 17] {
             assert_eq!(filtered_columns(read), ["scopeId", "identifier"]);
         }
-        assert_eq!(filtered_columns(17), ["scopeId", "identifier", "accountId"]);
+        assert_eq!(filtered_columns(18), ["scopeId", "identifier", "accountId"]);
         assert_eq!(
-            filtered_columns(25),
+            filtered_columns(27),
             ["scopeId", "identifier", "keyEpochId", "recipientAccountId"]
         );
         let read_cut = |range: std::ops::Range<usize>| {
@@ -4445,8 +4447,8 @@ fn approved_device_first_load_keeps_its_reads_plaintext_and_refusal() {
             let cut = ranges.next().unwrap().1.expect("first read pinned its cut");
             assert!(ranges.all(|(_, at)| *at == Some(cut)));
         };
-        read_cut(0..15);
-        read_cut(15..26);
+        read_cut(0..16);
+        read_cut(16..28);
         second.follow_notes(server);
         let rows = notes_of(server, second, space);
         assert_eq!(rows.len(), 1);
@@ -4489,7 +4491,8 @@ fn check_root_commitment(
     let mut rows = all(server, Query::from("__e2ee_commitments"))
         .unwrap()
         .into_iter()
-        .filter(|row| row.cell("subjectId") == Some(Value::Uuid(root_id)));
+        .filter(|row| row.cell("subjectId") == Some(Value::Uuid(root_id)))
+        .filter(is_slh_dsa_commitment);
     let (Some(row), None) = (rows.next(), rows.next()) else {
         panic!("one commitment for the root");
     };
@@ -4577,7 +4580,7 @@ fn every_recovery_root_an_app_account_registers_is_committed() {
         let alice = account(0xa1);
         let laptop = device(&server, alice, memory(), 1, &settings);
         assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
-        let commitments = || count(&server, "__e2ee_commitments");
+        let commitments = || slh_dsa_commitments(&server);
         assert_eq!(commitments(), 0, "a device's bootstrap commits nothing");
 
         let phrase = RecoverySecret::from_bytes([0x31; 32]);
@@ -4700,7 +4703,7 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
         check_root_commitment(&server, &account_id(lena), &secret, 0);
         assert_eq!(start(), AccountStatus::Active);
         pump(&server, &first.db);
-        assert_eq!(count(&server, "__e2ee_commitments"), 1);
+        assert_eq!(slh_dsa_commitments(&server), 1);
 
         let (second, _) = lena_device(&server, 0x7f, 2);
         assert_eq!(
@@ -4720,11 +4723,7 @@ fn a_device_account_commits_its_recovery_root_at_first_start() {
         .unwrap();
         assert_eq!(status, AccountStatus::Active);
         pump(&server, &second.db);
-        assert_eq!(
-            count(&server, "__e2ee_commitments"),
-            1,
-            "a restore writes none"
-        );
+        assert_eq!(slh_dsa_commitments(&server), 1, "a restore writes none");
     });
 }
 
@@ -4772,7 +4771,7 @@ fn a_reset_account_commits_the_root_it_registers_again() {
         .unwrap();
         pump(&server, &phone.db);
         check_root_commitment(&server, &account_id(alice), &phrase, 1);
-        assert_eq!(count(&server, "__e2ee_commitments"), 2);
+        assert_eq!(slh_dsa_commitments(&server), 2);
     });
 }
 
@@ -4885,7 +4884,7 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
         );
         pump(&server, &laptop.db);
         assert_eq!(count(&server, "__e2ee_recovery_roots"), 0);
-        assert_eq!(count(&server, "__e2ee_commitments"), 0);
+        assert_eq!(slh_dsa_commitments(&server), 0);
     });
 }
 
@@ -5425,4 +5424,19 @@ fn an_apps_completion_call_failing_before_any_request_is_the_failure_alone() {
         );
         runtime.stop();
     });
+}
+
+/// Whether a `__e2ee_commitments` row is a recovery root's SLH-DSA
+/// commitment (§2.9), not a post-quantum key (§2.13).
+fn is_slh_dsa_commitment(row: &jazz::db::CurrentRow) -> bool {
+    row.cell("mechanism") == Some(text("jazz.commit.slh-dsa-sha2-128s"))
+}
+
+/// The recovery roots' SLH-DSA commitments on the server.
+fn slh_dsa_commitments(server: &Db) -> usize {
+    all(server, Query::from("__e2ee_commitments"))
+        .unwrap()
+        .iter()
+        .filter(|row| is_slh_dsa_commitment(row))
+        .count()
 }
