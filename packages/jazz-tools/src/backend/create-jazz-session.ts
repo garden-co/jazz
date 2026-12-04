@@ -17,6 +17,15 @@ import { prepareAccountManager, type AccountStore } from "../accounts/persistenc
 import type { AccountHandle } from "../accounts/state.js";
 import { authSecretSeedForMinting } from "../runtime/auth-secret-codec.js";
 import { resolveSchemaSource } from "../schema-source.js";
+import { declaredEntries, declaresEncryption } from "../encryption/plain-schema.js";
+import { Encryption, EncryptionStoreRequiredError } from "../encryption/index.js";
+import { buildNodeEncryption, type NodeEncryptionConfig } from "../encryption/node-host.js";
+import {
+  deviceAccountSecretOf,
+  deviceAccountSecretReader,
+  encryptionAppIdOf,
+} from "../accounts/enrollment.js";
+import { learnFounding, locateFounding } from "../accounts/account-manager-core.js";
 import {
   enginePermissions,
   isPermissionsFile,
@@ -36,16 +45,18 @@ import {
   getTrustedReservedSession,
   setTrustedReservedSession,
 } from "../runtime/db-internal-session.js";
-import { selfSignedClientProofFromConfig } from "../runtime/default-runtime-source.js";
+import { selfSignedClientProofFromConfig } from "../runtime/self-signed-client-proof.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
 import { attachSubscriptionStore, getSubscriptionStore } from "../subscription-store-internal.js";
 import { createJazzSessionOwner, type SessionCore } from "../session/state.js";
 import { createStartedJazzSession, type JazzSession } from "../session/jazz-session.js";
+// From registered-jazz-client, not create-jazz-client: that one also opens
+// the browser db, whose runtime would bring the wasm builds into the trace.
 import {
   createJazzClientFromDb,
   type JazzClient as SharedJazzClient,
-} from "../web/create-jazz-client.js";
+} from "../web/registered-jazz-client.js";
 import {
   JazzContext,
   type BackendContextConfig,
@@ -67,6 +78,7 @@ export type JazzClientConfig = Omit<
   | "serverUrl"
   | "webSocket"
   | "appId"
+  | "localFirstFounding"
 > & {
   /** Leave out to act as a browser client, scoped by `serverUrl`. */
   appId?: string;
@@ -90,6 +102,12 @@ export type JazzClientConfig = Omit<
    * backend trusts the token as neither. Not with `initial`.
    */
   credential?: BackendClientCredential;
+  /**
+   * For an app that declares end-to-end encryption: where this device keeps
+   * its private keys. Required for such an app; there is no default, since
+   * protecting the keys is the app's decision (see the encryption docs).
+   */
+  encryption?: NodeEncryptionConfig;
 };
 
 /** @internal `createJazz`'s own session config: it may admit itself with the core's backend secret. */
@@ -176,11 +194,22 @@ class NodeUserRuntimeSource extends RuntimeSource {
   flush(): void {
     // Native writes already cross the local durability boundary when committed.
   }
+  private adapter: NativeRuntimeAdapter | undefined;
+
   constructor(
     private readonly host: OpenJazzSessionConfig & { webSocket?: WebSocketConstructor },
     private readonly account: AccountHandle,
+    /** The encryption runtime built for this account, for an app that declares encryption. */
+    private readonly encryption?: {
+      runtime: import("../encryption/private-store.js").StoreTarget;
+      store: import("../encryption/private-store.js").PrivateStore;
+    },
   ) {
     super();
+  }
+
+  override encryptionHandle(): Encryption | undefined {
+    return this.adapter?.encryptionHandle();
   }
   override createClient({
     config,
@@ -230,13 +259,30 @@ class NodeUserRuntimeSource extends RuntimeSource {
         webSocket: this.host.webSocket,
         slowQueryLog: { appId: this.host.appId, thresholdMs: this.host.slowQueryThresholdMs },
         migrations,
+        plainEntries: declaredEntries(resolveSchemaSource(this.host.app)),
+        ...(this.encryption
+          ? {
+              encryption: {
+                ...this.encryption,
+                createHandle: (native, stateChanges) =>
+                  new Encryption(native, {
+                    stateChanges,
+                    accountSecret: deviceAccountSecretReader(this.account),
+                  }),
+              },
+            }
+          : {}),
       },
     );
+    this.adapter = runtime;
     const context: AppContext = { ...config, appId: clientScope(config), schema: runtimeSchema };
     setTrustedReservedSession(context, trustedReservedSession);
     return RuntimeClient.connectWithRuntime(runtime, context, { onAuthFailure });
   }
 }
+
+/** How long a Node client of an encrypting app waits on its first run for its backend to name the app id. */
+const NODE_FOUNDING_WAIT_MS = 30_000;
 
 /** What a trusted backend client states as its secret: its token, not this, states its access. */
 const BACKEND_CLIENT_STAND_IN_SECRET = "stated-by-backend-credential";
@@ -296,6 +342,7 @@ const BACKEND_SESSION_OPTIONS = {
   bundle: true,
   slowQueryThresholdMs: true,
   subscriptionBacklogRows: true,
+  encryption: true,
 } as const satisfies Record<keyof JazzClientConfig, true>;
 
 /**
@@ -485,11 +532,39 @@ export async function openJazzSession(
   const registry = accountRegistryUrl(config.serverUrl, clientScope(config));
   // A memory backend handle's pooled node and, after a clean handoff, its clock.
   const memoryClocks = new WeakMap<AccountHandle, { node: Uint8Array; highWater?: bigint }>();
+  // A client that names no app id (as a browser names none) learns it from
+  // the app's backend, as a browser does: its device accounts found under
+  // it, and it encrypts under it, so it shares spaces with the app's
+  // browsers and its other clients. One that names `appId` (or `scope`)
+  // keeps that.
+  const learnsAppId = !config.appId?.trim() && !config.scope?.trim();
+  // What a device account of an encrypting app needs locally, before any
+  // wait for the backend: the same error it would hit once it opens.
+  if (
+    config.initial === "local-first" &&
+    declaresEncryption(config.app) &&
+    !config.encryption?.store
+  )
+    throw new EncryptionStoreRequiredError();
+  const foundingFetch = transport?.fetch ?? globalThis.fetch;
   const accounts = await prepareAccountManager({
     appId: clientScope(config),
     registry,
     store: config.store ?? memoryAccountStore(),
     fetch: transport?.fetch,
+    ...(learnsAppId
+      ? {
+          founding: {
+            learn: () => learnFounding(registry, foundingFetch),
+            locate: (proof: string) => locateFounding(registry, proof, foundingFetch),
+            required: declaresEncryption(config.app),
+            beforeSignIn: !!transport,
+            // A server or CLI can't wait for an `online` event: it fails
+            // after a while, naming its backend, rather than hang.
+            deadline: { ms: NODE_FOUNDING_WAIT_MS, backend: config.serverUrl },
+          },
+        }
+      : {}),
     mintToken: (secret, audience) =>
       mintLocalFirstTokenFromSeed(authSecretSeedForMinting(secret), audience, 3600),
     backend: {
@@ -530,7 +605,17 @@ export async function openJazzSession(
     openClient: async (account) => {
       const backend = getBackendAuth(account, registry);
       if (!backend) {
-        const source = new NodeUserRuntimeSource(config, account);
+        const encryption = await buildNodeEncryption({
+          app: config.app,
+          // The app id its account was founded under (or its backend named),
+          // else its scope: the domain the app's other clients share.
+          appId: encryptionAppIdOf(account) ?? clientScope(config),
+          environment: config.env ?? "dev",
+          accountId: account.id,
+          deviceAccountSecret: deviceAccountSecretOf(account),
+          encryption: config.encryption,
+        });
+        const source = new NodeUserRuntimeSource(config, account, encryption);
         const db = await createAccountDbWithRuntimeSource(
           {
             appId: clientScope(config),
@@ -538,11 +623,18 @@ export async function openJazzSession(
             env: config.env,
             driver: { type: config.driver.type },
             account,
+            // Which live queries read encrypted columns, so that they wait
+            // until this client can open them.
+            ...(encryption && config.encryption
+              ? { encryption: { app: config.app, store: config.encryption.store } }
+              : {}),
           },
           source,
         );
         let client: SharedJazzClient;
         try {
+          // An encrypted app starts verifying its account at open, not at its first query.
+          if (encryption) db.openClientFor(resolveSchemaSource(config.app));
           client = await createJazzClientFromDb(db);
         } catch (error) {
           await db.shutdown();
@@ -681,6 +773,7 @@ export async function openJazzSession(
         },
         getSubscriptionStore(client),
       );
+      liveWork.set(backendClient, () => context.holdsLiveWork());
       sessionScopes.set(backendClient, (session, attribution) => {
         assertActive();
         return attribution
@@ -731,6 +824,19 @@ const sessionScopes = new WeakMap<object, (session: Session, attribution: boolea
  * A `Db` acting as `session`, on a backend client: for an embedder that has
  * already decided who the user is (createJazz). Not part of the public API.
  */
+const liveWork = new WeakMap<object, () => boolean>();
+
+/**
+ * Whether the app holds a subscription or an open transaction on a backend
+ * client's `Db`s (its own, and those scoped to a session), on a backend
+ * client (createJazz). Not part of the public API.
+ */
+export function backendHoldsLiveWork(client: JazzClient): boolean {
+  const holds = liveWork.get(client);
+  if (!holds) throw new Error("backendHoldsLiveWork: not a backend client");
+  return holds();
+}
+
 export function backendDbForSession(client: JazzClient, session: Session): Db {
   const scope = sessionScopes.get(client);
   if (!scope) throw new Error("Session scopes require a backend account");

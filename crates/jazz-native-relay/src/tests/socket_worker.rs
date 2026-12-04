@@ -70,6 +70,10 @@ enum Step {
 struct ScriptedConnector {
     steps: Mutex<VecDeque<Step>>,
     bearers: Mutex<Vec<String>>,
+    /// Each attempt's stated `local_first_founding`.
+    foundings: Mutex<Vec<Option<String>>>,
+    /// Each attempt's prelude auth as the wire carries it (JSON).
+    auth_json: Mutex<Vec<String>>,
 }
 
 impl ScriptedConnector {
@@ -77,6 +81,8 @@ impl ScriptedConnector {
         Arc::new(Self {
             steps: Mutex::new(steps.into_iter().collect()),
             bearers: Mutex::new(Vec::new()),
+            foundings: Mutex::new(Vec::new()),
+            auth_json: Mutex::new(Vec::new()),
         })
     }
 
@@ -95,6 +101,14 @@ impl NativeTransportConnector for ScriptedConnector {
             .lock()
             .unwrap()
             .push(request.auth.jwt_token.clone().unwrap_or_default());
+        self.foundings
+            .lock()
+            .unwrap()
+            .push(request.auth.local_first_founding.clone());
+        self.auth_json
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&request.auth).unwrap());
         Box::pin(async move {
             let connected = |terminal| ConnectedNativeTransport {
                 transport: Box::new(IdleWire),
@@ -423,6 +437,9 @@ fn an_expired_bearer_stops_the_worker_and_a_renewed_one_recovers() {
         account_session::AccountSessionOwner {
             runtime_token: DIRECT_FOREGROUND_RUNTIME_TOKEN,
             app_id: "expired-bearer".to_owned(),
+            founding: None,
+            environment: "test".to_owned(),
+            device_account_secret: None,
         },
     );
     host.promote_account_scope_snapshot(admitted, &bearer(2), BTreeMap::new())
@@ -433,6 +450,165 @@ fn an_expired_bearer_stops_the_worker_and_a_renewed_one_recovers() {
     assert_eq!(connector.bearers().last(), Some(&bearer(2)));
     assert_eq!(status(&mut host, alice), (true, None));
     assert_eq!(host.tick_foreground(alice), Ok(()));
+}
+
+/// A device account founded under the app id its backend named states it
+/// beside its token on every attempt, a renewed one too, for the backend to
+/// vouch for (`local_first_founding`). One founded under its endpoint states
+/// none.
+#[test]
+fn a_founded_device_account_states_its_founding_on_its_socket() {
+    const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+    let root = tempfile::tempdir().unwrap();
+    let (drop_link, link_dropped) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    release.send(()).unwrap();
+    let connector = ScriptedConnector::new([
+        Step::ConnectThenTerminal(link_dropped),
+        Step::ConnectWhenReleased(released),
+    ]);
+    let mut host = NativeRelayHost {
+        socket_connector: Some(connector.clone()),
+        ..NativeRelayHost::default()
+    };
+    let pending = host
+        .begin_private_session(PrivateSessionSetupJson {
+            server_url: "https://upstream.example".to_owned(),
+            app_id: "founded-socket".to_owned(),
+            jwt: bearer(1),
+            storage_root: root.path().display().to_string(),
+        })
+        .unwrap();
+    host.pending_private_sessions
+        .get_mut(&pending)
+        .unwrap()
+        .socket
+        .as_mut()
+        .unwrap()
+        .founding = Some(APP.to_owned());
+    let admitted = host
+        .attach_canonical_schema(
+            pending,
+            &serde_json::to_string(schema().public_schema()).unwrap(),
+        )
+        .unwrap();
+    let alice = host
+        .open_foreground(admitted, DIRECT_FOREGROUND_RUNTIME_TOKEN)
+        .unwrap();
+    let scope = host.foregrounds[&alice].scope.clone();
+    wait_for(&host, "first connection", |host| connected(host, &scope));
+    drop_link.send(()).unwrap();
+    wait_for(&host, "the reconnect", |_| {
+        connector.foundings.lock().unwrap().len() >= 2
+    });
+    assert_eq!(
+        *connector.foundings.lock().unwrap(),
+        [Some(APP.to_owned()), Some(APP.to_owned())]
+    );
+
+    // An endpoint-founded account states none.
+    let other_root = tempfile::tempdir().unwrap();
+    let plain = ScriptedConnector::new([]);
+    let (_host, _, _) = scripted_foreground(other_root.path(), "endpoint-socket", plain.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while plain.foundings.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no attempt");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*plain.foundings.lock().unwrap(), [None]);
+    // On the wire: stated when founded, and left out entirely when not, so
+    // an endpoint-founded prelude is byte for byte what it was.
+    assert!(
+        connector
+            .auth_json
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|json| json.contains(&format!("\"local_first_founding\":\"{APP}\"")))
+    );
+    assert!(
+        plain
+            .auth_json
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|json| !json.contains("local_first_founding"))
+    );
+}
+
+static REFUSAL_WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn count_refusal_wake(
+    _context: *mut std::ffi::c_void,
+    _foreground: u64,
+    kind: u8,
+    _delay: u64,
+) {
+    if kind == crate::FOREGROUND_WAKE_IMMEDIATE {
+        REFUSAL_WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A refused credential wakes the scope's foregrounds, so their next tick
+/// reports it even while the app runs no work of its own: an encrypting app
+/// waiting in `db.encryption.ready()` ends that wait at once rather than
+/// after its timeout. Without a wake nothing ticks an idle foreground.
+#[test]
+fn a_refused_credential_wakes_an_idle_foreground() {
+    let root = tempfile::tempdir().unwrap();
+    let (drop_link, link_dropped) = tokio::sync::oneshot::channel();
+    let connector =
+        ScriptedConnector::new([Step::ConnectThenTerminal(link_dropped), Step::RejectAuth]);
+    let (mut host, _, alice) = scripted_foreground(root.path(), "refusal-wake", connector.clone());
+    let scope = host.foregrounds[&alice].scope.clone();
+    wait_for(&host, "first connection", |host| connected(host, &scope));
+    host.set_foreground_wake_callback(alice, Some(count_refusal_wake), 0)
+        .unwrap();
+    REFUSAL_WAKES.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    drop_link.send(()).unwrap();
+    wait_for(&host, "the refusal", |host| {
+        host.private_scope_auth_rejection(&scope).is_some()
+    });
+    wait_for(&host, "the foreground is woken", |_| {
+        REFUSAL_WAKES.load(std::sync::atomic::Ordering::SeqCst) > 0
+    });
+    let (rejection, _) = tick_events(&mut host, alice);
+    assert!(rejection.is_some(), "the woken tick reports the refusal");
+}
+
+/// A refusal recorded before the app registered its wake scheduler (the
+/// upstream refused while the app was still opening) wakes the foreground as
+/// it registers: nothing else would tick an idle one.
+#[test]
+fn a_refusal_before_the_scheduler_registers_wakes_it_as_it_registers() {
+    let root = tempfile::tempdir().unwrap();
+    let connector = ScriptedConnector::new([Step::RejectAuth]);
+    let (mut host, _, alice) =
+        scripted_foreground(root.path(), "early-refusal-wake", connector.clone());
+    let scope = host.foregrounds[&alice].scope.clone();
+    wait_for(&host, "the refusal", |host| {
+        host.private_scope_auth_rejection(&scope).is_some()
+    });
+    EARLY_WAKES.store(0, std::sync::atomic::Ordering::SeqCst);
+    host.set_foreground_wake_callback(alice, Some(count_early_wake), 0)
+        .unwrap();
+    assert!(EARLY_WAKES.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let (rejection, _) = tick_events(&mut host, alice);
+    assert!(rejection.is_some(), "the woken tick reports the refusal");
+}
+
+static EARLY_WAKES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn count_early_wake(
+    _context: *mut std::ffi::c_void,
+    _foreground: u64,
+    kind: u8,
+    _delay: u64,
+) {
+    if kind == crate::FOREGROUND_WAKE_IMMEDIATE {
+        EARLY_WAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// alice's drained tick events as the host reports them after a tick:
@@ -507,6 +683,9 @@ fn a_renewed_bearer_refused_for_the_same_reason_is_a_new_refusal() {
         account_session::AccountSessionOwner {
             runtime_token: DIRECT_FOREGROUND_RUNTIME_TOKEN,
             app_id: "refused-twice".to_owned(),
+            founding: None,
+            environment: "test".to_owned(),
+            device_account_secret: None,
         },
     );
     host.promote_account_scope_snapshot(admitted, &bearer(2), BTreeMap::new())

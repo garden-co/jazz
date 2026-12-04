@@ -24,9 +24,11 @@ native = [
   "dep:jsonwebtoken",
   "dep:reqwest",
   "dep:rusqlite",
+  "dep:rustls",
   "dep:tower-http",
   "dep:tokio-tungstenite",
   "dep:tungstenite",
+  "dep:webpki-roots",
   "tokio/macros",
   "tokio/net",
   "tokio/rt",
@@ -37,6 +39,9 @@ native = [
 otel = ["native", "dep:jazz-otel", "dep:opentelemetry"]
 embedded-server = ["native", "jazz/runtime", "dep:tower"]
 test = ["embedded-server", "jazz/testing"]
+# Encrypted text merges, until they ship (see jazz-core's `e2ee-text-merge`):
+# the deploy accepts a text strategy on an encrypted string column.
+e2ee-text-merge = ["jazz/e2ee-text-merge"]
 
 [dependencies]
 async-trait = "0.1"
@@ -69,11 +74,22 @@ opentelemetry = { version = "0.31", optional = true }
 postcard = { version = "1.1.3", features = ["alloc"] }
 rusqlite = { optional = true, version = "0.40", features = ["bundled"] }
 thiserror = "2"
-reqwest = { optional = true, version = "0.12", default-features = false, features = [
+reqwest = { optional = true, version = "0.13", default-features = false, features = [
+  "form",
   "json",
+  # The forwarder's Vercel API calls (forward.rs).
+  "query",
   "stream",
-  "rustls-tls",
+  "rustls-no-provider",
 ] }
+# The TLS configuration the server hands reqwest: ring and webpki's roots.
+# See src/http.rs.
+rustls = { optional = true, version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+webpki-roots = { optional = true, version = "1" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10"
@@ -85,6 +101,9 @@ tower-http = { optional = true, version = "0.6.8", default-features = false, fea
 ] }
 tokio-tungstenite = { optional = true, version = "0.29", default-features = false, features = [
   "handshake",
+  # The forwarder (forward.rs) connects to the live core over TLS.
+  "connect",
+  "rustls-tls-webpki-roots",
 ] }
 tracing = "0.1"
 tungstenite = { optional = true, version = "0.29", default-features = false, features = [
@@ -103,6 +122,7 @@ uuid = { version = "1.18.1", features = ["js"] }
 [dev-dependencies]
 flate2 = "1"
 jazz = { workspace = true, default-features = false, features = ["testing"] }
+jazz-codegen.workspace = true
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["io-util", "test-util"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = [
@@ -117,5 +137,13 @@ name = "trusted_workload"
 required-features = ["test"]
 
 [[test]]
+name = "forward"
+required-features = ["native"]
+
+[[test]]
 name = "admin_secret_credential"
+required-features = ["test"]
+
+[[test]]
+name = "encrypted_testing_server"
 required-features = ["test"]

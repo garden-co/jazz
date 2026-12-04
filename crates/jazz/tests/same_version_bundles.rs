@@ -87,7 +87,7 @@ fn core_at(schema: &PublicSchema, path: &Path) -> Db {
         FileOptions::default(),
     ))
     .unwrap();
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 
@@ -398,5 +398,85 @@ fn a_bundle_of_a_version_never_admitted_is_refused() {
     assert!(
         refused.contains("is not published on this store"),
         "{refused}"
+    );
+}
+
+/// How many `users` rows `reader` may read through `view`.
+fn readable_users(view: &Db, reader: AuthorSubject) -> usize {
+    let prepared = view.prepare_query(&Query::from("users")).unwrap();
+    block_on(view.all_for_identity(
+        &prepared,
+        ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+        reader,
+    ))
+    .unwrap()
+    .len()
+}
+
+/// A thin session resolves its pinned view on every request: the view a
+/// bundle governs is built once and shared while the store's catalogue
+/// stays as it was, and built again once a deploy changes it. Each
+/// pinned handle still reads by its own bundle's policies.
+///
+/// White-box on purpose: reusing the view changes no result, only the
+/// cost of a request (a whole schema cloned per query), so the test
+/// counts builds through `governed_view_builds_for_test` and checks the
+/// results through the public read path beside it.
+///
+/// ```text
+/// deploy A: users(name), read allowed ──► alice pinned to A: request, request, request
+///                                            (one view built, then reused)
+/// deploy B: users(name) + index, read denied ──► catalogue changed
+/// alice pinned to A ──► view built again, still reads   bob pinned to B ──► reads nothing
+/// ```
+#[test]
+fn a_pinned_view_is_built_once_until_the_catalogue_changes() {
+    let plain = users(false, None);
+    let version = compile_schema(&plain).version_id();
+    let dir = tempfile::tempdir().unwrap();
+    let server = core_at(&plain, &dir.path().join("core.sqlite"));
+    let (a, _) = deploy(&server, &plain);
+    let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let pinned = |bundle: BundleId| {
+        block_on(server.pinned_view(version, Some(&bundle)))
+            .unwrap()
+            .expect("the bundle resolves")
+    };
+
+    let first = pinned(a);
+    insert_name(&first, 1, "ada");
+    let built = server.governed_view_builds_for_test();
+    for n in 2..5u8 {
+        let view = pinned(a);
+        insert_name(&view, n, &format!("u{n}"));
+        assert_eq!(readable_users(&view, alice), usize::from(n));
+    }
+    assert_eq!(
+        server.governed_view_builds_for_test(),
+        built,
+        "requests on an unchanged catalogue reuse the pinned view"
+    );
+
+    let mut denied = users(true, None);
+    for table in denied.values_mut() {
+        table.policies = read_and_allow_all_writes(PolicyExpr::False);
+    }
+    let (b, admitted) = deploy(&server, &denied);
+    assert_eq!(admitted, 1, "the index-only target is admitted");
+    let built = server.governed_view_builds_for_test();
+    let after = pinned(a);
+    assert!(
+        server.governed_view_builds_for_test() > built,
+        "a deploy that admits a schema builds the pinned view again"
+    );
+    assert_eq!(
+        readable_users(&after, alice),
+        4,
+        "A still governs by A's policies"
+    );
+    assert_eq!(
+        readable_users(&pinned(b), alice),
+        0,
+        "B governs by B's policies"
     );
 }

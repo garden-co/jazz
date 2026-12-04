@@ -1,6 +1,6 @@
 import { createOpenTransactionId, type TxId } from "../runtime/client.js";
 import type { WasmDb } from "jazz-wasm";
-import { loadWasmModule, type WasmModule } from "../runtime/wasm-loader.js";
+import { loadWasmModule, type WasmModule, type WasmVariant } from "../runtime/wasm-loader.js";
 import { IndexedDbPageStore } from "../runtime/indexeddb-page-store.js";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
@@ -141,6 +141,8 @@ type RuntimeContext = {
    * (a successful auth update, or the upstream connecting again).
    */
   authFailure: string | null;
+  /** The server's own words on `authFailure`, where it gave them. */
+  authFailureMessage: string | null;
   /**
    * The link fate last sent to this context's tabs, and the runtime error
    * its `failure` was serialized from. Each tab gets it when it attaches.
@@ -243,6 +245,8 @@ const physicalDatabaseOwnerAdmissions = new Map<string, Promise<PhysicalDatabase
 const inspectorControlPorts = new Set<MessagePort>();
 let wasmModulePromise: Promise<WasmModule> | null = null;
 let wasmModuleSource: string | null = null;
+/** The build this realm loaded: one for its whole life, as its name says. */
+let wasmModuleVariant: WasmVariant | null = null;
 let contextInitializationTail: Promise<void> = Promise.resolve();
 let nextResetId = 1;
 // A port has joined this worker but has not yet completed its first durable
@@ -1212,6 +1216,7 @@ function createContext(
     transportStateWaiters: new Set(),
     authFailureEpoch: 0,
     authFailure: null,
+    authFailureMessage: null,
     linkFate: null,
     storageFailure: null,
     initialize: Promise.resolve(),
@@ -1266,17 +1271,44 @@ async function initialize(context: RuntimeContext): Promise<void> {
         "WASM runtime does not support self-signed client opens; rebuild the matching Jazz WASM artifact",
       );
     }
-    unownedDb = proof
-      ? await wasmModule.WasmDb.openBrowserWithSelfSignedProof(
+    const keyless = options.keyless;
+    if (keyless && typeof wasmModule.WasmDb.openBrowserKeyless !== "function") {
+      throw new Error(
+        "WASM runtime does not support encrypted apps; rebuild the matching Jazz WASM artifact",
+      );
+    }
+    // The keyless open seals under one app id, the one the proof's account
+    // was founded under: a proof for another app's account must not open
+    // this one (nor this app's rows be sealed under the proof's).
+    const domain = keyless?.domain ?? options.appId;
+    if (keyless && proof && (proof.founding ?? proof.appId) !== domain) {
+      throw new Error(
+        `The encrypted app's id (${domain}) is not the one its client proof names (${proof.founding ?? proof.appId})`,
+      );
+    }
+    unownedDb = keyless
+      ? await wasmModule.WasmDb.openBrowserKeyless(
           context.pageStore,
           schema,
           config,
-          proof.token,
-          proof.appId,
-          proof.claimedAuthor,
           options.dbName,
+          keyless.bindings,
+          domain,
+          keyless.environment,
+          proof ?? null,
         )
-      : await wasmModule.WasmDb.openBrowser(context.pageStore, schema, config, options.dbName);
+      : proof
+        ? await wasmModule.WasmDb.openBrowserWithSelfSignedProof(
+            context.pageStore,
+            schema,
+            config,
+            proof.token,
+            proof.appId,
+            proof.claimedAuthor,
+            options.dbName,
+            ...(proof.founding === undefined ? [] : [proof.founding]),
+          )
+        : await wasmModule.WasmDb.openBrowser(context.pageStore, schema, config, options.dbName);
     const runtime = NativeRuntimeAdapter.fromDb(
       unownedDb as never,
       options.schema,
@@ -1302,9 +1334,10 @@ async function initialize(context: RuntimeContext): Promise<void> {
     context.linkFate = null;
     context.authFailure = null;
     unownedDb = null;
-    context.runtime.onAuthFailure((reason) => {
+    context.runtime.onAuthFailure((reason, message) => {
       context.authFailureEpoch += 1;
       context.authFailure = reason;
+      context.authFailureMessage = message ?? null;
       publishLinkFate(context);
     });
     context.runtime.onStorageFailure((message) => {
@@ -1374,24 +1407,40 @@ function prefetchWorkerWasmModule(
 async function loadWorkerWasmModule(
   runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
 ): Promise<WasmModule> {
+  const variant = workerWasmVariant(runtimeSources);
+  if (wasmModulePromise && wasmModuleVariant !== variant) {
+    throw new Error(
+      `this SharedWorker runs the ${wasmModuleVariant} WASM build, not the ${variant} one; start a worker scoped to the ${variant} build`,
+    );
+  }
   const source = workerWasmSource(runtimeSources);
   if (wasmModulePromise && (!source || wasmModuleSource !== source)) {
     throw new Error(
       "incompatible WASM asset source for this SharedWorker; start a worker scoped to the new asset URL",
     );
   }
+  // The sources name the build (`wasmVariant`).
   const load = wasmModulePromise ?? loadWasmModule(runtimeSources);
   wasmModulePromise = load;
   wasmModuleSource = source;
+  wasmModuleVariant = variant;
   try {
     return await load;
   } catch (error) {
     if (wasmModulePromise === load) {
       wasmModulePromise = null;
       wasmModuleSource = null;
+      wasmModuleVariant = null;
     }
     throw error;
   }
+}
+
+/** The build a page asked this worker for: plain (no end-to-end encryption) or full. */
+function workerWasmVariant(
+  runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
+): WasmVariant {
+  return runtimeSources?.wasmVariant === "plain" ? "plain" : "full";
 }
 
 function workerWasmSource(
@@ -2270,6 +2319,10 @@ function publishLinkFate(
             retrying: failure.retrying,
           },
     authFailure: context.authFailure,
+    // Only with a refusal the server gave its words for.
+    ...(context.authFailure !== null && context.authFailureMessage !== null
+      ? { authFailureMessage: context.authFailureMessage }
+      : {}),
   };
   if (previous && sameLinkFate(previous.fate, fate)) return { fate: previous.fate, sent: false };
   context.linkFate = { fate, error };

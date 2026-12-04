@@ -8,6 +8,7 @@ import {
 } from "../session/follow-user.js";
 import { nativeBackendWatchEvents } from "../session/native-backend-watch.js";
 import { clientRegistryUrl } from "../accounts/account-manager-core.js";
+import { declaresEncryption } from "../encryption/plain-schema.js";
 import { createAccountManager, type AccountManagerConfig } from "./create-account-manager.js";
 import {
   openJazzClient,
@@ -86,6 +87,7 @@ const NATIVE_SESSION_OPTIONS = {
   store: true,
   bearer: true,
   nativeRelay: true,
+  encryption: true,
 } as const satisfies Record<Exclude<keyof JazzClientConfig, "appId" | "backendSecret">, true>;
 
 /**
@@ -129,7 +131,11 @@ export async function openNativeSessionCore(
   }
   // The hook is the session's; a Db keeps only cloneable configuration.
   const { onSignedOut, ...clientConfig } = config;
-  const accounts = await createAccountManager(config);
+  const accounts = await createAccountManager(config, {
+    // An app that encrypts founds its first device account under the app id
+    // its backend names (its encryption domain), so it waits to be online once.
+    encrypts: !!config.encryption && declaresEncryption(config.encryption.app),
+  });
   if (serverUrl === null) {
     return createJazzSessionOwner({
       accounts,

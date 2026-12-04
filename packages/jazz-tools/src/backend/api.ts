@@ -14,6 +14,7 @@ export {
 } from "./create-jazz-context.js";
 export { isRequestAuthenticationError, RequestAuthenticationError } from "./request-auth.js";
 export { isNoJazzAccountError, NoJazzAccountError } from "./no-account-error.js";
+export { CoreRedirectError } from "./core-transport.js";
 export type { WasmSchema } from "../drivers/types.js";
 export type { PublicSession } from "../runtime/context.js";
 export { Db, type QueryBuilder, type QueryOptions, type TableProxy } from "../runtime/db.js";
@@ -28,32 +29,45 @@ export { trustWorkload, type BackendClientTrust } from "./backend-clients.js";
 export { fromJWT, type FromJWTOptions } from "./from-jwt.js";
 export {
   createJazz,
-  durableObjects,
-  files,
-  memory,
-  remote,
-  s3,
-  sqlite,
-  vercel,
-  vercelBlob,
-  type BlobStore,
-  type S3BlobStore,
-  type VercelBlobStore,
   type CreateJazzOptions,
   type Jazz,
-  type JazzStore,
-  type BackendCredential,
   type JazzUser,
   type DeviceAccountsAnswer,
   type DeviceAccountsOption,
   acceptDeviceAccounts,
-  perBranch,
-  type VercelNamespace,
-  type VercelNamespaceContext,
-  type VercelStoreOptions,
   type WsLikeSocket,
   type InspectEvent,
   type InspectGrant,
   type InspectHook,
   type InspectorOptions,
 } from "./create-jazz.js";
+export { rivet } from "./rivet-provider.js";
+export { durableObjects } from "./durable-objects-provider.js";
+export { memory, sqlite } from "./native-provider.js";
+export { remote, type BackendCredential } from "./remote-provider.js";
+export { vercel } from "./vercel-provider.js";
+export {
+  perBranch,
+  type VercelNamespace,
+  type VercelNamespaceContext,
+  type VercelStoreOptions,
+} from "./vercel-store.js";
+export {
+  files,
+  s3,
+  vercelBlob,
+  type BlobStore,
+  type S3BlobStore,
+  type VercelBlobStore,
+} from "./blobs.js";
+export type {
+  JazzProvider,
+  JazzWebSocketUpgrade,
+  JazzCore,
+  JazzCoreTransport,
+  JazzCoreOpenContext,
+  JazzStore,
+  CoreSocket,
+  BackendAccess,
+} from "./core-provider.js";
+export type { CoreTransport } from "./core-transport.js";

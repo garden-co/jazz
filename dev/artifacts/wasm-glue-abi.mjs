@@ -42,10 +42,22 @@ function matchingBrace(source, opening) {
  * opens it with `__proto__: null` followed by its first import.
  */
 function minifiedImportObjects(glueSource) {
+  return minifiedImportObjectsByModule(glueSource).map(({ body }) => body);
+}
+
+/**
+ * The minified import objects with the module each is passed as, when the
+ * glue names it beside the object (`"./jazz_wasm_plain_bg.js":{__proto__:null,...}`).
+ */
+function minifiedImportObjectsByModule(glueSource) {
   const objects = [];
   for (const match of glueSource.matchAll(/\{\s*__proto__\s*:\s*null\s*,\s*(?=__wbg)/g)) {
     const closing = matchingBrace(glueSource, match.index);
-    if (closing !== -1) objects.push(glueSource.slice(match.index + 1, closing));
+    if (closing === -1) continue;
+    const module = /["'](\.\/[A-Za-z0-9_]+_bg\.js)["']\s*:\s*$/.exec(
+      glueSource.slice(Math.max(0, match.index - 80), match.index),
+    )?.[1];
+    objects.push({ module: module ?? null, body: glueSource.slice(match.index + 1, closing) });
   }
   return objects;
 }
@@ -67,7 +79,10 @@ function generatedImportObject(glueSource) {
   return closing === -1 ? null : glueSource.slice(opening + 1, closing);
 }
 
-function hasCallableImport(importObject, name) {
+function callableImportNames(importObject) {
+  const names = new Set();
+  const callableProperty =
+    /([A-Za-z_$][\w$]*)\s*:\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/y;
   // wasm-bindgen emits object properties, not assignments. Scan only
   // top-level properties of its `import0` literal: a name in a comment, a
   // nested dead object, or a longer property name must not satisfy the ABI.
@@ -87,12 +102,12 @@ function hasCallableImport(importObject, name) {
     }
     if (character === "/" && next === "/") {
       index = importObject.indexOf("\n", index + 2);
-      if (index === -1) return false;
+      if (index === -1) break;
       continue;
     }
     if (character === "/" && next === "*") {
       index = importObject.indexOf("*/", index + 2);
-      if (index === -1) return false;
+      if (index === -1) break;
       index++;
       continue;
     }
@@ -104,30 +119,27 @@ function hasCallableImport(importObject, name) {
       depth--;
       continue;
     }
-    if (depth !== 0 || !importObject.startsWith(name, index)) continue;
-    const before = importObject[index - 1];
-    const after = importObject[index + name.length];
-    if ((before && /[A-Za-z0-9_$]/.test(before)) || (after && /[A-Za-z0-9_$]/.test(after)))
-      continue;
-    let cursor = index + name.length;
-    while (/\s/.test(importObject[cursor])) cursor++;
-    if (importObject[cursor] !== ":") continue;
-    cursor++;
-    while (/\s/.test(importObject[cursor])) cursor++;
-    if (
-      /^(?:async\s+)?(?:function\b|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/.test(
-        importObject.slice(cursor),
-      )
-    )
-      return true;
+    if (depth === 0 && (index === 0 || !/[\w$]/.test(importObject[index - 1]))) {
+      callableProperty.lastIndex = index;
+      const match = callableProperty.exec(importObject);
+      if (match) names.add(match[1]);
+    }
   }
-  return false;
+  return names;
 }
 
-export function verifyWasmGlueAbi(wasmBytes, glueSource) {
+// The imports of a binary given as bytes or as an already compiled module, so
+// a caller that compiled it once does not compile it again for each check.
+function wasmImports(wasm) {
+  return WebAssembly.Module.imports(
+    wasm instanceof WebAssembly.Module ? wasm : new WebAssembly.Module(wasm),
+  );
+}
+
+export function verifyWasmGlueAbi(wasm, glueSource) {
   let imports;
   try {
-    imports = WebAssembly.Module.imports(new WebAssembly.Module(wasmBytes));
+    imports = wasmImports(wasm);
   } catch (error) {
     return `invalid WASM binary: ${error.message}`;
   }
@@ -135,19 +147,67 @@ export function verifyWasmGlueAbi(wasmBytes, glueSource) {
   const importObject = generatedImportObject(glueSource);
   if (!importObject) return "WASM glue does not expose wasm-bindgen's generated import object";
 
-  const missing = imports
-    .filter(
-      (entry) =>
-        entry.kind === "function" &&
-        (entry.module === "wbg" || entry.module === "./jazz_wasm_bg.js") &&
-        !hasCallableImport(importObject, entry.name),
-    )
-    .map((entry) => `${entry.module}.${entry.name}`);
+  const missing = missingImports(imports, importObject);
   return missing.length ? `WASM glue is missing required imports: ${missing.join(", ")}` : null;
 }
 
-export function assertWasmGlueAbi(wasmBytes, glueSource) {
-  const problem = verifyWasmGlueAbi(wasmBytes, glueSource);
+// wasm-bindgen's JS imports: `wbg`, or the glue's own module, `./jazz_wasm_bg.js`
+// or the plain build's `./jazz_wasm_plain_bg.js`.
+const isGlueImport = (entry) =>
+  entry.kind === "function" &&
+  (entry.module === "wbg" || /^\.\/jazz_wasm(?:_plain)?_bg\.js$/.test(entry.module));
+
+function missingImports(imports, importObject) {
+  const callable = callableImportNames(importObject);
+  return imports
+    .filter((entry) => isGlueImport(entry) && !callable.has(entry.name))
+    .map((entry) => `${entry.module}.${entry.name}`);
+}
+
+/**
+ * Check a minified bundle that carries several glues (the broker worker holds
+ * the full and the plain build's): each binary must be served by exactly one
+ * of its import objects, and no two binaries by the same one. An object serves
+ * a binary when it has every import the binary takes from its glue, under the
+ * module the binary imports them from. `builds` is `[{ label, bytes }]`, where
+ * `bytes` may also be the binary's compiled `WebAssembly.Module`.
+ */
+export function verifyWasmGluePairs(builds, bundleSource) {
+  const objects = minifiedImportObjectsByModule(bundleSource);
+  if (objects.length !== builds.length)
+    return `the bundle has ${objects.length} wasm-bindgen import objects for ${builds.length} binaries`;
+  const used = new Set();
+  for (const { label, bytes } of builds) {
+    let imports;
+    try {
+      imports = wasmImports(bytes);
+    } catch (error) {
+      return `invalid ${label} WASM binary: ${error.message}`;
+    }
+    const module = imports.find((entry) => isGlueImport(entry) && entry.module !== "wbg")?.module;
+    const matching = objects
+      .map(({ module: objectModule, body }, index) =>
+        (objectModule && objectModule !== module) || missingImports(imports, body).length
+          ? -1
+          : index,
+      )
+      .filter((index) => index !== -1);
+    if (matching.length !== 1)
+      return `the ${label} binary is served by ${matching.length} of the bundle's import objects, expected exactly one`;
+    if (used.has(matching[0]))
+      return `the ${label} binary shares its import object with another binary`;
+    used.add(matching[0]);
+  }
+  return null;
+}
+
+export function assertWasmGluePairs(builds, bundleSource) {
+  const problem = verifyWasmGluePairs(builds, bundleSource);
+  if (problem) throw new Error(problem);
+}
+
+export function assertWasmGlueAbi(wasm, glueSource) {
+  const problem = verifyWasmGlueAbi(wasm, glueSource);
   if (problem) throw new Error(problem);
 }
 
@@ -157,13 +217,13 @@ export function assertWasmGlueAbi(wasmBytes, glueSource) {
  * binary. This is intentionally a build-time check: the source was just
  * emitted by esbuild and no application code has run yet.
  */
-export async function assertWasmGlueInstantiates(wasmBytes, glueSource) {
-  assertWasmGlueAbi(wasmBytes, glueSource);
+export async function assertWasmGlueInstantiates(wasm, glueSource) {
+  assertWasmGlueAbi(wasm, glueSource);
   try {
     const source = `${glueSource}\nexport { __wbg_get_imports as __jazz_wasm_imports };`;
     const url = `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
     const worker = await import(url);
-    await WebAssembly.instantiate(wasmBytes, worker.__jazz_wasm_imports());
+    await WebAssembly.instantiate(wasm, worker.__jazz_wasm_imports());
   } catch (error) {
     throw new Error(`WASM glue could not instantiate its binary: ${error.message}`);
   }

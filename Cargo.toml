@@ -8,7 +8,10 @@ members = [
   "crates/jazz/layers/protocol",
   "crates/jazz/layers/types",
   "crates/jazz-compression",
+  "crates/jazz-e2ee",
+  "crates/jazz-e2ee-client",
   "crates/jazz-text",
+  "crates/jazz-text/conformance",
   "crates/wasm-tracing",
   "crates/jazz-wasm",
   "crates/jazz-native-transport",
@@ -19,6 +22,7 @@ members = [
   "crates/jazz-cli",
   "crates/jazz-codegen",
   "crates/jazz-server",
+  "crates/jazz-rivet",
   "crates/jazz-testkit",
   "crates/jazz-otel",
   "crates/jazz-sim",
@@ -30,6 +34,8 @@ members = [
   "examples/docs/todo-server-rs",
   # The docs' backend-client snippets.
   "examples/docs/backend-client-rs",
+  # The encryption docs' Rust snippets.
+  "examples/docs/e2ee-rs",
   # Probes the backend-client contract against a TS main backend.
   "examples/rust-backend-clients/probe",
   "examples/stage-plan/benchmarks",
@@ -65,25 +71,27 @@ sqlite-wasm-rs = { path = "vendor/sqlite-wasm-rs" }
 # dev/scripts/sync-crate-versions.mjs, and CI checks it
 # (dev/scripts/check-lockstep-versions.mjs).
 [workspace.package]
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.7"
 license = "MIT"
 repository = "https://github.com/garden-co/jazz"
 homepage = "https://jazz.tools"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [workspace.dependencies]
-jazz = { package = "jazz-core", version = "=2.0.0-beta.1", path = "crates/jazz", default-features = false }
-jazz-db = { version = "=2.0.0-beta.1", path = "crates/jazz/layers/db", default-features = false }
-jazz-model = { version = "=2.0.0-beta.1", path = "crates/jazz/layers/model", default-features = false }
-jazz-protocol = { version = "=2.0.0-beta.1", path = "crates/jazz/layers/protocol", default-features = false }
-jazz-types = { version = "=2.0.0-beta.1", path = "crates/jazz/layers/types", default-features = false }
-jazz-compression = { version = "=2.0.0-beta.1", path = "crates/jazz-compression", default-features = false }
-jazz-text = { version = "=2.0.0-beta.1", path = "crates/jazz-text" }
-jazz-codegen = { version = "=2.0.0-beta.1", path = "crates/jazz-codegen" }
-jazz-otel = { version = "=2.0.0-beta.1", path = "crates/jazz-otel" }
-jazz-native-transport = { version = "=2.0.0-beta.1", path = "crates/jazz-native-transport" }
-jazz-server = { version = "=2.0.0-beta.1", path = "crates/jazz-server" }
-jazz-app-support = { version = "=2.0.0-beta.1", path = "crates/jazz-app" }
+jazz = { package = "jazz-core", version = "=2.0.0-beta.7", path = "crates/jazz", default-features = false }
+jazz-db = { version = "=2.0.0-beta.7", path = "crates/jazz/layers/db", default-features = false }
+jazz-model = { version = "=2.0.0-beta.7", path = "crates/jazz/layers/model", default-features = false }
+jazz-protocol = { version = "=2.0.0-beta.7", path = "crates/jazz/layers/protocol", default-features = false }
+jazz-types = { version = "=2.0.0-beta.7", path = "crates/jazz/layers/types", default-features = false }
+jazz-compression = { version = "=2.0.0-beta.7", path = "crates/jazz-compression", default-features = false }
+jazz-text = { version = "=2.0.0-beta.7", path = "crates/jazz-text" }
+jazz-e2ee = { version = "=2.0.0-beta.7", path = "crates/jazz-e2ee" }
+jazz-e2ee-client = { version = "=2.0.0-beta.7", path = "crates/jazz-e2ee-client" }
+jazz-codegen = { version = "=2.0.0-beta.7", path = "crates/jazz-codegen" }
+jazz-otel = { version = "=2.0.0-beta.7", path = "crates/jazz-otel" }
+jazz-native-transport = { version = "=2.0.0-beta.7", path = "crates/jazz-native-transport" }
+jazz-server = { version = "=2.0.0-beta.7", path = "crates/jazz-server" }
+jazz-app-support = { version = "=2.0.0-beta.7", path = "crates/jazz-app" }
 rustc-hash = "2.1.1"
 divan = { package = "codspeed-divan-compat", version = "5.0.1" }
 
@@ -94,6 +102,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The browser SQLite is C built by sqlite-wasm-rs. At -O0 its VDBE loop
+# (sqlite3VdbeExec) needs over 50,000 wasm locals, more than wasm-bindgen's
+# parser and V8 accept, so a dev-profile wasm test build cannot load. cc-rs
+# follows this opt-level.
+[profile.dev.package.sqlite-wasm-rs]
+opt-level = 1
 
 # Opt into full debugger metadata with `--profile debugging`.
 [profile.debugging]

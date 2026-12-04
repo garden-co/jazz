@@ -40,14 +40,14 @@ Jazz runs inside your backend: no separate database server and no deploy step. T
 
 ```ts title="server.ts"
 import { Hono } from "hono";
-import { createJazz, sqlite } from "jazz-tools/backend";
+import { createJazz, files, sqlite } from "jazz-tools/backend";
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
 
 const jazz = createJazz({
   app,
   permissions,
-  store: sqlite({ path: "./data/jazz" }),
+  store: sqlite({ path: "./data/jazz", blobs: files() }),
   authenticate: async (request) => getSignedInUser(request), // your own auth: { userId, expiresAt } or null
 });
 
@@ -65,7 +65,7 @@ new Hono()
   .all("/jazz/*", (c) => jazz.handle(c.req.raw));
 ```
 
-You can also query and write to the database right from your frontend. It is protected by the same auth as your backend, and the same permission policies apply. Pick a thin client (%bundle.thin% gzipped) or a full local-first client (its Wasm engine adds %bundle.wasm% gzipped).
+You can also query and write to the database right from your frontend. It is protected by the same auth as your backend, and the same permission policies apply. Pick a thin client (%bundle.thin% gzipped) or a full local-first client (its Wasm engine adds %bundle.wasmPlain% gzipped, or %bundle.wasm% for an app with end-to-end encryption).
 
 <Tabs groupId="client-framework" items={["JavaScript", "React", "Vue", "Svelte", "Solid", "Effect", "Swift", "Kotlin"]} persist updateAnchor>
   <Tab value="JavaScript">
