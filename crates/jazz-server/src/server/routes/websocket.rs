@@ -681,10 +681,19 @@ async fn ws_admission(
         });
     }
 
-    let session =
-        crate::middleware::auth::extract_session(&headers, state.app_id, &state.auth_config)
-            .await
-            .map_err(super::accounts::AdmissionError::from)?;
+    // A composite proof is checked against the key its subject published.
+    let published_key = match crate::middleware::auth::bearer_composite_subject(&headers) {
+        Some(subject) => super::accounts::published_local_first_key(state, subject).await?,
+        None => None,
+    };
+    let session = crate::middleware::auth::extract_session_with_key(
+        &headers,
+        state.app_id,
+        &state.auth_config,
+        published_key.as_deref(),
+    )
+    .await
+    .map_err(super::accounts::AdmissionError::from)?;
 
     let Some(mut session) = session else {
         return Err(super::accounts::AdmissionError::refused(
@@ -708,6 +717,9 @@ async fn ws_admission(
             })?;
         let principal = crate::portable::guest::principal_of(&session);
         if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            // Before anything is founded: an Ed25519-only proof the stage
+            // no longer accepts founds nothing.
+            super::accounts::admit_stage(state, &principal, published_key.is_some()).await?;
             super::accounts::admit_local_founder(state, &principal, &headers).await?;
         }
         let assignment = super::accounts::resolve_assignment(state, principal).await?;

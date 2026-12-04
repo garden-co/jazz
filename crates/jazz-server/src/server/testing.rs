@@ -31,6 +31,7 @@ pub struct JazzServerBuilder {
     backend_secret: Option<String>,
     auth_clock: Option<crate::middleware::auth::AuthClock>,
     trusted_workload: Option<crate::middleware::workload::TrustedWorkload>,
+    classical_keys: Option<crate::portable::local_first_keys::ClassicalKeys>,
 }
 
 impl std::fmt::Debug for JazzServerBuilder {
@@ -110,6 +111,16 @@ impl JazzServerBuilder {
         self
     }
 
+    /// What an Ed25519-only local-first sign-in still gets, set once the
+    /// server starts as an app's backend sets it (`local-first-settings`).
+    pub fn with_classical_keys(
+        mut self,
+        stage: crate::portable::local_first_keys::ClassicalKeys,
+    ) -> Self {
+        self.classical_keys = Some(stage);
+        self
+    }
+
     pub async fn start(self) -> Result<JazzServer, String> {
         JazzServer::from_builder(self).await
     }
@@ -158,6 +169,7 @@ impl JazzServer {
             backend_secret,
             auth_clock,
             trusted_workload,
+            classical_keys,
         } = builder;
 
         let data_dir = if persistent_storage {
@@ -210,6 +222,17 @@ impl JazzServer {
         )
         .await?;
         server.auth_clock = auth_clock;
+        if let Some(stage) = classical_keys {
+            let registry = server
+                .state
+                .accounts
+                .as_ref()
+                .ok_or("no account registry")?;
+            registry
+                .set_classical_keys(stage)
+                .await
+                .map_err(|error| format!("set classicalKeys: {error:?}"))?;
+        }
         // As createJazz does on boot: the schema's permissions go out as a
         // bundle, which the clients this server makes pin their sessions to;
         // with the app's encryption declarations, as its deployment sends

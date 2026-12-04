@@ -167,6 +167,15 @@ pub(crate) enum HostJob {
         reply: WriteReply<u64>,
     },
     BackendSigningKey(WriteReply<signing::Key>),
+    PublishLocalFirstKey {
+        verified: jazz::tools::identity::VerifiedLocalFirstKeyPublish,
+        app: uuid::Uuid,
+        reply: WriteReply<Result<crate::portable::local_first_keys::PublishOutcome, RegistryError>>,
+    },
+    SetClassicalKeys(
+        crate::portable::local_first_keys::ClassicalKeys,
+        WriteReply<()>,
+    ),
 }
 
 impl HostJob {
@@ -193,6 +202,24 @@ impl HostJob {
             } => state.write(
                 "jazz_account_session_revocation",
                 async |conn| registry::record_revocation(conn, &principal, before_ms, now_ms).await,
+                reply,
+            ),
+            Self::PublishLocalFirstKey {
+                verified,
+                app,
+                reply,
+            } => state.write(
+                "jazz_local_first_key_publish",
+                async |conn| {
+                    crate::portable::local_first_keys::apply_publish(conn, &verified, app).await
+                },
+                reply,
+            ),
+            Self::SetClassicalKeys(stage, reply) => state.write(
+                "jazz_local_first_settings",
+                async |conn| {
+                    crate::portable::local_first_keys::store_classical_keys(conn, stage).await
+                },
                 reply,
             ),
             Self::BackendSigningKey(reply) => state.write(

@@ -4,6 +4,7 @@ use crate::portable::accounts::{
     self, AccountResponse, FoundDeviceAccountRequest, IdentityRequest, LinkRequest, RegistryError,
     RevokeRequest, RevokeSessionsRequest, RevokeSessionsResponse, RouteFailure, registry_failure,
 };
+use crate::portable::local_first_keys;
 use crate::server::ServerState;
 use axum::{
     Json,
@@ -11,11 +12,39 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use jazz::account_registry::{AccountCommand, AccountId, Assignment, Principal};
+use jazz::tools::identity::{LocalFirstKeyPublish, SignInMechanism};
 use jazz::tools::transport_error::{UnauthenticatedCode, UnauthenticatedResponse};
 use std::sync::Arc;
 use uuid::Uuid;
 
-type Failure = (StatusCode, &'static str);
+/// A refused request: a `text/plain` code, or `{"error": code}` for the
+/// refusals of local-first keys and the stage.
+#[derive(Debug)]
+pub(super) struct Failure {
+    status: StatusCode,
+    body: &'static str,
+    json: bool,
+}
+
+impl From<(StatusCode, &'static str)> for Failure {
+    fn from((status, body): (StatusCode, &'static str)) -> Self {
+        Self {
+            status,
+            body,
+            json: false,
+        }
+    }
+}
+
+impl axum::response::IntoResponse for Failure {
+    fn into_response(self) -> axum::response::Response {
+        if self.json {
+            (self.status, Json(serde_json::json!({ "error": self.body }))).into_response()
+        } else {
+            (self.status, self.body).into_response()
+        }
+    }
+}
 
 /// Validate backend service authority without creating or impersonating an account.
 /// The surrounding app-id gate binds admission to this configured application.
@@ -28,7 +57,8 @@ pub(super) async fn admit_backend(
             .get("x-jazz-backend-secret")
             .and_then(|value| value.to_str().ok()),
         &state.auth_config,
-    )?;
+    )
+    .map_err(Failure::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -48,7 +78,8 @@ pub(super) async fn backend_features(
             .get("x-jazz-backend-secret")
             .and_then(|value| value.to_str().ok()),
         &state.auth_config,
-    )?;
+    )
+    .map_err(Failure::from)?;
     Ok(Json(crate::portable::admission::backend_features()))
 }
 
@@ -68,21 +99,108 @@ fn validate_vouching_backend(headers: &HeaderMap, state: &ServerState) -> Result
             &state.auth_config,
         ),
     }
+    .map_err(Failure::from)
 }
 
 fn owner(state: &ServerState) -> Result<&crate::server::accounts::AccountRegistryOwner, Failure> {
-    state.accounts.as_ref().ok_or((
+    state.accounts.as_ref().ok_or(Failure::from((
         StatusCode::SERVICE_UNAVAILABLE,
         "account operation requires the core authority",
-    ))
+    )))
 }
 
 /// A refusal decided in [`crate::portable::accounts`], as axum answers it.
 fn fail(failure: RouteFailure) -> Failure {
-    (
-        StatusCode::from_u16(failure.status).expect("an account route status"),
-        failure.body,
-    )
+    Failure {
+        status: StatusCode::from_u16(failure.status).expect("an account route status"),
+        body: failure.body,
+        json: failure.json,
+    }
+}
+
+/// The stage ([`crate::portable::local_first_keys::admits`]) for a forwarded proof.
+async fn require_stage(
+    state: &ServerState,
+    principal: &Principal,
+    named: Option<&str>,
+) -> Result<(), Failure> {
+    let mechanism = accounts::proof_mechanism(named).map_err(fail)?;
+    let stage = async || owner(state)?.classical_keys().await.map_err(failure);
+    let published = async || {
+        let key = owner(state)?.local_first_key(principal.subject.clone());
+        Ok::<_, Failure>(key.await.map_err(failure)?.is_some())
+    };
+    if local_first_keys::admits(principal, mechanism, stage, published).await? {
+        Ok(())
+    } else {
+        Err(fail(accounts::POST_QUANTUM_REFUSAL))
+    }
+}
+
+/// `publish-local-first-key`: the core verifies the publish itself.
+pub(super) async fn publish_local_first_key_for_admin(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(publish): Json<LocalFirstKeyPublish>,
+) -> Result<Json<accounts::PublishLocalFirstKeyResponse>, Failure> {
+    validate_vouching_backend(&headers, &state)?;
+    let app = *state.app_id.uuid();
+    let verified = accounts::verify_publish(&publish, app, state.auth_config.clock.now_seconds())
+        .map_err(fail)?;
+    let outcome = owner(&state)?.publish_local_first_key(verified, app).await;
+    accounts::publish_answer(outcome).map(Json).map_err(fail)
+}
+
+/// `local-first-key`: never changes once written, so a backend may cache it.
+pub(super) async fn local_first_key_for_admin(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<accounts::LocalFirstKeyRequest>,
+) -> Result<Json<local_first_keys::PublishedKey>, Failure> {
+    validate_vouching_backend(&headers, &state)?;
+    owner(&state)?
+        .local_first_key(request.subject)
+        .await
+        .map_err(failure)?
+        .map(Json)
+        .ok_or(Failure {
+            status: StatusCode::NOT_FOUND,
+            body: "local_first_key_not_found",
+            json: true,
+        })
+}
+
+/// `local-first-keys`.
+pub(super) async fn local_first_keys_for_admin(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(accounts::LocalFirstKeysRequest {}): Json<accounts::LocalFirstKeysRequest>,
+) -> Result<Json<local_first_keys::KeyCounts>, Failure> {
+    validate_vouching_backend(&headers, &state)?;
+    owner(&state)?
+        .local_first_key_counts()
+        .await
+        .map(Json)
+        .map_err(failure)
+}
+
+/// `local-first-settings`: admin secret only.
+pub(super) async fn local_first_settings_for_admin(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<accounts::LocalFirstSettingsRequest>,
+) -> Result<Json<accounts::LocalFirstSettings>, Failure> {
+    crate::middleware::auth::validate_admin_secret(
+        super::http::admin_secret_header(&headers),
+        &state.auth_config,
+    )?;
+    let owner = owner(&state)?;
+    if let Some(stage) = request.classical_keys {
+        owner.set_classical_keys(stage).await.map_err(failure)?;
+    }
+    Ok(Json(accounts::LocalFirstSettings {
+        classical_keys: owner.classical_keys().await.map_err(failure)?,
+    }))
 }
 
 fn failure(error: RegistryError) -> Failure {
@@ -97,6 +215,12 @@ pub(super) async fn resolve_for_admin(
     Json(request): Json<IdentityRequest>,
 ) -> Result<Json<AccountResponse>, Failure> {
     validate_vouching_backend(&headers, &state)?;
+    require_stage(
+        &state,
+        &request.identity,
+        request.proof_mechanism.as_deref(),
+    )
+    .await?;
     let assignment = owner(&state)?
         .login(request.identity.clone())
         .await
@@ -115,6 +239,12 @@ pub(super) async fn login_or_register_for_admin(
 ) -> Result<Json<AccountResponse>, Failure> {
     validate_vouching_backend(&headers, &state)?;
     accounts::require_external_identity(&request.identity).map_err(fail)?;
+    require_stage(
+        &state,
+        &request.identity,
+        request.proof_mechanism.as_deref(),
+    )
+    .await?;
     let assignment = owner(&state)?
         .login_or_register(request.identity.clone())
         .await
@@ -145,17 +275,18 @@ pub(super) async fn found_device_account_for_admin(
 ) -> Result<Json<AccountResponse>, Failure> {
     validate_vouching_backend(&headers, &state)?;
     accounts::require_device_account_identity(&request.identity).map_err(fail)?;
+    require_stage(
+        &state,
+        &request.identity,
+        request.proof_mechanism.as_deref(),
+    )
+    .await?;
     let registry = owner(&state)?;
     let app =
         accounts::founding_app(request.audience.as_deref(), *state.app_id.uuid()).map_err(fail)?;
     refuse_foreign_founding(&state, app)
         .await
-        .map_err(|reason| {
-            fail(crate::portable::accounts::RouteFailure {
-                status: 400,
-                body: reason,
-            })
-        })?;
+        .map_err(|reason| Failure::from((StatusCode::BAD_REQUEST, reason)))?;
     let result = registry
         .execute(AccountCommand::FoundDeviceAccount {
             principal: request.identity.clone(),
@@ -179,6 +310,7 @@ pub(super) async fn link_for_admin(
         &state.auth_config,
     )?;
     accounts::require_external_identity(&request.to).map_err(fail)?;
+    require_stage(&state, &request.from, request.proof_mechanism.as_deref()).await?;
     let registry = owner(&state)?;
     // `from` names an account that already exists (a user the backend signed
     // in, or a device account founded from its own key proof): linking
@@ -275,6 +407,49 @@ pub(super) async fn backend_signing_key_for_admin(
         ],
         signing::body(&key),
     ))
+}
+
+pub(super) async fn published_local_first_key(
+    state: &ServerState,
+    subject: String,
+) -> Result<Option<Vec<u8>>, AdmissionError> {
+    let Some(registry) = &state.accounts else {
+        return Err(AdmissionError::Unavailable);
+    };
+    Ok(registry
+        .local_first_key(subject)
+        .await
+        .map_err(AdmissionError::from)?
+        .and_then(|key| key.bytes()))
+}
+
+/// The stage, for a local-first guest's own proof.
+pub(super) async fn admit_stage(
+    state: &ServerState,
+    principal: &Principal,
+    composite: bool,
+) -> Result<(), AdmissionError> {
+    let mechanism = if composite {
+        SignInMechanism::Composite
+    } else {
+        SignInMechanism::Ed25519
+    };
+    let stage = async || match &state.accounts {
+        Some(registry) => Ok(registry.classical_keys().await?),
+        None => Err(AdmissionError::Unavailable),
+    };
+    let published = async || {
+        let key = published_local_first_key(state, principal.subject.clone());
+        Ok::<_, AdmissionError>(key.await?.is_some())
+    };
+    if local_first_keys::admits(principal, mechanism, stage, published).await? {
+        Ok(())
+    } else {
+        Err(AdmissionError::refused(
+            crate::portable::guest::POST_QUANTUM_REFUSAL_MESSAGE,
+            jazz::wire::WireErrorReason::PostQuantumRequired,
+        ))
+    }
 }
 
 /// Authentication denial and temporary registry availability are different wire outcomes.
@@ -881,6 +1056,114 @@ mod tests {
             serde_json::json!({ "identity": user("mallory") }),
         );
         assert_eq!(mallory.await.unwrap().status(), StatusCode::NOT_FOUND);
+        core.shutdown().await;
+    }
+
+    /// The native core's key commands, through its registry owner: the stage
+    /// set with the admin secret (not the backend secret), publish (same key
+    /// again: the same account), lookup, count; and a forwarded sign-in with
+    /// no `proofMechanism` is Ed25519, so under "unpublished-only" a published
+    /// identity's is refused with 426.
+    #[tokio::test]
+    async fn local_first_key_commands_and_the_stage_on_a_native_core() {
+        use jazz::tools::identity::{DEVICE_ACCOUNT_ISSUER, derive_user_id};
+        let core = JazzServer::start().await.expect("start test server");
+        let client = crate::http_client();
+        let admin = format!("{}/apps/{}/admin/accounts", core.base_url(), core.app_id());
+        let post = |operation: &str, body: serde_json::Value| {
+            client
+                .post(format!("{admin}/{operation}"))
+                .header("x-jazz-backend-secret", JazzServer::BACKEND_SECRET)
+                .json(&body)
+                .send()
+        };
+        let stage = serde_json::json!({ "classicalKeys": "unpublished-only" });
+        let by_backend = post("local-first-settings", stage.clone()).await.unwrap();
+        assert_eq!(by_backend.status(), StatusCode::UNAUTHORIZED);
+        let by_admin = client
+            .post(format!("{admin}/local-first-settings"))
+            .header("x-jazz-admin-secret", JazzServer::ADMIN_SECRET)
+            .json(&stage)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(by_admin.status(), StatusCode::OK);
+        assert_eq!(by_admin.json::<serde_json::Value>().await.unwrap(), stage);
+        let seed = [11u8; 32];
+        let subject = derive_user_id(&seed).to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let body = serde_json::to_value(
+            jazz::tools::identity::sign_local_first_key_publish(
+                &seed,
+                &core.app_id().to_string(),
+                now,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let first = post("publish-local-first-key", body.clone()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first: serde_json::Value = first.json().await.unwrap();
+        assert_eq!(first["published"], true);
+        let again: serde_json::Value = post("publish-local-first-key", body.clone())
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(again["account"], first["account"]);
+
+        let key: serde_json::Value =
+            post("local-first-key", serde_json::json!({ "subject": subject }))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        assert_eq!(key["publicKey"], body["publicKey"]);
+        let missing = post(
+            "local-first-key",
+            serde_json::json!({ "subject": "nobody" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let counts: serde_json::Value = post("local-first-keys", serde_json::json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            counts,
+            serde_json::json!({
+                "total": 1, "published": 1, "unpublished": 0,
+                "classicalKeys": "unpublished-only",
+            })
+        );
+
+        let identity = serde_json::json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject });
+        let refused = post("resolve", serde_json::json!({ "identity": identity }))
+            .await
+            .unwrap();
+        assert_eq!(refused.status().as_u16(), 426);
+        assert_eq!(
+            refused.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({ "error": "post_quantum_required" })
+        );
+        let composite = post(
+            "resolve",
+            serde_json::json!({
+                "identity": identity,
+                "proofMechanism": "jazz.sign.mldsa65-ed25519/1",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(composite.status(), StatusCode::OK);
         core.shutdown().await;
     }
 }
