@@ -2822,7 +2822,7 @@ mod tests {
                 .collect::<Vec<u8>>()
         };
         let cases = fixture["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 6, "one case per WireErrorReason");
+        assert_eq!(cases.len(), 7, "one case per WireErrorReason");
         // A reason tag from a newer server leaves the error unnamed.
         let mut newer = hex(&cases[0]["reasoned_hex"]);
         *newer.last_mut().unwrap() = 99;
