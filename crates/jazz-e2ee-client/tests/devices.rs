@@ -3722,19 +3722,37 @@ fn a_recovery_delivery_that_does_not_open_does_not_skip_the_registration() {
     });
 }
 
-/// The built-in key sealing, except that opening a recovery delivery is a
+/// A built-in key sealer, except that opening a recovery delivery is a
 /// provider failure while `fails` is set.
-struct RecoveryOpenFails(std::sync::Arc<std::sync::atomic::AtomicBool>);
+struct RecoveryOpenFails(std::sync::Arc<std::sync::atomic::AtomicBool>, Sealer);
+
+/// A built-in key sealer a test hook wraps.
+type Sealer = std::sync::Arc<dyn jazz_e2ee::agility::KeySealer>;
+
+/// The built-in registry with `hook` wrapped around both built-in key
+/// sealers, so the hook sees a recovery delivery whichever mechanism the
+/// root's keys select (X25519, or X-Wing once its post-quantum keys count).
+fn hooked_registry(hook: impl Fn(Sealer) -> Sealer) -> jazz_e2ee::registry::Registry {
+    let mut registry = jazz_e2ee::registry::Registry::builtin();
+    let builtins: [Sealer; 2] = [
+        std::sync::Arc::new(jazz_e2ee::mechanisms::key_seal::Builtin),
+        std::sync::Arc::new(jazz_e2ee::mechanisms::xwing::Builtin),
+    ];
+    for builtin in builtins {
+        registry.replace_key_sealer(hook(builtin)).unwrap();
+    }
+    registry
+}
 
 impl jazz_e2ee::agility::MechanismImpl for RecoveryOpenFails {
     fn mechanism(&self) -> jazz_e2ee::envelope::Mechanism<'static> {
-        jazz_e2ee::mechanisms::key_seal::MECHANISM
+        self.1.mechanism()
     }
 }
 
 impl jazz_e2ee::agility::KeySealer for RecoveryOpenFails {
     fn derive_key_pair(&self, ikm: &[u8]) -> jazz_e2ee::Result<jazz_e2ee::agility::KeyPair> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.derive_key_pair(ikm)
+        self.1.derive_key_pair(ikm)
     }
 
     fn seal(
@@ -3744,7 +3762,7 @@ impl jazz_e2ee::agility::KeySealer for RecoveryOpenFails {
         key: &[u8; 32],
         rng: &mut dyn jazz_e2ee::RandomSource,
     ) -> jazz_e2ee::Result<Vec<u8>> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.seal(recipient, context, key, rng)
+        self.1.seal(recipient, context, key, rng)
     }
 
     fn open(
@@ -3759,7 +3777,7 @@ impl jazz_e2ee::agility::KeySealer for RecoveryOpenFails {
         {
             return Err(jazz_e2ee::Error::CryptoFailure);
         }
-        jazz_e2ee::mechanisms::key_seal::Builtin.open(recipient, context, envelope)
+        self.1.open(recipient, context, envelope)
     }
 }
 
@@ -3780,10 +3798,9 @@ fn a_provider_failure_opening_the_recovery_delivery_fails_the_registration() {
         let server = secure_authority_with(&settings, None);
         let alice = account(0xa1);
         let fails = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut registry = jazz_e2ee::registry::Registry::builtin();
-        registry
-            .replace_key_sealer(std::sync::Arc::new(RecoveryOpenFails(fails.clone())))
-            .unwrap();
+        let registry = hooked_registry(|builtin| {
+            std::sync::Arc::new(RecoveryOpenFails(fails.clone(), builtin))
+        });
         let first = device_with_registry(&server, alice, memory(), 1, &settings, registry);
         first.status(&server, &[]);
         let secret = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([9; 32]);
@@ -3907,10 +3924,7 @@ fn a_recovery_delivery_of_an_unsupported_format_is_written_again() {
         );
 
         let server = secure_authority_with(&settings, Some(&path));
-        let mut registry = jazz_e2ee::registry::Registry::builtin();
-        registry
-            .replace_key_sealer(std::sync::Arc::new(RecoverySealHook))
-            .unwrap();
+        let registry = hooked_registry(|builtin| std::sync::Arc::new(RecoverySealHook(builtin)));
         let again = device_with_registry(&server, alice, store, 1, &settings, registry);
         again.status(&server, &[]);
         let sealed = Rc::new(std::cell::Cell::new(false));
@@ -4781,19 +4795,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The built-in key sealing, except that sealing a recovery delivery first
+/// A built-in key sealer, except that sealing a recovery delivery first
 /// runs the closure in [`ON_RECOVERY_SEAL`], once.
-struct RecoverySealHook;
+struct RecoverySealHook(Sealer);
 
 impl jazz_e2ee::agility::MechanismImpl for RecoverySealHook {
     fn mechanism(&self) -> jazz_e2ee::envelope::Mechanism<'static> {
-        jazz_e2ee::mechanisms::key_seal::MECHANISM
+        self.0.mechanism()
     }
 }
 
 impl jazz_e2ee::agility::KeySealer for RecoverySealHook {
     fn derive_key_pair(&self, ikm: &[u8]) -> jazz_e2ee::Result<jazz_e2ee::agility::KeyPair> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.derive_key_pair(ikm)
+        self.0.derive_key_pair(ikm)
     }
 
     fn seal(
@@ -4809,7 +4823,7 @@ impl jazz_e2ee::agility::KeySealer for RecoverySealHook {
         {
             hook();
         }
-        jazz_e2ee::mechanisms::key_seal::Builtin.seal(recipient, context, key, rng)
+        self.0.seal(recipient, context, key, rng)
     }
 
     fn open(
@@ -4818,7 +4832,7 @@ impl jazz_e2ee::agility::KeySealer for RecoverySealHook {
         context: &[u8],
         envelope: &[u8],
     ) -> jazz_e2ee::Result<jazz_e2ee::Zeroizing<[u8; 32]>> {
-        jazz_e2ee::mechanisms::key_seal::Builtin.open(recipient, context, envelope)
+        self.0.open(recipient, context, envelope)
     }
 }
 
@@ -4843,10 +4857,7 @@ fn a_reset_between_registration_attempts_fails_the_registration() {
         let server = Rc::new(secure_authority_with(&settings, None));
         let alice = account(0xa2);
         let phrase = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([0x33; 32]);
-        let mut registry = jazz_e2ee::registry::Registry::builtin();
-        registry
-            .replace_key_sealer(std::sync::Arc::new(RecoverySealHook))
-            .unwrap();
+        let registry = hooked_registry(|builtin| std::sync::Arc::new(RecoverySealHook(builtin)));
         let laptop = device_with_registry(&server, alice, memory(), 1, &settings, registry);
         assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
         let phone = Rc::new(device(&server, alice, memory(), 2, &settings));
