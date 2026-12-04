@@ -32,10 +32,6 @@
 //!   has yet to write.
 //! - **After a panic, drop the core** and open a new one on the same store:
 //!   its state can't be trusted (the store rolls back what was in flight).
-//! - A thin client's open transaction (until the core refuses them, as a
-//!   core whose app's backend runs transactions does) holds state in the
-//!   core between calls: the host must keep the same core while its
-//!   session lives.
 
 use super::*;
 
