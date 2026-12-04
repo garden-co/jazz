@@ -15462,3 +15462,125 @@ pub(crate) fn unsupported_merge_fn(
         format!("{table}.{column}: {unsupported}"),
     )
 }
+
+#[cfg(test)]
+mod relation_level_tests {
+    use super::*;
+    use crate::options::block_on;
+    use crate::query::{ArraySubquery, Query};
+    use jazz_model::model::public_schema::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+    /// A level whose parent values mix blobs with other values can't share
+    /// one bound list, so it reads one statement per distinct value; the
+    /// level below it still reads in one statement, and every parent gets
+    /// what nesting one row at a time gives it.
+    ///
+    /// This is a white-box test of [`Store::relation_level`] because the
+    /// public API can't build such a level: its parent values all decode
+    /// by one declared column type, so they are all blobs or none are.
+    ///
+    /// ```
+    /// parents (blob, blob, text, blob again) ──1 stmt per value──► items
+    ///                                                                └──1 stmt──► tags of every item
+    /// ```
+    #[test]
+    fn mixed_blob_parents_read_per_value_and_the_level_below_batches() {
+        let schema = SchemaBuilder::new()
+            .table(TableSchemaBuilder::new("parents").column("k", ColumnType::Bytea))
+            .table(TableSchemaBuilder::new("items").column("key", ColumnType::Bytea))
+            .table(
+                TableSchemaBuilder::new("tags")
+                    .column("item", ColumnType::Uuid)
+                    .column("label", ColumnType::Text),
+            )
+            .build();
+        let db = block_on(Db::open(DbConfig::new(
+            JazzSchema::new(&schema).unwrap(),
+            DbIdentity {
+                node: crate::ids::NodeUuid::from_bytes([0x36; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        )))
+        .unwrap();
+        let insert = |table: &str, row: RowUuid, values: Vec<(&str, Value)>| {
+            block_on(
+                db.insert(
+                    table,
+                    values
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), value))
+                        .collect(),
+                    InsertOptions {
+                        row_id: Some(row),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .unwrap();
+        };
+        let mut items = 0;
+        for (key, count) in [(&b"a"[..], 2), (&b"b"[..], 3)] {
+            for _ in 0..count {
+                items += 1;
+                let item = RowUuid::from_bytes([items; 16]);
+                insert("items", item, vec![("key", Value::Bytes(key.to_vec()))]);
+                for t in 0..2 {
+                    insert(
+                        "tags",
+                        RowUuid::from_bytes([0x80 + items * 2 + t; 16]),
+                        vec![
+                            ("item", Value::Uuid(item.0)),
+                            ("label", Value::String(format!("tag {t} of {items}"))),
+                        ],
+                    );
+                }
+            }
+        }
+        block_on(db.tick()).unwrap();
+
+        let query = Query::from("parents").array_subquery(
+            ArraySubquery::new("items", "items", "key", "k")
+                .nested(ArraySubquery::new("tags", "tags", "item", "id")),
+        );
+        let prepared = db.prepare_query(&query).unwrap();
+        let array = &prepared.query.array_subqueries[0];
+        // Three distinct values, one of them text, and a blob repeated.
+        let parents = [
+            Value::Bytes(b"a".to_vec()),
+            Value::Bytes(b"b".to_vec()),
+            Value::String("a".to_owned()),
+            Value::Bytes(b"a".to_vec()),
+            Value::Nullable(None),
+        ];
+        let store = db.inner.as_ref();
+        let read = ReadSpec::default();
+        let level = |batch: bool| {
+            set_relation_batch_for_test(batch);
+            take_query_statements_for_test();
+            let nodes = block_on(async {
+                let namespace = store.read_namespace(&prepared).await.unwrap();
+                let mut run = RelationRun::new(store, &prepared, None, &read, namespace);
+                store.relation_level(&mut run, array, &parents).await
+            })
+            .unwrap();
+            (nodes, take_query_statements_for_test())
+        };
+        let (per_row, per_row_statements) = level(false);
+        let (batched, batched_statements) = level(true);
+        set_relation_batch_for_test(true);
+
+        assert_eq!(batched, per_row);
+        let counts: Vec<usize> = batched.iter().map(Vec::len).collect();
+        assert_eq!(counts, [2, 3, 0, 2, 0]);
+        for item in batched.iter().flatten() {
+            let ResultRelation::Array(tags) = &item.relations["tags"] else {
+                panic!("expected an array relation");
+            };
+            assert_eq!(tags.len(), 2);
+        }
+        // The items per distinct value, then every item's tags at once.
+        assert_eq!(batched_statements, 3 + 1);
+        // Nesting per row reads each item's tags by itself.
+        assert_eq!(per_row_statements, 3 + 5);
+    }
+}
