@@ -92,6 +92,9 @@ export default defineConfig({
       // Pristine upstream copy; jazz.patch must record every change to it.
       "vendor/sqlite-wasm-rs/**",
       "!vendor/sqlite-wasm-rs/JAZZ_PATCH.md",
+      "vendor/celld-ltx/**",
+      "!vendor/celld-ltx/JAZZ_PATCH.md",
+      "!vendor/celld-ltx/TESTING.md",
     ],
   },
 });
