@@ -5426,6 +5426,125 @@ mod tests {
         }
     }
 
+    /// A core whose store thread is busy (a cold query stuck on storage IO)
+    /// still answers a WebSocket upgrade and `/health` at once, also while a
+    /// deployment waits on that thread, on a core with one request thread
+    /// (a one-vCPU Sandbox). Only the server's hello waits for the store.
+    ///
+    /// White-box, since only the server's own state can hold its store
+    /// thread: it stands in for the slow query.
+    ///
+    /// ```text
+    /// store thread ──held──────────────────────────────► released
+    /// deploy ───────── waits for the store ───────────────► applied
+    /// alice ──upgrade──► 101 (at once)
+    /// probe ──/health──► 200 (at once)
+    /// bob ──prelude+hello──── waits ───────────────────────► server hello
+    /// ```
+    #[test]
+    fn a_busy_store_thread_holds_back_no_upgrade_or_health_check() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PROMPT: Duration = Duration::from_secs(2);
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = server.block_on(async {
+            ServerBuilder::new(AppId::random())
+                .with_auth_config(AuthConfig {
+                    admin_secret: Some("admin-secret".to_owned()),
+                    backend_secret: Some("backend-secret".to_owned()),
+                    ..Default::default()
+                })
+                .with_storage(StorageBackend::Persistent {
+                    path: data_dir.path().to_path_buf(),
+                })
+                .with_schema(Schema::new())
+                .with_core_server_shell_schema(ws_public_schema_convert())
+                .build()
+                .await
+                .expect("build durable state")
+                .state
+        });
+        let addr = server.block_on(start_ws_test_server(state.clone()));
+        // The clients run on a runtime of their own: only the server's
+        // request thread is under test.
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let release = state.runtime().expect("runtime").hold_owner_for_test();
+        // A deployment arriving now (a createJazz cold start publishing its
+        // bundle) reads its kept declarations on the held store thread.
+        let queued_rx = state.deploy_hooks.signal_kept_read_queued();
+        let deploy = server.spawn(crate::server::deployment::deploy_body(
+            state.clone(),
+            crate::server::deployment::DeployRequest {
+                target_schema_hash: String::new(),
+                schemas: Vec::new(),
+                migrations: Vec::new(),
+                permissions: Default::default(),
+                allow_dropping_history: false,
+            }
+            .into(),
+        ));
+        client
+            .block_on(queued_rx)
+            .expect("the deploy queues its read");
+        // Bob's handshake waits for his session, which the store opens.
+        let bob = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(open_negotiated_ws(
+                        addr,
+                        &state,
+                        AuthorSubject::for_test_bytes([0xb0; 16]),
+                    ))
+            })
+        };
+
+        let alice = client.block_on(async {
+            tokio::time::timeout(PROMPT, connect_async(ws_url(addr, state.app_id))).await
+        });
+        assert!(
+            matches!(alice, Ok(Ok(_))),
+            "Alice's upgrade is answered while the store thread is busy"
+        );
+        let health = client.block_on(async {
+            tokio::time::timeout(PROMPT, async {
+                let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                tcp.write_all(b"GET /health HTTP/1.1\r\nhost: core\r\nconnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut status = [0u8; 12];
+                tcp.read_exact(&mut status).await.unwrap();
+                status
+            })
+            .await
+        });
+        assert_eq!(
+            health.as_ref().map(|status| &status[..]),
+            Ok(&b"HTTP/1.1 200"[..]),
+            "/health answers while the store thread is busy"
+        );
+        assert!(!bob.is_finished(), "Bob's hello waits for the store");
+
+        release.send(()).unwrap();
+        bob.join().expect("Bob negotiates once the store is free");
+        let _ = server.block_on(deploy).expect("deploy task");
+        server.block_on(async {
+            state.shutdown.request_shutdown();
+            state.run_shutdown_finalization().await;
+        });
+    }
+
     // Internal route-boundary guard: WebSocket message boundaries are not
     // observable through the public JazzClient facade. Two real Db clients and
     // the public websocket route are therefore required to prove that a fate
