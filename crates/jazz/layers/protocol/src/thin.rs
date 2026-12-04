@@ -227,6 +227,29 @@ pub enum ThinOp {
         /// The `id` of the `BeginStream` request.
         stream: u64,
     },
+    /// [`ThinOp::UpdateLargeValues`] with JSON write options `{ head?,
+    /// base?, updatedAtMs? }`: through a branch view, the edits apply to the
+    /// value the view shows (SPEC 11 §11.4). Answered as [`ThinOp::Insert`].
+    /// Postcard tag 18, appended: a client sends it only over a link that
+    /// negotiated [`crate::wire::FEATURE_THIN_VIEW_PARTIAL_UPDATES`], since a
+    /// server without it cannot decode it.
+    UpdateLargeValuesWithOptions {
+        /// Table name, in the bound schema.
+        table: String,
+        /// Row id.
+        row: [u8; 16],
+        /// Binding-codec named cells to change.
+        #[serde(with = "serde_bytes")]
+        patch: Vec<u8>,
+        /// JSON partial-value update descriptors, as the bindings take them.
+        #[serde(with = "serde_bytes")]
+        mutations: Vec<u8>,
+        /// JSON write options.
+        #[serde(with = "serde_bytes")]
+        options: Vec<u8>,
+        /// Open transaction id.
+        transaction: Option<String>,
+    },
 }
 
 /// The server's answer to request `id`.
@@ -300,9 +323,11 @@ mod tests {
     //! The pinned thin wire corpus, `fixtures/thin_wire_v1.json`: one
     //! frame of every request op and response body. The TypeScript thin
     //! client's `wire.test.ts` encodes and decodes the same frames, so a
-    //! layout change on either side fails one of them. Thin frames are
-    //! unreleased: until alpha.60 ships, a layout change re-runs the producer
-    //! (`JAZZ_WRITE_THIN_WIRE_CORPUS=1`).
+    //! layout change on either side fails one of them. Thin frames have
+    //! shipped: existing frames never change, and a new op or body is
+    //! appended (new postcard tag, behind a negotiated feature) by re-running
+    //! the producer (`JAZZ_WRITE_THIN_WIRE_CORPUS=1`), which must leave every
+    //! earlier entry byte-identical.
 
     use super::*;
     use crate::wire::{WireFrame, decode_frame, encode_frame};
@@ -458,6 +483,17 @@ mod tests {
             ),
             ("finishStream", ThinOp::FinishStream { stream: 7 }),
             ("abortStream", ThinOp::AbortStream { stream: 7 }),
+            (
+                "updateLargeValuesWithOptions",
+                ThinOp::UpdateLargeValuesWithOptions {
+                    table: "todos".to_owned(),
+                    row: ROW,
+                    patch: vec![9],
+                    mutations: options("[]"),
+                    options: options(r#"{"head":{"values":{}}}"#),
+                    transaction: tx(),
+                },
+            ),
         ];
         ops.into_iter()
             .enumerate()
@@ -681,6 +717,11 @@ pub struct ThinAssembler {
 }
 
 impl ThinAssembler {
+    /// Whether this connection is waiting for the rest of a split frame.
+    pub fn is_partial(&self) -> bool {
+        self.total != 0
+    }
+
     /// The next part of a split frame: the whole frame once it has all its
     /// bytes, `None` before. `Err`, dropping what was joined, for a part
     /// whose frame is not one a part may carry ([`ThinPart::total`]), one

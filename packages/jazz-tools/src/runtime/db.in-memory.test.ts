@@ -4,6 +4,7 @@ import { testApp } from "../testing/test-app.js";
 import type { RowOf } from "../typed-app.js";
 import { type Db, type DbSubscriptionUpdate } from "./db.js";
 import { createDb } from "./default-create-db.js";
+import { nativeCoreErrorCode } from "./native-runtime/native-error-code.js";
 
 const app = testApp({ tables: { notes: { columns: { title: "string", done: "boolean" } } } });
 type Note = RowOf<typeof app.notes>;
@@ -20,6 +21,15 @@ const texts = testApp({
   tables: { pages: { columns: { body: { type: "string", merge: "markdown" } } } },
 });
 
+const branchedTexts = testApp({
+  tables: {
+    pages: {
+      columns: { branch: "string", body: { type: "string", merge: "markdown" }, plain: "string" },
+      branchBy: ["branch"],
+    },
+  },
+});
+
 const optionalJson = testApp({
   tables: { jobs: { columns: { title: "string", meta: { json: true, optional: true } } } },
 });
@@ -30,6 +40,83 @@ describe("createDb in-memory driver", () => {
   afterEach(async () => {
     await db?.shutdown();
     db = undefined;
+  });
+
+  const refusedCode = async (read: Promise<unknown>) =>
+    read.then(
+      () => "accepted",
+      (error: unknown) => nativeCoreErrorCode(error) ?? String(error),
+    );
+
+  it("leaves operator and orderBy checks to the engine, which refuses them by code", async () => {
+    db = await createDb({
+      ...(await localAccountConfig("in-memory-operator-checks-test")),
+      driver: { type: "memory" },
+    });
+    const done = largeValues.documents.where({ done: true });
+    for (const query of [
+      largeValues.documents.where({ metadata: { gt: 1 } } as never),
+      largeValues.documents.orderBy("payload" as never),
+      // Union arms and the union's order.
+      largeValues.union([done, largeValues.documents.where({ metadata: { gt: 1 } } as never)]),
+      largeValues.union([done]).orderBy("metadata" as never),
+    ] as never[]) {
+      expect(await refusedCode(db.all(query))).toBe("query");
+    }
+    await expect(db.all(largeValues.documents.orderBy("done"))).resolves.toEqual([]);
+  });
+
+  it("checks gather start and step filters in the engine too", async () => {
+    const tree = testApp({
+      tables: {
+        nodes: {
+          columns: { meta: { json: true }, parent_id: "uuid?" },
+          relations: { parent: { rel: "nodes", column: "parent_id" } },
+        },
+      },
+    });
+    db = await createDb({
+      ...(await localAccountConfig("in-memory-operator-checks-gather-test")),
+      driver: { type: "memory" },
+    });
+    const start = tree.nodes.gather({
+      start: { meta: { gt: 1 } } as never,
+      step: ({ current }) => tree.nodes.where({ id: current }).hopTo("parent"),
+      maxDepth: 3,
+    });
+    const step = tree.nodes.gather({
+      start: {},
+      step: ({ current }) =>
+        tree.nodes.where({ id: current, meta: { gt: 1 } } as never).hopTo("parent"),
+      maxDepth: 3,
+    });
+    for (const query of [start, step]) {
+      expect(await refusedCode(db.all(query as never))).toBe("query");
+    }
+    const fine = tree.nodes.gather({
+      start: { meta: { eq: 1 } } as never,
+      step: ({ current }) => tree.nodes.where({ id: current }).hopTo("parent"),
+      maxDepth: 3,
+    });
+    expect(await refusedCode(db.all(fine as never))).toBe("accepted");
+  });
+
+  it("checks a hop's seed filter in the engine too", async () => {
+    const seeded = testApp({
+      tables: {
+        documents: { columns: { body: "string" } },
+        links: {
+          columns: { documentId: "uuid", meta: { json: true } },
+          relations: { document: { rel: "documents", column: "documentId" } },
+        },
+      },
+    });
+    db = await createDb({
+      ...(await localAccountConfig("in-memory-operator-checks-hop-test")),
+      driver: { type: "memory" },
+    });
+    const hop = seeded.links.where({ meta: { gt: 1 } } as never).hopTo("document");
+    expect(await refusedCode(db.all(hop as never))).toBe("query");
   });
 
   it("opens a native Db with the current ordinary-column schema layout", async () => {
@@ -74,6 +161,54 @@ describe("createDb in-memory driver", () => {
       .wait({ tier: "local" });
     const [again] = await db.all(texts.pages.where({ id: page.id }));
     expect(again?.body).toBe("Hi there world!");
+  });
+
+  it("applies partial-value updates through a branch view, copying the inherited row", async () => {
+    db = await createDb({
+      ...(await localAccountConfig("in-memory-branch-view-partial-updates-test")),
+      driver: { type: "memory" },
+    });
+    const pages = branchedTexts.pages;
+    const view = { branch: "draft", base: "main" } as const;
+    const { value: page } = db.insert(
+      pages,
+      { branch: "main", body: "Hello world", plain: "abcdef" },
+      { branch: "main" },
+    );
+    const main = () => db!.one(pages.where({ id: page.id }), { branch: "main" });
+    const draft = () => db!.one(pages.where({ id: page.id }), view);
+    // Main moves on before the draft's editor, still showing "Hello world", types "!".
+    await db
+      .update(pages, page.id, { body: "Hello there world" }, { branch: "main" })
+      .wait({ tier: "local" });
+    await db
+      .update(
+        pages,
+        page.id,
+        { body: "Hello world!" },
+        { ...view, editedFrom: { body: "Hello world" } },
+      )
+      .wait({ tier: "local" });
+    expect((await draft())?.body).toBe("Hello there world!");
+    expect((await main())?.body).toBe("Hello there world");
+
+    const splice = (from: number, to: number, insert: string) => ({
+      ...view,
+      applyDiffs: {
+        plain: { within: { from, to }, splices: [{ at: 0, delete: to - from, insert }] },
+      },
+    });
+    await db.update(pages, page.id, {}, splice(1, 3, "XY")).wait({ tier: "local" });
+    expect(await draft()).toMatchObject({ branch: "draft", plain: "aXYdef" });
+    expect((await main())?.plain).toBe("abcdef");
+
+    // A transaction's diffs through the view address the draft's own value.
+    const committed = await db.transaction((tx) => {
+      tx.update(pages, page.id, {}, splice(0, 0, ">"));
+    });
+    await committed.wait({ tier: "local" });
+    expect((await draft())?.plain).toBe(">aXYdef");
+    expect((await main())?.plain).toBe("abcdef");
   });
 
   it("merges a transaction's text edit over a value its editor had not shown yet", async () => {

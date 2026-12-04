@@ -14,6 +14,12 @@
 # (`cargo build -p jazz-ffi --profile release`, the library renamed into its
 # JNA directory). Locally, `mkdir -p n/linux-x86-64 && cp target/release/
 # libjazz_ffi.so n/linux-x86-64/` makes a Linux-only one.
+#
+# Prebuilt Rust, so this runs no cargo (attach-language-artifacts.yml):
+# KOTLIN_JVM_BINDINGS=<dir>, the Kotlin bindings uniffi-bindgen generated from
+# the linux-x86_64 release library (the jar's -PuniffiBindings), and
+# KOTLIN_ANDROID_JNI_LIBS and KOTLIN_ANDROID_BINDINGS for the AAR
+# (dev/scripts/test-kotlin-android.sh).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -42,9 +48,19 @@ source dev/scripts/kotlin-toolchain.sh
 gradle --version | grep -q '^Gradle 8\.14\.3$' || { gradle --version >&2; echo "not the pinned Gradle 8.14.3" >&2; exit 1; }
 
 # The bindings are generated from this platform's build of the same sources.
-gradle --no-daemon --console=plain -p packages/jazz-kotlin \
-  -PcargoProfile=release -PnativeLibs="$natives" clean jar
-cp "packages/jazz-kotlin/build/libs/jazz-kotlin-$version.jar" "$out/"
+jvm=(-PcargoProfile=release -PnativeLibs="$natives")
+[ -n "${KOTLIN_JVM_BINDINGS:-}" ] && jvm+=(-PuniffiBindings="$(cd "$KOTLIN_JVM_BINDINGS" && pwd)")
+# Kotlin Multiplatform (jvm and android targets in packages/jazz-kotlin) builds
+# the JVM jar as jazz-kotlin-jvm; the release file keeps its name.
+kmp=false
+grep -q 'kotlin("multiplatform")' packages/jazz-kotlin/build.gradle.kts && kmp=true
+if [ "$kmp" = true ]; then
+  gradle --no-daemon --console=plain -p packages/jazz-kotlin "${jvm[@]}" -PjazzAndroid=skip clean jvmJar
+  cp "packages/jazz-kotlin/build/libs/jazz-kotlin-jvm-$version.jar" "$out/jazz-kotlin-$version.jar"
+else
+  gradle --no-daemon --console=plain -p packages/jazz-kotlin "${jvm[@]}" clean jar
+  cp "packages/jazz-kotlin/build/libs/jazz-kotlin-$version.jar" "$out/"
+fi
 
 # The jar must hold every platform's library.
 for dir in "$natives"/*/; do
@@ -57,8 +73,9 @@ done
 
 if [ "$android" = "--android" ]; then
   CARGO_PROFILE=release-mobile bash dev/scripts/test-kotlin-android.sh
-  cp packages/jazz-kotlin-android/build/outputs/aar/jazz-kotlin-android-release.aar \
-    "$out/jazz-kotlin-android-$version.aar"
+  aar=packages/jazz-kotlin-android/build/outputs/aar/jazz-kotlin-android-release.aar
+  [ "$kmp" = true ] && aar=packages/jazz-kotlin/build/outputs/aar/jazz-kotlin-release.aar
+  cp "$aar" "$out/jazz-kotlin-android-$version.aar"
 fi
 
 (cd "$out" && sha256sum jazz-kotlin* > SHA256SUMS && cat SHA256SUMS)

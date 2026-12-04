@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use jazz::binding_codec;
 use jazz::binding_host::{
@@ -23,7 +23,7 @@ use jazz::thin::{ThinBody, ThinOp, ThinRequest, ThinResponse};
 use jazz::wire::{WireErrorCode, WireFrame, WireRetry, encode_frame};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::{Outbound, Owner, SESSION_QUEUE_BUDGET, ServerSession, ThinIngress};
+use super::{Egress, Outbound, Owner, SESSION_QUEUE_BUDGET, ServerSession, ThinIngress};
 
 /// A request that waits for offloaded large-value nodes the chunk store's
 /// fetch lane is reading, with the ingress room it was admitted in: the
@@ -37,8 +37,11 @@ struct Parked {
 }
 
 /// A large value a thin session is uploading in chunks.
-struct ThinStream {
-    upload: StreamingValueUpload,
+struct ThinStream<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    upload: StreamingValueUpload<C>,
     mutation: StreamingMutationKind,
     table: String,
     row: RowUuid,
@@ -49,7 +52,21 @@ struct ThinStream {
     base: Option<BranchViewBase>,
 }
 
-pub(super) struct ThinSession {
+/// Observes a thin session's registration changes (see [`ThinRegistration`]).
+pub type ThinRegistrationObserver = std::rc::Rc<dyn Fn(ThinRegistration)>;
+
+/// Changes to thin session state that can survive an idle host.
+pub enum ThinRegistration<'a> {
+    Schema(SchemaVersionId),
+    Subscribe { id: u64, op: &'a ThinOp },
+    Remove(u64),
+}
+
+pub(super) struct ThinSession<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    pub(super) observer: Option<ThinRegistrationObserver>,
     identity: AuthorSubject,
     /// The identity's claims, bound to every read; `None` for SYSTEM.
     claims: Option<BTreeMap<String, Value>>,
@@ -59,9 +76,9 @@ pub(super) struct ThinSession {
     /// The schema version the client declared.
     version: Option<SchemaVersionId>,
     /// Live queries, by the id of the request that opened them.
-    subscriptions: BTreeMap<u64, SubscriptionStream>,
+    subscriptions: BTreeMap<u64, SubscriptionStream<C>>,
     /// Large-value uploads, by the id of the request that began them.
-    streams: BTreeMap<u64, ThinStream>,
+    streams: BTreeMap<u64, ThinStream<C>>,
     /// Answers produced while the session's egress budget is spent.
     held: Vec<ThinResponse>,
     /// Requests that wait, in order, behind the first, which waits for
@@ -71,18 +88,21 @@ pub(super) struct ThinSession {
     /// cannot keep the others' events waiting.
     next_subscription: u64,
     output: tokio_mpsc::UnboundedSender<Outbound>,
-    egress: Arc<AtomicUsize>,
+    egress: Arc<Egress>,
+    /// Whether its client is reading.
+    clock: super::ReadClock,
 }
 
-impl ThinSession {
+impl<C: jazz::storage::SqlConnection + Send> ThinSession<C> {
     pub(super) fn new(
         identity: AuthorSubject,
         claims: Option<BTreeMap<String, Value>>,
         bundle: Option<jazz::catalogue::BundleId>,
         output: tokio_mpsc::UnboundedSender<Outbound>,
-        egress: Arc<AtomicUsize>,
+        egress: Arc<Egress>,
     ) -> Self {
         Self {
+            observer: None,
             identity,
             claims,
             bundle,
@@ -94,7 +114,31 @@ impl ThinSession {
             next_subscription: 0,
             output,
             egress,
+            clock: super::ReadClock::default(),
         }
+    }
+
+    /// How far its client is behind the minimum read rate with its egress
+    /// at the budget, if it is ([`super::ReadClock`]).
+    pub(super) fn stalled_for(
+        &self,
+        now: web_time::Instant,
+        min_rate: u64,
+    ) -> Option<std::time::Duration> {
+        self.clock.check(&self.egress, now, min_rate)
+    }
+
+    /// Output it holds in server memory: handed to the socket side, not yet
+    /// written.
+    /// (Its live queries' undelivered events are bounded in the core,
+    /// which coalesces a backlog past its limit.)
+    pub(super) fn undrained(&self) -> usize {
+        self.egress.load(Ordering::Acquire)
+    }
+
+    /// Tell the client its session ends with `error`.
+    pub(super) fn fail(&self, error: jazz::wire::WireError) {
+        let _ = self.output.send((Err(error), 0));
     }
 
     fn has_room(&self) -> bool {
@@ -127,11 +171,16 @@ impl ThinSession {
         }
         let bytes = frames.iter().map(Vec::len).sum::<usize>();
         self.egress.fetch_add(bytes, Ordering::AcqRel);
+        self.clock.handed(bytes);
         self.output.send((Ok(frames), bytes)).is_ok()
     }
 
+    pub(super) fn has_unfinished_work(&self) -> bool {
+        !self.streams.is_empty() || !self.parked.is_empty() || !self.held.is_empty()
+    }
+
     /// End what the session left open: its uploads are dropped.
-    fn release(self, db: &Db) {
+    fn release(self, db: &Db<C>) {
         for stream in self.streams.into_values() {
             let _ = block_on(db.abort_streaming_value_upload(stream.upload));
         }
@@ -139,7 +188,7 @@ impl ThinSession {
 }
 
 /// A core error's answer. Its `code` is the stable snake_case
-/// [`ErrorCode::as_str`] name that the native bindings also expose as
+/// [`jazz::db::ErrorCode::as_str`] name that the native bindings also expose as
 /// `error.code`, so a thin and a local-first client report the same code for
 /// the same error (`transaction_conflict`, `storage`, ...).
 fn error_body(error: &Error) -> ThinBody {
@@ -167,6 +216,7 @@ fn waits_for_chunks(op: &ThinOp) -> bool {
             | ThinOp::Delete { .. }
             | ThinOp::Restore { .. }
             | ThinOp::UpdateLargeValues { .. }
+            | ThinOp::UpdateLargeValuesWithOptions { .. }
     )
 }
 
@@ -237,7 +287,7 @@ fn hex_node(hex: &str) -> Option<[u8; 16]> {
     }
     let digit = |d: u8| (d as char).to_digit(16).map(|v| v as u8);
     let mut node = [0u8; 16];
-    for (byte, pair) in node.iter_mut().zip(digits.chunks_exact(2)) {
+    for (byte, pair) in node.iter_mut().zip(digits.as_chunks::<2>().0) {
         *byte = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(node)
@@ -246,16 +296,16 @@ fn hex_node(hex: &str) -> Option<[u8; 16]> {
 /// A standalone write, as the client's own commit `key` when it names one:
 /// a resend of a write the server already made is answered as written
 /// without writing again, with `seq` 0 (SPEC 8 §8.14).
-fn written_once(
-    db: &Db,
+fn written_once<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
     key: Option<jazz::tx::TxId>,
     author: AuthorSubject,
     row: RowUuid,
     noted: &mut impl FnMut(Result<WriteHandle, Error>) -> Result<WriteHandle, Error>,
-    write: impl AsyncFnOnce() -> Result<WriteHandle, Error>,
+    write: impl AsyncFnOnce(&Db<C>) -> Result<WriteHandle, Error>,
 ) -> ThinBody {
     let Some(key) = key else {
-        return written(noted(block_on(write())));
+        return written(noted(block_on(write(db))));
     };
     match block_on(db.write_as_origin(key, &author, write)) {
         Ok(OriginWrite::Written(handle)) => written(Ok(handle)),
@@ -319,7 +369,7 @@ fn stream_options(options: &serde_json::Value) -> Result<StreamOptions, ThinBody
     Ok((updated_at_ms, head, base))
 }
 
-impl Owner {
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     pub(super) fn open_thin_session(
         &mut self,
         session: ServerSession,
@@ -327,13 +377,13 @@ impl Owner {
         claims: BTreeMap<String, Value>,
         bundle: Option<jazz::catalogue::BundleId>,
         output: tokio_mpsc::UnboundedSender<Outbound>,
-        egress: Arc<AtomicUsize>,
+        egress: Arc<Egress>,
     ) -> Result<(), jazz::db::Error> {
         // Admitted on the same terms as a sync session: a pinned bundle must
         // resolve here, and a createJazz app serves only pinned sessions.
-        self.db.check_session_pin(identity, bundle.as_ref())?;
+        block_on(self.db.check_session_pin(identity, bundle.as_ref()))?;
         let claims = (identity != AuthorSubject::SYSTEM).then(|| {
-            self.db.set_identity_claims(identity, claims.clone());
+            block_on(self.db.set_identity_claims(identity, claims.clone()));
             claims
         });
         self.thin.insert(
@@ -454,10 +504,7 @@ impl Owner {
             .map(|(session, _)| *session)
             .collect();
         for session in waiting {
-            loop {
-                let Some(thin) = self.thin.get_mut(&session) else {
-                    break;
-                };
+            while let Some(thin) = self.thin.get_mut(&session) {
                 let Some(Parked {
                     request, _ingress, ..
                 }) = thin.parked.pop_front()
@@ -500,22 +547,30 @@ impl Owner {
                 Ok(schema) => schema.version_id(),
                 Err(error) => return Some(host_error(error)),
             };
-            return Some(match self.db.pinned_view(version, thin.bundle.as_ref()) {
-                Err(error) => error_body(&error),
-                Ok(Some(_)) => {
-                    thin.version = Some(version);
-                    ThinBody::Ok
-                }
-                Ok(None) => ThinBody::Error {
-                    code: "SchemaNotDeployed".to_owned(),
-                    message: "the client's schema version is not deployed to this server"
-                        .to_owned(),
+            return Some(
+                match block_on(self.db.pinned_view(version, thin.bundle.as_ref())) {
+                    Err(error) => error_body(&error),
+                    Ok(Some(_)) => {
+                        thin.version = Some(version);
+                        if let Some(observe) = &thin.observer {
+                            observe(ThinRegistration::Schema(version));
+                        }
+                        ThinBody::Ok
+                    }
+                    Ok(None) => ThinBody::Error {
+                        code: "SchemaNotDeployed".to_owned(),
+                        message: "the client's schema version is not deployed to this server"
+                            .to_owned(),
+                    },
                 },
-            });
+            );
         }
         if let &ThinOp::Unsubscribe { subscription } = op {
             let removed = thin.subscriptions.remove(&subscription).is_some();
             // The live query's own id hears that it ended.
+            if removed && let Some(observe) = &thin.observer {
+                observe(ThinRegistration::Remove(subscription));
+            }
             if removed && subscription != id {
                 thin.held.push(ThinResponse {
                     id: subscription,
@@ -529,7 +584,7 @@ impl Owner {
         };
         // Resolved per request: an activation changes the policies that
         // govern the declared version (a pinned bundle's never change).
-        let db = match self.db.pinned_view(version, thin.bundle.as_ref()) {
+        let db = match block_on(self.db.pinned_view(version, thin.bundle.as_ref())) {
             Ok(db) => db,
             Err(error) => return Some(error_body(&error)),
         };
@@ -544,6 +599,15 @@ impl Owner {
         } else {
             db
         };
+        if let ThinOp::Subscribe { query, options } = op {
+            if let Err(error) = open_subscription(&db, thin, id, query, options, false) {
+                return Some(error);
+            }
+            if let Some(observe) = &thin.observer {
+                observe(ThinRegistration::Subscribe { id, op });
+            }
+            return None;
+        }
         match serve_thin_op(&db, thin, id, op, missing) {
             Ok(body) => body,
             Err(body) => Some(body),
@@ -577,7 +641,9 @@ impl Owner {
 /// [`ThinSession::next_subscription`], encoded until the batch fills the
 /// session's egress budget. Answers that do not fit stay held. `None` once
 /// the session was closed over a response it could not encode.
-fn drain_thin(thin: &mut ThinSession) -> Option<Vec<Vec<u8>>> {
+fn drain_thin<C: jazz::storage::SqlConnection + Send>(
+    thin: &mut ThinSession<C>,
+) -> Option<Vec<Vec<u8>>> {
     let room = SESSION_QUEUE_BUDGET.saturating_sub(thin.egress.load(Ordering::Acquire));
     let mut frames = Vec::new();
     let mut bytes = 0;
@@ -628,6 +694,9 @@ fn drain_thin(thin: &mut ThinSession) -> Option<Vec<Vec<u8>>> {
     }
     for id in ended {
         thin.subscriptions.remove(&id);
+        if let Some(observe) = &thin.observer {
+            observe(ThinRegistration::Remove(id));
+        }
     }
     Some(frames)
 }
@@ -700,11 +769,16 @@ fn encode_response(
 /// A live query's event as a response body, and whether it ends the query.
 fn event_body(event: SubscriptionEvent) -> (ThinBody, bool) {
     match event_chunk(event) {
+        // A coalesced backlog reaches a thin client as a plain reset: the
+        // thin wire carries no such flag yet.
         Ok(EventChunk::Delta {
             delta,
             reset,
             settled,
             tier,
+            coalesced: _,
+            // A thin client's server has no encryption hooks.
+            unreadable: _,
         }) => (
             ThinBody::Event {
                 delta,
@@ -726,11 +800,69 @@ fn event_body(event: SubscriptionEvent) -> (ThinBody, bool) {
     }
 }
 
+fn open_subscription<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    thin: &mut ThinSession<C>,
+    id: u64,
+    query: &[u8],
+    options: &[u8],
+    dormant: bool,
+) -> Result<(), ThinBody> {
+    if thin.subscriptions.contains_key(&id) {
+        return Err(argument("a live query with this id is already open"));
+    }
+    let opts = read_opts(&options_json(options)?).map_err(host_error)?;
+    let query = jazz::query::decode_client_query_postcard(query)
+        .map_err(|error| argument(format!("undecodable query: {error}")))?;
+    let mut prepared = db.prepare_query(&query).map_err(|e| error_body(&e))?;
+    if let Some(claims) = &thin.claims {
+        prepared = prepared.with_identity_claims(thin.identity, claims.clone());
+    }
+    let stream = if dormant {
+        block_on(db.restore_subscription_for_identity(&prepared, opts, thin.identity))
+    } else {
+        block_on(db.subscribe_for_identity(&prepared, opts, thin.identity))
+    }
+    .map_err(|e| error_body(&e))?;
+    thin.subscriptions.insert(id, stream);
+    Ok(())
+}
+
+impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
+    pub(super) fn restore_thin(
+        &mut self,
+        session: ServerSession,
+        version: Option<SchemaVersionId>,
+        reads: Vec<ThinRequest>,
+    ) -> Result<(), String> {
+        let thin = self.thin.get_mut(&session).ok_or("unknown thin session")?;
+        let Some(version) = version else {
+            return if reads.is_empty() {
+                Ok(())
+            } else {
+                Err("missing thin schema".into())
+            };
+        };
+        let db = block_on(self.db.pinned_view(version, thin.bundle.as_ref()))
+            .map_err(|e| e.to_string())?
+            .ok_or("thin schema no longer deployed")?;
+        thin.version = Some(version);
+        for request in reads {
+            let ThinOp::Subscribe { query, options } = request.op else {
+                return Err("invalid saved thin subscription".into());
+            };
+            open_subscription(&db, thin, request.id, &query, &options, true)
+                .map_err(|_| "cannot restore thin subscription")?;
+        }
+        Ok(())
+    }
+}
+
 /// One request against the session's governed view; `Ok(None)` when a live
 /// query answers later.
-fn serve_thin_op(
-    db: &Db,
-    thin: &mut ThinSession,
+fn serve_thin_op<C: jazz::storage::SqlConnection + Send>(
+    db: &Db<C>,
+    thin: &mut ThinSession<C>,
     id: u64,
     op: &ThinOp,
     missing: &mut bool,
@@ -755,27 +887,8 @@ fn serve_thin_op(
     let identity = thin.identity;
     let scope = thin.claims.clone().map(|claims| (identity, claims));
     let body = match op {
-        ThinOp::Schema { .. } | ThinOp::Unsubscribe { .. } => unreachable!("served by the owner"),
-        ThinOp::Subscribe { query, options } => {
-            if thin.subscriptions.contains_key(&id) {
-                return Err(argument("a live query with this id is already open"));
-            }
-            let opts = read_opts(&options_json(options)?).map_err(host_error)?;
-            let query = jazz::query::decode_client_query_postcard(query)
-                .map_err(|error| argument(format!("undecodable query: {error}")))?;
-            let opened = db.prepare_query(&query).and_then(|mut prepared| {
-                if let Some((author, claims)) = scope {
-                    prepared = prepared.with_identity_claims(author, claims);
-                }
-                block_on(db.subscribe_for_identity(&prepared, opts, identity))
-            });
-            match opened {
-                Ok(stream) => {
-                    thin.subscriptions.insert(id, stream);
-                    return Ok(None);
-                }
-                Err(error) => error_body(&error),
-            }
+        ThinOp::Schema { .. } | ThinOp::Unsubscribe { .. } | ThinOp::Subscribe { .. } => {
+            unreachable!("served by the owner")
         }
         ThinOp::Query {
             query,
@@ -814,18 +927,16 @@ fn serve_thin_op(
             let key = write_key(&json)?;
             let mut options = insert_options(&json).map_err(host_error)?;
             as_session(&mut options.identity, identity)?;
-            {
-                let row = match (key, options.row_id) {
-                    (Some(_), None) => {
-                        return Err(argument("an insert with a writeKey names its rowId"));
-                    }
-                    (_, row) => row.unwrap_or_else(|| db.next_row_id()),
-                };
-                options.row_id = Some(row);
-                written_once(db, key, identity, row, &mut noted, async || {
-                    db.insert(table, cells, options).await
-                })
-            }
+            let row = match (key, options.row_id) {
+                (Some(_), None) => {
+                    return Err(argument("an insert with a writeKey names its rowId"));
+                }
+                (_, row) => row.unwrap_or_else(|| db.next_row_id()),
+            };
+            options.row_id = Some(row);
+            written_once(db, key, identity, row, &mut noted, async |db| {
+                db.insert(table, cells, options).await
+            })
         }
         ThinOp::Update {
             table,
@@ -840,7 +951,7 @@ fn serve_thin_op(
             let key = write_key(&json)?;
             let mut options = update_options(&json).map_err(host_error)?;
             as_session(&mut options.identity, identity)?;
-            written_once(db, key, identity, row, &mut noted, async || {
+            written_once(db, key, identity, row, &mut noted, async |db| {
                 db.update(table, row, patch, options).await
             })
         }
@@ -857,7 +968,7 @@ fn serve_thin_op(
             let mut options = upsert_options(&json).map_err(host_error)?;
             let cells = decode_cells(cells).map_err(host_error)?;
             as_session(&mut options.identity, identity)?;
-            written_once(db, key, identity, row, &mut noted, async || {
+            written_once(db, key, identity, row, &mut noted, async |db| {
                 db.upsert(table, row, cells, options).await
             })
         }
@@ -872,7 +983,7 @@ fn serve_thin_op(
             let key = write_key(&json)?;
             let mut options = delete_options(&json).map_err(host_error)?;
             as_session(&mut options.identity, identity)?;
-            written_once(db, key, identity, row, &mut noted, async || {
+            written_once(db, key, identity, row, &mut noted, async |db| {
                 db.delete(table, row, options).await
             })
         }
@@ -893,7 +1004,7 @@ fn serve_thin_op(
             let key = write_key(&json)?;
             let mut options = restore_options(&json).map_err(host_error)?;
             as_session(&mut options.identity, identity)?;
-            written_once(db, key, identity, row, &mut noted, async || {
+            written_once(db, key, identity, row, &mut noted, async |db| {
                 db.restore(table, row, cells, options).await
             })
         }
@@ -916,6 +1027,27 @@ fn serve_thin_op(
                 updated_at_ms: *updated_at_ms,
                 ..UpdateOptions::default()
             };
+            written(noted(block_on(db.update_with_large_value_mutations(
+                table, row, patch, mutations, options,
+            ))))
+        }
+        ThinOp::UpdateLargeValuesWithOptions {
+            table,
+            row,
+            patch,
+            mutations,
+            options,
+            transaction: _,
+        } => {
+            let row = RowUuid::from_bytes(*row);
+            let patch = decode_cells(patch).map_err(host_error)?;
+            let mutations: Vec<LargeValueUpdate> =
+                serde_json::from_slice(mutations).map_err(|error| {
+                    argument(format!("invalid partial-value update descriptor: {error}"))
+                })?;
+            let json = options_json(options)?;
+            let mut options = update_options(&json).map_err(host_error)?;
+            as_session(&mut options.identity, identity)?;
             written(noted(block_on(db.update_with_large_value_mutations(
                 table, row, patch, mutations, options,
             ))))

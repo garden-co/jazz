@@ -10,6 +10,9 @@ import { stageNativeFingerprints } from "./stage-native-fingerprints.mjs";
 export const repositoryRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const wasmManifestPath = "crates/jazz-wasm/pkg/.jazz-artifact-manifest.json";
 export const wasmEntryPath = "crates/jazz-wasm/pkg/jazz_wasm.js";
+// The plain build, without end-to-end encryption, for apps that declare none.
+export const wasmPlainManifestPath = "crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json";
+export const wasmPlainEntryPath = "crates/jazz-wasm/plain/pkg/jazz_wasm_plain.js";
 export const napiPointerPath = "crates/jazz-napi/native-binding.pointer.cjs";
 // CI release assembly ("Assemble npm packages") has no local build pointer: it
 // downloads every platform's binding plus their sealed manifests, and
@@ -28,6 +31,7 @@ export function missingNativeInputs(root = repositoryRoot) {
   const has = (path) => existsSync(join(root, path));
   return {
     wasm: !has(wasmManifestPath) || !has(wasmEntryPath),
+    wasmPlain: !has(wasmPlainManifestPath) || !has(wasmPlainEntryPath),
     napi: !has(napiPointerPath) && !has(napiReleaseManifestPath),
     fingerprints: fingerprintPaths.some((path) => !has(path)),
   };
@@ -48,9 +52,15 @@ export function ensureNativeInputs(
   { env = process.env, run = spawnSync, log = console.error } = {},
 ) {
   const missing = missingNativeInputs(root);
-  if (!missing.wasm && !missing.napi && !missing.fingerprints) return [];
+  if (!missing.wasm && !missing.wasmPlain && !missing.napi && !missing.fingerprints) return [];
+  const packageNames = {
+    wasm: "jazz-wasm package",
+    "wasm-plain": "plain jazz-wasm package",
+    napi: "jazz-napi binding",
+  };
   const names = [
     missing.wasm && "jazz-wasm package",
+    missing.wasmPlain && "plain jazz-wasm package",
     missing.napi && "jazz-napi binding",
     missing.fingerprints && "native fingerprints",
   ].filter(Boolean);
@@ -60,11 +70,9 @@ export function ensureNativeInputs(
         "before building jazz-tools",
     );
   const steps = [];
-  const build = (kind) => {
-    log(
-      `jazz-tools: building missing ${kind === "wasm" ? "jazz-wasm package" : "jazz-napi binding"} for this host`,
-    );
-    const result = run(process.execPath, [join(root, "dev/artifacts/build.mjs"), kind, "release"], {
+  const build = (kind, profile = "release") => {
+    log(`jazz-tools: building missing ${packageNames[kind]} for this host`);
+    const result = run(process.execPath, [join(root, "dev/artifacts/build.mjs"), kind, profile], {
       cwd: root,
       env,
       stdio: "inherit",
@@ -73,11 +81,17 @@ export function ensureNativeInputs(
     if (result.status !== 0) throw new Error(`the ${kind} build failed (exit ${result.status})`);
     steps.push(kind);
   };
+  const wasmProfile = () => {
+    const profile = JSON.parse(readFileSync(join(root, wasmManifestPath), "utf8")).profile;
+    if (!stageModeForProfile[profile])
+      throw new Error(`jazz-wasm package has an unknown profile ${JSON.stringify(profile)}`);
+    return profile;
+  };
   if (missing.wasm) build("wasm");
+  // Staging seals both browser builds at one profile: the full one's.
+  if (missing.wasmPlain) build("wasm-plain", wasmProfile());
   if (missing.napi) build("napi");
-  const profile = JSON.parse(readFileSync(join(root, wasmManifestPath), "utf8")).profile;
-  const mode = stageModeForProfile[profile];
-  if (!mode) throw new Error(`jazz-wasm package has an unknown profile ${JSON.stringify(profile)}`);
+  const mode = stageModeForProfile[wasmProfile()];
   log(`jazz-tools: staging native fingerprints (--${mode})`);
   stageNativeFingerprints(root, { [mode]: true });
   steps.push(`stage:${mode}`);

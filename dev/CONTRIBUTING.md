@@ -63,9 +63,8 @@ so a commit they accept does not fail CI's lint:
   features over the selected packages, so `--package <crate>` compiles a crate
   differently from `--workspace` and can pass what CI rejects. Incremental
   compilation keeps a re-run down to the changed crates and their dependents.
-  Lefthook invokes Cargo directly, without a Node child process.
-- `oxlint` runs `oxlint --fix` on the staged files with CI's
-  `.oxlintignore`, so it never lints or rewrites a file that CI skips.
+- `oxlint` runs `vp lint --fix` on the staged files with CI's
+  lint settings in `vite.config.ts`, so it never lints or rewrites a file that CI skips.
 
 Run `pnpm test:tooling` to check that the hooks still match CI.
 
@@ -79,7 +78,7 @@ and cleans up temporary files and stubbed globals after each test.
 ### Running tests
 
 ```sh
-pnpm test          # everything (via turbo)
+pnpm test          # workspace tests (via Vite+)
 cargo test -p jazz-core --no-default-features --features testing,transport-compression-zstd   # rust core only
 ```
 
@@ -95,17 +94,19 @@ in adapter setup.
 
 ```sh
 node dev/gates/local-ci-equivalent.mjs --ci-partition typescript
+# or one shard, as one test-ts matrix job runs it:
+node dev/gates/local-ci-equivalent.mjs --ci-partition typescript-browser-1
 pnpm --filter jazz-tools typecheck:react-native
 ```
 
 The partition prepares and verifies sealed native artifacts before building
-and testing their consumers. Package tests run with three Turbo tasks; Jazz
-Tools retains its eight-worker Node cap and four-worker Chromium cap.
+and testing their consumers. Vite+ runs up to three package tests in parallel.
+Jazz Tools retains its eight-worker Node cap and four-worker Chromium cap.
 
 `build:test` always validates the DSL fixture, runs the test compiler and checks
-public interface types. Its test compiler reuses
-`node_modules/.cache/tsc/tests.tsbuildinfo`; CI restores compatible state and
-TypeScript invalidates changed source, compiler options and native declarations.
+public interface types. Local builds reuse compiler state in
+`node_modules/.cache/tsrs/tests.tsbuildinfo`. TypeScript invalidates changed
+source, compiler options and native declarations.
 Keep cache options on the command, not in `tsconfig.tests.json`: generated
 migration fixtures extend that configuration and must not share package state.
 

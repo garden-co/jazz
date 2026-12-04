@@ -2,11 +2,57 @@ package tools.jazz
 
 import uniffi.jazz_ffi.JazzHandle
 import uniffi.jazz_ffi.SubscriptionListener
+import uniffi.jazz_ffi.PrivateStoreException as FfiStoreException
+import uniffi.jazz_ffi.ScopeDocument as FfiScopeDocument
+import uniffi.jazz_ffi.StoredDocument as FfiDocument
 import uniffi.jazz_ffi.JazzException as FfiException
 
 /** [Native] over the Kotlin bindings uniffi-bindgen generates for jazz-ffi. */
-public class UniffiNative private constructor(private val handle: JazzHandle) : Native {
+public class UniffiNative private constructor(private val root: JazzHandle) : Native {
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** The view a [NativeCall] runs this thread's calls through. */
+    private val view = ThreadLocal<JazzHandle?>()
+
+    /** Calls go through the current call's view, if any: it shares the app. */
+    private val handle: JazzHandle get() = view.get() ?: root
+
+    override fun newCall(): NativeCall = object : NativeCall {
+        private val lock = Any()
+        private var cancelled = false
+
+        // Made in run, so a call that never runs (its coroutine cancelled first) holds nothing.
+        private var control: uniffi.jazz_ffi.CallControl? = null
+
+        override fun <T> run(block: () -> T): T {
+            val made = uniffi.jazz_ffi.CallControl(null)
+            synchronized(lock) {
+                control = made
+                // Cancelled before it ran: its calls do nothing.
+                if (cancelled) made.cancel()
+            }
+            try {
+                val controlled = live { root.controlled(made) }
+                view.set(controlled)
+                try {
+                    return block()
+                } finally {
+                    view.remove()
+                    controlled.destroy()
+                }
+            } finally {
+                synchronized(lock) { control = null }
+                made.destroy()
+            }
+        }
+
+        override fun cancel() {
+            synchronized(lock) {
+                cancelled = true
+                control?.cancel()
+            }
+        }
+    }
 
     /** [block] on the handle, or [JazzException.Closed] once [close] ran. */
     private inline fun <T> live(block: () -> T): T {
@@ -20,16 +66,69 @@ public class UniffiNative private constructor(private val handle: JazzHandle) : 
 
         @JvmStatic
         public fun openWithTokens(configJson: String, tokens: (String) -> String?): Native {
-            val provider = object : uniffi.jazz_ffi.TokenProvider {
-                // A provider that throws (offline, the sign-in server down) is an error the
-                // session retries, not a sign-out: only returning null signs the user out.
+            return UniffiNative(call { JazzHandle.openWithTokens(configJson, tokenProvider(tokens)) })
+        }
+
+        private fun tokenProvider(tokens: (String) -> String?): uniffi.jazz_ffi.TokenProvider =
+            object : uniffi.jazz_ffi.TokenProvider {
                 override fun token(reason: String): String? = try {
                     tokens(reason)
                 } catch (e: Throwable) {
                     throw FfiException.Io(e.message ?: e.toString())
                 }
             }
-            return UniffiNative(call { JazzHandle.openWithTokens(configJson, provider) })
+
+        /** Opens an app that declares end-to-end encryption with its private store. */
+        @JvmStatic
+        public fun openWithStore(configJson: String, store: PrivateStore, tokens: ((String) -> String?)?): Native {
+            val privateStore = object : uniffi.jazz_ffi.PrivateStore {
+                override fun openScope(scope: String): ULong = storeCall { store.openScope(scope).toULong() }
+
+                override fun load(scope: String, doc: String): FfiDocument? = storeCall {
+                    store.load(scope, doc)?.let { FfiDocument(it.bytes, it.revision.toULong()) }
+                }
+
+                override fun loadAll(scope: String, incarnation: ULong): List<FfiScopeDocument> = storeCall {
+                    store.loadAll(scope, incarnation.toLong()).map { (doc, stored) ->
+                        FfiScopeDocument(doc, stored.bytes, stored.revision.toULong())
+                    }
+                }
+
+                override fun save(scope: String, incarnation: ULong, doc: String, bytes: ByteArray, expected: ULong?): ULong =
+                    storeCall { store.save(scope, incarnation.toLong(), doc, bytes, expected?.toLong()).toULong() }
+
+                override fun list(scope: String): List<String> = storeCall { store.list(scope) }
+                override fun delete(scope: String): Unit = storeCall { store.delete(scope) }
+
+                override fun protect(secret: ByteArray): ByteArray = storeCall {
+                    try {
+                        store.protect(secret).copyOf()
+                    } finally {
+                        secret.fill(0)
+                    }
+                }
+
+                override fun unprotect(blob: ByteArray): ByteArray = storeCall {
+                    val secret = store.unprotect(blob)
+                    try {
+                        secret.copyOf()
+                    } finally {
+                        secret.fill(0)
+                    }
+                }
+            }
+            val provider = tokens?.let(::tokenProvider)
+            return UniffiNative(call { JazzHandle.openWithStore(configJson, privateStore, provider) })
+        }
+
+        private inline fun <T> storeCall(block: () -> T): T = try {
+            block()
+        } catch (_: PrivateStoreException.Conflict) {
+            throw FfiStoreException.Conflict()
+        } catch (_: PrivateStoreException.Wiped) {
+            throw FfiStoreException.Wiped()
+        } catch (e: Throwable) {
+            throw FfiStoreException.Failed(e.message ?: e.toString())
         }
 
         @JvmStatic
@@ -41,10 +140,17 @@ public class UniffiNative private constructor(private val handle: JazzHandle) : 
             throw when (e) {
                 is FfiException.Refused -> JazzException.Refused(e.reason)
                 is FfiException.Io -> JazzException.Io(e.reason)
+                is FfiException.Encryption -> if (e.io) JazzException.Io(e.reason, e.code)
+                    else JazzException.Refused(e.reason, e.code)
                 is FfiException.Closed -> JazzException.Closed()
                 is FfiException.Permission -> JazzException.Permission(e.reason)
                 is FfiException.NotSupported -> JazzException.NotSupported(e.reason)
                 is FfiException.Conflict -> JazzException.Conflict(e.reason)
+                // Cut short by its call's control, which only a cancelled coroutine
+                // cancels: the caller gets its own cancellation instead, unless a
+                // write was committed locally.
+                is FfiException.Interrupted ->
+                    if (e.queued) JazzException.StillQueued(e.reason) else kotlinx.coroutines.CancellationException(e.reason)
                 // Kinds a newer jazz-ffi adds (e.g. NoAccount, Unsynced): refused, with its message.
                 else -> JazzException.Refused(e.message ?: e.toString())
             }
@@ -86,11 +192,20 @@ public class UniffiNative private constructor(private val handle: JazzHandle) : 
     override fun updateAt(table: String, id: String, patchJson: String, tier: String): Unit =
         live { handle.updateAt(table, id, patchJson, tier) }
     override fun deleteAt(table: String, id: String, tier: String): Unit = live { handle.deleteAt(table, id, tier) }
+    override fun upsertAt(table: String, id: String, rowJson: String, tier: String): String =
+        live { handle.upsertAt(table, id, rowJson, tier) }
     override fun waitForSync(tier: String): Unit = live { handle.waitForSync(tier) }
     override fun sessionState(): String? = live { handle.sessionState() }
     override fun syncStatus(): String = live { handle.syncStatus() }
     override fun refresh(): Unit = live { handle.refresh() }
     override fun bundle(): String? = live { handle.bundle() }
+    override fun memberAdd(table: String, id: String, accountId: String, tier: String?): String =
+        live { handle.memberAdd(table, id, accountId, tier) }
+    override fun memberList(table: String, id: String): String = live { handle.memberList(table, id) }
+    override fun memberRemove(table: String, id: String, accountId: String): ULong =
+        live { handle.memberRemove(table, id, accountId) }
+
+    override fun encryptionCall(op: String, argsJson: String): String = live { handle.encryptionCall(op, argsJson) }
 
     override fun beginUpload(table: String, column: String, kind: String, id: String?, rowJson: String?): NativeUpload {
         val upload = live { handle.beginUpload(table, column, kind, id, rowJson) }
@@ -109,7 +224,7 @@ public class UniffiNative private constructor(private val handle: JazzHandle) : 
         try {
             call { handle.signOut() }
         } finally {
-            handle.destroy()
+            root.destroy()
         }
     }
 
@@ -147,14 +262,14 @@ public class UniffiNative private constructor(private val handle: JazzHandle) : 
         try {
             call { handle.deleteClientStorage() }
         } catch (e: JazzException.Refused) {
-            // Refused (e.g. another open app holds the store): the app stays open.
+            // Refused (e.g. a delete already under way): nothing was closed here.
             throw e
         } catch (e: Throwable) {
-            if (closed.compareAndSet(false, true)) handle.destroy()
+            if (closed.compareAndSet(false, true)) root.destroy()
             throw e
         }
         // Deleted: the core closed the app.
-        if (closed.compareAndSet(false, true)) handle.destroy()
+        if (closed.compareAndSet(false, true)) root.destroy()
     }
 
     override fun watchMutationErrors(onError: (String) -> Unit): () -> Unit {
@@ -193,9 +308,9 @@ public class UniffiNative private constructor(private val handle: JazzHandle) : 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         try {
-            call { handle.shutdown() }
+            call { root.shutdown() }
         } finally {
-            handle.destroy()
+            root.destroy()
         }
     }
 }

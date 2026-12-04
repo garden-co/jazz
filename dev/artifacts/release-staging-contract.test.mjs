@@ -195,6 +195,7 @@ function releaseFixture() {
   for (const path of [
     "crates/jazz-napi/.native-artifacts/generation-test",
     "crates/jazz-wasm/pkg",
+    "crates/jazz-wasm/plain/pkg",
     "crates/jazz-napi/provenance",
     "packages/jazz-tools/src/runtime",
   ])
@@ -216,6 +217,28 @@ function writeWasmRelease(root, { artifacts = undefined } = {}) {
       profile: "release",
       nativeArtifactFingerprint: fingerprint,
       artifacts: artifacts ?? generated,
+    }),
+  );
+  writeWasmPlainRelease(root);
+}
+
+// The plain build (no end-to-end encryption) is staged beside the full one.
+const plainFingerprint = "c".repeat(64);
+const wasmPlainFiles = wasmFiles.map((file) => file.replace("jazz_wasm", "jazz_wasm_plain"));
+function writeWasmPlainRelease(root, { profile = "release" } = {}) {
+  const wasmDir = join(root, "crates/jazz-wasm/plain/pkg");
+  const artifacts = wasmPlainFiles.map((file) => {
+    const bytes = `expected ${file}`;
+    writeFileSync(join(wasmDir, file), bytes);
+    return { file, sha256: createHash("sha256").update(bytes).digest("hex") };
+  });
+  writeFileSync(
+    join(wasmDir, ".jazz-artifact-manifest.json"),
+    JSON.stringify({
+      kind: "wasm-plain",
+      profile,
+      nativeArtifactFingerprint: plainFingerprint,
+      artifacts,
     }),
   );
 }
@@ -503,7 +526,10 @@ test("source-only fingerprint declarations typecheck without supplying runtime v
     for (const kind of ["napi", "wasm"])
       writeFileSync(
         join(root, `native-artifact-fingerprint-${kind}.ts`),
-        `export const EXPECTED_${kind.toUpperCase()}_ARTIFACT_FINGERPRINT = "${fingerprint}" as const;\n`,
+        `export const EXPECTED_${kind.toUpperCase()}_ARTIFACT_FINGERPRINT = "${fingerprint}" as const;\n` +
+          (kind === "wasm"
+            ? `export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT = "${fingerprint}" as const;\n`
+            : ""),
       );
     execFileSync(
       "pnpm",
@@ -627,6 +653,7 @@ test("profiling fingerprint staging requires explicit admission, matching hashes
   const wasmManifest = JSON.parse(readFileSync(wasmManifestPath, "utf8"));
   wasmManifest.profile = "profiling";
   writeFileSync(wasmManifestPath, JSON.stringify(wasmManifest));
+  writeWasmPlainRelease(root, { profile: "profiling" });
   const generation = join(root, "crates/jazz-napi/.native-artifacts/generation-profiling-test");
   mkdirSync(generation, { recursive: true });
   writeFileSync(
@@ -717,8 +744,10 @@ test("alpha release preview can call the publisher without elevating nested perm
   );
 
   assert.deepEqual(previewWorkflow.permissions, { contents: "read" });
+  // actions: write is the publisher's dispatch-crates ceiling; the dry-run
+  // preview never runs that job (it needs a real npm publish).
   assert.deepEqual(previewWorkflow.jobs.preview.permissions, {
-    actions: "read",
+    actions: "write",
     contents: "write",
     "id-token": "write",
     "pull-requests": "read",
@@ -732,8 +761,24 @@ test("alpha release preview can call the publisher without elevating nested perm
     statuses: "write",
   });
   assert.equal(previewWorkflow.jobs.preview.with.mode, "dry-run");
-  assert.match(publisherWorkflow, /permissions:[\s\S]*?contents: write/);
-  assert.match(publisherWorkflow, /if: env\.RELEASE_MODE == 'publish'/);
+  // The called workflow is a dry-run verifier now: it asks for no more than
+  // the caller grants, and has no publishing job or step left.
+  const publisher = parse(publisherWorkflow);
+  assert.equal(publisher.on.push, undefined);
+  assert.deepEqual(publisher.jobs["publish-npm"].permissions, {
+    actions: "read",
+    contents: "read",
+  });
+  assert.equal(publisher.jobs["publish-npm"].environment, undefined);
+  assert.doesNotMatch(publisherWorkflow, /if: env\.RELEASE_MODE == 'publish'/);
+  for (const retired of [
+    "dispatch-crates",
+    "attach-server-binaries",
+    "stage-inspector-production",
+    "deploy-inspector-production",
+    "release-test-gate",
+  ])
+    assert.equal(publisher.jobs[retired], undefined, retired);
 });
 
 function packedNapiFixture(mutate = () => {}) {
@@ -858,3 +903,99 @@ for (const [name, mutate, expected] of [
       rmSync(fixture.root, { recursive: true, force: true });
     }
   });
+
+test("fingerprint staging stages the plain build's expectation beside the full one", () => {
+  const root = releaseFixture();
+  try {
+    writeWasmRelease(root);
+    writeReleaseNapiManifest(root);
+    stageNativeFingerprints(root);
+    const staged = readFileSync(
+      join(root, "packages/jazz-tools/src/runtime/native-artifact-fingerprint-wasm.ts"),
+      "utf8",
+    );
+    assert.match(
+      staged,
+      new RegExp(
+        `export const EXPECTED_WASM_ARTIFACT_FINGERPRINT =\\n  "${fingerprint}" as const;`,
+      ),
+    );
+    assert.match(
+      staged,
+      new RegExp(
+        `export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT =\\n  "${plainFingerprint}" as const;`,
+      ),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fingerprint staging refuses a missing, mislabelled or tampered plain build", () => {
+  const root = releaseFixture();
+  try {
+    writeWasmRelease(root);
+    writeReleaseNapiManifest(root);
+    const plainDir = join(root, "crates/jazz-wasm/plain/pkg");
+    const manifestPath = join(plainDir, ".jazz-artifact-manifest.json");
+    const manifest = readFileSync(manifestPath, "utf8");
+    rmSync(manifestPath);
+    assert.throws(
+      () => stageNativeFingerprints(root),
+      /plain jazz-wasm build manifest is missing[\s\S]*build:runtime/,
+    );
+    // The full build's manifest in the plain directory is not a plain build.
+    writeFileSync(manifestPath, manifest.replace('"wasm-plain"', '"wasm"'));
+    assert.throws(
+      () => stageNativeFingerprints(root),
+      /downloaded plain WASM manifest has the wrong kind\/profile/,
+    );
+    writeFileSync(manifestPath, manifest);
+    writeFileSync(join(plainDir, "jazz_wasm_plain_bg.wasm"), "tampered bytes");
+    assert.throws(
+      () => stageNativeFingerprints(root),
+      /downloaded plain WASM artifact hash mismatch: jazz_wasm_plain_bg.wasm/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("release builds the plain WASM in a parallel job and assembles and packs it with the full one", () => {
+  const workflow = readFileSync(
+    join(repositoryRoot, ".github/workflows/build-jazz-packages.yml"),
+    "utf8",
+  );
+  const job = (name) => {
+    const start = workflow.indexOf(`\n  ${name}:\n`);
+    assert.ok(start >= 0, `missing job ${name}`);
+    const next = workflow.slice(start + 1).search(/\n  [a-z0-9-]+:\n/);
+    return workflow.slice(start, next === -1 ? undefined : start + 1 + next);
+  };
+  // The full build's job no longer builds the plain one serially.
+  assert.match(job("build-wasm"), /run: pnpm --filter jazz-wasm build:full\n/);
+  assert.doesNotMatch(job("build-wasm"), /build:plain|jazz-wasm build\n/);
+  const plainUpload = job("build-wasm-plain").match(
+    /name: jazz-wasm-plain-pkg[\s\S]*?if-no-files-found: error/,
+  )?.[0];
+  assert.ok(plainUpload, "missing plain jazz-wasm package artifact upload");
+  assert.match(plainUpload, /path: crates\/jazz-wasm\/plain\/pkg/);
+  // The sealed manifest is dot-prefixed.
+  assert.match(plainUpload, /include-hidden-files: true/);
+
+  const assemble = job("assemble-packages");
+  assert.match(assemble, /needs:[\s\S]*- build-wasm-plain\n/);
+  const download = assemble.indexOf(
+    "name: jazz-wasm-plain-pkg\n          path: crates/jazz-wasm/plain/pkg",
+  );
+  const pack = assemble.indexOf("run: pnpm --filter jazz-wasm check:plain-pack");
+  const stage = assemble.indexOf("run: node dev/artifacts/stage-native-fingerprints.mjs");
+  assert.ok(download >= 0, "assembly downloads the plain package");
+  assert.ok(pack > download, "and checks the jazz-wasm tarball carries it");
+  assert.ok(stage > download, "before staging the expectations that need its manifest");
+  const scripts = JSON.parse(
+    readFileSync(join(repositoryRoot, "crates/jazz-wasm/package.json"), "utf8"),
+  ).scripts;
+  assert.equal(scripts["build:full"], "node ../../dev/artifacts/build.mjs wasm release");
+  assert.equal(scripts["build:plain"], "node ../../dev/artifacts/build.mjs wasm-plain release");
+});

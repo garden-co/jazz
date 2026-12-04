@@ -30,6 +30,18 @@ pub(crate) const DEFAULT_INHERITS_DEPTH: usize = 10;
 /// Fixpoint gathers carry a depth column only as a runaway guard.
 const FIXPOINT_GUARD: usize = 1_000;
 
+/// Refuse a policy comparing `session.authMode` with the removed
+/// `"local-first"`: no session has it any more, and a policy published
+/// before the rename must fail closed rather than quietly stop matching.
+fn refuse_removed_auth_mode(path: &[String], values: &[crate::tools::Value]) -> Result<(), Error> {
+    match values.iter().find_map(|value| {
+        jazz_model::model::public_api::policy::removed_auth_mode_literal(path, value)
+    }) {
+        Some(message) => Err(Error::new(crate::options::ErrorCode::Schema, message)),
+        None => Ok(()),
+    }
+}
+
 /// The identity a read or write is authorized as.
 #[derive(Clone, Debug, Default)]
 pub struct Session {
@@ -93,7 +105,7 @@ impl Session {
             // `session.authMode`).
             ["authMode"] => Value::String(
                 match self.issuer.as_deref()? {
-                    AuthorSubject::LOCAL_FIRST_ISSUER => "local-first",
+                    AuthorSubject::DEVICE_ACCOUNT_ISSUER => "device-account",
                     AuthorSubject::ANONYMOUS_ISSUER => "anonymous",
                     _ => "external",
                 }
@@ -155,6 +167,13 @@ enum Term {
     Large(LargeColumn),
     /// An enum column's cell ([`EnumColumn`]).
     Enum(EnumColumn),
+    /// `$createdBy.account`: the account looked up from the row's stored
+    /// creator code (`cell`), and that code (`code`). Equality with a bound
+    /// account seeks the codes first (see [`creator_seek`]).
+    Creator {
+        cell: String,
+        code: String,
+    },
     /// A bound value (literal, parameter, session or claim value): its
     /// placeholder and the value itself.
     Bound(String, Sql),
@@ -171,6 +190,7 @@ impl Term {
             Term::Sql(sql) | Term::Bound(sql, _) => Some(sql),
             Term::Large(column) => Some(&column.cell),
             Term::Enum(column) => Some(&column.cell),
+            Term::Creator { cell, .. } => Some(cell),
             Term::Missing | Term::NaN => None,
         }
     }
@@ -250,6 +270,26 @@ pub struct Ctx<'a> {
     /// rows keeps it rather than listing every row the policy grants.
     lift_row_keys: bool,
     next_alias: usize,
+    /// The namespace for table identities under the governing policy schema.
+    namespace: Option<[u8; 16]>,
+    /// How many table identities this compile could not bind. A `NOT`
+    /// whose operand counted one is false: an unknown identity grants
+    /// nothing, whichever way it is compared.
+    unknown_identities: usize,
+    /// Compiling a table's policy for an `InheritsFrom`: one inside it is
+    /// refused rather than followed (it could recurse without end). A
+    /// deployment refuses such a policy first (`check_deployable_policies`).
+    in_inherits_from: bool,
+    /// Pins of the root row's columns: `(column SQL, placeholder)` for each
+    /// top-level `column IS literal` filter of a plain read (see
+    /// [`Ctx::pinned_term`]). Recorded while `capture_pins` is set.
+    pins: Vec<(String, String)>,
+    capture_pins: bool,
+    /// Whether the root read policy is compiling with `pins` in force.
+    pinning: bool,
+    /// Whether a plain read pins its root policy at all (off for the
+    /// differential tests' reference compile).
+    pub hoist_pins: bool,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -270,7 +310,15 @@ pub struct Cut {
     /// A write check's evidence (SPEC 7, WITH CHECK): which of the
     /// versions at `own` are overlaid. `None` overlays them all.
     pub overlay: Option<Overlay>,
+    /// A write check's unit's fresh inserts, by stored table: the rows
+    /// [`PolicyExpr::InsertedByThisTransaction`] holds for. Empty outside a
+    /// write check.
+    pub inserted: std::sync::Arc<InsertedRows>,
 }
+
+/// A unit's fresh inserts, by stored table: each row by its id and branch
+/// key, so a row with the same id on another branch is not one of them.
+pub type InsertedRows = BTreeMap<String, BTreeSet<([u8; 16], Vec<u8>)>>;
 
 /// The versions at a write check's `own` that its policy sees (SPEC 7);
 /// every other row the unit wrote reads as committed.
@@ -364,6 +412,30 @@ pub struct Compiled {
     pub partial: Vec<Option<crate::query::Part>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static HOIST_PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether reads compiled on this thread pin their root read policy to
+/// their filters (`Ctx::pinned_term`). On by default; the differential
+/// tests turn it off for the reference result.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_hoist_pinned_policies(on: bool) {
+    HOIST_PINS.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn hoist_pins() -> bool {
+    HOIST_PINS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn hoist_pins() -> bool {
+    true
+}
+
 impl<'a> Ctx<'a> {
     pub fn new(
         schema: &'a Schema,
@@ -387,7 +459,19 @@ impl<'a> Ctx<'a> {
             overlay_tables: BTreeSet::new(),
             lift_row_keys: false,
             next_alias: 0,
+            namespace: None,
+            in_inherits_from: false,
+            unknown_identities: 0,
+            pins: Vec::new(),
+            capture_pins: false,
+            pinning: false,
+            hoist_pins: hoist_pins(),
         }
+    }
+
+    pub fn with_namespace(mut self, namespace: Option<[u8; 16]>) -> Self {
+        self.namespace = namespace;
+        self
     }
 
     pub fn with_history_origin(mut self, origin: Option<[u8; 16]>) -> Self {
@@ -916,6 +1000,7 @@ impl<'a> Ctx<'a> {
                 "this query form (policy branches, inherits, relation)",
             ));
         }
+        self.pinning = self.hoist_pins;
         let (table, projection, wheres) = self.root_rows(query, include_deleted)?;
         let alias = "t";
         if let Some(aggregate) = &query.aggregate {
@@ -972,7 +1057,10 @@ impl<'a> Ctx<'a> {
             wheres.push(format!("({alias}._state & {STATE_DELETED}) = 0"));
         }
         for filter in &query.filters {
-            wheres.push(self.predicate(filter, table, alias)?);
+            self.capture_pins = matches!(filter, Predicate::Eq(..));
+            let sql = self.predicate(filter, table, alias);
+            self.capture_pins = false;
+            wheres.push(sql?);
         }
         for reachable in &query.reachable {
             wheres.push(self.reachable(reachable, table, alias)?);
@@ -1010,8 +1098,19 @@ impl<'a> Ctx<'a> {
         }
         self.array_requirements(table, alias, &query.array_subqueries, &mut wheres)?;
         if let Some(session) = self.policy {
-            wheres.push(self.read_policy(table, alias, session)?);
+            // The root's policy is ANDed with these filters in one WHERE:
+            // a row it is checked for has each pinned column equal (`IS`)
+            // to its literal, so the policy may read the literal instead,
+            // and a term that read only pinned columns of the row runs
+            // once per statement, not once per row. Only a plain read's
+            // root pins (`compile_shape` sets `pinning`).
+            let pinning = std::mem::take(&mut self.pinning);
+            self.pinning = pinning && !self.pins.is_empty();
+            let policy = self.read_policy(table, alias, session);
+            self.pinning = false;
+            wheres.push(policy?);
         }
+        self.pins.clear();
         Ok((table, projection, wheres))
     }
 
@@ -1490,6 +1589,119 @@ impl<'a> Ctx<'a> {
         projection(child, array.select.as_deref())?;
         for nested in &array.nested_arrays {
             self.validate_array(nested)?;
+        }
+        Ok(())
+    }
+
+    /// Checks `query`'s array relations as reads of them would compile them
+    /// ([`Ctx::compile_children`]): parent and child columns, filters and
+    /// order, nested relations too. An optional relation is compiled only
+    /// per parent row, so without this a bad filter or order would pass
+    /// `prepare` and fail at read time. For `prepare` only: reads don't run
+    /// it.
+    ///
+    /// Also checks what each column's type supports beyond what compiling
+    /// it does ([`check_operators`]) everywhere a query names columns: its
+    /// filters and order, its joins (hop seeds) and their nested joins, every
+    /// union arm and the union's order, history reads (against their source
+    /// table), and every relation.
+    pub fn validate_prepared(mut self, query: &Query) -> Result<(), Error> {
+        self.validate_rules(query)
+    }
+
+    fn validate_rules(&mut self, query: &Query) -> Result<(), Error> {
+        let name =
+            crate::schema::history::history_source_table(&query.table).unwrap_or(&query.table);
+        // A source compiling resolved but that isn't a table of the schema
+        // (none today besides history) has no column types to check.
+        let Ok(table) = self.table(name) else {
+            return Ok(());
+        };
+        match &query.flat_join {
+            None => {
+                let source_order = query.order_by.iter().filter(|order| {
+                    !query.aggregate.as_ref().is_some_and(|aggregate| {
+                        aggregate.aggregates.iter().any(|a| a.alias == order.column)
+                    })
+                });
+                check_operators_by(&|column| table.column(column), &query.filters, source_order)?;
+            }
+            Some(flat) => {
+                let mut sources: Vec<(&str, &'a Table)> = vec![(
+                    flat.root_alias.as_deref().unwrap_or(query.table.as_str()),
+                    table,
+                )];
+                for source in &flat.sources {
+                    let name = crate::schema::history::history_source_table(&source.table)
+                        .unwrap_or(&source.table);
+                    let joined = self.table(name)?;
+                    sources.push((
+                        source.alias.as_deref().unwrap_or(source.table.as_str()),
+                        joined,
+                    ));
+                }
+                // `alias.column`, or a bare name the root or else exactly
+                // one joined table has.
+                // The alias may hold dots (`history.posts`); the column
+                // follows the last one.
+                let lookup = |name: &str| match name.rsplit_once('.') {
+                    Some((alias, column)) => sources
+                        .iter()
+                        .find(|(name, _)| *name == alias)
+                        .and_then(|(_, table)| table.column(column)),
+                    None => table.column(name).or_else(|| {
+                        let mut found = sources[1..].iter().filter_map(|(_, t)| t.column(name));
+                        let first = found.next();
+                        if found.next().is_some() { None } else { first }
+                    }),
+                };
+                check_operators_by(&lookup, &query.filters, &query.order_by)?;
+            }
+        }
+        self.check_joins(&query.joins)?;
+        for reachable in &query.reachable {
+            let access = self.table(&reachable.access_table)?;
+            check_operators(access, &reachable.access_filters, &[])?;
+            let edge = self.table(&reachable.edge_table)?;
+            check_operators(edge, &reachable.edge_filters, &[])?;
+            if let Some(seed) = &reachable.seed {
+                let seeds = self.table(&seed.table)?;
+                check_operators(seeds, &seed.filters, &[])?;
+            }
+        }
+        if let Some(plan) = crate::db::union_plan(query, self.schema)? {
+            for (_, arm) in &plan.arms {
+                self.validate_rules(arm)?;
+            }
+            check_operators(table, &[], &plan.order_by)?;
+        }
+        for array in &query.array_subqueries {
+            self.check_array(table, array)?;
+        }
+        Ok(())
+    }
+
+    fn check_joins(&mut self, joins: &[crate::query::JoinVia]) -> Result<(), Error> {
+        for join in joins {
+            let table = self.table(&join.table)?;
+            check_operators(table, &join.filters, &[])?;
+            self.check_joins(&join.nested_joins)?;
+        }
+        Ok(())
+    }
+
+    fn check_array(&mut self, parent: &'a Table, array: &ArraySubquery) -> Result<(), Error> {
+        let child = self.table(&array.table)?;
+        column_sql(child, "c", &array.inner_column)?;
+        column_sql(parent, "p", &array.outer_column)?;
+        projection(child, array.select.as_deref())?;
+        for filter in &array.filters {
+            self.predicate(filter, child, "c")?;
+        }
+        self.order_terms(child, "c", &array.order_by)?;
+        check_operators(child, &array.filters, &array.order_by)?;
+        for nested in &array.nested_arrays {
+            self.check_array(child, nested)?;
         }
         Ok(())
     }
@@ -1995,6 +2207,12 @@ impl<'a> Ctx<'a> {
                 self.present(value)
             }
             Operand::Literal(value) => self.value_term(value),
+            // Only Jazz's lowering of policies makes one; a query naming
+            // one (an application's or a peer's) is refused.
+            Operand::TableIdentity(_) => Err(query_error(
+                "a table identity is not supported in a query: only a policy's \
+                 `table_id('…')` names one",
+            )),
         }
     }
 
@@ -2072,6 +2290,15 @@ impl<'a> Ctx<'a> {
                     self.contains(l, r)
                 }
             }
+            Predicate::StartsWith(l, r) | Predicate::EndsWith(l, r) => {
+                if let Operand::Column(column) = l {
+                    check_affix_text(table, column)?;
+                }
+                let end = matches!(predicate, Predicate::EndsWith(..));
+                let l = self.operand(l, table, alias)?;
+                let r = self.operand(r, table, alias)?;
+                self.affix(l, r, end)
+            }
             Predicate::IsNull(operand) => match self.operand(operand, table, alias)? {
                 Term::Missing => "1".to_owned(),
                 Term::NaN => "0".to_owned(),
@@ -2089,6 +2316,7 @@ impl<'a> Ctx<'a> {
         table: &Table,
         alias: &str,
     ) -> Result<String, Error> {
+        let (left_operand, right_operand) = (left, right);
         let (left, right) = match (left, right) {
             (Operand::Column(column), other) => (
                 self.operand(left, table, alias)?,
@@ -2103,6 +2331,29 @@ impl<'a> Ctx<'a> {
                 self.operand(right, table, alias)?,
             ),
         };
+        if self.capture_pins && matches!(op, CmpOp::Eq) {
+            let pinned = match (left_operand, right_operand) {
+                (Operand::Column(column), other) | (other, Operand::Column(column))
+                    if !matches!(other, Operand::Column(_)) =>
+                {
+                    Some(column)
+                }
+                _ => None,
+            };
+            if let Some(column) = pinned.filter(|column| pinnable(table, column)) {
+                let (column_term, value) = match (&left, &right) {
+                    (Term::Sql(sql), value @ Term::Bound(..))
+                    | (value @ Term::Bound(..), Term::Sql(sql)) => (Some(sql), value),
+                    _ => (None, &Term::Missing),
+                };
+                if let (Some(sql), Term::Bound(placeholder, _)) = (column_term, value)
+                    && *sql == column_sql(table, alias, column)?
+                    && !self.pins.iter().any(|(pinned, _)| pinned == sql)
+                {
+                    self.pins.push((sql.clone(), placeholder.clone()));
+                }
+            }
+        }
         self.cmp(op, left, right)
     }
 
@@ -2209,13 +2460,28 @@ impl<'a> Ctx<'a> {
                 let column = path
                     .get(1)
                     .ok_or_else(|| query_error("outer row reference without a column"))?;
-                self.column_term(table, alias, column)
+                self.pinned_term(table, alias, column)
             }
             PolicyValue::SessionRef(path) => {
                 let value = session.resolve(path);
                 self.present(value)
             }
+            PolicyValue::TableIdentity { table } => self.table_identity(table),
         }
+    }
+
+    /// Table `name`'s catalogue identity, a `uuid`, or no value while this
+    /// store does not know it (counted in `unknown_identities`). It reads
+    /// no rows, so the table is no dependency.
+    fn table_identity(&mut self, name: &str) -> Result<Term, Error> {
+        let stored = &self.schema.table(name)?.stored;
+        let identity = self
+            .namespace
+            .map(|namespace| Value::Uuid(crate::names::identity(namespace, stored, None)));
+        if identity.is_none() {
+            self.unknown_identities += 1;
+        }
+        self.present(identity)
     }
 
     fn policy_expr(
@@ -2247,7 +2513,18 @@ impl<'a> Ctx<'a> {
                     .collect::<Result<Vec<_>, _>>()?;
                 or(&parts)
             }
-            PolicyExpr::Not(inner) => format!("(NOT COALESCE({}, 0))", recurse(self, inner)?),
+            PolicyExpr::Not(inner) => {
+                let unknown = self.unknown_identities;
+                let inner = recurse(self, inner)?;
+                if self.unknown_identities > unknown {
+                    // Its operand compares with an identity this store does
+                    // not know: false, not the negation of a comparison
+                    // that held for no row.
+                    "0".to_owned()
+                } else {
+                    format!("(NOT COALESCE({inner}, 0))")
+                }
+            }
             PolicyExpr::Cmp {
                 column,
                 op,
@@ -2262,16 +2539,17 @@ impl<'a> Ctx<'a> {
                 op,
                 value: PolicyValue::SessionRef(path),
             } if is_claim(path) => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let right = self.claim_term(session, path, table.column_type(column))?;
                 self.cmp(op.clone(), left, right)?
             }
             PolicyExpr::Cmp { column, op, value } => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let right = self.policy_value(value, outer, session)?;
                 self.cmp(op.clone(), left, right)?
             }
             PolicyExpr::SessionCmp { path, op, value } => {
+                refuse_removed_auth_mode(path, std::slice::from_ref(value))?;
                 let right = public_value(value)?;
                 let left = self.claim_term(session, path, literal_type(&right).as_ref())?;
                 let right = self.value_term(&right)?;
@@ -2298,7 +2576,8 @@ impl<'a> Ctx<'a> {
                         };
                         self.claim_term(session, path, ty.as_ref())?
                     }
-                    value => self.policy_value(value, outer, session)?,
+                    // A function's argument: never a pin (see `pinned_term`).
+                    value => self.unpinned(|ctx| ctx.policy_value(value, outer, session))?,
                 };
                 if is_array(table, column) {
                     self.array_contains(left, right)
@@ -2310,7 +2589,7 @@ impl<'a> Ctx<'a> {
                 column,
                 session_path,
             } => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let values = match (session.resolve(session_path), table.column_type(column)) {
                     (Some(claim), Some(ty)) if is_claim(session_path) => claims_as(ty, claim),
                     (Some(Value::Array(values)), _) => values,
@@ -2324,7 +2603,7 @@ impl<'a> Ctx<'a> {
                 self.in_list(left, options)?
             }
             PolicyExpr::InList { column, values } => {
-                let left = self.column_term(table, alias, column)?;
+                let left = self.pinned_term(table, alias, column)?;
                 let ty = table.column_type(column);
                 let options = values
                     .iter()
@@ -2338,6 +2617,7 @@ impl<'a> Ctx<'a> {
                 self.in_list(left, options)?
             }
             PolicyExpr::SessionInList { path, values } => {
+                refuse_removed_auth_mode(path, values)?;
                 let values = values
                     .iter()
                     .map(public_value)
@@ -2367,6 +2647,7 @@ impl<'a> Ctx<'a> {
             // Both sides are known at compile time: an array claim holds the
             // value, or a text claim contains it.
             PolicyExpr::SessionContains { path, value } => {
+                refuse_removed_auth_mode(path, std::slice::from_ref(value))?;
                 let needle = public_value(value)?;
                 // A claim element compares as the literal's type, as
                 // everywhere else ([`claim_as`]); the session's own values
@@ -2478,7 +2759,120 @@ impl<'a> Ctx<'a> {
                     ],
                 )
             }
+            PolicyExpr::InheritsFrom {
+                operation,
+                table_column,
+                id_column,
+                tables,
+                branch_column,
+            } => self.inherits_from(
+                table,
+                alias,
+                *operation,
+                (table_column, id_column, branch_column.as_deref()),
+                tables,
+                session,
+            )?,
+            // The unit's fresh inserts into the `Exists`'s table, each on
+            // its own branch: a row read through the cut is one of them only
+            // once it is grounded, so the node never grants on a row that is
+            // not yet evidence.
+            PolicyExpr::InsertedByThisTransaction => {
+                match (outer, self.cut.as_ref().map(|cut| cut.inserted.clone())) {
+                    (Some(_), Some(inserted)) => match inserted.get(&table.stored) {
+                        Some(rows) if !rows.is_empty() => {
+                            let rows = if rows.len() > BOUND_LIST_MAX {
+                                let pairs: Vec<serde_json::Value> = rows
+                                    .iter()
+                                    .map(|(id, key)| serde_json::json!([hex(id), hex(key)]))
+                                    .collect();
+                                let array = self.bind(Sql::Text(
+                                    serde_json::Value::Array(pairs).to_string().into_bytes(),
+                                ));
+                                format!(
+                                    "SELECT unhex(json_extract(value, '$[0]')), \
+                                     unhex(json_extract(value, '$[1]')) FROM json_each({array})"
+                                )
+                            } else {
+                                let pairs = rows
+                                    .iter()
+                                    .map(|(id, key)| {
+                                        let id = self.bind(Sql::Blob(id.to_vec()));
+                                        let key = self.bind(Sql::Blob(key.clone()));
+                                        format!("({id}, {key})")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("VALUES {pairs}")
+                            };
+                            format!("(({alias}.id, {alias}._branch) IN ({rows}))")
+                        }
+                        _ => "0".to_owned(),
+                    },
+                    _ => "0".to_owned(),
+                }
+            }
         })
+    }
+
+    /// [`PolicyExpr::InheritsFrom`] on the row at `alias` of `table`: for
+    /// some candidate `T`, `table_column` is `T`'s identity and the live
+    /// row of `T` whose id is `id_column` passes `T`'s `operation` policy,
+    /// compiled as a direct check of that row (full depth). `Update` is
+    /// both clauses, as a save that changes nothing: `USING` and
+    /// (`WITH CHECK`, or `USING` without one). With a branch column, only
+    /// the candidate row on the branch it names counts.
+    fn inherits_from(
+        &mut self,
+        table: &Table,
+        alias: &str,
+        operation: Operation,
+        (table_column, id_column, branch_column): (&str, &str, Option<&str>),
+        tables: &[String],
+        session: &Session,
+    ) -> Result<String, Error> {
+        if self.in_inherits_from {
+            return Err(unsupported(
+                "an `InheritsFrom` policy inside a table policy an `InheritsFrom` reads",
+            ));
+        }
+        let mut arms = Vec::with_capacity(tables.len());
+        for name in tables {
+            let target = self.table(name)?;
+            let left = self.column_term(table, alias, table_column)?;
+            let right = self.table_identity(name)?;
+            let named = self.cmp(CmpOp::Eq, left, right)?;
+            let p = self.alias("p");
+            self.in_inherits_from = true;
+            let compiled = target
+                .inherited_clauses(operation)
+                .map(|clause| match clause {
+                    None => Ok("0".to_owned()),
+                    Some(policy) => {
+                        self.policy_expr(policy, target, &p, None, session, DEFAULT_INHERITS_DEPTH)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>();
+            self.in_inherits_from = false;
+            let mut conds = vec![
+                self.join_key((target, &p, "id"), (table, alias, id_column))?,
+                format!("({p}._state & {STATE_DELETED}) = 0"),
+            ];
+            // The row of that id on the named branch only (E2EE R19): the
+            // column holds the candidate's branch key as its `_branch`.
+            if let Some(branch) = branch_column {
+                conds.push(format!(
+                    "{p}._branch = {}",
+                    column_sql(table, alias, branch)?
+                ));
+            }
+            conds.extend(compiled?);
+            arms.push(and(&[
+                named,
+                semi_join(format!("{} AS {p}", self.source(target)?), conds),
+            ]));
+        }
+        Ok(or(&arms))
     }
 
     /// A row's ancestors through its own reference `via`, up to `bound`
@@ -2792,7 +3186,7 @@ impl<'a> Ctx<'a> {
                 let (table, alias) = scope
                     .outer
                     .ok_or_else(|| query_error("outer column outside a policy"))?;
-                self.column_term(table, alias, &column.column)
+                self.pinned_term(table, alias, &column.column)
             }
             RelationValueRef::FrontierColumn(_) => Err(unsupported("frontier columns")),
             RelationValueRef::RowId(row) => Ok(Term::Sql(self.row_id(rel, *row, scope)?)),
@@ -2949,8 +3343,28 @@ impl<'a> Ctx<'a> {
                     None => None,
                 };
                 let left = self.resolve_term(rel, left)?;
-                let right = self.rel_value_as(right, ty.as_ref(), rel, scope)?;
+                let right =
+                    self.unpinned(|ctx| ctx.rel_value_as(right, ty.as_ref(), rel, scope))?;
                 self.contains(left, right)
+            }
+            RelationPredicate::StartsWith { left, right }
+            | RelationPredicate::EndsWith { left, right } => {
+                let end = matches!(predicate, RelationPredicate::EndsWith { .. });
+                match self.rel_column_type(rel, left) {
+                    Some(ValueType::String) | None => {}
+                    Some(other) => {
+                        return Err(query_error(format!(
+                            "operand type mismatch: {} on {}, which has type {other:?}",
+                            if end { "ends with" } else { "starts with" },
+                            left.column
+                        )));
+                    }
+                }
+                let left = self.resolve_term(rel, left)?;
+                let right = self.unpinned(|ctx| {
+                    ctx.rel_value_as(right, Some(&ValueType::String), rel, scope)
+                })?;
+                self.affix(left, right, end)
             }
             RelationPredicate::Removed(removed) => match *removed {},
         })
@@ -3014,9 +3428,10 @@ fn outer_key_only(rel: &RelationExpr) -> bool {
     }
     fn predicate_refs(predicate: &RelationPredicate) -> usize {
         match predicate {
-            RelationPredicate::Cmp { right, .. } | RelationPredicate::Contains { right, .. } => {
-                refs(right)
-            }
+            RelationPredicate::Cmp { right, .. }
+            | RelationPredicate::Contains { right, .. }
+            | RelationPredicate::StartsWith { right, .. }
+            | RelationPredicate::EndsWith { right, .. } => refs(right),
             RelationPredicate::In { values, .. } => values.iter().map(refs).sum(),
             RelationPredicate::Not(payload) => predicate_refs(payload),
             RelationPredicate::Removed(removed) => match *removed {},
@@ -3256,7 +3671,105 @@ fn check_candidate(table: &Table, column: &str, option: &Operand) -> Result<(), 
     )))
 }
 
+/// What a column's type supports beyond what compiling a query checks: a
+/// JSON or bytes column takes no range comparison (`gt`, `gte`, `lt`,
+/// `lte`) and can't order a query, and a JSON column takes no `contains`.
+/// JSON is stored as text and bytes as a blob, so SQLite would compare
+/// them as such, which means nothing for either. Bytes keep `contains` (a
+/// byte subsequence, SPEC 19.5). Every other column type keeps what the
+/// engine supports. Run at `prepare` only ([`Ctx::validate_prepared`]).
+fn check_operators(
+    table: &Table,
+    filters: &[Predicate],
+    order_by: &[crate::query::OrderBy],
+) -> Result<(), Error> {
+    check_operators_by(&|column| table.column(column), filters, order_by)
+}
+
+/// [`check_operators`], with `lookup` finding the column a name in the
+/// query refers to (a flat join's names reach several tables).
+fn check_operators_by<'t, 'o>(
+    lookup: &dyn Fn(&str) -> Option<&'t crate::values::Column>,
+    filters: &[Predicate],
+    order_by: impl IntoIterator<Item = &'o crate::query::OrderBy>,
+) -> Result<(), Error> {
+    // `None`: the column supports everything; `Some(kind)`: it is one of
+    // the restricted kinds.
+    let restricted = |column: &str| {
+        let declared = lookup(column)?;
+        match type_kind(&declared.ty) {
+            Kind::Bytes => Some("bytes"),
+            Kind::Array => None,
+            _ if declared.json => Some("JSON"),
+            _ => None,
+        }
+    };
+    fn walk(
+        predicate: &Predicate,
+        restricted: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<(), Error> {
+        let (op, left, right) = match predicate {
+            Predicate::All(children) | Predicate::Any(children) => {
+                return children
+                    .iter()
+                    .try_for_each(|child| walk(child, restricted));
+            }
+            Predicate::Not(child) => return walk(child, restricted),
+            Predicate::Gt(l, r) => ("gt", l, r),
+            Predicate::Gte(l, r) => ("gte", l, r),
+            Predicate::Lt(l, r) => ("lt", l, r),
+            Predicate::Lte(l, r) => ("lte", l, r),
+            Predicate::Contains(l, r) => ("contains", l, r),
+            _ => return Ok(()),
+        };
+        for operand in [left, right] {
+            if let Operand::Column(column) = operand
+                && let Some(kind) = restricted(column)
+            {
+                if kind == "bytes" && op == "contains" {
+                    continue;
+                }
+                let supported = if kind == "bytes" {
+                    "eq, ne, in, notIn, contains, isNull or isNotNull"
+                } else {
+                    "eq, ne, in, notIn, isNull or isNotNull"
+                };
+                return Err(query_error(format!(
+                    "{kind} column \"{column}\" does not support \"{op}\"; use {supported}"
+                )));
+            }
+        }
+        Ok(())
+    }
+    for filter in filters {
+        walk(filter, &restricted)?;
+    }
+    for key in order_by {
+        if let Some(kind) = restricted(&key.column) {
+            return Err(query_error(format!(
+                "{kind} column \"{}\" cannot be used in orderBy",
+                key.column
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `contains` searches text, bytes or an array.
+/// A prefix or suffix test reads a text column only.
+fn check_affix_text(table: &Table, column: &str) -> Result<(), Error> {
+    let Some(declared) = table.column(column) else {
+        return Ok(());
+    };
+    match type_kind(&declared.ty) {
+        Kind::Text => Ok(()),
+        _ => Err(query_error(format!(
+            "operand type mismatch: starts/ends with on {column}, which has type {:?}",
+            declared.ty
+        ))),
+    }
+}
+
 fn check_haystack(table: &Table, column: &str) -> Result<(), Error> {
     let Some(declared) = table.column(column) else {
         return Ok(());
@@ -3624,6 +4137,22 @@ fn is_range(op: &CmpOp) -> bool {
     matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
 }
 
+/// `$createdBy.account` equal to a bound (non-null) account, as the
+/// creator codes interned for that account and then the rows that carry one
+/// of them. With an index on the stored code, a read seeks: it costs the
+/// rows it matches, not the rows the table holds. An account has one code
+/// per login identity; `IN` takes them all.
+///
+/// `+n` drops the key's integer affinity, which would otherwise stop SQLite
+/// using the index on the untyped stored column. The `IS NOT NULL` guard
+/// keeps the result true or false, as the `IS` comparison it replaces is,
+/// so `NOT` and `OR` around it read the same.
+fn creator_seek(code: &str, account: &str) -> String {
+    format!(
+        "({code} IS NOT NULL AND {code} IN (SELECT +n FROM _jazz_authors WHERE account = {account}))"
+    )
+}
+
 fn cmp_plain(op: &CmpOp, l: &str, r: &str) -> String {
     match op {
         CmpOp::Eq => format!("({l} IS {r})"),
@@ -3680,9 +4209,43 @@ fn literal_of(value: &Sql) -> Option<&[u8]> {
 }
 
 impl Ctx<'_> {
+    /// [`Self::column_term`] for a comparison in the root read policy:
+    /// a pinned column of the root row reads as its filter's placeholder
+    /// (see `root_rows`). Kept a plain SQL term, so the comparison is
+    /// compiled exactly as it is against the column; only its text
+    /// changes. Only comparison sites call this, never a function over
+    /// the column.
+    fn pinned_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
+        let term = self.column_term(table, alias, column)?;
+        if !self.pinning {
+            return Ok(term);
+        }
+        if let Term::Sql(sql) = &term
+            && let Some((_, placeholder)) = self.pins.iter().find(|(pinned, _)| pinned == sql)
+        {
+            return Ok(Term::Sql(placeholder.clone()));
+        }
+        Ok(term)
+    }
+
+    /// `body` with no pin in force: for operands that are a function's
+    /// arguments, where equal values need not be interchangeable.
+    fn unpinned<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let pinning = std::mem::replace(&mut self.pinning, false);
+        let result = body(self);
+        self.pinning = pinning;
+        result
+    }
+
     /// A column as an operand: a large-capable column compares by its cell.
     fn column_term(&self, table: &Table, alias: &str, column: &str) -> Result<Term, Error> {
         let sql = column_sql(table, alias, column)?;
+        if column == "$createdBy.account" {
+            return Ok(Term::Creator {
+                cell: sql,
+                code: stored_sql(alias, "$createdBy"),
+            });
+        }
         Ok(self.large_term(table, sql, column))
     }
 
@@ -3847,6 +4410,12 @@ impl Ctx<'_> {
         }
         Ok(match (left, right) {
             (Term::Missing | Term::NaN, _) | (_, Term::Missing | Term::NaN) => "0".to_owned(),
+            (Term::Creator { code, .. }, Term::Bound(value, sql))
+            | (Term::Bound(value, sql), Term::Creator { code, .. })
+                if op == CmpOp::Eq && !matches!(sql, Sql::Null) =>
+            {
+                creator_seek(&code, &value)
+            }
             // A range in a schema whose order is not tag order compares
             // ranks.
             (Term::Enum(column), right @ Term::Bound(..))
@@ -4041,6 +4610,44 @@ impl Ctx<'_> {
         format!("EXISTS (SELECT 1 FROM json_each({array}) WHERE value = {needle})")
     }
 
+    /// Text `left` starting (`end` false) or ending (`end` true) with text
+    /// `right`, bytewise on UTF-8. NULL on either side is false. Like
+    /// [`Self::contains`], a chunked cell is an INTEGER, not its value, and
+    /// matches nothing (SPEC 19.5).
+    fn affix(&mut self, left: Term, right: Term, end: bool) -> String {
+        let chunked = |term: &Term, sql: &str| {
+            matches!(term, Term::Large(_))
+                .then(|| format!("NOT {}", crate::large::chunked_sql(sql)))
+        };
+        let (Some(l), Some(r)) = (left.sql(), right.sql()) else {
+            return "0".to_owned();
+        };
+        let (lb, rb) = (format!("CAST({l} AS BLOB)"), format!("CAST({r} AS BLOB)"));
+        // `substr` and `length` count bytes on a BLOB. `substr` of an empty
+        // BLOB is NULL, so the empty needle is matched by length; NULL on
+        // either side leaves the test NULL, read as false.
+        let test = if end {
+            format!(
+                "({lb} IS NOT NULL AND (length({rb}) = 0 OR (length({lb}) >= length({rb}) \
+                 AND substr({lb}, length({lb}) - length({rb}) + 1) = {rb})))"
+            )
+        } else {
+            format!(
+                "({lb} IS NOT NULL AND (length({rb}) = 0 \
+                 OR substr({lb}, 1, length({rb})) = {rb}))"
+            )
+        };
+        let mut parts: Vec<String> = [chunked(&left, l), chunked(&right, r)]
+            .into_iter()
+            .flatten()
+            .collect();
+        parts.push(format!("COALESCE({test}, 0)"));
+        if parts.len() == 1 {
+            return parts.pop().expect("one part");
+        }
+        format!("({})", parts.join(" AND "))
+    }
+
     fn contains(&mut self, left: Term, right: Term) -> String {
         // Text containment reads an enum cell as its name.
         let names = |term: Term| match term {
@@ -4084,11 +4691,15 @@ impl Ctx<'_> {
             .into_iter()
             .map(|key| format!("{} {}", key.sql, key.direction))
             .collect();
-        let tie = match order.last().map(|key| key.direction) {
-            Some(OrderDirection::Desc) => "DESC",
-            _ => "ASC",
-        };
-        keys.push(format!("{alias}.id {tie}"));
+        // Ties break by row id, unless the order already ends with it (a
+        // second `id` key orders nothing, and makes SQLite sort more).
+        if order.last().is_none_or(|key| key.column != "id") {
+            let tie = match order.last().map(|key| key.direction) {
+                Some(OrderDirection::Desc) => "DESC",
+                _ => "ASC",
+            };
+            keys.push(format!("{alias}.id {tie}"));
+        }
         Ok(keys.join(", "))
     }
 
@@ -4124,6 +4735,37 @@ impl Ctx<'_> {
         }
         Ok(terms)
     }
+}
+
+/// Whether a filter `column IS literal` may pin `column` for the root's
+/// read policy: a number, bool or uuid cell compared as it is, so a value
+/// equal to it under `IS` stands in for it in every comparison. Not an
+/// enum, an array or JSON, an elided or author column, and not text or
+/// bytes: those are large-capable, and a large cell compares by its own
+/// rules (`cmp_large`), which a pin would bypass.
+fn pinnable(table: &Table, column: &str) -> bool {
+    let Some(col) = table.column(column) else {
+        return column == "id";
+    };
+    col.tags.is_none()
+        && crate::values::elided_as(column).is_none()
+        && crate::values::author_part(column).is_none()
+        && crate::values::author_record(column).is_none()
+        && !crate::large::large_capable(col)
+        && matches!(
+            table.column_type(column).map(unwrap_nullable_type),
+            Some(
+                ValueType::U8
+                    | ValueType::U16
+                    | ValueType::U32
+                    | ValueType::U64
+                    | ValueType::I32
+                    | ValueType::I64
+                    | ValueType::F64
+                    | ValueType::Bool
+                    | ValueType::Uuid
+            )
+        )
 }
 
 /// One order key: its SQL and its direction.
@@ -4182,6 +4824,148 @@ fn json_value(json: &serde_json::Value) -> Result<Value, Error> {
         },
         other => return Err(unsupported(format!("relation literal {other}"))),
     })
+}
+
+/// `target`'s `operation` policy split as a parent chain: when `table`
+/// inherits from its own rows through the scalar reference `via` and that
+/// policy is `base OR (guards AND INHERITS(operation, via))`, the other
+/// disjuncts, the guards a row meets to take the hop, and the hop's own
+/// depth bound. None when any of them inherits further: that case unrolls
+/// level by level.
+fn recursive_base<'p>(
+    table: &Table,
+    target: &'p Table,
+    operation: Operation,
+    via: &str,
+) -> Option<ParentChain<'p>> {
+    let array = |ty: &ValueType| match ty {
+        ValueType::Nullable(inner) => matches!(**inner, ValueType::Array(_)),
+        ty => matches!(ty, ValueType::Array(_)),
+    };
+    if target.stored != table.stored || target.column(via).is_none_or(|c| array(&c.ty)) {
+        return None;
+    }
+    let PolicyExpr::Or(parts) = target.policy(operation)? else {
+        return None;
+    };
+    let is_hop = |part: &PolicyExpr| {
+        matches!(part, PolicyExpr::Inherits { operation: op, via_column, .. }
+            if *op == operation && via_column == via)
+    };
+    let hop = |part: &'p PolicyExpr| -> Option<(Option<usize>, Vec<&'p PolicyExpr>)> {
+        let conds: Vec<&PolicyExpr> = match part {
+            PolicyExpr::And(conds) => conds.iter().collect(),
+            part => vec![part],
+        };
+        let mut hops = conds.iter().filter(|c| is_hop(c));
+        let Some(PolicyExpr::Inherits { max_depth, .. }) = hops.next() else {
+            return None;
+        };
+        if hops.next().is_some() {
+            return None;
+        }
+        let guards = conds.into_iter().filter(|c| !is_hop(c)).collect();
+        Some((*max_depth, guards))
+    };
+    let mut hops = parts.iter().filter_map(|part| hop(part).map(|h| (part, h)));
+    let (hop_part, (depth, guards)) = hops.next()?;
+    if hops.next().is_some() {
+        return None;
+    }
+    let base: Vec<&PolicyExpr> = parts
+        .iter()
+        .filter(|part| !std::ptr::eq(*part, hop_part))
+        .collect();
+    base.iter()
+        .chain(&guards)
+        .all(|part| !inherits(part))
+        .then_some(ParentChain {
+            base,
+            guards,
+            depth,
+        })
+}
+
+struct ParentChain<'p> {
+    base: Vec<&'p PolicyExpr>,
+    guards: Vec<&'p PolicyExpr>,
+    depth: Option<usize>,
+}
+
+fn inherits(policy: &PolicyExpr) -> bool {
+    match policy {
+        PolicyExpr::Inherits { .. }
+        | PolicyExpr::InheritsReferencing { .. }
+        | PolicyExpr::InheritsFrom { .. } => true,
+        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts.iter().any(inherits),
+        PolicyExpr::Not(inner) => inherits(inner),
+        PolicyExpr::Exists { condition, .. } => inherits(condition),
+        _ => false,
+    }
+}
+
+/// The part each of `compiled`'s projected columns is read in: a partial
+/// selection names a large-capable column of the root table of a plain row
+/// query, read in a part its kind has.
+fn partial_projection(
+    schema: &Schema,
+    table: &str,
+    partial: &[crate::query::PartialSelect],
+    compiled: &Compiled,
+) -> Result<Vec<Option<crate::query::Part>>, Error> {
+    use crate::query::Part;
+    use jazz_types::large_values::LargeValueKind as Kind;
+    if compiled.aggregate || compiled.union || compiled.joined > 0 {
+        return Err(unsupported(
+            "partial large-value selections in aggregate, union or joined queries",
+        ));
+    }
+    let table = schema.table(table)?;
+    let mut out = vec![None; compiled.projection.len()];
+    for selected in partial {
+        let column = table
+            .column(&selected.column)
+            .filter(|column| crate::large::large_capable(column))
+            .ok_or_else(|| {
+                query_error(format!(
+                    "partial selection of {:?} needs a text, bytes or JSON column",
+                    selected.column
+                ))
+            })?;
+        let kind = crate::large::kind(column);
+        let fits = matches!(
+            (&selected.part, kind),
+            (Part::Bytes { .. }, Kind::Bytes)
+                | (Part::TextUtf16 { .. } | Part::TextUtf8 { .. }, Kind::String)
+                | (Part::JsonPointer(_), Kind::Json)
+        );
+        if !fits {
+            return Err(query_error(format!(
+                "partial selection of {:?} does not fit its column's kind",
+                selected.column
+            )));
+        }
+        if let Part::Bytes { from, to } | Part::TextUtf16 { from, to } | Part::TextUtf8 { from, to } =
+            &selected.part
+            && from > to
+        {
+            return Err(query_error(format!(
+                "partial selection of {:?} ends before it starts",
+                selected.column
+            )));
+        }
+        // A compilation that projects no such column (one reading only the
+        // rows' ids) reads none of it.
+        let Some(index) = compiled
+            .projection
+            .iter()
+            .position(|(name, ..)| *name == column.name)
+        else {
+            continue;
+        };
+        out[index] = Some(selected.part.clone());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -4350,144 +5134,42 @@ mod tests {
             assert_eq!(plain_exists(sql), None, "{sql}");
         }
     }
-}
 
-/// `target`'s `operation` policy split as a parent chain: when `table`
-/// inherits from its own rows through the scalar reference `via` and that
-/// policy is `base OR (guards AND INHERITS(operation, via))`, the other
-/// disjuncts, the guards a row meets to take the hop, and the hop's own
-/// depth bound. None when any of them inherits further: that case unrolls
-/// level by level.
-fn recursive_base<'p>(
-    table: &Table,
-    target: &'p Table,
-    operation: Operation,
-    via: &str,
-) -> Option<ParentChain<'p>> {
-    let array = |ty: &ValueType| match ty {
-        ValueType::Nullable(inner) => matches!(**inner, ValueType::Array(_)),
-        ty => matches!(ty, ValueType::Array(_)),
-    };
-    if target.stored != table.stored || target.column(via).is_none_or(|c| array(&c.ty)) {
-        return None;
-    }
-    let PolicyExpr::Or(parts) = target.policy(operation)? else {
-        return None;
-    };
-    let is_hop = |part: &PolicyExpr| {
-        matches!(part, PolicyExpr::Inherits { operation: op, via_column, .. }
-            if *op == operation && via_column == via)
-    };
-    let hop = |part: &'p PolicyExpr| -> Option<(Option<usize>, Vec<&'p PolicyExpr>)> {
-        let conds: Vec<&PolicyExpr> = match part {
-            PolicyExpr::And(conds) => conds.iter().collect(),
-            part => vec![part],
-        };
-        let mut hops = conds.iter().filter(|c| is_hop(c));
-        let Some(PolicyExpr::Inherits { max_depth, .. }) = hops.next() else {
-            return None;
-        };
-        if hops.next().is_some() {
-            return None;
+    /// A creator seek has the value of the comparison it replaced on every
+    /// row, a row whose stored code is NULL included: true or false, never
+    /// NULL, so a bare `NOT` or `OR` around it selects the same rows.
+    /// (The compiler's own `NOT` is `NOT COALESCE(.., 0)`, which would hide
+    /// a NULL; the seek does not lean on that.)
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_creator_seek_reads_as_the_comparison_it_replaced() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _jazz_authors (n INTEGER PRIMARY KEY, account BLOB);
+             INSERT INTO _jazz_authors VALUES (1, X'0A'), (2, X'0A'), (3, X'0B');
+             CREATE TABLE t (id INTEGER, code);
+             INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, NULL), (5, 9);",
+        )
+        .unwrap();
+        let old = "((SELECT account FROM _jazz_authors WHERE n = t.code) IS ?1)";
+        let new = super::creator_seek("t.code", "?1");
+        // alice (two codes), bob, and an account with no code.
+        for account in [[0x0a], [0x0b], [0x0c]] {
+            for wrap in ["{}", "NOT {}", "({} OR 0)", "NOT ({} OR 0)", "({} AND 1)"] {
+                let values = |check: &str| -> Vec<(i64, Option<i64>)> {
+                    let sql = format!(
+                        "SELECT id, {} FROM t ORDER BY id",
+                        wrap.replace("{}", check)
+                    );
+                    let mut statement = conn.prepare(&sql).unwrap();
+                    statement
+                        .query_map([account.to_vec()], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect()
+                };
+                assert_eq!(values(&new), values(old), "{wrap} for account {account:?}");
+            }
         }
-        let guards = conds.into_iter().filter(|c| !is_hop(c)).collect();
-        Some((*max_depth, guards))
-    };
-    let mut hops = parts.iter().filter_map(|part| hop(part).map(|h| (part, h)));
-    let (hop_part, (depth, guards)) = hops.next()?;
-    if hops.next().is_some() {
-        return None;
     }
-    let base: Vec<&PolicyExpr> = parts
-        .iter()
-        .filter(|part| !std::ptr::eq(*part, hop_part))
-        .collect();
-    base.iter()
-        .chain(&guards)
-        .all(|part| !inherits(part))
-        .then_some(ParentChain {
-            base,
-            guards,
-            depth,
-        })
-}
-
-struct ParentChain<'p> {
-    base: Vec<&'p PolicyExpr>,
-    guards: Vec<&'p PolicyExpr>,
-    depth: Option<usize>,
-}
-
-fn inherits(policy: &PolicyExpr) -> bool {
-    match policy {
-        PolicyExpr::Inherits { .. } | PolicyExpr::InheritsReferencing { .. } => true,
-        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts.iter().any(inherits),
-        PolicyExpr::Not(inner) => inherits(inner),
-        PolicyExpr::Exists { condition, .. } => inherits(condition),
-        _ => false,
-    }
-}
-
-/// The part each of `compiled`'s projected columns is read in: a partial
-/// selection names a large-capable column of the root table of a plain row
-/// query, read in a part its kind has.
-fn partial_projection(
-    schema: &Schema,
-    table: &str,
-    partial: &[crate::query::PartialSelect],
-    compiled: &Compiled,
-) -> Result<Vec<Option<crate::query::Part>>, Error> {
-    use crate::query::Part;
-    use jazz_types::large_values::LargeValueKind as Kind;
-    if compiled.aggregate || compiled.union || compiled.joined > 0 {
-        return Err(unsupported(
-            "partial large-value selections in aggregate, union or joined queries",
-        ));
-    }
-    let table = schema.table(table)?;
-    let mut out = vec![None; compiled.projection.len()];
-    for selected in partial {
-        let column = table
-            .column(&selected.column)
-            .filter(|column| crate::large::large_capable(column))
-            .ok_or_else(|| {
-                query_error(format!(
-                    "partial selection of {:?} needs a text, bytes or JSON column",
-                    selected.column
-                ))
-            })?;
-        let kind = crate::large::kind(column);
-        let fits = matches!(
-            (&selected.part, kind),
-            (Part::Bytes { .. }, Kind::Bytes)
-                | (Part::TextUtf16 { .. } | Part::TextUtf8 { .. }, Kind::String)
-                | (Part::JsonPointer(_), Kind::Json)
-        );
-        if !fits {
-            return Err(query_error(format!(
-                "partial selection of {:?} does not fit its column's kind",
-                selected.column
-            )));
-        }
-        if let Part::Bytes { from, to } | Part::TextUtf16 { from, to } | Part::TextUtf8 { from, to } =
-            &selected.part
-            && from > to
-        {
-            return Err(query_error(format!(
-                "partial selection of {:?} ends before it starts",
-                selected.column
-            )));
-        }
-        // A compilation that projects no such column (one reading only the
-        // rows' ids) reads none of it.
-        let Some(index) = compiled
-            .projection
-            .iter()
-            .position(|(name, ..)| *name == column.name)
-        else {
-            continue;
-        };
-        out[index] = Some(selected.part.clone());
-    }
-    Ok(out)
 }

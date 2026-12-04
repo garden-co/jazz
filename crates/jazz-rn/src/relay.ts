@@ -67,6 +67,10 @@ export type NativeForegroundRuntimeFactory = {
 export type NativeForegroundRuntime = {
   /** Additive capability; absent on native builds predating snapshot capture. */
   readonly supportsSnapshotCapture?: boolean;
+  /** Whether store requests wake the scheduler, including during encryption open. */
+  readonly supportsStoreWake?: boolean;
+  /** Additive capability; absent on native builds with only store wakes. */
+  readonly supportsEncryptionStateWake?: boolean;
   execute(command: Uint8Array): Uint8Array;
   tick(): void;
   /** Native typed liveness; unexpected native failures still throw. */
@@ -178,6 +182,13 @@ export type NativeForegroundCommand =
   | { type: "uploadStatus" }
   /** Delete the scope's local store (ABI 6). */
   | { type: "deleteStore" }
+  /** Ids of `table`'s rows with a write the server has not decided yet (append-only command). */
+  | { type: "pendingUploadRows"; table: string }
+  | { type: "encryptionOpen" }
+  | { type: "takeStoreRequests" }
+  | { type: "replyStore"; id: string; ok: boolean; payload: string }
+  | { type: "encryptionCall"; op: string; argsJson: string }
+  | { type: "takeEncryptionReports" }
   | {
       type: "beginStreamingMutation";
       mutation: "insert" | "update" | "upsert";
@@ -196,6 +207,15 @@ export type NativeForegroundCommand =
       patch: Uint8Array;
       descriptorsJson: string;
       updatedAtMs?: number;
+    }
+  | {
+      /** Append-only (tag 47): an older native build answers it with an error. */
+      type: "updateLargeValuesWithOptions";
+      table: string;
+      rowId: Uint8Array;
+      patch: Uint8Array;
+      descriptorsJson: string;
+      optionsJson: string;
     };
 /** The existing core transaction semantics selected by the foreground codec. */
 export type NativeForegroundTransactionKind = "mergeable" | "serializable";
@@ -219,7 +239,16 @@ export type NativeForegroundResponse =
     }
   | { type: "probe"; abiVersion: number }
   | { type: "ticked" }
-  | { type: "rows"; rows: Uint8Array }
+  | {
+      type: "rows";
+      rows: Uint8Array;
+      /**
+       * A one-shot read's rows left out because the encryption runtime could
+       * not open them, as a JSON array of `{ table, id, column, code }`;
+       * absent when it left none out.
+       */
+      unreadable?: string;
+    }
   | { type: "subscribed"; subscription: number }
   | { type: "subscriptionEvents"; events: NativeForegroundSubscriptionEvent[] }
   | { type: "unsubscribed"; closed: boolean }
@@ -232,6 +261,7 @@ export type NativeForegroundResponse =
       code?: string;
       /** The stable core `Reason` name when the core error has one. */
       reasonName?: string;
+      space?: { scopeId: string; identifier: string };
     }
   | { type: "cancelled"; cancelled: boolean }
   | { type: "transactionOpened"; transaction: number }
@@ -273,7 +303,14 @@ export type NativeForegroundResponse =
   | { type: "slowQueryThresholdSet" }
   | { type: "pendingUploadCount"; count: number }
   | { type: "uploadStatus"; statusJson: string }
-  | { type: "storeDeleted"; pendingUploads: number };
+  | { type: "storeDeleted"; pendingUploads: number }
+  /** Row ids, 16 bytes each, sorted. */
+  | { type: "pendingUploadRows"; rows: Uint8Array[] }
+  | { type: "encryptionOpen"; ready: boolean }
+  | { type: "storeRequests"; requests: string[] }
+  | { type: "storeReply"; accepted: boolean }
+  | { type: "encryptionResult"; json: string }
+  | { type: "encryptionReports"; reports: string[] };
 
 export type NativeForegroundSubscriptionEvent =
   | {
@@ -283,6 +320,14 @@ export type NativeForegroundSubscriptionEvent =
       tier: string;
       delta: Uint8Array;
       terminalOperations?: unknown[];
+      /**
+       * The rows the result leaves out because the encryption runtime could
+       * not open them, as a JSON array of `{ table, id, column, code }`. Set
+       * on a delta that changed the list, which it replaces, and on a reset
+       * that leaves rows out; absent when the list is unchanged (on a reset:
+       * none left out).
+       */
+      unreadable?: string;
     }
   | { type: "rejected"; reason: string }
   | { type: "closed" };
@@ -293,13 +338,32 @@ function foregroundRuntimeInstallationError(): Error {
   );
 }
 
+/**
+ * The app's native build links a Jazz relay of another ABI than this
+ * JavaScript bundle speaks: a JS bundle and a native build from different
+ * Jazz versions (an OTA update over an older binary, a stale dev build).
+ * `code` is stable and is what hosts match (jazz-tools turns it into its
+ * public `NativeRelayVersionMismatchError`); the message names both
+ * versions. Not exported: the relay module's surface stays exact.
+ */
+class NativeRelayAbiMismatchError extends Error {
+  readonly code = "native-relay-abi-mismatch" as const;
+  constructor(
+    readonly nativeAbi: number,
+    readonly javascriptAbi: { readonly minimum: number; readonly maximum: number },
+  ) {
+    super(
+      `Jazz native relay ABI ${nativeAbi} is incompatible with JavaScript ABI ${javascriptAbi.minimum}..=${javascriptAbi.maximum}; install a matching native development or release build.`,
+    );
+    this.name = "NativeRelayAbiMismatchError";
+  }
+}
+
 function requireCompatibleRelay() {
   const relay = requireNativeRelay();
   const nativeAbi = relay.getAbiVersion();
   if (nativeAbi < NATIVE_RELAY_ABI.minimum || nativeAbi > NATIVE_RELAY_ABI.maximum) {
-    throw new Error(
-      `Jazz native relay ABI ${nativeAbi} is incompatible with JavaScript ABI ${NATIVE_RELAY_ABI.minimum}..=${NATIVE_RELAY_ABI.maximum}; install a matching native development or release build.`,
-    );
+    throw new NativeRelayAbiMismatchError(nativeAbi, NATIVE_RELAY_ABI);
   }
   return relay;
 }
@@ -382,6 +446,8 @@ export function installNativeForegroundRuntime(): NativeForegroundRuntimeFactory
           : undefined;
       return {
         supportsSnapshotCapture: foreground.supportsSnapshotCapture === true,
+        supportsStoreWake: foreground.supportsStoreWake === true,
+        supportsEncryptionStateWake: foreground.supportsEncryptionStateWake === true,
         isClosed:
           typeof foreground.isClosed === "function" ? () => foreground.isClosed!() : undefined,
         execute(command: Uint8Array): Uint8Array {
@@ -427,6 +493,27 @@ export function encodeNativeForegroundCommand(command: NativeForegroundCommand):
   if (command.type === "pendingUploadCount") return Uint8Array.of(38);
   if (command.type === "uploadStatus") return Uint8Array.of(39);
   if (command.type === "deleteStore") return Uint8Array.of(40);
+  if (command.type === "pendingUploadRows") {
+    return concatForegroundBytes(Uint8Array.of(41), encodeForegroundString(command.table));
+  }
+  if (command.type === "encryptionOpen") return Uint8Array.of(42);
+  if (command.type === "takeStoreRequests") return Uint8Array.of(43);
+  if (command.type === "replyStore") {
+    return concatForegroundBytes(
+      Uint8Array.of(44),
+      encodeForegroundString(command.id),
+      Uint8Array.of(command.ok ? 1 : 0),
+      encodeForegroundString(command.payload),
+    );
+  }
+  if (command.type === "encryptionCall") {
+    return concatForegroundBytes(
+      Uint8Array.of(45),
+      encodeForegroundString(command.op),
+      encodeForegroundString(command.argsJson),
+    );
+  }
+  if (command.type === "takeEncryptionReports") return Uint8Array.of(46);
   if (command.type === "takeSlowQueryReport") {
     return concatForegroundBytes(
       Uint8Array.of(36),
@@ -608,6 +695,16 @@ export function encodeNativeForegroundCommand(command: NativeForegroundCommand):
         : concatForegroundBytes(Uint8Array.of(1), encodeForegroundU64(command.updatedAtMs)),
     );
   }
+  if (command.type === "updateLargeValuesWithOptions") {
+    return concatForegroundBytes(
+      Uint8Array.of(47),
+      encodeForegroundString(command.table),
+      encodeForegroundId(command.rowId, "row id"),
+      encodeForegroundBytes(command.patch),
+      encodeForegroundString(command.descriptorsJson),
+      encodeForegroundString(command.optionsJson),
+    );
+  }
   throw new Error("Unsupported native foreground command");
 }
 /** Decode the first vertical-slice foreground NativeDb response vocabulary. */
@@ -752,6 +849,14 @@ export function decodeNativeForegroundResponse(bytes: Uint8Array): NativeForegro
     };
   if (tag === 22 && bytes.length === 2 && (bytes[1] === 0 || bytes[1] === 1))
     return { type: "streamingMutationAborted", aborted: bytes[1] === 1 };
+  if (tag === 39) {
+    const [code, a] = decodeForegroundPrefixedString(bytes, 1, "error code");
+    const [reasonName, b] = decodeForegroundPrefixedString(bytes, a, "error reason name");
+    const [reason, c] = decodeForegroundPrefixedString(bytes, b, "operation error");
+    const [scopeId, d] = decodeForegroundPrefixedString(bytes, c, "space scope");
+    const identifier = decodeForegroundString(bytes.subarray(d), "space identifier");
+    return { type: "operationError", code, reasonName, reason, space: { scopeId, identifier } };
+  }
   if (tag === 25) {
     // CodedOperationError: postcard code string, optional reason name, then
     // the reason string.
@@ -845,6 +950,47 @@ export function decodeNativeForegroundResponse(bytes: Uint8Array): NativeForegro
       type: "storeDeleted",
       pendingUploads: decodeForegroundU64(bytes.subarray(1), "deleted store's pending uploads"),
     };
+  }
+  if (tag === 32) {
+    return {
+      type: "pendingUploadRows",
+      rows: decodeForegroundIds(bytes.subarray(1), "pending upload rows"),
+    };
+  }
+  if (tag === 33 && bytes.length === 2 && (bytes[1] === 0 || bytes[1] === 1)) {
+    return { type: "encryptionOpen", ready: bytes[1] === 1 };
+  }
+  if (tag === 34) {
+    return { type: "storeRequests", requests: decodeForegroundStrings(bytes, "store requests") };
+  }
+  if (tag === 35 && bytes.length === 2 && (bytes[1] === 0 || bytes[1] === 1)) {
+    return { type: "storeReply", accepted: bytes[1] === 1 };
+  }
+  if (tag === 36) {
+    return {
+      type: "encryptionResult",
+      json: decodeForegroundString(bytes.subarray(1), "encryption result"),
+    };
+  }
+  if (tag === 37) {
+    return {
+      type: "encryptionReports",
+      reports: decodeForegroundStrings(bytes, "encryption reports"),
+    };
+  }
+  if (tag === 38) {
+    // ReportedRows: the rows, then the rows left out as JSON.
+    let lengthEnd = 1;
+    while (lengthEnd < bytes.length && (bytes[lengthEnd]! & 0x80) !== 0) lengthEnd++;
+    if (lengthEnd >= bytes.length)
+      throw new Error("Jazz native foreground returned malformed reported rows");
+    const length = decodeForegroundU64(bytes.subarray(1, lengthEnd + 1), "reported rows length");
+    const rowsEnd = lengthEnd + 1 + length;
+    if (rowsEnd > bytes.length)
+      throw new Error("Jazz native foreground returned malformed reported rows");
+    const unreadable = decodeForegroundString(bytes.subarray(rowsEnd), "unreadable rows");
+    assertUnreadableJson(unreadable);
+    return { type: "rows", rows: bytes.slice(lengthEnd + 1, rowsEnd), unreadable };
   }
   if (
     tag === 16 &&
@@ -970,6 +1116,23 @@ function decodeForegroundBytes(bytes: Uint8Array, label: string): Uint8Array {
   throw new Error(`Jazz native foreground returned malformed ${label}`);
 }
 
+/** A postcard `Vec<[u8; 16]>`: a count, then 16 bytes per id. */
+function decodeForegroundIds(bytes: Uint8Array, label: string): Uint8Array[] {
+  let count = 0;
+  let multiplier = 1;
+  for (let index = 0; index < bytes.length && index < 10; index += 1) {
+    const byte = bytes[index]!;
+    count += (byte & 0x7f) * multiplier;
+    if ((byte & 0x80) === 0) {
+      const body = bytes.subarray(index + 1);
+      if (!Number.isSafeInteger(count) || body.byteLength !== count * 16) break;
+      return Array.from({ length: count }, (_, n) => body.subarray(n * 16, n * 16 + 16));
+    }
+    multiplier *= 128;
+  }
+  throw new Error(`Jazz native foreground returned malformed ${label}`);
+}
+
 /** A postcard length-prefixed string at `start`, and the offset after it. */
 function decodeForegroundPrefixedString(
   bytes: Uint8Array,
@@ -988,6 +1151,23 @@ function decodeForegroundPrefixedString(
 function decodeForegroundString(bytes: Uint8Array, label: string): string {
   const encoded = decodeForegroundBytes(bytes, label);
   return decodeForegroundUtf8(encoded, 0, encoded.byteLength, label);
+}
+
+/** A postcard vector of length-prefixed strings, following the command tag. */
+function decodeForegroundStrings(bytes: Uint8Array, label: string): string[] {
+  let end = 1;
+  while (end < bytes.length && (bytes[end]! & 0x80) !== 0) end++;
+  const count = decodeForegroundU64(bytes.subarray(1, end + 1), `${label} count`);
+  let offset = end + 1;
+  if (count > bytes.length - offset) throw new Error(`Malformed native operation ${label}`);
+  const strings: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const [value, next] = decodeForegroundPrefixedString(bytes, offset, label);
+    strings.push(value);
+    offset = next;
+  }
+  if (offset !== bytes.length) throw new Error(`Malformed native operation ${label}`);
+  return strings;
 }
 
 function decodeForegroundSubscriptionEvents(
@@ -1014,7 +1194,7 @@ function decodeForegroundSubscriptionEvents(
   const events: NativeForegroundSubscriptionEvent[] = [];
   for (let index = 0; index < count; index += 1) {
     const tag = readVarint();
-    if (tag === 0 || tag === 3) {
+    if (tag === 0 || tag === 3 || tag === 4) {
       const reset = bytes[offset++];
       const settled = bytes[offset++];
       if ((reset !== 0 && reset !== 1) || (settled !== 0 && settled !== 1))
@@ -1037,6 +1217,13 @@ function decodeForegroundSubscriptionEvents(
           throw new Error("Jazz native foreground returned malformed terminal operations");
         terminalOperations = parsed;
       }
+      let unreadable: string | undefined;
+      if (tag === 4) {
+        const length = readVarint();
+        unreadable = decodeForegroundUtf8(bytes, offset, length, "unreadable rows");
+        offset += length;
+        assertUnreadableJson(unreadable);
+      }
       events.push({
         type: "delta",
         reset: reset === 1,
@@ -1044,6 +1231,7 @@ function decodeForegroundSubscriptionEvents(
         tier,
         delta,
         ...(terminalOperations === undefined ? {} : { terminalOperations }),
+        ...(unreadable === undefined ? {} : { unreadable }),
       });
     } else if (tag === 1) {
       const length = readVarint();
@@ -1056,6 +1244,18 @@ function decodeForegroundSubscriptionEvents(
   if (offset !== bytes.length)
     throw new Error("Jazz native foreground returned trailing subscription bytes");
   return events;
+}
+
+/** Fail closed on a list of unreadable rows that is not a JSON array. */
+function assertUnreadableJson(json: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    parsed = undefined;
+  }
+  if (!Array.isArray(parsed))
+    throw new Error("Jazz native foreground returned malformed unreadable rows");
 }
 
 // Bounded so `fromCharCode.apply` stays well under engine argument limits.

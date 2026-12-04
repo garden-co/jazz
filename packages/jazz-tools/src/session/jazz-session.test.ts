@@ -477,6 +477,30 @@ describe("JazzSession lifecycle", () => {
     consumer.release();
     await app.close();
   });
+  it("refuses session.db while a device link is pending", async () => {
+    const f = await setup();
+    const app = ownJazzSession({}, async () => f.session);
+    await tick();
+    await app.createDeviceAccount();
+    const consumer = attachJazzSessionConsumer(app);
+    const linking = app.linkDeviceAccount();
+    try {
+      await tick();
+      expect(app.getSnapshot()).toMatchObject({
+        status: "transitioning",
+        pending: "linkDeviceAccount",
+      });
+      expect(() => app.db).toThrow(
+        'session.db: there is no Db while the session is transitioning: wait for status "ready"',
+      );
+      expect(f.events).not.toContain("link");
+    } finally {
+      consumer.release();
+      await linking;
+      await app.close();
+    }
+  });
+
   it("repeats failed manual linking but only reopens after successful linking", async () => {
     const f = await setup();
     const app = ownJazzSession({}, async () => f.session);
@@ -592,7 +616,7 @@ describe("JazzSession surface", () => {
     await device.createDeviceAccount();
     // This fake device account has no key material: the export reached the
     // account's own credentials (real keys: create-jazz-session.device-only).
-    expect(() => device.exportDeviceKey()).toThrow("local_first_recovery_unavailable");
+    expect(() => device.exportDeviceKey()).toThrow("device_account_recovery_unavailable");
     await device.close();
   });
   it("refuses operations once closed", async () => {

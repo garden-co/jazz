@@ -69,10 +69,14 @@ export const jazz = createJazz({
 
   // Where the data lives: one core per Vercel environment,
   // so production, each preview and development are apart.
-  // On your own servers: sqlite({ path: "./data" }).
-  // Also coming soon: cloudflare().
+  // On your own servers: sqlite({ path: "./data", blobs: files() }).
+  // On Cloudflare, inside jazzWorker: durableObjects({ binding: env.JAZZ }).
   store: vercel({
+    blobs: "sqlite",
     namespace: ({ environment }) => environment,
+    // Where the cores run and keep their data: your
+    // functions' region, fixed once a core exists.
+    region: "iad1",
   }),
 
   // Who is signed in, from Better Auth, WorkOS, any other

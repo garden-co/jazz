@@ -9,6 +9,7 @@
 //! while a NULL write against a concurrent edit goes to the later write.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 #[path = "common/duplex_transport.rs"]
 mod duplex_transport;
@@ -38,16 +39,43 @@ use common::{allow_all_policies, compile_schema};
 const MAX_TURNS: usize = 400;
 const CORE: u8 = 0xc0;
 
+thread_local! {
+    /// The merge-function version `docs.body` pins, if any, for this test's
+    /// nodes: set through [`BodyMergeFn`], which unsets it when the test ends.
+    static BODY_MERGE_FN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pins `docs.body` to `version` on this thread until dropped, so a pin
+/// never outlives its test, even where tests share a thread.
+struct BodyMergeFn;
+
+impl BodyMergeFn {
+    fn pin(version: u32) -> Self {
+        BODY_MERGE_FN.set(Some(version));
+        BodyMergeFn
+    }
+}
+
+impl Drop for BodyMergeFn {
+    fn drop(&mut self) {
+        BODY_MERGE_FN.set(None);
+    }
+}
+
 fn schema() -> JazzSchema {
     let column = |name: &str| {
         ColumnDescriptor::new(name, ColumnType::Text).default(PublicValue::Text(String::new()))
     };
     let merging = |name: &str, strategy| column(name).merge_strategy(strategy);
+    let body = match BODY_MERGE_FN.get() {
+        Some(version) => merging("body", ColumnMergeStrategy::Text).merge_fn(version),
+        None => merging("body", ColumnMergeStrategy::Text),
+    };
     compile_schema(&Schema::from([(
         TableName::new("docs"),
         TableSchema {
             columns: RowDescriptor::new(vec![
-                merging("body", ColumnMergeStrategy::Text),
+                body,
                 merging("notes", ColumnMergeStrategy::Markdown),
                 merging("page", ColumnMergeStrategy::Html),
                 column("title"),
@@ -155,7 +183,7 @@ impl Net {
         let i = self.clients.len();
         let node = 0x50 + i as u8;
         let db = open(node, author(node));
-        db.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(db.set_remote_link_hint(RemoteLinkHint::Live));
         self.clients.push(Client {
             node,
             db,
@@ -186,14 +214,16 @@ impl Net {
         let client = &mut self.clients[i];
         let up = client.up.take().expect("online");
         assert!(client.db.detach_connection(&up));
-        client.db.set_remote_link_hint(RemoteLinkHint::Failed);
+        jazz::db::block_on(client.db.set_remote_link_hint(RemoteLinkHint::Failed));
     }
 
     fn online(&mut self, i: usize) {
         self.connect(i);
-        self.clients[i]
-            .db
-            .set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(
+            self.clients[i]
+                .db
+                .set_remote_link_hint(RemoteLinkHint::Live),
+        );
         self.pump();
     }
 
@@ -539,7 +569,7 @@ fn a_chain_merges_over_its_value_as_sent_after_the_authority_restarts() {
     // writes again before she hears back: her second is built on her first
     // as she sent it.
     net.connect(0);
-    net.db(0).set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(net.db(0).set_remote_link_hint(RemoteLinkHint::Live));
     block_on(net.db(0).tick()).unwrap();
     block_on(net.core.tick()).unwrap();
     assert_eq!(Net::read(&net.core, row, "body"), "Hello! world");
@@ -893,4 +923,122 @@ fn a_merge_past_its_budget_is_reported_to_the_host() {
         (Vec::new(), 0),
         "taken once"
     );
+}
+
+/// A column pinned to merge-function version 1 merges exactly as one that
+/// names no version (SPEC 4 `INV-HIST-24`): existing apps, unpinned, merge
+/// with version 1.
+///
+/// ```text
+/// alice ──"The black cat sat."──┐
+///                               ├─► core merges by version 1 ─► "The black cat slept."
+/// bob   ──"The cat slept."──────┘
+/// ```
+#[test]
+fn a_column_pinned_to_version_1_merges_as_an_unpinned_one() {
+    let _pin = BodyMergeFn::pin(1);
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "The cat sat.")]);
+    net.offline(0);
+    net.offline(1);
+    let alice = net.edit(0, row, &[("body", "The black cat sat.")]);
+    let bob = net.edit(1, row, &[("body", "The cat slept.")]);
+    net.online(0);
+    net.settle(0, alice);
+    net.online(1);
+    net.settle(1, bob);
+    net.assert_everywhere(row, "body", "The black cat slept.");
+}
+
+/// A column pinned to a merge-function version this build doesn't
+/// implement (as an older server would see a newer deploy's pin) is never
+/// merged by another version: the write that needs the merge is refused
+/// (`write_rejected`, reason `unsupported_merge_function`), and the column keeps the value it had.
+///
+/// ```text
+/// alice ──edit──► core (accepts: nothing to merge)
+/// bob   ──edit──► core ──needs a merge by version 2 ──✗── refused
+/// ```
+#[test]
+fn a_merge_by_an_unimplemented_version_is_refused_not_run() {
+    let _pin = BodyMergeFn::pin(2);
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "The cat sat.")]);
+    net.offline(0);
+    net.offline(1);
+    let alice = net.edit(0, row, &[("body", "The black cat sat.")]);
+    let bob = net.edit(1, row, &[("body", "The cat slept.")]);
+    net.online(0);
+    net.settle(0, alice);
+    net.online(1);
+    let refused = net
+        .drive(net.db(1).wait_for_transaction(bob, DurabilityTier::Global))
+        .expect_err("the merge is refused");
+    assert_eq!(refused.code.as_str(), "write_rejected", "{refused:?}");
+    assert_eq!(
+        refused.reason.map(|reason| reason.as_str()),
+        Some("unsupported_merge_function"),
+        "{refused:?}"
+    );
+    net.pump();
+    net.assert_everywhere(row, "body", "The black cat sat.");
+}
+
+/// A merge decision reads only the row's versions from what the write was
+/// built on up to the write (SPEC 4 §4.3), never the row's whole history:
+/// on the fast path, and when it merges.
+#[test]
+fn a_merge_decision_reads_only_the_versions_since_the_write_s_base() {
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "The cat sat."), ("title", "0")]);
+    // A long history the decisions below must not read.
+    for n in 1..=40 {
+        let tx = net.edit(1, row, &[("title", &n.to_string())]);
+        net.settle(1, tx);
+    }
+    // Nothing concurrent: the base and nothing else.
+    let before = net.core.decision_reads_for_test();
+    let fast = net.edit(0, row, &[("body", "The cat sat down.")]);
+    net.settle(0, fast);
+    assert_eq!(net.core.decision_reads_for_test() - before, 1);
+    // Concurrent edits to the body: the base, the two versions alice
+    // missed, and nothing older.
+    net.offline(0);
+    let alice = net.edit(0, row, &[("body", "The black cat sat down.")]);
+    let bob = net.edit(1, row, &[("title", "bob")]);
+    net.settle(1, bob);
+    let carol = net.edit(1, row, &[("body", "The cat sat down!")]);
+    net.settle(1, carol);
+    let before = net.core.decision_reads_for_test();
+    net.online(0);
+    net.settle(0, alice);
+    assert_eq!(net.core.decision_reads_for_test() - before, 3);
+    net.assert_everywhere(row, "body", "The black cat sat down!");
+}
+
+/// An offline chain's decision reads down to its floor, link by link, and
+/// no further.
+#[test]
+fn a_chain_s_merge_decision_reads_down_to_its_floor_only() {
+    let mut net = Net::new(2);
+    let row = net.seed(0, &[("body", "one two three"), ("title", "0")]);
+    for n in 1..=40 {
+        let tx = net.edit(1, row, &[("title", &n.to_string())]);
+        net.settle(1, tx);
+    }
+    net.offline(0);
+    let first = net.edit(0, row, &[("body", "one two three four")]);
+    let second = net.edit(0, row, &[("title", "alice")]);
+    let third = net.edit(0, row, &[("body", "zero one two three four")]);
+    let bob = net.edit(1, row, &[("body", "one TWO three")]);
+    net.settle(1, bob);
+    let before = net.core.decision_reads_for_test();
+    net.online(0);
+    net.settle(0, first);
+    net.settle(0, second);
+    net.settle(0, third);
+    // first: its floor and bob's; third: its floor, bob's and its two
+    // links (second's title-only write merges nothing and reads nothing).
+    assert_eq!(net.core.decision_reads_for_test() - before, 2 + 4);
+    net.assert_everywhere(row, "body", "zero one TWO three four");
 }

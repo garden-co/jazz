@@ -108,7 +108,7 @@ async fn typed_reads_and_writes_locally() {
     jazz.delete::<Todo>(bread.id).await.unwrap();
     assert_eq!(jazz.get::<Todo>(bread.id).await.unwrap(), None);
 
-    // Shutting down lets the calls already made finish.
+    // Shutting down lets local work already started finish.
     let slow = jazz.with_client(|_| async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         Ok(42)
@@ -245,6 +245,38 @@ async fn subscriptions_stream_typed_deltas() {
     // Dropping every other handle leaves the subscription's own.
     drop(jazz);
     drop(changes);
+}
+
+/// A subscriber that stops reading while the app writes holds a bounded
+/// stream: its forwarder stops taking events once the stream is full, and
+/// they wait in the core, which coalesces them once they pass the default
+/// limit of 10000 changed rows. When the subscriber reads again it gets a
+/// delta marked `coalesced` (all rows held removed, the current ones
+/// added) and converges on every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscriber_that_falls_behind_is_coalesced_and_catches_up() {
+    const TODOS: usize = 10_100;
+    let jazz = Jazz::open(client_files(), Config::new(AppId::random()))
+        .await
+        .unwrap();
+    let mut changes = jazz.subscribe(todos::query()).await.unwrap();
+    let mut rows = Rows::default();
+    rows.apply(next(&mut changes).await);
+    for n in 0..TODOS {
+        jazz.insert(new_todo(&format!("todo {n}"))).await.unwrap();
+    }
+    let mut coalesced = false;
+    while rows.as_slice().len() < TODOS {
+        let delta = next(&mut changes).await;
+        coalesced |= delta.coalesced;
+        rows.apply(delta);
+    }
+    assert!(coalesced, "the backlog past the limit was coalesced");
+    let mut titles: Vec<String> = rows.into_vec().into_iter().map(|todo| todo.title).collect();
+    titles.sort();
+    let mut expected: Vec<String> = (0..TODOS).map(|n| format!("todo {n}")).collect();
+    expected.sort();
+    assert_eq!(titles, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -713,4 +745,70 @@ async fn shutdown_with_open_mergeable_transaction() {
         .collect();
     assert_eq!(titles, ["kept"]);
     jazz.shutdown().await.unwrap();
+}
+
+/// A client opened without encryption configured refuses an app that declares
+/// encryption before it can write any encrypted columns.
+///
+/// ```text
+/// app files declare encryption ──open (no hooks)──► ✗ refused
+/// ```
+#[tokio::test]
+async fn a_client_refuses_an_app_that_declares_encryption() {
+    let app = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": {
+            "projects": { "columns": { "name": "bytes" },
+                "encryption": { "space": "id", "scope": "projects", "columns": { "name": "string" } } }
+        } }"#;
+    let permissions = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "projects": { "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)" } } }"#;
+    for files in [
+        AppFiles::new(app.as_bytes().to_vec(), None),
+        AppFiles::new(
+            app.as_bytes().to_vec(),
+            Some(permissions.as_bytes().to_vec()),
+        ),
+    ] {
+        let opened = Jazz::open(files, Config::new(AppId::random())).await;
+        match opened {
+            Err(Error::App(message)) => {
+                assert!(
+                    message.contains("declares end-to-end encryption"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+/// Shutdown doesn't wait for a blocking task the client's runtime still
+/// runs (a host name lookup, say, which no timeout ends), and still lets go
+/// of a persistent store: it reopens at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_doesnt_wait_for_a_blocking_task_left_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_id = AppId::random();
+    let config = || Config::new(app_id).storage(Storage::Dir(dir.path().to_owned()));
+    let jazz = bindings::open(config()).await.unwrap();
+    jazz.insert(new_todo("kept")).await.unwrap();
+    jazz.with_client(|_| async {
+        // Left running, as a lookup the client stopped waiting for is.
+        drop(tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_secs(20))
+        }));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    jazz.shutdown().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let again = bindings::open(config()).await.expect("the store reopens");
+    assert_eq!(again.all(todos::query()).await.unwrap().len(), 1);
+    again.shutdown().await.unwrap();
 }

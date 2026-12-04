@@ -10,12 +10,12 @@ export {
   useDb,
   useAuthState,
   useJazzClient,
-  useSession,
   type JazzClientProviderProps,
   type JazzProviderProps,
 } from "./provider.js";
 
 export { useAll, type UseAllResult } from "./use-all.js";
+export { unreadableRows, type UnreadableRow } from "../encryption/unreadable.js";
 export { useOne, type UseOneResult } from "./use-one.js";
 export type { DurabilityTier, QueryOptions, RuntimeSourcesConfig } from "../runtime/index.js";
 
@@ -31,19 +31,8 @@ export {
 export type {
   JazzSession,
   JazzSessionSnapshot,
+  JazzSessionErrorViewProps,
   JazzSessionOperation,
   JazzUser,
 } from "../session/jazz-session.js";
 export { useJazzSession, type UseJazzSession } from "./session.js";
-
-// Removed in alpha.61: stubs that throw, naming the replacement (one release).
-export {
-  AccountManager,
-  JazzSessionProvider,
-  createAccountManager,
-  createAccountState,
-  createJazzSessionState,
-  exportLocalFirstSecret,
-  useJazzAuth,
-  useLocalFirstAuth,
-} from "../removed-api.js";

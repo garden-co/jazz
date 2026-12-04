@@ -7,6 +7,8 @@
  * translate them at transport boundaries without forcing client-side copies.
  */
 
+import type { UnreadableRow } from "../encryption/unreadable.js";
+
 export type Value =
   | { type: "Integer"; value: number }
   | { type: "BigInt"; value: bigint | number }
@@ -100,10 +102,21 @@ export interface RuntimeSubscriptionRemovedRow {
 /** Structured root changes published by a runtime adapter to the TS facade. */
 export interface RuntimeSubscriptionDelta {
   reset?: boolean;
+  /**
+   * On a reset: `"backlog"` when it replaces deltas the subscriber fell too
+   * far behind to be told one by one (its backlog passed `backlogRows`).
+   */
+  reason?: "backlog";
   added: RuntimeSubscriptionAddedRow[];
   removed: RuntimeSubscriptionRemovedRow[];
   updated: RuntimeSubscriptionUpdatedRow[];
   terminalOperations?: RuntimeTerminalOperation[];
+  /**
+   * The rows the result leaves out because this device could not decrypt
+   * them, replacing the list a delta last gave: set on a reset, and on a
+   * delta when the list changed. Absent: unchanged (on a reset: none).
+   */
+  unreadable?: readonly UnreadableRow[];
 }
 
 export type ColumnType =

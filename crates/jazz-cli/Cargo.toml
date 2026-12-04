@@ -33,7 +33,6 @@ heap-profiling = ["dep:flate2", "dep:libc", "dep:mappings", "dep:prost", "dep:ru
 jazz = { workspace = true, default-features = false, features = ["runtime"] }
 jazz-codegen.workspace = true
 jazz-server.workspace = true
-jazz-alpha59-alpha60-dump.workspace = true
 serde_json = "1.0"
 mimalloc = { version = "0.1", default-features = false }
 jazz-otel = { workspace = true, optional = true }
@@ -71,7 +70,7 @@ jazz-testkit = { path = "../jazz-testkit" }
 futures-util = "0.3"
 jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto", "use_pem"] }
 libc = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 stacker = "0.1"
@@ -81,10 +80,6 @@ tungstenite = { version = "0.29", default-features = false, features = ["handsha
 [[bin]]
 name = "jazz-tools"
 path = "src/bin/jazz-tools.rs"
-
-[[bin]]
-name = "jazz-alpha59-alpha60-import"
-path = "src/bin/jazz-alpha59-alpha60-import.rs"
 
 [[test]]
 name = "client_restart_integration"

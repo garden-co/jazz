@@ -5,6 +5,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const KEY_NAMESPACE: Uuid = Uuid::from_bytes([
     0x6a, 0x61, 0x7a, 0x7a, 0x2d, 0x61, 0x75, 0x74, 0x68, 0x2d, 0x6b, 0x65, 0x79, 0x2d, 0x76, 0x31,
@@ -12,10 +13,81 @@ const KEY_NAMESPACE: Uuid = Uuid::from_bytes([
 
 const SIGN_DOMAIN: &str = "jazz-auth-sign-v1";
 
-pub const LOCAL_FIRST_ISSUER: &str = "urn:jazz:local-first";
+/// Issuer of self-signed device-account JWTs. The value predates the rename
+/// and is signed into every token, so it stays `urn:jazz:local-first`.
+pub const DEVICE_ACCOUNT_ISSUER: &str = "urn:jazz:local-first";
 pub const ANONYMOUS_ISSUER: &str = "urn:jazz:anonymous";
 
-const KNOWN_SELF_SIGNED_ISSUERS: &[&str] = &[LOCAL_FIRST_ISSUER, ANONYMOUS_ISSUER];
+/// The portable text prefix for a device account or recovery secret.
+pub const SECRET_PREFIX: &str = "jazz-auth-v1:";
+
+/// The refusal of a device account secret given as 64 hexadecimal
+/// characters, the format hosts passed before `jazz-auth-v1:` text.
+pub const LEGACY_HEX_SECRET: &str = "invalid device account secret: got 64 hexadecimal characters, the format of earlier Jazz versions; this build expects `jazz-auth-v1:` followed by 43 unpadded base64url characters. The Jazz JavaScript package and its native or wasm build are probably different versions: install matching versions";
+
+/// The refusal of a device account secret without the `jazz-auth-v1:` prefix.
+pub const UNPREFIXED_SECRET: &str = "invalid device account secret: expected `jazz-auth-v1:` followed by 43 unpadded base64url characters";
+
+/// A 32-byte account or recovery secret, wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceAccountSecret(Zeroizing<[u8; 32]>);
+
+impl std::fmt::Debug for DeviceAccountSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceAccountSecret(..)")
+    }
+}
+
+impl DeviceAccountSecret {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Decode exactly 32 bytes of canonical, unpadded base64url. Text
+    /// without the prefix is refused with the format expected, and 64
+    /// hexadecimal characters (what hosts passed before this format) as a
+    /// likely version mismatch between the host package and this build.
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
+        let invalid = "invalid device account secret";
+        let Some(payload) = text.strip_prefix(SECRET_PREFIX) else {
+            return Err(
+                if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    LEGACY_HEX_SECRET
+                } else {
+                    UNPREFIXED_SECRET
+                },
+            );
+        };
+        let payload = Some(payload).filter(|s| s.len() == 43).ok_or(invalid)?;
+        let mut bytes = Zeroizing::new([0; 32]);
+        URL_SAFE_NO_PAD
+            .decode_slice(payload, &mut *bytes)
+            .map_err(|_| invalid)?;
+        Ok(Self(bytes))
+    }
+
+    /// Take ownership of a host's text and wipe it on success or failure.
+    pub fn parse_owned(text: String) -> Result<Self, &'static str> {
+        Self::parse(&Zeroizing::new(text))
+    }
+
+    pub fn format(&self) -> Zeroizing<String> {
+        let mut payload = Zeroizing::new([0; 43]);
+        URL_SAFE_NO_PAD
+            .encode_slice(self.as_bytes(), &mut *payload)
+            .expect("32 bytes encode to 43 characters");
+        let mut text = Zeroizing::new(String::with_capacity(SECRET_PREFIX.len() + payload.len()));
+        text.push_str(SECRET_PREFIX);
+        text.push_str(std::str::from_utf8(&*payload).expect("base64url is ASCII"));
+        text
+    }
+}
+
+const KNOWN_SELF_SIGNED_ISSUERS: &[&str] = &[DEVICE_ACCOUNT_ISSUER, ANONYMOUS_ISSUER];
 
 const DEFAULT_MAX_TTL_SECONDS: u64 = 3600;
 
@@ -56,6 +128,8 @@ pub struct VerifiedSelfSigned {
     pub user_id: String,
     pub public_key_bytes: [u8; 32],
     pub issuer: &'static str,
+    /// The proof's `exp`, in Unix seconds: it proves nothing from then on.
+    pub expires_at: u64,
 }
 
 /// Mint a self-signed JWT using the current system time.
@@ -172,18 +246,57 @@ pub fn verify_client_runtime_author_at(
     claimed_author: &str,
     now_seconds: u64,
 ) -> Result<AuthorSubject, String> {
+    verify_client_runtime_author_until_at(token, expected_audience, claimed_author, now_seconds)
+        .map(|(author, _)| author)
+}
+
+/// [`verify_client_runtime_author_at`], with the proof's `exp` (Unix
+/// seconds): when what it proves stops being proven.
+pub fn verify_client_runtime_author_until_at(
+    token: &str,
+    expected_audience: &str,
+    claimed_author: &str,
+    now_seconds: u64,
+) -> Result<(AuthorSubject, u64), String> {
+    verify_client_runtime_author_founded_until_at(
+        token,
+        expected_audience,
+        None,
+        claimed_author,
+        now_seconds,
+    )
+}
+
+/// [`verify_client_runtime_author_until_at`] for a device account founded in
+/// `founding`, when that is not the proof's audience: a browser signs its
+/// proofs for the endpoint it syncs with, and founds its account under the
+/// app id its backend told it (`local_first_founding`). `None` founds in the
+/// audience's namespace, as before.
+pub fn verify_client_runtime_author_founded_until_at(
+    token: &str,
+    expected_audience: &str,
+    founding: Option<&str>,
+    claimed_author: &str,
+    now_seconds: u64,
+) -> Result<(AuthorSubject, u64), String> {
+    let founding = match founding.map(str::trim) {
+        Some("") => return Err("empty device-account founding namespace".into()),
+        Some(founding) => founding,
+        None => expected_audience,
+    };
     let verified = verify_jazz_self_signed_proof_at(token, expected_audience, now_seconds)?;
+    let expires_at = verified.expires_at;
     let author = AuthorSubject::reserved(verified.issuer, &verified.user_id)
         .map_err(|error| error.to_string())?;
     let claimed =
         AuthorSubject::from_canonical(claimed_author).map_err(|error| error.to_string())?;
     let author = if claimed.account_id().is_some() {
-        if verified.issuer != LOCAL_FIRST_ISSUER {
-            return Err("only local-first proofs can found accounts".into());
+        if verified.issuer != DEVICE_ACCOUNT_ISSUER {
+            return Err("only device-account proofs can found accounts".into());
         }
-        let app = crate::app_id::AppId::from_string(expected_audience)
-            .unwrap_or_else(|_| crate::app_id::AppId::from_name(expected_audience));
-        author.with_account(crate::account_registry::local_first_account_id(
+        let app = crate::app_id::AppId::from_string(founding)
+            .unwrap_or_else(|_| crate::app_id::AppId::from_name(founding));
+        author.with_account(crate::account_registry::device_account_id(
             *app.uuid(),
             &verified.user_id,
         ))
@@ -196,7 +309,7 @@ pub fn verify_client_runtime_author_at(
             author.canonical()
         ));
     }
-    Ok(author)
+    Ok((author, expires_at))
 }
 
 /// Verify a self-signed client proof using the current system time.
@@ -326,6 +439,7 @@ pub fn verify_jazz_self_signed_proof_with_max_ttl_at(
         user_id: derived_user_id.to_string(),
         public_key_bytes: pub_key_bytes,
         issuer: matched_issuer,
+        expires_at: exp,
     })
 }
 
@@ -379,7 +493,8 @@ fn user_id_from_public_key(pub_key_bytes: &[u8; 32]) -> Uuid {
     Uuid::new_v5(&KEY_NAMESPACE, pub_key_bytes)
 }
 
-/// The domain a local-first challenge proof signs under, as the TypeScript
+/// The domain a device-account challenge proof signs under (a signed value,
+/// so it keeps its original name), as the TypeScript
 /// `signChallenge` (`local-first-auth/identity.ts`).
 const CHALLENGE_DOMAIN: &str = "local-first-auth-challenge-v1\0";
 
@@ -387,7 +502,7 @@ const CHALLENGE_DOMAIN: &str = "local-first-auth-challenge-v1\0";
 /// for that one challenge (linking a device account to a provider account).
 /// Returns `<public key>.<signature>`, both base64url, as TypeScript's
 /// `signChallenge`.
-pub fn sign_local_first_challenge(seed: &[u8; 32], challenge: &str) -> Result<String, String> {
+pub fn sign_device_account_challenge(seed: &[u8; 32], challenge: &str) -> Result<String, String> {
     if challenge.is_empty() {
         return Err("challenge must be a non-empty string".to_owned());
     }
@@ -401,10 +516,10 @@ pub fn sign_local_first_challenge(seed: &[u8; 32], challenge: &str) -> Result<St
     ))
 }
 
-/// Verify a [`sign_local_first_challenge`] proof for `challenge`: the
-/// local-first user id it proves.
-pub fn verify_local_first_challenge(proof: &str, challenge: &str) -> Result<Uuid, String> {
-    let invalid = || "invalid local-first challenge proof".to_owned();
+/// Verify a [`sign_device_account_challenge`] proof for `challenge`: the
+/// device-account user id it proves.
+pub fn verify_device_account_challenge(proof: &str, challenge: &str) -> Result<Uuid, String> {
+    let invalid = || "invalid device account challenge proof".to_owned();
     let (public_key, signature) = proof.split_once('.').ok_or_else(invalid)?;
     let public_key: [u8; 32] = URL_SAFE_NO_PAD
         .decode(public_key)
@@ -433,20 +548,20 @@ mod tests {
     #[test]
     fn a_challenge_proof_proves_its_seed_for_that_challenge_only() {
         let seed = [9u8; 32];
-        let proof = sign_local_first_challenge(&seed, "nonce-1").unwrap();
+        let proof = sign_device_account_challenge(&seed, "nonce-1").unwrap();
         assert_eq!(
-            verify_local_first_challenge(&proof, "nonce-1").unwrap(),
+            verify_device_account_challenge(&proof, "nonce-1").unwrap(),
             derive_user_id(&seed)
         );
-        assert!(verify_local_first_challenge(&proof, "nonce-2").is_err());
-        assert!(verify_local_first_challenge("junk", "nonce-1").is_err());
+        assert!(verify_device_account_challenge(&proof, "nonce-2").is_err());
+        assert!(verify_device_account_challenge("junk", "nonce-1").is_err());
         // Another key's signature under this key's name proves nothing.
         let (public_key, _) = proof.split_once('.').unwrap();
-        let other = sign_local_first_challenge(&[8u8; 32], "nonce-1").unwrap();
+        let other = sign_device_account_challenge(&[8u8; 32], "nonce-1").unwrap();
         let (_, other_signature) = other.split_once('.').unwrap();
         let forged = format!("{public_key}.{other_signature}");
-        assert!(verify_local_first_challenge(&forged, "nonce-1").is_err());
-        assert!(sign_local_first_challenge(&seed, "").is_err());
+        assert!(verify_device_account_challenge(&forged, "nonce-1").is_err());
+        assert!(sign_device_account_challenge(&seed, "").is_err());
     }
 
     /// The proof TypeScript's `signChallenge` makes for the same seed and
@@ -455,7 +570,7 @@ mod tests {
     #[test]
     fn a_challenge_proof_matches_typescripts() {
         assert_eq!(
-            sign_local_first_challenge(&[9u8; 32], "nonce-1").unwrap(),
+            sign_device_account_challenge(&[9u8; 32], "nonce-1").unwrap(),
             "A1uPXwSr13S50jYgA8SsmizcMj7X8nzPP2ZF5kRHTEY.\
              4Jhi3T41b6IRZoE5RJ3RsIcQM8sSW3dzReMniTu4TR5TvN3rtKxe9zkfQLmK6vhGJrKDE-cMnBdTf343VIRyCw"
         );
@@ -528,16 +643,18 @@ mod tests {
     fn mint_and_verify_local_first_identity_proof() {
         let seed = alice_seed();
         let user_id = derive_user_id(&seed);
-        let token = mint_jazz_self_signed_token(&seed, LOCAL_FIRST_ISSUER, "my-app", 3600).unwrap();
+        let token =
+            mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, "my-app", 3600).unwrap();
         let verified = verify_jazz_self_signed_proof(&token, "my-app").unwrap();
         assert_eq!(verified.user_id, user_id.to_string());
-        assert_eq!(verified.issuer, LOCAL_FIRST_ISSUER);
+        assert_eq!(verified.issuer, DEVICE_ACCOUNT_ISSUER);
     }
 
     #[test]
     fn reject_wrong_audience() {
         let token =
-            mint_jazz_self_signed_token(&alice_seed(), LOCAL_FIRST_ISSUER, "app-a", 3600).unwrap();
+            mint_jazz_self_signed_token(&alice_seed(), DEVICE_ACCOUNT_ISSUER, "app-a", 3600)
+                .unwrap();
         let result = verify_jazz_self_signed_proof(&token, "app-b");
         assert!(result.is_err());
     }
@@ -545,7 +662,8 @@ mod tests {
     #[test]
     fn reject_excessive_ttl() {
         let token =
-            mint_jazz_self_signed_token(&alice_seed(), LOCAL_FIRST_ISSUER, "my-app", 3600).unwrap();
+            mint_jazz_self_signed_token(&alice_seed(), DEVICE_ACCOUNT_ISSUER, "my-app", 3600)
+                .unwrap();
         let result = verify_jazz_self_signed_proof_with_max_ttl(&token, "my-app", 1800);
         assert!(result.is_err());
     }
@@ -567,7 +685,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let claims = serde_json::json!({
-            "iss": LOCAL_FIRST_ISSUER,
+            "iss": DEVICE_ACCOUNT_ISSUER,
             "sub": user_id.to_string(),
             "aud": "my-app",
             "jazz_pub_key": pub_key_b64,
@@ -596,8 +714,9 @@ mod tests {
     #[test]
     fn different_seeds_produce_different_tokens() {
         let t1 =
-            mint_jazz_self_signed_token(&alice_seed(), LOCAL_FIRST_ISSUER, "app", 3600).unwrap();
-        let t2 = mint_jazz_self_signed_token(&bob_seed(), LOCAL_FIRST_ISSUER, "app", 3600).unwrap();
+            mint_jazz_self_signed_token(&alice_seed(), DEVICE_ACCOUNT_ISSUER, "app", 3600).unwrap();
+        let t2 =
+            mint_jazz_self_signed_token(&bob_seed(), DEVICE_ACCOUNT_ISSUER, "app", 3600).unwrap();
         let v1 = verify_jazz_self_signed_proof(&t1, "app").unwrap();
         let v2 = verify_jazz_self_signed_proof(&t2, "app").unwrap();
         assert_ne!(v1.user_id, v2.user_id);
@@ -606,9 +725,14 @@ mod tests {
     #[test]
     fn mint_and_verify_roundtrip_has_no_auth_mode_claim() {
         let seed = [1u8; 32];
-        let token =
-            mint_jazz_self_signed_token_at(&seed, LOCAL_FIRST_ISSUER, "test-app", 3600, 1_000_000)
-                .unwrap();
+        let token = mint_jazz_self_signed_token_at(
+            &seed,
+            DEVICE_ACCOUNT_ISSUER,
+            "test-app",
+            3600,
+            1_000_000,
+        )
+        .unwrap();
         let parts: Vec<&str> = token.split('.').collect();
         let claims_bytes = URL_SAFE_NO_PAD.decode(parts[1]).unwrap();
         let claims_json: serde_json::Value = serde_json::from_slice(&claims_bytes).unwrap();
@@ -657,7 +781,7 @@ mod tests {
         const NOW: u64 = 1_000_100;
 
         for (issuer, seed) in [
-            (LOCAL_FIRST_ISSUER, alice_seed()),
+            (DEVICE_ACCOUNT_ISSUER, alice_seed()),
             (ANONYMOUS_ISSUER, bob_seed()),
         ] {
             let token =
@@ -688,14 +812,14 @@ mod tests {
 
         let token = mint_jazz_self_signed_token_at(
             &alice_seed(),
-            LOCAL_FIRST_ISSUER,
+            DEVICE_ACCOUNT_ISSUER,
             APP_ID,
             60,
             1_000_050,
         )
         .unwrap();
         let verified = verify_jazz_self_signed_proof_at(&token, APP_ID, NOW).unwrap();
-        let claimed = AuthorSubject::reserved(LOCAL_FIRST_ISSUER, &verified.user_id)
+        let claimed = AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &verified.user_id)
             .unwrap()
             .canonical()
             .to_owned();
@@ -709,9 +833,14 @@ mod tests {
             "wrong audience must fail"
         );
 
-        let expired =
-            mint_jazz_self_signed_token_at(&alice_seed(), LOCAL_FIRST_ISSUER, APP_ID, 1, 1_000_000)
-                .unwrap();
+        let expired = mint_jazz_self_signed_token_at(
+            &alice_seed(),
+            DEVICE_ACCOUNT_ISSUER,
+            APP_ID,
+            1,
+            1_000_000,
+        )
+        .unwrap();
         assert!(
             verify_client_runtime_author_at(&expired, APP_ID, &claimed, NOW).is_err(),
             "expired proof must fail"
@@ -733,5 +862,92 @@ mod tests {
         let error = verify_client_runtime_author_at(&mismatched_sub, APP_ID, &claimed, NOW)
             .expect_err("a signed token with a mismatched sub must fail");
         assert!(error.contains("sub mismatch"), "unexpected error: {error}");
+    }
+
+    /// A browser signs for its endpoint and founds its account under the app
+    /// id its backend told it: the account the author names derives from the
+    /// founding namespace, never from the audience, and the proof is still
+    /// checked against the audience.
+    #[test]
+    fn a_founded_author_derives_its_account_from_the_founding_namespace() {
+        const ENDPOINT: &str = "https://app.example.com/jazz";
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        const NOW: u64 = 1_000_100;
+        let token = mint_jazz_self_signed_token_at(
+            &alice_seed(),
+            DEVICE_ACCOUNT_ISSUER,
+            ENDPOINT,
+            60,
+            1_000_050,
+        )
+        .unwrap();
+        let subject = verify_jazz_self_signed_proof_at(&token, ENDPOINT, NOW)
+            .unwrap()
+            .user_id;
+        let author = |namespace: &str| {
+            let app = crate::app_id::AppId::from_string(namespace)
+                .unwrap_or_else(|_| crate::app_id::AppId::from_name(namespace));
+            AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+                .unwrap()
+                .with_account(crate::account_registry::device_account_id(
+                    *app.uuid(),
+                    &subject,
+                ))
+                .canonical()
+                .to_owned()
+        };
+        let founded = author(APP);
+        let endpoint_founded = author(ENDPOINT);
+
+        let (verified, _) = verify_client_runtime_author_founded_until_at(
+            &token,
+            ENDPOINT,
+            Some(APP),
+            &founded,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(verified.canonical(), founded);
+        assert!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                Some(APP),
+                &endpoint_founded,
+                NOW,
+            )
+            .is_err(),
+            "an account founded under the endpoint is not the one founded under the app id"
+        );
+        assert!(
+            verify_client_runtime_author_founded_until_at(&token, APP, Some(APP), &founded, NOW)
+                .is_err(),
+            "the proof is still checked against its own audience"
+        );
+        assert!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                Some(" "),
+                &founded,
+                NOW
+            )
+            .is_err(),
+            "an empty founding namespace is refused"
+        );
+        // Without one, the account derives from the audience, as before.
+        assert_eq!(
+            verify_client_runtime_author_founded_until_at(
+                &token,
+                ENDPOINT,
+                None,
+                &endpoint_founded,
+                NOW,
+            )
+            .unwrap()
+            .0
+            .canonical(),
+            endpoint_founded
+        );
     }
 }

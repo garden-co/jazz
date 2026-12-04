@@ -17,6 +17,8 @@ pub use account_session::{
     jazz_native_relay_host_lease_refresh_account_session,
     jazz_native_relay_host_lease_release_account_session,
 };
+pub mod encryption;
+mod foreground_readiness;
 mod node_lease;
 mod relay;
 mod text_anchors;
@@ -29,6 +31,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use foreground_readiness::{ForegroundReadiness, ReadinessCommand};
 use jazz::binding_host;
 use jazz::db::{DbIdentity, RemoteLinkHint};
 use jazz::ids::NodeUuid;
@@ -48,13 +51,17 @@ use node_lease::{ForegroundNodeLease, ForegroundNodeLeasePool};
 /// refuse to open rather than misread a failure; 3 added its `reason_name`;
 /// 4 ends each subscription delta with its updated rows' splices; 5 attaches
 /// the app's migrations beside its schema's tables; 6 ends a tick's upstream
-/// failure with the refusal's error code.
+/// failure with the refusal's error code; 7 adds encrypted foreground setup
+/// and operations to the private account-owned foreground channel; 8 adds an
+/// account session's optional `founding` (the app id a device account was
+/// founded under), which an older relay refuses as an unknown field.
 /// Append-only commands use optional native capabilities while existing
 /// command layouts remain stable.
-pub const NATIVE_RELAY_ABI_V1: u16 = 6;
+pub const NATIVE_RELAY_ABI_V1: u16 = 8;
 
 const FOREGROUND_WAKE_IMMEDIATE: u8 = 0;
 const FOREGROUND_WAKE_CANCELLED: u8 = 3;
+const FOREGROUND_WAKE_ENCRYPTION_STATE: u8 = 4;
 pub type ForegroundWakeCallback = unsafe extern "C" fn(*mut c_void, u64, u8, u64);
 
 /// Foreground commands are copied across the JSI/C boundary and decoded before
@@ -167,7 +174,7 @@ struct PendingPrivateSession {
 struct PrivateRelaySocketSession {
     server_url: String,
     app_id: String,
-    /// What the socket presents: a local-first account's own token, or, for
+    /// What the socket presents: a device account's own token, or, for
     /// a user signed in through the app's backend, the app's own bearer.
     bearer: String,
     /// Set for a user signed in through the app's backend: the session the
@@ -175,6 +182,10 @@ struct PrivateRelaySocketSession {
     /// bearer then rides the upgrade's `Authorization` header to the app's
     /// backend, never the prelude a core reads.
     backend_session: Option<serde_json::Value>,
+    /// The app id a device account was founded under, when it isn't
+    /// `app_id`: stated beside its token (`local_first_founding`) for the
+    /// app's backend to vouch for.
+    founding: Option<String>,
 }
 
 /// JSON-shaped form accepted only by the platform-owned admission C entry
@@ -539,6 +550,37 @@ pub enum ForegroundDbCommandRequest {
     /// store that syncs everything again. Writes the server had not confirmed
     /// are dropped, and counted in the answer.
     DeleteStore,
+    /// Ids of `table`'s rows with a write the server has neither accepted
+    /// nor refused yet: the foreground's own and the ones the scope's store
+    /// recovered after a restart (append-only, as above).
+    PendingUploadRows {
+        table: String,
+    },
+    /// Advance the leased foreground's private-store setup without blocking.
+    EncryptionOpen,
+    TakeStoreRequests,
+    ReplyStore {
+        id: String,
+        ok: bool,
+        payload: String,
+    },
+    EncryptionCall {
+        op: String,
+        args_json: String,
+    },
+    TakeEncryptionReports,
+    /// Partial large-value updates with `{ head?, base?, updatedAtMs? }` as
+    /// `options_json`: through a branch view, the edits apply to the value
+    /// the view shows (SPEC 11 §11.4). Append-only: an older native build
+    /// answers it with an error, and the host refuses the branch-view edit as
+    /// not supported by that build rather than writing the root.
+    UpdateLargeValuesWithOptions {
+        table: String,
+        row_id: [u8; 16],
+        patch: Vec<u8>,
+        descriptors_json: String,
+        options_json: String,
+    },
 }
 
 /// One refusal of a scope's credential by its upstream. Every refusal gets a
@@ -757,6 +799,42 @@ pub enum ForegroundDbCommandResponse {
     StoreDeleted {
         pending_uploads: u64,
     },
+    /// Answer to [`ForegroundDbCommandRequest::PendingUploadRows`], sorted.
+    PendingUploadRows {
+        rows: Vec<[u8; 16]>,
+    },
+    EncryptionOpen {
+        ready: bool,
+    },
+    StoreRequests {
+        requests: Vec<String>,
+    },
+    StoreReply {
+        accepted: bool,
+    },
+    EncryptionResult {
+        json: String,
+    },
+    EncryptionReports {
+        reports: Vec<String>,
+    },
+    /// [`Self::Rows`] for a one-shot read that left rows out because the
+    /// encryption runtime could not open them, named as
+    /// `binding_host::unreadable_json` spells them (a JSON array of
+    /// `{ table, id, column, code }`). A read that left none out answers
+    /// `Rows`. Appended last so the earlier responses keep their bytes.
+    ReportedRows {
+        rows: Vec<u8>,
+        unreadable_json: String,
+    },
+    /// An encryption hook refused this operation for want of the named space's key.
+    KeyRefusal {
+        code: String,
+        reason_name: String,
+        reason: String,
+        scope_id: String,
+        identifier: String,
+    },
 }
 
 /// One already-materialized subscription event.  The byte payload deliberately
@@ -781,6 +859,20 @@ pub enum ForegroundSubscriptionEvent {
         tier: String,
         delta: Vec<u8>,
         terminal_operations_json: String,
+    },
+    /// A [`Self::Delta`] that also names the rows its result leaves out
+    /// because the encryption runtime could not open them, as
+    /// `binding_host::unreadable_json` spells them (a JSON array of
+    /// `{ table, id, column, code }`); they replace the list told before.
+    /// Sent instead of `Delta` on an opening, a reset, and a delta that
+    /// changed the list. Appended last so the earlier variants keep their
+    /// postcard bytes.
+    UnreadableDelta {
+        reset: bool,
+        settled: bool,
+        tier: String,
+        delta: Vec<u8>,
+        unreadable_json: String,
     },
 }
 
@@ -841,6 +933,9 @@ pub struct NativeRelayHost {
     /// this separate from the general command handles makes it impossible for
     /// JSI to turn a guessed number into a relay/client pairing.
     foregrounds: BTreeMap<u64, OpenedForeground>,
+    /// Readiness shares this short lock with leases, separately from the
+    /// lifecycle lock that can cover a sibling's SQLite work.
+    foreground_readiness: Arc<Mutex<ForegroundReadiness>>,
     /// Native-relay-owned foreground node leases, partitioned by durable
     /// relay scope. A foreground never chooses or retains this state itself.
     foreground_node_leases: BTreeMap<RelayScope, ForegroundNodeLeasePool>,
@@ -861,6 +956,7 @@ pub struct NativeRelayHost {
 struct AdmittedRelayScope {
     config: RelayOpenConfig,
     claims: BTreeMap<String, Value>,
+    encryption: Option<encryption::ForegroundEncryption>,
 }
 
 struct OpenedRelay {
@@ -906,6 +1002,11 @@ struct WorkerLink {
     /// failed session: local ticks keep running while the host renews the
     /// credential, as on the web and Node transports (#4296).
     auth_rejected: Option<NativeAuthRejection>,
+    /// The wake schedulers of the scope's open foregrounds (see
+    /// [`NativeRelayHost::refresh_link_wakes`]): a refusal, or one clearing,
+    /// wakes them, so the next tick reports it to their app even while it
+    /// runs no work of its own (an idle `db.encryption.ready()`).
+    wakes: Vec<(u64, Arc<ForegroundWakeState>)>,
     /// The upstream refused a connection for another reason, an outage was
     /// published, or the worker stopped. Connection state, never a failed
     /// tick (#4337).
@@ -922,7 +1023,9 @@ impl WorkerLink {
             .map_or(RemoteLinkHint::Attempting, LinkPhase::remote_link_hint)
     }
 
-    fn on_event(&mut self, event: LinkEvent) {
+    /// Record `event`; returns whether the scope's foregrounds must tick to
+    /// report it (a refusal of the credential, or one clearing).
+    fn on_event(&mut self, event: LinkEvent) -> bool {
         match event {
             // The link already classified the refusal; forward that, so
             // the host never re-reads the server's wording, which is not
@@ -932,13 +1035,15 @@ impl WorkerLink {
                     sequence: next_upstream_event(),
                     reason: reason.as_str().to_owned(),
                 });
+                true
             }
-            LinkEvent::AuthRestored => {}
+            LinkEvent::AuthRestored => false,
             LinkEvent::Status(status) => {
                 let reason = status.reason.clone().unwrap_or_default();
+                let mut cleared = false;
                 let failure = match status.phase {
                     LinkPhase::Live => {
-                        self.auth_rejected = None;
+                        cleared = self.auth_rejected.take().is_some();
                         None
                     }
                     LinkPhase::Stopped => Some(false),
@@ -957,6 +1062,7 @@ impl WorkerLink {
                     },
                 });
                 self.status = Some(status);
+                cleared
             }
         }
     }
@@ -1062,6 +1168,7 @@ impl Default for NativeRelayHost {
             relays: BTreeMap::new(),
             clients: BTreeMap::new(),
             foregrounds: BTreeMap::new(),
+            foreground_readiness: Arc::default(),
             foreground_node_leases: BTreeMap::new(),
             next_handle: 1,
             #[cfg(test)]
@@ -1192,7 +1299,23 @@ impl NativeRelayHost {
         )?;
         worker._worker.activate();
         self.private_scope_workers.insert(scope.clone(), worker);
+        self.refresh_link_wakes(scope);
         Ok(())
+    }
+
+    /// Hand `scope`'s worker link the wake schedulers of the scope's open
+    /// foregrounds (see [`WorkerLink::wakes`]). Called whenever either changes.
+    fn refresh_link_wakes(&self, scope: &RelayScope) {
+        let Some(worker) = self.private_scope_workers.get(scope) else {
+            return;
+        };
+        let wakes = self
+            .foregrounds
+            .iter()
+            .filter(|(_, opened)| &opened.scope == scope)
+            .filter_map(|(handle, opened)| opened.wake.clone().map(|wake| (*handle, wake)))
+            .collect();
+        worker.link().wakes = wakes;
     }
 
     fn socket_connector(&self) -> Arc<dyn NativeTransportConnector> {
@@ -1244,6 +1367,7 @@ impl NativeRelayHost {
                     },
                     None => AuthConfig {
                         jwt_token: Some(session.bearer.clone()),
+                        local_first_founding: session.founding.clone(),
                         ..AuthConfig::default()
                     },
                 },
@@ -1252,10 +1376,21 @@ impl NativeRelayHost {
                     .is_some()
                     .then(|| format!("Bearer {}", session.bearer)),
                 on_event: Arc::new(move |event| {
-                    link_for_event
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .on_event(event);
+                    let wakes = {
+                        let mut link = link_for_event
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if link.on_event(event) {
+                            link.wakes.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    // Outside the link's lock: a platform scheduler may run
+                    // the owner's tick, which reads the link.
+                    for (foreground, wake) in wakes {
+                        wake.wake(foreground, FOREGROUND_WAKE_IMMEDIATE, 0);
+                    }
                 }),
                 network_path,
                 link_policy,
@@ -1404,7 +1539,7 @@ impl NativeRelayHost {
                 config.supported_abi = supported_abi;
                 let scope = config.scope.clone();
                 let peer_identity = config.identity.author;
-                let relay = self.registry.open_admitted(config).map_err(relay_status)?;
+                let relay = self.open_admitted_relay(admitted_scope, config)?;
                 self.ensure_private_scope_worker(
                     admitted_scope,
                     &scope,
@@ -1592,7 +1727,7 @@ impl NativeRelayHost {
             )
         };
         let scope = config.scope.clone();
-        let relay = self.registry.open_admitted(config).map_err(relay_status)?;
+        let relay = self.open_admitted_relay(admitted_scope, config)?;
         self.ensure_private_scope_worker(admitted_scope, &scope, relay.clone(), author)?;
         let relay_handle = self
             .allocate()
@@ -1609,14 +1744,35 @@ impl NativeRelayHost {
             .allocate()
             .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
         let lease = self.acquire_foreground_lease(&scope)?;
-        let client = match relay.attach_foreground_client(
-            DbIdentity {
-                node: lease.node,
-                author,
-            },
-            claims,
-            lease,
-        ) {
+        let identity = DbIdentity {
+            node: lease.node,
+            author,
+        };
+        let attachment =
+            if let Some(encryption) = self.admitted_scopes[&admitted_scope].encryption.clone() {
+                // The first encrypted foreground takes the account secret
+                // for its runtime's recovery at start; the owner keeps no
+                // copy once it attached (a failed attach gives it back).
+                let owner = self
+                    .account_session_owners
+                    .get_mut(&admitted_scope)
+                    .ok_or(JazzNativeRelayStatus::InvalidHandle)?;
+                let secret = owner.device_account_secret.take();
+                let attached = relay.attach_foreground_encrypted(
+                    identity,
+                    claims,
+                    lease,
+                    encryption,
+                    secret.clone(),
+                );
+                if attached.is_err() {
+                    owner.device_account_secret = secret;
+                }
+                attached
+            } else {
+                relay.attach_foreground_client(identity, claims, lease)
+            };
+        let client = match attachment {
             Ok(client) => client,
             Err(error) => {
                 // The relay alias was not yet observable to the caller. Undo
@@ -1634,6 +1790,8 @@ impl NativeRelayHost {
                 return Err(relay_status(error));
             }
         };
+        let readiness_client =
+            (runtime_token != DIRECT_FOREGROUND_RUNTIME_TOKEN).then(|| client.clone());
         self.clients.insert(client_handle, (relay_handle, client));
         let foreground = match self.allocate() {
             Ok(foreground) => foreground,
@@ -1665,7 +1823,39 @@ impl NativeRelayHost {
                 lease,
             },
         );
+        if let Some(client) = readiness_client {
+            self.foreground_readiness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .register(foreground, runtime_token, client);
+        }
         Ok(foreground)
+    }
+
+    fn revoke_foreground_readiness(&self, foregrounds: &[u64]) {
+        let mut readiness = self
+            .foreground_readiness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for foreground in foregrounds {
+            readiness.revoke(*foreground);
+        }
+    }
+
+    fn open_admitted_relay(
+        &self,
+        capability: AdmissionCapability,
+        config: RelayOpenConfig,
+    ) -> Result<NativeRelay, JazzNativeRelayStatus> {
+        if let Some(encryption) = self.admitted_scopes[&capability].encryption.as_ref() {
+            let mut config = config;
+            config.declarations = Some(encryption.declarations.clone());
+            return self
+                .registry
+                .open_admitted_with(config)
+                .map_err(relay_status);
+        }
+        self.registry.open_admitted(config).map_err(relay_status)
     }
 
     /// Report the relay-owned native socket's reachability to the foreground
@@ -1793,9 +1983,12 @@ impl NativeRelayHost {
         foreground_handle: u64,
         teardown: ForegroundTeardown,
     ) -> Result<bool, JazzNativeRelayStatus> {
+        self.revoke_foreground_readiness(&[foreground_handle]);
         let Some(foreground) = self.foregrounds.remove(&foreground_handle) else {
             return Ok(false);
         };
+        // Its scheduler is about to be inerted: the link stops waking it.
+        self.refresh_link_wakes(&foreground.scope);
 
         // Do not use `set_foreground_wake_callback` here: the foreground was
         // intentionally removed above to make all new public work fail
@@ -1912,6 +2105,7 @@ impl NativeRelayHost {
                 (opened.runtime_token == runtime_token).then_some(*handle)
             })
             .collect::<Vec<_>>();
+        self.revoke_foreground_readiness(&foregrounds);
         let mut failed = false;
         for handle in foregrounds {
             if self
@@ -1968,12 +2162,38 @@ impl NativeRelayHost {
         if let Some(previous) = previous {
             let _ = previous.inert();
         }
+        if let Some(scope) = self.foregrounds.get(&foreground).map(|f| f.scope.clone()) {
+            self.refresh_link_wakes(&scope);
+            // A refusal the link recorded before this scheduler registered
+            // (the upstream refused while the app was still opening) woke
+            // no one: wake this foreground now, so its next tick reports it.
+            let refused = self
+                .private_scope_workers
+                .get(&scope)
+                .is_some_and(|worker| worker.link().auth_rejected.is_some());
+            if refused
+                && let Some(wake) = self
+                    .foregrounds
+                    .get(&foreground)
+                    .and_then(|f| f.wake.clone())
+            {
+                wake.wake(foreground, FOREGROUND_WAKE_IMMEDIATE, 0);
+            }
+        }
         Ok(())
     }
 
     fn admit_scope(
         &mut self,
         request: RelayScopeAdmissionRequest,
+    ) -> Result<AdmissionCapability, JazzNativeRelayStatus> {
+        self.admit_scope_with_account(request, None)
+    }
+
+    fn admit_scope_with_account(
+        &mut self,
+        request: RelayScopeAdmissionRequest,
+        owner: Option<&account_session::AccountSessionOwner>,
     ) -> Result<AdmissionCapability, JazzNativeRelayStatus> {
         RelayScope::from(request.scope.clone())
             .validate()
@@ -1986,6 +2206,15 @@ impl NativeRelayHost {
         // ships, if any (`ClientMigrations` in jazz-tools).
         let mut public_schema = serde_json::from_str::<serde_json::Value>(&request.schema_json)
             .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
+        let bindings = public_schema
+            .as_object_mut()
+            .and_then(|fields| fields.remove("encryptionBindings"));
+        let add_creator_as_member = public_schema
+            .as_object_mut()
+            .and_then(|fields| fields.remove("addCreatorAsMember"))
+            .map(|value| value.as_bool().ok_or(JazzNativeRelayStatus::InvalidCommand))
+            .transpose()?
+            .unwrap_or(true);
         let migrations = public_schema
             .as_object_mut()
             .and_then(|fields| fields.remove("migrations"))
@@ -1995,6 +2224,18 @@ impl NativeRelayHost {
         let migrations =
             jazz::tools::deployment::published::lowered_client_migrations(migrations.as_deref())
                 .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
+        let encryption = bindings
+            .map(|bindings| {
+                encryption::ForegroundEncryption::admit(
+                    bindings
+                        .as_str()
+                        .ok_or(JazzNativeRelayStatus::InvalidCommand)?,
+                    &public_schema,
+                    owner.ok_or(JazzNativeRelayStatus::InvalidHandle)?,
+                    add_creator_as_member,
+                )
+            })
+            .transpose()?;
         let public_schema = serde_json::from_value(public_schema)
             .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
         let schema =
@@ -2009,6 +2250,7 @@ impl NativeRelayHost {
             schema,
             migrations,
             identity: request.identity,
+            declarations: encryption.as_ref().map(|app| app.declarations.clone()),
         };
         // A scope is immutable once trusted code has admitted it. Reject a
         // conflicting second configuration before JavaScript can receive a
@@ -2019,7 +2261,8 @@ impl NativeRelayHost {
                     || admitted.config.schema.version_id() != config.schema.version_id()
                     || admitted.config.migrations_key() != config.migrations_key()
                     || admitted.config.identity != config.identity
-                    || admitted.claims != request.claims)
+                    || admitted.claims != request.claims
+                    || admitted.config.declarations != config.declarations)
         }) {
             return Err(JazzNativeRelayStatus::LifecycleFailure);
         }
@@ -2029,6 +2272,7 @@ impl NativeRelayHost {
             AdmittedRelayScope {
                 config,
                 claims: request.claims,
+                encryption,
             },
         );
         Ok(handle)
@@ -2088,6 +2332,7 @@ impl NativeRelayHost {
                     app_id: request.app_id,
                     bearer: request.jwt,
                     backend_session: None,
+                    founding: None,
                 }),
             },
         );
@@ -2149,13 +2394,16 @@ impl NativeRelayHost {
         let schema_json =
             serde_json::to_string(&value).map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
         let socket = pending.socket;
-        let admitted = self.admit_scope(RelayScopeAdmissionRequest {
-            scope: pending.scope,
-            sqlite_path: pending.sqlite_path,
-            schema_json,
-            identity: pending.identity,
-            claims: pending.claims,
-        })?;
+        let admitted = self.admit_scope_with_account(
+            RelayScopeAdmissionRequest {
+                scope: pending.scope,
+                sqlite_path: pending.sqlite_path,
+                schema_json,
+                identity: pending.identity,
+                claims: pending.claims,
+            },
+            runtime_owner.as_ref(),
+        )?;
         if let Some(socket) = socket {
             self.private_socket_sessions.insert(admitted, socket);
         }
@@ -2192,6 +2440,12 @@ impl NativeRelayHost {
             .iter()
             .filter_map(|(handle, opened)| (opened.scope == scope).then_some(*handle))
             .collect::<Vec<_>>();
+        let foregrounds = self
+            .foregrounds
+            .iter()
+            .filter_map(|(handle, opened)| (opened.scope == scope).then_some(*handle))
+            .collect::<Vec<_>>();
+        self.revoke_foreground_readiness(&foregrounds);
         let pending = relay_handles
             .first()
             .and_then(|handle| self.relays.get(handle))
@@ -2199,11 +2453,6 @@ impl NativeRelayHost {
             .unwrap_or(0);
         // The socket worker first: dropping it cancels and joins its socket.
         self.private_scope_workers.remove(&scope);
-        let foregrounds = self
-            .foregrounds
-            .iter()
-            .filter_map(|(handle, opened)| (opened.scope == scope).then_some(*handle))
-            .collect::<Vec<_>>();
         for handle in foregrounds {
             let _ = self.teardown_foreground(handle, ForegroundTeardown::Retire);
         }
@@ -2245,6 +2494,21 @@ impl NativeRelayHost {
         let Some(admitted) = self.admitted_scopes.remove(&admitted_scope) else {
             return Ok(false);
         };
+        let relay_handles = self
+            .relays
+            .iter()
+            .filter_map(|(handle, opened)| {
+                (opened.admitted_scope == admitted_scope).then_some(*handle)
+            })
+            .collect::<Vec<_>>();
+        let foregrounds = self
+            .foregrounds
+            .iter()
+            .filter_map(|(handle, foreground)| {
+                relay_handles.contains(&foreground.relay).then_some(*handle)
+            })
+            .collect::<Vec<_>>();
+        self.revoke_foreground_readiness(&foregrounds);
         // A sibling account context retains the shared upstream owner. Its
         // foreground and bearer outlive this context's normal shutdown.
         let successor = self.admitted_scopes.iter().find_map(|(capability, entry)| {
@@ -2282,25 +2546,11 @@ impl NativeRelayHost {
         {
             self.private_scope_workers.remove(&admitted.config.scope);
         }
-        let relay_handles = self
-            .relays
-            .iter()
-            .filter_map(|(handle, opened)| {
-                (opened.admitted_scope == admitted_scope).then_some(*handle)
-            })
-            .collect::<Vec<_>>();
         // Revocation is an unclean lifecycle boundary. Each foreground must
         // synchronously reject new work, clear its owner wake, abort pending
         // work, and retire its lease after admission has stopped new opens.
         // The old `retain` merely hid aliases and left raw wake contexts plus
         // active node identities behind.
-        let foregrounds = self
-            .foregrounds
-            .iter()
-            .filter_map(|(handle, foreground)| {
-                relay_handles.contains(&foreground.relay).then_some(*handle)
-            })
-            .collect::<Vec<_>>();
         let mut failed = false;
         for foreground in foregrounds {
             if self
@@ -2582,6 +2832,7 @@ pub unsafe extern "C" fn jazz_native_relay_execute(
 #[repr(C)]
 pub struct JazzNativeRelayHost {
     inner: Arc<Mutex<NativeRelayHost>>,
+    foreground_readiness: Arc<Mutex<ForegroundReadiness>>,
 }
 
 impl JazzNativeRelayHost {
@@ -2598,6 +2849,7 @@ impl JazzNativeRelayHost {
 pub struct JazzNativeRelayHostLease {
     inner: Arc<Mutex<NativeRelayHost>>,
     runtime_token: u64,
+    foreground_readiness: Arc<Mutex<ForegroundReadiness>>,
 }
 
 impl JazzNativeRelayHostLease {
@@ -2618,8 +2870,10 @@ impl JazzNativeRelayHostLease {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn jazz_native_relay_host_new() -> *mut JazzNativeRelayHost {
+    let host = NativeRelayHost::default();
     Box::into_raw(Box::new(JazzNativeRelayHost {
-        inner: Arc::new(Mutex::new(NativeRelayHost::default())),
+        foreground_readiness: Arc::clone(&host.foreground_readiness),
+        inner: Arc::new(Mutex::new(host)),
     }))
 }
 
@@ -2653,10 +2907,11 @@ pub unsafe extern "C" fn jazz_native_relay_host_retain(
     if host.is_null() || runtime_token == 0 || runtime_token == DIRECT_FOREGROUND_RUNTIME_TOKEN {
         return std::ptr::null_mut();
     }
-    let inner = unsafe { Arc::clone(&(&*host).inner) };
+    let host = unsafe { &*host };
     Box::into_raw(Box::new(JazzNativeRelayHostLease {
-        inner,
+        inner: Arc::clone(&host.inner),
         runtime_token,
+        foreground_readiness: Arc::clone(&host.foreground_readiness),
     }))
 }
 
@@ -3016,6 +3271,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_execute_foreground(
     request_len: usize,
     out: *mut JazzNativeRelayBytes,
 ) -> JazzNativeRelayStatus {
+    let started = std::time::Instant::now();
     ffi_call(|| {
         unsafe { reset_out(out, JazzNativeRelayBytes::EMPTY)? };
         let lease = unsafe { live_arg(lease)? };
@@ -3023,6 +3279,16 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_execute_foreground(
         let request = unsafe { bytes_arg(request, request_len)? };
         let command = decode_foreground_command(request)
             .map_err(|_| JazzNativeRelayStatus::InvalidCommand)?;
+        // The readiness receipt is scoped to this lease, and neither a
+        // readiness submission nor a poll waits for the lifecycle lock.
+        if let Some(command) = ReadinessCommand::from_foreground(&command) {
+            let response = lease
+                .foreground_readiness
+                .lock()
+                .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?
+                .execute(foreground, lease.runtime_token, command, started)?;
+            return unsafe { write_postcard_out(out, &response) };
+        }
         let mut host = lease.lock_foreground(foreground)?;
         let response = host.execute_foreground_command(foreground, command)?;
         unsafe { write_postcard_out(out, &response) }
@@ -3222,8 +3488,75 @@ pub fn ensure_native_relay_abi_compatible(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jazz::db::Migrations;
 
+    fn relay_config(
+        schema: JazzSchema,
+        sqlite_path: PathBuf,
+        migrations: Migrations,
+        identity: DbIdentity,
+    ) -> RelayOpenConfig {
+        RelayOpenConfig {
+            supported_abi: NativeRelayAbiRange {
+                minimum: NATIVE_RELAY_ABI_V1,
+                maximum: NATIVE_RELAY_ABI_V1,
+            },
+            scope: RelayScope {
+                app_namespace: "app".to_owned(),
+                storage_namespace: "default".to_owned(),
+                auth_scope: Some("alice".to_owned()),
+            },
+            sqlite_path,
+            schema,
+            migrations,
+            identity,
+            declarations: None,
+        }
+    }
+
+    mod encrypted_app;
     mod host;
+
+    /// jazz#3595: a bearer travels in plaintext only to this machine (an
+    /// emulator's host included); every other host, a LAN address or a
+    /// `.local` name too, needs TLS and is refused with its own status, so
+    /// the app says why instead of a generic lifecycle failure. Pinned so a
+    /// change to the rule is a deliberate one. A unit test: the rule is this
+    /// pure function, and the C-ABI admission test in `account_session`
+    /// covers the refusal reaching the host.
+    #[test]
+    fn plaintext_sessions_reach_only_this_machine() {
+        for allowed in [
+            "http://localhost:4200",
+            "http://LOCALHOST:4200",
+            "http://127.0.0.1:4200",
+            "http://[::1]:4200",
+            "http://10.0.2.2:4200",
+            "http://10.0.3.2:4200",
+            "https://192.168.1.20:4200",
+            "https://dev-machine.local",
+        ] {
+            assert!(
+                validate_private_session_endpoint(allowed).is_ok(),
+                "{allowed}"
+            );
+        }
+        for refused in [
+            "http://192.168.1.20:4200",
+            "http://10.0.0.5:4200",
+            "http://172.16.0.9",
+            "http://[fd00::1]:4200",
+            "http://dev-machine.local:4200",
+            "http://edge.example",
+        ] {
+            assert_eq!(
+                validate_private_session_endpoint(refused).err(),
+                Some(JazzNativeRelayStatus::RemotePlaintextEndpoint),
+                "{refused}"
+            );
+        }
+    }
+    mod large_value_options_codec;
     mod snapshot_capture_codec;
     mod socket_worker;
 

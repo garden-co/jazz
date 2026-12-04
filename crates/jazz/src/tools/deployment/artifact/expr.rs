@@ -22,7 +22,7 @@ pub const GRAMMAR_URL: &str = "https://jazz.tools/docs/reference/app-files#expre
 
 /// The session path TS uses for a column of the row being checked, inside
 /// `exists`: `this.col` there.
-const OUTER_ROW: &str = "__jazz_outer_row";
+pub(super) const OUTER_ROW: &str = "__jazz_outer_row";
 
 /// Columns every table has, which policies may name.
 const MAGIC_COLUMNS: &[&str] = &[
@@ -347,6 +347,8 @@ pub enum Ast {
         target: AllowedTarget,
         /// The bound and where `maxDepth: n` is written.
         max_depth: Option<(usize, Span)>,
+        /// From `allowedTo` to the closing `)`.
+        span: Span,
     },
 }
 
@@ -394,6 +396,8 @@ pub enum Operand {
     Typed(Value, Span),
     Null(Span),
     Session(Vec<String>, Span),
+    /// `table_id('T')`: table `T`'s catalogue identity.
+    TableId(String, Span),
 }
 
 impl Operand {
@@ -403,7 +407,8 @@ impl Operand {
             | Operand::Literal(_, span)
             | Operand::Typed(_, span)
             | Operand::Null(span)
-            | Operand::Session(_, span) => *span,
+            | Operand::Session(_, span)
+            | Operand::TableId(_, span) => *span,
         }
     }
 }
@@ -778,6 +783,7 @@ impl Parser<'_> {
 
     fn allowed(&mut self) -> Result<Ast, ExprError> {
         const EXAMPLE: &str = "allowedTo.read(chat)";
+        let start = self.here().0;
         self.at += 2;
         let Some(Token {
             tok: Tok::Ident(op_name),
@@ -860,11 +866,12 @@ impl Parser<'_> {
                 }
             }
         }
-        self.expect(Tok::RParen, "`)`")?;
+        let end = self.expect(Tok::RParen, "`)`")?.1;
         Ok(Ast::Allowed {
             op,
             target,
             max_depth,
+            span: (start, end),
         })
     }
 
@@ -1022,6 +1029,19 @@ impl Parser<'_> {
         {
             let (value, span) = self.typed_literal()?;
             return Ok(Operand::Typed(value, span));
+        }
+        if let Tok::Ident(word) = &token.tok
+            && word == "table_id"
+            && self.peek_at(1) == Some(&Tok::LParen)
+        {
+            self.at += 1;
+            self.expect(Tok::LParen, "`(`")?;
+            let (table, _) = self.string_arg().map_err(|error| {
+                error
+                    .example("exists projects(id = this.projectId, scopeId = table_id('projects'))")
+            })?;
+            let end = self.expect(Tok::RParen, "`)`")?;
+            return Ok(Operand::TableId(table, (span.0, end.1)));
         }
         self.at += 1;
         match token.tok {
@@ -1614,6 +1634,12 @@ impl Parser<'_> {
             self.expect(Tok::RParen, "`)`")?;
             return Ok(inner);
         }
+        if self.is_word("allowedTo") && self.peek_at(1) == Some(&Tok::Dot) {
+            // Read it whole, to point at all of it.
+            if let Ast::Allowed { op, span, .. } = self.allowed()? {
+                return Err(ExprError::new(span, allowed_in_exists(op)));
+            }
+        }
         if self.is_word("true") {
             self.at += 1;
             return Ok(RelationPredicate::True);
@@ -1914,9 +1940,15 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
         Ast::Bool(false) => Ok(PolicyExpr::False),
         Ast::Or(items) => Ok(PolicyExpr::Or(compile_all(items, context, scope)?)),
         Ast::And(items) => Ok(PolicyExpr::And(compile_all(items, context, scope)?)),
-        Ast::Not(inner) => Ok(PolicyExpr::Not(Box::new(compile_in(
-            inner, context, scope,
-        )?))),
+        Ast::Not(inner) => {
+            // Inside an `exists`, its own refusal names the problem.
+            if let Some((op, span)) = negated_allowed(inner).filter(|_| scope.depth() == 0) {
+                return Err(ExprError::new(span, not_allowed(op)));
+            }
+            Ok(PolicyExpr::Not(Box::new(compile_in(
+                inner, context, scope,
+            )?)))
+        }
         Ast::Cmp {
             left,
             op,
@@ -1935,11 +1967,11 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
                 }),
                 _ => match left {
                     Operand::Session(path, _) => Ok(PolicyExpr::SessionInList {
-                        path,
                         values: values
                             .iter()
-                            .map(|v| literal_value(v, None))
+                            .map(|v| session_literal(&path, v))
                             .collect::<Result<_, _>>()?,
+                        path,
                     }),
                     other => Err(ExprError::new(
                         other.span().min(*span),
@@ -2016,12 +2048,58 @@ fn compile_in(ast: &Ast, context: &Context<'_>, scope: &Scope) -> Result<PolicyE
             })
         }
         Ast::ExistsRel(rel) => Ok(PolicyExpr::ExistsRel { rel: rel.clone() }),
+        Ast::Allowed { op, span, .. } if scope.depth() > 0 => {
+            Err(ExprError::new(*span, allowed_in_exists(*op)))
+        }
         Ast::Allowed {
             op,
             target,
             max_depth,
+            ..
         } => compile_allowed(*op, target, *max_depth, context, scope),
     }
+}
+
+/// The first `allowedTo` under a `not`, through `anyOf` / `allOf` / `not`
+/// (an `exists` refuses its own), with its operation and span.
+fn negated_allowed(ast: &Ast) -> Option<(Operation, Span)> {
+    match ast {
+        Ast::Allowed { op, span, .. } => Some((*op, *span)),
+        Ast::Or(items) | Ast::And(items) => items.iter().find_map(negated_allowed),
+        Ast::Not(inner) => negated_allowed(inner),
+        _ => None,
+    }
+}
+
+/// Why `not allowedTo…` is refused: the engine checks inheritance only as
+/// a grant, never negated. (Negating the other table's rule would take
+/// `not exists`, which the engine refuses too.)
+pub fn not_allowed(op: Operation) -> String {
+    let op = operation_name(op);
+    format!(
+        "`not allowedTo.{op}(…)` is not supported yet: write the rule without negating \
+         inheritance (`not` works on this row's columns and session values)"
+    )
+}
+
+fn operation_name(op: Operation) -> &'static str {
+    match op {
+        Operation::Select => "read",
+        Operation::Insert => "insert",
+        Operation::Update => "update",
+        Operation::Delete => "delete",
+    }
+}
+
+/// Why `allowedTo` inside an `exists` is refused: the engine checks
+/// inheritance only on the row a rule is for, not on rows an `exists`
+/// reaches, so it would refuse the policy when the schema compiles.
+pub fn allowed_in_exists(op: Operation) -> String {
+    let op = operation_name(op);
+    format!(
+        "`allowedTo.{op}(…)` inside `exists` is not supported yet: repeat the other table's \
+         {op} rule there instead (e.g. share it as a helper function)"
+    )
 }
 
 /// Why `allowedTo` along a reverse relation takes no `maxDepth`, as the TS
@@ -2191,6 +2269,20 @@ fn classify(operand: &Operand, context: &Context<'_>, scope: &Scope) -> Result<R
     }
 }
 
+/// A literal compared with `session.<path>`. `session.authMode` is never
+/// `"local-first"` since device accounts were renamed, so comparing with it is
+/// refused rather than left to quietly never match.
+fn session_literal(path: &[String], literal: &Operand) -> Result<Value, ExprError> {
+    let value = literal_value(literal, None)?;
+    match crate::model::public_api::policy::removed_auth_mode_literal(path, &value) {
+        Some(message) => {
+            Err(ExprError::new(literal.span(), message)
+                .example("session.authMode = 'device-account'"))
+        }
+        None => Ok(value),
+    }
+}
+
 fn outer_ref(column: String) -> PolicyValue {
     PolicyValue::SessionRef(vec![OUTER_ROW.to_string(), column])
 }
@@ -2230,7 +2322,7 @@ fn compile_cmp(
             other => Ok(PolicyExpr::SessionCmp {
                 path: path.clone(),
                 op,
-                value: literal_value(other, None)?,
+                value: session_literal(path, other)?,
             }),
         };
     }
@@ -2274,6 +2366,27 @@ fn policy_value(
 ) -> Result<PolicyValue, ExprError> {
     match operand {
         Operand::Session(path, _) => Ok(PolicyValue::SessionRef(path.clone())),
+        Operand::TableId(table, span) => {
+            if !context.schema.contains_key(&TableName::new(table.clone())) {
+                let names = context.schema.keys().map(TableName::as_str);
+                return Err(ExprError::new(
+                    *span,
+                    format!(
+                        "`table_id('{table}')` names no table{}",
+                        did_you_mean(table, names)
+                    ),
+                ));
+            }
+            if !matches!(ty, Some(ColumnType::Uuid) | None) {
+                return Err(ExprError::new(
+                    *span,
+                    "a table identity is a uuid: compare it with an `s.uuid()` column",
+                ));
+            }
+            Ok(PolicyValue::TableIdentity {
+                table: table.clone(),
+            })
+        }
         Operand::Column { span, .. } => match classify(operand, context, scope)? {
             Ref::Outer(column) => Ok(outer_ref(column)),
             _ => Err(ExprError::new(
@@ -2512,6 +2625,14 @@ fn relation_predicate(
                 })
             }
             Operand::Session(path, _) => RelationValueRef::SessionRef(path.clone()),
+            Operand::TableId(_, span) => {
+                return Err(ExprError::new(
+                    *span,
+                    "`table_id(…)` is not supported in a hop's conditions yet: compare it in \
+                     an `exists` condition",
+                )
+                .example("exists members(scopeId = table_id('projects'), identifier = this.id)"));
+            }
             Operand::Literal(Literal::Str(s), _) => {
                 RelationValueRef::Literal(serde_json::Value::String(s.clone()))
             }
@@ -2607,7 +2728,10 @@ fn relation_predicate(
                 "a hop's conditions are comparisons; write this one as `exists (from …)`",
             ));
         }
-        Ast::ExistsRel(_) | Ast::Allowed { .. } => {
+        Ast::Allowed { op, span, .. } => {
+            return Err(ExprError::new(*span, allowed_in_exists(*op)));
+        }
+        Ast::ExistsRel(_) => {
             return Err(ExprError::new(
                 (0, 0),
                 "a hop's conditions are comparisons; write this one as `exists (from …)`",
@@ -2682,6 +2806,11 @@ pub fn print(expr: &PolicyExpr, context: &Context<'_>, table: &str) -> Result<St
     if let Some(refusal) = outer_row_refusal(expr, 0) {
         return Err(refusal.into());
     }
+    if let Some(node) = derived_only(expr) {
+        return Err(unsupported(&format!(
+            "`{node}` in `jazz.permissions.json` (Jazz derives it for its system tables)"
+        )));
+    }
     let mut last = String::new();
     // Shortest first (hops as `exists t(…).rel(…)`), then without hops, then
     // explicit.
@@ -2711,6 +2840,19 @@ pub fn print(expr: &PolicyExpr, context: &Context<'_>, table: &str) -> Result<St
 pub const NESTED_OUTER_ROW: &str = "not supported in policies yet: an `exists` inside another `exists` can't refer to the checked row's columns";
 /// And one outside any `exists`.
 pub const OUTSIDE_OUTER_ROW: &str = "outer row reference outside EXISTS: only a condition of `exists` can refer to the checked row's columns";
+
+/// A node only Jazz's derived policies hold, which the permissions file
+/// cannot spell.
+fn derived_only(expr: &PolicyExpr) -> Option<&'static str> {
+    match expr {
+        PolicyExpr::InheritsFrom { .. } => Some("InheritsFrom"),
+        PolicyExpr::InsertedByThisTransaction => Some("InsertedByThisTransaction"),
+        PolicyExpr::And(items) | PolicyExpr::Or(items) => items.iter().find_map(derived_only),
+        PolicyExpr::Not(inner) => derived_only(inner),
+        PolicyExpr::Exists { condition, .. } => derived_only(condition),
+        _ => None,
+    }
+}
 
 fn outer_row_refusal(expr: &PolicyExpr, depth: usize) -> Option<&'static str> {
     let refuse = |v: &PolicyValue| match v {
@@ -2745,7 +2887,7 @@ pub fn too_deep(expr: &PolicyExpr, depth: usize) -> bool {
     }
     let value = |v: &PolicyValue| match v {
         PolicyValue::Literal(v) => value_too_deep(v, depth + 1),
-        PolicyValue::SessionRef(_) => false,
+        PolicyValue::SessionRef(_) | PolicyValue::TableIdentity { .. } => false,
     };
     match expr {
         PolicyExpr::And(items) | PolicyExpr::Or(items) => {
@@ -2953,6 +3095,7 @@ impl Printer<'_, '_> {
                 format!("this.{}", column_text(&path[1]))
             }
             PolicyValue::SessionRef(path) => session_text(path),
+            PolicyValue::TableIdentity { table } => format!("table_id({})", quoted(table)),
         }
     }
 
@@ -3090,6 +3233,10 @@ impl Printer<'_, '_> {
                     });
                 allowed_text(*operation, &relation, *max_depth)
             }
+            // No spelling: Jazz derives these for its system tables, and
+            // `print` refuses them first (see `derived_only`).
+            PolicyExpr::InheritsFrom { .. } => "inheritsFrom(…)".into(),
+            PolicyExpr::InsertedByThisTransaction => "insertedByThisTransaction".into(),
         }
     }
 }
@@ -3294,6 +3441,11 @@ impl Printer<'_, '_> {
             ),
             RelationPredicate::Contains { left, right } => {
                 format!("{} contains {}", column(left)?, value(right)?)
+            }
+            // The policy language has no prefix/suffix test, so no policy
+            // holds one; there is no text to give back.
+            RelationPredicate::StartsWith { .. } | RelationPredicate::EndsWith { .. } => {
+                return None;
             }
             RelationPredicate::Removed(removed) => match *removed {},
         })
@@ -3512,6 +3664,13 @@ fn predicate_text(p: &RelationPredicate, precedence: u8) -> String {
         ),
         RelationPredicate::Contains { left, right } => {
             format!("{} contains {}", colref_text(left), value_ref_text(right))
+        }
+        // Not policy syntax (policies cannot hold these); a readable form for diagnostics.
+        RelationPredicate::StartsWith { left, right } => {
+            format!("{} startsWith {}", colref_text(left), value_ref_text(right))
+        }
+        RelationPredicate::EndsWith { left, right } => {
+            format!("{} endsWith {}", colref_text(left), value_ref_text(right))
         }
         RelationPredicate::Removed(removed) => match *removed {},
     }

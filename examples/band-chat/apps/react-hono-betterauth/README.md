@@ -26,3 +26,26 @@ pnpm test:e2e     # Playwright smoke against `pnpm dev`
 
 Deployments set `APP_ORIGIN`, `JAZZ_APP_ID` and `BETTER_AUTH_SECRET`, and
 optionally `JAZZ_SERVER_URL` with the app's secrets (see `.env.example`).
+
+## Deploy to Cloudflare
+
+The same app runs entirely on Cloudflare, in one Worker (`server/worker.ts`,
+`wrangler.jsonc`). There is no Node server and no Vercel:
+
+- `JazzCore`, a SQLite-backed Durable Object, is the app's Jazz core and holds
+  its data. Attachments and other large values go to an R2 bucket, bound as
+  `JAZZ_BLOBS`; only their index stays in the object's SQLite.
+- `JazzBackend`, a second Durable Object, runs `createJazz` (on jazz-wasm),
+  Better Auth and the Hono routes. A Jazz keeps its socket to the core open
+  across requests, which only a Durable Object can.
+- Static assets serve the built SPA; `/api`, `/jazz` and `/health` go to
+  `JazzBackend`.
+
+```sh
+pnpm cf:dev                                 # local, with secrets from .dev.vars
+npx wrangler secret put BETTER_AUTH_SECRET  # a random secret
+pnpm cf:deploy                              # set APP_ORIGIN in wrangler.jsonc to the deployed URL first
+```
+
+For `pnpm cf:dev`, put the secret in `.dev.vars` (`BETTER_AUTH_SECRET=…`). The Worker, with its two wasm modules (core and
+backend), is about 20 MB, under Workers' 64 MiB limit on every plan.

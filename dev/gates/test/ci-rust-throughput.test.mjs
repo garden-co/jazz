@@ -95,13 +95,33 @@ const benchmarkSmokeMode = (mode) => {
   assert.notEqual(endIndex, -1, `unterminated --${mode} benchmark smoke mode`);
   return benchmarkSmokeGate.slice(startIndex + start.length, endIndex);
 };
+// The text merge corpus must pass natively on each OS a client runs on, so
+// these two run on Blacksmith's macOS and Windows runners.
+const nonLinuxRunners = {
+  "test-text-merge-corpus-macos": "blacksmith-6vcpu-macos-15",
+  "test-text-merge-corpus-windows": "blacksmith-8vcpu-windows-2025",
+};
 const assertUsesBlacksmithRunner = (jobName, jobSource) => {
+  if (Object.hasOwn(nonLinuxRunners, jobName)) {
+    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}\n`));
+    return;
+  }
   const cpu = [
     "lint",
     "test-rust-workspace",
     "test-storage-compat",
+    "test-durable-object-limits",
+    "test-wasm-durable-object",
     "test-ts",
     "test-react-native",
+    "test-go",
+    "test-go-ts-backend",
+    "test-crates-package",
+    "test-jazz-ffi-bindings",
+    "test-kotlin",
+    "test-kotlin-android",
+    "test-kotlin-android-emulator",
+    "warm-native-builds",
   ].includes(jobName)
     ? 16
     : 4;
@@ -113,6 +133,8 @@ const rnNativeArtifactPushPaths = [
   "Cargo.toml",
   "crates/jazz/**",
   "crates/jazz-compression/**",
+  "crates/jazz-e2ee/**",
+  "crates/jazz-e2ee-client/**",
   "crates/jazz-native-relay/**",
   "crates/jazz-native-transport/**",
   "crates/jazz-rn/**",
@@ -159,7 +181,7 @@ const sccacheReader =
   "inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''";
 const sccacheS3 =
   "inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')";
-const turboCache = "inputs.trusted-cache";
+const turboCache = "inputs.trusted-cache && inputs.sccache-write";
 const regex = (source) => new RegExp(source.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 const assertSccacheTrustBoundary = (source) => {
   assert.match(source, regex(`if: ${sccacheWriter}`));
@@ -181,14 +203,29 @@ const assertSuiteS3ConfigurationBoundary = (source) => {
       `untrusted suite callers must not inherit ${name}`,
     );
 
-  for (const name of ["lint", "test-rust-workspace", "test-storage-compat", "test-ts"]) {
+  for (const name of [
+    "lint",
+    "test-rust-workspace",
+    "test-storage-compat",
+    "test-durable-object-limits",
+    "test-wasm-durable-object",
+    "test-ts",
+    "test-go",
+    "test-go-ts-backend",
+    "test-crates-package",
+    "test-jazz-ffi-bindings",
+    "test-kotlin-android",
+    "test-kotlin-android-emulator",
+  ]) {
     const parsedJob = document.jobs[name];
     assert.equal(parsedJob.env, undefined, `${name} must not configure S3 at job scope`);
     const exportIndex = parsedJob.steps.findIndex(
       (step) => step.name === "Export trusted sccache configuration",
     );
-    const setupIndex = parsedJob.steps.findIndex(
-      (step) => step.uses === "./.github/actions/setup-blacksmith",
+    // test-jazz-ffi-bindings runs on the runner image (swiftc, JDK), where
+    // setup-build starts its job-local sccache instead.
+    const setupIndex = parsedJob.steps.findIndex((step) =>
+      ["./.github/actions/setup-blacksmith", "./.github/actions/setup-build"].includes(step.uses),
     );
     assert.notEqual(exportIndex, -1, `${name} is missing trusted S3 configuration export`);
     assert.ok(exportIndex < setupIndex, `${name} must export S3 configuration before setup`);
@@ -243,15 +280,34 @@ const assertEntryCacheTrustBoundary = (source) => {
   assert.deepEqual(
     Object.keys(entryJobs).sort(),
     [
+      "land-group",
       "main-coverage",
       "report-dispatched-test-rust",
       "report-full-suite",
       "test-rust",
       "trusted",
       "untrusted",
+      "warm",
     ],
     "the credential boundary must account for every entry-workflow job",
   );
+  // A covered main push (the only push that skips the suite) still warms
+  // main's native build cache: main's own trusted credentials, warm scope only.
+  const warm = entryJobs.warm;
+  assert.deepEqual(
+    Object.keys(warm).sort(),
+    ["if", "needs", "permissions", "secrets", "uses", "with"],
+    "warm caller credential surface must stay explicit",
+  );
+  assert.equal(
+    warm.if,
+    "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.main-coverage.outputs.covered == 'true' && needs.main-coverage.outputs.head == 'true'",
+  );
+  assert.deepEqual(warm.needs, ["main-coverage"]);
+  assert.deepEqual(warm.permissions, { contents: "read", "id-token": "write", packages: "read" });
+  assert.equal(warm.uses, "./.github/workflows/ci-suite.yml");
+  assert.deepEqual(warm.with, { "trusted-cache": true, "sccache-write": true, scope: "warm" });
+  assert.equal(warm.secrets, "inherit");
   const {
     untrusted,
     trusted,
@@ -259,7 +315,27 @@ const assertEntryCacheTrustBoundary = (source) => {
     "report-dispatched-test-rust": dispatchedStatus,
     "report-full-suite": fullSuiteStatus,
     "main-coverage": mainCoverage,
+    "land-group": landGroup,
   } = entryJobs;
+  // Landing a green merge group is the only job holding a merge-capable
+  // credential: the Review Loop's App key, minted only for merge-group pushes
+  // after full-suite was posted, behind an explicit opt-in variable.
+  assert.equal(
+    landGroup.if,
+    "always() && vars.LAND_MERGE_GROUPS == 'true' && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/merge-group/') && needs.report-full-suite.result == 'success'",
+  );
+  assert.deepEqual(landGroup.needs, ["report-full-suite"]);
+  assert.deepEqual(landGroup.permissions, { contents: "read" });
+  assert.deepEqual(landGroup.concurrency, {
+    group: "land-${{ github.ref }}",
+    "cancel-in-progress": false,
+  });
+  assert.equal(landGroup.steps[0].with["persist-credentials"], false);
+  assert.deepEqual(
+    [...JSON.stringify(landGroup).matchAll(/secrets\.([A-Z_]+)/g)].map((m) => m[1]),
+    ["LAND_MERGE_GROUPS_APP_PRIVATE_KEY"],
+  );
+  assert.match(landGroup.steps.at(-1).run, /^dev\/ci\/land-group\.sh /);
   assert.deepEqual(
     Object.keys(untrusted).sort(),
     ["if", "permissions", "uses", "with"],
@@ -336,7 +412,7 @@ const assertEntryCacheTrustBoundary = (source) => {
     contents: "read",
     statuses: "read",
   });
-  assert.equal(mainCoverage.steps.length, 2);
+  assert.equal(mainCoverage.steps.length, 3);
   assert.equal(
     mainCoverage.steps[0].uses,
     "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
@@ -344,6 +420,10 @@ const assertEntryCacheTrustBoundary = (source) => {
   assert.equal(mainCoverage.steps[0].with["persist-credentials"], false);
   assert.match(mainCoverage.steps[1].run, /dev\/ci\/main-push-coverage\.sh /);
   assert.match(mainCoverage.steps[1].run, /echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"/);
+  // Only the push still at main's head warms, so a landed group's
+  // per-PR pushes do not race each other for one native cache key.
+  assert.match(mainCoverage.steps[2].run, /repos\/\$\{REPO\}\/git\/ref\/heads\/main/);
+  assert.match(mainCoverage.steps[2].run, /echo "head=true" >> "\$\{GITHUB_OUTPUT\}"/);
 
   // Only dispatched runs may write a commit status, and only test-rust's own.
   assert.deepEqual(Object.keys(dispatchedStatus).sort(), [
@@ -371,14 +451,30 @@ const assertEntryCacheTrustBoundary = (source) => {
     "steps",
     "timeout-minutes",
   ]);
-  assert.match(fullSuiteStatus.if, /^always\(\) && needs\.test-rust\.result == 'success' && \(/);
+  // full-suite reads the suite results directly (test-rust's own success per
+  // event), so the merge group's tail skips one job hop.
+  assert.match(fullSuiteStatus.if, /^always\(\) && \(\n/);
+  assert.match(
+    fullSuiteStatus.if,
+    /github\.event_name == 'workflow_dispatch' && needs\.untrusted\.result == 'success' && needs\.trusted\.result == 'skipped' \|\|\n/,
+  );
+  assert.match(
+    fullSuiteStatus.if,
+    /github\.event_name == 'push' && needs\.trusted\.result == 'success' \|\|\n/,
+  );
   assert.match(
     fullSuiteStatus.if,
     /github\.event_name == 'pull_request' && needs\.trusted\.result == 'success' && github\.base_ref == 'release'\n/,
   );
   assert.doesNotMatch(fullSuiteStatus.if, /head_ref/);
-  assert.doesNotMatch(fullSuiteStatus.if, /needs\.untrusted/);
-  assert.deepEqual(fullSuiteStatus.needs, ["trusted", "test-rust"]);
+  // An untrusted suite result counts for dispatches only: a pull request's
+  // untrusted (fast-scope) run must never post full-suite.
+  assert.equal([...fullSuiteStatus.if.matchAll(/needs\.untrusted/g)].length, 1);
+  assert.match(
+    fullSuiteStatus.if,
+    /github\.event_name == 'workflow_dispatch' && needs\.untrusted\./,
+  );
+  assert.deepEqual(fullSuiteStatus.needs, ["untrusted", "trusted"]);
   assert.deepEqual(fullSuiteStatus.permissions, { contents: "read", statuses: "write" });
   assert.equal(fullSuiteStatus.steps.length, 2);
   assert.equal(
@@ -425,7 +521,9 @@ const assertTurboSigningKeyTrustBoundary = (typescriptJob) => {
 };
 const assertTurboCredentialConditions = (typescriptJob) => {
   assertTurboSigningKeyTrustBoundary(typescriptJob);
-  const trustedConditions = typescriptJob.match(/^        if: inputs\.trusted-cache$/gm);
+  const trustedConditions = typescriptJob.match(
+    /^        if: inputs\.trusted-cache && inputs\.sccache-write$/gm,
+  );
   assert.equal(
     trustedConditions?.length,
     2,
@@ -594,7 +692,7 @@ test("Rust tool installation is pinned, allowlisted, and action-download indepen
     ["cargo-nextest@0.9.143", "cargo-nextest", "0.9.143", true],
     // cargo-zigbuild is needed only for hosted Linux package cross-builds;
     // the provisioned bundle intentionally does not include Zig.
-    ["cargo-zigbuild@0.20.1", "cargo-zigbuild", "0.20.1", false],
+    ["cargo-zigbuild@0.24.1", "cargo-zigbuild", "0.24.1", false],
     ["wasm-pack@0.13.1", "wasm-pack", "0.13.1", true],
   ]) {
     if (provisioned)
@@ -615,6 +713,12 @@ test("Rust tool installation is pinned, allowlisted, and action-download indepen
     /cargo install "\$\{crate\}" --version "\$\{version\}" --locked --root "\$\{install_root\}"/,
   );
   assert.match(installRustToolScript, /if \[\[ "\$\{JAZZ_RUST_TOOL_CACHE_HIT:-\}" == "true" \]\]/);
+  // sccache on Linux x86_64 and aarch64: the pinned upstream musl binaries.
+  for (const sha of [
+    "782d2b5dd7ae0a55ebe368ab258114d0928d019ac2d949ab85d5d02f3926709e",
+    "3a6a3712b49da3d263bf2d30d702de4302793016019e800bfb81c0c69401d8f8",
+  ])
+    assert.match(installRustToolScript, new RegExp(`release_sha256=${sha}`));
   assert.match(installRustToolScript, /"\$\{install_root\}\/bin\/\$\{binary\}" --version/);
   assert.match(
     installRustToolScript,
@@ -624,7 +728,7 @@ test("Rust tool installation is pinned, allowlisted, and action-download indepen
   assert.doesNotMatch(installRustToolScript, /rm -rf/);
   assert.match(installRustToolScript, /echo "\$\{install_root\}\/bin" >> "\$\{GITHUB_PATH/);
   assert.match(setupBuildAction, /tool: sccache@0\.15\.0/);
-  assert.match(packageBuild, /tool: cargo-zigbuild@0\.20\.1/);
+  assert.match(packageBuild, /tool: cargo-zigbuild@0\.24\.1/);
   assert.throws(
     () => assert.match(installRustToolScript.replace(" --locked", ""), / --locked/),
     /--locked/,
@@ -686,18 +790,18 @@ test("trusted runners consume the validated immutable tool bundle", () => {
   assert.match(setupBuildAction, /steps\.provisioned-tools\.outputs\.active != 'true'/);
   assert.match(installRustTool, /steps\.provisioned-tool\.outputs\.active != 'true'/);
   assert.match(toolBundleValidator, /BUNDLE_ROOT = "\/opt\/jazz-ci\/toolchains\/v1"/);
-  for (const value of ["1.93.1", "0.15.0", "0.9.143", "0.13.1", "0.2.117"]) {
+  for (const value of ["1.100.0", "0.15.0", "0.9.143", "0.13.1", "0.2.117"]) {
     assert.match(toolBundleValidator, new RegExp(value.replaceAll(".", "\\.")));
   }
   assert.match(setupBuildAction, /sccache --show-stats/);
   assert.match(
     setupBuildAction,
-    /echo "RUSTC=\/opt\/jazz-ci\/toolchains\/v1\/rustup\/toolchains\/1\.93\.1-x86_64-unknown-linux-gnu\/bin\/rustc" >> "\$\{GITHUB_ENV\}"/,
+    /echo "RUSTC=\/opt\/jazz-ci\/toolchains\/v1\/rustup\/toolchains\/1\.100\.0-x86_64-unknown-linux-gnu\/bin\/rustc" >> "\$\{GITHUB_ENV\}"/,
   );
   assert.match(setupBuildAction, /Jobs are clients only/);
   assert.match(
     setupBuildAction,
-    /name: Cache Rust build artifacts[\s\S]*if: inputs\.rust-toolchain != '' && inputs\.rust-cache == 'true' && steps\.provisioned-tools\.outputs\.active != 'true'[\s\S]*uses: Swatinem\/rust-cache@/,
+    /name: Cache Rust build artifacts[\s\S]*if: inputs\.rust-toolchain != '' && inputs\.rust-cache == 'true' && inputs\.restore-caches == 'true' && steps\.provisioned-tools\.outputs\.active != 'true'[\s\S]*uses: Swatinem\/rust-cache@/,
     "rust-cache cleanup must never mutate a provisioned runner's shared Rust homes",
   );
   assert.doesNotMatch(
@@ -714,7 +818,7 @@ test("trusted runners consume the validated immutable tool bundle", () => {
           " && steps.provisioned-tools.outputs.active != 'true'\n      uses: Swatinem/rust-cache@",
           "\n      uses: Swatinem/rust-cache@",
         ),
-        /name: Cache Rust build artifacts[\s\S]*if: inputs\.rust-toolchain != '' && inputs\.rust-cache == 'true' && steps\.provisioned-tools\.outputs\.active != 'true'[\s\S]*uses: Swatinem\/rust-cache@/,
+        /name: Cache Rust build artifacts[\s\S]*if: inputs\.rust-toolchain != '' && inputs\.rust-cache == 'true' && inputs\.restore-caches == 'true' && steps\.provisioned-tools\.outputs\.active != 'true'[\s\S]*uses: Swatinem\/rust-cache@/,
       ),
     /rust-cache/,
   );
@@ -754,14 +858,25 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   assert.match(aggregate, /if: always\(\)/);
   assert.match(
     aggregate,
-    /needs:\s*\[\s*test-rust-workspace,\s*test-storage-compat,\s*test-jazz-ffi-bindings,\s*test-crates-package,\s*test-kotlin,\s*test-kotlin-android,?\s*\]/,
+    /needs:\s*\[\s*test-rust-workspace,\s*test-storage-compat,\s*test-durable-object-limits,\s*test-jazz-ffi-bindings,\s*test-crates-package,\s*test-kotlin,\s*test-kotlin-android,\s*test-kotlin-android-emulator,\s*text-merge-changes,\s*test-text-merge-corpus-macos,\s*test-text-merge-corpus-windows,?\s*\]/,
   );
   assert.match(aggregate, /test "\$\{WORKSPACE_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{STORAGE_COMPAT_RESULT\}" = success/);
+  assert.match(aggregate, /test "\$\{DURABLE_OBJECT_LIMITS_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{JAZZ_FFI_BINDINGS_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{CRATES_PACKAGE_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{KOTLIN_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_RESULT\}" = success/);
+  assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_EMULATOR_RESULT\}" = success/);
+  // The macOS and Windows text merge corpus jobs run unless the change
+  // detection succeeded and said the merge is unchanged; the aggregate's
+  // handling of their outcomes is executed in the test below.
+  for (const corpus of ["test-text-merge-corpus-macos", "test-text-merge-corpus-windows"])
+    assert.equal(
+      parse(workflowSuite).jobs[corpus].if,
+      "${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}",
+      `${corpus} runs unless the detection succeeded and said "unchanged"`,
+    );
   assert.throws(
     () => assert.match(localCi.replace("--exact --ignored", "--ignored"), /--exact --ignored/),
     /exact/,
@@ -815,7 +930,7 @@ test("the lint job checks the integration workspace and TypeScript runs its own 
   assert.doesNotMatch(workflowSuite, /^  build-integration:/m);
   assert.match(
     typescript,
-    /name: Run CI-equivalent TypeScript partition\s+run: node dev\/gates\/local-ci-equivalent\.mjs --ci-partition typescript/,
+    /name: Run CI-equivalent TypeScript partition\s+run: node dev\/gates\/local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/,
   );
   assert.match(
     lint,
@@ -843,6 +958,41 @@ test("Turbo cache uses its pinned OIDC policy only inside the trusted suite invo
     "export the signing key before the trusted Turbo setup step",
   );
   assert.match(fs.readFileSync(path.join(root, "turbo.json"), "utf8"), /"signature": true/);
+  // The signing key is an environment secret whose deployment branches are
+  // main and merge-group/* only: every job that reads it must select that
+  // environment under the same condition that gates the steps.
+  const suiteJobs = parse(workflowSuite).jobs;
+  const keyJobs = Object.entries(suiteJobs).filter(([, definition]) =>
+    JSON.stringify(definition).includes("TURBO_REMOTE_CACHE_SIGNATURE_KEY"),
+  );
+  assert.deepEqual(keyJobs.map(([name]) => name).sort(), ["test-react-native", "test-ts"]);
+  for (const [name, definition] of keyJobs)
+    assert.equal(
+      definition.environment,
+      `\${{ ${turboCache} && 'turbo-remote-cache' || '' }}`,
+      `${name} must read the Turbo signing key only from the trusted-ref environment`,
+    );
+  // The environment's OIDC subject is trusted as the sccache writer, and its
+  // branch policy is the only control. pull_request_target and workflow_run
+  // jobs evaluate that policy against the default branch, so no other job may
+  // select the environment and no workflow may use pull_request_target.
+  const workflowDir = path.join(root, ".github/workflows");
+  for (const file of fs.readdirSync(workflowDir).filter((name) => /\.ya?ml$/.test(name))) {
+    const document = parse(fs.readFileSync(path.join(workflowDir, file), "utf8"));
+    const triggers = document.on ?? document[true];
+    const triggerNames =
+      typeof triggers === "string"
+        ? [triggers]
+        : Array.isArray(triggers)
+          ? triggers
+          : Object.keys(triggers ?? {});
+    assert.ok(!triggerNames.includes("pull_request_target"), `${file} uses pull_request_target`);
+    for (const [name, definition] of Object.entries(document.jobs ?? {})) {
+      const selects = JSON.stringify(definition.environment ?? "").includes("turbo-remote-cache");
+      const allowed = file === "ci-suite.yml" && ["test-ts", "test-react-native"].includes(name);
+      assert.ok(!selects || allowed, `${file} job ${name} must not select turbo-remote-cache`);
+    }
+  }
   for (const releaseWorkflow of otherWorkflows)
     assert.doesNotMatch(
       releaseWorkflow,
@@ -852,7 +1002,20 @@ test("Turbo cache uses its pinned OIDC policy only inside the trusted suite invo
 });
 
 test("shared Rust cache writes are main and merge-group only while trusted PRs receive read access", () => {
-  for (const name of ["lint", "test-rust-workspace", "test-storage-compat", "test-ts"]) {
+  for (const name of [
+    "lint",
+    "test-rust-workspace",
+    "test-storage-compat",
+    "test-durable-object-limits",
+    "test-wasm-durable-object",
+    "test-ts",
+    "test-go",
+    "test-go-ts-backend",
+    "test-crates-package",
+    "test-jazz-ffi-bindings",
+    "test-kotlin-android",
+    "test-kotlin-android-emulator",
+  ]) {
     const source = job(name);
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN \}\}/);
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_PR_READER_AWS_ROLE_ARN \}\}/);
@@ -866,6 +1029,13 @@ test("shared Rust cache writes are main and merge-group only while trusted PRs r
   );
   assert.match(setupBlacksmithAction, /SCCACHE_MULTILEVEL_CHAIN=disk,s3/);
   assert.match(setupBlacksmithAction, /SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0/);
+  // setup-build chains S3 only when its caller passes the trusted condition.
+  assert.match(setupBuildAction, /sccache-s3:[\s\S]*default: "false"/);
+  assert.match(setupBuildAction, /ENABLE_S3: \$\{\{ inputs\.sccache-s3 \}\}/);
+  assert.match(
+    setupBuildAction,
+    /if \[\[ "\$\{ENABLE_S3\}" == "true" \]\]; then[\s\S]*SCCACHE_MULTILEVEL_CHAIN=disk,s3[\s\S]*SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0/,
+  );
 });
 
 test("entry workflow grants credentialed cross-ref caches only to main, merge groups and trusted stacked PRs", () => {
@@ -1075,7 +1245,10 @@ test("Blacksmith and cache trust contracts reject planted unsafe changes", () =>
   assert.throws(
     () =>
       assertTurboCredentialConditions(
-        typescript.replace("if: inputs.trusted-cache\n        env:", "if: true\n        env:"),
+        typescript.replace(
+          "if: inputs.trusted-cache && inputs.sccache-write\n        env:",
+          "if: inputs.trusted-cache\n        env:",
+        ),
       ),
     /if:/,
   );
@@ -1476,14 +1649,13 @@ test("the jazz-tools npm package ships no native CLI binary", () => {
   assert.doesNotMatch(packageBuild, /jazz-tools-darwin-/);
   for (const arch of ["x64", "arm64"])
     assert.match(packageBuild, new RegExp(`output: jazz-tools-linux-${arch}\\n`));
-  const publish = fs.readFileSync(
-    path.join(root, ".github/workflows/publish-jazz-tools-alpha.yml"),
-    "utf8",
-  );
+  // release-publish.yml attaches them, with their SHA256SUMS, to the draft.
+  const publish = fs.readFileSync(path.join(root, ".github/workflows/release-publish.yml"), "utf8");
   assert.match(
     publish,
-    /gh release upload "\$\{TAG\}" dist\/jazz-tools-linux-x64 dist\/jazz-tools-linux-arm64 dist\/SHA256SUMS/,
+    /cp art\/release-server\/jazz-tools-linux-x64 art\/release-server\/jazz-tools-linux-arm64 art\/release-server\/SHA256SUMS assets\//,
   );
+  assert.match(publish, /gh release upload "\$\{TAG\}" assets\/\* --clobber/);
   const launcher = fs.readFileSync(
     path.join(root, "packages/jazz-tools/bin/jazz-tools.js"),
     "utf8",
@@ -1530,7 +1702,7 @@ test("TypeScript CI overlaps independent Node and browser suites after one artif
   const typescript = job("test-ts");
   const runner = fs.readFileSync(path.join(root, "dev/gates/run-ts-tests.sh"), "utf8");
   const localCi = fs.readFileSync(path.join(root, "dev/gates/local-ci-equivalent.mjs"), "utf8");
-  assert.match(typescript, /local-ci-equivalent\.mjs --ci-partition typescript/);
+  assert.match(typescript, /local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/);
   assert.match(
     localCi,
     /native correctness-artifact producer[\s\S]*ensure-correctness-artifacts\.mjs/,
@@ -1542,7 +1714,7 @@ test("TypeScript CI overlaps independent Node and browser suites after one artif
   assert.match(runner, /public export surface is incomplete/);
   assert.match(runner, /producer receipt is checked before either suite starts/);
   assert.match(runner, /correctness-artifact-producer\.mjs/);
-  assert.match(runner, /--concurrency=3/);
+  assert.match(runner, /--concurrency-limit=3\b/);
   assert.match(
     runner,
     /browser_tests_command=.*pnpm --parallel --filter jazz-tools --filter inspector --filter band-chat-nextjs-betterauth --filter record-player-next-betterauth --filter auth-workos-chat test:browser/,
@@ -1758,7 +1930,7 @@ test("missing public exports or inspector assets prevent both TypeScript suites 
     // The real runner and verifier resolve from cwd, so this is a controlled
     // checkout rather than a mutation of the developer's generated dist. Lint
     // CI deliberately has no Jazz Tools build before it runs this contract.
-    for (const source of ["run-ts-tests.sh", "verify-jazz-tools-exports.mjs"])
+    for (const source of ["run-ts-tests.sh", "with-test-env.sh", "verify-jazz-tools-exports.mjs"])
       write(`dev/gates/${source}`, fs.readFileSync(path.join(root, "dev/gates", source), "utf8"));
     write("dev/artifacts/correctness-artifact-producer.mjs", "process.exit(0);\n");
     write("crates/jazz-napi/package.json", JSON.stringify({ type: "commonjs" }));
@@ -2054,22 +2226,29 @@ test("CI rejects inherited live-log timing overrides", () => {
 test("ready PRs run only the lint partition and drafts run nothing", () => {
   const suite = parse(workflowSuite);
   assert.deepEqual(suite.on.workflow_call.inputs.scope, {
-    description: "Which partitions to run, full, fast or none.",
+    description: "Which partitions to run, full, fast, warm or none.",
     required: false,
     type: "string",
     default: "full",
   });
-  assert.equal(suite.jobs.lint.if, "inputs.scope != 'none'");
+  assert.equal(suite.jobs.lint.if, "inputs.scope == 'full' || inputs.scope == 'fast'");
+  // The warm scope (covered main pushes) runs nothing but the cache warm-up.
+  assert.equal(suite.jobs["warm-native-builds"].if, "inputs.scope == 'warm'");
   for (const name of [
     "test-rust-workspace",
     "test-storage-compat",
+    "test-durable-object-limits",
+    "test-wasm-durable-object",
     "test-ts",
     "test-react-native",
     "test-jazz-ffi-bindings",
     "test-crates-package",
     "test-go",
+    "test-go-ts-backend",
     "test-kotlin",
     "test-kotlin-android",
+    "test-kotlin-android-emulator",
+    "text-merge-changes",
   ])
     assert.equal(
       suite.jobs[name].if,
@@ -2086,16 +2265,24 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     [
       "lint",
       "test-crates-package",
+      "test-durable-object-limits",
       "test-go",
+      "test-go-ts-backend",
       "test-jazz-ffi-bindings",
       "test-kotlin",
       "test-kotlin-android",
+      "test-kotlin-android-emulator",
       "test-next-trace",
       "test-react-native",
       "test-rust",
       "test-rust-workspace",
       "test-storage-compat",
+      "test-text-merge-corpus-macos",
+      "test-text-merge-corpus-windows",
       "test-ts",
+      "test-wasm-durable-object",
+      "text-merge-changes",
+      "warm-native-builds",
     ],
     "a new suite job must declare which scope runs it",
   );
@@ -2246,4 +2433,99 @@ test("main pushes skip the full suite only for trees a green merge group tested"
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(bin, { recursive: true, force: true });
   }
+});
+
+test("the native build cache is restored before setup-blacksmith installs dependencies", () => {
+  // Its key hashes Rust sources with recursive globs. After pnpm install (and
+  // rust-cache's target restore) the container-created trees make the
+  // runner's hashFiles fail, which fails the step and the job.
+  const suite = parse(workflowSuite);
+  const jobs = Object.entries(suite.jobs).filter(([, job]) =>
+    (job.steps ?? []).some(
+      ({ with: inputs }) => inputs?.path === "node_modules/.cache/jazz-native-builds",
+    ),
+  );
+  assert.deepEqual(jobs.map(([name]) => name).sort(), [
+    "test-go-ts-backend",
+    "test-ts",
+    "warm-native-builds",
+  ]);
+  for (const [name, job] of jobs) {
+    const cache = job.steps.findIndex(
+      ({ with: inputs }) => inputs?.path === "node_modules/.cache/jazz-native-builds",
+    );
+    const setup = job.steps.findIndex(({ uses }) => uses === "./.github/actions/setup-blacksmith");
+    assert.ok(
+      cache !== -1 && setup !== -1 && cache < setup,
+      `${name} restores the cache after setup`,
+    );
+  }
+});
+
+test("the native build cache key's hashFiles is evaluated only before setup", () => {
+  // actions/cache re-evaluates its key in a post-job save; by then hashFiles
+  // fails on the trees the build left (dispatch 44468637996). Every job only
+  // restores, and main's warm job saves explicitly with the key its restore
+  // step computed before setup.
+  const suite = parse(workflowSuite);
+  const steps = Object.entries(suite.jobs).flatMap(([name, job]) =>
+    (job.steps ?? [])
+      .filter(({ with: inputs }) => inputs?.path === "node_modules/.cache/jazz-native-builds")
+      .map((step) => ({ job: name, uses: step.uses.split("@")[0], step })),
+  );
+  assert.deepEqual(steps.map(({ job, uses }) => `${job} ${uses}`).sort(), [
+    "test-go-ts-backend actions/cache/restore",
+    "test-ts actions/cache/restore",
+    "warm-native-builds actions/cache/restore",
+    "warm-native-builds actions/cache/save",
+  ]);
+  const save = steps.find(({ uses }) => uses === "actions/cache/save").step;
+  assert.equal(save.with.key, "${{ steps.native-builds.outputs.cache-primary-key }}");
+  assert.equal(save.if, "steps.native-builds.outputs.cache-hit != 'true'");
+  const warmRestore = steps.find(
+    ({ job, uses }) => job === "warm-native-builds" && uses === "actions/cache/restore",
+  ).step;
+  assert.equal(warmRestore.id, "native-builds");
+  assert.doesNotMatch(save.with.key, /hashFiles/);
+});
+
+test("the Rust aggregate fails when either text merge corpus job fails, and skips pass only on a detected no-change", () => {
+  // Executes the aggregate's own script as GitHub runs it (bash -e -o
+  // pipefail) over the outcomes that matter, rather than matching its text.
+  const step = parse(workflowSuite).jobs["test-rust"].steps.find(
+    ({ name }) => name === "Require all Rust partitions",
+  );
+  const passing = Object.fromEntries(
+    Object.keys(step.env)
+      .filter((name) => name.endsWith("_RESULT"))
+      .map((name) => [name, "success"]),
+  );
+  const run = (overrides) =>
+    spawnSync("bash", ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step.run], {
+      env: { PATH: process.env.PATH, ...passing, TEXT_MERGE_CHANGED: "true", ...overrides },
+      encoding: "utf8",
+    }).status;
+  assert.equal(run({}), 0, "everything passed");
+  for (const os of ["MACOS", "WINDOWS"]) {
+    const job = `TEXT_MERGE_CORPUS_${os}_RESULT`;
+    for (const outcome of ["failure", "cancelled", ""])
+      assert.notEqual(run({ [job]: outcome }), 0, `${job}=${outcome || "(empty)"} must fail`);
+    assert.notEqual(run({ [job]: "skipped" }), 0, `${job} skipped on a detected change`);
+    assert.notEqual(
+      run({ [job]: "skipped", TEXT_MERGE_CHANGED: "false", TEXT_MERGE_CHANGES_RESULT: "failure" }),
+      0,
+      `${job} skipped after a failed detection`,
+    );
+  }
+  const unchanged = {
+    TEXT_MERGE_CHANGED: "false",
+    TEXT_MERGE_CORPUS_MACOS_RESULT: "skipped",
+    TEXT_MERGE_CORPUS_WINDOWS_RESULT: "skipped",
+  };
+  assert.equal(run(unchanged), 0, "both skipped on a detected no-change");
+  assert.notEqual(
+    run({ ...unchanged, TEXT_MERGE_CORPUS_MACOS_RESULT: "failure" }),
+    0,
+    "macOS failed while Windows skipped",
+  );
 });

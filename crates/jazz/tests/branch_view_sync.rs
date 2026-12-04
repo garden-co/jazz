@@ -3,6 +3,7 @@
 //! view's own result (its window included) and no other branch's rows,
 //! and a frozen-base view keeps its head live.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -11,28 +12,17 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier,
-    SubscriptionEvent, SyncMessage, Transport, TransportError,
+    Db, DbConfig, DbIdentity, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint,
+    SubscriptionEvent, SyncMessage, Transport, TransportError, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::protocol::{BranchSelector, BranchViewBase};
+use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec};
 use jazz::query::{OrderDirection, Query};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
 use crate::common::{allow_all_policies, compile_schema};
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-        std::thread::yield_now();
-    }
-}
 
 /// Todos anyone reads unless they have an owner: then their owner, or
 /// whoever holds a grant.
@@ -172,7 +162,7 @@ fn connect_negotiating(
 /// A server and a durable client connected to it.
 fn connected() -> (Db, Db, Rc<RefCell<usize>>) {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (upstream, shipped) = connect(&server, &client);
     std::mem::forget(upstream);
@@ -337,7 +327,7 @@ fn a_write_to_an_unrelated_branch_wakes_no_branch_view_subscription() {
 #[test]
 fn a_branch_view_subscription_resumes_in_its_view() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (main, draft, other) = (branch(0xd1), branch(0xd2), branch(0xd3));
     put(&server, &main, 0x60, "main", 1);
@@ -422,7 +412,7 @@ fn a_head_tombstone_masks_a_base_row_another_read_holds() {
 #[test]
 fn a_windowed_view_reopening_drops_a_base_row_deleted_while_away() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (main, draft) = (branch(0xf1), branch(0xf2));
     for (row, rank) in [(0x80, 1), (0x81, 2), (0x82, 3), (0x83, 4)] {
@@ -483,11 +473,11 @@ fn a_frozen_base_view_follows_a_head_tombstone_from_another_writer() {
 #[test]
 fn a_tab_keeps_a_windowed_view_over_a_frozen_base() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let worker = open(0x02, alice());
     std::mem::forget(connect(&server, &worker).0);
     let tab = open(0x03, alice());
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     std::mem::forget(connect(&worker, &tab).0);
     let tick = || {
         block_on(tab.tick()).unwrap();
@@ -756,7 +746,7 @@ fn reconnect_then_view(
     bytes: (u8, u8),
 ) -> Vec<String> {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (up, _) = connect(&server, &client);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -926,7 +916,7 @@ fn hidden_before_the_view(
     bytes: (u8, u8),
 ) -> Vec<String> {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (up, _) = connect(&server, &client);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -987,11 +977,11 @@ fn a_view_opened_after_the_head_hid_a_row_hides_it() {
 #[test]
 fn a_tab_hides_a_row_its_worker_may_not_read_on_the_head() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let worker = open(0x02, alice());
     std::mem::forget(connect(&server, &worker).0);
     let tab = open(0x03, alice());
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     std::mem::forget(connect(&worker, &tab).0);
     let tick = || {
         for _ in 0..6 {
@@ -1042,7 +1032,7 @@ fn a_tab_hides_a_row_its_worker_may_not_read_on_the_head() {
 fn a_resumed_view_follows_access_to_a_head_row_changed_while_away() {
     for granted_while_away in [true, false] {
         let server = open(0x01, AuthorSubject::SYSTEM);
-        server.set_authority();
+        jazz::db::block_on(server.set_authority()).unwrap();
         let client = open(0x02, alice());
         let (up, _) = connect(&server, &client);
         let (main, draft) = (branch(0x71), branch(0x72));
@@ -1126,7 +1116,7 @@ fn a_reopened_store_keeps_hiding_a_row_offline() {
         ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone())));
     {
         let server = open(0x01, AuthorSubject::SYSTEM);
-        server.set_authority();
+        jazz::db::block_on(server.set_authority()).unwrap();
         let client = open_file();
         std::mem::forget(connect(&server, &client).0);
         put(&server, &main, 0x45, "x", 1);
@@ -1248,7 +1238,7 @@ fn set_rank_on(db: &Db, row: u8, on: &BranchSelector, rank: i32) {
 /// ships only head rows written after `since`.
 fn resume_base_enters_filter(tombstone: bool, bytes: (u8, u8)) -> Vec<String> {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (up, _) = connect(&server, &client);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -1309,7 +1299,7 @@ fn inc_schema() -> JazzSchema {
 /// main's list through a main lists read or not.
 fn relation_names(tombstone: bool, bytes: (u8, u8), main_sub: bool) -> (String, String) {
     let server = open_with(inc_schema(), 0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open_with(inc_schema(), 0x02, alice());
     std::mem::forget(connect(&server, &client).0);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -1513,7 +1503,7 @@ fn edits_to_a_hidden_head_row_send_nothing_more() {
 fn a_revoke_without_a_view_keeps_no_marker() {
     let (client, path) = file_client("plain");
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     std::mem::forget(connect(&server, &client).0);
     let main = branch(0xa3);
     put(&server, &main, 0x45, "x", 1);
@@ -1656,7 +1646,7 @@ fn a_dropped_view_stops_following_its_masking_rows() {
 fn a_readers_own_write_she_may_not_read_hides_the_row() {
     let (client, path) = file_client("own");
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     std::mem::forget(connect(&server, &client).0);
     let (main, draft) = (branch(0xa9), branch(0xaa));
     put(&server, &main, 0x45, "x", 1);
@@ -1928,11 +1918,11 @@ fn a_regained_row_goes_cold_after_unsubscribe_and_is_evicted_on_read() {
 fn a_tabs_settled_row_needs_a_live_read_to_stay_current_through_its_worker() {
     for open_view in [false, true] {
         let server = open(0x01, AuthorSubject::SYSTEM);
-        server.set_authority();
+        jazz::db::block_on(server.set_authority()).unwrap();
         let worker = open(0x02, alice());
         std::mem::forget(connect(&server, &worker).0);
         let tab = open(0x03, alice());
-        tab.set_non_durable_client();
+        jazz::db::block_on(tab.set_non_durable_client());
         std::mem::forget(connect(&worker, &tab).0);
         let tick = || {
             for _ in 0..6 {
@@ -2164,7 +2154,7 @@ fn the_server_accepts_a_serializable_branch_read_when_only_another_branch_change
 #[test]
 fn a_serializable_branch_read_needs_a_server_that_negotiated_it() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (upstream, _) = connect_negotiating(&server, &client, jazz::wire::FEATURE_NONE);
     std::mem::forget(upstream);
@@ -2186,7 +2176,7 @@ fn a_serializable_branch_read_needs_a_server_that_negotiated_it() {
 #[test]
 fn an_offline_serializable_branch_read_commits_when_the_link_returns() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (upstream, _) = connect(&server, &client);
     // The app keeps its draft live, so the replica holds its rows offline.
@@ -2211,4 +2201,119 @@ fn an_offline_serializable_branch_read_commits_when_the_link_returns() {
         titles(&server, &Query::from("todos"), draft_only),
         ["Summary"]
     );
+}
+
+/// Alice's worker synced main (x, y, then z) and the draft (d, and a
+/// tombstone for main's x) from the server, captured main between y and z,
+/// and lost its server. Alice's cold tab, which holds nothing, opens a
+/// mergeable transaction over it. Returns the tab, its worker and the views:
+/// the draft alone, over live main, and over main frozen before z.
+fn cold_tab_over_an_offline_worker(
+    bytes: (u8, u8),
+) -> (Db, Db, [ReadViewSourceSpec; 3], OpenTransactionId) {
+    let server = open(0x01, AuthorSubject::SYSTEM);
+    jazz::db::block_on(server.set_authority()).unwrap();
+    let worker = open(0x02, alice());
+    std::mem::forget(connect(&server, &worker).0);
+    let (main, draft) = (branch(bytes.0), branch(bytes.1));
+    put(&server, &main, 0x45, "x", 1);
+    put(&server, &main, 0x46, "y", 1);
+    put(&server, &draft, 0x48, "d", 1);
+    del(&server, 0x45, &draft, Some(&main));
+    let all = worker.prepare_query(&Query::from("todos")).unwrap();
+    let warm = |view: ReadOpts| {
+        let mut opts = view;
+        opts.tier = ReadTier::Remote;
+        let stream = block_on(worker.subscribe(&all, opts)).unwrap();
+        pump(&server, &worker);
+        drop(stream);
+        pump(&server, &worker);
+    };
+    warm(ReadOpts::default().branch_view(main.clone(), None));
+    let frozen = block_on(worker.capture_snapshot()).unwrap();
+    put(&server, &main, 0x47, "z", 1);
+    warm(ReadOpts::default().branch_view(main.clone(), None));
+    warm(
+        ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone()))),
+    );
+    // The server is gone from here on: nothing ticks it again.
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Failed));
+    let tab = open(0x03, alice());
+    jazz::db::block_on(tab.set_non_durable_client());
+    std::mem::forget(connect(&worker, &tab).0);
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Failed));
+    let id = OpenTransactionId::new();
+    block_on(tab.begin_mergeable(id)).unwrap();
+    let views = [
+        ReadViewSourceSpec::BranchView {
+            head: draft.clone(),
+            base: None,
+        },
+        ReadViewSourceSpec::BranchView {
+            head: draft.clone(),
+            base: Some(BranchViewBase::Current(main.clone())),
+        },
+        ReadViewSourceSpec::BranchView {
+            head: draft,
+            base: Some(BranchViewBase::Snapshot {
+                branch: main,
+                snapshot: frozen,
+            }),
+        },
+    ];
+    (tab, worker, views, id)
+}
+
+/// A LocalFirst read in the tab's mergeable transaction, through `source`,
+/// with the tab and its worker taking turns (never the server).
+fn cold_view_titles(
+    tab: &Db,
+    worker: &Db,
+    id: OpenTransactionId,
+    source: &ReadViewSourceSpec,
+) -> Vec<String> {
+    let query = Query::from("todos").order_by("title", OrderDirection::Asc);
+    let prepared = tab.prepare_query(&query).unwrap();
+    let transaction = tab.tx_ref(id);
+    let mut read =
+        pin!(transaction.all_prepared_in(&prepared, false, None, ReadTier::LocalFirst, source));
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..50 {
+        if let Poll::Ready(rows) = read.as_mut().poll(&mut cx) {
+            return rows
+                .unwrap()
+                .iter()
+                .map(|row| match row.cell("title") {
+                    Some(Value::String(title)) => title,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+        }
+        block_on(tab.tick()).unwrap();
+        block_on(worker.tick()).unwrap();
+        block_on(tab.tick()).unwrap();
+    }
+    panic!("the cold view read did not finish");
+}
+
+/// The draft alone: its own row, not main's.
+#[test]
+fn a_cold_mergeable_read_of_a_head_only_view_loads_from_the_offline_worker() {
+    let (tab, worker, [head_only, _, _], id) = cold_tab_over_an_offline_worker((0xe1, 0xe2));
+    assert_eq!(cold_view_titles(&tab, &worker, id, &head_only), ["d"]);
+}
+
+/// The draft over live main: main's y and z, x masked by the draft.
+#[test]
+fn a_cold_mergeable_read_of_a_live_base_view_loads_from_the_offline_worker() {
+    let (tab, worker, [_, live, _], id) = cold_tab_over_an_offline_worker((0xe3, 0xe4));
+    assert_eq!(cold_view_titles(&tab, &worker, id, &live), ["d", "y", "z"]);
+}
+
+/// The draft over main frozen before z: the tab learns the captured state
+/// from its worker's answer, so it resolves the snapshot it did not know.
+#[test]
+fn a_cold_mergeable_read_of_a_frozen_base_view_loads_from_the_offline_worker() {
+    let (tab, worker, [_, _, frozen], id) = cold_tab_over_an_offline_worker((0xe5, 0xe6));
+    assert_eq!(cold_view_titles(&tab, &worker, id, &frozen), ["d", "y"]);
 }

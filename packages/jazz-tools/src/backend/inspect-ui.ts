@@ -31,16 +31,18 @@ const TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-/** The directory holding the backend Inspector build, or null when this install has none. */
+/**
+ * The directory holding the backend Inspector build in this monorepo, or null.
+ * Published jazz-tools never reads one: it serves inspector-ui-files.js. Not
+ * dist/dev/inspector-overlay/embedded either, though the package carries it
+ * (for `jazz-tools/inspector`): a path to it here made output file tracing
+ * ship that whole build, both wasm binaries included, in every server
+ * function that imports `jazz-tools/backend`, beside the modules.
+ */
 export function resolveInspectorUiDir(): string | null {
   const here = dirname(fileURLToPath(import.meta.url)); // .../jazz-tools/{src,dist}/backend
-  for (const dir of [
-    join(here, "../dev/inspector-overlay/embedded"),
-    join(here, "../../../inspector/dist-embedded"),
-  ]) {
-    if (existsSync(join(dir, PAGE))) return dir;
-  }
-  return null;
+  const dir = join(here, "../../../inspector/dist-embedded");
+  return existsSync(join(dir, PAGE)) ? dir : null;
 }
 
 /** Headers for the page: no framing (the approval page must not be clickjacked), no referrer. */

@@ -58,10 +58,9 @@ export function nativeCoreErrorCode(error: unknown): NativeCoreErrorCode | undef
 /**
  * The stable reason a core Jazz error carries across the native boundary,
  * finer than its code: the Rust `Reason::as_str` name, set as `error.reason`
- * by WASM, by NAPI promise rejections and by React Native. A NAPI synchronous
- * throw carries only its code, since napi-rs creates it from a code and a
- * message alone; that includes a pollable NAPI read or `waitForPendingWrites`
- * whose `poll()` throws.
+ * by WASM, by NAPI promise rejections and by React Native. Synchronous
+ * NAPI key refusals also carry their reason and space. Other synchronous
+ * NAPI exceptions carry their core code.
  */
 export type NativeCoreErrorReason =
   | "authorization_denied"
@@ -75,7 +74,28 @@ export type NativeCoreErrorReason =
   | "missing_chunks"
   | "predecessor_rejected"
   | "schema_version_not_deployed"
-  | "identity_mismatch";
+  | "identity_mismatch"
+  | "schema_version_unsupported"
+  // The write needs a text merge by a merge-function version this server's
+  // build doesn't implement (its column is pinned to a newer one).
+  | "unsupported_merge_function"
+  // End-to-end encryption (builds with the feature): a write, query or strict
+  // read needs the key of an encrypted space this device does not hold yet, or
+  // writes to a space that has no valid root.
+  | "key-pending"
+  | "space-pending"
+  // A commit that authors an encrypted text column over a link that did not
+  // negotiate encrypted text merges (E2EE §5.7).
+  | "encrypted-text-merge-unsupported"
+  // A strict read of an encrypted text cell whose merge inputs this device
+  // does not hold yet (E2EE §4.4, §5.7).
+  | "merge-pending"
+  // Encrypted text merges (builds with `e2ee-text-merge`): the authority
+  // refused a resolution row (E2EE protocol R20).
+  | "no-such-pending"
+  | "already-resolved"
+  | "stale-inputs"
+  | "malformed";
 
 /** Every reason this build knows; a test checks it against the engine's `Reason::ALL`. */
 export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCoreErrorReason>([
@@ -91,6 +111,16 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "predecessor_rejected",
   "schema_version_not_deployed",
   "identity_mismatch",
+  "schema_version_unsupported",
+  "unsupported_merge_function",
+  "key-pending",
+  "space-pending",
+  "encrypted-text-merge-unsupported",
+  "merge-pending",
+  "no-such-pending",
+  "already-resolved",
+  "stale-inputs",
+  "malformed",
 ]);
 
 /** The core `Reason` a thrown value carries, or `undefined` when it has none this build knows. */

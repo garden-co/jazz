@@ -34,7 +34,8 @@ export type LoadModule = (file: string) => Promise<Record<string, unknown>>;
  */
 export const JSON_ONLY_APP =
   "TS is the source in alpha.66: this app has jazz.app.json but no schema.ts. " +
-  "Run `npx jazz-tools upgrade` to write schema.ts from it (it keeps the schema hashes and bundle id), " +
+  "Write schema.ts from it with `npx jazz-tools@2.0.0-alpha.70 upgrade` (it keeps the schema hashes and bundle id; " +
+  "see https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0), " +
   "then edit schema.ts beside your app's manifest (package.json, Cargo.toml, go.mod, Package.swift, build.gradle, …) " +
   "and run `npx jazz-tools generate`.";
 
@@ -66,6 +67,7 @@ export interface ReadableAppFile {
   history?: Record<string, unknown>;
   migrations?: unknown[];
   transforms?: Record<string, unknown>;
+  encryption?: Record<string, unknown>;
 }
 
 /** What `loadTsApp` read: the readable inputs of both files and where they came from. */
@@ -125,7 +127,7 @@ export async function loadTsApp(
       throw new Error(
         `${shown(permissionsTs)} doesn't export \`permissions\`${"default" in permissionsModule ? " (it has an alpha.64-style default export)" : ""}: ` +
           "write `export const permissions = schema.definePermissions({ … })` with the new permissions DSL, " +
-          "or run `npx jazz-tools upgrade` to convert an alpha.65 app.",
+          "or convert an alpha.65 app with `npx jazz-tools@2.0.0-alpha.70 upgrade` (https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0).",
       );
     {
       if (permissionsFile)
@@ -153,16 +155,18 @@ export async function loadTsApp(
   }
 
   const app: ReadableAppFile = { $schema: APP_SCHEMA_URL, tables: readable.tables };
+  if (readable.encryption !== undefined) app.encryption = readable.encryption;
   const migrationsDir = join(dir, MIGRATIONS_DIR);
   if (existsSync(migrationsDir)) {
     const tooling = await migrationsTooling();
-    const { history, migrations } = await tooling.loadMigrationHistory({
+    const { tables, history, migrations } = await tooling.loadMigrationHistory({
       migrationsDir,
       currentTables: readable.tables as Parameters<
         Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
       >[0]["currentTables"],
       loadModule,
     });
+    app.tables = tables;
     if (Object.keys(history).length > 0) app.history = history;
     if (migrations.length > 0) app.migrations = migrations;
   }

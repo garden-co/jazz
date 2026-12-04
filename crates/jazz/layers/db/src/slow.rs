@@ -213,6 +213,13 @@ impl SlowLog {
         self.threshold.is_some_and(|threshold| elapsed >= threshold)
     }
 
+    pub(crate) fn needs_plan(&self, sql: &str, schema_version: Option<i64>) -> bool {
+        (self.shapes.contains_key(sql) || self.shapes.len() < MAX_SHAPES)
+            && (schema_version.is_none()
+                || self.plans_version != schema_version
+                || !self.plans.contains_key(sql))
+    }
+
     /// Record a slow run of `sql`. `schema_version` is SQLite's schema
     /// version now (`None` if unknown: the plan is read afresh).
     pub fn record(
@@ -270,7 +277,7 @@ impl SlowLog {
     /// shapes did not fit; starts a new window.
     pub fn take(&mut self) -> (Vec<SlowQuery>, u64) {
         let mut shapes: Vec<SlowQuery> = self.shapes.drain().map(|(_, shape)| shape).collect();
-        shapes.sort_by(|a, b| b.total.cmp(&a.total));
+        shapes.sort_by_key(|shape| std::cmp::Reverse(shape.total));
         (shapes, std::mem::take(&mut self.dropped))
     }
 

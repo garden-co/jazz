@@ -1,14 +1,22 @@
 import { resolve } from "node:path";
 import { defineConfig, type UserConfig } from "vite";
-import react from "@vitejs/plugin-react-swc";
+import react from "@vitejs/plugin-react";
 
 const sealedWasmPackage = process.env.JAZZ_CORRECTNESS_WASM_PACKAGE;
 if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
   throw new Error("sealed correctness consumer is missing its admitted WASM package");
+// The plain build (no end-to-end encryption) is sealed beside the full one.
+const sealedWasmPlainPackage = process.env.JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE;
+if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPlainPackage)
+  throw new Error("sealed correctness consumer is missing its admitted plain WASM package");
 
-const sealedWasmAlias: Record<string, string> = sealedWasmPackage
-  ? { "jazz-wasm": resolve(sealedWasmPackage, "jazz_wasm.js") }
-  : {};
+// `jazz-wasm/plain` first: the `jazz-wasm` entry would also rewrite it.
+const sealedWasmAlias: Record<string, string> = {
+  ...(sealedWasmPlainPackage
+    ? { "jazz-wasm/plain": resolve(sealedWasmPlainPackage, "jazz_wasm_plain.js") }
+    : {}),
+  ...(sealedWasmPackage ? { "jazz-wasm": resolve(sealedWasmPackage, "jazz_wasm.js") } : {}),
+};
 
 export default defineConfig(({ mode }): UserConfig => {
   if (mode === "embedded") {

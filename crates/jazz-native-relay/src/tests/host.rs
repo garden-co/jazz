@@ -424,6 +424,7 @@ fn incompatible_open_creates_no_relay_or_sqlite_store() {
             node: NodeUuid::from_bytes([0xa1; 16]),
             author: AuthorSubject::for_test_bytes([0xa2; 16]),
         },
+        declarations: None,
     };
     assert!(matches!(
         registry.open_admitted(config),
@@ -767,6 +768,155 @@ fn pending_upload_count_has_pinned_bytes_and_answers() {
 }
 
 #[test]
+fn unreadable_delta_event_has_pinned_bytes() {
+    // Appended event: ordinals 0-3 keep their bytes. The same bytes are
+    // decoded in crates/jazz-rn/src/__tests__/index.test.tsx.
+    let json = r#"[{"table":"t","id":"i","column":null,"code":"key-pending"}]"#;
+    let mut expected = vec![
+        4, // SubscriptionEvents
+        1, // one event
+        4, // UnreadableDelta
+        1, // reset
+        0, // settled
+        5,
+        b'L',
+        b'o',
+        b'c',
+        b'a',
+        b'l', // tier
+        2,
+        9,
+        8, // delta
+        json.len() as u8,
+    ];
+    expected.extend_from_slice(json.as_bytes());
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::SubscriptionEvents {
+            events: vec![ForegroundSubscriptionEvent::UnreadableDelta {
+                reset: true,
+                settled: false,
+                tier: "Local".to_owned(),
+                delta: vec![9, 8],
+                unreadable_json: json.to_owned(),
+            }],
+        })
+        .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn reported_rows_answer_has_pinned_bytes() {
+    // Appended answer: existing ordinals stay fixed, and a read that left
+    // no row out still answers `Rows` (ordinal 2).
+    let json = r#"[{"table":"t","id":"i","column":null,"code":"key-pending"}]"#;
+    let mut expected = vec![38, 2, 9, 8, json.len() as u8];
+    expected.extend_from_slice(json.as_bytes());
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::ReportedRows {
+            rows: vec![9, 8],
+            unreadable_json: json.to_owned(),
+        })
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::Rows { rows: vec![9, 8] }).unwrap(),
+        vec![2, 2, 9, 8]
+    );
+}
+
+#[test]
+fn a_read_names_the_rows_it_left_out_only_when_it_left_some_out() {
+    use crate::relay::rows_response;
+    use jazz::db::UnreadableRow;
+    assert_eq!(
+        rows_response(vec![9, 8], &[]),
+        ForegroundDbCommandResponse::Rows { rows: vec![9, 8] }
+    );
+    let left_out = UnreadableRow {
+        table: "notes".to_owned(),
+        id: RowUuid::from_bytes([0xab; 16]),
+        column: Some("body".to_owned()),
+        code: "key-unavailable",
+    };
+    let ForegroundDbCommandResponse::ReportedRows {
+        rows,
+        unreadable_json,
+    } = rows_response(vec![9, 8], std::slice::from_ref(&left_out))
+    else {
+        panic!("a read that left a row out reports it");
+    };
+    assert_eq!(rows, vec![9, 8]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&unreadable_json).unwrap(),
+        serde_json::json!([{
+            "table": "notes",
+            "id": RowUuid::from_bytes([0xab; 16]).0.to_string(),
+            "column": "body",
+            "code": "key-unavailable",
+        }])
+    );
+}
+
+#[test]
+fn a_delta_names_its_unreadable_rows_only_when_the_list_is_told() {
+    use crate::relay::foreground_subscription_event;
+    use jazz::binding_host::EventChunk;
+    let chunk_with = |reset: bool, unreadable: Option<&str>| EventChunk::Delta {
+        delta: vec![9, 8],
+        reset,
+        coalesced: false,
+        settled: true,
+        tier: "Local".to_owned(),
+        unreadable: unreadable.map(str::to_owned),
+    };
+    let chunk = |unreadable: Option<&str>| chunk_with(false, unreadable);
+    let json = r#"[{"table":"todos","id":"x","column":"title","code":"key-pending"}]"#;
+    assert_eq!(
+        foreground_subscription_event(chunk(Some(json))),
+        ForegroundSubscriptionEvent::UnreadableDelta {
+            reset: false,
+            settled: true,
+            tier: "Local".to_owned(),
+            delta: vec![9, 8],
+            unreadable_json: json.to_owned(),
+        }
+    );
+    // An emptied list is still told, so the reader drops the old one.
+    assert!(matches!(
+        foreground_subscription_event(chunk(Some("[]"))),
+        ForegroundSubscriptionEvent::UnreadableDelta { unreadable_json, .. } if unreadable_json == "[]"
+    ));
+    // A reset restates a non-empty list; with none left out it is a plain
+    // reset, which the reader takes as an empty list (an app without
+    // encryption keeps event 0).
+    assert!(matches!(
+        foreground_subscription_event(chunk_with(true, Some(json))),
+        ForegroundSubscriptionEvent::UnreadableDelta { reset: true, .. }
+    ));
+    assert_eq!(
+        foreground_subscription_event(chunk_with(true, Some("[]"))),
+        ForegroundSubscriptionEvent::Delta {
+            reset: true,
+            settled: true,
+            tier: "Local".to_owned(),
+            delta: vec![9, 8],
+        }
+    );
+    // Unchanged: the plain delta, with its bytes as before.
+    assert_eq!(
+        foreground_subscription_event(chunk(None)),
+        ForegroundSubscriptionEvent::Delta {
+            reset: false,
+            settled: true,
+            tier: "Local".to_owned(),
+            delta: vec![9, 8],
+        }
+    );
+}
+
+#[test]
 fn upload_status_has_pinned_bytes_and_answers() {
     // Appended command and answer: existing ordinals stay fixed.
     assert_eq!(
@@ -800,6 +950,37 @@ fn upload_status_has_pinned_bytes_and_answers() {
     fixture.close(foreground);
 }
 
+fn pending_upload_rows(fixture: &Fixture, foreground: u64, table: &str) -> Vec<[u8; 16]> {
+    match fixture.execute(
+        foreground,
+        ForegroundDbCommandRequest::PendingUploadRows {
+            table: table.to_owned(),
+        },
+    ) {
+        ForegroundDbCommandResponse::PendingUploadRows { rows } => rows,
+        response => panic!("PendingUploadRows: {response:?}"),
+    }
+}
+
+#[test]
+fn pending_upload_rows_has_pinned_bytes() {
+    // Appended command and answer: existing ordinals stay fixed.
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::PendingUploadRows {
+            table: "t".to_owned()
+        })
+        .unwrap(),
+        vec![41, 1, b't']
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::PendingUploadRows {
+            rows: vec![[0xab; 16]]
+        })
+        .unwrap(),
+        [vec![32, 1], vec![0xab; 16]].concat()
+    );
+}
+
 fn upload_status(fixture: &Fixture, foreground: u64) -> serde_json::Value {
     let ForegroundDbCommandResponse::UploadStatus { status_json } =
         fixture.execute(foreground, ForegroundDbCommandRequest::UploadStatus)
@@ -816,10 +997,19 @@ fn upload_status_counts_a_write_held_by_both_stores_once() {
     let capability = fixture.admit(&directory.path().join("alice.sqlite"), "alice", 0x12);
     let foreground = fixture.open(&capability);
     fixture.insert_todo(foreground, [0xa1; 16], "local only");
-    // Before any tick the commit is the foreground's alone.
+    // Before any tick the commit is the foreground's alone: an answer read
+    // from the relay's store only would call it sent.
+    assert_eq!(
+        pending_upload_rows(&fixture, foreground, "todos"),
+        [[0xa1; 16]]
+    );
     assert_eq!(upload_status(&fixture, foreground)["pending"], 1);
     fixture.tick(foreground);
-    // Now the relay store holds it too: one write, not two.
+    // Now both stores hold it: one write, not two.
+    assert_eq!(
+        pending_upload_rows(&fixture, foreground, "todos"),
+        [[0xa1; 16]]
+    );
     assert_eq!(
         upload_status(&fixture, foreground)["pending"],
         1,
@@ -860,10 +1050,80 @@ fn pending_uploads_count_a_write_the_store_recovered_after_a_restart() {
     assert_eq!(status["pending"], 1, "the recovered commit is counted");
     assert!(status["oldestPendingAt"].as_u64().is_some_and(|at| at > 0));
     assert_eq!(
+        pending_upload_rows(&second, foreground, "todos"),
+        [[0xa2; 16]],
+        "the recovered commit still names its row"
+    );
+    assert_eq!(
         second.execute(foreground, ForegroundDbCommandRequest::PendingUploadCount),
         ForegroundDbCommandResponse::PendingUploadCount { count: 1 },
         "the count older hosts read agrees"
     );
+    second.close(foreground);
+}
+
+/// ```text
+/// process 1: foreground ──insert(t1)──► relay store ──✗ no server
+/// process 2: a new foreground; then the server connects and accepts t1
+///   before: pending 1, rows [t1]
+///   after:  pending 0, rows [], and the revision moved (the only signal a
+///           foreground gets: no session of its own waits for t1)
+/// ```
+#[test]
+fn a_recovered_row_leaves_the_pending_set_when_the_server_accepts_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("alice.sqlite");
+    let (server, head) = {
+        let bundle = renamed_label_bundle();
+        server_with_history(&bundle)
+    };
+    let bundle = renamed_label_bundle();
+    {
+        let first = Fixture::new();
+        let capability = first.admit_app(&path, "alice", 0x14, &head, Some(&bundle));
+        let foreground = first.open(&capability);
+        first.insert_todo(foreground, [0xa3; 16], "written offline");
+        let other = first.open(&capability);
+        first.wait_for_row(other, (RowUuid::from_bytes([0xa3; 16]), "written offline"));
+        first.close(foreground);
+        first.close(other);
+    }
+    let second = Fixture::new();
+    let capability = second.admit_app(&path, "alice", 0x14, &head, Some(&bundle));
+    let foreground = second.open(&capability);
+    second.tick(foreground);
+    let before = upload_status(&second, foreground);
+    assert_eq!(before["pending"], 1, "the recovered commit is counted");
+    assert_eq!(
+        second.execute(foreground, ForegroundDbCommandRequest::PendingUploadCount),
+        ForegroundDbCommandResponse::PendingUploadCount { count: 1 },
+        "the count older hosts read agrees"
+    );
+    assert_eq!(
+        pending_upload_rows(&second, foreground, "todos"),
+        [[0xa3; 16]]
+    );
+
+    let relay = second.open_relay(&capability);
+    let upstream =
+        block_on(server.accept_subscriber(Fixture::author(0x14), Default::default())).unwrap();
+    for _ in 0..200 {
+        second.carry(relay, &upstream);
+        second.tick(foreground);
+        if upload_status(&second, foreground)["pending"] == 0 {
+            break;
+        }
+    }
+    let after = upload_status(&second, foreground);
+    assert_eq!(
+        after["pending"], 0,
+        "the server accepted the recovered commit"
+    );
+    assert!(
+        pending_upload_rows(&second, foreground, "todos").is_empty(),
+        "an accepted row is not pending"
+    );
+    assert_ne!(after["pendingRevision"], before["pendingRevision"]);
     second.close(foreground);
 }
 
@@ -937,21 +1197,12 @@ fn a_relay_refuses_a_client_of_another_identity() {
         node: NodeUuid::from_bytes([byte; 16]),
         author: AuthorSubject::for_test_bytes([0x5a; 16]),
     };
-    let relay = NativeRelay::spawn(RelayOpenConfig {
-        supported_abi: NativeRelayAbiRange {
-            minimum: NATIVE_RELAY_ABI_V1,
-            maximum: NATIVE_RELAY_ABI_V1,
-        },
-        scope: RelayScope {
-            app_namespace: "app".to_owned(),
-            storage_namespace: "default".to_owned(),
-            auth_scope: Some("alice".to_owned()),
-        },
-        sqlite_path: directory.path().join("alice.sqlite"),
-        schema: schema(),
-        migrations: Default::default(),
-        identity: identity(0x01),
-    })
+    let relay = NativeRelay::spawn(super::relay_config(
+        schema(),
+        directory.path().join("alice.sqlite"),
+        Default::default(),
+        identity(0x01),
+    ))
     .unwrap();
     let other = DbIdentity {
         author: AuthorSubject::for_test_bytes([0x5b; 16]),
@@ -984,8 +1235,12 @@ fn server_with_history(bundle: &serde_json::Value) -> (jazz::binding_host::Bindi
         DbConfig::new(head.clone(), server_identity).with_migrations(schemas, lenses),
     ))
     .unwrap();
-    server_db.set_authority();
-    let server = jazz::binding_host::Binding::new(server_db, server_identity, true);
+    jazz::db::block_on(server_db.set_authority()).unwrap();
+    let server = jazz::db::block_on(jazz::binding_host::Binding::new(
+        server_db,
+        server_identity,
+        true,
+    ));
     server
         .insert(
             "todos",
@@ -1072,9 +1327,8 @@ fn a_foreground_reads_a_server_with_schema_history() {
         Some(&bundle),
     );
     let relay = fixture.open_relay(&capability);
-    let upstream = server
-        .accept_subscriber(Fixture::author(0x47), Default::default())
-        .unwrap();
+    let upstream =
+        block_on(server.accept_subscriber(Fixture::author(0x47), Default::default())).unwrap();
     let foreground = fixture.open(&capability);
 
     for _ in 0..200 {
@@ -1176,9 +1430,8 @@ fn a_relay_attached_without_the_apps_migrations_stops_its_refused_upstream() {
         None,
     );
     let relay = fixture.open_relay(&capability);
-    let upstream = server
-        .accept_subscriber(Fixture::author(0x49), Default::default())
-        .unwrap();
+    let upstream =
+        block_on(server.accept_subscriber(Fixture::author(0x49), Default::default())).unwrap();
     let foreground = fixture.open(&capability);
     fixture.tick(foreground);
     for _ in 0..50 {
@@ -1232,21 +1485,12 @@ fn a_store_opened_without_migrations_is_rebuilt_when_nothing_is_pending() {
         author,
     };
     let open = |migrations: Migrations| {
-        NativeRelay::spawn(RelayOpenConfig {
-            supported_abi: NativeRelayAbiRange {
-                minimum: NATIVE_RELAY_ABI_V1,
-                maximum: NATIVE_RELAY_ABI_V1,
-            },
-            scope: RelayScope {
-                app_namespace: "app".to_owned(),
-                storage_namespace: "default".to_owned(),
-                auth_scope: Some("alice".to_owned()),
-            },
-            sqlite_path: directory.path().join("alice.sqlite"),
-            schema: head.clone(),
+        NativeRelay::spawn(super::relay_config(
+            head.clone(),
+            directory.path().join("alice.sqlite"),
             migrations,
-            identity: identity(0x01),
-        })
+            identity(0x01),
+        ))
         .unwrap()
     };
     // As alpha.60 did: the head schema alone.
@@ -1273,11 +1517,8 @@ fn a_store_opened_without_migrations_is_rebuilt_when_nothing_is_pending() {
             // A new connection: the server serves it afresh, as on a socket.
             generation = current;
             connections += 1;
-            upstream = Some(
-                server
-                    .accept_subscriber(author, Default::default())
-                    .unwrap(),
-            );
+            upstream =
+                Some(block_on(server.accept_subscriber(author, Default::default())).unwrap());
         }
         let server_link = upstream.as_ref().unwrap();
         if let Ok(frames) = wire.take_outbound_encoded() {
@@ -1338,21 +1579,12 @@ fn a_store_opened_without_migrations_with_unsynced_writes_is_left_for_the_app() 
         author,
     };
     let open = |migrations: Migrations| {
-        NativeRelay::spawn(RelayOpenConfig {
-            supported_abi: NativeRelayAbiRange {
-                minimum: NATIVE_RELAY_ABI_V1,
-                maximum: NATIVE_RELAY_ABI_V1,
-            },
-            scope: RelayScope {
-                app_namespace: "app".to_owned(),
-                storage_namespace: "default".to_owned(),
-                auth_scope: Some("alice".to_owned()),
-            },
-            sqlite_path: directory.path().join("alice.sqlite"),
-            schema: head.clone(),
+        NativeRelay::spawn(super::relay_config(
+            head.clone(),
+            directory.path().join("alice.sqlite"),
             migrations,
-            identity: identity(0x01),
-        })
+            identity(0x01),
+        ))
         .unwrap()
     };
     {
@@ -1393,9 +1625,7 @@ fn a_store_opened_without_migrations_with_unsynced_writes_is_left_for_the_app() 
     let first = relay
         .run(|worker| Ok(worker.upstream_generation()))
         .unwrap();
-    let server_link = server
-        .accept_subscriber(author, Default::default())
-        .unwrap();
+    let server_link = block_on(server.accept_subscriber(author, Default::default())).unwrap();
     for _ in 0..50 {
         if let Ok(frames) = wire.take_outbound_encoded() {
             server_link.receive(frames);
@@ -1494,21 +1724,12 @@ fn a_store_is_rebuilt_once_per_schema_version() {
     // Without the app's migrations, as a bundle that disagrees with the
     // server would open it: every store it makes is refused.
     let open = || {
-        NativeRelay::spawn(RelayOpenConfig {
-            supported_abi: NativeRelayAbiRange {
-                minimum: NATIVE_RELAY_ABI_V1,
-                maximum: NATIVE_RELAY_ABI_V1,
-            },
-            scope: RelayScope {
-                app_namespace: "app".to_owned(),
-                storage_namespace: "default".to_owned(),
-                auth_scope: Some("alice".to_owned()),
-            },
-            sqlite_path: directory.path().join("alice.sqlite"),
-            schema: head.clone(),
-            migrations: Migrations::default(),
-            identity: identity(0x01),
-        })
+        NativeRelay::spawn(super::relay_config(
+            head.clone(),
+            directory.path().join("alice.sqlite"),
+            Migrations::default(),
+            identity(0x01),
+        ))
         .unwrap()
     };
     // Carry the upstream until it stops changing; returns how many
@@ -1525,11 +1746,8 @@ fn a_store_is_rebuilt_once_per_schema_version() {
             if generation != current {
                 generation = current;
                 connections += 1;
-                upstream = Some(
-                    server
-                        .accept_subscriber(author, Default::default())
-                        .unwrap(),
-                );
+                upstream =
+                    Some(block_on(server.accept_subscriber(author, Default::default())).unwrap());
             }
             let link = upstream.as_ref().unwrap();
             if let Ok(frames) = wire.take_outbound_encoded() {
@@ -1548,7 +1766,18 @@ fn a_store_is_rebuilt_once_per_schema_version() {
     let _alice = first
         .attach_client(identity(0x02), BTreeMap::new())
         .unwrap();
+    let revision = |relay: &NativeRelay| {
+        relay
+            .run(|worker| Ok(worker.persistent_pending_revision()))
+            .unwrap()
+    };
+    let before = revision(&first);
     assert_eq!(carry(&first), 2, "refused, rebuilt once, refused again");
+    assert!(
+        revision(&first) > before,
+        "the rebuilt store continues the pending revision, so a status read \
+         across the rebuild is never taken for an unchanged one"
+    );
     assert!(first.upstream_refusal().unwrap().is_some());
     drop(first);
 
@@ -1566,4 +1795,71 @@ fn a_store_is_rebuilt_once_per_schema_version() {
         Some("store_opened_without_migrations"),
         "the refusal is reported for the app"
     );
+}
+
+/// A foreground that stops draining its subscription holds a bounded relay
+/// buffer: past it, events wait in the core, which coalesces the backlog
+/// past its limit (5 rows here) into one reset. Each drain returns at most
+/// the buffer's worth, refilling from the core, and the foreground ends
+/// with every row.
+#[test]
+fn a_subscription_that_is_not_drained_buffers_a_bounded_number_of_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let capability = fixture.admit(&directory.path().join("buffer.sqlite"), "alice", 0x31);
+    let alice = fixture.open(&capability);
+    let ForegroundDbCommandResponse::Subscribed { subscription } = fixture.execute(
+        alice,
+        ForegroundDbCommandRequest::Subscribe {
+            query: todos_query(),
+            options_json: r#"{"backlog_rows":5}"#.into(),
+        },
+    ) else {
+        panic!("subscription opens");
+    };
+    for n in 0..40u8 {
+        fixture.insert_todo(alice, [0x40 + n; 16], &format!("todo {n}"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut resets = 0;
+    for _ in 0..100 {
+        let ForegroundDbCommandResponse::SubscriptionEvents { events } = fixture.execute(
+            alice,
+            ForegroundDbCommandRequest::DrainSubscription { subscription },
+        ) else {
+            panic!("drain answers events");
+        };
+        assert!(
+            events.len() <= crate::relay::FOREGROUND_SUBSCRIPTION_BUFFER_EVENTS,
+            "a drain returned {} events",
+            events.len()
+        );
+        for event in events {
+            let (ForegroundSubscriptionEvent::Delta { delta, reset, .. }
+            | ForegroundSubscriptionEvent::StructuredDelta { delta, reset, .. }) = event
+            else {
+                panic!("unexpected event: {event:?}");
+            };
+            if reset {
+                resets += 1;
+                seen.clear();
+            }
+            let (added, _) = decode_subscription_delta_rows(&delta).unwrap();
+            seen.extend(
+                added
+                    .into_iter()
+                    .flat_map(|batch| batch.rows)
+                    .map(|row| row.row_id),
+            );
+        }
+        if seen.len() == 40 {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 40, "every row reaches the foreground");
+    assert!(
+        resets >= 2,
+        "the opening, then the coalesced backlog: {resets} resets"
+    );
+    fixture.close(alice);
 }

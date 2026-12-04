@@ -50,8 +50,15 @@ export type {
 /** A self-signed proof may derive a Jazz-owned client author only at DB open. */
 export type NativeSelfSignedClientProof = {
   token: string;
+  /** What the token is for: its audience (a browser's endpoint scope, or an app id). */
   appId: string;
   claimedAuthor: string;
+  /**
+   * The app id the claimed author's account was founded under, where that
+   * isn't `appId` (a browser that learned its app's id). Left out for one
+   * founded under `appId`.
+   */
+  founding?: string;
 };
 
 // The proof-bearing native open ABI is the only authority that may derive a
@@ -186,7 +193,7 @@ export type QueryPredicate =
     }
   | {
       column: string;
-      op: "Contains";
+      op: "Contains" | "StartsWith" | "EndsWith";
       value: QueryLiteral;
     }
   | {
@@ -414,6 +421,14 @@ function writePredicate(writer: PostcardWriter, predicate: QueryPredicate): void
   }
   if (predicate.op === "Contains") {
     writer.u64(10); // Predicate::Contains
+    writeColumnOperand(writer, predicate.column);
+    writeLiteralOperand(writer, predicate.value);
+    return;
+  }
+  if (predicate.op === "StartsWith" || predicate.op === "EndsWith") {
+    // Appended after IsNull (12); only for a link that negotiated
+    // FEATURE_TEXT_AFFIX_PREDICATES.
+    writer.u64(predicate.op === "StartsWith" ? 13 : 14);
     writeColumnOperand(writer, predicate.column);
     writeLiteralOperand(writer, predicate.value);
     return;

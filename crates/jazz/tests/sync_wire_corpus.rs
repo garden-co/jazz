@@ -17,6 +17,7 @@
 //! needs a new wire version and corpus beside this one.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -50,6 +51,21 @@ use common::{compile_schema, read_and_allow_all_writes, session_eq};
 
 const CORPUS: &str = "sqlite_sync_wire_v1.json";
 const FORMAT: &str = "jazz-sqlite-sync-wire-corpus-v1";
+
+/// Pin the negotiated v1 extension that replaces all of Alice's holds for read 7.
+#[test]
+fn replace_holds_v1_bytes() {
+    let message = SyncMessage::ReplaceHolds {
+        id: 7,
+        rows: vec![("notes".into(), [1; 16])],
+    };
+    let bytes = [b"\x15\x07\x01\x05notes".as_slice(), &[1; 16]].concat();
+    assert_eq!(encode_frames(message).unwrap(), [bytes.clone()]);
+    assert!(matches!(
+        jazz::db::decode_message(&bytes),
+        Ok(SyncMessage::ReplaceHolds { id: 7, .. })
+    ));
+}
 
 /// Every `SyncMessage` variant, in declaration order. A message too
 /// large for one frame travels in parts below the message layer
@@ -376,7 +392,7 @@ impl Transport for Recording {
 /// `AccessLost` (a branch view's row whose head version the reader may not
 /// read), and serializable `Commit`s with a snapshot the authority served
 /// and one a worker with no server numbered.
-const SHAPES: [&str; 15] = [
+const SHAPES: [&str; 17] = [
     "Read/once",
     "Rows/tx_ids",
     "Catalogue/versions",
@@ -392,6 +408,8 @@ const SHAPES: [&str; 15] = [
     "Read/once-historical",
     "Read/live-resumed-pinned",
     "Welcome/pinned",
+    "FetchMergeInputs",
+    "MergeRows/fate",
 ];
 
 fn shape(message: &SyncMessage) -> Option<&'static str> {
@@ -462,6 +480,8 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
             _ => None,
         },
         SyncMessage::AccessLost { hidden: true, .. } => Some(SHAPES[8]),
+        SyncMessage::FetchMergeInputs { .. } => Some(SHAPES[15]),
+        SyncMessage::MergeRows { fates, .. } if !fates.is_empty() => Some(SHAPES[16]),
         SyncMessage::Commit {
             kind: WireKind::Serializable { .. },
             ..
@@ -691,13 +711,13 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
     // claims: a backend over a trusted link writes for alice.
     let backend = open(0x55, AuthorSubject::SYSTEM, false);
     connect(&backend, &server, AuthorSubject::SYSTEM, &recorded);
-    backend.set_identity_claims(
+    jazz::db::block_on(backend.set_identity_claims(
         user(1),
         BTreeMap::from([(
             jazz::query::provider_claim_key("sub"),
             Value::String("alice".to_owned()),
         )]),
-    );
+    ));
     for identity in [
         WriteIdentity::Attribution(user(1)),
         WriteIdentity::Session(user(1)),
@@ -756,10 +776,10 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
     // Rows (a relay's unsettled version): a worker with no server keeps
     // its own write pending, and ships it to its tab in its own band.
     let wendy = open(0x57, user(1), false);
-    wendy.set_remote_link_hint(RemoteLinkHint::NoServer);
+    jazz::db::block_on(wendy.set_remote_link_hint(RemoteLinkHint::NoServer));
     let tab = open(0x58, user(1), false);
-    tab.set_non_durable_client();
-    tab.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(tab.set_non_durable_client());
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
     connect(&tab, &wendy, user(1), &recorded);
     let tab_notes = tab.prepare_query(&Query::from("notes")).unwrap();
     // Read (once, fresh): the tab's first read has no checkpoint to resume.
@@ -825,7 +845,7 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
     let worker = open(0x53, user(1), false);
     connect(&worker, &server, user(1), &recorded);
     let tab = open(0x54, user(1), false);
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     connect(&tab, &worker, user(1), &recorded);
     let tabs = block_on(tab.insert("notes", note(1, vec![5]), InsertOptions::default()))
         .unwrap()
@@ -881,7 +901,7 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         }],
     )
     .unwrap();
-    block_on(server.activate_schema_with_lenses(copied.clone(), &[lens])).unwrap();
+    block_on(server.admit_schema_with_lenses(copied.clone(), &[lens])).unwrap();
     pump(&[&alice, &server, &alice]);
 
     // Schema: alice writes through a view of the version she just
@@ -1032,7 +1052,108 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         )
         .unwrap();
     }
-    recorded.borrow().clone()
+    let mut recorded = recorded.borrow().clone();
+    // Encrypted text merges (tags 22 and 23) travel only over a link that
+    // negotiated them, which a build without the gate never does: pinned
+    // as the production encoder writes them.
+    for message in merge_messages() {
+        let name = shape(&message).expect("a pinned shape");
+        let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(message).unwrap()).unwrap();
+        let reader = if name == SHAPES[15] {
+            "server"
+        } else {
+            "client"
+        };
+        recorded.insert(name.to_owned(), (reader.to_owned(), frame));
+    }
+    recorded
+}
+
+/// A `FetchMergeInputs`, and a `MergeRows` carrying a mark row, the
+/// marked version's annotation and the writer's fate (SPEC 8 §8.3, §8.4).
+fn merge_messages() -> [SyncMessage; 2] {
+    use jazz::db::{CellOrigin, Image, MergeAnnotation, Pos, SyncCell};
+    let id = [0xd0; 16];
+    [
+        SyncMessage::FetchMergeInputs {
+            table: "docs".to_owned(),
+            branch: Vec::new(),
+            row: id,
+            column: "body".to_owned(),
+            at: 7,
+        },
+        SyncMessage::MergeRows {
+            images: vec![Image {
+                table: "__e2ee_merge_resolutions".to_owned(),
+                id: [0xe0; 16],
+                key: Vec::new(),
+                at: Pos::at(7),
+                deleted: false,
+                content: true,
+                cells: vec![
+                    ("role".to_owned(), SyncCell::Text(b"mark".to_vec())),
+                    ("at".to_owned(), SyncCell::Int(7)),
+                ],
+                written: None,
+            }],
+            // Every origin a replica is told, one cell each.
+            merges: [
+                ("body", CellOrigin::Pending(Vec::new(), 7)),
+                ("notes", CellOrigin::Resolved(vec![0x2a], 5)),
+                ("summary", CellOrigin::Stored(Vec::new(), 7)),
+                ("draft", CellOrigin::Unknown),
+            ]
+            .into_iter()
+            .map(|(column, origin)| MergeAnnotation {
+                table: "docs".to_owned(),
+                id,
+                key: Vec::new(),
+                at: 7,
+                column: column.to_owned(),
+                origin,
+            })
+            .collect(),
+            tx_ids: Vec::new(),
+            fates: vec![(
+                jazz::tx::TxId::new(jazz::time::TxTime(3), NodeUuid::from_bytes([0x51; 16])),
+                Outcome::Accepted {
+                    at: 7,
+                    accepted_at: Some(CORPUS_NOW_MS),
+                    as_written: Vec::new(),
+                },
+                true,
+            )],
+        },
+    ]
+}
+
+/// Pin the encrypted-text-merge messages' tags: `FetchMergeInputs` is
+/// postcard variant 22, `MergeRows` 23 (SPEC 8 §8.1.1), after
+/// `ReplaceHolds` (21).
+#[test]
+fn merge_message_tags_follow_replace_holds() {
+    let [fetch, rows] = merge_messages();
+    let fetch = encode_frames(fetch).unwrap().remove(0);
+    assert_eq!(
+        fetch,
+        [b"\x16\x04docs\x00".as_slice(), &[0xd0; 16], b"\x04body\x07"].concat()
+    );
+    assert_eq!(encode_frames(rows).unwrap().remove(0)[0], 0x17);
+    // The origins' tags (`CellOrigin`, append-only).
+    use jazz::db::CellOrigin;
+    for (origin, bytes) in [
+        (CellOrigin::Unmarked, vec![0]),
+        (CellOrigin::Stored(vec![9], 7), vec![1, 1, 9, 7]),
+        (CellOrigin::Pending(Vec::new(), 7), vec![2, 0, 7]),
+        (CellOrigin::Resolved(Vec::new(), 7), vec![3, 0, 7]),
+        (CellOrigin::Unknown, vec![4]),
+    ] {
+        assert_eq!(postcard::to_allocvec(&origin).unwrap(), bytes, "{origin:?}");
+    }
+    assert!(matches!(
+        jazz::db::decode_message(&fetch),
+        Ok(SyncMessage::FetchMergeInputs { at: 7, .. })
+    ));
 }
 
 /// AccessLost (hidden): a draft's row over a base row alice reads, whose
@@ -1060,7 +1181,7 @@ fn hidden_in_a_view(recorded: &Recorded) {
         .with_clock(|| CORPUS_NOW_MS)
     };
     let server = block_on(Db::open(config(0x61, AuthorSubject::SYSTEM))).unwrap();
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let selector = |byte: u8| {
         BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
     };

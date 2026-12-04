@@ -21,9 +21,9 @@ export {
   type JazzClientProviderProps,
   useDb,
   useJazzClient,
-  useSession,
 } from "./provider.js";
 export { useAll, useAllSuspense, type UseAllResult, type UseAllSuspenseResult } from "./use-all.js";
+export { unreadableRows, type UnreadableRow } from "../encryption/unreadable.js";
 export { useOne, useOneSuspense, type UseOneResult, type UseOneSuspenseResult } from "./use-one.js";
 export type { QueryOptions, RuntimeSourcesConfig } from "../runtime/index.js";
 // jazz.generated.ts imports bindApp from "jazz-tools", which resolves here on React Native.
@@ -37,14 +37,13 @@ export type {
   WhereOf,
   App,
 } from "../typed-app.js";
-// Removed in alpha.65 (files as source): stubs that throw, pointing at `jazz-tools upgrade`.
-export { schema, migration } from "../removed-schema-api.js";
 export {
   REACT_NATIVE_MEMORY_RUNTIME_UNSUPPORTED_ERROR,
   REACT_NATIVE_NATIVE_RELAY_MEMORY_ONLY_ERROR,
   REACT_NATIVE_NATIVE_RELAY_REQUIRED_ERROR,
   REACT_NATIVE_UNSUPPORTED_ERROR,
   REACT_NATIVE_WEB_UNSUPPORTED_ERROR,
+  NativeRelayVersionMismatchError,
 } from "./errors.js";
 export {
   UnsupportedStorageCodecsError,
@@ -60,6 +59,7 @@ export { createJazzClient, startJazzClient, type JazzClientConfig } from "./crea
 export type {
   JazzSession,
   JazzSessionSnapshot,
+  JazzSessionErrorViewProps,
   JazzSessionOperation,
   JazzUser,
 } from "../session/jazz-session.js";
@@ -76,15 +76,18 @@ export type {
   Relationships,
 } from "../relationships.js";
 
-// Removed in alpha.61: stubs that throw, naming the replacement (one release).
 export {
-  AccountManager,
-  JazzSessionProvider,
-  createAccountManager,
-  createDb,
-  exportLocalFirstSecret,
-  useAccountState,
-  useJazzAuth,
-  useJazzSessionOwner,
-  useLocalFirstAuth,
-} from "../removed-api.js";
+  memoryPrivateStore,
+  PrivateStoreConflictError,
+  PrivateStoreWipedError,
+  EncryptionError,
+  EncryptionNotDeclaredError,
+  EncryptionStoreRequiredError,
+} from "../encryption/index.js";
+export type {
+  DeliveryOutcome,
+  Encryption,
+  EncryptionReport,
+  PrivateStore,
+  StoredDocument,
+} from "../encryption/index.js";

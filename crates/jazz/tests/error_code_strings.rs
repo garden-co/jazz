@@ -75,6 +75,16 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::PredecessorRejected => "predecessor_rejected",
         Reason::SchemaVersionNotDeployed => "schema_version_not_deployed",
         Reason::IdentityMismatch => "identity_mismatch",
+        Reason::SchemaVersionUnsupported => "schema_version_unsupported",
+        Reason::KeyPending => "key-pending",
+        Reason::SpacePending => "space-pending",
+        Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+        Reason::MergePending => "merge-pending",
+        Reason::UnsupportedMergeFunction => "unsupported_merge_function",
+        Reason::NoSuchPending => "no-such-pending",
+        Reason::AlreadyResolved => "already-resolved",
+        Reason::StaleInputs => "stale-inputs",
+        Reason::Malformed => "malformed",
     }
 }
 
@@ -130,19 +140,13 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
             .build(),
     )
     .expect("public schema compiles");
-    let alice = jazz::db::block_on(Db::open(DbConfig {
+    let alice = jazz::db::block_on(Db::open(DbConfig::new(
         schema,
-        identity: DbIdentity {
+        DbIdentity {
             node: NodeUuid::from_bytes([0x11; 16]),
             author: AuthorSubject::for_test_bytes([0xa1; 16]),
         },
-        id_source: None,
-        chunk_store: None,
-        host_chunk_io: false,
-        clock: None,
-        migrations: Default::default(),
-        system_node: None,
-    }))
+    )))
     .expect("alice opens a database");
 
     let error = alice
@@ -156,5 +160,34 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
         error.to_string(),
         "Query: unknown table missing",
         "the binding-visible message is unchanged by the stable code"
+    );
+}
+
+/// Contract: builds recognise the same 22 refusal reasons, including the
+/// names an encrypting client reports and the resolution refusals (E2EE
+/// R20), whether or not the build has the `e2ee-text-merge` gate.
+#[test]
+fn every_build_recognises_encryption_refusals() {
+    assert_eq!(Reason::ALL.len(), 22);
+    for (name, reason) in [
+        ("no-such-pending", Reason::NoSuchPending),
+        ("already-resolved", Reason::AlreadyResolved),
+        ("stale-inputs", Reason::StaleInputs),
+        ("malformed", Reason::Malformed),
+    ] {
+        assert_eq!(Reason::from_name(name), Some(reason));
+    }
+    assert_eq!(Reason::from_name("key-pending"), Some(Reason::KeyPending));
+    assert_eq!(
+        Reason::from_name("space-pending"),
+        Some(Reason::SpacePending)
+    );
+    assert_eq!(
+        Reason::from_name("encrypted-text-merge-unsupported"),
+        Some(Reason::EncryptedTextMergeUnsupported)
+    );
+    assert_eq!(
+        Reason::from_name("merge-pending"),
+        Some(Reason::MergePending)
     );
 }

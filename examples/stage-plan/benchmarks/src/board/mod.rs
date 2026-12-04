@@ -126,9 +126,8 @@ fn byte_duplex() -> ByteLink {
 fn connect(client: &Db, server: &Db) -> ((Upstream, SubscriberId), Rc<RefCell<usize>>) {
     let (client_side, server_side, sent) = byte_duplex();
     let upstream = block_on(client.connect_upstream(client_side));
-    let subscriber = server
-        .accept_subscriber(server_side, AuthorSubject::SYSTEM)
-        .unwrap();
+    let subscriber =
+        block_on(server.accept_subscriber(server_side, AuthorSubject::SYSTEM)).unwrap();
     ((upstream, subscriber), sent)
 }
 
@@ -400,7 +399,8 @@ impl Fixture {
         let projects = (0..PROJECTS).map(|i| row_id(2, i)).collect::<Vec<_>>();
         let task_ids = (0..tasks).map(|i| row_id(3, i)).collect::<Vec<_>>();
 
-        block_on(db.transaction(async |tx| {
+        block_on(async {
+            let tx = db.mergeable_tx().await?;
             for (index, id) in users.iter().copied().enumerate() {
                 tx.insert(
                     "users",
@@ -501,8 +501,8 @@ impl Fixture {
                 )
                 .await?;
             }
-            Ok(())
-        }))
+            tx.commit().await
+        })
         .expect("seed W1 fixture transaction");
 
         let board = prepare_page(&db, "tasks", "project", projects[0], "updated_at");
@@ -610,8 +610,7 @@ impl Fixture {
     }
 
     fn read_count(&self, query: &PreparedQuery) -> usize {
-        self.db
-            .read(query)
+        block_on(self.db.read(query))
             .expect("W1 benchmark read succeeds")
             .len()
     }

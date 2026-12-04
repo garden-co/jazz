@@ -179,6 +179,32 @@ class StagePlanTest {
     }
 
     @Test
+    fun upsert_at_global_waits_for_the_server_and_throws_its_refusal(): Unit = runBlocking {
+        val global = tools.jazz.WriteTier.Global
+        val taskId = java.util.UUID.randomUUID().toString()
+        val show = open("user-upsert").use { jazz ->
+            val show = showNamed(jazz, "Upserted")
+            val row = jazzapp.NewTask(showId = show.id, title = "Rig", status = TaskStatus.Todo, rank = 1.0)
+            assertEquals("Rig", jazz.upsert(Tasks, taskId, row, global).title)
+            // No waitForSync: the server has it when upsert returns.
+            assertEquals("Rig", jazz.one(Tasks.where(Tasks.id eq taskId), tools.jazz.ReadTier.Remote)?.title)
+            assertEquals("Rigging", jazz.upsert(Tasks, taskId, row.copy(title = "Rigging"), global).title)
+            assertEquals("Rigging", jazz.one(Tasks.where(Tasks.id eq taskId), tools.jazz.ReadTier.Remote)?.title)
+            show
+        }
+        // A second client, so nothing above is only local.
+        open("user-upsert").use { jazz ->
+            assertEquals(listOf("Rigging"), jazz.all(Tasks.where(Tasks.showId eq show.id), tools.jazz.ReadTier.Remote).map { it.title })
+        }
+        open("user-not-on-the-show").use { jazz ->
+            val row = jazzapp.NewTask(showId = show.id, title = "Sneaky", status = TaskStatus.Todo, rank = 2.0)
+            kotlin.test.assertFailsWith<tools.jazz.JazzException.Permission> {
+                jazz.upsert(Tasks, java.util.UUID.randomUUID().toString(), row, global)
+            }
+        }
+    }
+
+    @Test
     fun text_edits_and_permission_advice(): Unit = runBlocking {
         open("user-6").use { jazz ->
             val me = me(jazz)
@@ -235,6 +261,11 @@ class StagePlanTest {
             assertEquals(false, asked.first())
             val states = kotlinx.coroutines.channels.Channel<tools.jazz.SessionState?>(kotlinx.coroutines.channels.Channel.UNLIMITED)
             val watching = launch { alice.session.collect { states.send(it) } }
+            // Opening doesn't wait for the server: the snippet reports the
+            // status once the link is up and nothing waits for upload.
+            kotlinx.coroutines.withTimeout(30_000) {
+                alice.syncStatus.first { it.link == tools.jazz.Link.Connected && it.synced }
+            }
             assertEquals(listOf("signed in as alice"), DocsSnippets.sessionState(alice).filter { it != "offline" })
             kotlin.test.assertTrue(asked.contains(true), "refreshSession asks for a fresh token")
             kotlinx.coroutines.withTimeout(30_000) { while (states.receive() != tools.jazz.SessionState.SignedOut) Unit }
@@ -269,6 +300,25 @@ class StagePlanTest {
             assertEquals(2, tasksOf(jazz, show).size)
             kotlin.test.assertTrue(DocsSnippets.includeDeleted(jazz, show.id).any { it.id == c.id })
         }
+    }
+
+    @Test
+    fun a_cancelled_open_lets_go_of_the_store(): Unit = runBlocking {
+        val dir = kotlin.io.path.createTempDirectory("jazz-cancelled-open").toFile()
+        val asked = java.util.concurrent.CountDownLatch(1)
+        val answer = java.util.concurrent.CountDownLatch(1)
+        val slowSignIn = tools.jazz.JazzAuth.Bearer {
+            asked.countDown()
+            answer.await()
+            "token-user-cancelled"
+        }
+        val opening = launch(kotlinx.coroutines.Dispatchers.Default) { openAsUser(endpoint, appId, slowSignIn, dir.path) }
+        kotlin.test.assertTrue(asked.await(30, java.util.concurrent.TimeUnit.SECONDS), "open never asked for a token")
+        opening.cancel()
+        answer.countDown()
+        opening.join()
+        // Refused if the app no one got were still open on it.
+        openAsUser(endpoint, appId, tools.jazz.JazzAuth.Bearer { "token-user-cancelled" }, dir.path).use { it.deleteClientStorage() }
     }
 
     @Test
@@ -350,9 +400,109 @@ class StagePlanTest {
         showNamed(jazz, "Lifecycle")
         jazz.deleteClientStorage()
         kotlin.test.assertFailsWith<tools.jazz.JazzException.Closed> { tasksOf(jazz, jazzapp.Show("x", "x", "x", "x", "x", me)) }
-        // The store is gone (an empty lock file may stay behind).
-        val left = dir.listFiles()?.filter { it.name != "jazz.lock" }.orEmpty()
+        // The store is gone (an empty lock file may stay behind), from the
+        // user's dataDir/<account>/.
+        val left = dir.walkTopDown().filter { it.isFile && it.name != "jazz.lock" }.toList()
         kotlin.test.assertTrue(left.isEmpty(), "$left")
+    }
+
+    @Test
+    fun a_second_app_is_refused_the_store_and_the_first_runs_on(): Unit = runBlocking {
+        val dir = kotlin.io.path.createTempDirectory("jazz-held").toFile()
+        val auth = tools.jazz.JazzAuth.Bearer { "token-user-held" }
+        openAsUser(endpoint, appId, auth, dir.path).use { first ->
+            val show = showNamed(first, "Held")
+            kotlin.test.assertIs<tools.jazz.SessionState.SignedIn>(first.session.value)
+            val titles = kotlinx.coroutines.channels.Channel<List<String>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val watching = launch {
+                first.watch(Tasks.where(Tasks.showId eq show.id)).collect { rows -> titles.send(rows.map { it.title }) }
+            }
+            assertEquals(emptyList(), kotlinx.coroutines.withTimeout(30_000) { titles.receive() })
+
+            // One app at a time has a store open.
+            kotlin.test.assertFailsWith<tools.jazz.JazzException.Refused> { openAsUser(endpoint, appId, auth, dir.path) }
+
+            // The first is untouched: it writes, reads the server, and the watch from before still delivers.
+            addTask(first, show, "After the refusal")
+            kotlinx.coroutines.withTimeout(30_000) { while (titles.receive() != listOf("After the refusal")) Unit }
+            kotlin.test.assertIs<tools.jazz.SessionState.SignedIn>(first.session.value)
+            assertEquals(show.id, showById(first, show.id)?.id)
+            watching.cancel()
+            // And deletes its store: no one else can be holding it.
+            first.deleteClientStorage()
+            assertEquals(tools.jazz.SessionState.SignedOut, first.session.value)
+        }
+    }
+
+    @Test
+    fun an_open_is_refused_while_another_process_holds_the_store(): Unit = runBlocking {
+        // flock(1), standing in for another process's app: the same exclusive lock on the store's lock file.
+        if (!System.getProperty("os.name").startsWith("Linux")) return@runBlocking
+        val dir = kotlin.io.path.createTempDirectory("jazz-held-process").toFile()
+        val auth = tools.jazz.JazzAuth.Bearer { "token-user-other" }
+        // A user's store is in dataDir/<account>/.
+        val account = openAsUser(endpoint, appId, auth, dir.path).use { me(it) }
+        val lock = java.io.File(java.io.File(dir, account), "jazz.lock")
+        // One process holds it, this test's own child: the shell opens the file,
+        // flock locks that open file and exits, and sleep inherits it. It is
+        // killed with SIGKILL, as a killed app would be: a host that ignores
+        // SIGTERM passes that on to its children, which then never exit.
+        val holder = ProcessBuilder(
+            "sh", "-c", "exec 9>>\"$1\" && flock --exclusive 9 && echo held && exec sleep 60", "sh", lock.path,
+        ).start()
+        try {
+            assertEquals("held", holder.inputStream.bufferedReader().readLine())
+            kotlin.test.assertFailsWith<tools.jazz.JazzException.Refused> { openAsUser(endpoint, appId, auth, dir.path) }
+        } finally {
+            holder.destroyForcibly()
+            kotlin.test.assertTrue(holder.waitFor(30, java.util.concurrent.TimeUnit.SECONDS), "the lock's holder didn't exit")
+        }
+        openAsUser(endpoint, appId, auth, dir.path).use { jazz ->
+            kotlin.test.assertIs<tools.jazz.SessionState.SignedIn>(jazz.session.value)
+            jazz.deleteClientStorage()
+            assertEquals(tools.jazz.SessionState.SignedOut, jazz.session.value)
+            kotlin.test.assertFailsWith<tools.jazz.JazzException.Closed> { jazz.all(Tasks.query()) }
+        }
+    }
+
+    @Test
+    fun cancelling_or_timing_out_ends_a_wait_on_the_server(): Unit = runBlocking {
+        open("user-waits").use { jazz ->
+            val show = showNamed(jazz, "Waits")
+            val tasks = Tasks.where(Tasks.showId eq show.id)
+            jazz.disconnect()
+            fun task(title: String) = jazzapp.NewTask(showId = show.id, title = title, status = TaskStatus.Todo, rank = 1.0)
+            suspend fun timesOut(what: String, call: suspend () -> Unit) {
+                val started = System.nanoTime()
+                val thrown = runCatching { kotlinx.coroutines.withTimeout(300) { call() } }.exceptionOrNull()
+                kotlin.test.assertIs<kotlinx.coroutines.TimeoutCancellationException>(thrown, what)
+                val ms = (System.nanoTime() - started) / 1_000_000
+                kotlin.test.assertTrue(ms < 3_000, "$what: returned after $ms ms")
+            }
+            // A write the server hasn't seen, for the waits to wait on.
+            jazz.insert(Tasks, task("Pending"))
+            timesOut("a sync wait") { jazz.waitForSync(tools.jazz.WriteTier.Global) }
+            timesOut("a remote read") { jazz.all(tasks, tools.jazz.ReadTier.Remote) }
+
+            // Cancelling, not only a timeout, ends the wait.
+            val waiting = launch(kotlinx.coroutines.Dispatchers.Default) { jazz.waitForSync(tools.jazz.WriteTier.Global) }
+            kotlinx.coroutines.delay(200)
+            val started = System.nanoTime()
+            waiting.cancel()
+            kotlinx.coroutines.withTimeout(3_000) { waiting.join() }
+            kotlin.test.assertTrue((System.nanoTime() - started) / 1_000_000 < 3_000)
+
+            // A global write committed locally stays queued: it says so, and reaches the server later.
+            val queued = runCatching {
+                kotlinx.coroutines.withTimeout(300) { jazz.insert(Tasks, task("Queued"), tools.jazz.WriteTier.Global) }
+            }.exceptionOrNull()
+            kotlin.test.assertIs<tools.jazz.JazzException.StillQueued>(queued)
+
+            // The app is fine afterwards.
+            jazz.reconnect()
+            jazz.waitForSync(tools.jazz.WriteTier.Global)
+            assertEquals(setOf("Pending", "Queued"), jazz.all(tasks, tools.jazz.ReadTier.Remote).map { it.title }.toSet())
+        }
     }
 
     @Test

@@ -7,6 +7,7 @@
 //! after a write or a rollback.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 #[path = "common/duplex_transport.rs"]
 mod duplex_transport;
@@ -24,7 +25,7 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
-use common::{allow_all_policies, compile_schema, physical_column};
+use common::{allow_all_policies, compile_schema, stored};
 
 fn schema() -> JazzSchema {
     compile_schema(
@@ -123,35 +124,41 @@ fn setup_reading(replicas: u8, query: Query) -> (Db, Vec<Db>, Vec<Box<dyn std::a
     set_follow_memo_oracle_for_test(true);
     let server = open(0);
     for (n, name) in [(1, "ada"), (2, "bob"), (3, "cy")] {
-        server
-            .seed_settled_mergeable_for_bootstrap(
-                "users",
-                id(1, n),
-                AuthorSubject::SYSTEM,
-                cells(&[("name", text(name))]),
-            )
-            .unwrap();
-    }
-    server
-        .seed_settled_mergeable_for_bootstrap(
+        jazz::db::block_on(server.insert(
             "users",
-            id(1, 4),
-            AuthorSubject::SYSTEM,
-            cells(&[("name", text("dee")), ("referrer", Value::Uuid(id(1, 3).0))]),
-        )
+            cells(&[("name", text(name))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id(1, n)),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
         .unwrap();
+    }
+    jazz::db::block_on(server.insert(
+        "users",
+        cells(&[("name", text("dee")), ("referrer", Value::Uuid(id(1, 3).0))]),
+        jazz::db::InsertOptions {
+            row_id: Some(id(1, 4)),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
     for (n, sender) in [(1, 1), (2, 2)] {
-        server
-            .seed_settled_mergeable_for_bootstrap(
-                "messages",
-                id(2, n),
-                AuthorSubject::SYSTEM,
-                cells(&[
-                    ("senderId", Value::Uuid(id(1, sender).0)),
-                    ("body", text(&format!("m{n}"))),
-                ]),
-            )
-            .unwrap();
+        jazz::db::block_on(server.insert(
+            "messages",
+            cells(&[
+                ("senderId", Value::Uuid(id(1, sender).0)),
+                ("body", text(&format!("m{n}"))),
+            ]),
+            jazz::db::InsertOptions {
+                row_id: Some(id(2, n)),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
     }
     let connect = |node: u8| {
         let client = open(node);
@@ -188,12 +195,11 @@ fn move_to_cy(server: &Db) {
 
 /// Rename user 3 with raw SQL on the store's connection: a change no
 /// engine path made, standing in for one a fan-out step might make.
-fn rename_cy(conn: &rusqlite::Connection) {
-    let name = physical_column(conn, "users", "name");
+fn rename_cy(conn: &jazz::storage::Storage, name: &str) {
     let changed = conn
         .execute(
-            &format!("UPDATE users SET {name} = 'cy, renamed' WHERE id = ?1"),
-            rusqlite::params![id(1, 3).0.as_bytes().to_vec()],
+            &format!("UPDATE users SET \"{name}\" = 'cy, renamed' WHERE id = ?1"),
+            [id(1, 3).0.as_bytes().to_vec()],
         )
         .unwrap();
     assert!(changed >= 1, "the hook renamed the followed user");
@@ -245,11 +251,12 @@ fn a_row_changed_inside_the_fan_out_drops_the_follow_memo() {
     let (server, clients, _streams) = setup(2);
     let wrote = std::rc::Rc::new(std::cell::Cell::new(false));
     let once = wrote.clone();
+    let name = stored(&server, "users", "name");
     set_follow_read_hook_for_test(Some(Box::new(move |conn, table, _column| {
         if table != "users" || once.replace(true) {
             return;
         }
-        rename_cy(conn);
+        rename_cy(conn, &name);
     })));
     // The memo's own oracle would flag a stale reuse before the replica
     // shows it; off here, so the replica's copy is what the gate reads.
@@ -313,6 +320,7 @@ fn a_rollback_inside_the_fan_out_drops_the_follow_memo() {
     let (server, clients, _streams) = setup(3);
     let reads = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = reads.clone();
+    let name = stored(&server, "users", "name");
     set_follow_read_hook_for_test(Some(Box::new(move |conn, table, _column| {
         if table != "users" {
             return;
@@ -321,7 +329,7 @@ fn a_rollback_inside_the_fan_out_drops_the_follow_memo() {
         match count.get() {
             1 => {
                 conn.execute_batch("BEGIN").unwrap();
-                rename_cy(conn);
+                rename_cy(conn, &name);
             }
             2 => conn.execute_batch("ROLLBACK").unwrap(),
             _ => {}

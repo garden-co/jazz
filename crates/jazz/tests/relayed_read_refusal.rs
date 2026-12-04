@@ -6,6 +6,7 @@
 //! waiting for an answer no link will give. Its local-first reads read the
 //! relay's store, the foreground's local view, as when there is no server.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 #[path = "common/duplex_transport.rs"]
 mod duplex_transport;
 
@@ -65,17 +66,19 @@ fn row(generation: u8, index: u8) -> RowUuid {
 /// Seed rows `range` of `generation` into `server`'s `items`.
 fn seed(server: &Db, generation: u8, range: std::ops::Range<u8>) {
     for index in range {
-        server
-            .seed_settled_mergeable_for_bootstrap(
-                "items",
-                row(generation, index),
-                AuthorSubject::SYSTEM,
-                BTreeMap::from([(
-                    "label".to_owned(),
-                    Value::String(format!("g{generation}-{index}")),
-                )]),
-            )
-            .expect("seed");
+        jazz::db::block_on(server.insert(
+            "items",
+            BTreeMap::from([(
+                "label".to_owned(),
+                Value::String(format!("g{generation}-{index}")),
+            )]),
+            jazz::db::InsertOptions {
+                row_id: Some(row(generation, index)),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .expect("seed");
     }
 }
 
@@ -113,7 +116,7 @@ impl Device {
 
     fn over(relay: Db, schema: JazzSchema, table: &'static str) -> Self {
         let tab = block_on(Db::open(config(schema, 0x62))).expect("open tab");
-        tab.set_non_durable_client();
+        jazz::db::block_on(tab.set_non_durable_client());
         connect(&tab, &relay);
         Self { relay, tab, table }
     }
@@ -451,7 +454,7 @@ fn a_relay_that_cannot_mirror_its_servers_catalogue_refuses_the_tabs_remote_read
         config(head.clone(), 0x51).with_migrations(schemas, lenses),
     ))
     .unwrap();
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let device = Device::new(head, "todos");
     let upstream = connect(&device.relay, &server);
     let refusal = tab_reads_through_a_refused_relay(&device, &server, &upstream, Some(0));

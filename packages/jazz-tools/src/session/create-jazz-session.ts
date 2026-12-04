@@ -1,10 +1,10 @@
 import type { SignedOutDecision } from "./backend-watch.js";
-import type { AccountManagerConfig } from "../accounts/create-account-manager.js";
 import type { AccountHandle } from "../accounts/state.js";
 import {
   clientRegistryUrl,
   createAccountManagerWithMinter,
   watchStoredSelection,
+  type AccountManagerConfig,
 } from "../accounts/account-manager-core.js";
 import { attachSubscriptionStore, getSubscriptionStore } from "../subscription-store-internal.js";
 import type { ShutdownOptions } from "../runtime/db.js";
@@ -23,18 +23,29 @@ import {
   handOffThinWrites,
 } from "../thin/index.js";
 import {
+  isThinDb,
   setLocalFirstUpgrader,
   type LocalFirstLoader,
   type LocalFirstModule,
 } from "../runtime/local-first-upgrade.js";
-import { createJazzSessionOwner, replaceJazzSessionClient } from "./state.js";
+import {
+  createJazzSessionOwner,
+  notifyJazzSessionClientChanged,
+  replaceJazzSessionClient,
+} from "./state.js";
+import {
+  clearLocalFirstUnavailable,
+  describeLocalFirstFailure,
+  localFirstUnavailableWarning,
+  markLocalFirstUnavailable,
+} from "../runtime/local-first-unavailable.js";
 import {
   coreInitial,
   createStartedJazzSession,
   ownJazzSession,
   type JazzSession,
 } from "./jazz-session.js";
-import { DEFAULT_SERVER_URL, refuseClientAppId } from "../runtime/client-scope.js";
+import { clientScope, DEFAULT_SERVER_URL, refuseClientAppId } from "../runtime/client-scope.js";
 import { browserBackendWatchEvents } from "./backend-watch.js";
 import {
   backendAnswered,
@@ -51,9 +62,15 @@ import {
 } from "./replica-ledger.js";
 import { refuseInvalidSessionConfig } from "./config-options.js";
 import { warnWindowJazzConflict } from "../runtime/page-handle.js";
-import { accountForgotten, storedKeepsDeviceAccount } from "../accounts/persistence.js";
+import {
+  accountForgotten,
+  deviceFoundingApp,
+  storedKeepsDeviceAccount,
+} from "../accounts/persistence.js";
+import { declaresEncryption } from "../encryption/plain-schema.js";
 import { rememberBackendUser } from "../accounts/enrollment.js";
 import { deviceAccountStoreMissing } from "../accounts/process-store.js";
+import { setNewerBuildHandler, type NewerBuildHandler } from "../runtime/newer-build-reload.js";
 
 export type { LocalFirstLoader };
 
@@ -62,7 +79,7 @@ export type JazzClientConfig = Omit<OpenJazzClientConfig, "account" | "serverUrl
     /**
      * Not for a client: the app id belongs to your backend's store
      * (`remote({ appId })`, or the id a store keeps). A client is scoped by its
-     * `serverUrl`; use `scope` to keep local-first users created under an
+     * `serverUrl`; use `scope` to keep guests' device accounts created under an
      * app id.
      */
     appId?: never;
@@ -106,9 +123,19 @@ export type JazzClientConfig = Omit<OpenJazzClientConfig, "account" | "serverUrl
      */
     onSignedOut?: () => SignedOutDecision | void | Promise<SignedOutDecision | void>;
     /**
+     * Called when a tab of a newer build of your app (a deploy changed the
+     * schema) wants this browser's local store, which serves one build at a
+     * time. This tab has already made its writes durable and stopped taking
+     * new ones (they fail until it reloads); call `reload()` to load the
+     * newer build, for example after telling the user "a new version is
+     * available". Without it, the tab reloads at once.
+     */
+    onNewerBuild?: NewerBuildHandler;
+    /**
      * On sign-out (or a switch to another user), wipe the account's local
-     * storage instead of keeping it for that user's next sign-in. For shared
-     * devices. Jazz first waits up to 5 seconds for pending writes to upload;
+     * storage instead of keeping it for that user's next sign-in, and, in an
+     * app with end-to-end encryption, its keys in the private store. For
+     * shared devices. Jazz first waits up to 5 seconds for pending writes to upload;
      * writes still unsynced then are lost. A sign-out the page doesn't see
      * (on your server, or another user signing in, before a reload) is
      * wiped on the next page load, once your backend names someone else or
@@ -123,6 +150,13 @@ export type JazzClientConfig = Omit<OpenJazzClientConfig, "account" | "serverUrl
      * upgrades to local-first in the background once the page has loaded; a
      * browser that upgraded this account before opens local-first straight
      * away, so it works offline.
+     *
+     * The thin client holds no keys. In an app with end-to-end encryption,
+     * an operation that touches an encrypted column waits (up to 30 seconds)
+     * for the local-first client and starts loading it; without this loader
+     * it fails with `EncryptionNeedsLocalFirstError`. A transaction callback
+     * that touches one may run twice before the local-first client has
+     * loaded, so keep its side effects outside it.
      */
     client?: LocalFirstLoader;
     /**
@@ -132,7 +166,7 @@ export type JazzClientConfig = Omit<OpenJazzClientConfig, "account" | "serverUrl
      *   The first paint needs no WASM.
      * - `"now"`: open the local-first client straight away, for every
      *   account. For apps that must work offline from the first render, or
-     *   that use `db.transaction`, which only the local-first client has.
+     *   that need encrypted columns from the first operation.
      *   If the local-first client can't load, the session fails (`retry()`
      *   tries again) rather than running thin.
      *
@@ -151,6 +185,7 @@ const BROWSER_SESSION_OPTIONS = {
   initial: true,
   linkDeviceAccountOnSignUp: true,
   onSignedOut: true,
+  onNewerBuild: true,
   clearOnSignOut: true,
   client: true,
   localFirst: true,
@@ -164,9 +199,11 @@ const BROWSER_SESSION_OPTIONS = {
   telemetryCollectorUrl: true,
   devMode: true,
   slowQueryThresholdMs: true,
+  subscriptionBacklogRows: true,
   store: true,
   fetch: true,
   bearer: true,
+  encryption: true,
 } as const satisfies Record<Exclude<keyof JazzClientConfig, "appId" | "backendSecret">, true>;
 
 /** @internal A browser session's core, which follows your auth's signed-in user. */
@@ -179,6 +216,9 @@ export type BrowserJazzSession = UserFollowingSession<JazzClient>;
  */
 function refuseUnkeptOptions(clientConfig: Record<string, unknown>): void {
   for (const [key, value] of Object.entries(clientConfig)) {
+    // The encryption option carries the app's own store: a live handle the
+    // client uses and does not keep as configuration.
+    if (key === "encryption") continue;
     let kept = value;
     if (key === "runtimeSources" && value && typeof value === "object") {
       // Live handles the Db leaves out of its config.
@@ -237,13 +277,13 @@ export async function openBrowserSessionCore(
   // upgrade to local-first.
   const page = (globalThis as { window?: Window }).window;
   if (page && typeof page.document !== "undefined") warnWindowJazzConflict(page);
-  if (config.serverUrl === null) return createDeviceOnlySession(config);
-  const serverUrl = config.serverUrl ?? DEFAULT_SERVER_URL;
+  const deviceOnly = config.serverUrl === null;
   const {
     initial,
     clearOnSignOut,
     linkDeviceAccountOnSignUp,
     onSignedOut,
+    onNewerBuild,
     client: loadLocalFirst,
     localFirst,
     // The account manager's own: neither is client configuration, and a Db
@@ -251,34 +291,78 @@ export async function openBrowserSessionCore(
     store: _store,
     fetch: _fetch,
     bearer,
-    ...clientConfig
-  } = { ...config, serverUrl };
+    serverUrl = DEFAULT_SERVER_URL,
+    ...rest
+  } = config;
+  const clientConfig = serverUrl === null ? rest : { ...rest, serverUrl };
   refuseUnkeptOptions(clientConfig);
-  refuseLocalFirstTiming(localFirst, loadLocalFirst);
+  if (deviceOnly) {
+    if (!loadLocalFirst) {
+      throw new Error(
+        'serverUrl: null keeps Jazz on this device, which needs the local-first client: pass client: () => import("jazz-tools/local-first")',
+      );
+    }
+    if (coreInitial(initial) === "signed-out") {
+      throw new Error(
+        'serverUrl: null has no backend to sign in through, so it always opens this device\'s device account: leave out initial or set it to "device"',
+      );
+    }
+  } else {
+    refuseLocalFirstTiming(localFirst, loadLocalFirst);
+  }
+  setNewerBuildHandler(onNewerBuild);
   const accounts = await createAccountManagerWithMinter(
     { ...config, serverUrl },
     mintLocalFirstTokenInJs,
-    // A shared device: never reopen the last user before the backend answers.
-    { rememberBackendUser: !clearOnSignOut },
+    {
+      // A shared device: never reopen the last user before the backend answers.
+      rememberBackendUser: !clearOnSignOut,
+      // An app that encrypts founds its first device account under the app id
+      // its backend names (its encryption domain), so it waits to be online once.
+      encrypts: !!rest.encryption && declaresEncryption(rest.encryption.app),
+    },
   );
   const registry = clientRegistryUrl({ ...config, serverUrl });
   const upgrades = localFirstMemory(registry);
-  // A memory-only client has no storage to wipe.
-  const wipesOnSignOut = !!clearOnSignOut && (config.driver?.type ?? "persistent") === "persistent";
+  const persistentReplica = config.driver?.type !== "memory";
+  const keepsDataOnDevice = persistentReplica || !!clientConfig.encryption;
+  const wipesOnSignOut = !!clearOnSignOut && keepsDataOnDevice;
   // Accounts this page is opening a local-first client for.
   const opening = new Set<string>();
   /** Delete `account`'s store through its worker, without opening it. */
   const deleteStore = async (account: string) => {
-    // `jazz-tools/local-first` brings it in the app's own chunk; a loader
-    // that gives only `createClient` gets it loaded here.
-    const deleteLocalFirstStore =
-      (await loadLocalFirst!()).deleteLocalFirstStore ??
-      (await import("../runtime/delete-local-first-store.js")).deleteLocalFirstStore;
-    return deleteLocalFirstStore({
-      ...clientConfig,
-      accountId: account,
-      accountRegistryAuthority: registry,
-    });
+    if (persistentReplica) {
+      // `jazz-tools/local-first` brings it in the app's own chunk; a loader
+      // that gives only `createClient` gets it loaded here.
+      const deleteLocalFirstStore =
+        (await loadLocalFirst!()).deleteLocalFirstStore ??
+        (await import("../runtime/delete-local-first-store.js")).deleteLocalFirstStore;
+      const outcome = await deleteLocalFirstStore({
+        ...clientConfig,
+        accountId: account,
+        accountRegistryAuthority: registry,
+      });
+      if (outcome === "held") return outcome;
+    }
+    // The account's encryption keys go with its data: on a shared device the
+    // next user, or any script on the origin, could otherwise still use them.
+    // Only once the store is gone: a tab that still holds it keeps its keys.
+    if (clientConfig.encryption) {
+      const { wipeEncryptionKeys } = await import("../encryption/wipe-keys.js");
+      // Under the domain the account's keys are kept in: the app id its
+      // device account was founded under (or a backend user's, learned the
+      // same way), else the client scope. Both, as an account id is unique.
+      const founding = deviceFoundingApp(accounts);
+      for (const appId of new Set([clientScope(clientConfig), ...(founding ? [founding] : [])])) {
+        await wipeEncryptionKeys({
+          store: clientConfig.encryption.store,
+          appId,
+          environment: clientConfig.env ?? "dev",
+          accountId: account,
+        });
+      }
+    }
+    return "deleted" as const;
   };
   // The lifecycle of this device's per-account stores (see `replicaLifecycle`).
   const replicas = wipesOnSignOut && loadLocalFirst ? openReplicaLifecycle() : undefined;
@@ -295,6 +379,7 @@ export async function openBrowserSessionCore(
       },
       deleteStore,
       backendUser: async () => {
+        if (deviceOnly) return null;
         const user = await signedInIdentity(registry, fetcher);
         return user ? { issuer: user.issuer, subject: user.subject } : null;
       },
@@ -361,13 +446,44 @@ export async function openBrowserSessionCore(
   const openLocalFirst = (createDb: CreateAccountDb, account: AccountHandle) =>
     createRegisteredJazzClient("web", { ...clientConfig, account }, createDb);
 
+  if (deviceOnly) {
+    const missing = deviceAccountStoreMissing(accounts, "serverUrl: null (a device-only client)");
+    if (missing) throw missing;
+    const { createClient } = await loadLocalFirst!();
+    session = await createJazzSessionOwner({
+      accounts,
+      initial: "local-first",
+      clearOnSignOut: wipesOnSignOut,
+      wipeSignedOut: replicas ? wipeSignedOut : undefined,
+      openClient: (account) =>
+        keepsDataOnDevice
+          ? openReplica(createClient, account)
+          : openLocalFirst(createClient, account),
+      // No backend says who is signed in: there is nothing to ask again.
+      decorate: () => ({ reauthenticate: async () => {} }),
+    });
+    if (replicas) watchReplicas(session, replicas);
+    return session;
+  }
+
   const upgrade = async (loader: LocalFirstLoader) => {
     let upgraded: AccountHandle | undefined;
     await replaceJazzSessionClient<JazzClient>(
       session!,
       async (current, account) => {
-        const { createClient } = await loader();
-        const next = await openReplica(createClient, account);
+        let next: JazzClient;
+        try {
+          const { createClient } = await loader();
+          next = await openReplica(createClient, account);
+        } catch (error) {
+          // The session stays on this thin client: say why on its snapshot
+          // (`localFirstUnavailable`), not only in the console.
+          if (session?.getSnapshot().client === current) {
+            markLocalFirstUnavailable(current, describeLocalFirstFailure(error));
+            notifyJazzSessionClientChanged(session);
+          }
+          throw error;
+        }
         try {
           await prefetchThinQueries(current.db, next.db);
           await handOffThinWrites(current.db, next.db);
@@ -378,7 +494,10 @@ export async function openBrowserSessionCore(
         upgraded = account;
         return next;
       },
-      (current, next) => upgradesInPlace.get(current)!(next),
+      (current, next) => {
+        clearLocalFirstUnavailable(current);
+        upgradesInPlace.get(current)!(next);
+      },
     );
     // Only once the session took the new client: a superseded upgrade
     // (a logout or account switch meanwhile) is not remembered.
@@ -392,13 +511,30 @@ export async function openBrowserSessionCore(
       createThinDb,
     );
     let pending: Promise<void> | undefined;
-    setLocalFirstUpgrader(thin.db, (loader) => {
-      pending ??= upgrade(loader).finally(() => {
-        pending = undefined;
-      });
-      return pending;
-    });
+    // With the app's loader, an operation on an encrypted column waits for
+    // the upgrade, and starts it if it hasn't started.
+    setLocalFirstUpgrader(
+      thin.db,
+      (loader) => {
+        // Already handed over: a late call (a refusal's deferred start, or a
+        // wait that began before the hand-over) has nothing left to upgrade.
+        if (!isThinDb(thin.db)) return Promise.resolve();
+        pending ??= upgrade(loader).finally(() => {
+          pending = undefined;
+        });
+        return pending;
+      },
+      loadLocalFirst,
+    );
     return upgradableClient(thin);
+  };
+
+  const openThinBecause = async (account: AccountHandle, error: unknown, generic: string) => {
+    const info = describeLocalFirstFailure(error);
+    console.warn(localFirstUnavailableWarning(info, generic, "starting thin"), error);
+    const client = await openThin(account);
+    markLocalFirstUnavailable(client, info);
+    return client;
   };
 
   const openClient = async (account: AccountHandle) => {
@@ -413,8 +549,11 @@ export async function openBrowserSessionCore(
         // A chunk that no longer loads (renamed by a deploy, or the network)
         // costs the app its offline start, not the session: it runs thin,
         // and the background upgrade tries the loader again.
-        console.warn("Jazz could not load the local-first client; starting thin.", error);
-        return openThin(account);
+        return openThinBecause(
+          account,
+          error,
+          "Jazz could not load the local-first client; starting thin.",
+        );
       }
       return openReplica(module.createClient, account);
     }
@@ -424,7 +563,6 @@ export async function openBrowserSessionCore(
   session = await createJazzSessionOwner({
     accounts,
     initial: coreInitial(initial),
-    // A memory-only client has no storage to wipe.
     clearOnSignOut: wipesOnSignOut,
     ...(replicas
       ? {
@@ -562,51 +700,6 @@ function upgradableClient(thin: JazzClient): JazzClient {
 }
 
 /**
- * `serverUrl: null`: Jazz on this device only. There is no backend to name a
- * user or to run a thin client against, so the session opens the local-first
- * client straight away, on this browser's local-first account.
- */
-async function createDeviceOnlySession(config: JazzClientConfig): Promise<BrowserJazzSession> {
-  const {
-    initial,
-    clearOnSignOut,
-    linkDeviceAccountOnSignUp: _linkDeviceAccountOnSignUp,
-    localFirst: _localFirst,
-    onSignedOut: _onSignedOut,
-    client: loadLocalFirst,
-    store: _store,
-    fetch: _fetch,
-    ...rest
-  } = config;
-  if (!loadLocalFirst) {
-    throw new Error(
-      'serverUrl: null keeps Jazz on this device, which needs the local-first client: pass client: () => import("jazz-tools/local-first")',
-    );
-  }
-  if (coreInitial(initial) === "signed-out") {
-    throw new Error(
-      'serverUrl: null has no backend to sign in through, so it always opens this device\'s device account: leave out initial or set it to "device"',
-    );
-  }
-  const { serverUrl: _serverUrl, ...clientConfig } = rest;
-  refuseUnkeptOptions(clientConfig);
-  const accounts = await createAccountManagerWithMinter(config, mintLocalFirstTokenInJs);
-  // Its one account is a device account: a host with nowhere to keep its key refuses.
-  const missing = deviceAccountStoreMissing(accounts, "serverUrl: null (a device-only client)");
-  if (missing) throw missing;
-  const { createClient } = await loadLocalFirst();
-  return createJazzSessionOwner({
-    accounts,
-    initial: "local-first",
-    clearOnSignOut: clearOnSignOut && (config.driver?.type ?? "persistent") === "persistent",
-    openClient: (account) =>
-      createRegisteredJazzClient("web", { ...clientConfig, account }, createClient),
-    // No backend says who is signed in: there is nothing to ask again.
-    decorate: () => ({ reauthenticate: async () => {} }),
-  });
-}
-
-/**
  * Upgrade each thin client the session opens, once the page has loaded and
  * the browser is idle. A failed upgrade leaves the app on the thin client.
  */
@@ -620,7 +713,14 @@ function upgradeInBackground(session: BrowserJazzSession, loader: LocalFirstLoad
       if (session.getSnapshot().client !== client) return;
       return client.db.upgradeToLocalFirst(loader).catch((error: unknown) => {
         if (session.getSnapshot().client !== client) return;
-        console.warn("Jazz could not upgrade to the local-first client; staying thin.", error);
+        console.warn(
+          localFirstUnavailableWarning(
+            describeLocalFirstFailure(error),
+            "Jazz could not upgrade to the local-first client; staying thin.",
+            "staying thin",
+          ),
+          error,
+        );
       });
     });
   };

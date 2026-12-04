@@ -3,6 +3,7 @@
 //! serves them: the core only accepts finished uploads.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::future::Future;
 use std::pin::pin;
@@ -11,6 +12,7 @@ use std::task::{Context, Poll, Waker};
 use jazz::binding_host::{Binding, Link};
 use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec, ReadViewSpec};
 use jazz::query::Query;
 use jazz::records::{OwnedRecord, RecordDescriptor, Value, ValueType};
 use jazz::schema::JazzSchema;
@@ -19,7 +21,8 @@ use jazz::thin_transactions::{
     MAX_OPEN_TRANSACTION_UPLOADS, Step, ThinRouter, ThinTransactions, answer_frames,
 };
 use jazz::tools::{
-    CmpOp, ColumnType, OpenTransactionId, PolicyExpr, PolicyValue, SchemaBuilder, TablePolicies,
+    CmpOp, ColumnDescriptor, ColumnMergeStrategy, ColumnType, OpenTransactionId, PolicyExpr,
+    PolicyValue, RowDescriptor, Schema, SchemaBuilder, TableName, TablePolicies, TableSchema,
     TableSchemaBuilder,
 };
 
@@ -55,6 +58,18 @@ fn schema() -> JazzSchema {
                             .with_insert(PolicyExpr::False),
                     ),
             )
+            // Readable only by its owner, updatable by anyone.
+            .table(
+                TableSchemaBuilder::new("secret")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(own_rows())
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True),
+                    ),
+            )
             .build(),
     )
 }
@@ -69,12 +84,16 @@ fn own_rows() -> PolicyExpr {
 }
 
 fn authority() -> Binding {
+    authority_on(schema())
+}
+
+fn authority_on(schema: JazzSchema) -> Binding {
     let identity = DbIdentity {
         node: NodeUuid::from_bytes([0xee; 16]),
         author: AuthorSubject::SYSTEM,
     };
-    let db = block_on(Db::open_history_complete(DbConfig::new(schema(), identity))).unwrap();
-    Binding::new(db, identity, true)
+    let db = block_on(Db::open_history_complete(DbConfig::new(schema, identity))).unwrap();
+    jazz::db::block_on(Binding::new(db, identity, true))
 }
 
 /// The session's client in its backend: in memory, linked to the core as
@@ -99,18 +118,29 @@ impl Session {
     /// The session's client with an identity of its own, `own`, linked to
     /// the core as the session all the same.
     fn open_with(own: AuthorSubject) -> Self {
-        let core = authority();
+        Self::open_on(own, schema())
+    }
+
+    /// The session's client on `client_schema`: a TypeScript backend opens
+    /// it from the schema the thin client bound, which carries its tables
+    /// but none of the app's policies.
+    fn open_on(own: AuthorSubject, client_schema: JazzSchema) -> Self {
+        Self::open_against(authority(), own, client_schema)
+    }
+
+    /// The session's client on `client_schema`, linked to `core`.
+    fn open_against(core: Binding, own: AuthorSubject, client_schema: JazzSchema) -> Self {
         let identity = DbIdentity {
             node: NodeUuid::from_bytes([0xa1; 16]),
             author: own,
         };
-        let db = block_on(Db::open(DbConfig::new(schema(), identity))).unwrap();
-        let client = Binding::new(db, identity, false);
+        let db = block_on(Db::open(DbConfig::new(client_schema, identity))).unwrap();
+        let client = jazz::db::block_on(Binding::new(db, identity, false));
         let upstream = client.connect_upstream();
         let subscriber = core
             .accept_subscriber(session_user(), Default::default())
             .unwrap();
-        let transactions = ThinTransactions::new(session_user()).unwrap();
+        let transactions: ThinTransactions = ThinTransactions::new(session_user()).unwrap();
         Self {
             core,
             client,
@@ -270,7 +300,8 @@ fn core_row(session: &Session, value: &str) -> RowUuid {
 
 #[test]
 fn only_transaction_requests_are_served_from_the_sessions_client() {
-    let transactions = ThinTransactions::new(AuthorSubject::for_test_bytes([1; 16])).unwrap();
+    let transactions: ThinTransactions =
+        ThinTransactions::new(AuthorSubject::for_test_bytes([1; 16])).unwrap();
     let tx = Some("0190f3e4000070008000000000000007".to_owned());
     for op in [
         ThinOp::Begin {
@@ -665,7 +696,9 @@ fn staged_writes_are_the_sessions_whatever_the_clients_own_identity() {
 
 #[test]
 fn a_system_session_is_refused() {
-    assert!(ThinTransactions::new(AuthorSubject::SYSTEM).is_err());
+    assert!(
+        ThinTransactions::<jazz::storage::DefaultConnection>::new(AuthorSubject::SYSTEM).is_err()
+    );
 }
 
 #[test]
@@ -1208,7 +1241,7 @@ fn a_trusted_sessions_writes_are_the_backends_own() {
         author: AuthorSubject::SYSTEM,
     };
     let db = block_on(Db::open(DbConfig::new(schema(), identity))).unwrap();
-    let client = Binding::new(db, identity, true);
+    let client = jazz::db::block_on(Binding::new(db, identity, true));
     let upstream = client.connect_upstream();
     let subscriber = core
         .accept_subscriber(AuthorSubject::SYSTEM, Default::default())
@@ -1225,4 +1258,286 @@ fn a_trusted_sessions_writes_are_the_backends_own() {
     let body = session.serve(3, commit(&tx));
     assert!(matches!(body, ThinBody::Written { .. }), "{body:?}");
     assert_eq!(titles(&session.core), ["the backend's"]);
+}
+
+/// The app's tables without any of its policies, as a TypeScript backend
+/// opens a thin session's client from the schema the thin client bound.
+fn unpolicied_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+            .table(
+                TableSchemaBuilder::new("owned")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text),
+            )
+            .table(TableSchemaBuilder::new("locked").column("title", ColumnType::Text))
+            .table(
+                TableSchemaBuilder::new("secret")
+                    .column("owner", ColumnType::Text)
+                    .column("title", ColumnType::Text),
+            )
+            .build(),
+    )
+}
+
+/// A thin client's partial-value updates inside a mergeable transaction
+/// (SPEC 19.12: `applyDiffs` and `editedFrom` in `tx.update`), served by a
+/// session client that holds the app's tables but none of its policies, as
+/// a TypeScript backend's does: a splice of a row only the core held reads
+/// that row as the client holds it (not through policies it lacks), stages
+/// and commits, and the core checks the write as the session. Before this,
+/// every partial-value update in a thin transaction failed with "large-value
+/// cell is not observed".
+#[test]
+fn partial_value_updates_in_a_transaction_commit() {
+    let unpolicied = unpolicied_schema();
+    let mut session = Session::open_on(session_user(), unpolicied);
+    let existing = core_row(&session, "Hello");
+    let tx = session.begin("mergeable");
+    let edit = |mutations: serde_json::Value| ThinOp::UpdateLargeValues {
+        table: "notes".to_owned(),
+        row: *existing.as_bytes(),
+        patch: jazz::binding_codec::encode_named_cells(&OwnedRecord::new(
+            RecordDescriptor::new(Vec::<(&str, ValueType)>::new())
+                .create(&[])
+                .unwrap(),
+            RecordDescriptor::new(Vec::<(&str, ValueType)>::new()),
+        ))
+        .unwrap(),
+        mutations: serde_json::to_vec(&mutations).unwrap(),
+        updated_at_ms: None,
+        transaction: Some(tx.clone()),
+    };
+    let staged = session.serve(
+        2,
+        edit(serde_json::json!([{
+            "kind": "splice",
+            "column": "title",
+            "within": { "kind": "text_utf16", "from": 5, "to": 5 },
+            "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+        }])),
+    );
+    assert!(matches!(staged, ThinBody::Staged { .. }), "{staged:?}");
+    let committed = session.serve(3, commit(&tx));
+    assert!(
+        matches!(committed, ThinBody::Written { .. }),
+        "{committed:?}"
+    );
+    assert_eq!(titles(&session.core), ["Hello!"]);
+}
+
+/// Mallory may update Bob's secret row but not read it. Her splice of it in
+/// a thin transaction is refused with `not_observed`, on a session client
+/// with the app's policies and on one without any: the client never held
+/// the row, since the core served it nothing it may not read, so the
+/// unfiltered base read finds nothing either. Nothing reaches the core.
+#[test]
+fn a_partial_value_update_of_a_row_the_session_may_not_read_is_refused() {
+    for client_schema in [schema(), unpolicied_schema()] {
+        let mut session = Session::open_on(session_user(), client_schema);
+        let bob = AuthorSubject::for_test_bytes([0xb0; 16]);
+        let secret = {
+            let descriptor =
+                RecordDescriptor::new([("owner", ValueType::String), ("title", ValueType::String)]);
+            let record = OwnedRecord::new(
+                descriptor
+                    .create(&[
+                        Value::String(bob.principal_parts().1),
+                        Value::String("Bob's".to_owned()),
+                    ])
+                    .unwrap(),
+                descriptor,
+            );
+            session
+                .core
+                .insert(
+                    "secret",
+                    &jazz::binding_codec::encode_named_cells(&record).unwrap(),
+                    &serde_json::Value::Null,
+                )
+                .unwrap()
+                .row_id
+        };
+        let tx = session.begin("mergeable");
+        let staged = session.serve(
+            2,
+            ThinOp::UpdateLargeValues {
+                table: "secret".to_owned(),
+                row: *secret.as_bytes(),
+                patch: jazz::binding_codec::encode_named_cells(&OwnedRecord::new(
+                    RecordDescriptor::new(Vec::<(&str, ValueType)>::new())
+                        .create(&[])
+                        .unwrap(),
+                    RecordDescriptor::new(Vec::<(&str, ValueType)>::new()),
+                ))
+                .unwrap(),
+                mutations: serde_json::to_vec(&serde_json::json!([{
+                    "kind": "splice",
+                    "column": "title",
+                    "within": { "kind": "text_utf16", "from": 0, "to": 0 },
+                    "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+                }]))
+                .unwrap(),
+                updated_at_ms: None,
+                transaction: Some(tx.clone()),
+            },
+        );
+        assert!(
+            matches!(&staged, ThinBody::Error { code, .. } if code == "not_observed"),
+            "{staged:?}"
+        );
+        let committed = session.serve(3, commit(&tx));
+        assert!(
+            !matches!(committed, ThinBody::Written { .. }),
+            "nothing of it commits: {committed:?}"
+        );
+        assert_eq!(titles_in(&session.core, "secret"), ["Bob's"]);
+    }
+}
+
+/// Branched `notes` with a markdown-merging `body`, readable and writable
+/// by everyone: the core's and the session client's schema alike.
+fn branched_schema() -> JazzSchema {
+    compile_schema(&Schema::from([(
+        TableName::new("notes"),
+        TableSchema {
+            columns: RowDescriptor::new(vec![
+                ColumnDescriptor::new("branch_id", ColumnType::Uuid),
+                ColumnDescriptor::new("body", ColumnType::Text)
+                    .merge_strategy(ColumnMergeStrategy::Markdown),
+            ]),
+            indexed_columns: None,
+            composite_indexes: Vec::new(),
+            policies: allow_all_policies(),
+            branch_by: vec!["branch_id".into()],
+            history: Default::default(),
+        },
+    )]))
+}
+
+/// What the core shows of `notes`' bodies through the view of `head` over
+/// `base`.
+fn bodies_in_view(
+    core: &Binding,
+    head: &BranchSelector,
+    base: Option<BranchViewBase>,
+) -> Vec<Value> {
+    let options = serde_json::json!({
+        "tier": "local-only",
+        "read_view": ReadViewSpec {
+            source: ReadViewSourceSpec::BranchView {
+                head: head.clone(),
+                base,
+            },
+            include_deleted: false,
+        },
+    });
+    let opts = jazz::binding_host::read_opts(&options).unwrap();
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let rows = match block_on(core.db.all_serialized_query(&query, opts, None, None, None)) {
+        Ok(jazz::db::SerializedReadResult::Rows(rows)) => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    rows.iter()
+        .filter_map(|row| {
+            row.cells()
+                .find(|(name, _)| *name == "body")
+                .and_then(|(_, value)| value.cloned())
+        })
+        .collect()
+}
+
+/// Alice's thin client edits, inside a mergeable transaction and through a
+/// branch view, a note her draft inherits from main
+/// (`UpdateLargeValuesWithOptions`, SPEC 8.14): her backend's session client
+/// stages a text edit and a splice over it, and on commit the core holds
+/// the edited note in the draft while main keeps its value. The core no
+/// longer serves thin transactions itself, so this is the only path for it.
+///
+/// ```text
+/// core:  insert "Hello" on main
+/// alice ──begin──► backend ──text_edit, splice (draft over main)──► staged
+///       ──commit─► backend ──upload──► core: draft "Hello world!", main "Hello"
+/// ```
+#[test]
+fn partial_value_updates_through_a_branch_view_in_a_transaction_commit() {
+    let schema = branched_schema();
+    let mut session = Session::open_against(authority_on(schema.clone()), session_user(), schema);
+    let branch = |byte: u8| {
+        BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([byte; 16])))])
+    };
+    let (main, draft) = (branch(0x10), branch(0x20));
+    let descriptor = RecordDescriptor::new([("body", ValueType::String)]);
+    let hello = OwnedRecord::new(
+        descriptor
+            .create(&[Value::String("Hello".to_owned())])
+            .unwrap(),
+        descriptor,
+    );
+    let note = session
+        .core
+        .insert(
+            "notes",
+            &jazz::binding_codec::encode_named_cells(&hello).unwrap(),
+            &serde_json::json!({ "branch": main }),
+        )
+        .unwrap()
+        .row_id;
+    let view = serde_json::json!({ "head": draft, "base": BranchViewBase::Current(main.clone()) });
+    let tx = session.begin("mergeable");
+    let edit = |mutations: serde_json::Value| ThinOp::UpdateLargeValuesWithOptions {
+        table: "notes".to_owned(),
+        row: *note.as_bytes(),
+        patch: jazz::binding_codec::encode_named_cells(&OwnedRecord::new(
+            RecordDescriptor::new(Vec::<(&str, ValueType)>::new())
+                .create(&[])
+                .unwrap(),
+            RecordDescriptor::new(Vec::<(&str, ValueType)>::new()),
+        ))
+        .unwrap(),
+        mutations: serde_json::to_vec(&mutations).unwrap(),
+        options: serde_json::to_vec(&view).unwrap(),
+        transaction: Some(tx.clone()),
+    };
+    let staged = session.serve(
+        2,
+        edit(serde_json::json!([{
+            "kind": "text_edit",
+            "column": "body",
+            "text": "Hello world",
+            "edited_from": "Hello",
+        }])),
+    );
+    assert!(matches!(staged, ThinBody::Staged { .. }), "{staged:?}");
+    let staged = session.serve(
+        3,
+        edit(serde_json::json!([{
+            "kind": "splice",
+            "column": "body",
+            "within": { "kind": "text_utf16", "from": 11, "to": 11 },
+            "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+        }])),
+    );
+    assert!(matches!(staged, ThinBody::Staged { .. }), "{staged:?}");
+    let committed = session.serve(4, commit(&tx));
+    assert!(
+        matches!(committed, ThinBody::Written { .. }),
+        "{committed:?}"
+    );
+    assert_eq!(
+        (
+            bodies_in_view(
+                &session.core,
+                &draft,
+                Some(BranchViewBase::Current(main.clone()))
+            ),
+            bodies_in_view(&session.core, &main, None),
+        ),
+        (
+            vec![Value::String("Hello world!".to_owned())],
+            vec![Value::String("Hello".to_owned())],
+        ),
+        "the draft has both edits; main keeps its value"
+    );
 }

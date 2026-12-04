@@ -377,8 +377,74 @@ pub(crate) fn watch_sync(client: JazzClient) -> watch::Receiver<SyncStatus> {
 
 /// What the session proves its user with, and renews.
 pub(crate) enum Credential {
-    Device { key: DeviceKey, app: AppId },
-    Bearer { provider: Bearer, token: String },
+    Device {
+        key: DeviceKey,
+        app: AppId,
+    },
+    Bearer {
+        provider: Bearer,
+        token: String,
+        /// Set for a session opened offline: the server has not signed
+        /// this bearer in yet, so the client is held off the server.
+        unverified: Option<Unverified>,
+    },
+}
+
+/// What verifying a session opened offline needs.
+pub(crate) struct Unverified {
+    pub endpoint: String,
+    pub app: AppId,
+    /// The store dir, where sign-ins are remembered.
+    pub root: std::path::PathBuf,
+}
+
+/// How verifying a session opened offline came out.
+enum Verdict {
+    /// The server signed the bearer in (as `token`); sign-ins are
+    /// remembered at `root`.
+    SignedIn {
+        signed_in: crate::backend::SignedIn,
+        token: String,
+        root: std::path::PathBuf,
+    },
+    /// The server names no one, or refuses the bearer.
+    Refused,
+}
+
+/// Longest wait between attempts to verify a session opened offline.
+const VERIFY_RETRY_CAP: Duration = Duration::from_secs(30);
+
+/// Signs the bearer of a session opened offline in, until the server
+/// signs it in or says no (`401`, `403`): otherwise again with a backoff,
+/// with a fresh token from the provider each time.
+async fn verify(unverified: Unverified, provider: Bearer, mut token: String) -> Verdict {
+    let mut attempt = 0;
+    loop {
+        match crate::backend::try_sign_in(&unverified.endpoint, unverified.app, &token).await {
+            Ok(crate::backend::SignIn::SignedIn(signed_in)) => {
+                return Verdict::SignedIn {
+                    signed_in,
+                    token,
+                    root: unverified.root,
+                };
+            }
+            // Only the server saying no to this bearer signs out: no one
+            // (`401`) or refused (`403`). Anything else (no answer, a `5xx`,
+            // a `429`, a captive portal's page) is tried again, held.
+            Ok(crate::backend::SignIn::NoOne | crate::backend::SignIn::Refused(_)) | Err(_) => {
+                return Verdict::Refused;
+            }
+            Ok(crate::backend::SignIn::Unreachable(_) | crate::backend::SignIn::Failing(_)) => {}
+        }
+        tokio::time::sleep(auth_retry_delay(attempt).min(VERIFY_RETRY_CAP)).await;
+        attempt += 1;
+        match provider.token(TokenReason::Connect).await {
+            Ok(Some(next)) => token = next,
+            Ok(None) => return Verdict::Refused,
+            // The provider failed: try again with the token held.
+            Err(_) => {}
+        }
+    }
 }
 
 impl Credential {
@@ -426,6 +492,9 @@ pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     /// A device account's, which can be linked.
     linking: Option<std::sync::Arc<Linking>>,
+    /// Set when a [`crate::JazzSession`] owns the client: its user is that
+    /// session's to change.
+    owned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for Session {
@@ -473,8 +542,36 @@ impl Session {
     ///
     /// Fails with [`Error::SignedOut`] when the bearer names no one, and
     /// with [`Error::Refused`] when the backend refuses the link for good
-    /// (its user already has another account).
+    /// (its user already has another account). Refused with
+    /// [`Error::Unsupported`] on a [`crate::JazzSession`]'s client: use its
+    /// [`crate::JazzSession::link_device_account`].
     pub async fn link(&self, bearer: &str) -> Result<User> {
+        self.refuse_if_owned(
+            "link",
+            "linkDeviceAccount (JazzSession::link_device_account)",
+        )?;
+        self.link_account(bearer).await
+    }
+
+    /// The client's [`crate::JazzSession`] changes its user from now on.
+    pub(crate) fn mark_owned(&self) {
+        self.owned.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A handle never ends or changes what it came from.
+    fn refuse_if_owned(&self, what: &str, instead: &str) -> Result<()> {
+        if self.owned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Unsupported(format!(
+                "{what} is not supported on a session's handle: its user is the session's \
+                 to change; use the session's {instead}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Self::link`], for the [`crate::JazzSession`] that owns the client
+    /// too.
+    pub(crate) async fn link_account(&self, bearer: &str) -> Result<User> {
         let linking = self.linking.as_ref().ok_or_else(|| {
             Error::Config("only a device account's session links (Auth::Device)".into())
         })?;
@@ -485,11 +582,15 @@ impl Session {
                 crate::backend::link(&linking.endpoint, linking.app, &bearer, &linking.key).await
             }
         };
-        let linked = linking
-            .runtime
-            .spawn(request)
-            .await
-            .map_err(|_| Error::Stopped)??;
+        // Dropped with this call, which aborts the request.
+        let mut requesting = tokio::task::JoinSet::new();
+        requesting.spawn_on(request, &linking.runtime);
+        let linked = tokio::select! {
+            biased;
+            Some(linked) = requesting.join_next() => linked.map_err(|_| Error::Stopped)??,
+            // The session ended (the client is stopping, or signed out).
+            () = self.commands.closed() => return Err(Error::Stopped),
+        };
         if linked.account != device {
             // The backend has linked the user by now: say so, as the
             // session stays the device's.
@@ -564,7 +665,19 @@ pub(crate) fn start(
     };
     let (state, receiver) = watch::channel(SessionState::SignedIn { user: user.clone() });
     let (commands, inbox) = mpsc::unbounded_channel();
+    let mut credential = credential;
+    let verifying: Option<Verifying> = match &mut credential {
+        Credential::Bearer {
+            provider,
+            token,
+            unverified,
+        } => unverified
+            .take()
+            .map(|unverified| Box::pin(verify(unverified, provider.clone(), token.clone())) as _),
+        Credential::Device { .. } => None,
+    };
     let machine = Machine {
+        verifying,
         client,
         user,
         credential,
@@ -582,6 +695,7 @@ pub(crate) fn start(
         state: receiver,
         commands,
         linking,
+        owned: Default::default(),
     }
 }
 
@@ -608,6 +722,9 @@ struct Pending {
     replies: Vec<oneshot::Sender<Result<()>>>,
 }
 
+/// A session opened offline being verified ([`verify`]).
+type Verifying = std::pin::Pin<Box<dyn std::future::Future<Output = Verdict>>>;
+
 /// The session state machine, as the TypeScript client renews
 /// (`accounts/context.ts`, `runtime/auth-renewal-backoff.ts`):
 ///
@@ -622,6 +739,9 @@ struct Pending {
 /// The provider's future is polled beside the machine's other inputs, so a
 /// slow provider (an interactive sign-in) never holds up a sign-out.
 struct Machine {
+    /// Set while a session opened offline waits for the server to sign its
+    /// bearer in: until then the client is held off the server.
+    verifying: Option<Verifying>,
     client: JazzClient,
     user: User,
     credential: Credential,
@@ -645,9 +765,15 @@ impl Machine {
         mut inbox: mpsc::UnboundedReceiver<Command>,
     ) {
         self.schedule_ahead();
+        let client = self.client.clone();
+        let stopping = client.waits_ended();
+        tokio::pin!(stopping);
         loop {
             let at = self.renewal.as_ref().map(|renewal| renewal.at);
             let flow = tokio::select! {
+                // The client is stopping: nothing more to renew, and who
+                // waits for a renewal hears `Stopped`.
+                () = &mut stopping => ControlFlow::Break(()),
                 changed = sync.changed() => {
                     if changed.is_err() {
                         return;
@@ -662,6 +788,10 @@ impl Machine {
                         self.streak = 0;
                     }
                     self.renew(reason, None)
+                }
+                verdict = poll_verifying(&mut self.verifying) => {
+                    self.verifying = None;
+                    self.verified(verdict)
                 }
                 token = poll_pending(&mut self.pending) => {
                     let Pending { reason, replies, .. } =
@@ -746,6 +876,50 @@ impl Machine {
             }
             Link::Offline { .. } | Link::LocalOnly | Link::Connecting => {}
         }
+        ControlFlow::Continue(())
+    }
+
+    /// After the server answered for a session opened offline: the same
+    /// account goes on, and the client may reach the server now; another
+    /// account, or a refusal, signs out (stopping the client, which never
+    /// reached the server).
+    fn verified(&mut self, verdict: Verdict) -> ControlFlow<()> {
+        let Verdict::SignedIn {
+            signed_in,
+            token: verified,
+            root,
+        } = verdict
+        else {
+            self.sign_out();
+            return ControlFlow::Break(());
+        };
+        // What the server says now is what this device remembers.
+        let _ = crate::remembered::record(
+            &root,
+            &verified,
+            signed_in.account,
+            &signed_in.identity.issuer,
+            &signed_in.identity.subject,
+            &signed_in.claims,
+        );
+        if signed_in.account != self.user.account {
+            self.sign_out();
+            return ControlFlow::Break(());
+        }
+        if let Credential::Bearer { token, .. } = &mut self.credential
+            && *token != verified
+        {
+            if self.client.update_bearer(verified.clone()).is_err() {
+                self.sign_out();
+                return ControlFlow::Break(());
+            }
+            *token = verified;
+        }
+        self.user.claims = signed_in.claims;
+        self.client.release_held();
+        self.set(SessionState::SignedIn {
+            user: self.user.clone(),
+        });
         ControlFlow::Continue(())
     }
 
@@ -872,10 +1046,11 @@ impl Machine {
     fn sign_out(&mut self) {
         self.renewal = None;
         self.pending = None;
-        self.set(SessionState::SignedOut);
+        // Stopping before anyone reads `SignedOut`: they may open the store again.
         if let Some(stop) = self.stop.take() {
             stop();
         }
+        self.set(SessionState::SignedOut);
     }
 
     fn set(&self, state: SessionState) {
@@ -894,6 +1069,13 @@ async fn sleep_until(at: Option<Instant>) {
     }
 }
 
+async fn poll_verifying(verifying: &mut Option<Verifying>) -> Verdict {
+    match verifying {
+        Some(verifying) => verifying.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn poll_pending(pending: &mut Option<Pending>) -> Result<Option<String>> {
     match pending {
         Some(pending) => pending.token.as_mut().await,
@@ -905,7 +1087,13 @@ impl crate::Jazz {
     /// The end user's session, for a client opened with
     /// [`crate::Config::user`]: who is signed in, and whether their
     /// credential still holds.
+    ///
+    /// `None` on a handle acting for a user ([`crate::Jazz::for_user`]): the
+    /// session is the backend client's it came from, shared by every user.
     pub fn session(&self) -> Option<&Session> {
+        if self.for_user {
+            return None;
+        }
         self.info.session.as_ref()
     }
 
@@ -923,10 +1111,20 @@ impl crate::Jazz {
     /// client stops ([`crate::Jazz::shutdown`]). Their local store stays
     /// (in [`crate::Storage::Dir`]) for when they sign in again; a device
     /// account's key is the app's to keep or forget.
+    ///
+    /// Refused with [`Error::Unsupported`] on a handle from a
+    /// [`crate::JazzSession`], which stays open: use
+    /// [`crate::JazzSession::sign_out`].
+    ///
+    /// Refused with [`Error::Unsupported`] on a handle acting for a user
+    /// ([`crate::Jazz::for_user`]): the session is every user's.
     pub async fn sign_out(&self) -> Result<()> {
+        self.refuse_for_user("sign_out")?;
         let session = self.session().ok_or_else(|| {
             Error::Config("only an end user's client signs out (Config::user)".into())
         })?;
+        session.refuse_if_owned("sign_out", "signOut (JazzSession::sign_out)")?;
+        self.begin_stopping();
         session.sign_out().await;
         self.shutdown().await
     }

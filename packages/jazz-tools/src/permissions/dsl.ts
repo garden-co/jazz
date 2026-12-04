@@ -9,6 +9,7 @@ import {
   HANDLE,
   isMagicColumn,
   json,
+  literal,
   newScope,
   node,
   op,
@@ -20,6 +21,7 @@ import {
   type PolicyJson,
   type SchemaMeta,
   type Scope,
+  type TableMeta,
 } from "./compile.js";
 import {
   makeFrom,
@@ -50,10 +52,16 @@ import {
   type RelationTarget,
   type Row,
   type Session,
+  type SessionAuthMode,
   type AnyClaims,
   type ValueHandle as Value,
   type Rel,
   type ColumnHandle,
+  type Inherits,
+  type InheritsIn,
+  type NestedPolicy,
+  type PermissionError,
+  type IsMember,
 } from "./types.js";
 
 // ============================================================================
@@ -161,7 +169,8 @@ function makeSession(): Session<AnyClaims> {
 // Policy helpers
 // ============================================================================
 
-type PolicyOf<A extends readonly unknown[]> = Policy<ConditionsIn<A[number]>>;
+type PolicyOf<A extends readonly unknown[]> = Policy<ConditionsIn<A[number]>> &
+  InheritsIn<A[number]>;
 
 /** Any of the policies holds. */
 export function anyOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
@@ -171,12 +180,33 @@ export function anyOf<const A extends readonly PolicyInput[]>(...items: A): Poli
 export function allOf<const A extends readonly PolicyInput[]>(...items: A): PolicyOf<A> {
   return node({ k: "and", items }) as unknown as PolicyOf<A>;
 }
-/** The policy doesn't hold. */
-export function not<const A extends PolicyInput>(item: A): Policy<ConditionsIn<A>> {
+/** The policy doesn't hold. Not of `allowedTo`, which is not supported yet. */
+export function not<const A extends PolicyInput>(
+  item: A & NotOfInherits<A>,
+): Policy<ConditionsIn<A>> {
   return node({ k: "not", item }) as unknown as Policy<ConditionsIn<A>>;
 }
 
+/** A refusal for `not` of a policy that inherits with `allowedTo`, else `unknown`. */
+type NotOfInherits<A> =
+  InheritsIn<A> extends Inherits
+    ? PermissionError<"`not allowedTo…` is not supported yet: write the rule without negating inheritance">
+    : unknown;
+
 type Comparable = Value<any, any> | string | number | boolean | bigint | Date | Uint8Array | null;
+
+/**
+ * What a value compared with `left` may be: `session.authMode` only compares
+ * with its own values, so the pre-rename `"local-first"` is a type error.
+ */
+type ComparableWith<L> =
+  L extends Value<infer V, any>
+    ? string extends V
+      ? Comparable
+      : [V] extends [SessionAuthMode]
+        ? SessionAuthMode | Value<any, any> | null
+        : Comparable
+    : Comparable;
 
 function comparison(name: "ne" | "gt" | "gte" | "lt" | "lte" | "eq") {
   return (...args: unknown[]): unknown => {
@@ -192,13 +222,13 @@ function comparison(name: "ne" | "gt" | "gte" | "lt" | "lte" | "eq") {
 /** One-argument comparison helpers are a condition's value (`{ n: gt(3) }`); two-argument ones a policy (`gt(session.claims.level, 3)`). */
 export interface CompareHelper<Op extends string> {
   <const X>(operand: X): CompareOp<X>;
-  (left: Value<any, any>, right: Comparable): Policy;
+  <L extends Value<any, any>>(left: L, right: ComparableWith<L>): Policy;
   readonly __op?: Op;
 }
 /** `eq(a, b)`: equal (`=`); `eq(v)` is just `v`. */
 export interface EqHelper {
   <const X>(operand: X): X;
-  (left: Value<any, any>, right: Comparable): Policy;
+  <L extends Value<any, any>>(left: L, right: ComparableWith<L>): Policy;
 }
 
 export const eq = /*#__PURE__*/ comparison("eq") as EqHelper;
@@ -218,7 +248,10 @@ export function contains(...args: unknown[]): unknown {
 
 /** `{ teamId: isIn(session.claims.teams) }`: the column is one of a session list; `isIn(a, list)` as a policy. */
 export function isIn(list: Value<any, any>): InOp;
-export function isIn(left: Value<any, any>, list: Value<any, any> | readonly Comparable[]): Policy;
+export function isIn<L extends Value<any, any>>(
+  left: L,
+  list: Value<any, any> | readonly ComparableWith<L>[],
+): Policy;
 export function isIn(...args: unknown[]): unknown {
   if (args.length === 1) return op({ op: "in", operand: args[0] });
   return node({ k: "compare", left: args[0], op: "in", right: args[1] });
@@ -291,11 +324,15 @@ export interface ExistsPolicy<S, T extends keyof S> extends Policy {
   ): ExistsPolicy<S, RelationTarget<S, T, R> & keyof S>;
 }
 
+/**
+ * What `exists.<t>(…)` takes: condition objects and policies, but no
+ * `allowedTo` (not supported inside an `exists` yet).
+ */
 type ExistsCondition<S, T extends keyof S> =
   | Conditions<S, T>
-  | Policy<Conditions<S, T>>
+  | NestedPolicy<Conditions<S, T>>
   | boolean
-  | ((row: Row<S, T>) => Conditions<S, T> | Policy<any> | boolean);
+  | ((row: Row<S, T>) => Conditions<S, T> | NestedPolicy | boolean);
 
 /** `exists.<table>(conditions…)`: some row of the table meets them; `exists(query)` for any relation. */
 export type Exists<S> = {
@@ -340,13 +377,21 @@ function makeExists<S>(tables: readonly string[]): Exists<S> {
 
 /** What `allowedTo.<op>` inherits through: a relation, a reference column of the row, or `schema.tables.t.col`. */
 export type AllowedTarget = Rel<any> | ColumnHandle<string, "uuid" | "array", string>;
+/**
+ * `allowedTo.<op>(target)`: the rows `target` leads to allow `op`. A rule
+ * takes it (alone or in `anyOf` / `allOf`); an `exists` and `not` don't yet:
+ * repeat the other table's rule there instead.
+ */
 export interface AllowedTo {
   /** The rows `target` leads to may be read. */
-  read(target: AllowedTarget, options?: { maxDepth?: number }): Policy;
-  insert(target: AllowedTarget, options?: { maxDepth?: number }): Policy;
-  update(target: AllowedTarget, options?: { maxDepth?: number }): Policy;
-  delete(target: AllowedTarget, options?: { maxDepth?: number }): Policy;
+  read(target: AllowedTarget, options?: { maxDepth?: number }): AllowedPolicy;
+  insert(target: AllowedTarget, options?: { maxDepth?: number }): AllowedPolicy;
+  update(target: AllowedTarget, options?: { maxDepth?: number }): AllowedPolicy;
+  delete(target: AllowedTarget, options?: { maxDepth?: number }): AllowedPolicy;
 }
+
+/** What `allowedTo.<op>(…)` gives: a policy for a rule, not for inside an `exists`. */
+export type AllowedPolicy = Policy & Inherits;
 
 function makeAllowedTo(): AllowedTo {
   const make =
@@ -357,11 +402,13 @@ function makeAllowedTo(): AllowedTo {
         throw new PermissionsDslError(
           `allowedTo.${operation}(…) takes a relation (row.chat), a reference column (row.chatId) or schema.tables.<t>.<column>`,
         );
+      const at = userFrame(new Error());
       return node({
         k: "allowed",
         op: operation,
         target: data,
         ...(options?.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
+        ...(at === undefined ? {} : { at }),
       });
     };
   return Object.freeze({
@@ -370,6 +417,79 @@ function makeAllowedTo(): AllowedTo {
     update: make("update"),
     delete: make("delete"),
   }) as unknown as AllowedTo;
+}
+
+// ============================================================================
+// isMember
+// ============================================================================
+
+/** Jazz's members table: one row per account and space it may read (protocol §1.3). */
+const MEMBERS_TABLE = "__e2ee_members";
+const MEMBERS_META: TableMeta = {
+  columns: new Map(
+    ["scopeId", "identifier", "accountId"].map((column) => [
+      column,
+      { sqlType: "UUID", nullable: false },
+    ]),
+  ),
+  relations: {},
+};
+
+/**
+ * The schema's tables plus the members table, which `isMember` renders an
+ * `exists` over. Rules see the members table only through `isMember`.
+ */
+function withMembersTable(meta: SchemaMeta, spaces: ReadonlySet<string>): SchemaMeta {
+  if (spaces.size === 0) return meta;
+  return new Map([...meta, [MEMBERS_TABLE, MEMBERS_META]]);
+}
+
+/**
+ * `isMember(table, id)`: the session's account holds a member row for the
+ * space `id` of `table`. It renders exactly the members rule deploy looks
+ * for, `exists __e2ee_members(scopeId = table_id('<table>'), identifier =
+ * this.<column>, accountId = session.user)`, so a space table's read rule
+ * can't be a near miss of it.
+ */
+function makeIsMember(meta: SchemaMeta, spaces: ReadonlySet<string>): IsMember<any> {
+  return ((table: string, id: unknown) => {
+    const at = userFrame(new Error());
+    const fail = (reason: string): never => {
+      throw new PermissionsDslError(`isMember("${table}", …): ${reason}`, at);
+    };
+    if (!spaces.has(table))
+      fail(
+        `${table} is not a space table of this schema. A table is one when it declares ` +
+          `{ space: "id" } or another table's space relation leads to it.`,
+      );
+    const column = handleOf(id);
+    const usage =
+      `the id is the checked row's \`row.id\` (on ${table} itself) or a column of the row ` +
+      `whose forward relation leads to ${table}`;
+    if (!column || column.k !== "column") return fail(usage);
+    const leads =
+      column.column === "id"
+        ? column.scope.table === table
+        : Object.values(meta.get(column.scope.table)?.relations ?? {}).some(
+            (relation) =>
+              relation.kind === "forward" &&
+              relation.column === column.column &&
+              relation.table === table,
+          );
+    if (!leads) fail(`${column.scope.table}.${column.column} doesn't lead to ${table}; ${usage}`);
+    return node({
+      k: "exists",
+      table: MEMBERS_TABLE,
+      conditions: [
+        {
+          scopeId: handle({ k: "text", text: `table_id(${literal(table)})` }),
+          identifier: id,
+          accountId: handle({ k: "session", path: ["user"] }),
+        },
+      ],
+      hops: [],
+    });
+  }) as unknown as IsMember<any>;
 }
 
 // ============================================================================
@@ -406,6 +526,7 @@ export class PermissionsError extends Error {
 }
 
 function compileRule(
+  /** The tables a rule can render: the schema's, and the members table when it has spaces. */
   meta: SchemaMeta,
   table: string,
   rule: unknown,
@@ -431,12 +552,15 @@ export function compilePermissions(
   meta: SchemaMeta,
   rules: Record<string, unknown>,
   callSite?: string,
+  spaces: ReadonlySet<string> = new Set(),
 ): ReadablePermissionsFile {
+  const rendered = withMembersTable(meta, spaces);
   const tables: ReadablePermissionsFile["tables"] = {};
   const fault = (path: string, error: unknown): never => {
     if (error instanceof PermissionsError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
-    throw new PermissionsError(path, reason, userFrame(error) ?? callSite);
+    const at = error instanceof PermissionsDslError ? error.location : undefined;
+    throw new PermissionsError(path, reason, at ?? userFrame(error) ?? callSite);
   };
   if (!rules || typeof rules !== "object" || Array.isArray(rules))
     fault(
@@ -478,12 +602,12 @@ export function compilePermissions(
         let old: PolicyJson | undefined;
         let next: PolicyJson | undefined;
         try {
-          old = compileRule(meta, table, tableRules.updateIf, false);
+          old = compileRule(rendered, table, tableRules.updateIf, false);
         } catch (error) {
           fault(`${path}.updateIf`, error);
         }
         try {
-          next = compileRule(meta, table, tableRules.updateTo, true);
+          next = compileRule(rendered, table, tableRules.updateTo, true);
         } catch (error) {
           fault(`${path}.updateTo`, error);
         }
@@ -492,7 +616,7 @@ export function compilePermissions(
       }
       if (!has(key)) continue;
       try {
-        out[key] = compileRule(meta, table, tableRules[key], false);
+        out[key] = compileRule(rendered, table, tableRules[key], false);
       } catch (error) {
         fault(`${path}.${key}`, error);
       }
@@ -519,10 +643,13 @@ export interface DefinePermissions<S> {
   ): Permissions<S>;
 }
 
-function makeDefinePermissions<S>(meta: SchemaMeta): DefinePermissions<S> {
+function makeDefinePermissions<S>(
+  meta: SchemaMeta,
+  spaces: ReadonlySet<string>,
+): DefinePermissions<S> {
   return ((rules: Record<string, unknown>) => {
     const callSite = userFrame(new Error());
-    const readable = compilePermissions(meta, rules, callSite);
+    const readable = compilePermissions(meta, rules, callSite, spaces);
     return Object.freeze({ [READABLE_PERMISSIONS]: readable });
   }) as DefinePermissions<S>;
 }
@@ -536,6 +663,13 @@ export interface PermissionTools<S, Claims = AnyClaims> {
   definePermissions: DefinePermissions<S>;
   exists: Exists<S>;
   allowedTo: AllowedTo;
+  /**
+   * `isMember(table, id)`: the session's account is a member of the space
+   * `id` of `table`, a space table of the schema. Write a space table's
+   * read rule as `isMember("rooms", room.id)`, and a table in its spaces
+   * as `isMember("rooms", message.roomId)`.
+   */
+  isMember: IsMember<S>;
   session: Session<Claims>;
   anyOf: typeof anyOf;
   allOf: typeof allOf;
@@ -561,12 +695,20 @@ export interface PermissionTools<S, Claims = AnyClaims> {
   is: typeof is;
 }
 
-export function permissionTools<S, Claims>(meta: SchemaMeta): PermissionTools<S, Claims> {
+/**
+ * The permission tools of a schema whose tables are `meta`; `spaces` are its
+ * space tables (each encryption entry's scope), which `isMember` accepts.
+ */
+export function permissionTools<S, Claims>(
+  meta: SchemaMeta,
+  spaces: ReadonlySet<string> = new Set(),
+): PermissionTools<S, Claims> {
   const tables = [...meta.keys()];
   return {
-    definePermissions: makeDefinePermissions<S>(meta),
+    definePermissions: makeDefinePermissions<S>(meta, spaces),
     exists: makeExists<S>(tables),
     allowedTo: makeAllowedTo(),
+    isMember: makeIsMember(meta, spaces) as IsMember<S>,
     session: makeSession() as unknown as Session<Claims>,
     anyOf,
     allOf,

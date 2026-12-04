@@ -450,7 +450,7 @@ test("CI uses the correctness artifact path while package builds keep release WA
     "utf8",
   );
   assert.match(ensureArtifacts, /spawn\("pnpm", \["build:correctness-artifacts"\]/);
-  assert.match(workflow, /local-ci-equivalent\.mjs --ci-partition typescript/);
+  assert.match(workflow, /local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/);
   assert.match(
     localCi,
     /native correctness-artifact producer[\s\S]*ensure-correctness-artifacts\.mjs/,
@@ -494,7 +494,18 @@ test("CI uses the correctness artifact path while package builds keep release WA
   );
 
   const turbo = JSON.parse(readFileSync(new URL("../../../turbo.json", import.meta.url), "utf8"));
-  const expectedRustSettings = ["CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_NET_OFFLINE"];
+  // RUSTC_WRAPPER and SCCACHE_* point cargo at the sccache server CI starts
+  // (it holds the S3 tier's credentials; none pass through), and RUSTC is the
+  // absolute compiler setup-build gives a host-owned daemon. Strict mode
+  // dropped them, so every Turbo-launched compile bypassed sccache.
+  const expectedRustSettings = [
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_JOBS",
+    "CARGO_NET_OFFLINE",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "SCCACHE_*",
+  ];
   const expectedLease = [
     "JAZZ_TEST_ARTIFACT_LOCK_PATH",
     "JAZZ_ARTIFACT_BUILD_LEASE",
@@ -530,6 +541,7 @@ test("CI uses the correctness artifact path while package builds keep release WA
     "JAZZ_CORRECTNESS_ARTIFACT_RUN",
     "JAZZ_RN_TEST_BRIDGE",
     "JAZZ_CORRECTNESS_WASM_PACKAGE",
+    "JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE",
     "JAZZ_CORRECTNESS_NAPI_BINDING",
     "JAZZ_CORRECTNESS_NAPI_FINGERPRINT",
   ]);
@@ -551,12 +563,6 @@ test("CI uses the correctness artifact path while package builds keep release WA
       false,
       `${task} must remain uncached: correctness artifacts are not Turbo outputs`,
     );
-  assert.deepEqual(turbo.tasks.test.passThroughEnv, [
-    "TMPDIR",
-    ...turbo.tasks["jazz-tools#build"].passThroughEnv,
-    "JAZZ_CORRECTNESS_CONSUMER_CAPABILITY",
-    "JAZZ_CORRECTNESS_CONSUMER_TOKEN",
-  ]);
 });
 
 test("Turbo native artifact tasks use precise local inputs without task dependencies", () => {
@@ -594,4 +600,40 @@ test("Turbo native artifact tasks use precise local inputs without task dependen
       jazzTools.inputs.includes(generatedInput),
       `jazz-tools build hash omits ${generatedInput}`,
     );
+});
+
+test("test artifacts build and verify the plain fast WASM beside the full one", async () => {
+  const calls = [];
+  await buildTestArtifacts(
+    async (command, args, label) => calls.push({ command, args, label }),
+    undefined,
+    undefined,
+    () => {},
+  );
+  const labels = calls.map((call) => call.label);
+  // `jazz-wasm build:fast` makes both builds; each is verified before NAPI loads.
+  const fast = calls.find((call) => call.label === "fast WASM");
+  assert.deepEqual(fast.args, [
+    "exec",
+    "turbo",
+    "run",
+    "build:fast",
+    "--filter=jazz-wasm",
+    "--only",
+  ]);
+  const verifyPlain = calls.find((call) => call.label === "verify fast plain WASM provenance");
+  assert.ok(verifyPlain, "the plain fast build's seal is verified");
+  assert.deepEqual(verifyPlain.args, [
+    "dev/artifacts/provenance.mjs",
+    "verify",
+    "wasm-plain",
+    "fast",
+  ]);
+  assert.ok(
+    labels.indexOf("verify fast plain WASM provenance") < labels.indexOf("load release NAPI"),
+  );
+  const scripts = JSON.parse(
+    readFileSync(new URL("../../../crates/jazz-wasm/package.json", import.meta.url), "utf8"),
+  ).scripts;
+  assert.match(scripts["build:fast"], /build\.mjs wasm fast && .*build\.mjs wasm-plain fast/);
 });

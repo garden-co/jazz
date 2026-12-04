@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use jazz::schema::JazzSchema;
-use jazz::tools::{PolicyExpr, Schema, TablePolicies};
+use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
+pub mod long_lineage;
 pub mod member_chat;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {
@@ -37,6 +38,34 @@ pub fn session_eq(column: &str, path: &[&str]) -> PolicyExpr {
 
 pub fn outer_eq(column: &str, outer_column: &str) -> PolicyExpr {
     session_eq(column, &["__jazz_outer_row", outer_column])
+}
+
+pub fn member_of_same_space(members_table: &str) -> PolicyExpr {
+    exists(
+        members_table,
+        vec![
+            outer_eq("scopeId", "scopeId"),
+            outer_eq("identifier", "identifier"),
+            session_eq("accountId", &["user"]),
+        ],
+    )
+}
+
+pub fn member_of_space(members_table: &str, space_table: &str, row_column: &str) -> PolicyExpr {
+    exists(
+        members_table,
+        vec![
+            PolicyExpr::Cmp {
+                column: "scopeId".to_owned(),
+                op: CmpOp::Eq,
+                value: PolicyValue::TableIdentity {
+                    table: space_table.to_owned(),
+                },
+            },
+            outer_eq("identifier", row_column),
+            session_eq("accountId", &["user"]),
+        ],
+    )
 }
 
 pub fn exists(table: &str, conditions: Vec<PolicyExpr>) -> PolicyExpr {
@@ -136,4 +165,35 @@ pub fn physical_column(conn: &rusqlite::Connection, table: &str, column: &str) -
 /// names).
 pub fn stored(db: &jazz::db::Db, table: &str, column: &str) -> String {
     db.stored_column_for_test(table, column).1
+}
+
+/// Reopen `db`'s store file at `path` under `config`, shipping the schema
+/// `db` runs under and `lenses` as the app's migrations: how a deployment
+/// installs a newer schema, when the store opens. A running store never
+/// switches schema. An authority stays one.
+pub fn reinstall(
+    db: jazz::db::Db,
+    path: &std::path::Path,
+    mut config: jazz::db::DbConfig,
+    lenses: Vec<jazz::protocol::MigrationLens>,
+) -> jazz::db::Db {
+    let source = db.current_schema();
+    let authority = db.is_authority();
+    drop(db);
+    // With no lens, the store names the new version against the ones it
+    // admitted, as for a store opened under an unshipped schema.
+    if !lenses.is_empty() && source.version_id() != config.schema.version_id() {
+        config.migrations.schemas.push(source);
+    }
+    config.migrations.lenses.extend(lenses);
+    let db = jazz::db::block_on(jazz::db::Db::open_at(
+        config,
+        path,
+        jazz::db::FileOptions::default(),
+    ))
+    .unwrap();
+    if authority {
+        jazz::db::block_on(db.set_authority()).unwrap();
+    }
+    db
 }

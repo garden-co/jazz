@@ -38,6 +38,7 @@ jobs:
       statuses: read
     outputs:
       covered: ${{ steps.coverage.outputs.covered }}
+      head: ${{ steps.head.outputs.head }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -54,6 +55,22 @@ jobs:
           if group="$(dev/ci/main-push-coverage.sh "${HEAD_SHA}")"; then
             echo "::notice::Full suite already passed on this tree in ${group}; skipping it"
             echo "covered=true" >> "${GITHUB_OUTPUT}"
+          fi
+      # A landed group pushes main once per PR within seconds. Only the push
+      # still at main's head warms the native build cache: warming the
+      # intermediate trees too raced them for one cache key, and the first
+      # (stale) tree's entry could win.
+      - name: Check this push is still main's head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$(gh api "repos/${REPO}/git/ref/heads/main" --jq .object.sha)" = "${HEAD_SHA}" ]; then
+            echo "head=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::main has moved past ${HEAD_SHA}; its newer push warms the native build cache"
           fi
 
   untrusted:
@@ -88,6 +105,22 @@ jobs:
       # Ready PRs get lint and typecheck only; the Review Loop proves them with
       # the full suite on a merge-group/* push. Drafts run nothing.
       scope: ${{ github.event_name != 'pull_request' && 'full' || github.base_ref == 'release' && 'full' || github.event.pull_request.draft && 'none' || 'fast' }}
+    secrets: inherit
+
+  # A main push the suite skips still warms main's native build cache
+  # (ci-suite.yml's warm-native-builds), which merge groups restore.
+  warm:
+    needs: [main-coverage]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.main-coverage.outputs.covered == 'true' && needs.main-coverage.outputs.head == 'true'
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/ci-suite.yml
+    with:
+      trusted-cache: true
+      sccache-write: true
+      scope: warm
     secrets: inherit
 
   # Preserve the branch-protection check name while the implementation jobs
@@ -155,14 +188,21 @@ jobs:
   # run covered carries no `full-suite` status, so a ruleset requiring it blocks
   # that merge. A new push to a covered PR moves its head off the covered SHA
   # and so voids coverage.
+  #
+  # It reads the suite invocations directly rather than waiting for test-rust,
+  # one job hop (~12 s) earlier on every merge group. Each clause is exactly
+  # test-rust's success for that event: pushes and release PRs run only the
+  # trusted suite (untrusted is skipped for them), and a dispatch runs only the
+  # untrusted one. An untrusted result counts for dispatches alone, as before
+  # through test-rust; a pull request's untrusted run never posts full-suite.
   report-full-suite:
     if: >-
-      always() && needs.test-rust.result == 'success' && (
-        github.event_name == 'workflow_dispatch' ||
+      always() && (
+        github.event_name == 'workflow_dispatch' && needs.untrusted.result == 'success' && needs.trusted.result == 'skipped' ||
         github.event_name == 'push' && needs.trusted.result == 'success' ||
         github.event_name == 'pull_request' && needs.trusted.result == 'success' && github.base_ref == 'release'
       )
-    needs: [trusted, test-rust]
+    needs: [untrusted, trusted]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
@@ -187,6 +227,13 @@ jobs:
           if [ "${IS_GROUP}" = true ]; then
             description="Full suite passed in ${REF_NAME}"
             covered="$(dev/ci/full-suite-coverage.sh origin/main "${HEAD_SHA}")"
+            # Also every PR this group's own commits carry, read the way
+            # land-group reads them, so a PR the group tested always gets
+            # full-suite even when an older commit below the group's base
+            # stops the walk above (e.g. a docs PR that never ran the suite).
+            if members="$(dev/ci/group-members.sh "${HEAD_SHA}" "g${REF_NAME#merge-group/}")"; then
+              covered="$(printf '%s\n' "${covered}" $(awk '$1 == "pr" { print $3 }' <<<"${members}") | sort -u)"
+            fi
           else
             description="Full suite passed on this commit"
             covered="${HEAD_SHA}"
@@ -199,3 +246,47 @@ jobs:
               -f description="${description}" \
               -f target_url="${TARGET_URL}" > /dev/null
           done
+
+  # Land a green merge group on main right away, instead of waiting for the
+  # Review Loop's agent to poll for the result (dev/ci/land-group.sh). It runs
+  # only after full-suite is posted on every PR head the group covers, merges
+  # each PR at the exact sha the group tested and stops at the first PR whose
+  # head moved, lacks its approval comment or would leave main on another tree.
+  # Groups are stacked (each cut on the previous one's FINAL) and may go green
+  # out of order, so each job first waits until main reaches its own base: the
+  # jobs serialise through main's tree, never through a shared concurrency
+  # group (which would cancel a pending middle group or let a later group hold
+  # the slot while an earlier one waits). Inert until the repository variable
+  # LAND_MERGE_GROUPS is "true": the merges use the Review Loop's GitHub App,
+  # whose key is a secret only Anselm adds.
+  land-group:
+    if: >-
+      always() && vars.LAND_MERGE_GROUPS == 'true' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/heads/merge-group/') &&
+      needs.report-full-suite.result == 'success'
+    needs: [report-full-suite]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 50
+    concurrency:
+      group: land-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: app-token
+        with:
+          client-id: ${{ vars.LAND_MERGE_GROUPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.LAND_MERGE_GROUPS_APP_PRIVATE_KEY }}
+      - name: Land the group's PRs on main
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          FINAL: ${{ github.sha }}
+          GROUP: ${{ github.ref_name }}
+        run: dev/ci/land-group.sh "${FINAL}" "g${GROUP#merge-group/}"

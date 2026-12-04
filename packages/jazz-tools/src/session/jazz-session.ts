@@ -9,6 +9,12 @@ import type { AccountHandle } from "../accounts/state.js";
 import { NoKeptDeviceAccountError } from "./no-kept-device-account-error.js";
 import { exportLocalFirstSecret } from "../accounts/enrollment.js";
 import { createListeners, toError } from "../runtime/util.js";
+import {
+  localFirstUnavailableOf,
+  type LocalFirstUnavailable,
+} from "../runtime/local-first-unavailable.js";
+
+export type { LocalFirstUnavailable };
 
 const DEVICE_ISSUER = "urn:jazz:local-first";
 const SYSTEM_ISSUER = "urn:jazz:system";
@@ -103,6 +109,14 @@ export interface JazzSessionSnapshot<Client> {
    * same `client` and `db` carry on). False while there is no client.
    */
   readonly localFirst: boolean;
+  /**
+   * Why `client` runs thin although the session was given a local-first
+   * client (`client`): set when loading or opening it failed, for example
+   * `{ reason: "wasm-mismatch", message: "local-first unavailable: WASM
+   * fingerprint mismatch" }` for a stale or mismatched `.wasm` asset. The
+   * client still works, against the server only. Cleared once it upgrades.
+   */
+  readonly localFirstUnavailable?: LocalFirstUnavailable;
   readonly pending?: JazzSessionOperation;
   readonly error?: Error;
   /**
@@ -171,6 +185,14 @@ export interface JazzSession<Client> {
    * else, or when signed out and the device keeps no device account.
    */
   exportDeviceKey(): string;
+  /**
+   * Sign out of Jazz (your own auth's sign-out is separate). Waits for the
+   * account's writes to upload; when they can't yet (offline), it rejects
+   * and the session stays signed in here, so you can call it again. The
+   * device already counts the account as signed out: a reload opens no
+   * one, and the next sign-in gets an account of its own. The account's key
+   * and unsynced writes stay on the device until it signs in again.
+   */
   signOut(): Promise<void>;
   /** Try again after an error: see `snapshot.recovery`. Restarts a failed startup. */
   retry(): Promise<void>;
@@ -274,6 +296,9 @@ export function ownJazzSession<Config, Client>(
           : "session"))
       : undefined;
     const account = current?.account;
+    const localFirst = status === "ready" && clientIsLocalFirst(current?.client);
+    const localFirstUnavailable =
+      status === "ready" && !localFirst ? localFirstUnavailableOf(current?.client) : undefined;
     const next: JazzSessionSnapshot<Client> = {
       status,
       user:
@@ -281,7 +306,8 @@ export function ownJazzSession<Config, Client>(
           ? snapshot.user
           : userOfAccount(account),
       ...(status === "ready" ? { client: current?.client } : {}),
-      localFirst: status === "ready" && clientIsLocalFirst(current?.client),
+      localFirst,
+      ...(localFirstUnavailable ? { localFirstUnavailable } : {}),
       ...(current?.pending ? { pending: CORE_OPERATION[current.pending] } : {}),
       ...(error ? { error } : {}),
       ...(recovery ? { recovery } : {}),
@@ -292,6 +318,7 @@ export function ownJazzSession<Config, Client>(
       snapshot.client === next.client &&
       snapshot.user === next.user &&
       snapshot.localFirst === next.localFirst &&
+      snapshot.localFirstUnavailable === next.localFirstUnavailable &&
       snapshot.pending === next.pending &&
       snapshot.error === next.error &&
       snapshot.recovery === next.recovery &&
@@ -574,6 +601,37 @@ export function coreInitial(initial: unknown): "local-first" | "signed-out" | un
   if (initial === "local-first")
     throw new Error('initial: "local-first" is now initial: "device" (a device account)');
   throw new Error(`Unknown initial ${JSON.stringify(initial)}; expected "device" or "signed-out"`);
+}
+
+/**
+ * What a provider's `error` view receives, in every framework, while the
+ * session has no usable client (`status: "error"`).
+ */
+export interface JazzSessionErrorViewProps {
+  /** Why there is no usable client. */
+  readonly error: Error;
+  /**
+   * What `retry()` does: repeat the operation that failed (`action`), or
+   * reopen the signed-in account (`session`).
+   */
+  readonly recovery: "action" | "session";
+  /**
+   * Try again. Never rejects: if it fails again, the error view shows the new
+   * failure, so `onClick={retry}` is safe.
+   */
+  retry(): Promise<void>;
+}
+
+/** @internal The error view's props for a session snapshot in `status: "error"`. */
+export function jazzSessionErrorViewProps(
+  session: Pick<JazzSession<unknown>, "retry">,
+  snapshot: Pick<JazzSessionSnapshot<unknown>, "error" | "recovery">,
+): JazzSessionErrorViewProps {
+  return {
+    error: snapshot.error ?? new Error("Jazz could not start"),
+    recovery: snapshot.recovery ?? "session",
+    retry: () => session.retry().catch(() => {}),
+  };
 }
 
 /**

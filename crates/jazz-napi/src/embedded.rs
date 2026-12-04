@@ -4,6 +4,7 @@
 //! [`JazzCore::handle`] and each socket it upgraded to
 //! [`JazzCore::open_socket`]. Nothing listens on a port.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jazz::tools::AppId;
@@ -15,26 +16,31 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct JazzCoreOpenOptions {
-    app_id: String,
     backend_secret: String,
     admin_secret: String,
-    data_dir: Option<String>,
-    in_memory: Option<bool>,
-    /// `"files"`, `"s3"` or `"sqlite"` (the default): where settled
-    /// large-value bytes of a persistent core live.
-    blobs: Option<String>,
-    /// The directory for `blobs: "files"`; defaults to `<dataDir>/blobs`.
-    blobs_dir: Option<String>,
-    /// For `blobs: "s3"`, each defaulting to the environment
-    /// (`S3_BUCKET_NAME`, `AWS_REGION`; credentials always come from it).
-    s3_bucket: Option<String>,
-    s3_region: Option<String>,
-    s3_endpoint: Option<String>,
-    s3_prefix: Option<String>,
     telemetry_collector_url: Option<String>,
+    storage: CoreStorage,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum CoreStorage {
+    Memory {
+        app_id: String,
+    },
+    Sqlite {
+        path: PathBuf,
+        app_id: Option<String>,
+        blobs: jazz_server::BlobDestination,
+    },
 }
 
 #[napi(object)]
@@ -59,6 +65,9 @@ pub struct JazzCore {
     /// The OS lock on `<dataDir>/jazz.lock`, held while the core is open.
     /// The kernel drops it when the process exits, however it exits.
     dir_lock: Mutex<Option<std::fs::File>>,
+    app_id: String,
+    /// What the backend signs agent tokens with, beside a persistent store.
+    token_secret: Option<String>,
 }
 
 #[napi]
@@ -66,7 +75,7 @@ impl JazzCore {
     /// Open the core's storage and serve it in this process.
     #[napi(
         factory,
-        ts_args_type = "options: { appId: string; backendSecret: string; adminSecret: string; dataDir?: string; inMemory?: boolean; blobs?: \"files\" | \"s3\" | \"sqlite\"; blobsDir?: string; s3Bucket?: string; s3Region?: string; s3Endpoint?: string; s3Prefix?: string; telemetryCollectorUrl?: string }",
+        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
         ts_return_type = "Promise<JazzCore>"
     )]
     pub async fn open(options: serde_json::Value) -> napi::Result<Self> {
@@ -74,50 +83,34 @@ impl JazzCore {
             napi::Error::from_reason(format!("Invalid JazzCore options: {error}"))
         })?;
         crate::init_jazz_server_telemetry(opts.telemetry_collector_url.as_deref());
-        let app_id =
-            AppId::from_string(&opts.app_id).unwrap_or_else(|_| AppId::from_name(&opts.app_id));
         let auth_config = AuthConfig {
             backend_secret: Some(opts.backend_secret),
             admin_secret: Some(opts.admin_secret),
             ..Default::default()
         };
         let mut dir_lock = None;
-        let storage = if opts.in_memory.unwrap_or(false) {
-            StorageBackend::InMemory
-        } else {
-            let data_dir = opts.data_dir.ok_or_else(|| {
-                napi::Error::from_reason("JazzCore needs dataDir unless inMemory is set")
-            })?;
-            dir_lock = Some(lock_data_dir(std::path::Path::new(&data_dir))?);
-            StorageBackend::Persistent {
-                path: data_dir.into(),
-            }
-        };
-        let blobs = match (opts.blobs.as_deref(), opts.blobs_dir) {
-            (None | Some("sqlite"), None) => BlobStore::Sqlite,
-            (Some("files"), dir) => BlobStore::Files {
-                dir: dir.map(Into::into),
-            },
-            (Some("s3"), None) => BlobStore::S3(
-                jazz_server::s3::S3Options::from_env(
-                    opts.s3_bucket,
-                    opts.s3_region,
-                    opts.s3_endpoint,
-                    opts.s3_prefix,
+        let mut token_secret = None;
+        let (storage, app_id_text, blobs) = match opts.storage {
+            CoreStorage::Memory { app_id } => (StorageBackend::InMemory, app_id, BlobStore::Sqlite),
+            CoreStorage::Sqlite {
+                path,
+                app_id,
+                blobs,
+            } => {
+                let blobs = blobs.resolve(None).map_err(napi::Error::from_reason)?;
+                dir_lock = Some(lock_data_dir(&path)?);
+                let identity = jazz_server::open_store_identity(
+                    &path,
+                    jazz_server::IdentityOpen::Embedded {
+                        app_id: app_id.as_deref(),
+                    },
                 )
-                .map_err(|error| napi::Error::from_reason(format!("JazzCore: {error}")))?,
-            ),
-            (Some("sqlite" | "s3") | None, Some(_)) => {
-                return Err(napi::Error::from_reason(
-                    "JazzCore: blobsDir needs blobs: \"files\"",
-                ));
-            }
-            (Some(other), _) => {
-                return Err(napi::Error::from_reason(format!(
-                    "JazzCore: blobs must be \"files\", \"s3\" or \"sqlite\", not {other:?}"
-                )));
+                .map_err(|error| napi::Error::from_reason(format!("JazzCore: {error}")))?;
+                token_secret = identity.token_secret;
+                (StorageBackend::Persistent { path }, identity.app_id, blobs)
             }
         };
+        let app_id = AppId::from_text(&app_id_text);
         let built = ServerBuilder::new(app_id)
             .with_auth_config(auth_config)
             .with_storage(storage)
@@ -128,7 +121,23 @@ impl JazzCore {
         Ok(Self {
             server: Arc::new(EmbeddedServer::new(built)),
             dir_lock: Mutex::new(dir_lock),
+            app_id: app_id_text,
+            token_secret,
         })
+    }
+
+    /// The app this core serves: the one its store keeps, or the one it was
+    /// opened with in memory.
+    #[napi(getter)]
+    pub fn app_id(&self) -> String {
+        self.app_id.clone()
+    }
+
+    /// The secret a backend signs agent tokens with, kept in
+    /// `<dataDir>/inspect-token-secret` (`null` in memory).
+    #[napi(getter)]
+    pub fn token_secret(&self) -> Option<String> {
+        self.token_secret.clone()
     }
 
     /// Route one HTTP request. `url` is the path and query, as the core's
@@ -330,4 +339,37 @@ fn pairs(headers: &[Vec<String>]) -> Vec<(String, String)> {
             _ => None,
         })
         .collect()
+}
+
+/// Make the stopped store in `dataDir` a store of its own: it forgets its
+/// store id and where its large values live, so its next start claims a
+/// chunk directory or bucket prefix of its own instead of the original's,
+/// and its agent-token secret, so the original's tokens don't open it. For
+/// a copy of a store (a staging copy of a backup) opened next to the
+/// original. It keeps the app id: the copy serves the same app.
+#[napi(js_name = "detachStore")]
+pub fn detach_store(data_dir: String) -> napi::Result<()> {
+    let path = std::path::Path::new(&data_dir);
+    if !path.join("jazz.sqlite").exists() {
+        return Err(napi::Error::from_reason(format!(
+            "'{data_dir}' holds no store"
+        )));
+    }
+    let _lock = lock_data_dir(path)?;
+    jazz_server::detach_store_identity(path).map_err(napi::Error::from_reason)
+}
+
+/// Make the stopped store in `dataDir` serve `appId` from its next start. A
+/// store refuses any app but the one it was first opened for; this is the
+/// way to change it (a wrong first `--app-id`, or a renamed app).
+#[napi(js_name = "setStoreAppId")]
+pub fn set_store_app_id(data_dir: String, app_id: String) -> napi::Result<()> {
+    let path = std::path::Path::new(&data_dir);
+    if !path.join("jazz.sqlite").exists() {
+        return Err(napi::Error::from_reason(format!(
+            "'{data_dir}' holds no store"
+        )));
+    }
+    let _lock = lock_data_dir(path)?;
+    jazz_server::set_store_app_id(path, &app_id).map_err(napi::Error::from_reason)
 }

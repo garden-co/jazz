@@ -10,6 +10,7 @@
 //! EXISTS arms branch.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 #[path = "common/duplex_transport.rs"]
 mod duplex_transport;
@@ -99,9 +100,16 @@ fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
 }
 
 fn seed(server: &Db, table: &str, row: RowUuid, values: BTreeMap<String, Value>) {
-    server
-        .seed_settled_mergeable_for_bootstrap(table, row, AuthorSubject::SYSTEM, values)
-        .unwrap();
+    jazz::db::block_on(server.insert(
+        table,
+        values,
+        jazz::db::InsertOptions {
+            row_id: Some(row),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
 }
 
 fn connect(server: &Db, client: &Db, who: AuthorSubject) -> Upstream {

@@ -1,5 +1,7 @@
 //! One application's account registry, kept as its current state in two
-//! host tables of the app's store file.
+//! host tables of the app's store file ([`crate::portable::accounts`]),
+//! over native's [`HostSql`]: lookups on the read connection, commands on
+//! the store's thread, durable before they answer.
 //!
 //! Nothing is cached: a login is one primary-key read of committed state,
 //! and a command reads what it needs, decides and writes in one savepoint
@@ -7,72 +9,24 @@
 //! second owner of the same file cannot decide from stale state.
 
 use jazz::account_registry::{
-    self, AccountCommand, AccountCommandResult, AccountError, AccountId, AccountState, Assignment,
-    LinkIntent, Principal,
+    AccountCommand, AccountCommandResult, AccountId, Assignment, Principal,
 };
-use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::kv::HostSql;
-
-/// The tables, created by the registry's first open. Principals keep their
-/// exact issuer and subject text; ids are 16 uuid bytes.
-const CREATE: &str = "
-CREATE TABLE IF NOT EXISTS _jazz_host_account_identities (
-    issuer TEXT NOT NULL,
-    subject TEXT NOT NULL,
-    account BLOB NOT NULL,
-    active INTEGER NOT NULL,
-    manage_identities INTEGER NOT NULL,
-    generation INTEGER NOT NULL,
-    PRIMARY KEY (issuer, subject)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS _jazz_host_account_identities_by_account
-    ON _jazz_host_account_identities (account);
-CREATE TABLE IF NOT EXISTS _jazz_host_account_links (
-    nonce BLOB PRIMARY KEY,
-    account BLOB NOT NULL,
-    approver_issuer TEXT NOT NULL,
-    approver_subject TEXT NOT NULL,
-    approver_generation INTEGER NOT NULL,
-    candidate_issuer TEXT NOT NULL,
-    candidate_subject TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    completed INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS _jazz_host_account_links_open_by_expiry
-    ON _jazz_host_account_links (expires_at) WHERE completed = 0;
-";
+use crate::portable::accounts::{self as registry, unavailable};
+pub(crate) use crate::portable::accounts::{LoginOrRegisterResult, RegistryError};
+use crate::runtime::HostJob;
 
 pub(crate) struct StoredAccountRegistry {
     storage: HostSql,
-}
-
-/// Outcome of an atomic login-or-register decision; creation is reported only
-/// after its durable boundary so owners can notify admission observers once.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LoginOrRegisterResult {
-    pub(crate) assignment: Assignment,
-    pub(crate) created: bool,
-}
-
-/// Registry denial or an unavailable/corrupt durable authority.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum RegistryError {
-    /// A valid request did not meet registry preconditions.
-    #[error(transparent)]
-    Decision(#[from] AccountError),
-    /// The store could not be read or written; the outcome of a write that
-    /// fails this way is unknown until the next read.
-    #[error("account registry unavailable: {0}")]
-    Unavailable(String),
 }
 
 impl StoredAccountRegistry {
     /// Open the registry in `storage`, creating its tables in a new file.
     pub(crate) fn open(storage: HostSql) -> Result<Self, RegistryError> {
         storage
-            .write(|conn| conn.execute_batch(CREATE).map_err(storage_error))
+            .request(HostJob::OpenRegistry)
             .map_err(unavailable)?;
         Ok(Self { storage })
     }
@@ -80,7 +34,7 @@ impl StoredAccountRegistry {
     /// Resolve current admission from committed state.
     pub(crate) fn login(&mut self, principal: &Principal) -> Result<Assignment, RegistryError> {
         self.storage
-            .read(|conn| Ok(account_registry::login(&mut Sql(conn), principal)))
+            .read(|reader| reader.login(principal))
             .map_err(unavailable)?
     }
 
@@ -91,27 +45,13 @@ impl StoredAccountRegistry {
         &mut self,
         principal: &Principal,
     ) -> Result<LoginOrRegisterResult, RegistryError> {
-        principal.validate(false)?;
-        match self.login(principal) {
-            Ok(assignment) => Ok(LoginOrRegisterResult {
-                assignment,
-                created: false,
-            }),
-            Err(RegistryError::Decision(AccountError::NotAssigned)) => {
-                let result = self.execute(&AccountCommand::Register {
-                    principal: principal.clone(),
-                    account: AccountId(Uuid::new_v4()),
-                })?;
-                let AccountCommandResult::Assignment(assignment) = result else {
-                    unreachable!("registration returns an assignment")
-                };
-                Ok(LoginOrRegisterResult {
-                    assignment,
-                    created: true,
-                })
-            }
-            Err(error) => Err(error),
-        }
+        let this = std::cell::RefCell::new(self);
+        jazz::db::block_on(registry::login_or_register_by(
+            principal,
+            || AccountId(Uuid::new_v4()),
+            async |principal| this.borrow_mut().login(principal),
+            async |command| this.borrow_mut().execute(command),
+        ))
     }
 
     /// Decide and write in one savepoint: the result is durable when it
@@ -120,197 +60,135 @@ impl StoredAccountRegistry {
         &mut self,
         command: &AccountCommand,
     ) -> Result<AccountCommandResult, RegistryError> {
-        let command = command.clone();
         self.storage
-            .write(
-                move |conn| match account_registry::apply(&mut Sql(conn), &command) {
-                    Err(RegistryError::Unavailable(error)) => Err(storage_error(error)),
-                    decided => Ok(decided),
-                },
-            )
+            .request(|reply| HostJob::ExecuteAccount(command.clone(), reply))
             .map_err(unavailable)?
     }
-}
 
-/// The registry state in the store, inside one read or write.
-struct Sql<'a>(&'a Connection);
-
-impl AccountState for Sql<'_> {
-    type Error = RegistryError;
-
-    fn assignment(&mut self, principal: &Principal) -> Result<Option<Assignment>, RegistryError> {
-        self.0
-            .prepare_cached(
-                "SELECT account, active, manage_identities, generation \
-                 FROM _jazz_host_account_identities WHERE issuer = ?1 AND subject = ?2",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row(params![principal.issuer, principal.subject], |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, bool>(1)?,
-                            row.get::<_, bool>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    })
-                    .optional()
-            })
-            .map_err(unavailable)?
-            .map(|(account, active, manage_identities, generation)| {
-                Ok(Assignment {
-                    account: AccountId(uuid(&account)?),
-                    active,
-                    manage_identities,
-                    generation: unsigned(generation)?,
-                })
-            })
-            .transpose()
-    }
-
-    fn account_assigned(&mut self, account: AccountId) -> Result<bool, RegistryError> {
-        self.0
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities WHERE account = ?1)",
-            )
-            .and_then(|mut statement| statement.query_row([account.0.as_bytes()], |row| row.get(0)))
-            .map_err(unavailable)
-    }
-
-    fn link(&mut self, nonce: Uuid) -> Result<Option<LinkIntent>, RegistryError> {
-        self.0
-            .prepare_cached(
-                "SELECT account, approver_issuer, approver_subject, approver_generation, \
-                 candidate_issuer, candidate_subject, expires_at, completed \
-                 FROM _jazz_host_account_links WHERE nonce = ?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row([nonce.as_bytes()], |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            Principal {
-                                issuer: row.get(1)?,
-                                subject: row.get(2)?,
-                            },
-                            row.get::<_, i64>(3)?,
-                            Principal {
-                                issuer: row.get(4)?,
-                                subject: row.get(5)?,
-                            },
-                            row.get::<_, i64>(6)?,
-                            row.get::<_, bool>(7)?,
-                        ))
-                    })
-                    .optional()
-            })
-            .map_err(unavailable)?
-            .map(
-                |(account, approver, approver_generation, candidate, expires_at, completed)| {
-                    Ok(LinkIntent {
-                        account: AccountId(uuid(&account)?),
-                        approver,
-                        approver_generation: unsigned(approver_generation)?,
-                        candidate,
-                        expires_at: unsigned(expires_at)?,
-                        completed,
-                    })
-                },
-            )
-            .transpose()
-    }
-
-    fn put_assignment(
+    /// Record that `principal`'s sessions authenticated before `before_ms`
+    /// (Unix milliseconds, the app backend's clock) are revoked; see
+    /// [`registry::revoke_sessions`]. Returns the mark now in force.
+    pub(crate) fn revoke_sessions(
         &mut self,
         principal: &Principal,
-        assignment: &Assignment,
-    ) -> Result<(), RegistryError> {
-        self.0
-            .prepare_cached(
-                "INSERT OR REPLACE INTO _jazz_host_account_identities \
-                 (issuer, subject, account, active, manage_identities, generation) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .and_then(|mut statement| {
-                statement.execute(params![
-                    principal.issuer,
-                    principal.subject,
-                    assignment.account.0.as_bytes(),
-                    assignment.active,
-                    assignment.manage_identities,
-                    signed(assignment.generation)?,
-                ])
+        before_ms: u64,
+    ) -> Result<u64, RegistryError> {
+        self.storage
+            .request(|reply| HostJob::RevokeSessions {
+                principal: principal.clone(),
+                before_ms,
+                now_ms: unix_now_ms(),
+                reply,
             })
-            .map(|_| ())
             .map_err(unavailable)
     }
 
-    fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), RegistryError> {
-        self.0
-            .prepare_cached(
-                "INSERT OR REPLACE INTO _jazz_host_account_links \
-                 (nonce, account, approver_issuer, approver_subject, approver_generation, \
-                 candidate_issuer, candidate_subject, expires_at, completed) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .and_then(|mut statement| {
-                statement.execute(params![
-                    nonce.as_bytes(),
-                    link.account.0.as_bytes(),
-                    link.approver.issuer,
-                    link.approver.subject,
-                    signed(link.approver_generation)?,
-                    link.candidate.issuer,
-                    link.candidate.subject,
-                    signed(link.expires_at)?,
-                    link.completed,
-                ])
-            })
-            .map(|_| ())
+    /// The app's backend signing key kept in the store, generated and kept
+    /// on first use (see [`crate::portable::backend_signing_key::stored`]).
+    pub(crate) fn backend_signing_key(
+        &mut self,
+    ) -> Result<crate::portable::backend_signing_key::Key, RegistryError> {
+        self.storage
+            .request(HostJob::BackendSigningKey)
             .map_err(unavailable)
     }
 
-    fn prune_links(&mut self, now: u64) -> Result<(), RegistryError> {
-        self.0
-            .prepare_cached(
-                "DELETE FROM _jazz_host_account_links WHERE completed = 0 AND expires_at <= ?1",
-            )
-            .and_then(|mut statement| statement.execute([signed(now)?]))
-            .map(|_| ())
-            .map_err(unavailable)
+    /// The latest session revocation mark recorded for `principal`.
+    pub(crate) fn sessions_revoked_before(
+        &mut self,
+        principal: &Principal,
+    ) -> Result<Option<u64>, RegistryError> {
+        self.storage
+            .read(|reader| reader.sessions_revoked_before(principal))
+            .map_err(unavailable)?
     }
 }
 
-fn uuid(bytes: &[u8]) -> Result<Uuid, RegistryError> {
-    Uuid::from_slice(bytes).map_err(unavailable)
-}
-
-/// Counters and Unix seconds are stored as SQLite's signed integers.
-fn unsigned(value: i64) -> Result<u64, RegistryError> {
-    u64::try_from(value).map_err(unavailable)
-}
-
-fn signed(value: u64) -> rusqlite::Result<i64> {
-    i64::try_from(value).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn storage_error(error: impl std::fmt::Display) -> jazz::db::Error {
-    jazz::db::Error::new(jazz::db::ErrorCode::Storage, error.to_string())
-}
-
-fn unavailable(error: impl std::fmt::Display) -> RegistryError {
-    RegistryError::Unavailable(error.to_string())
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portable::accounts::REVOCATION_MARK_RETENTION_MS;
+    use crate::portable::accounts::RegistryFounders;
+    use jazz::account_registry::AccountError;
+    use jazz::db::AccountRegistryView;
+    use jazz::storage::{Cell, Cursor, SqlResult, Storage, TransactionBody, Value};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::Poll;
 
     fn principal(subject: &str) -> Principal {
         Principal {
             issuer: "https://issuer.example".into(),
             subject: subject.into(),
         }
+    }
+
+    /// Alice registers before the runtime opens and Bob afterwards. On either
+    /// provider, the read connection sees each assignment when its reply arrives.
+    #[test]
+    fn queued_account_writes_commit_on_the_idle_and_running_store() {
+        use crate::runtime::{AppStore, ManagedStore, NodeRole, StorageConfig};
+        use jazz::storage::managed_emulation::EmulatedObjectSql;
+        use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchema};
+
+        let backend = EmulatedObjectSql::open_in_memory().unwrap();
+        let managed = StorageConfig::managed(ManagedStore(Arc::new(move || {
+            Storage::from_connection(backend.clone().connect())
+        })));
+        for store in [
+            AppStore::memory().unwrap(),
+            AppStore::open(&managed).unwrap(),
+        ] {
+            let mut registry = StoredAccountRegistry::open(store.sql().unwrap()).unwrap();
+            let alice = principal("alice");
+            let first = registry.login_or_register(&alice).unwrap();
+            assert_eq!(registry.login(&alice).unwrap(), first.assignment);
+
+            let schema = jazz::schema::JazzSchema::new(
+                &SchemaBuilder::new()
+                    .table(TableSchema::builder("notes").column("body", ColumnType::Text))
+                    .build(),
+            )
+            .unwrap();
+            let _runtime = store.start_runtime(schema, NodeRole::Core, false).unwrap();
+            let bob = principal("bob");
+            let second = registry.login_or_register(&bob).unwrap();
+            assert_eq!(registry.login(&bob).unwrap(), second.assignment);
+            store.close().unwrap();
+        }
+    }
+
+    // A session revocation mark never moves back, and recording one forgets
+    // marks past their retention, so the table doesn't grow with every
+    // sign-out ever made.
+    #[test]
+    fn session_revocation_marks_move_forward_and_old_ones_are_forgotten() {
+        let store = crate::runtime::AppStore::memory().unwrap();
+        let mut registry = StoredAccountRegistry::open(store.sql().unwrap()).unwrap();
+        let (alice, bob) = (principal("alice"), principal("bob"));
+        let now = unix_now_ms();
+        assert_eq!(registry.sessions_revoked_before(&alice).unwrap(), None);
+        assert_eq!(registry.revoke_sessions(&alice, now).unwrap(), now);
+        assert_eq!(registry.revoke_sessions(&alice, now - 1).unwrap(), now);
+        assert_eq!(registry.sessions_revoked_before(&alice).unwrap(), Some(now));
+
+        let long_ago = now - REVOCATION_MARK_RETENTION_MS - 1;
+        assert_eq!(registry.revoke_sessions(&bob, long_ago).unwrap(), long_ago);
+        // The next mark recorded (anyone's) forgets Bob's old one, not Alice's.
+        registry.revoke_sessions(&alice, now).unwrap();
+        assert_eq!(registry.sessions_revoked_before(&bob).unwrap(), None);
+        assert_eq!(registry.sessions_revoked_before(&alice).unwrap(), Some(now));
     }
 
     #[test]
@@ -341,6 +219,209 @@ mod tests {
         );
         let bob = second.login_or_register(&principal("bob")).unwrap();
         assert_eq!(first.login(&principal("bob")).unwrap(), bob.assignment);
+    }
+
+    // Read the same small SQLite fixture through the host SQL interface, where
+    // starting a query and advancing its cursor can both suspend.
+    struct SuspendingRegistrySql {
+        conn: Mutex<rusqlite::Connection>,
+        caller_resumed: Arc<AtomicBool>,
+    }
+
+    struct RegistryRows {
+        columns: Vec<String>,
+        rows: VecDeque<Vec<Value>>,
+        current: Option<Vec<Value>>,
+        caller_resumed: Arc<AtomicBool>,
+    }
+
+    async fn yield_to_caller(caller_resumed: &AtomicBool) {
+        // Require the caller to drive the next poll. A nested blocking
+        // executor reaches the assertion instead of hanging the test.
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                assert!(
+                    caller_resumed.load(Ordering::Relaxed),
+                    "the registry lookup must yield to its caller while waiting for SQL"
+                );
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                caller_resumed.store(false, Ordering::Relaxed);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    impl Cursor for RegistryRows {
+        async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
+            yield_to_caller(&self.caller_resumed).await;
+            self.current = self.rows.pop_front();
+            Ok(self.current.as_deref())
+        }
+
+        fn columns(&self) -> &[String] {
+            &self.columns
+        }
+    }
+
+    jazz::storage::test_host_connection!(RegistryConnection, SuspendingRegistrySql, RegistryRows);
+
+    impl SuspendingRegistrySql {
+        async fn query(&self, sql: &str, params: &[Value]) -> SqlResult<RegistryRows> {
+            yield_to_caller(&self.caller_resumed).await;
+            let conn = self.conn.lock().unwrap();
+            let mut statement = conn.prepare_cached(sql)?;
+            let columns: Vec<_> = statement
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let params = params.iter().map(jazz::storage::ToSql::as_cell);
+            let mut rows = statement.query(rusqlite::params_from_iter(params))?;
+            let mut result = VecDeque::new();
+            while let Some(row) = rows.next()? {
+                let cells = (0..columns.len())
+                    .map(|index| row.get_ref(index).map(|cell| Value::from(Cell::from(cell))))
+                    .collect::<Result<_, _>>()?;
+                result.push_back(cells);
+            }
+            Ok(RegistryRows {
+                columns,
+                rows: result,
+                current: None,
+                caller_resumed: Arc::clone(&self.caller_resumed),
+            })
+        }
+
+        async fn execute(&self, _: &str, _: &[Value]) -> SqlResult<usize> {
+            unreachable!()
+        }
+
+        async fn execute_script(&self, _: &str) -> SqlResult<()> {
+            unreachable!()
+        }
+
+        async fn transaction(&self, _: TransactionBody<'_, Self>) -> SqlResult<()> {
+            unreachable!()
+        }
+
+        async fn last_insert_rowid(&self) -> SqlResult<i64> {
+            unreachable!()
+        }
+
+        async fn total_changes(&self) -> SqlResult<u64> {
+            unreachable!()
+        }
+
+        fn max_parameters(&self) -> usize {
+            2
+        }
+    }
+
+    fn check_registry_on_both_backends(
+        dir: &Path,
+        view: &RegistryFounders,
+        cases: [(AccountId, Option<bool>, bool); 4],
+    ) {
+        async fn check(
+            conn: &Storage<impl jazz::storage::SqlConnection + Send>,
+            view: &RegistryFounders,
+            cases: [(AccountId, Option<bool>, bool); 4],
+        ) {
+            for (account, founded_here, another_audience) in cases {
+                assert_eq!(
+                    view.founded_by_device_account(conn, account).await,
+                    Ok(founded_here)
+                );
+                assert_eq!(
+                    view.founded_for_another_audience(conn, account).await,
+                    Ok(another_audience)
+                );
+            }
+        }
+        let path = dir.join(crate::server::identity::STORE_FILE);
+        let open = || {
+            rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap()
+        };
+        let native = Storage::native(open());
+        let caller_resumed = Arc::new(AtomicBool::new(false));
+        let suspending = Storage::from_connection(
+            SuspendingRegistrySql {
+                conn: Mutex::new(open()),
+                caller_resumed: Arc::clone(&caller_resumed),
+            }
+            .connect(),
+        );
+        futures::executor::block_on(async {
+            check(&native, view, cases).await;
+            let mut check = std::pin::pin!(check(&suspending, view, cases));
+            std::future::poll_fn(|cx| {
+                let result = check.as_mut().poll(cx);
+                if result.is_pending() {
+                    caller_resumed.store(true, Ordering::Relaxed);
+                }
+                result
+            })
+            .await;
+            assert!(caller_resumed.load(Ordering::Relaxed));
+        });
+    }
+
+    /// Core checks who founded Alice's and Bob's accounts through this view.
+    /// A view-level test is needed to observe it yielding during SQL reads.
+    #[test]
+    fn the_founders_view_tells_device_account_founded_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::runtime::StorageConfig::data_dir(dir.path());
+        let store = crate::runtime::AppStore::open(&storage).unwrap();
+        let mut registry = StoredAccountRegistry::open(store.sql().unwrap()).unwrap();
+        let app = Uuid::from_bytes([7; 16]);
+        let external = registry
+            .login_or_register(&principal("alice"))
+            .unwrap()
+            .assignment
+            .account;
+        let founder = Principal {
+            issuer: jazz::identity::DEVICE_ACCOUNT_ISSUER.into(),
+            subject: Uuid::from_bytes([9; 16]).to_string(),
+        };
+        let AccountCommandResult::Assignment(founded) = registry
+            .execute(&AccountCommand::FoundDeviceAccount {
+                principal: founder,
+                app,
+            })
+            .unwrap()
+        else {
+            panic!("an assignment");
+        };
+        let AccountCommandResult::Assignment(other) = registry
+            .execute(&AccountCommand::FoundDeviceAccount {
+                principal: Principal {
+                    issuer: jazz::identity::DEVICE_ACCOUNT_ISSUER.into(),
+                    subject: Uuid::from_bytes([8; 16]).to_string(),
+                },
+                app: Uuid::from_bytes([8; 16]),
+            })
+            .unwrap()
+        else {
+            panic!("an assignment");
+        };
+        let view = RegistryFounders::new(app);
+        check_registry_on_both_backends(
+            dir.path(),
+            &view,
+            [
+                (founded.account, Some(true), false),
+                (other.account, Some(false), true),
+                (external, Some(false), false),
+                (AccountId(Uuid::from_bytes([3; 16])), None, false),
+            ],
+        );
     }
 
     #[test]
@@ -382,12 +463,7 @@ mod tests {
             store
                 .sql()
                 .unwrap()
-                .read(|conn| {
-                    conn.query_row("SELECT count(*) FROM _jazz_host_account_links", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .map_err(storage_error)
-                })
+                .read(|reader| reader.link_count())
                 .unwrap()
         };
         assert_eq!(links(), 1);

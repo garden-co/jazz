@@ -1,6 +1,14 @@
 /pkg/
+/plain/pkg/
+/plain/.pkg-stage-*/
+/plain/.pkg-backup-*/
+/plain/.pkg-transaction.json
+/plain/.pkg-transaction.json.*
 /.pkg-stage-*/
 /.pkg-backup-*/
 /.pkg-transaction.json
 /.pkg-transaction.json.*
 .jazz-correctness-test-artifacts.json
+/durable-object/pkg/
+/backend/pkg/
+/backend/unstripped/

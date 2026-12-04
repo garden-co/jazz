@@ -7,8 +7,9 @@
  * bundle). The core reads and checks for it as the session; the session's
  * staged writes run as the session.
  */
-import { NapiDb } from "jazz-napi";
+import { backendNative } from "./backend-native.js";
 import type { WasmSchema } from "../drivers/types.js";
+import type { ClientMigrations } from "../runtime/client-migrations.js";
 import { JazzClient } from "../runtime/client.js";
 import type { AppContext } from "../runtime/context.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
@@ -32,12 +33,26 @@ export interface ThinSessionClientOptions {
   trusted: boolean;
   /** Opens the session's link: a socket sending `prelude` first. */
   webSocket: WebSocketConstructor;
+  /**
+   * The migrations the app ships (see {@link ClientMigrations}). Without them
+   * the replica names the app's version itself, and the core refuses its
+   * transactions as a store opened without the app's migrations.
+   */
+  migrations?: ClientMigrations;
+  /**
+   * An app that declares encryption: the replica opens with keyless hooks,
+   * as the backend's own does (encrypted writes refused, encrypted cells
+   * unreadable, plain data normal), still as the session.
+   */
+  keyless?: { bindings: string; appId: string; environment: string };
 }
 
 export function openThinSessionClient(options: ThinSessionClientOptions): ThinTransactionClient {
   const parsed = JSON.parse(new TextDecoder().decode(options.prelude)) as {
     peer_identity?: string;
     auth?: Record<string, unknown>;
+    /** The founding this backend vouched for (`admitPrelude`). */
+    local_first_founding?: unknown;
   };
   const author = options.trusted ? SYSTEM_AUTHOR : parsed.peer_identity;
   if (!author) throw new Error("a thin session's prelude names its peer identity");
@@ -47,7 +62,7 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
     .tables;
   if (!schema) throw new Error("the thin client bound no schema tables");
   const runtime = new NativeRuntimeAdapter(
-    NapiDb,
+    backendNative().Db,
     schema,
     randomNodeUuidBytes(),
     new TextEncoder().encode(author),
@@ -55,9 +70,17 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
     false,
     {
       webSocket: options.webSocket,
+      migrations: options.migrations,
+      keyless: options.keyless,
       ...(options.trusted
         ? { backendMode: true, readAuthorizationHost: "trusted-serving" as const }
-        : { selfSignedClientProof: guestProof(parsed.auth?.jwt_token, author) }),
+        : {
+            selfSignedClientProof: guestProof(
+              parsed.auth?.jwt_token,
+              author,
+              parsed.local_first_founding,
+            ),
+          }),
     },
   );
   const client = JazzClient.connectWithRuntime(
@@ -88,10 +111,21 @@ export function openThinSessionClient(options: ThinSessionClientOptions): ThinTr
  * guest signed lets a client act as a local-first identity. The core checks
  * the token again on the link.
  */
-function guestProof(token: unknown, author: string): NativeSelfSignedClientProof | undefined {
+/** @internal Exported for tests. */
+export function guestProof(
+  token: unknown,
+  author: string,
+  founding: unknown,
+): NativeSelfSignedClientProof | undefined {
   if (typeof token !== "string") return undefined;
   const audience = parseJwtPayload(token)?.aud;
   const appId = Array.isArray(audience) ? audience[0] : audience;
   if (typeof appId !== "string") return undefined;
-  return { token, appId, claimedAuthor: author };
+  // Founded under the app id its backend vouched for (an endpoint proof).
+  return {
+    token,
+    appId,
+    claimedAuthor: author,
+    ...(typeof founding === "string" ? { founding } : {}),
+  };
 }

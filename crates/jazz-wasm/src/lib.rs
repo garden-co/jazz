@@ -30,13 +30,25 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::future_to_promise;
 
+// What a backend's `createJazz` needs to run on this build; never in the
+// Durable Object core's build, which is sized for the Workers Free plan.
+#[cfg(all(feature = "backend", feature = "durable-object"))]
+compile_error!("the `backend` and `durable-object` features are separate builds; enable one");
+#[cfg(feature = "backend")]
+mod backend;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 #[cfg(all(target_arch = "wasm32", feature = "browser-bench"))]
 pub mod browser_bench;
+#[cfg(all(target_arch = "wasm32", feature = "durable-object"))]
+mod durable_object;
+#[cfg(feature = "e2ee-client")]
+mod encryption;
 #[cfg(target_arch = "wasm32")]
 mod idb_vfs;
 mod identity;
+#[cfg(all(feature = "durable-object", any(target_arch = "wasm32", test)))]
+mod socket_attachment;
 mod text;
 
 #[cfg(feature = "bench-probes")]
@@ -288,7 +300,7 @@ fn decode_seed(seed_b64: &str) -> Result<[u8; 32], JsValue> {
         .map_err(|_| JsValue::from_str("seed must be exactly 32 bytes"))
 }
 
-/// Mint a local-first identity JWT from a base64url-encoded 32-byte seed.
+/// Mint a device-account identity JWT from a base64url-encoded 32-byte seed.
 #[wasm_bindgen(js_name = mintLocalFirstToken)]
 pub fn mint_local_first_token(
     seed_b64: String,
@@ -299,7 +311,7 @@ pub fn mint_local_first_token(
     let seed = decode_seed(&seed_b64)?;
     identity::mint_jazz_self_signed_token_at(
         &seed,
-        identity::LOCAL_FIRST_ISSUER,
+        identity::DEVICE_ACCOUNT_ISSUER,
         &audience,
         ttl_seconds as u64,
         now_seconds,
@@ -307,7 +319,7 @@ pub fn mint_local_first_token(
     .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Derive a stable local-first user id from a base64url-encoded 32-byte seed.
+/// Derive a stable device-account user id from a base64url-encoded 32-byte seed.
 #[wasm_bindgen(js_name = deriveUserId)]
 pub fn derive_user_id(seed_b64: String) -> Result<String, JsValue> {
     let seed = decode_seed(&seed_b64)?;
@@ -410,6 +422,13 @@ fn not_supported(what: &str) -> JsValue {
 #[derive(Default)]
 struct Host {
     tick_scheduler: RefCell<Option<js_sys::Function>>,
+    /// The end-to-end encryption runtime, when the app declares encryption.
+    #[cfg(feature = "e2ee-client")]
+    encryption: RefCell<Option<Rc<jazz_e2ee_client::host::runtime::Encryption>>>,
+    /// A thin session's transactions, when this database serves them as
+    /// the backend's client (`serveThinTransaction`).
+    #[cfg(feature = "backend")]
+    thin: Rc<RefCell<Option<backend::ThinState>>>,
     /// Told of a write rejected at apply time that no wait claimed.
     mutation_errors: RefCell<Option<js_sys::Function>>,
     #[cfg(target_arch = "wasm32")]
@@ -462,6 +481,13 @@ struct WasmDbInner {
 }
 
 impl WasmDbInner {
+    #[cfg(feature = "e2ee-client")]
+    fn stop_encryption(&self) {
+        if let Some(runtime) = self.host.encryption.borrow_mut().take() {
+            runtime.stop();
+        }
+    }
+
     /// Resolve once every commit so far is in the browser store's backing
     /// storage (at once without one), then send the acks the database held
     /// for them; fail, with code `storage`, if they could not be written.
@@ -594,6 +620,12 @@ impl WasmDbInner {
             let scheduler = scheduler.tick_scheduler.borrow().clone();
             if let Some(scheduler) = scheduler {
                 let _ = scheduler.call1(&JsValue::NULL, &JsValue::from_str("immediate"));
+            }
+        }));
+        let timer = Rc::clone(&host);
+        *binding.hooks.schedule_tick_after.borrow_mut() = Some(Box::new(move |ms| {
+            if let Some(scheduler) = timer.tick_scheduler.borrow().clone() {
+                let _ = scheduler.call1(&JsValue::NULL, &JsValue::from_str(&format!("after:{ms}")));
             }
         }));
         let reporter = Rc::clone(&host);
@@ -745,19 +777,34 @@ impl WasmUpstreamLink {
 
 type WasmReadFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, JsValue>> + 'static>>;
 
+/// A read waiting for the server, driven by the adapter after its peer
+/// transport makes progress.
+///
+/// A one-shot read that left rows out because the encryption runtime could
+/// not open them comes back as one of these even when it is done at once:
+/// `unreadable()` names those rows, as napi's `PendingNativeRead` does.
 #[wasm_bindgen(js_name = PendingNativeRead)]
 pub struct WasmPendingNativeRead {
     future: Rc<RefCell<Option<WasmReadFuture>>>,
+    /// The answer of a read that was done when it was returned.
+    done: RefCell<Option<Vec<u8>>>,
+    /// The rows the read left out, as JSON, once it is done.
+    unreadable: Rc<RefCell<Option<String>>>,
 }
 
 impl WasmPendingNativeRead {
     fn new(future: WasmReadFuture) -> Self {
         Self {
             future: Rc::new(RefCell::new(Some(future))),
+            done: RefCell::default(),
+            unreadable: Rc::default(),
         }
     }
 
     fn poll_once(&self) -> Result<Option<Vec<u8>>, JsValue> {
+        if let Some(bytes) = self.done.borrow_mut().take() {
+            return Ok(Some(bytes));
+        }
         let Some(mut future) = self.future.borrow_mut().take() else {
             return Err(JsValue::from_str("native pending read is already complete"));
         };
@@ -783,6 +830,14 @@ impl WasmPendingNativeRead {
 
     pub fn cancel(&self) {
         self.future.borrow_mut().take();
+        self.done.borrow_mut().take();
+    }
+
+    /// Once the read is done: the rows it left out because they could not
+    /// be opened, as a JSON array of `{ table, id, column, code }`; `null`
+    /// when it left none out.
+    pub fn unreadable(&self) -> Option<String> {
+        self.unreadable.borrow().clone()
     }
 }
 
@@ -1006,6 +1061,37 @@ pub struct WasmDb {
     owns_runtime: bool,
 }
 
+#[cfg(feature = "e2ee-client")]
+impl Drop for WasmDb {
+    fn drop(&mut self) {
+        if self.owns_runtime {
+            if let Some(inner) = self.inner.borrow_mut().take() {
+                inner.stop_encryption();
+            }
+        }
+    }
+}
+
+impl WasmDb {
+    fn open_memory_with(
+        schema: &[u8],
+        config: &[u8],
+        how: OpenAs<'_>,
+        configure: impl FnOnce(
+            jazz::db::DbConfig,
+            jazz::db::DbIdentity,
+        ) -> Result<jazz::db::DbConfig, JsValue>,
+    ) -> Result<Self, JsValue> {
+        initialize_wasm_tracing();
+        let (config, identity, trusted) = Self::prepare_open(schema, config, how)?;
+        let db = block_on(binding_host::open_memory(configure(config, identity)?))
+            .map_err(to_js_error)?;
+        Ok(Self::runtime_owner(block_on(Binding::new(
+            db, identity, trusted,
+        ))))
+    }
+}
+
 #[wasm_bindgen]
 impl WasmDb {
     fn open_inner(&self) -> Result<WasmDbInner, JsValue> {
@@ -1140,6 +1226,52 @@ impl WasmDb {
         ))
     }
 
+    /// `updateLargeValues` with `{ head?, base?, updatedAtMs? }`: through a
+    /// branch view, the edits apply to the value the view shows.
+    #[wasm_bindgen(js_name = updateLargeValuesWithOptions)]
+    pub fn update_large_values_with_options(
+        &self,
+        table: String,
+        row_id: Vec<u8>,
+        patch: Vec<u8>,
+        mutations: JsValue,
+        options: JsValue,
+    ) -> Result<WasmWrite, JsValue> {
+        let mutations = large_value_updates(mutations)?;
+        let inner = self.open_inner()?;
+        inner.write(inner.binding.update_large_values_with_options(
+            &table,
+            &row_id,
+            &patch,
+            mutations,
+            &self::options(options),
+        ))
+    }
+
+    /// `updateLargeValuesInTransaction` with `{ head?, base?, updatedAtMs? }`.
+    #[wasm_bindgen(js_name = updateLargeValuesInTransactionWithOptions)]
+    pub fn update_large_values_in_transaction_with_options(
+        &self,
+        open_transaction_id: String,
+        table: String,
+        row_id: Vec<u8>,
+        patch: Vec<u8>,
+        mutations: JsValue,
+        options: JsValue,
+    ) -> Result<(), JsValue> {
+        let mutations = large_value_updates(mutations)?;
+        self.binding()?
+            .update_large_values_in_transaction_with_options(
+                &open_transaction_id,
+                &table,
+                &row_id,
+                &patch,
+                mutations,
+                &self::options(options),
+            )
+            .map_err(host_error)
+    }
+
     #[wasm_bindgen(js_name = upsert)]
     pub fn upsert_with_options(
         &self,
@@ -1254,8 +1386,12 @@ impl WasmDb {
         }
     }
 
-    fn open_memory_as(schema: &[u8], config: &[u8], how: OpenAs<'_>) -> Result<WasmDb, JsValue> {
-        initialize_wasm_tracing();
+    /// The configuration, identity and trust of an open.
+    fn prepare_open(
+        schema: &[u8],
+        config: &[u8],
+        how: OpenAs<'_>,
+    ) -> Result<(jazz::db::DbConfig, jazz::db::DbIdentity, bool), JsValue> {
         let (schema, mut config) = binding_host::decode_open(schema, config).map_err(host_error)?;
         let (identity, trusted) =
             binding_host::open_identity(&mut config, how).map_err(host_error)?;
@@ -1264,8 +1400,11 @@ impl WasmDb {
             config.migrations.as_deref(),
         )
         .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
-        let db = block_on(binding_host::open_memory(db_config)).map_err(to_js_error)?;
-        Ok(Self::runtime_owner(Binding::new(db, identity, trusted)))
+        Ok((db_config, identity, trusted))
+    }
+
+    fn open_memory_as(schema: &[u8], config: &[u8], how: OpenAs<'_>) -> Result<WasmDb, JsValue> {
+        Self::open_memory_with(schema, config, how, |config, _| Ok(config))
     }
 
     #[wasm_bindgen(js_name = openMemory)]
@@ -1291,6 +1430,7 @@ impl WasmDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
     ) -> Result<WasmDb, JsValue> {
         Self::open_memory_as(
             &schema,
@@ -1298,6 +1438,7 @@ impl WasmDb {
             OpenAs::SelfSigned {
                 token: &token,
                 app_id: &app_id,
+                founding: founding.as_deref(),
                 claimed_author: &claimed_author,
             },
         )
@@ -1315,7 +1456,42 @@ impl WasmDb {
         config: Vec<u8>,
         database: String,
     ) -> Result<WasmDb, JsValue> {
-        Self::open_browser_as(storage, schema, config, database, OpenAs::Untrusted).await
+        Self::open_browser_as(storage, schema, config, database, OpenAs::Untrusted, |db| {
+            db
+        })
+        .await
+    }
+
+    /// Open the durable store a browser worker owns for an app that declares
+    /// encryption. The worker holds and relays sealed rows and no keys: it
+    /// opens with keyless hooks built from the app's compiled bindings
+    /// (`bindings`, JSON of `{ schema, relations }`), and the tabs, which
+    /// hold the keys, sync with it.
+    // Flat arguments: the wasm-bindgen ABI, as the neighbouring opens.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(all(target_arch = "wasm32", feature = "e2ee-client"))]
+    #[wasm_bindgen(js_name = openBrowserKeyless)]
+    pub async fn open_browser_keyless(
+        storage: JsValue,
+        schema: Vec<u8>,
+        config: Vec<u8>,
+        database: String,
+        bindings: String,
+        app_id: String,
+        environment: String,
+        proof: JsValue,
+    ) -> Result<WasmDb, JsValue> {
+        let hooks = jazz_e2ee_client::KeylessHooks::relay(encryption::keyless_declarations(
+            &bindings,
+            &app_id,
+            &environment,
+        )?);
+        let proof = encryption::SessionProof::read(&proof);
+        let how = proof.for_app(&app_id);
+        Self::open_browser_as(storage, schema, config, database, how, |db| {
+            db.with_e2ee(hooks)
+        })
+        .await
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1328,13 +1504,15 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         database: String,
+        founding: Option<String>,
     ) -> Result<WasmDb, JsValue> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
         };
-        Self::open_browser_as(storage, schema, config, database, how).await
+        Self::open_browser_as(storage, schema, config, database, how, |db| db).await
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1344,6 +1522,7 @@ impl WasmDb {
         config: Vec<u8>,
         database: String,
         how: OpenAs<'_>,
+        configure: impl FnOnce(jazz::db::DbConfig) -> jazz::db::DbConfig,
     ) -> Result<WasmDb, JsValue> {
         initialize_wasm_tracing();
         let (schema, mut config) =
@@ -1358,10 +1537,10 @@ impl WasmDb {
             config.migrations.as_deref(),
         )
         .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
-        let (db, store) = browser::open(&spec, db_config).await?;
+        let (db, store) = browser::open(&spec, configure(db_config)).await?;
         // Commits reach IndexedDB only after they return.
         db.defer_durability_acks();
-        let owner = Self::runtime_owner(Binding::new(db, identity, trusted));
+        let owner = Self::runtime_owner(Binding::new(db, identity, trusted).await);
         let inner = owner.open_inner()?;
         // A commit's write failing starts the retries, whether or not an
         // ack waits on it. Removed at close.
@@ -1470,6 +1649,13 @@ impl WasmDb {
             .map_err(host_error)
     }
 
+    /// The catalogue identity of a table, as UUID text: what a member row's
+    /// `scopeId` holds for its space table.
+    #[wasm_bindgen(js_name = tableIdentity)]
+    pub fn table_identity(&self, table: String) -> Result<String, JsValue> {
+        self.binding()?.table_identity(&table).map_err(host_error)
+    }
+
     /// Exact local state for the write-merge bridge: the row as stored,
     /// deleted or not. Write authorization remains at the mutation boundary;
     /// this is not a query.
@@ -1491,7 +1677,7 @@ impl WasmDb {
     ) -> Result<JsValue, JsValue> {
         let read = self
             .binding()?
-            .all(
+            .all_reporting(
                 query,
                 &options(opts),
                 open_transaction_id.as_deref(),
@@ -1499,24 +1685,24 @@ impl WasmDb {
                 json(claims)?,
             )
             .map_err(host_error)?;
-        wasm_read_or_pending(Box::pin(async move { read.await.map_err(host_error) }))
+        wasm_reporting_read_or_pending(read)
     }
 
     /// Bind correlation claims to this already-open client's own identity.
     /// This does not grant a different author or enable serving reads.
     #[wasm_bindgen(js_name = setSessionClaims)]
     pub fn set_session_claims(&self, claims: JsValue) -> Result<JsValue, JsValue> {
-        self.binding()?
-            .set_session_claims(json_or_null(claims)?)
-            .map_err(host_error)?;
+        block_on(self.binding()?.set_session_claims(json_or_null(claims)?)).map_err(host_error)?;
         Ok(JsValue::UNDEFINED)
     }
 
     #[wasm_bindgen(js_name = setIdentityClaims)]
     pub fn set_identity_claims(&self, author: Vec<u8>, claims: JsValue) -> Result<(), JsValue> {
-        self.binding()?
-            .set_identity_claims(&author, json_or_null(claims)?)
-            .map_err(host_error)
+        block_on(
+            self.binding()?
+                .set_identity_claims(&author, json_or_null(claims)?),
+        )
+        .map_err(host_error)
     }
 
     #[wasm_bindgen(js_name = subscribe)]
@@ -1535,8 +1721,8 @@ impl WasmDb {
         subscription_stream_to_js(inner, stream)
     }
 
-    /// The host's tick callback: called with `"immediate"` whenever there
-    /// is sync work (a local write to upload, frames to apply).
+    /// The host's tick callback: `"immediate"` for ready sync work or
+    /// `"after:<milliseconds>"` for pending work with a deadline.
     #[wasm_bindgen(js_name = setTickScheduler)]
     pub fn set_tick_scheduler(&self, callback: js_sys::Function) {
         if let Ok(inner) = self.open_inner() {
@@ -1682,10 +1868,20 @@ impl WasmDb {
             Ok(binding) => binding,
             Err(error) => return js_sys::Promise::reject(&error),
         };
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", feature = "e2ee-client"))]
         let inner = self.open_inner().ok();
         future_to_promise(async move {
-            binding.tick().await.map_err(host_error)?;
+            let result = binding.tick().await;
+            #[cfg(feature = "e2ee-client")]
+            if let Some(runtime) = inner
+                .as_ref()
+                .and_then(|inner| inner.host.encryption.borrow().clone())
+            {
+                runtime.drive();
+                encryption::settle_promises();
+                runtime.wake_if_owed();
+            }
+            result.map_err(host_error)?;
             // The tick may have held acks for commits it applied.
             #[cfg(target_arch = "wasm32")]
             if let Some(inner) = inner {
@@ -1740,6 +1936,7 @@ impl WasmDb {
         head: Option<JsValue>,
         base: Option<JsValue>,
         transaction: Option<String>,
+        add_creator_as_member: Option<bool>,
     ) -> Result<WasmStreamingMutation, JsValue> {
         let head = present(head)
             .map(|value| serde_wasm_bindgen::from_value(value).map_err(to_js_error))
@@ -1748,7 +1945,7 @@ impl WasmDb {
             .map(|value| serde_wasm_bindgen::from_value(value).map_err(to_js_error))
             .transpose()?;
         let inner = self.open_inner()?;
-        let mutation = inner
+        let mut mutation = inner
             .binding
             .begin_streaming_mutation(
                 table,
@@ -1763,6 +1960,9 @@ impl WasmDb {
                 base,
                 transaction.as_deref(),
             )
+            .map_err(host_error)?;
+        mutation
+            .set_add_creator_as_member(add_creator_as_member)
             .map_err(host_error)?;
         Ok(WasmStreamingMutation {
             db: inner,
@@ -1781,11 +1981,24 @@ impl WasmDb {
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
+    /// Ids of `table`'s rows with a write the server has neither accepted
+    /// nor refused yet, sorted.
+    #[wasm_bindgen(js_name = pendingUploadRows)]
+    pub fn pending_upload_rows(&self, table: String) -> Result<Vec<String>, JsValue> {
+        Ok(self
+            .binding()?
+            .pending_upload_rows(&table)
+            .map_err(host_error)?
+            .into_iter()
+            .map(|row| row.0.to_string())
+            .collect())
+    }
+
     /// The optimistic in-memory side of a browser client/worker pair: its
     /// subscriptions open with the worker's answer.
     #[wasm_bindgen(js_name = setNonDurableClient)]
     pub fn set_non_durable_client(&self) -> Result<(), JsValue> {
-        self.binding()?.set_non_durable_client();
+        jazz::db::block_on(self.binding()?.set_non_durable_client());
         Ok(())
     }
 
@@ -1794,9 +2007,7 @@ impl WasmDb {
     /// `"connecting" | "connected" | "unavailable"` are accepted as aliases).
     #[wasm_bindgen(js_name = setRemoteLinkHint)]
     pub fn set_remote_link_hint(&self, state: String) -> Result<(), JsValue> {
-        self.binding()?
-            .set_remote_link_hint(&state)
-            .map_err(host_error)
+        block_on(self.binding()?.set_remote_link_hint(&state)).map_err(host_error)
     }
 
     /// A fresh upstream link machine for this runtime's server connection;
@@ -1820,6 +2031,16 @@ impl WasmDb {
     pub fn set_slow_query_threshold_ms(&self, ms: f64) -> Result<(), JsValue> {
         self.binding()?
             .set_slow_query_threshold_ms(ms)
+            .map_err(host_error)
+    }
+
+    /// Coalesce a subscription's undelivered deltas past `rows` changed
+    /// rows (default 10000, at least 1) into one reset of its current
+    /// result.
+    #[wasm_bindgen(js_name = setSubscriptionBacklogRows)]
+    pub fn set_subscription_backlog_rows(&self, rows: f64) -> Result<(), JsValue> {
+        self.binding()?
+            .set_subscription_backlog_rows(rows)
             .map_err(host_error)
     }
 
@@ -1911,9 +2132,15 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         _local_epoch: Option<u64>,
+        founding: Option<String>,
     ) -> Result<js_sys::Promise, JsValue> {
-        let identity = binding_host::verify_self_signed(&token, &app_id, &claimed_author)
-            .map_err(host_error)?;
+        let identity = binding_host::verify_self_signed_founded(
+            &token,
+            &app_id,
+            founding.as_deref(),
+            &claimed_author,
+        )
+        .map_err(host_error)?;
         self.accept_admitted(identity, claims)
     }
 
@@ -1923,10 +2150,10 @@ impl WasmDb {
         claims: JsValue,
     ) -> Result<js_sys::Promise, JsValue> {
         let claims = binding_host::claims(identity, json_or_null(claims)?).map_err(host_error)?;
-        let link = self
-            .binding()?
-            .accept_subscriber(identity, claims)
-            .map_err(host_error)?;
+        let link =
+            block_on(self.binding()?.accept_subscriber(identity, claims)).map_err(host_error)?;
+        // A tab's database, served in process: it runs this build.
+        link.set_features(jazz::wire::current_wire_features());
         Ok(js_sys::Promise::resolve(&JsValue::from(
             WasmTransport::new(link),
         )))
@@ -1942,6 +2169,8 @@ impl WasmDb {
         let owns_runtime = self.owns_runtime;
         future_to_promise(async move {
             if owns_runtime {
+                #[cfg(feature = "e2ee-client")]
+                inner.stop_encryption();
                 inner.binding.close().await.map_err(host_error)?;
                 // A last save that fails still closes the store: what it
                 // could not write stays as IndexedDB last held it (whole),
@@ -1977,9 +2206,7 @@ impl WasmTransport {
 impl WasmTransport {
     #[wasm_bindgen(js_name = updateAuthenticatedClaims)]
     pub fn update_authenticated_claims(&self, claims: JsValue) -> Result<js_sys::Promise, JsValue> {
-        self.link
-            .update_claims(json_or_null(claims)?)
-            .map_err(host_error)?;
+        block_on(self.link.update_claims(json_or_null(claims)?)).map_err(host_error)?;
         Ok(js_sys::Promise::resolve(&JsValue::UNDEFINED))
     }
 
@@ -2095,6 +2322,29 @@ fn wasm_read_or_pending(future: WasmReadFuture) -> Result<JsValue, JsValue> {
     }
 }
 
+/// [`wasm_read_or_pending`] for a read that reports the rows it left out:
+/// such a read is answered as a [`WasmPendingNativeRead`] even when done at
+/// once, so the rows reach JS with it.
+fn wasm_reporting_read_or_pending(
+    future: binding_host::HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>)>,
+) -> Result<JsValue, JsValue> {
+    let unreadable = Rc::<RefCell<Option<String>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable));
+    let future = Box::pin(async move { future.await.map_err(host_error) });
+    let pending = WasmPendingNativeRead {
+        unreadable,
+        ..WasmPendingNativeRead::new(future)
+    };
+    match pending.poll_once()? {
+        Some(bytes) if pending.unreadable.borrow().is_none() => bytes_to_js(bytes),
+        Some(bytes) => {
+            *pending.done.borrow_mut() = Some(bytes);
+            Ok(pending.into())
+        }
+        None => Ok(pending.into()),
+    }
+}
+
 fn large_value_updates(mutations: JsValue) -> Result<Vec<LargeValueUpdate>, JsValue> {
     serde_wasm_bindgen::from_value(mutations).map_err(|error| {
         JsValue::from_str(&format!("invalid partial-value update descriptor: {error}"))
@@ -2137,10 +2387,15 @@ fn event_chunk_to_js(chunk: EventChunk) -> Result<JsValue, JsValue> {
         EventChunk::Delta {
             delta,
             reset,
+            coalesced,
             settled,
             tier,
+            unreadable,
         } => {
             set_prop(&object, "type", JsValue::from_str("delta"))?;
+            if let Some(unreadable) = unreadable {
+                set_prop(&object, "unreadable", JsValue::from_str(&unreadable))?;
+            }
             set_prop(
                 &object,
                 "delta",
@@ -2148,6 +2403,7 @@ fn event_chunk_to_js(chunk: EventChunk) -> Result<JsValue, JsValue> {
             )?;
             set_prop(&object, "terminalOperations", js_sys::Array::new().into())?;
             set_prop(&object, "reset", JsValue::from_bool(reset))?;
+            set_prop(&object, "coalesced", JsValue::from_bool(coalesced))?;
             set_prop(&object, "settled", JsValue::from_bool(settled))?;
             set_prop(&object, "tier", JsValue::from_str(&tier))?;
         }
@@ -2301,6 +2557,16 @@ fn core_error_to_js(error: &Error) -> JsValue {
             &JsValue::from_str("reason"),
             &JsValue::from_str(reason.as_str()),
         );
+    }
+    if let Some(space) = &error.space {
+        let address = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&address, &"scopeId".into(), &space.scope_id.as_str().into());
+        let _ = js_sys::Reflect::set(
+            &address,
+            &"identifier".into(),
+            &space.identifier.as_str().into(),
+        );
+        let _ = js_sys::Reflect::set(&js_error, &"space".into(), &address);
     }
     js_error.into()
 }

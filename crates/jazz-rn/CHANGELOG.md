@@ -1,5 +1,108 @@
 # cojson-core-rn
 
+## 2.0.0-beta.7
+
+### Patch Changes
+
+- 3e2fc93: Native clients and the server now use reqwest 0.13. They trust the same certificate authorities as before: native clients trust the operating system's roots that parse beside the webpki roots, and still open when the OS store is empty, missing or holds nothing usable; the server trusts the webpki roots. A Rust program that also depends on a crate turning on reqwest 0.12's native-roots feature (such as rivetkit) no longer changes which roots Jazz's clients trust or makes them fail to build.
+  - jazz-rn-ios@2.0.0-beta.7
+  - jazz-rn-android@2.0.0-beta.7
+
+## 2.0.0-beta.6
+
+### Patch Changes
+
+- 6dc3b1e: React Native and Expo device accounts work on apps that encrypt, and share encrypted spaces with the app's Node and browser clients. Like a browser, an RN or Expo app with no `scope` now learns its app's id from its backend (`createJazz`, when its core supports it), keeps it in its account store, and founds new device accounts under it. Native admission checks the account against that id, the native sync connection states it beside the account's token for the backend to vouch for, and it is the account's end-to-end encryption domain. The founding route takes no credential, so it answers in bearer and cookie modes alike. Device accounts founded before keep their endpoint namespace and their account ids, and on-device storage stays on the endpoint scope. On its first run offline, an app that encrypts waits to reach its backend once before it founds its device account. When the server refuses the account's credential (any refusal but an expired or missing one), `db.encryption.ready()` on React Native and Expo now fails at once with the server's reason, as in a browser, instead of after its timeout: the native relay wakes the app when its upstream refuses the credential. A user the app's backend signs in on React Native or Expo encrypts under the app id its backend named, as in a browser. A device key restored on an RN or Expo device (`restoreDeviceAccount(key)`) opens the account it was founded as, as in a browser: its backend says where, and offline it rejects with `device_account_restore_needs_backend`, as in a browser.
+
+  The native relay ABI is now 8 (`2.0.0-beta.5` shipped ABI 6). A `jazz-tools` bundle running over a native build of another Jazz version, such as a beta.5 binary under an over-the-air update, now fails at startup with a typed `NativeRelayVersionMismatchError` (exported from `jazz-tools/react-native` and `jazz-tools/expo`) that names both ABIs, rather than a generic refusal. Rebuild the native app with matching `jazz-tools` and `jazz-rn` versions.
+
+- Updated dependencies [6dc3b1e]
+  - jazz-rn-ios@2.0.0-beta.6
+  - jazz-rn-android@2.0.0-beta.6
+
+## 2.0.0-beta.5
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.5
+- jazz-rn-android@2.0.0-beta.5
+
+## 2.0.0-beta.4
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.4
+- jazz-rn-android@2.0.0-beta.4
+
+## 2.0.0-beta.3
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.3
+- jazz-rn-android@2.0.0-beta.3
+
+## 2.0.0-beta.2
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.2
+- jazz-rn-android@2.0.0-beta.2
+
+## 2.0.0-beta.1
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.1
+- jazz-rn-android@2.0.0-beta.1
+
+## 2.0.0-beta.0
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.0
+- jazz-rn-android@2.0.0-beta.0
+
+## 2.0.0-alpha.70
+
+### Patch Changes
+
+- f393bab: Add `db.getPendingUploadRows(table)` and `db.onPendingUploadRowsChange(table, listener)`: the ids of a table's rows with a write the server has neither accepted nor refused yet, so an app can show "not sent yet" beside a row. In Node and React Native this includes writes recovered from local storage after a restart. `null` means the runtime cannot tell (no client yet, or a native build without the report), never "none pending".
+- 5376af3: A React Native app pointed at a plaintext (`http`/`ws`) sync server other than this machine now fails with an error that says why and what to do, and whose `code` is `remote_plaintext_endpoint`. Plaintext stays limited to localhost, loopback addresses and the Android emulator hosts, so the session's token never travels unencrypted. The React Native setup docs describe how to develop on a physical device: `adb reverse` on Android, or a TLS tunnel.
+- Updated dependencies [82ac3a8]
+  - jazz-rn-android@2.0.0-alpha.70
+  - jazz-rn-ios@2.0.0-alpha.70
+
+## 2.0.0-alpha.69
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-alpha.69
+- jazz-rn-android@2.0.0-alpha.69
+
+## 2.0.0-alpha.68
+
+### Patch Changes
+
+- 47af91a: Mergeable transaction reads now fetch as reads outside a transaction do.
+  A cold foreground loads them from its durable local relay, even while its
+  server is offline, and a Remote read waits for the server, on any client.
+  Branch-view reads fetch too, including over a frozen base the foreground has
+  not synced yet. Preserve staged writes, cancellation and mergeable conflict
+  semantics instead of returning an empty foreground cache. Inside a
+  transaction, a Remote read still shows other writers' unsettled rows, as a
+  serializable read does. These reads now go through the same synced query-shape
+  check as reads outside a transaction, so a shape the relay cannot answer is
+  refused there too.
+  - jazz-rn-ios@2.0.0-alpha.68
+  - jazz-rn-android@2.0.0-alpha.68
+
+## 2.0.0-alpha.67
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-alpha.67
+- jazz-rn-android@2.0.0-alpha.67
+
 ## 2.0.0-alpha.66
 
 ### Patch Changes

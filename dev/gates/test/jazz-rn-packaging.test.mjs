@@ -972,7 +972,7 @@ test("the canonical Expo scaffold really prebuilds both relay-only platforms", (
   );
 });
 
-test("React Native docs advertise the supported alpha session and account-handle clients", async () => {
+test("React Native docs advertise the supported beta session and account-handle clients", async () => {
   const [
     readme,
     installGuide,
@@ -1005,7 +1005,7 @@ test("React Native docs advertise the supported alpha session and account-handle
   assert.match(readme, /RCT_NEW_ARCH_ENABLED=0/);
   assert.doesNotMatch(readme, /plugin\s+sets\s+`newArchEnabled`/);
   assert.match(readme, /Expo Go is not\s+supported/);
-  assert.match(readme, /supported React Native\s+alpha/);
+  assert.match(readme, /supported React Native\s+client/);
   assert.match(readme, /`jazz-tools\/react-native`/);
   assert.match(readme, /signs in a device account or your backend's user/);
   assert.match(readme, /`createJazzClient`/);
@@ -1036,7 +1036,7 @@ test("React Native docs advertise the supported alpha session and account-handle
   );
   assert.match(
     installGuide,
-    /React Native and Expo are supported as an alpha[\s\S]*`jazz-tools\/react-native`[\s\S]*canonical Expo\s+scaffold/,
+    /React Native and Expo are supported in the beta[\s\S]*`jazz-tools\/react-native`[\s\S]*canonical Expo\s+scaffold/,
     "the public install guide must direct RN users to the supported account-handle client path",
   );
   const expoSetup = clientSetupGuide.match(/## Setup\n([\s\S]*?)(?=\n## )/)?.[1];
@@ -1055,10 +1055,10 @@ test("React Native docs advertise the supported alpha session and account-handle
   assert.match(clientSetupGuide, /canonical Expo\s+scaffold/);
   assert.match(
     durabilityGuide,
-    /React Native\/Expo alpha uses these same read and write durability tiers/,
+    /React Native\/Expo client uses these same read and write durability tiers/,
   );
   assert.match(durabilityGuide, /client with `createJazzClient`/);
-  assert.match(examplesGuide, /Supported alpha app:[\s\S]*device accounts[\s\S]*`JazzProvider`/);
+  assert.match(examplesGuide, /Supported beta app:[\s\S]*device accounts[\s\S]*`JazzProvider`/);
   assert.match(
     exampleReadme,
     /Expo local-first todos using `jazz-tools\/react-native` and the installed `jazz-rn` runtime/,
@@ -1920,10 +1920,23 @@ test("the packaged Expo consumer fixture materializes catalog specs before isola
       tarball,
       payloadTarballs,
     });
-    execFileSync("pnpm", ["install", "--no-frozen-lockfile", "--ignore-scripts"], {
-      cwd: appDirectory,
-      stdio: "inherit",
-    });
+    // Time-based resolution: transitive versions published no later than the
+    // fixture's pinned direct dependencies, so the unlocked install never
+    // races a release npm hasn't served yet (a 404 on a minutes-old tarball)
+    // and resolves alike from run to run.
+    execFileSync(
+      "pnpm",
+      [
+        "install",
+        "--no-frozen-lockfile",
+        "--ignore-scripts",
+        "--config.resolution-mode=time-based",
+      ],
+      {
+        cwd: appDirectory,
+        stdio: "inherit",
+      },
+    );
     const installedJazzRn = readFileSync(
       require.resolve("jazz-rn/package.json", { paths: [appDirectory] }),
       "utf8",
@@ -2533,6 +2546,9 @@ test("relay artifact staging targets every supported Android ABI and iOS framewo
   assert.match(script, /\[armeabi-v7a\]=armv7-linux-androideabi/);
   assert.match(script, /\[x86_64\]=x86_64-linux-android/);
   assert.doesNotMatch(script, /i686-linux-android|\[x86\]/);
+  assert.doesNotMatch(script, /--features e2ee-client/);
+  assert.match(script, /cargo ndk [^\n]+ --crate-type staticlib/);
+  assert.match(script, /cargo rustc [^\n]+ --target "\$target" --crate-type staticlib/);
   assert.match(script, /JazzNativeRelay\.xcframework/);
   assert.match(script, /aarch64-apple-ios-sim x86_64-apple-ios/);
   assert.match(script, /simulator_stage=.*simulator/);
@@ -2612,6 +2628,8 @@ test("relay verification rejects a manifest-sealed XCFramework without its devic
       "Cargo.toml",
       "crates/jazz",
       "crates/jazz-compression",
+      "crates/jazz-e2ee",
+      "crates/jazz-e2ee-client",
       "crates/jazz-native-relay",
       "crates/jazz-native-transport",
       "crates/jazz-rn/scripts/build-relay-artifacts.sh",
@@ -2823,6 +2841,8 @@ ${
     for (const transitiveInput of [
       "crates/jazz/layers/db/",
       "crates/jazz-compression/",
+      "crates/jazz-e2ee/",
+      "crates/jazz-e2ee-client/",
       "crates/jazz-native-transport/",
     ]) {
       const entry = nativeSourceInventory
@@ -3149,6 +3169,7 @@ test("release, preview, and labeled platform gates seal and link the staged rela
     alphaPublish,
     previewBuild,
     rnWorkflow,
+    rnDeviceWorkflow,
     fixturePreparation,
     artifactScript,
     verifier,
@@ -3164,6 +3185,10 @@ test("release, preview, and labeled platform gates seal and link the staged rela
     readFile(new URL("../../../.github/workflows/preview-build.yml", import.meta.url), "utf8"),
     readFile(
       new URL("../../../.github/workflows/rn-native-artifacts.yml", import.meta.url),
+      "utf8",
+    ),
+    readFile(
+      new URL("../../../.github/workflows/rn-device-acceptance.yml", import.meta.url),
       "utf8",
     ),
     readFile(
@@ -3215,7 +3240,8 @@ test("release, preview, and labeled platform gates seal and link the staged rela
   assert.match(alphaPublish, /JAZZ_REUSE_PREVIEW_ARTIFACTS/);
   assert.match(alphaPublish, /release-artifact-source-revision\.mjs/);
   assert.match(alphaPublish, /Verify packed jazz-rn relay payload/);
-  assert.match(alphaPublish, /Publish jazz-rn$/m);
+  // The publish itself moved to release-publish.yml (prebuilt tarballs).
+  assert.doesNotMatch(alphaPublish, /Publish jazz-rn$/m);
   assert.match(
     alphaPublish,
     /uses: \.\/\.github\/workflows\/build-jazz-packages\.yml[\s\S]*include_rn: true/,
@@ -3324,14 +3350,39 @@ test("release, preview, and labeled platform gates seal and link the staged rela
     "Cargo.toml",
     "crates/jazz",
     "crates/jazz-compression",
+    "crates/jazz-e2ee",
+    "crates/jazz-e2ee-client",
     "crates/jazz-native-relay",
     "crates/jazz-native-transport",
   ]) {
-    assert.ok(artifactScript.includes(nativeInput), `artifact fingerprint omits ${nativeInput}`);
-    assert.ok(verifier.includes(nativeInput), `artifact verifier omits ${nativeInput}`);
+    const fingerprintPath = JSON.stringify(nativeInput);
+    assert.ok(
+      artifactScript.includes(fingerprintPath),
+      `artifact fingerprint omits ${nativeInput}`,
+    );
+    assert.ok(verifier.includes(fingerprintPath), `artifact verifier omits ${nativeInput}`);
     assert.ok(rnWorkflow.includes(nativeInput), `native workflow receipt omits ${nativeInput}`);
   }
-  assert.match(packageBuild, /cargo-ndk@\$\{\{ env\.JAZZ_RN_CARGO_NDK_VERSION \}\}/);
+  for (const [workflow, event] of [
+    [rnWorkflow, "push"],
+    [rnDeviceWorkflow, "pull_request"],
+  ]) {
+    const triggerPaths = parse(workflow).on[event].paths;
+    const cacheInputs = [...workflow.matchAll(/hashFiles\(([^\n]+)\)/g)]
+      .map(([, inputs]) => inputs)
+      .filter((inputs) => inputs.includes("'crates/jazz-native-relay/**'"));
+    assert.equal(cacheInputs.length, 2, `${event} must have Android and iOS Rust cache keys`);
+    for (const input of ["crates/jazz-e2ee/**", "crates/jazz-e2ee-client/**"]) {
+      assert.ok(triggerPaths.includes(input), `${event} trigger omits ${input}`);
+      for (const inputs of cacheInputs) {
+        assert.ok(inputs.includes(`'${input}'`), `${event} Rust cache key omits ${input}`);
+      }
+    }
+  }
+  assert.match(
+    packageBuild,
+    /cargo-ndk\/releases\/download\/v\$\{JAZZ_RN_CARGO_NDK_VERSION\}\/[\s\S]*sha256sum --check/,
+  );
   assert.match(packageBuild, /rn-packages\.mjs pack/);
   assert.match(verifier, /relay artifact inventory differs from its manifest/);
 });

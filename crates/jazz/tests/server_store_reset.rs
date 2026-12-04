@@ -11,6 +11,7 @@
 //! store is reset. A store restored from a backup keeps its namespace, so its
 //! replicas resume against it.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 #[path = "common/duplex_transport.rs"]
 mod duplex_transport;
 
@@ -68,17 +69,19 @@ fn row(generation: u8, index: usize) -> RowUuid {
 
 fn seed_rows(server: &Db, generation: u8, range: std::ops::Range<usize>) {
     for index in range {
-        server
-            .seed_settled_mergeable_for_bootstrap(
-                "items",
-                row(generation, index),
-                AuthorSubject::SYSTEM,
-                BTreeMap::from([(
-                    "label".to_owned(),
-                    Value::String(format!("g{generation}-{index}")),
-                )]),
-            )
-            .expect("seed");
+        jazz::db::block_on(server.insert(
+            "items",
+            BTreeMap::from([(
+                "label".to_owned(),
+                Value::String(format!("g{generation}-{index}")),
+            )]),
+            jazz::db::InsertOptions {
+                row_id: Some(row(generation, index)),
+                identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+                ..Default::default()
+            },
+        ))
+        .expect("seed");
     }
 }
 
@@ -403,7 +406,7 @@ fn file_server(path: &std::path::Path) -> Db {
         jazz::db::FileOptions::default(),
     ))
     .expect("open file server");
-    db.set_authority();
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 

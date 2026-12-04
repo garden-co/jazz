@@ -4,7 +4,7 @@ use std::thread;
 use crate::middleware::AuthConfig;
 use jazz::tools::AppId;
 
-mod account_store;
+pub(crate) mod account_store;
 mod accounts;
 mod builder;
 mod catalogue;
@@ -13,8 +13,8 @@ mod catalogue_storage;
 mod data_dir_corpus;
 #[cfg(feature = "embedded-server")]
 mod embedded;
+mod identity;
 pub use crate::runtime::{ServerRuntimeActivity, ServerRuntimeFrameStream, ServerRuntimeHandle};
-pub mod alpha59_alpha60;
 pub(crate) mod deployment;
 pub mod routes;
 #[cfg(any(test, feature = "embedded-server"))]
@@ -23,12 +23,17 @@ mod shutdown;
 #[cfg(feature = "embedded-server")]
 mod testing;
 
-pub use builder::{BlobStore, BuiltServer, ServerBuilder, StorageBackend};
+pub use crate::runtime::StorageBackend;
+pub use builder::{BlobStore, BuiltServer, PreparedServer, ServerBuilder};
 pub(crate) use catalogue::{ServerCatalogue, StoredCatalogue};
 pub(crate) use catalogue_storage::CatalogueStorage;
 #[cfg(feature = "embedded-server")]
 pub use embedded::{
     EmbeddedOutgoing, EmbeddedServer, EmbeddedSocketPeer, EmbeddedSocketSender, OpenSocketRefused,
+};
+pub use identity::{
+    IdentityOpen, RecordedIdentity, StoreIdentity, detach_store_identity, open_store_identity,
+    read_store_identity, set_store_app_id,
 };
 pub use shutdown::{ShutdownController, ShutdownPhase, WebSocketEntryRefused};
 #[cfg(feature = "embedded-server")]
@@ -97,6 +102,11 @@ pub struct ServerState {
     /// trusted workload's token, or the admin secret.
     pub(crate) backend_credential: Option<Arc<crate::middleware::workload::BackendCredential>>,
     pub(crate) workload_secrets: Option<crate::middleware::workload::InternalSecrets>,
+    /// The configured admin secret the app's backend signing key derives
+    /// from (`crate::portable::backend_signing_key`); `None` on a core that
+    /// trusts a workload or has no admin secret, which keeps a generated key
+    /// in its store instead.
+    pub(crate) backend_signing_secret: Option<String>,
     /// Sendable handle to the local-owner server shell for the websocket route.
     pub(crate) core_server_shell: StdRwLock<Option<ServerRuntimeHandle>>,
     /// Per-state admission owner for policy-scoped WebSocket connections.
@@ -116,6 +126,9 @@ pub struct ServerState {
     /// Tests: the shutdown finalizer panics.
     #[cfg(test)]
     panic_during_shutdown_for_test: std::sync::atomic::AtomicBool,
+    /// Tests: where the next deployment waits for its test.
+    #[cfg(any(test, feature = "test"))]
+    pub(crate) deploy_hooks: deployment::DeployHooks,
     pub shutdown: ShutdownController,
 }
 
@@ -154,6 +167,7 @@ impl ServerState {
         self.runtime()
     }
 
+    #[cfg(any(test, feature = "embedded-server"))]
     pub(crate) fn start_core_server_shell(
         &self,
         schema: jazz::schema::JazzSchema,
@@ -309,7 +323,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::server::builder::{ServerBuilder, StorageBackend};
+    use crate::server::{ServerBuilder, StorageBackend};
     use jazz::tools::AppId;
 
     async fn build_test_state_with_shutdown_timeout(timeout: Duration) -> Arc<ServerState> {

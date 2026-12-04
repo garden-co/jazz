@@ -537,6 +537,28 @@ Inheritance keeps each operation's own policy, and each update rule's before and
 TypeScript only offers relations of the rule's table, and `jazz-tools generate` checks their
 direction and target.
 
+`allowedTo` can't be used inside an `exists` yet (in its conditions, a `.hop`, a relation's
+`.where` or a relation query), nor under `not`: it is only a rule's own check, alone or in `anyOf`
+and `allOf`. TypeScript rejects it in both places, and `jazz-tools generate` refuses a file that
+has it, with "`allowedTo.read(…)` inside `exists` is not supported yet" or "`not allowedTo.read(…)`
+is not supported yet". Write a rule that would negate inheritance without it (`not` works on the
+row's own columns and session values). Inside an `exists`, repeat the other table's rule instead,
+sharing it as a helper:
+
+```ts title="schema.ts"
+// Who may read a project, shared by the rules that need it.
+const readableProject = { owner_id: session.user };
+
+export const permissions = definePermissions({
+  projects: { read: readableProject },
+  todos: { read: (todo) => allowedTo.read(todo.project) },
+  todoShares: {
+    // Not `exists.todos({ id: share.todoId }, (todo) => allowedTo.read(todo.project))`:
+    read: (share) => exists.todos({ id: share.todoId }).hop("project", readableProject),
+  },
+});
+```
+
 <Tabs groupId="app-source" items={["schema.ts", "Generated JSON"]} persist>
 <Tab value="schema.ts">
 
@@ -1143,6 +1165,27 @@ export const permissions = definePermissions({
 
 </Tab>
 </Tabs>
+
+#### Which creator checks are fast
+
+Jazz indexes the creator of each row in a table whose rules compare it with `session.user`:
+`{ $createdBy: session.user }` or `{ "$createdBy.account": session.user }`, in the table's `read`,
+`update` or `delete` rule, or in another table's `exists.<table>` condition that has no `.hop(…)`.
+A read under such a rule costs the rows it returns, not the rows the table holds. A live query
+whose `read` rule is that check, alone or inside `allOf`, wakes only for rows its own account
+creates.
+
+The index is built in the background, one table at a time, after a deploy adds such a rule or a
+store written before it existed is written again; never during a write or a deploy. Until then reads
+return the same rows but check every row.
+
+These checks are correct but still check every row of the table:
+
+- `{ "$createdBy.identity": session.identity }`, the exact login
+- conditions on `$updatedBy` or `$deletedBy`
+- a creator check inside `exists.<table>` followed by `.hop(…)`
+- a creator check under `not` (Jazz builds no index for it), and inside `anyOf` unless every
+  alternative can use an index
 
 For more dynamic sharing or ownership models, prefer explicit tables and relations rather than
 encoding extra meaning into authorship alone.
