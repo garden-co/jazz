@@ -222,7 +222,12 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     if (proof.appId !== this.config.appId || !(this.runtime instanceof NativeRuntimeAdapter)) {
       throw new Error("Device account request proof does not match the backend runtime");
     }
-    this.runtime.admitLocalFirstSession(session, proof.token, proof.audience ?? this.config.appId);
+    this.runtime.admitLocalFirstSession(
+      session,
+      proof.token,
+      proof.audience ?? this.config.appId,
+      proof.publishedKey,
+    );
   }
 
   override createClient({

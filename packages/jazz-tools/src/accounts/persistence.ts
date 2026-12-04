@@ -6,6 +6,8 @@ import {
   type JWTAuth,
   type RememberedBackendUser,
 } from "./enrollment.js";
+import { hasAuthorToken, isMarkedPublished } from "../runtime/local-first-sign-in.js";
+import { tokenMechanism } from "../local-first-auth/composite.js";
 import type { AccountHandle, AccountManager } from "./state.js";
 import { accountAppId, localFirstAccountId, localFirstFactory } from "./local-first.js";
 import { parseJwtPayload } from "../runtime/client-session.js";
@@ -256,6 +258,11 @@ export function reusableLocalFirstToken(
   const lifetime = exp - iat;
   if (lifetime <= 0 || lifetime > TOKEN_MAX_LIFETIME_SECONDS) return false;
   if (iat > nowSeconds + TOKEN_CLOCK_SKEW_SECONDS) return false;
+  // A composite token kept from another load lacks the Ed25519 twin its
+  // runtime opens with: mint a new pair.
+  if (!hasAuthorToken(token)) return false;
+  // An Ed25519 token kept from before its identity published: sign in with the new key.
+  if (tokenMechanism(token) === "ed25519" && isMarkedPublished(audience, sub)) return false;
   return exp - nowSeconds >= lifetime / 2;
 }
 
@@ -373,6 +380,8 @@ export async function prepareAccountManager(options: {
   registry: string;
   store: AccountStore;
   mintToken(secret: string, audience: string): string;
+  /** Publish a root's post-quantum key before it signs in (see `localFirstFactory`). */
+  publish?(secret: string): Promise<void>;
   generateSecret?(): string;
   fetch?: typeof fetch;
   bearer?: AppBearer;
@@ -704,6 +713,7 @@ export async function prepareAccountManager(options: {
     localFirst: localFirstFactory({
       appId: options.appId,
       mintToken,
+      ...(options.publish ? { publish: options.publish } : {}),
       founding: { of: foundingOf, create: foundNew },
       generateSecret: options.generateSecret,
       isSecretRetained: async (secret) => {

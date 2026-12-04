@@ -104,6 +104,9 @@ import {
 import { createAuthStateStore, type AuthState, type AuthStateStoreOptions } from "./auth-state.js";
 import { AuthRenewalBackoff } from "./auth-renewal-backoff.js";
 import { accountAppId } from "../accounts/local-first.js";
+import { accountRegistryUrl } from "../accounts/context.js";
+import { publishBeforeSignIn } from "./local-first-sign-in.js";
+import { AUTH_SECRET_PREFIX } from "./auth-secret-codec.js";
 import {
   LOCAL_FIRST_JWT_ISSUER,
   parseJwtPayload,
@@ -5851,6 +5854,16 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
     const secret = localFirstSecret;
 
     if (!config.jwtToken) {
+      // An updated client publishes its post-quantum key before it signs in,
+      // and from then on signs in with it.
+      if (config.serverUrl) {
+        await publishBeforeSignIn({
+          secret: `${AUTH_SECRET_PREFIX}${secret}`,
+          audience: clientScope(config),
+          registry: accountRegistryUrl(config.serverUrl, clientScope(config)),
+          appId: accountAppId(config.localFirstFounding ?? config.appId ?? clientScope(config)),
+        });
+      }
       const jwtToken = runtimeSource.mintLocalFirstToken(
         createRuntimeTokenOptions(secret, clientScope(config), 3600),
       );
