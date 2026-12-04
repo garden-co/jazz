@@ -692,6 +692,9 @@ function normalizeViewOptions<Options extends UpdateOptions | InternalDbQueryOpt
   };
 }
 export function limitQueryToOne<T>(query: QueryBuilder<T>): QueryBuilder<T> {
+  if (typeof (query as { limit?: unknown }).limit === "function") {
+    return (query as QueryBuilder<T> & { limit(n: number): QueryBuilder<T> }).limit(1);
+  }
   return {
     get _table() {
       return query._table;
@@ -2437,7 +2440,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       normalizeViewOptions(query._schema, builtQuery.table, lowerPublicDbQueryOptions(options)) ??
       {};
     const rows = await client.queryInternal(
-      translateQuery(builderJson, planningSchema, prepared.physical),
+      translateQuery(builderJson, planningSchema, prepared.physical, builtQuery),
       {
         ...queryOptions,
         openTransactionId,
@@ -2446,7 +2449,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     );
     return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
       client.queryInternal(
-        translateQuery(builderJson, planningSchema, physical),
+        translateQuery(builderJson, planningSchema, physical, builtQuery),
         { ...queryOptions, openTransactionId },
         this.context?.readSession,
       ),
@@ -4689,7 +4692,7 @@ export class Db {
     const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
     const prepared = prepareTransformRead(query, builtQuery, outputTable);
     const queryOptions = normalizeQueryOptions(query._schema, builtQuery.table, options);
-    const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
+    const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical, builtQuery);
     const usesRelationTraversal = queryUsesRelationTraversal(builtQuery);
     const context = this.getAccessContext();
     const effectiveTier = resolveEffectiveQueryExecutionOptions(this.config, queryOptions).tier;
@@ -4725,7 +4728,7 @@ export class Db {
         : await client.queryInternal(wasmQuery, queryOptions);
     return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
       client.queryInternal(
-        translateQuery(builderJson, planningSchema, physical),
+        translateQuery(builderJson, planningSchema, physical, builtQuery),
         queryOptions,
         context?.readSession,
       ),
@@ -4899,7 +4902,7 @@ export class Db {
     const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
     const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
     let prepared = prepareTransformRead(query, builtQuery, outputTable);
-    let wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
+    let wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical, builtQuery);
     let deliveryReady = initialReadiness === null;
     const bufferedDeltas: SubscriptionDelta<T>[] = [];
 
@@ -5020,7 +5023,7 @@ export class Db {
         // A dependency found only now may make a splice column read whole.
         if (queryOptions.splices)
           assertSplicesReadInPart(builtQuery, prepared.physical, queryOptions.splices);
-        wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
+        wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical, builtQuery);
         retireNativeSubscription(activeSubscription);
         const replacement = createSubscriptionGeneration();
         manager.clear();

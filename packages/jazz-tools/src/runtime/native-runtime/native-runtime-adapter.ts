@@ -3274,17 +3274,19 @@ export class NativeRuntimeAdapter implements Runtime {
     this.noteFirstLoadWait(optionsJson);
     assertTransactionReadOpen(optionsJson, this.pendingTxs, this.completedTxs);
     const session = readSession(sessionJson);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
-    const coreQueryJson = addNestedOuterColumns(queryJson);
+    const parsedQuery = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsedQuery);
+    addNestedOuterColumnsInPlace(parsedQuery);
     const pendingTx = pendingTxFromOptions(optionsJson, this.pendingTxs);
     // Browser runtimes still materialize row bodies from their in-memory
     // cache, but a remote/global read must keep its requested tier while doing
     // so. The settled membership from the worker is the authorization
     // boundary; lowering it to Local here would re-scan cached rows that a
     // fresh remote receipt had just removed.
-    const opts = readOptions(tier, queryIncludesDeleted(coreQueryJson), optionsJson);
+    const opts = readOptions(tier, queryIncludesDeletedFromParsed(parsedQuery), optionsJson);
     const readContext = this.nativeReadContext(session, pendingTx);
-    const query = nativeQueryInput(coreQueryJson, this.schema);
+    const decodedSubqueries = readQueryArraySubqueriesForParsed(parsedQuery, this.schema);
+    const query = encodeParsedQuery(parsedQuery, this.schema, queryJson, decodedSubqueries);
     await this.ensureClientSessionClaims(session);
     await this.waitForStrictRemoteQueryTransport(tier);
     await this.processPendingPeerActivityBeforeRead();
@@ -3299,7 +3301,7 @@ export class NativeRuntimeAdapter implements Runtime {
     const leftOut = (rows: UnreadableRow[]) => {
       unreadable = rows;
     };
-    if (queryHasArraySubqueries(coreQueryJson)) {
+    if (queryHasArraySubqueriesFromParsed(parsedQuery)) {
       const payload = await this.readRowsForContextAsync(
         query,
         opts,
@@ -3312,12 +3314,17 @@ export class NativeRuntimeAdapter implements Runtime {
         rowsFromRelationSnapshot(
           readRelationSnapshot(payload),
           this.schema,
-          subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns,
+          subscriptionOutputColumnsFromParsed(parsedQuery, this.schema, decodedSubqueries)
+            .rootColumns,
         ),
         unreadable,
       );
     }
-    const projectedColumns = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
+    const projectedColumns = subscriptionOutputColumnsFromParsed(
+      parsedQuery,
+      this.schema,
+      decodedSubqueries,
+    ).rootColumns;
     const rows = await this.readPlainRows(query, opts, session ?? undefined, pendingTx, leftOut);
     this.emitQueryCoverageTrace("covered");
     return withUnreadable(
@@ -3336,13 +3343,19 @@ export class NativeRuntimeAdapter implements Runtime {
     this.noteFirstLoadWait(optionsJson);
     const session = readSession(sessionJson);
     const readContext = this.nativeReadContext(session);
-    assertNoUnsupportedPermissionIntrospection(queryJson);
+    const parsedQuery = parseRuntimeQuery(queryJson);
+    assertNoUnsupportedPermissionIntrospectionFromParsed(parsedQuery);
     const handle = this.nextSubscriptionId++;
-    const opts = readOptions(tier, queryIncludesDeleted(queryJson), optionsJson);
+    const opts = readOptions(tier, queryIncludesDeletedFromParsed(parsedQuery), optionsJson);
+    const decodedSubqueries = readQueryArraySubqueriesForParsed(parsedQuery, this.schema);
     this.subscriptions.set(handle, {
       openingAbort: new AbortController(),
       reading: false,
-      outputColumns: subscriptionOutputColumns(queryJson, this.schema),
+      outputColumns: subscriptionOutputColumnsFromParsed(
+        parsedQuery,
+        this.schema,
+        decodedSubqueries,
+      ),
       tier: tier ?? "local-first",
       cancelled: false,
     });
@@ -3355,7 +3368,7 @@ export class NativeRuntimeAdapter implements Runtime {
           columns.rootColumns,
         )) ||
       undefined;
-    const query = nativeQueryInput(queryJson, this.schema);
+    const query = encodeParsedQuery(parsedQuery, this.schema, queryJson, decodedSubqueries);
     const install = (native: ReadableStream<unknown> | Subscription) => {
       const source = subscriptionSource(native);
       if (subscription.cancelled || this.closed || this.ownerRuntime.closed) {
@@ -4535,7 +4548,7 @@ export class NativeRuntimeAdapter implements Runtime {
    * failed. Relation-IR reads share this gate with other prepared reads.
    */
   private async waitForStrictRemoteQueryTransport(tier: string | null | undefined): Promise<void> {
-    if (tier !== "remote") return;
+    if (tier !== "remote" || this.hasUpstream()) return;
     const endpoint = this.serverEndpointUrl;
     const identityAuthJson = this.serverAuthJson ?? "{}";
     const identity = peerIdentityForWebSocketAuth(identityAuthJson, this.peerIdentity);
@@ -6180,43 +6193,64 @@ function closeSubscriptionSource(source: SubscriptionSource): void {
   source.close();
 }
 
+export interface ParsedRuntimeQuery {
+  table?: unknown;
+  include_deleted?: unknown;
+  conditions?: unknown;
+  relation_ir?: unknown;
+  select?: unknown;
+  select_columns?: unknown;
+  array_subqueries?: unknown;
+  limit?: unknown;
+  offset?: unknown;
+  order_by?: unknown;
+  orderBy?: unknown;
+}
+
+export function parseRuntimeQuery(queryJson: string): ParsedRuntimeQuery {
+  return JSON.parse(queryJson) as ParsedRuntimeQuery;
+}
+
+export function queryIncludesDeletedFromParsed(parsed: ParsedRuntimeQuery): boolean {
+  return parsed.include_deleted === true;
+}
+
 export function queryIncludesDeleted(queryJson: string): boolean {
   try {
-    return (JSON.parse(queryJson) as { include_deleted?: unknown }).include_deleted === true;
+    return queryIncludesDeletedFromParsed(parseRuntimeQuery(queryJson));
   } catch {
     return false;
   }
+}
+
+export function queryHasArraySubqueriesFromParsed(parsed: ParsedRuntimeQuery): boolean {
+  const value = parsed.array_subqueries;
+  return Array.isArray(value) && value.length > 0;
 }
 
 export function queryHasArraySubqueries(queryJson: string): boolean {
   try {
-    const value = (JSON.parse(queryJson) as { array_subqueries?: unknown }).array_subqueries;
-    return Array.isArray(value) && value.length > 0;
+    return queryHasArraySubqueriesFromParsed(parseRuntimeQuery(queryJson));
   } catch {
     return false;
   }
 }
 
-function nativeQueryInput(queryJson: string, schema: WasmSchema): NativeQueryInput {
-  return encodeQueryJson(queryJson, schema);
-}
-
-export function assertNoUnsupportedPermissionIntrospection(queryJson: string): void {
-  if (!queryContainsPermissionIntrospection(queryJson)) return;
+export function assertNoUnsupportedPermissionIntrospectionFromParsed(
+  parsed: ParsedRuntimeQuery,
+): void {
+  if (!queryContainsPermissionIntrospectionFromParsed(parsed)) return;
   throw new Error(
     "Native runtime does not support permission-introspection query columns or predicates " +
       "($canRead) until unified policy lowering exists.",
   );
 }
 
-function queryContainsPermissionIntrospection(queryJson: string): boolean {
-  const parsed = JSON.parse(queryJson) as {
-    conditions?: unknown;
-    relation_ir?: unknown;
-    select?: unknown;
-    select_columns?: unknown;
-    array_subqueries?: unknown;
-  };
+export function assertNoUnsupportedPermissionIntrospection(queryJson: string): void {
+  assertNoUnsupportedPermissionIntrospectionFromParsed(parseRuntimeQuery(queryJson));
+}
+
+function queryContainsPermissionIntrospectionFromParsed(parsed: ParsedRuntimeQuery): boolean {
   return (
     selectedColumnsContainPermissionIntrospection(parsed.select_columns ?? parsed.select) ||
     flatConditionsContainPermissionIntrospection(parsed.conditions) ||
@@ -6344,29 +6378,34 @@ function unqualifiedColumn(column: string): string {
   return stripColumnQualifier(column);
 }
 
-export function subscriptionOutputColumns(
-  queryJson: string,
+export function subscriptionOutputColumnsFromParsed(
+  parsed: ParsedRuntimeQuery,
   schema: WasmSchema,
+  decodedSubqueries?: readonly QueryArraySubquery[],
 ): SubscriptionOutputColumns {
-  const parsed = JSON.parse(queryJson) as {
-    table?: unknown;
-    select?: unknown;
-    select_columns?: unknown;
-    array_subqueries?: unknown;
-    relation_ir?: unknown;
-  };
   if (typeof parsed.table !== "string") {
     throw new Error("Native runtime only supports table queries in this slice");
   }
+  const arraySubqueries =
+    decodedSubqueries ??
+    readQueryArraySubqueries(parsed.array_subqueries, parsed.table, schema) ??
+    [];
   return {
     rootTable: parsed.table,
     rootColumns: outputColumnsForTable(
       parsed.table,
       schema,
       readSelectColumns(parsed.select_columns ?? parsed.select),
-      readQueryArraySubqueries(parsed.array_subqueries, parsed.table, schema) ?? [],
+      arraySubqueries,
     ),
   };
+}
+
+export function subscriptionOutputColumns(
+  queryJson: string,
+  schema: WasmSchema,
+): SubscriptionOutputColumns {
+  return subscriptionOutputColumnsFromParsed(parseRuntimeQuery(queryJson), schema);
 }
 
 /**
@@ -6515,14 +6554,19 @@ function outputColumnsForTable(
   return columns;
 }
 
+export function addNestedOuterColumnsInPlace(parsed: ParsedRuntimeQuery): boolean {
+  return addNestedOuterColumnsToSubqueries(parsed.array_subqueries);
+}
+
 export function addNestedOuterColumns(queryJson: string): string {
-  const parsed = JSON.parse(queryJson) as { array_subqueries?: unknown };
-  addNestedOuterColumnsToSubqueries(parsed.array_subqueries);
+  const parsed = parseRuntimeQuery(queryJson);
+  addNestedOuterColumnsInPlace(parsed);
   return JSON.stringify(parsed);
 }
 
-function addNestedOuterColumnsToSubqueries(subqueries: unknown): void {
-  if (!Array.isArray(subqueries)) return;
+function addNestedOuterColumnsToSubqueries(subqueries: unknown): boolean {
+  if (!Array.isArray(subqueries) || subqueries.length === 0) return false;
+  let mutated = false;
   for (const entry of subqueries) {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as {
@@ -6530,18 +6574,23 @@ function addNestedOuterColumnsToSubqueries(subqueries: unknown): void {
       nested_arrays?: unknown;
     };
     if (Array.isArray(record.select_columns) && Array.isArray(record.nested_arrays)) {
+      let selected: string[] | undefined;
       for (const nested of record.nested_arrays) {
         if (!nested || typeof nested !== "object") continue;
         const outerColumn = (nested as { outer_column?: unknown }).outer_column;
         if (typeof outerColumn !== "string") continue;
         const column = stripColumnQualifier(outerColumn);
-        if (!(readSelectColumns(record.select_columns) ?? []).includes(column)) {
+        selected ??= readSelectColumns(record.select_columns) ?? [];
+        if (!selected.includes(column)) {
           record.select_columns.push(column);
+          selected.push(column);
+          mutated = true;
         }
       }
     }
-    addNestedOuterColumnsToSubqueries(record.nested_arrays);
+    if (addNestedOuterColumnsToSubqueries(record.nested_arrays)) mutated = true;
   }
+  return mutated;
 }
 
 /** One turn of the host's task queue, without a timer (no clamp, no fake clock). */
@@ -6788,25 +6837,28 @@ function extractWriteRejectedReason(message: string): string | null {
   return match ? match[1]! : null;
 }
 
-export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Array {
-  const parsed = JSON.parse(queryJson) as {
-    array_subqueries?: unknown;
-    conditions?: unknown;
-    table?: unknown;
-    limit?: unknown;
-    relation_ir?: unknown;
-    offset?: unknown;
-    order_by?: unknown;
-    orderBy?: unknown;
-    select?: unknown;
-    select_columns?: unknown;
-  };
+function readQueryArraySubqueriesForParsed(
+  parsed: ParsedRuntimeQuery,
+  schema: WasmSchema,
+): QueryArraySubquery[] | undefined {
+  if (typeof parsed.table !== "string") return undefined;
+  return readQueryArraySubqueries(parsed.array_subqueries, parsed.table, schema);
+}
+
+function encodeParsedQuery(
+  parsed: ParsedRuntimeQuery,
+  schema: WasmSchema,
+  rawQueryJson: string,
+  decodedSubqueries?: QueryArraySubquery[],
+): Uint8Array {
   if (typeof parsed.table !== "string") {
     throw new Error("Native runtime only supports table queries in this slice");
   }
   const table = parsed.table;
+  const arraySubqueries =
+    decodedSubqueries ?? readQueryArraySubqueries(parsed.array_subqueries, table, schema);
   if (parsed.relation_ir != null) {
-    const lossless = parseRelationQueryJsonLossless(queryJson) as {
+    const lossless = parseRelationQueryJsonLossless(rawQueryJson) as {
       relation_ir?: unknown;
     };
     if (!lossless.relation_ir || typeof lossless.relation_ir !== "object") {
@@ -6819,7 +6871,7 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
       relation: lossless.relation_ir,
       select: readSelectColumns(parsed.select_columns ?? parsed.select),
       partial: readPartialSelects(parsed.select_columns),
-      arraySubqueries: readQueryArraySubqueries(parsed.array_subqueries, table, schema),
+      arraySubqueries,
     });
   }
   const predicates = readFlatConditions(parsed.conditions);
@@ -6833,9 +6885,13 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
       orderBy: readRootOrderBy(parsed.order_by ?? parsed.orderBy),
       select: readSelectColumns(parsed.select_columns ?? parsed.select),
       partial: readPartialSelects(parsed.select_columns),
-      arraySubqueries: readQueryArraySubqueries(parsed.array_subqueries, table, schema),
+      arraySubqueries,
     },
   );
+}
+
+export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Array {
+  return encodeParsedQuery(parseRuntimeQuery(queryJson), schema, queryJson);
 }
 
 function unsupportedQueryEncodingError(context?: string): Error {
