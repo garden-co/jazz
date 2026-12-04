@@ -630,6 +630,71 @@ mod tests {
         }
     }
 
+    /// A setting this build doesn't know (written by a newer one) refuses an
+    /// Ed25519-only sign-in as unavailable, never as "accept"; a composite
+    /// one, which no setting refuses, still gets in.
+    #[test]
+    fn an_unknown_stored_setting_refuses_rather_than_accepts() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let alice = [8u8; 32];
+            sign_in(&storage, &alice, false, ClassicalKeys::Accept).unwrap();
+            publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
+            jazz::db::block_on(async {
+                storage
+                    .prepare(
+                        "UPDATE _jazz_host_local_first_settings SET value = 'sometimes' \
+                         WHERE name = 'classical-keys'",
+                        true,
+                    )?
+                    .execute([])
+                    .await
+            })
+            .unwrap();
+
+            let token = mint_jazz_self_signed_token_at(
+                &alice,
+                DEVICE_ACCOUNT_ISSUER,
+                &app().to_string(),
+                3600,
+                NOW,
+            )
+            .unwrap();
+            let socket = jazz::db::block_on(admit_guest(
+                &storage,
+                &token,
+                peer(&alice),
+                None,
+                None,
+                app(),
+                NOW,
+                &|| false,
+            ));
+            assert!(
+                matches!(socket, Err(GuestRefusal::Registry(_))),
+                "{name}: socket: {socket:?}"
+            );
+            let identity =
+                serde_json::json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject(&alice) });
+            let forwarded = serve(
+                &storage,
+                AccountRoute::Resolve,
+                serde_json::json!({ "identity": identity }),
+            );
+            assert_eq!(forwarded.status, 503, "{name}: forwarded: {forwarded:?}");
+            let composite = serve(
+                &storage,
+                AccountRoute::Resolve,
+                serde_json::json!({
+                    "identity": identity,
+                    "proofMechanism": "jazz.sign.mldsa65-ed25519/1",
+                }),
+            );
+            assert_eq!(composite.status, 200, "{name}: composite: {composite:?}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
     fn serve(
         storage: &Storage<impl SqlConnection + Send>,
         route: AccountRoute,
