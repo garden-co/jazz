@@ -29,6 +29,10 @@ export class LocalFirstUpdateRequiredError extends Error {
   }
 }
 
+// Marks that an identity's composite key is published, in localStorage as
+// `jazz-local-first-published:<normalized audience>|<subject>` = "1". Only a
+// cache, safe to lose: without it the client publishes again (the same key
+// is a no-op that answers the same account) and marks it again.
 const MARK_PREFIX = "jazz-local-first-published:";
 const published = new Set<string>();
 

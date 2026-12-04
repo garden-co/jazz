@@ -1316,7 +1316,9 @@ impl Place<'_> {
 }
 
 /// The file in a device account's store that says its composite key was
-/// published: from then on it signs in with that key only.
+/// published: from then on it signs in with that key only. Empty, and only a
+/// cache, safe to lose: without it the client publishes again (the same key
+/// is a no-op that answers the same account) and writes it again.
 const PUBLISHED_KEY_MARK: &str = "local-first-key-published";
 
 /// Connects as an end user through the app's Jazz endpoint, as a browser
