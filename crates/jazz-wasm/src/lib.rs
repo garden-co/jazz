@@ -1440,6 +1440,7 @@ impl WasmDb {
                 app_id: &app_id,
                 founding: founding.as_deref(),
                 claimed_author: &claimed_author,
+                published_key: None,
             },
         )
     }
@@ -1511,6 +1512,7 @@ impl WasmDb {
             app_id: &app_id,
             founding: founding.as_deref(),
             claimed_author: &claimed_author,
+            published_key: None,
         };
         Self::open_browser_as(storage, schema, config, database, how, |db| db).await
     }

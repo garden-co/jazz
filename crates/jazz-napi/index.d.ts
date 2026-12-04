@@ -102,7 +102,7 @@ export declare class NapiDb {
   requestUpdatePermissionAdvice(table: string, rowId: Uint8Array, patch: Uint8Array, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): string | PendingNativePermissionAdvice
   requestDeletePermissionAdvice(table: string, rowId: Uint8Array, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): string | PendingNativePermissionAdvice
   /** Admit a verified device account for this backend runtime only. */
-  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): void
+  admitLocalFirstSession(token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null, publishedKey?: Uint8Array | undefined | null): void
   insert(table: string, cells: Uint8Array, options?: InsertOptions | undefined | null): Write
   insertInTransaction(openTransactionId: string, table: string, cells: Uint8Array, options?: InsertOptions | undefined | null): Uint8Array
   update(table: string, rowId: Uint8Array, patch: Uint8Array, options?: UpdateOptions | undefined | null): Write
@@ -166,7 +166,7 @@ export declare class NapiDb {
    * hand proof bytes to an old constructor, and an old client cannot enter
    * the proof-bearing path.
    */
-  static openMemoryWithSelfSignedProof(schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): NapiDb
+  static openMemoryWithSelfSignedProof(schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null, publishedKey?: Uint8Array | undefined | null): NapiDb
   /** Open the durable store in directory `data_path` (one SQLite file). */
   static openPersistent(dataPath: string, schema: Uint8Array, config: Uint8Array): NapiDb
   /**
@@ -174,7 +174,7 @@ export declare class NapiDb {
    * distinct ABI from the public raw-open entrypoint.
    */
   static openPersistentAsBackend(dataPath: string, schema: Uint8Array, config: Uint8Array): NapiDb
-  static openPersistentWithSelfSignedProof(dataPath: string, schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null): NapiDb
+  static openPersistentWithSelfSignedProof(dataPath: string, schema: Uint8Array, config: Uint8Array, token: string, appId: string, claimedAuthor: string, founding?: string | undefined | null, publishedKey?: Uint8Array | undefined | null): NapiDb
   /**
    * Open an encrypted app's in-memory database with its runtime
    * installed (see [`EncryptionRuntime`]).
@@ -666,6 +666,8 @@ export interface EncryptionProof {
    * endpoint).
    */
   founding?: string
+  /** The account's published composite key, for a composite token. */
+  publishedKey?: Uint8Array
 }
 
 /** The Inspector's `explain`: how many clauses the read policy has, and the rows found. */
