@@ -650,6 +650,43 @@ mod tests {
         .0
     }
 
+    /// The account commands an app's backend sends about local-first keys,
+    /// and the 426 refusal, answer byte for byte as
+    /// `fixtures/local-first-admin-commands-v1.json` pins them, on a native
+    /// core and a Durable Object's.
+    #[test]
+    fn admin_command_bodies_match_the_pinned_file() {
+        let pinned: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/local-first-admin-commands-v1.json"
+        ))
+        .unwrap();
+        fn check(
+            name: &str,
+            storage: Storage<impl SqlConnection + Send>,
+            cases: &[serde_json::Value],
+        ) {
+            for case in cases {
+                let command = case["command"].as_str().unwrap();
+                let route = AccountRoute::from_path(command).unwrap();
+                let reply = serve(&storage, route, case["request"].clone());
+                let (kind, text) = match reply.body {
+                    RouteBody::Json(text) => ("json", text),
+                    RouteBody::Text(text) => ("text", text),
+                    RouteBody::Empty => ("empty", String::new()),
+                };
+                let case_name = &case["name"];
+                assert_eq!(reply.status, case["status"], "{name}: {case_name}");
+                assert_eq!(kind, case["contentType"], "{name}: {case_name}");
+                if let Some(body) = case["body"].as_str() {
+                    assert_eq!(text, body, "{name}: {case_name}");
+                }
+            }
+        }
+        let cases = pinned["cases"].as_array().unwrap();
+        check("native", native(), cases);
+        check("durable object emulation", emulated(), cases);
+    }
+
     /// The app's backend sets the stage through `local-first-settings`; the
     /// core keeps it with its data, and `{}` reads it back. Only the admin
     /// secret may set it.
