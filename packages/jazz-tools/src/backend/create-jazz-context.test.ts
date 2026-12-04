@@ -786,4 +786,45 @@ describe("backend/create-jazz-context", () => {
       ).not.toThrow();
     }
   });
+
+  it("BC-U13: memoizes merged schema and skips repeat serialization across db/forSession calls", () => {
+    const rawSchema: WasmSchema = { todos: { columns: [] } };
+    const context = createJazzContext({
+      appId: "server-app",
+      app: { wasmSchema: rawSchema },
+      permissions: TODO_PERMISSIONS,
+      driver: { type: "persistent", dataPath: "/tmp/jazz.db" },
+    });
+
+    context.db();
+
+    const session: Session = {
+      issuer: "https://issuer.example",
+      user_id: "u1",
+      claims: {},
+      authMode: "external",
+    };
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      context.db();
+      context.asBackend();
+      context.forSession(session);
+      context.withAttributionForSession(session);
+      // Fresh wrapper around the same raw WasmSchema hits the raw-schema memo.
+      context.db({ wasmSchema: rawSchema });
+      const schemaSerializations = stringifySpy.mock.calls.filter(
+        ([value]) =>
+          value && typeof value === "object" && "__jazzRuntimeSchema" in (value as object),
+      );
+      expect(schemaSerializations).toHaveLength(0);
+    } finally {
+      stringifySpy.mockRestore();
+    }
+
+    // Switching to a genuinely different schema is still refused.
+    expect(() =>
+      context.db({ wasmSchema: { todos: { columns: [] }, notes: { columns: [] } } }),
+    ).toThrow("already initialized with a different schema");
+  });
 });

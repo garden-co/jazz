@@ -7,7 +7,7 @@ import { declaredEntries } from "../encryption/plain-schema.js";
 import { isWhitespaceOnlySecret, WHITESPACE_BACKEND_SECRET } from "../accounts/registry-client.js";
 import { backendNative } from "./backend-native.js";
 import type { WasmSchema } from "../drivers/types.js";
-import { serializeRuntimeSchema } from "../drivers/schema-wire.js";
+import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
 import type { CompiledPermissionsMap as CompiledPermissions } from "../schema-permissions.js";
 import { JazzClient, type MutationErrorEvent, type Runtime, type TxId } from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
@@ -135,6 +135,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     });
   }
 
+  private initializedSchema?: WasmSchema;
   private initializedSchemaJson?: string;
   private runtime?: FlushableRuntime;
   private client?: JazzClient;
@@ -233,11 +234,14 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
   }: RuntimeClientContext<DbConfig>): JazzClient {
     this.assertOpen();
     const hasSeparatePermissionsBundle = this.config.permissions !== undefined;
-    const schemaJson = serializeRuntimeSchema(schema, {
-      loadedPolicyBundle: hasSeparatePermissionsBundle,
-    });
 
     if (this.client) {
+      if (this.initializedSchema === schema) {
+        return this.client;
+      }
+      const schemaJson = getRuntimeSchemaCacheKey(schema, {
+        loadedPolicyBundle: hasSeparatePermissionsBundle,
+      });
       if (this.initializedSchemaJson !== schemaJson) {
         throw new Error(
           "JazzContext is already initialized with a different schema. Create a separate context for each schema/app.",
@@ -246,7 +250,10 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
       return this.client;
     }
 
-    this.initializedSchemaJson = schemaJson;
+    this.initializedSchema = schema;
+    this.initializedSchemaJson = getRuntimeSchemaCacheKey(schema, {
+      loadedPolicyBundle: hasSeparatePermissionsBundle,
+    });
     const env = this.config.env ?? DEFAULT_ENVIRONMENT;
     // SYSTEM provenance names this stable node. A persistent store keeps its
     // transaction counter, so it writes as that node too. A memory store
@@ -446,6 +453,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
       this.nodeClock?.closed(highWater);
       this.client = undefined;
       this.runtime = undefined;
+      this.initializedSchema = undefined;
       this.initializedSchemaJson = undefined;
       this.backendSyncEnabled = false;
       this.isDisconnected = false;
@@ -731,6 +739,18 @@ export class JazzContext {
   private readonly defaultSchemaInput?: BackendSchemaInput;
   private readonly nodeIdentityScope: string;
   private readonly coreSource: BackendRuntimeSource;
+  private defaultResolvedSchema?: {
+    readonly schema: WasmSchema;
+    readonly migrations: ClientMigrations | undefined;
+  };
+  private readonly resolvedSchemaByInput = new WeakMap<
+    BackendSchemaInput,
+    { readonly schema: WasmSchema; readonly migrations: ClientMigrations | undefined }
+  >();
+  private readonly resolvedSchemaByRaw = new WeakMap<
+    WasmSchema,
+    { readonly schema: WasmSchema; readonly migrations: ClientMigrations | undefined }
+  >();
 
   constructor(
     config: BackendContextConfig,
@@ -752,23 +772,44 @@ export class JazzContext {
     );
   }
 
-  /** The migrations the app behind `source` ships (see {@link ClientMigrations}). */
-  private shippedMigrations(source?: BackendSchemaInput): ClientMigrations | undefined {
-    const selected = source ?? this.defaultSchemaInput;
-    return selected ? shippedMigrations(resolveSchemaSource(selected)) : undefined;
+  private resolveSchemaAndMigrations(source?: BackendSchemaInput): {
+    readonly schema: WasmSchema;
+    readonly migrations: ClientMigrations | undefined;
+  } {
+    if (source === undefined) {
+      if (this.defaultResolvedSchema) return this.defaultResolvedSchema;
+      if (!this.defaultSchemaInput) {
+        throw new Error(
+          "No schema source provided. Pass `app` to createJazzContext or provide a schema source when calling db()/asBackend()/forSession().",
+        );
+      }
+      const resolved = this.computeResolvedSchemaAndMigrations(this.defaultSchemaInput);
+      this.defaultResolvedSchema = resolved;
+      return resolved;
+    }
+    const cachedByInput = this.resolvedSchemaByInput.get(source);
+    if (cachedByInput) return cachedByInput;
+    const resolved = this.computeResolvedSchemaAndMigrations(source);
+    this.resolvedSchemaByInput.set(source, resolved);
+    return resolved;
   }
 
-  private resolveSchema(source?: BackendSchemaInput): WasmSchema {
-    const selected = source ?? this.defaultSchemaInput;
-    if (!selected) {
-      throw new Error(
-        "No schema source provided. Pass `app` to createJazzContext or provide a schema source when calling db()/asBackend()/forSession().",
-      );
-    }
-    const schema = resolveSchemaSource(selected);
-    return this.config.permissions
-      ? mergePermissionsIntoWasmSchema(schema, this.config.permissions)
-      : schema;
+  private computeResolvedSchemaAndMigrations(selected: BackendSchemaInput): {
+    readonly schema: WasmSchema;
+    readonly migrations: ClientMigrations | undefined;
+  } {
+    const rawSchema = resolveSchemaSource(selected);
+    const cachedByRaw = this.resolvedSchemaByRaw.get(rawSchema);
+    if (cachedByRaw) return cachedByRaw;
+    const schema = this.config.permissions
+      ? mergePermissionsIntoWasmSchema(rawSchema, this.config.permissions)
+      : rawSchema;
+    const resolved = {
+      schema,
+      migrations: shippedMigrations(rawSchema),
+    };
+    this.resolvedSchemaByRaw.set(rawSchema, resolved);
+    return resolved;
   }
 
   private buildDbConfig(): DbConfig {
@@ -805,28 +846,15 @@ export class JazzContext {
     );
   }
 
-  /**
-   * Get the shared Jazz client, lazily creating it on first access.
-   */
-  private getClient(source?: BackendSchemaInput): JazzClient {
-    const schema = this.resolveSchema(source);
-    return this.coreSource.createClient({
-      config: this.buildDbConfig(),
-      schema,
-      migrations: this.shippedMigrations(source),
-      onAuthFailure: () => {},
-    });
-  }
-
   private getClientAndSchema(source?: BackendSchemaInput): {
     client: JazzClient;
     schema: WasmSchema;
   } {
-    const schema = this.resolveSchema(source);
+    const { schema, migrations } = this.resolveSchemaAndMigrations(source);
     const client = this.coreSource.createClient({
       config: this.buildDbConfig(),
       schema,
-      migrations: this.shippedMigrations(source),
+      migrations,
       onAuthFailure: () => {},
     });
     return { client, schema };
