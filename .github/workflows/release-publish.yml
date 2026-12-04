@@ -385,6 +385,13 @@ jobs:
             gh run download "${RUN}" -n "${name}" -D "art/${name}"
           done
 
+      - name: Verify the Rivet release binary
+        if: needs.resolve.outputs.mode == 'release-artifacts'
+        run: |
+          gh run download "${RUN}" -n release-rivet -D art/release-rivet
+          cd art/release-rivet
+          sha256sum --strict -c jazz-rivet-linux-x64.sha256
+
       - name: npm tarballs
         run: node dev/release-publish/npm-publish.mjs art/release-npm "${VERSION}" --check
 
@@ -641,6 +648,11 @@ jobs:
           done
           mkdir -p assets
           cp art/release-server/jazz-tools-linux-x64 art/release-server/jazz-tools-linux-arm64 art/release-server/SHA256SUMS assets/
+          # Legacy dry runs predate the Rivet release artifact.
+          if [ "${{ needs.resolve.outputs.mode }}" = release-artifacts ]; then
+            gh run download "${RUN}" -n release-rivet -D art/release-rivet
+            cp art/release-rivet/jazz-rivet-linux-x64{,.sha256} assets/
+          fi
           cp art/release-languages/* assets/
           cp art/release-swift/JazzFFI.xcframework.zip assets/
           ls -la assets
@@ -683,6 +695,44 @@ jobs:
       - run: echo "Ready to publish ${VERSION} from ${SHA} (${MODE})"
 
   # ---------------------------------------------------------------- publish
+  rivet-image:
+    name: Rivet Node base image
+    needs: [resolve, ready]
+    if: ${{ !cancelled() && needs.ready.result == 'success' && needs.resolve.outputs.mode == 'release-artifacts' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/jazz-rivet:${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
+          sparse-checkout: crates/jazz-rivet/image
+          persist-credentials: false
+      - name: Build from the verified release binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.resolve.outputs.run_id }}
+        run: |
+          gh run download "${RUN}" -n release-rivet -D "${RUNNER_TEMP}/rivet"
+          (cd "${RUNNER_TEMP}/rivet" && sha256sum --strict -c jazz-rivet-linux-x64.sha256)
+          cp "${RUNNER_TEMP}/rivet/jazz-rivet-linux-x64" crates/jazz-rivet/image/
+          docker build --platform linux/amd64 -t "$IMAGE" crates/jazz-rivet/image
+      - name: Exercise the core and backend together
+        run: bash crates/jazz-rivet/image/smoke.sh "$IMAGE"
+      - name: Push the tested image
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+
   npm:
     name: npm
     needs: [resolve, ready]
@@ -1047,9 +1097,11 @@ jobs:
   # --------------------------------------------------------------- finalize
   finalize:
     name: Publish the GitHub release
-    needs: [resolve, npm, crates, maven, go, swift, inspector-preflight, inspector-promote]
+    needs:
+      [resolve, npm, crates, maven, go, swift, inspector-preflight, inspector-promote, rivet-image]
     if: >-
       ${{ !cancelled() &&
+          (needs.rivet-image.result == 'success' || needs.resolve.outputs.mode == 'legacy') &&
           needs.npm.result == 'success' && needs.crates.result == 'success' &&
           needs.maven.result == 'success' && needs.go.result == 'success' &&
           needs.swift.result == 'success' && needs.inspector-preflight.result == 'success' &&
@@ -1084,7 +1136,7 @@ jobs:
       - name: Publish the draft as Latest
         run: |
           set -euo pipefail
-          required=(jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
+          required=(jazz-rivet-linux-x64 jazz-rivet-linux-x64.sha256 jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS SHA256SUMS-languages libjazz_ffi-source.txt
             jazz-ffi-bindings.tar.gz "jazz-kotlin-${VERSION}.jar" "jazz-kotlin-android-${VERSION}.aar" JazzFFI.xcframework.zip
             libjazz_ffi-linux-x86_64.tar.gz libjazz_ffi-linux-aarch64.tar.gz libjazz_ffi-darwin-aarch64.tar.gz
             libjazz_ffi-darwin-x86_64.tar.gz libjazz_ffi-windows-x86_64.tar.gz)
@@ -1132,6 +1184,7 @@ jobs:
         go-prepare,
         draft,
         ready,
+        rivet-image,
         npm,
         crates,
         maven,
