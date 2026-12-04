@@ -14,6 +14,20 @@ type NativeQueryCodecFixture = {
 };
 
 describe("native query codec", () => {
+  it("encodes the cursor request accepted by the Rust planner", () => {
+    const fixture = JSON.parse(
+      readFileSync(
+        new URL("../../../../../crates/jazz/fixtures/client_cursor_query_v1.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    const bytes = queryWithPredicates("tasks", [], {
+      orderBy: [{ column: "rank", direction: "Asc" }],
+      after: fixture.after,
+    });
+    expect(bytesToHex(bytes)).toBe(fixture.query_hex);
+  });
+
   it("pins forward, reverse, nested, projected, required and partial query layouts", () => {
     const fixture = nativeQueryCodecFixture();
     for (const [name, table, arraySubqueries, select, orderBy, relation, partial] of queryCases()) {

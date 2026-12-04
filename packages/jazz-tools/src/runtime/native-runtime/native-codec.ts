@@ -239,6 +239,7 @@ export type QueryPartialSelect =
   | { column: string; kind: "json_pointer"; at: string };
 
 export type QueryOptions = {
+  after?: Record<string, unknown>;
   limit?: number;
   offset?: number;
   orderBy?: QueryOrder[];
@@ -268,6 +269,12 @@ export function queryWithPredicates(
   if (limit != null) validateQueryBound("query limit", limit);
   validateQueryBound("query offset", offset);
   const writer = new PostcardWriter();
+  if (queryOptions.after) {
+    // Client cursor query v1. A one-byte invalid UTF-8 table name makes
+    // older engines reject this request before they can execute the query.
+    writer.bytes(Uint8Array.of(1, 0xff, 1), false);
+    writer.string(JSON.stringify(queryOptions.after));
+  }
   writer.string(table);
   writer.vec((filter, index) => {
     const predicate = predicates[index]!;

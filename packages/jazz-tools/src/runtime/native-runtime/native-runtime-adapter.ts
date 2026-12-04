@@ -6802,6 +6802,7 @@ function extractWriteRejectedReason(message: string): string | null {
 export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Array {
   const parsed = JSON.parse(queryJson) as {
     array_subqueries?: unknown;
+    after?: unknown;
     conditions?: unknown;
     table?: unknown;
     limit?: unknown;
@@ -6817,6 +6818,7 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
   }
   const table = parsed.table;
   if (parsed.relation_ir != null) {
+    if (parsed.after !== undefined) throw unsupportedQueryEncodingError("after with relation_ir");
     const lossless = parseRelationQueryJsonLossless(queryJson) as {
       relation_ir?: unknown;
     };
@@ -6835,10 +6837,13 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
   }
   const predicates = readFlatConditions(parsed.conditions);
   if (!predicates) throw unsupportedQueryEncodingError();
+  if (parsed.after !== undefined && !isRecord(parsed.after))
+    throw unsupportedQueryEncodingError("after");
   return queryWithPredicates(
     table,
     predicates.map((filter) => coerceQueryPredicate(table, filter, schema)),
     {
+      after: parsed.after,
       limit: readLimitIfPresent(parsed.limit),
       offset: readOffset(parsed.offset),
       orderBy: readRootOrderBy(parsed.order_by ?? parsed.orderBy),

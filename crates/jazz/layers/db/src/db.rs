@@ -34,6 +34,8 @@ pub use crate::options::{
 use crate::compile::{Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, View};
 use crate::tools::{CmpOp, PolicyExpr};
 
+#[path = "cursor.rs"]
+mod cursor;
 #[path = "fanout.rs"]
 mod fanout;
 #[cfg(any(test, feature = "testing"))]

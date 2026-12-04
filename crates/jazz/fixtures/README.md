@@ -13,6 +13,10 @@ code that defines its format.
   a rule table: the thin client cannot call Rust, so it is held to this.
 - `native_query_codec.json`, `native_row_codec.json`: the TypeScript native
   query and row codecs.
+- `client_cursor_query_v1.json` pins `jazz.client-cursor-query.v1` for bindings
+  and thin clients. The `01 ff 01` prefix and length-prefixed cursor JSON precede
+  the ordinary query bytes. Older engines reject the prefix. Replica sync uses
+  ordinary query predicates.
 - `relation_query_postcard.json`: relation IR postcard bytes
   (`jazz-model` `relation_codec.rs`, `ir.test.ts`).
 - `relation_shape_id_preimage.json`: canonical shape-identity preimages
