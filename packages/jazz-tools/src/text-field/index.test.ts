@@ -90,6 +90,21 @@ describe("textFieldSync", () => {
     expect(field.value).toBe("abc");
   });
 
+  it("keeps fast typing when every echo lags it, as on a thin client", () => {
+    const { field, sync, writes, type } = setup("");
+    // A thin client's subscription shows a write once the server applied
+    // it, so each value arrives after all of these keystrokes; some are
+    // skipped on the way.
+    for (const key of "Bridge: stay") type(key);
+    for (const value of writes.map(([text]) => text).filter((_, i) => i % 3 === 0)) {
+      sync.apply(value);
+      expect(field.value).toBe("Bridge: stay");
+    }
+    sync.apply("Bridge: stay");
+    type("!");
+    expect(writes.at(-1)).toEqual(["Bridge: stay!", "Bridge: stay"]);
+  });
+
   it("keeps the cursor out of the middle of an emoji", () => {
     const { field, sync } = setup("a\u{1F600}");
     field.setSelectionRange(3, 3);
