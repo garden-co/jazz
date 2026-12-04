@@ -75,6 +75,7 @@ import {
   getOwnerPreparation,
   ownerPreparation,
   runAfterPreparation,
+  runInTransactionOrder,
   WritePreparation,
 } from "./write-preparation.js";
 import { nativeCoreErrorCode, unreadableTargetError } from "./native-runtime/native-error-code.js";
@@ -468,6 +469,13 @@ export type SubscriptionHandle = (() => void) & {
 };
 
 const dbSubscriptionSources = new WeakMap<Db, DbSubscriptionSource>();
+
+/**
+ * How long writes held behind a thin Db's hand-off wait for this Db to shut
+ * down too, once the thin runtime closed under them (see
+ * {@link Db.writeAfterHandOff}).
+ */
+const HAND_OFF_CLOSE_GRACE_MS = 1_000;
 
 /**
  * What a Db hands to its successor after the local-first upgrade: everything
@@ -1973,12 +1981,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
+      const commitNow = () => ownerClient.commitTransaction(openTransactionId).txId;
+      const afterOperations = () =>
+        Promise.all([preparation.drain(), ...this.pendingReads]).then(commitNow);
       txId =
         preparation.pending || preparation.failed || this.pendingReads.size > 0
-          ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
-              () => ownerClient.commitTransaction(openTransactionId).txId,
-            )
-          : ownerClient.commitTransaction(openTransactionId).txId;
+          ? getOwnerPreparation(ownerClient)?.pending
+            ? // Its place among the runtime's writes is taken now, as its
+              // operations' are (`runInTransactionOrder`): a write made after
+              // `commit()` runs after the commit.
+              Promise.resolve(ownerPreparation(ownerClient).run(afterOperations))
+            : afterOperations()
+          : commitNow();
     }
     this.committing = true;
     const finishCommit = () => {
@@ -2127,8 +2141,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       );
     };
     return Promise.resolve(
-      preparation.run(() =>
-        runAfterPreparation(client, () => (preparation.cancelled ? undefined : stage())),
+      runInTransactionOrder(preparation, client, () =>
+        preparation.cancelled ? undefined : stage(),
       ),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
@@ -2162,11 +2176,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      runInTransactionOrder(preparation, client, () => {
+        if (!preparation.cancelled) stage();
+      });
     // Not staged yet (waiting for preparation, or for its space's key): the
     // later staging reads `id`, so it commits the row returned here.
     if (!row && !id) id = reserveRowId();
@@ -2213,11 +2225,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      runInTransactionOrder(preparation, client, () => {
+        if (!preparation.cancelled) stage();
+      });
     return value!;
   }
 
@@ -2358,20 +2368,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       stage({});
       return;
     }
-    preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
-        if (preparation.cancelled) return;
-        let record: Record<string, unknown>;
-        try {
-          record = transformInputColumns(table, data);
-        } catch (error) {
-          preparation.failure = error;
-          throw error;
-        }
-        if (preparation.failed) throw preparation.failure;
-        stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
-    );
+    runInTransactionOrder(preparation, ownerClient, () => {
+      if (preparation.cancelled) return;
+      let record: Record<string, unknown>;
+      try {
+        record = transformInputColumns(table, data);
+      } catch (error) {
+        preparation.failure = error;
+        throw error;
+      }
+      if (preparation.failed) throw preparation.failure;
+      stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
+    });
   }
 
   /**
@@ -2399,11 +2407,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      runInTransactionOrder(preparation, client, () => {
+        if (!preparation.cancelled) stage();
+      });
   }
 
   /**
@@ -3445,6 +3451,47 @@ export class Db {
     const opened = new Promise<void>((resolve) => (open = resolve));
     this.chainHeldWrites((this.heldWrites ?? Promise.resolve()).then(() => opened));
     return open;
+  }
+
+  /**
+   * @internal The thin Db this one took over from is still handing its last
+   * writes to it (`handedOff`, see `ThinRuntime.writesHandedOff`): every
+   * write made on this Db from now on runs after that, so one relative to
+   * the current value (an `applyDiffs` splice, a keystroke) applies to the
+   * value those writes made. They wait in the write queue of this Db's
+   * runtime, which every write path enters (a write, a callback or explicit
+   * transaction, a stream); a one-shot read waits there too, so it shows
+   * the handed-off rows. Closed meanwhile, they fail as an operation on a
+   * closed Db does, rather than run on what the store held.
+   */
+  writeAfterHandOff(schema: WasmSchema, handedOff: Promise<unknown>): void {
+    const preparation = ownerPreparation(this.getClient(schema));
+    void preparation.run(async () => {
+      const outcome = await handedOff.catch(() => undefined);
+      // The thin runtime closed under its writes: the app is shutting its
+      // client down, and this Db's shutdown follows (a session stops both
+      // at once). Its writes wait for that rather than run on what the
+      // store held, for a moment: a Db that stays open runs them then.
+      if (outcome === "closed" && this.phase === "open" && !this.gracefulDrain)
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(done, HAND_OFF_CLOSE_GRACE_MS);
+          const stop = this.onShutdown(done);
+          function done() {
+            clearTimeout(timer);
+            stop();
+            resolve();
+          }
+        });
+      this.failWritesIfClosed(preparation);
+    });
+  }
+
+  private failWritesIfClosed(preparation: WritePreparation): void {
+    try {
+      this.assertOpen();
+    } catch (error) {
+      preparation.failure = error;
+    }
   }
 
   /** Run `operation` after the writes held so far, and hold later ones behind it. */
@@ -5215,6 +5262,13 @@ export class Db {
     // Writes this Db still holds back (waiting for the local-first client,
     // or queued behind one that is) run on `next` first, then those made on
     // `next` from now on.
+    // This Db's last writes may not be in `next`'s store yet (still on their
+    // way to the server, or being read in): the writes made on `next`, by
+    // any path, wait for them, so one relative to the current value (an
+    // `applyDiffs` splice, a keystroke) applies to the value they made. Run
+    // on the older value it fails, or lands in the wrong place.
+    const handedOff = own?.writesHandedOff?.();
+    if (handedOff && this.clientSchema) next.writeAfterHandOff(this.clientSchema, handedOff);
     const ownClient = this.getCurrentClient();
     const heldBack = ownClient ? getOwnerPreparation(ownClient)?.pending : undefined;
     if (heldBack && this.clientSchema)

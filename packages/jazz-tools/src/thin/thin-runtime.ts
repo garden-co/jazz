@@ -284,6 +284,13 @@ type Write = {
   madeAt: number;
 };
 
+/**
+ * How {@link ThinRuntime.writesHandedOff} ended: every write handed off, or
+ * given up because the link isn't connected, the time ran out, or the
+ * runtime closed under them (the app shut its client down).
+ */
+export type HandOffOutcome = "handed-off" | "not-connected" | "timed-out" | "closed";
+
 /** A row a thin write touched. */
 export type WrittenRow = { table: string; id: string };
 
@@ -295,6 +302,14 @@ const OUTAGE_REPORT_MS = 7_500;
 
 /** Committed writes kept for later waits on them. */
 const RETAINED_WRITES = 1024;
+
+/**
+ * How long the local-first successor's writes wait for this runtime's last
+ * writes to be answered and handed off ({@link ThinRuntime.writesHandedOff}):
+ * a hand-off read gives up after 5 s, and the write's own answer may take a
+ * moment before it.
+ */
+const HAND_OFF_WAIT_MS = 10_000;
 
 export class ThinRuntime implements Runtime {
   readonly schema: WasmSchema;
@@ -1611,6 +1626,67 @@ export class ThinRuntime implements Runtime {
     if (this.stopped) return;
     this.stopped = true;
     this.notifySyncStatus();
+  }
+
+  /**
+   * @internal Its Db handed over to a successor: resolves once everything
+   * it was given to write before is answered, a committed write's rows read
+   * into the successor by {@link handOffWrittenRows}'s reader, so the
+   * successor's store holds them. That is every standalone write, every
+   * transaction commit (its staged requests still being answered), and
+   * every streaming write still sending its value, which become writes once
+   * sent. The successor's writes, by any path, wait for this (see
+   * `Db.writeAfterHandOff`): an edit relative to the current value (an
+   * `applyDiffs` splice) must apply to the value these writes made, not to
+   * the older one the successor read before. A transaction still open here
+   * is not waited for: its commit may never come.
+   *
+   * It doesn't wait while the link isn't connected (the writes then wait for
+   * the server, which the successor must not, nor hide its own writes
+   * meanwhile), stops waiting when it stops being so or this runtime
+   * closes (`"closed"`: the app shut its client down, see
+   * `Db.writeAfterHandOff`), and gives up after `timeoutMs`. Giving up with
+   * writes still unanswered is reported in the console: the successor's
+   * writes then run on what it holds, and one relative to a value those
+   * writes changed may fail or land elsewhere.
+   */
+  async writesHandedOff(timeoutMs = HAND_OFF_WAIT_MS): Promise<HandOffOutcome> {
+    const streams = [...this.streamsInFlight];
+    const commits = [...this.committing];
+    const unanswered = () => [...this.writes.values()].filter((write) => !write.answered);
+    if (streams.length === 0 && commits.length === 0 && unanswered().length === 0)
+      return "handed-off";
+    const stop = new AbortController();
+    const handedOff = (async (): Promise<HandOffOutcome> => {
+      // A stream or commit becomes a write once sent: wait for it first,
+      // then for every write made so far, its own included.
+      await Promise.all([...streams, ...commits]);
+      await Promise.all(unanswered().map((write) => write.done.catch(() => undefined)));
+      return "handed-off";
+    })();
+    const given = new Promise<HandOffOutcome>((resolve) => {
+      const timer = setTimeout(() => resolve("timed-out"), timeoutMs);
+      stop.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+      // Answers come only over a connected link: a lost or failing one
+      // (reconnecting, an outage, stopped) won't answer soon.
+      const check = () => {
+        if (this.closed) resolve("closed");
+        else if (this.upstreamLinkStatus().state !== "connected") resolve("not-connected");
+      };
+      check();
+      this.onSyncStatusChange(check, stop.signal);
+    });
+    const outcome = await Promise.race([handedOff, given]).finally(() => stop.abort());
+    if (outcome === "not-connected" || outcome === "timed-out") {
+      const left = this.streamsInFlight.size + this.committing.size + unanswered().length;
+      if (left > 0)
+        console.warn(
+          outcome === "timed-out"
+            ? `jazz: after the upgrade to the local-first client, its writes waited ${timeoutMs / 1000} s for the thin client's last ${left} write(s) to reach the server, and now run without them. A write relative to a value those change (an applyDiffs splice) may fail with "value range is out of bounds" or apply to the older value. The server is slow to answer: check the connection to it.`
+            : `jazz: after the upgrade to the local-first client, the thin client's last ${left} write(s) haven't reached the server (its link isn't connected), so the local-first client's writes run without them. A write relative to a value those change (an applyDiffs splice) may fail with "value range is out of bounds" or apply to the older value.`,
+        );
+    }
+    return outcome;
   }
 
   /** @internal Stop handing rows to `read` (its upgrade failed), unless another reader took over. */
