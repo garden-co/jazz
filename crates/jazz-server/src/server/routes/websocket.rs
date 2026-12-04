@@ -6582,14 +6582,14 @@ mod tests {
         br#"{"tier":"remote"}"#.to_vec()
     }
 
-    async fn thin_titles(ws: &mut TestWs, id: u64, transaction: Option<&str>) -> Vec<String> {
+    async fn thin_titles(ws: &mut TestWs, id: u64) -> Vec<String> {
         send_thin(
             ws,
             id,
             jazz::thin::ThinOp::Query {
                 query: docs_query(),
                 options: remote_read(),
-                transaction: transaction.map(str::to_owned),
+                transaction: None,
             },
         )
         .await;
@@ -6841,7 +6841,7 @@ mod tests {
         let mut ws = open_thin_ws(addr, &state, alice).await;
         bind_thin_schema(&mut ws, &schema).await;
         assert!(
-            thin_titles(&mut ws, 1, None).await.is_empty(),
+            thin_titles(&mut ws, 1).await.is_empty(),
             "no insert sent ahead of a refusal was written"
         );
     }
@@ -6947,7 +6947,7 @@ mod tests {
             jazz::thin::ThinBody::Written { .. }
         ));
         assert!(
-            thin_titles(&mut alice_ws, 2, None).await.is_empty(),
+            thin_titles(&mut alice_ws, 2).await.is_empty(),
             "the closed bundle reads nothing, not even alice's own doc"
         );
 
@@ -6960,7 +6960,7 @@ mod tests {
         .await;
         bind_thin_schema(&mut bob_ws, &schema).await;
         assert_eq!(
-            thin_titles(&mut bob_ws, 1, None).await,
+            thin_titles(&mut bob_ws, 1).await,
             vec!["alice's".to_owned()],
             "the open bundle reads alice's doc"
         );
@@ -7116,7 +7116,7 @@ mod tests {
         )
         .await;
         bind_thin_schema(&mut again, &schema).await;
-        assert!(thin_titles(&mut again, 1, None).await.is_empty());
+        assert!(thin_titles(&mut again, 1).await.is_empty());
 
         // Rolling back to a bundle this store already has ends no one, on
         // either bundle: sessions on the newer one end only when the
@@ -7141,8 +7141,8 @@ mod tests {
             "a rollback ends no session on either bundle, nor the system link"
         );
         // Both thin sessions still answer.
-        assert!(thin_titles(&mut again, 2, None).await.is_empty());
-        assert!(thin_titles(&mut on_second, 1, None).await.is_empty());
+        assert!(thin_titles(&mut again, 2).await.is_empty());
+        assert!(thin_titles(&mut on_second, 1).await.is_empty());
         drop(system_ws);
     }
 
@@ -7218,7 +7218,7 @@ mod tests {
         )
         .await;
         bind_thin_schema(&mut on_second, &schema).await;
-        assert!(thin_titles(&mut on_second, 1, None).await.is_empty());
+        assert!(thin_titles(&mut on_second, 1).await.is_empty());
     }
 
     /// The error a connection opening with `prelude` and negotiating
@@ -7870,7 +7870,7 @@ mod tests {
         .await;
         bind_thin_schema(&mut backend, &schema).await;
         assert_eq!(
-            thin_titles(&mut backend, 1, None).await,
+            thin_titles(&mut backend, 1).await,
             vec!["alice private".to_owned()]
         );
     }
@@ -7922,7 +7922,7 @@ mod tests {
                 .iter()
                 .any(|r| r.id == 1 && matches!(r.body, ThinBody::Written { .. }))
         );
-        assert_eq!(thin_titles(&mut ws, 3, None).await, vec![long.clone()]);
+        assert_eq!(thin_titles(&mut ws, 3).await, vec![long.clone()]);
 
         // A result past the most one answer takes is refused for that
         // query alone; the session goes on.
@@ -8035,27 +8035,23 @@ mod tests {
         let ThinBody::Written { row, .. } = thin_answer(&mut ws, 1).await else {
             panic!("the insert must commit");
         };
-        const TX: &str = "0190f3e4000070008000000000000009";
-        let edit = |id: u64, mutations: serde_json::Value| ThinOp::UpdateLargeValues {
+        let edit = |mutations: serde_json::Value| ThinOp::UpdateLargeValues {
             table: "notes".to_owned(),
             row,
             patch: cells(&[]),
             mutations: serde_json::to_vec(&mutations).unwrap(),
             updated_at_ms: None,
-            transaction: (id == 5).then(|| TX.to_owned()),
+            transaction: None,
         };
         send_thin(
             &mut ws,
             2,
-            edit(
-                2,
-                serde_json::json!([{
-                    "kind": "text_edit",
-                    "column": "body",
-                    "text": "Hello world",
-                    "edited_from": "Hello",
-                }]),
-            ),
+            edit(serde_json::json!([{
+                "kind": "text_edit",
+                "column": "body",
+                "text": "Hello world",
+                "edited_from": "Hello",
+            }])),
         )
         .await;
         match thin_answer(&mut ws, 2).await {
@@ -8065,61 +8061,33 @@ mod tests {
         send_thin(
             &mut ws,
             3,
-            edit(
-                3,
-                serde_json::json!([{
-                    "kind": "splice",
-                    "column": "body",
-                    "within": { "kind": "text_utf16", "from": 11, "to": 11 },
-                    "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
-                }]),
-            ),
+            edit(serde_json::json!([{
+                "kind": "splice",
+                "column": "body",
+                "within": { "kind": "text_utf16", "from": 11, "to": 11 },
+                "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+            }])),
         )
         .await;
         match thin_answer(&mut ws, 3).await {
             ThinBody::Written { .. } => {}
             other => panic!("the splice must commit, got {other:?}"),
         }
-        // Inside a transaction, too.
-        send_thin(
-            &mut ws,
-            4,
-            ThinOp::Begin {
-                transaction: TX.to_owned(),
-                kind: "mergeable".to_owned(),
-            },
-        )
-        .await;
-        assert_eq!(thin_answer(&mut ws, 4).await, ThinBody::Ok);
+        // Another full-text edit, on top of the splice.
         send_thin(
             &mut ws,
             5,
-            edit(
-                5,
-                serde_json::json!([{
-                    "kind": "text_edit",
-                    "column": "body",
-                    "text": "Hey world!",
-                    "edited_from": "Hello world!",
-                }]),
-            ),
+            edit(serde_json::json!([{
+                "kind": "text_edit",
+                "column": "body",
+                "text": "Hey world!",
+                "edited_from": "Hello world!",
+            }])),
         )
         .await;
         match thin_answer(&mut ws, 5).await {
-            ThinBody::Staged { .. } => {}
-            other => panic!("the transaction's text edit must stage, got {other:?}"),
-        }
-        send_thin(
-            &mut ws,
-            6,
-            ThinOp::Commit {
-                transaction: TX.to_owned(),
-            },
-        )
-        .await;
-        match thin_answer(&mut ws, 6).await {
             ThinBody::Written { .. } => {}
-            other => panic!("the transaction must commit, got {other:?}"),
+            other => panic!("the text edit must commit, got {other:?}"),
         }
         send_thin(
             &mut ws,
@@ -8145,8 +8113,8 @@ mod tests {
 
     /// A thin client edits, through a branch view, a document its draft
     /// inherits from main: `updateLargeValuesWithOptions` (SPEC 8.14) applies
-    /// the edit to main's value and copies the row into the draft, standalone
-    /// and inside a transaction, and main keeps its value.
+    /// the edit to main's value and copies the row into the draft, and main
+    /// keeps its value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn thin_partial_value_updates_apply_through_a_branch_view() {
         use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec, ReadViewSpec};
@@ -8216,18 +8184,15 @@ mod tests {
         let ThinBody::Written { row, .. } = thin_answer(&mut ws, 1).await else {
             panic!("the insert must commit");
         };
-        const TX: &str = "0190f3e4000070008000000000000011";
         let view =
             serde_json::json!({ "head": draft, "base": BranchViewBase::Current(main.clone()) });
-        let edit = |transaction: Option<&str>, mutations: serde_json::Value| {
-            ThinOp::UpdateLargeValuesWithOptions {
-                table: "notes".to_owned(),
-                row,
-                patch: body_patch(),
-                mutations: json(mutations),
-                options: json(view.clone()),
-                transaction: transaction.map(str::to_owned),
-            }
+        let edit = |mutations: serde_json::Value| ThinOp::UpdateLargeValuesWithOptions {
+            table: "notes".to_owned(),
+            row,
+            patch: body_patch(),
+            mutations: json(mutations),
+            options: json(view.clone()),
+            transaction: None,
         };
         fn body_patch() -> Vec<u8> {
             let descriptor = jazz::records::RecordDescriptor::new(Vec::<(
@@ -8243,60 +8208,33 @@ mod tests {
         send_thin(
             &mut ws,
             2,
-            edit(
-                None,
-                serde_json::json!([{
-                    "kind": "text_edit",
-                    "column": "body",
-                    "text": "Hello world",
-                    "edited_from": "Hello",
-                }]),
-            ),
+            edit(serde_json::json!([{
+                "kind": "text_edit",
+                "column": "body",
+                "text": "Hello world",
+                "edited_from": "Hello",
+            }])),
         )
         .await;
         match thin_answer(&mut ws, 2).await {
             ThinBody::Written { .. } => {}
             other => panic!("the view's text edit must commit, got {other:?}"),
         }
-        send_thin(
-            &mut ws,
-            3,
-            ThinOp::Begin {
-                transaction: TX.to_owned(),
-                kind: "mergeable".to_owned(),
-            },
-        )
-        .await;
-        assert_eq!(thin_answer(&mut ws, 3).await, ThinBody::Ok);
+        // A second edit through the view builds on the draft's copy.
         send_thin(
             &mut ws,
             4,
-            edit(
-                Some(TX),
-                serde_json::json!([{
-                    "kind": "splice",
-                    "column": "body",
-                    "within": { "kind": "text_utf16", "from": 11, "to": 11 },
-                    "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
-                }]),
-            ),
+            edit(serde_json::json!([{
+                "kind": "splice",
+                "column": "body",
+                "within": { "kind": "text_utf16", "from": 11, "to": 11 },
+                "splices": [{ "at": 0, "delete": 0, "insert": [33] }],
+            }])),
         )
         .await;
         match thin_answer(&mut ws, 4).await {
-            ThinBody::Staged { .. } => {}
-            other => panic!("the transaction's splice must stage, got {other:?}"),
-        }
-        send_thin(
-            &mut ws,
-            5,
-            ThinOp::Commit {
-                transaction: TX.to_owned(),
-            },
-        )
-        .await;
-        match thin_answer(&mut ws, 5).await {
             ThinBody::Written { .. } => {}
-            other => panic!("the transaction must commit, got {other:?}"),
+            other => panic!("the view's splice must commit, got {other:?}"),
         }
         let read = |head: &BranchSelector, base: Option<BranchViewBase>| {
             json(serde_json::json!({
@@ -8665,106 +8603,139 @@ mod tests {
         ));
     }
 
+    /// The core holds no transaction open between calls (SPEC 8.14): the
+    /// app's backend serves a thin session's transactions, so the core
+    /// refuses every request that begins, commits or rolls back a
+    /// transaction, or names one, with a code of its own. It writes nothing
+    /// for them, and the session goes on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn thin_transactions_commit_or_roll_back_as_one() {
-        use jazz::thin::{ThinBody, ThinOp};
+    async fn the_core_refuses_thin_transactions() {
+        use jazz::thin::{TRANSACTIONS_NOT_ON_CORE, ThinBody, ThinOp};
         let (state, schema) = private_docs_state().await;
         let addr = start_ws_test_server(state.clone()).await;
         let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
         let mut ws = open_thin_ws(addr, &state, alice).await;
         bind_thin_schema(&mut ws, &schema).await;
-
-        for (kind, tx, title) in [
-            ("serializable", "0190f3e4000070008000000000000001", "kept"),
-            ("mergeable", "0190f3e4000070008000000000000002", "dropped"),
-        ] {
-            send_thin(
-                &mut ws,
-                1,
-                ThinOp::Begin {
-                    transaction: tx.to_owned(),
-                    kind: kind.to_owned(),
-                },
-            )
-            .await;
-            assert_eq!(thin_answer(&mut ws, 1).await, ThinBody::Ok);
-            send_thin(
-                &mut ws,
-                2,
-                ThinOp::Insert {
-                    table: "docs".to_owned(),
-                    cells: doc_cells(title, alice),
-                    options: Vec::new(),
-                    transaction: Some(tx.to_owned()),
-                },
-            )
-            .await;
-            assert!(matches!(
-                thin_answer(&mut ws, 2).await,
-                ThinBody::Staged { .. }
-            ));
-            // The transaction reads its own write; nobody else sees it yet.
-            assert!(
-                thin_titles(&mut ws, 3, Some(tx))
-                    .await
-                    .contains(&title.to_owned())
-            );
-            assert!(
-                !thin_titles(&mut ws, 4, None)
-                    .await
-                    .contains(&title.to_owned())
-            );
-            if kind == "serializable" {
-                send_thin(
-                    &mut ws,
-                    5,
-                    ThinOp::Commit {
-                        transaction: tx.to_owned(),
-                    },
-                )
-                .await;
-                assert!(matches!(
-                    thin_answer(&mut ws, 5).await,
-                    ThinBody::Written { .. }
-                ));
-            } else {
-                send_thin(
-                    &mut ws,
-                    5,
-                    ThinOp::Rollback {
-                        transaction: tx.to_owned(),
-                    },
-                )
-                .await;
-                assert_eq!(thin_answer(&mut ws, 5).await, ThinBody::Ok);
-            }
-        }
-        assert_eq!(thin_titles(&mut ws, 6, None).await, vec!["kept".to_owned()]);
-
-        // Another session cannot use a transaction it did not begin.
-        let mut other = open_thin_ws(addr, &state, alice).await;
-        bind_thin_schema(&mut other, &schema).await;
         send_thin(
             &mut ws,
-            7,
-            ThinOp::Begin {
-                transaction: "0190f3e4000070008000000000000003".to_owned(),
-                kind: "mergeable".to_owned(),
+            1,
+            ThinOp::Insert {
+                table: "docs".to_owned(),
+                cells: doc_cells("plain", alice),
+                options: Vec::new(),
+                transaction: None,
             },
         )
         .await;
-        assert_eq!(thin_answer(&mut ws, 7).await, ThinBody::Ok);
-        send_thin(
-            &mut other,
-            1,
+        let ThinBody::Written { row, .. } = thin_answer(&mut ws, 1).await else {
+            panic!("a standalone insert commits");
+        };
+
+        let tx = || Some("0190f3e4000070008000000000000001".to_owned());
+        let named = || tx().unwrap();
+        let no_mutations = serde_json::to_vec(&serde_json::json!([])).unwrap();
+        let refused = [
+            ThinOp::Begin {
+                transaction: named(),
+                kind: "mergeable".to_owned(),
+            },
+            ThinOp::Begin {
+                transaction: named(),
+                kind: "serializable".to_owned(),
+            },
+            ThinOp::Query {
+                query: docs_query(),
+                options: remote_read(),
+                transaction: tx(),
+            },
+            ThinOp::Insert {
+                table: "docs".to_owned(),
+                cells: doc_cells("staged", alice),
+                options: Vec::new(),
+                transaction: tx(),
+            },
+            ThinOp::Update {
+                table: "docs".to_owned(),
+                row,
+                patch: doc_cells("updated", alice),
+                options: Vec::new(),
+                transaction: tx(),
+            },
+            ThinOp::Upsert {
+                table: "docs".to_owned(),
+                row,
+                cells: doc_cells("upserted", alice),
+                options: Vec::new(),
+                transaction: tx(),
+            },
+            ThinOp::Delete {
+                table: "docs".to_owned(),
+                row,
+                options: Vec::new(),
+                transaction: tx(),
+            },
+            ThinOp::Restore {
+                table: "docs".to_owned(),
+                row,
+                cells: None,
+                options: Vec::new(),
+                transaction: tx(),
+            },
+            ThinOp::UpdateLargeValues {
+                table: "docs".to_owned(),
+                row,
+                patch: doc_cells("edited", alice),
+                mutations: no_mutations.clone(),
+                updated_at_ms: None,
+                transaction: tx(),
+            },
+            ThinOp::UpdateLargeValuesWithOptions {
+                table: "docs".to_owned(),
+                row,
+                patch: doc_cells("edited", alice),
+                mutations: no_mutations,
+                options: Vec::new(),
+                transaction: tx(),
+            },
+            ThinOp::BeginStream {
+                table: "docs".to_owned(),
+                row: [7; 16],
+                cells: doc_cells("streamed", alice),
+                column: "title".to_owned(),
+                mutation: "insert".to_owned(),
+                options: Vec::new(),
+                transaction: tx(),
+            },
             ThinOp::Commit {
-                transaction: "0190f3e4000070008000000000000003".to_owned(),
+                transaction: named(),
+            },
+            ThinOp::Rollback {
+                transaction: named(),
+            },
+        ];
+        for (id, op) in (2..).zip(refused) {
+            send_thin(&mut ws, id, op).await;
+            match thin_answer(&mut ws, id).await {
+                ThinBody::Error { code, .. } if code == TRANSACTIONS_NOT_ON_CORE => {}
+                other => panic!("request {id} must be refused, got {other:?}"),
+            }
+        }
+        // None of them wrote, and the session serves on.
+        assert_eq!(thin_titles(&mut ws, 100).await, vec!["plain".to_owned()]);
+        send_thin(
+            &mut ws,
+            101,
+            ThinOp::Insert {
+                table: "docs".to_owned(),
+                cells: doc_cells("after", alice),
+                options: Vec::new(),
+                transaction: None,
             },
         )
         .await;
         assert!(matches!(
-            thin_answer(&mut other, 1).await,
-            ThinBody::Error { code, .. } if code == "Argument"
+            thin_answer(&mut ws, 101).await,
+            ThinBody::Written { .. }
         ));
     }
 
