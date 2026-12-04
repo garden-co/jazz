@@ -1,0 +1,102 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,20 +32,34 @@
+ azure = ["object_store/azure"]
+ 
+ [dependencies]
+-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
+-# Aligned to celld's rusqlite (crates/celld pins 0.31); libsqlite3-sys carries
+-# links="sqlite3", so the workspace cannot hold two versions.
+-rusqlite = { workspace = true, features = ["bundled", "hooks"] }
+-object_store.workspace = true
+-bytes.workspace = true
+-chrono.workspace = true
+-thiserror.workspace = true
+-tracing.workspace = true
+-async-trait.workspace = true
+-futures-util.workspace = true
+-lz4_flex.workspace = true
+-crc-fast.workspace = true
+-ureq = "3.4.0"
++# Jazz: celld resolves these from its workspace; the versions here are
++# celld's at 8702f6d1, except rusqlite (see JAZZ_PATCH.md).
++tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
++# Jazz: moved from celld's rusqlite 0.31 to Jazz's 0.40; libsqlite3-sys
++# carries links="sqlite3", so the workspace cannot hold two versions.
++rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
++object_store = { version = "0.12", default-features = false }
++bytes = "1"
++chrono = { version = "0.4", default-features = false, features = ["std"] }
++thiserror = "2"
++tracing = "0.1"
++async-trait = "0.1"
++futures-util = "0.3"
++lz4_flex = { version = "0.11", features = ["frame"] }
++crc-fast = { version = "1.10", default-features = false, features = ["std"] }
++# Jazz: without ureq's default `rustls` feature. That feature needs
++# rustls >= 0.23.46, which deprecates the ring provider Jazz's own TLS
++# configures. ureq only serves the paged VFS's signed range reads
++# (`S3RangeReader`), which Jazz doesn't use yet; see JAZZ_PATCH.md.
++ureq = { version = "3.4.0", default-features = false, features = ["gzip"] }
+ http = "1"
+ percent-encoding = "2"
+-tempfile.workspace = true
++tempfile = "3"
++
++# Jazz: the Litestream round-trip test (tests/litestream_roundtrip.rs).
++[dev-dependencies]
++tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
++# SigV4 for the test's CreateBucket call.
++hmac = "0.12"
++sha2 = "0.10"
++hex = "0.4"
+diff -ruN a/src/client/object_store.rs b/src/client/object_store.rs
+--- a/src/client/object_store.rs
++++ b/src/client/object_store.rs
+@@ -668,9 +668,18 @@
+                 host.trim_end_matches('/')
+             )
+         };
+-        let tls = ureq::tls::TlsConfig::builder()
+-            .disable_verification(config.skip_verify)
+-            .build();
++        // Jazz: ureq is built without TLS (see JAZZ_PATCH.md), so a signed
++        // range read can only go to a plain-HTTP endpoint such as a local
++        // MinIO. Refuse HTTPS here rather than at the first page fault.
++        if base.starts_with("https://") {
++            return Err(Error::Other(
++                format!(
++                    "Paged reads from an HTTPS S3 endpoint ({base}) are not supported \
++                     in Jazz's celld-ltx build yet: its HTTP client has no TLS"
++                )
++                .into(),
++            ));
++        }
+         // A fault runs on the caller's thread — for the actor's queries the
+         // node's core — so this budget is how long one slow object read can
+         // stall every cell on the node. A normal fault is 65-200 ms; 10 s is
+@@ -679,7 +688,6 @@
+         let agent = ureq::Agent::config_builder()
+             .timeout_global(Some(FAULT_TIMEOUT))
+             .http_status_as_error(false)
+-            .tls_config(tls)
+             .build()
+             .new_agent();
+         Ok(Box::new(S3RangeReader {
+diff -ruN a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -2430,7 +2430,11 @@
+             conn.authorizer(Some(move |_: AuthContext<'_>| {
+                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 Authorization::Allow
+-            }));
++            }))
++            // Jazz: rusqlite 0.40's `authorizer` returns a Result (0.31's
++            // returned ()). This is a verification-only hook, so a failure to
++            // install it is a broken test setup.
++            .expect("install the SQL-compilation authorizer");
+         }
+         counter
+     }
