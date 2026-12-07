@@ -1995,10 +1995,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
                 return Err(error);
             }
-            return Self::open_named(config, conn, chunk_reader, reopenable).await;
+            return Self::open_named(config, conn, chunk_reader, reopenable, false).await;
         };
+        // A store without tables yet creates them once, after the last
+        // version is admitted, rather than altering them version by version.
+        let defer = names.stored_tables().is_empty();
         let target = std::mem::replace(&mut config.schema, first.clone());
-        let db = Self::open_named(config, conn, chunk_reader, reopenable).await?;
+        let db = Self::open_named(config, conn, chunk_reader, reopenable, defer).await?;
         // Installing the schema: admitted along the lenses, checked against
         // the one the store opened under, and its declaration order made
         // tag order, all or nothing.
@@ -2008,6 +2011,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .begin_savepoint("jazz_install")?;
         let installed: Result<_, Error> = (async {
             let _ = db.admit_along_migrations(&target).await?;
+            db.inner.without_overlay().create_deferred_tables().await?;
             {
                 let inner = db.inner.without_overlay();
                 let owner = Rc::new(inner.named(&target));
@@ -2077,11 +2081,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(along)
     }
 
+    /// `defer`: a store without tables keeps their DDL (see
+    /// [`crate::values::DeferredDdl`]) for [`Store::create_deferred_tables`]
+    /// to run once the versions after this one are admitted.
     async fn open_named(
         config: DbConfig,
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        defer: bool,
     ) -> Result<Self, Error> {
         // A version this file admitted keeps its names; another one is
         // named against the most recently admitted.
@@ -2147,8 +2155,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let fresh = owned_tables.is_empty();
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
+        let mut deferred = None;
         let physical = if fresh {
-            execute_script(&conn, &schema.ddl()).await?;
             let mut physical = Schema {
                 tables: BTreeMap::new(),
                 jazz: config.schema.clone(),
@@ -2157,7 +2165,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 bundle: None,
                 stored_names: false,
             };
-            physical.union(&schema)?;
+            if defer {
+                let mut ddl = crate::values::DeferredDdl::default();
+                physical.union_deferred(&schema, &mut ddl)?;
+                #[cfg(any(test, feature = "testing"))]
+                crate::values::note_deferred_tables(conn.key(), Some(&ddl));
+                deferred = Some(ddl);
+            } else {
+                execute_script(&conn, &schema.ddl()).await?;
+                physical.union(&schema)?;
+            }
             physical
         } else {
             // SQLite knows a stored column by name only. Every version the
@@ -2200,9 +2217,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
         // row does not cover yet are scanned (`commit_seq`, jazz#6367).
+        // Tables not created yet hold no rows: there is nothing to scan.
         let recovered = crate::commit_seq::recover(
             &conn,
-            physical.tables.keys(),
+            physical.tables.keys().filter(|_| deferred.is_none()),
             crate::commit_seq::Cover::Read,
         )
         .await?;
@@ -2302,6 +2320,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 owner_version: Cell::new(owner.jazz.version_id()),
                 owner: RefCell::new(owner),
                 physical: RefCell::new(Rc::new(physical)),
+                deferred_ddl: RefCell::new(deferred),
+                admitted_types: RefCell::default(),
                 clock: config
                     .clock
                     .unwrap_or_else(|| Box::new(shard::wall_clock_ms)),
@@ -4806,11 +4826,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let base = inner.owner().names();
             let mut target = inner.names().resolve(&schema, lenses, Some(&base))?;
             let cells = inner.lens_cells(&target, lenses)?;
-            let admitted: Vec<Schema> = inner
-                .admitted()
-                .iter()
-                .map(|(_, admitted)| inner.named(admitted))
-                .collect();
+            let earlier_types = inner.admitted_types();
             // Before a lens's defaults fill in: a branch column's default
             // is the schema's own, so a replica that never saw the lens
             // keys rows the same way.
@@ -4820,12 +4836,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let physical_schema = inner.physical();
                 let stored = physical_schema.tables.get(&table.stored);
                 for column in &mut table.columns {
-                    let earlier = admitted.iter().find_map(|admitted| {
-                        admitted
-                            .by_stored(&table.stored)
-                            .and_then(|t| t.columns.iter().find(|c| c.stored == column.stored))
-                    });
-                    if earlier.is_some_and(|earlier| earlier.ty != column.ty) {
+                    let earlier = earlier_types.get(&(table.stored.clone(), column.stored.clone()));
+                    if earlier.is_some_and(|earlier| *earlier != column.ty) {
                         return Err(unsupported(format!(
                             "changing the type of {}.{}",
                             table.name, column.name
@@ -5264,6 +5276,69 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// copies, names, lens cells and enum tags: whole or not at all, in the
     /// file and in memory. A `current` target (the schema made current)
     /// has its enum columns' tags put in its declaration order.
+    /// Each stored column's type in the first admitted version (in
+    /// `admitted` order) that stores it, keyed by stored table and column.
+    /// Admitting a version checks it keeps those types. Kept across
+    /// admissions and extended by the versions admitted since: naming every
+    /// admitted version again for each one admitted grew with the square of
+    /// the app's migrations. Only versions with recorded names are kept,
+    /// since an admitted version's names never change once recorded; the
+    /// cache restarts when `admitted` no longer begins with what it holds.
+    fn admitted_types(&self) -> Rc<HashMap<(String, String), ValueType>> {
+        let admitted = self.admitted();
+        let mut cache = self.admitted_types.borrow_mut();
+        let AdmittedTypes { versions, types } = &mut *cache;
+        if versions.len() > admitted.len()
+            || versions
+                .iter()
+                .zip(admitted.iter())
+                .any(|(kept, (version, _))| kept != version)
+        {
+            *cache = AdmittedTypes::default();
+            drop(cache);
+            return self.admitted_types();
+        }
+        let fold = |types: &mut HashMap<(String, String), ValueType>, schema: &JazzSchema| {
+            for table in self.named(schema).tables.into_values() {
+                for column in table.columns {
+                    types
+                        .entry((table.stored.clone(), column.stored))
+                        .or_insert(column.ty);
+                }
+            }
+        };
+        let mut rest = admitted[versions.len()..].iter();
+        for (version, schema) in rest.by_ref() {
+            if self.names().get(version).is_none() {
+                // Unnamed yet: folded into this answer only.
+                let mut answer = (**types).clone();
+                fold(&mut answer, schema);
+                for (_, schema) in rest {
+                    fold(&mut answer, schema);
+                }
+                return Rc::new(answer);
+            }
+            fold(Rc::make_mut(types), schema);
+            versions.push(*version);
+        }
+        types.clone()
+    }
+
+    /// Create the tables of a store that had none when it opened, every
+    /// admitted version's columns at once (see
+    /// [`crate::values::DeferredDdl`]), and give them the commit seq
+    /// triggers, as admitting each version would have. Nothing when no DDL
+    /// is deferred.
+    async fn create_deferred_tables(&self) -> Result<(), Error> {
+        let Some(deferred) = self.deferred_ddl.borrow_mut().take() else {
+            return Ok(());
+        };
+        #[cfg(any(test, feature = "testing"))]
+        crate::values::note_deferred_tables(self.conn.key(), None);
+        execute_script(&self.conn, &deferred.script()).await?;
+        self.cover_commit_seq_now().await
+    }
+
     async fn write_admission(
         &self,
         target: &Schema,
@@ -5271,6 +5346,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         current: bool,
     ) -> Result<(), Error> {
         let (physical, names) = (self.physical(), self.names());
+        let deferred = self.deferred_ddl.borrow().clone();
         let tags = self.names().tags().snapshot();
         let conn = self.conn.clone();
         let written = conn
@@ -5280,6 +5356,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await;
         if written.is_err() {
             self.physical.replace(physical);
+            #[cfg(any(test, feature = "testing"))]
+            crate::values::note_deferred_tables(self.conn.key(), deferred.as_ref());
+            self.deferred_ddl.replace(deferred);
             self.names.replace(names);
             self.names().tags().restore(tags);
         }
@@ -5525,14 +5604,30 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if current {
             self.align_tags(target).await?;
         }
-        let ddl = Rc::make_mut(&mut *self.physical.borrow_mut()).union(target)?;
-        execute_script(&self.conn, &ddl).await?;
-        // New tables join the commit seq row before anything writes to them.
-        self.cover_commit_seq_now().await?;
-        // A new copy holds its source's values, in every row version.
-        for cell in &cells {
-            if let crate::names::LensCellRule::Copy(source) = &cell.rule {
-                self.fill_copy(&cell.table, &cell.column, source).await?;
+        let ddl = {
+            let mut physical = self.physical.borrow_mut();
+            let physical = Rc::make_mut(&mut *physical);
+            match &mut *self.deferred_ddl.borrow_mut() {
+                Some(deferred) => {
+                    physical.union_deferred(target, deferred)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    crate::values::note_deferred_tables(self.conn.key(), Some(deferred));
+                    None
+                }
+                None => Some(physical.union(target)?),
+            }
+        };
+        // Tables whose DDL is deferred hold no rows: no copy to fill.
+        if let Some(ddl) = ddl {
+            execute_script(&self.conn, &ddl).await?;
+            // New tables join the commit seq row before anything writes to
+            // them.
+            self.cover_commit_seq_now().await?;
+            // A new copy holds its source's values, in every row version.
+            for cell in &cells {
+                if let crate::names::LensCellRule::Copy(source) = &cell.rule {
+                    self.fill_copy(&cell.table, &cell.column, source).await?;
+                }
             }
         }
         let mut names = self.names();
@@ -5578,12 +5673,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .names()
                     .align(&self.conn, &table.stored, &column.stored, variants)
                     .await?;
-                // A column not stored yet has no cells.
-                let stored = self
-                    .physical()
-                    .tables
-                    .get(&table.stored)
-                    .is_some_and(|t| t.columns.iter().any(|c| c.stored == column.stored));
+                // A column not stored yet, or whose table is not created
+                // yet, has no cells.
+                let stored = self.deferred_ddl.borrow().is_none()
+                    && self
+                        .physical()
+                        .tables
+                        .get(&table.stored)
+                        .is_some_and(|t| t.columns.iter().any(|c| c.stored == column.stored));
                 if changed.is_empty() || !stored {
                     continue;
                 }
@@ -11694,6 +11791,14 @@ struct Store<
     /// The stored tables: the union of every admitted schema, keyed and
     /// named by stored names.
     physical: RefCell<Rc<Schema>>,
+    /// While a store that had no tables is opened along the app's
+    /// migrations: the DDL of `physical`, none of which has run yet
+    /// ([`Store::create_deferred_tables`] runs it). The tables hold no rows
+    /// until then, so admitting a version writes none either.
+    deferred_ddl: RefCell<Option<crate::values::DeferredDdl>>,
+    /// [`Store::admitted_types`] of the admitted versions listed, a prefix
+    /// of `admitted`.
+    admitted_types: RefCell<AdmittedTypes>,
     clock: Box<dyn Fn() -> u64>,
     resumes_after: Cell<Option<u64>>,
     /// Its clock and holds as a shard ([`shard`]); inert unsharded.
@@ -14678,6 +14783,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .collect()
         }))
     }
+}
+
+/// See [`Store::admitted_types`].
+#[derive(Default)]
+struct AdmittedTypes {
+    versions: Vec<crate::ids::SchemaVersionId>,
+    types: Rc<HashMap<(String, String), ValueType>>,
 }
 
 /// An owned serializable transaction (`Db::serializable_tx`). Reads and writes
