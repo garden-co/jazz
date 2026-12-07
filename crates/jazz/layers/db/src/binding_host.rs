@@ -10,9 +10,9 @@
 //! and write fates that need the server wait, and they complete on a later
 //! tick or write; [`Progress`] is how those waits learn to poll again.
 
+#[cfg(feature = "sqlite")]
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
-#[cfg(feature = "sqlite")]
 use jazz_types::identity::SelfSignedCheck;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
