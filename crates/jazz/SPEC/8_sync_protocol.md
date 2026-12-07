@@ -260,7 +260,9 @@ authority sends it to a session whose link negotiated the feature right
 after that session's `Welcome`, and again on the first tick after its host
 changes it (the app's backend sets it through the core's
 `encryption-settings` command); a relay keeps its upstream's and passes it
-on to its own sessions the same way. A link without the feature is never
+on to its own sessions the same way. A host with no stored stage for an
+app that has Jazz's E2EE system tables decides one when it opens or first
+admits them (E2EE §2.13 "Default stage"). A link without the feature is never
 sent one and sees no new tag; a client never told one reads its core as
 `Accept`. Under `UnpublishedOnly` and `Refuse`, and under `Accept` once a
 stricter stage was stored (its host keeps the cuts), a core does not open a sync

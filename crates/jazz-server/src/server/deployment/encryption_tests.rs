@@ -2540,6 +2540,43 @@ async fn encryption_turned_on_by_a_later_deployment_refuses_foreign_founders_at_
     );
 }
 
+/// A server running an app's plain version decides its encryption stage
+/// when a deployment first brings Jazz's E2EE system tables (E2EE §2.13
+/// "Default stage"): those tables are new, so `refuse`, stored and told at
+/// once, and clients that cannot read the stage are refused from then on.
+#[tokio::test]
+async fn encryption_turned_on_by_a_later_deployment_decides_the_stage_at_once() {
+    use crate::portable::encryption_settings::{ClassicalKeys, read};
+    let (router, state) = router_and_state().await;
+    let (status, deployed) = publish(&router, plain_body()).await;
+    assert_eq!(status, StatusCode::OK, "{deployed}");
+    let runtime = state.runtime().expect("a runtime after the first deploy");
+    let older = jazz::wire::FEATURE_TYPED_ERROR_REASON;
+    let stage = async || {
+        runtime
+            .with_db_for_test(|db| {
+                let stored =
+                    jazz::db::block_on(db.host_write("test_read", async |conn| read(conn).await))
+                        .map_err(|error| error.to_string())?;
+                Ok((stored, db.encryption_stage()))
+            })
+            .await
+            .unwrap()
+    };
+    let (stored, told) = stage().await;
+    assert_eq!(stored.classical_keys, ClassicalKeys::Accept);
+    assert_eq!(told, Some(jazz::protocol::EncryptionStage::Accept));
+    assert!(runtime.admits_link_for_test(older).await.unwrap());
+
+    let (status, deployed) = publish(&router, encryption_turned_on_body()).await;
+    assert_eq!(status, StatusCode::OK, "{deployed}");
+    let (stored, told) = stage().await;
+    assert_eq!(stored.classical_keys, ClassicalKeys::Refuse);
+    assert!(stored.refuse_from.is_some());
+    assert_eq!(told, Some(stored.stage()));
+    assert!(!runtime.admits_link_for_test(older).await.unwrap());
+}
+
 /// Alice publishes a legacy app to a fresh server, upgrades, then tries the
 /// old bundle again. Another fresh server can install the whole history at once.
 #[tokio::test]

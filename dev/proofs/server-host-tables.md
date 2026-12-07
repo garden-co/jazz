@@ -125,7 +125,12 @@ A cut is the core's accepted position when the backend moved to that stage.
 cut row: under `"accept"` a cut only says that a stricter stage was stored,
 and while one is present the core keeps refusing sync from clients that
 cannot read the stage (E2EE §2.13 "Older clients"). Moving from `"accept"`
-to a stricter stage records new cuts. No stage row means `"accept"`. A stage
+to a stricter stage records new cuts. No stage row means `"accept"`. A
+core writes the rows itself, once, for an app with Jazz's E2EE system tables
+and no stage row (E2EE §2.13 "Default stage"): `"refuse"` with both cuts at
+its accepted position, or `"accept"` with none. Those are the rows and
+values a set stage writes, so the encoding and its corpora are unchanged;
+an older core reads them as it reads a set stage. A stage
 value the core does not know reads as `"refuse"` (fail closed), and a
 missing or unreadable cut as `u64::MAX` (no recorded history judged). The
 core tells clients the stage and its cuts (`jazz::protocol::EncryptionStage`,
