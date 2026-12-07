@@ -1199,7 +1199,7 @@ describe("JazzClient server demand (needsServer / onServerDemand)", () => {
     const demanded = vi.fn();
     client.onServerDemand(demanded);
 
-    const id = client.subscribe('{"table":"todos"}', vi.fn());
+    const id = client.subscribe('{"table":"todos"}', () => undefined);
     expect(demanded).toHaveBeenCalled();
     expect(client.needsServer()).toBe(true);
 
