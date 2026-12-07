@@ -162,6 +162,13 @@ export type EncryptionReport =
    */
   | { type: "merge-mismatch"; table: string; id: string; column: string }
   /**
+   * The merged value a device saved for encrypted text column `column` of
+   * row `id` doesn't decrypt on this device, so it computes the merge from
+   * the earlier versions instead; the row is `merge-pending` until it holds
+   * them.
+   */
+  | { type: "merge-resolution-unreadable"; table: string; id: string; column: string }
+  /**
    * The server refused the merged value this device saved for encrypted
    * text column `column` of row `id`, for `reason`, and Jazz won't try that
    * merge again from this device. Devices still show the merged value; the
