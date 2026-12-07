@@ -1,0 +1,9 @@
+[
+  {
+    "run": "47889574758",
+    "sha": "19c4dbe47e2c1bfdb49a2ce1d8dd34f8efcc5a34",
+    "label": "CANDIDATE (run failed only in jazz-rivet packaging)",
+    "why": "beta.8 candidate: release-tooling bug (jazz#6611) failed jazz-rivet packaging, so Manifest was skipped; every other artifact built. Scoped exception approved via #release / #adopter-evals on 2026-12-07.",
+    "jobs": { "Package and install jazz-rivet": "failure", "Manifest": "skipped" }
+  }
+]

@@ -11,6 +11,7 @@ import { RULES } from "./suite/rules/index.mjs";
 const dir = process.argv[2];
 // Rules a release ships failing, by decision: their FAILs are reported apart, and block nothing.
 const known = JSON.parse(readFileSync(new URL("known-issues.json", import.meta.url), "utf8"));
+const exceptions = JSON.parse(readFileSync(new URL("exceptions.json", import.meta.url), "utf8"));
 const isKnown = (id) => known.rules.some((rule) => (rule.endsWith(".*") ? id.startsWith(rule.slice(0, -1)) : id === rule));
 const candidates = JSON.parse(process.env.CANDIDATES ?? "[]");
 if (!dir || !candidates.length) {
@@ -122,7 +123,7 @@ for (const { name, sha, run, mustFail = [] } of candidates) {
   console.log(`BLOCKING ${name} ${blocking.length}: ${blocking.join(", ") || "none"}`);
   console.log(`KNOWN_ISSUES ${name} ${knownFails.length}: ${knownFails.join(", ") || "none"}`);
   green &&= verdict === "PASS";
-  const line = `VERDICT ${name} ${verdict}: ${totals.PASS} PASS, ${blocking.length} blocking FAIL, ${knownFails.length} known-issue FAIL, ${totals.NOT_COVERED} NOT_COVERED, ${open} of them open (sha ${sha}, run ${run})`;
+  const line = `VERDICT ${name} ${verdict}: ${totals.PASS} PASS, ${blocking.length} blocking FAIL, ${knownFails.length} known-issue FAIL, ${totals.NOT_COVERED} NOT_COVERED, ${open} of them open (sha ${sha}, run ${run})${label(sha, run)}`;
   console.log(line);
   const times = LANGS.map((lang) => (byLang[lang] ? `${lang} ${(byLang[lang].ms / 1000).toFixed(0)} s` : `${lang} none`));
   summary.push(
@@ -143,3 +144,8 @@ for (const { name, sha, run, mustFail = [] } of candidates) {
 writeFileSync(join(dir, "summary.md"), summary.join("\n"));
 if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join("\n"));
 process.exitCode = green ? 0 : 1;
+
+function label(sha, run) {
+  const e = exceptions.find((x) => x.sha === sha && String(x.run) === String(run));
+  return e ? ` [${e.label}]` : "";
+}

@@ -257,3 +257,30 @@ test("secrets don't reach a log", () => {
   const out = redact(`key ${key} token ${token} adminSecret: abc123`);
   for (const secret of [key, token, "abc123"]) assert.ok(!out.includes(secret), secret);
 });
+
+test("a run exception is scoped and exact", async () => {
+  const { checkJobs, checkSums, findException } = await import("../lib/provenance.mjs");
+  const ex = { run: "5", sha: "a".repeat(40), label: "x", jobs: { Rivet: "failure", Manifest: "skipped" } };
+  assert.equal(findException([ex], { sha: "a".repeat(40), run: 5 }), ex);
+  assert.equal(findException([ex], { sha: "b".repeat(40), run: 5 }), undefined);
+  assert.equal(findException([ex], { sha: "a".repeat(40), run: 6 }), undefined);
+  const ok = [{ name: "A", conclusion: "success", status: "completed" }, { name: "Rivet", conclusion: "failure", status: "completed" }, { name: "Manifest", conclusion: "skipped", status: "completed" }];
+  assert.equal(checkJobs(ok, ex), 2);
+  assert.throws(() => checkJobs([...ok, { name: "B", conclusion: "failure", status: "completed" }], ex));
+  assert.throws(() => checkJobs(ok.slice(0, 2), ex));
+  assert.throws(() => checkJobs(ok.map((j) => (j.name === "Manifest" ? { ...j, conclusion: "cancelled" } : j)), ex));
+  const h = "c".repeat(64);
+  const found = new Map([["SUMS", "x"], ["a.tgz", h]]);
+  assert.equal(checkSums(`${h}  a.tgz\n`, "art", "SUMS", found), 1);
+  assert.throws(() => checkSums(`${"d".repeat(64)}  a.tgz\n`, "art", "SUMS", found));
+  assert.throws(() => checkSums(`${h}  a.tgz\n`, "art", "SUMS", new Map([...found, ["extra", h]])));
+  assert.throws(() => checkSums("", "art", "SUMS", found));
+});
+
+test("an allowed unlisted file is named, not a pattern", async () => {
+  const { checkSums } = await import("../lib/provenance.mjs");
+  const h = "c".repeat(64);
+  const found = new Map([["SUMS", "x"], ["a.tgz", h], ["r.json", h]]);
+  assert.equal(checkSums(`${h}  a.tgz\n`, "art", "SUMS", found, ["r.json"]), 1);
+  assert.throws(() => checkSums(`${h}  a.tgz\n`, "art", "SUMS", found, ["other.json"]));
+});

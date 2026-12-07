@@ -7,14 +7,14 @@ export function checkCandidate({ sha, run }) {
   if (!/^\d+$/.test(String(run ?? ""))) throw new Error(`run must be a run id, got '${run}'`);
 }
 
-export function checkRun(got, { sha, run, repo }) {
+export function checkRun(got, { sha, run, repo }, exception) {
   const want = [
     ["id", String(got.id), String(run)],
     ["head_sha", got.head_sha, sha],
     ["repository", got.repository?.full_name, repo],
     ["head_repository", got.head_repository?.full_name, repo],
     ["path", got.path, `.github/workflows/${WORKFLOW}`],
-    ["conclusion", got.conclusion, "success"],
+    ["conclusion", got.conclusion, exception ? "failure" : "success"],
   ];
   for (const [name, is, expected] of want)
     if (is !== expected) throw new Error(`run ${run}: ${name} is '${is}', not '${expected}'`);
@@ -50,4 +50,40 @@ export function checkFiles(manifest, artifact, found) {
     if (!listed.some((file) => file.path === path))
       throw new Error(`${artifact}: ${path} is not in the manifest`);
   return listed.length;
+}
+
+// A run that failed in a job the acceptance doesn't consume, accepted for that run and sha only
+// (exceptions.json): its other jobs must all have succeeded, and its files are checked against the
+// checksum files each artifact carries, as the skipped Manifest job would have.
+export function findException(list, { sha, run }) {
+  return list.find((e) => String(e.run) === String(run) && e.sha === sha);
+}
+
+export function checkJobs(jobs, exception) {
+  const odd = jobs.filter((job) => job.conclusion !== "success");
+  const want = Object.entries(exception.jobs);
+  const got = odd.map((job) => `${job.name}=${job.conclusion}`).sort();
+  const expected = want.map(([name, conclusion]) => `${name}=${conclusion}`).sort();
+  if (JSON.stringify(got) !== JSON.stringify(expected))
+    throw new Error(`run ${exception.run}: non-success jobs are [${got.join(", ")}], the exception allows exactly [${expected.join(", ")}]`);
+  if (jobs.some((job) => job.status !== "completed")) throw new Error(`run ${exception.run} has unfinished jobs`);
+  return got.length;
+}
+
+/** An artifact holds exactly the files its own checksum file lists, byte for byte. */
+export function checkSums(text, artifact, sumsFile, found, extra = []) {
+  const listed = new Map();
+  for (const line of text.split("\n").filter(Boolean)) {
+    const m = /^([0-9a-f]{64}) [ *](.+)$/.exec(line);
+    if (!m) throw new Error(`${artifact}/${sumsFile}: odd line '${line}'`);
+    listed.set(m[2].replace(/^\.\//, ""), m[1]);
+  }
+  if (!listed.size) throw new Error(`${artifact}/${sumsFile} lists nothing`);
+  for (const [path, hash] of listed) {
+    if (!found.has(path)) throw new Error(`${artifact}: ${path} is missing`);
+    if (found.get(path) !== hash) throw new Error(`${artifact}: ${path} has sha256 ${found.get(path)}, ${sumsFile} ${hash}`);
+  }
+  for (const path of found.keys())
+    if (path !== sumsFile && !extra.includes(path) && !listed.has(path)) throw new Error(`${artifact}: ${path} is not in ${sumsFile}`);
+  return listed.size;
 }
