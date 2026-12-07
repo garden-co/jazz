@@ -81,6 +81,9 @@ mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
 #[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_serializable.rs"]
+mod e2ee_text_merge_serializable;
+#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
 #[path = "../enum_tags.rs"]
@@ -103,6 +106,8 @@ mod flat_joins;
 mod follow_memo;
 #[path = "../follow_memo_policy.rs"]
 mod follow_memo_policy;
+#[path = "../fresh_store_mixed_lineages.rs"]
+mod fresh_store_mixed_lineages;
 #[path = "../frozen_reference_column.rs"]
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]

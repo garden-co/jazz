@@ -5,6 +5,7 @@ use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
 pub mod long_lineage;
 pub mod member_chat;
+pub mod store_file;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {
     jazz::schema::JazzSchema::new(source).expect("integration-test public schema compiles")

@@ -206,7 +206,7 @@ export function verifyCorrectnessArtifactSnapshot(rootInput) {
   const napiManifest = parseManifest(join(snapshot.napiGeneration, ".jazz-artifact-manifest.json"));
   if (napiManifest.features !== artifactFeatures("napi"))
     throw new Error(
-      "correctness artifacts: NAPI feature recipe differs from selected JAZZ_RN_TEST_BRIDGE mode",
+      "correctness artifacts: NAPI feature recipe differs from selected JAZZ_RN_TEST_BRIDGE / JAZZ_E2EE_TEXT_MERGE mode",
     );
   verifyGeneratedNativeExpectations(root, manifest);
   return { ...manifest, snapshot };

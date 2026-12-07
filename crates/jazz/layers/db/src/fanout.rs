@@ -885,6 +885,12 @@ impl Group {
         &self.prepared.query
     }
 
+    /// What it takes to run this group's read again: its prepared query,
+    /// its reader and its read (view, cut).
+    pub(super) fn rerun(&self) -> (PreparedQuery, Option<AuthorSubject>, ReadSpec) {
+        (self.prepared.clone(), self.identity, self.read.clone())
+    }
+
     fn live(&self) -> bool {
         self.members.iter().any(|m| m.queue.strong_count() > 0)
     }

@@ -47,6 +47,8 @@ export {
 export type {
   Encryption,
   EncryptionReport,
+  MergeResolutionMetrics,
+  UnreadableCode,
   UnreadableRow,
   PrivateStore,
   StoredDocument,

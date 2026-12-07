@@ -22,7 +22,7 @@ name: Nightly tests
 #   (crates/jazz-sim/benches/e2ee_text_merge_load.rs) under
 #   JAZZ_TM_ASSERT_EXACT=1: concurrent writers on large notes must end with
 #   exactly what they typed, on every device, in both worlds. Its corruption
-#   configs (4+ writers on 100 KB+ notes) fail on main until the fix lands.
+#   configs (4+ writers on 100 KB+ notes) failed before jazz#6589.
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
@@ -91,6 +91,41 @@ jobs:
           JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
         run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_equivalence -- --nocapture
 
+  e2ee-text-merge-editors:
+    name: Encrypted text merge editors at scale
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # Editors typing into one note, checked against what each typed
+      # (tests/e2ee_text_merge_editors.rs), past CI's two seeds of 3 writers
+      # on 80 KB. A failing seed prints the line that replays it.
+      - name: Run 6 seeds of 4 writers on 200 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "6"
+          JAZZ_E2EE_EDITORS_WRITERS: "4"
+          JAZZ_E2EE_EDITORS_KB: "200"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_editors -- --nocapture
+      - name: Run 4 seeds of 8 writers on 100 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "4"
+          JAZZ_E2EE_EDITORS_WRITERS: "8"
+          JAZZ_E2EE_EDITORS_KB: "100"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_editors -- --nocapture
+
   e2ee-text-merge-load:
     name: Encrypted text merges under concurrent load, exact text
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -110,7 +145,7 @@ jobs:
           sccache-s3: false
       # Each line: writers, note KB, seconds of typing, seed. A failing run
       # prints which paragraphs lost or doubled text; JAZZ_TM_DUMP keeps the
-      # notes. The 100 KB+ lines with 4+ writers are the step 11 corruption.
+      # notes. The 100 KB+ lines with 4+ writers corrupted text before jazz#6589.
       - name: Run the load configs with exact text asserted
         env:
           JAZZ_TM_ASSERT_EXACT: "1"
@@ -275,6 +310,7 @@ jobs:
       [
         oracle-300,
         e2ee-text-merge-fuzz,
+        e2ee-text-merge-editors,
         e2ee-text-merge-load,
         browser-soak,
         benchmark-api,
