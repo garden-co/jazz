@@ -39,7 +39,11 @@ export function printTable(table: TableJson, options: TablesPrintOptions): strin
       const column = plaintext ?? stored;
       const comment =
         typeof stored === "object" && stored.$comment ? lineComment(stored.$comment) : "";
-      const builder = printColumn(column, { ...options, path: `${options.path}.columns.${name}` });
+      let builder = printColumn(column, { ...options, path: `${options.path}.columns.${name}` });
+      // An encrypted text column keeps its strategy on the stored `bytes`
+      // column (E2EE protocol §1.5): schema.ts declares it on the string.
+      if (plaintext && typeof stored === "object" && stored.merge !== undefined)
+        builder += `.merge(${JSON.stringify(stored.merge)})`;
       const encryptionOptions = equality.has(name) ? "{ equality: true }" : "";
       const suffix = plaintext ? `.encrypted(${encryptionOptions})` : "";
       return `${comment}${propKey(name)}: ${builder}${suffix},`;
