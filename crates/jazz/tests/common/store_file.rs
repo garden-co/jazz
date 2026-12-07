@@ -69,8 +69,8 @@ pub fn triggers(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
 /// Every app table of the store file at `path` as its DDL left it: its
 /// columns in order with their defaults, whether its history table has the
 /// same, its indexes and its triggers (and whether the history table has
-/// the same), then the newest admitted version's stored names and each
-/// stored column's recorded type. One line per fact, for comparing with
+/// the same), then every admitted version's stored names and each stored
+/// column's recorded type. One line per fact, for comparing with
 /// the expected end state.
 pub fn describe(path: &Path) -> String {
     let conn = rusqlite::Connection::open(path).unwrap();
@@ -103,28 +103,32 @@ pub fn describe(path: &Path) -> String {
             writeln!(out, "  history triggers: {}", history_triggers.join(", ")).unwrap();
         }
     }
-    let newest: i64 = conn
-        .query_row("SELECT max(n) FROM _jazz_versions", [], |r| r.get(0))
-        .unwrap();
-    writeln!(out, "names of version {newest}:").unwrap();
-    let mut statement = conn
-        .prepare(
-            "SELECT tbl, col, stored_tbl, stored_col FROM _jazz_names WHERE n = ?1 \
-             ORDER BY tbl, col",
-        )
-        .unwrap();
-    let rows: Vec<(String, String, String, String)> = statement
-        .query_map([newest], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+    let versions: Vec<i64> = conn
+        .prepare("SELECT n FROM _jazz_versions ORDER BY n")
+        .unwrap()
+        .query_map([], |r| r.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    for (table, column, stored_table, stored_column) in rows {
-        if column.is_empty() {
-            writeln!(out, "  {table} -> {stored_table}").unwrap();
-        } else {
-            writeln!(out, "  {table}.{column} -> {stored_column}").unwrap();
+    for n in versions {
+        writeln!(out, "names of version {n}:").unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT tbl, col, stored_tbl, stored_col FROM _jazz_names WHERE n = ?1 \
+                 ORDER BY tbl, col",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, String)> = statement
+            .query_map([n], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (table, column, stored_table, stored_column) in rows {
+            if column.is_empty() {
+                writeln!(out, "  {table} -> {stored_table}").unwrap();
+            } else {
+                writeln!(out, "  {table}.{column} -> {stored_column}").unwrap();
+            }
         }
     }
     writeln!(out, "stored columns:").unwrap();
@@ -147,6 +151,10 @@ pub fn describe(path: &Path) -> String {
 /// each change (`PRAGMA schema_version`), and creating a table, index or
 /// trigger is one (its automatic indexes come with it), where altering a
 /// table (`ADD COLUMN`) is one more for an object already counted.
+///
+/// The first table declared `AUTOINCREMENT` adds `sqlite_sequence` without
+/// a schema change of its own, which would hide one alteration; Jazz
+/// declares none, and this counts it as an object like any other.
 pub fn assert_each_object_created_once(path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     let changes: i64 = conn
