@@ -2961,8 +2961,7 @@ fn an_update_cannot_move_a_row_to_another_branch() {
     assert_eq!((on(0xd1), on(0xd2)), (1, 0));
 }
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 /// A tab over a worker with no server captures a snapshot of its own
 /// writes, changes them, and edits a draft frozen at the snapshot: the

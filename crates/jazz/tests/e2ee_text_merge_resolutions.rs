@@ -859,7 +859,7 @@ fn only_core_writes_marks_and_copies_and_no_one_changes_a_row() {
                 id,
                 BTreeMap::from([("at".to_owned(), Value::I64(1))]),
                 UpdateOptions {
-                    identity: identity.clone(),
+                    identity,
                     ..Default::default()
                 },
             ))

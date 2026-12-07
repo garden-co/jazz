@@ -305,6 +305,81 @@ pub(super) async fn health_handler(State(state): State<Arc<ServerState>>) -> imp
     )
         .into_response()
 }
+
+/// `/bundles`: publish a complete, validated deployment as a permissions
+/// bundle that sessions are pinned to. Nothing becomes current. Detached
+/// execution makes request cancellation independent of the durable commit.
+pub(super) async fn publish_bundle_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    body: Result<
+        Json<crate::server::deployment::DeployBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    if let Err(response) = require_admin(&state, &headers) {
+        return response;
+    }
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(error) => {
+            let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                error.status()
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, Json(ErrorResponse::bad_request(error.body_text()))).into_response();
+        }
+    };
+    match tokio::spawn(crate::server::deployment::deploy_body(state, request)).await {
+        Ok(Ok(response)) => (StatusCode::OK, Json(response)).into_response(),
+        Ok(Err(error)) => (error.status, Json(error.body)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse::internal(error.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// `jazz.truncateHistory`: for the app's backend only (the admin secret).
+/// Truncates the history of the listed rows (SPEC 4 §4.10); see
+/// [`crate::portable::history`].
+pub(super) async fn truncate_history_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<crate::portable::history::TruncateHistoryRequest>,
+) -> Response {
+    use crate::portable::history::{TruncateHistoryResponse, refusal_status};
+    if let Err(response) = require_admin(&state, &headers) {
+        return response;
+    }
+    let Some(runtime) = state.runtime_for_client() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorResponse::internal("the app's runtime is not running"),
+        );
+    };
+    match runtime
+        .truncate_history(request.table.clone(), request.rows())
+        .await
+    {
+        Ok(Ok(truncation)) => Json(TruncateHistoryResponse::from(truncation)).into_response(),
+        Ok(Err(error)) => {
+            let status = StatusCode::from_u16(refusal_status(&error))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let body = match status {
+                StatusCode::BAD_REQUEST => ErrorResponse::bad_request(error.message),
+                _ => ErrorResponse::internal(error.message),
+            };
+            error_response(status, body)
+        }
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorResponse::internal(error),
+        ),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::super::create_router;
@@ -395,80 +470,5 @@ mod tests {
         assert_eq!(json["status"], "unhealthy");
         let reason = json["reason"].as_str().expect("a reason");
         assert!(reason.contains("injected runtime failure"), "{reason}");
-    }
-}
-
-/// `/bundles`: publish a complete, validated deployment as a permissions
-/// bundle that sessions are pinned to. Nothing becomes current. Detached
-/// execution makes request cancellation independent of the durable commit.
-pub(super) async fn publish_bundle_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    body: Result<
-        Json<crate::server::deployment::DeployBody>,
-        axum::extract::rejection::JsonRejection,
-    >,
-) -> Response {
-    if let Err(response) = require_admin(&state, &headers) {
-        return response;
-    }
-    let request = match body {
-        Ok(Json(request)) => request,
-        Err(error) => {
-            let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                error.status()
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return (status, Json(ErrorResponse::bad_request(error.body_text()))).into_response();
-        }
-    };
-    match tokio::spawn(crate::server::deployment::deploy_body(state, request)).await {
-        Ok(Ok(response)) => (StatusCode::OK, Json(response)).into_response(),
-        Ok(Err(error)) => (error.status, Json(error.body)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::internal(error.to_string())),
-        )
-            .into_response(),
-    }
-}
-
-/// `jazz.truncateHistory`: for the app's backend only (the admin secret).
-/// Truncates the history of the listed rows (SPEC 4 §4.10); see
-/// [`crate::portable::history`].
-pub(super) async fn truncate_history_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(request): Json<crate::portable::history::TruncateHistoryRequest>,
-) -> Response {
-    use crate::portable::history::{TruncateHistoryResponse, refusal_status};
-    if let Err(response) = require_admin(&state, &headers) {
-        return response;
-    }
-    let Some(runtime) = state.runtime_for_client() else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorResponse::internal("the app's runtime is not running"),
-        );
-    };
-    match runtime
-        .truncate_history(request.table.clone(), request.rows())
-        .await
-    {
-        Ok(Ok(truncation)) => Json(TruncateHistoryResponse::from(truncation)).into_response(),
-        Ok(Err(error)) => {
-            let status = StatusCode::from_u16(refusal_status(&error))
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let body = match status {
-                StatusCode::BAD_REQUEST => ErrorResponse::bad_request(error.message),
-                _ => ErrorResponse::internal(error.message),
-            };
-            error_response(status, body)
-        }
-        Err(error) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorResponse::internal(error),
-        ),
     }
 }
