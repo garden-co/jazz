@@ -1493,8 +1493,8 @@ fn a_resolution_past_the_inline_limit_is_read_whole() {
         };
         assert!(stored > 64 * 1024, "stored chunked: {stored} bytes");
     }
-    for i in 0..3 {
-        let reports = net.devices[i].client.take_reports();
+    for (i, device) in net.devices.iter().enumerate() {
+        let reports = device.client.take_reports();
         assert!(
             !reports.iter().any(|r| matches!(
                 r,

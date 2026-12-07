@@ -437,8 +437,8 @@ export const ciPartitions = Object.freeze({
     // integration tests; the lib unit tests of jazz-core and its layers
     // (jazz-model, jazz-protocol, jazz-db) and of jazz-e2ee-client; the
     // client's derivation, resolving and branch tests; jazz-codegen's
-    // encrypted bindings test; and the equivalence fuzz against a plaintext
-    // twin. A new gated test file must be added here too.
+    // encrypted bindings test; the equivalence fuzz against a plaintext
+    // twin; and the editors' check against what each writer typed. A new gated test file must be added here too.
     command("encrypted text merges with the e2ee-text-merge gate", "node", [
       "dev/gates/run-rust-tests.mjs",
       "--require-nextest",
@@ -472,6 +472,8 @@ export const ciPartitions = Object.freeze({
       "text_merge_branches",
       "--test",
       "e2ee_text_merge_equivalence",
+      "--test",
+      "e2ee_text_merge_editors",
       "--test",
       "encrypted",
       "--features",
