@@ -1307,6 +1307,7 @@ export class JazzClient {
 
   private registerSubscriptionRelease(handle: number, release: () => void): void {
     this.activeSubscriptionReleases.set(handle, release);
+    this.serverDemanded();
   }
 
   /**
@@ -1321,6 +1322,59 @@ export class JazzClient {
       this.transactionPreparations.size > 0 ||
       (this.runtime.uploadStatus?.().pending ?? 0) > 0
     );
+  }
+
+  /** Reads at the remote tier under way on this client (see {@link readingFromServer}). */
+  private serverReads = 0;
+  private readonly serverDemandListeners = new Set<() => void>();
+
+  /**
+   * @internal Whether work on this client needs its server now: what
+   * {@link holdsLiveWork} counts (subscriptions, open transactions, writes
+   * the server hasn't decided yet), or a read at the remote tier under way.
+   * A backend's link to a core that wakes on demand (`vercel()`) reconnects
+   * only while this holds; a backend that closes when idle stays open.
+   */
+  needsServer(): boolean {
+    return this.serverReads > 0 || this.holdsLiveWork();
+  }
+
+  /**
+   * @internal Call `listener`, synchronously, whenever work starts that
+   * needs the server: a remote read, a subscription, a transaction or a
+   * write. It runs before that work waits for the connection, so a link
+   * that went idle reconnects in time for it. Returns an unsubscribe.
+   */
+  onServerDemand(listener: () => void): () => void {
+    this.serverDemandListeners.add(listener);
+    return () => {
+      this.serverDemandListeners.delete(listener);
+    };
+  }
+
+  private serverDemanded(): void {
+    for (const listener of [...this.serverDemandListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        console.error("Jazz server demand listener failed", error);
+      }
+    }
+  }
+
+  /**
+   * @internal A read at the remote tier starts: it counts toward
+   * {@link needsServer} until the returned callback says it ended.
+   */
+  readingFromServer(): () => void {
+    this.serverReads++;
+    this.serverDemanded();
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.serverReads--;
+    };
   }
 
   private releaseSubscription(handle: number): void {
@@ -1467,6 +1521,7 @@ export class JazzClient {
         attribution,
       };
       this.transactionPreparations.set(id, state);
+      this.serverDemanded();
       state.pending = Promise.resolve().then(async () => {
         const assertCurrent = () => {
           if (this.discarded) throw new Error("Client discarded before transaction admission");
@@ -1486,6 +1541,7 @@ export class JazzClient {
     }
     const opened = this.runtime.beginTransaction(kind, id, this.writeContext(session, attribution));
     this.transactionPreparations.set(opened, { committing: false, session, attribution });
+    this.serverDemanded();
     return opened;
   }
 
@@ -1517,6 +1573,8 @@ export class JazzClient {
     txId: T,
     writer?: { session?: Session; attribution?: string },
   ): T {
+    // A committed write is on its way to the server.
+    this.serverDemanded();
     const observer = this.committedWriteObserver;
     if (!observer) return txId;
     const session = writer?.session;
