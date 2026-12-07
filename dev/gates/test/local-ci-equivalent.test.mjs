@@ -304,6 +304,20 @@ test("CI-equivalent workspace check compiles every target class with the require
       : item,
   );
   assert.throws(() => assertFullWorkspaceCoverage(missingFeature), /required CI feature selection/);
+
+  // Test, bench and example targets are linted, not only compiled (#5590).
+  const warningsAllowed = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: item.args.filter((arg) => arg !== "-D" && arg !== "warnings") }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(warningsAllowed), /deny every Clippy warning/);
+  const checkOnly = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: ["check", ...item.args.slice(1)] }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(checkOnly), /omits the workspace target-class/);
 });
 
 test("CI-equivalent partitions cannot silently substitute their Rust or TypeScript runners", () => {

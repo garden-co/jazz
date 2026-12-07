@@ -374,9 +374,7 @@ fn a_failed_put_keeps_the_bytes_and_is_retried() {
     let db = open(&path, Some(Arc::new(remote.clone()))).unwrap();
     insert(&db, 1, &value);
     remote.objects().failing = true;
-    let error = block_on(db.tick())
-        .err()
-        .expect("the tick reports the failure");
+    let error = block_on(db.tick()).expect_err("the tick reports the failure");
     assert_eq!(error.code, ErrorCode::Storage);
     assert_eq!(file_node_bytes(&path).1, 0, "nothing moved");
     assert_eq!(body(&db, 1), value);
@@ -527,7 +525,7 @@ fn a_host_batch_that_fails_is_retried_by_the_next() {
     insert(&db, 1, &value);
     remote.objects().failing = true;
     let done = run_elsewhere(db.take_chunk_io().unwrap().unwrap(), store.clone());
-    let error = block_on(db.finish_chunk_io(done)).err().expect("reported");
+    let error = block_on(db.finish_chunk_io(done)).expect_err("reported");
     assert_eq!(error.code, ErrorCode::Storage);
     assert_eq!(file_node_bytes(&path).1, 0);
     remote.objects().failing = false;
@@ -1235,7 +1233,7 @@ fn a_batch_counts_the_wrong_object_as_a_failed_fetch() {
         if let Some(io) = server.take_chunk_io().unwrap() {
             let done = run_elsewhere(io, store.clone());
             reported = done.fetches_failed();
-            let _ = server.finish_chunk_io(done);
+            let _ = block_on(server.finish_chunk_io(done));
             if reported.is_some() {
                 break;
             }
@@ -1976,15 +1974,16 @@ fn a_failing_directory_store_is_asked_again_after_waits_that_double_to_a_minute(
                 .all_serialized_query(&bytes, local(), None, None, None)
         );
     assert!(!rounds(&mut read, &sub, &server));
-    let mut asked = faulty.reads();
+    let first = faulty.reads();
     assert_eq!(
-        asked,
+        first,
         before + 1,
         "the pull's first node is read, and fails"
     );
     assert!(!rounds(&mut read, &sub, &server));
-    assert_eq!(faulty.reads(), asked, "not asked again on every tick");
-    for wait in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+    assert_eq!(faulty.reads(), first, "not asked again on every tick");
+    let waits = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
+    for (asked, wait) in (first..).zip(waits) {
         now += wait - 1;
         server.set_clock_for_test(Some(now));
         assert!(!rounds(&mut read, &sub, &server));
@@ -2001,7 +2000,6 @@ fn a_failing_directory_store_is_asked_again_after_waits_that_double_to_a_minute(
             asked + 1,
             "asked once after its {wait} ms wait"
         );
-        asked += 1;
     }
 
     // It answers again: the pull is served when its wait is over.

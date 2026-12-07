@@ -111,7 +111,7 @@ fn a_connection_opens_with_one_join_answered_by_one_welcome_ahead_of_rows() {
 
     assert_eq!(up.borrow().first(), Some(&"Join"));
     assert!(
-        !up.borrow().iter().any(|kind| *kind == "Schema"),
+        !up.borrow().contains(&"Schema"),
         "no switch: {:?}",
         up.borrow()
     );

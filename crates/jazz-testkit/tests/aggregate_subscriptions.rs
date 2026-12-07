@@ -1212,7 +1212,7 @@ async fn maintained_double_avg_of_two_max_values_stays_finite_and_retracts() {
                     "AVG of the first maximum is finite",
                 )
                 .await;
-            let second_delivery = avg_stream.delivered_deltas + 1;
+            let _second_delivery = avg_stream.delivered_deltas + 1;
 
             let (second, _, tx) = writer
                 .insert(
@@ -1242,7 +1242,7 @@ async fn maintained_double_avg_of_two_max_values_stays_finite_and_retracts() {
             assert!(visible_avg.is_finite(), "AVG must remain finite");
             assert_eq!(visible_avg, max, "AVG must equal f64::MAX exactly");
 
-            let first_delete_delivery = avg_stream.delivered_deltas + 1;
+            let _first_delete_delivery = avg_stream.delivered_deltas + 1;
             let tx = writer
                 .delete("metrics", first)
                 .expect("delete first maximum metric");
