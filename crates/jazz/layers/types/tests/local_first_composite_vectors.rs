@@ -11,13 +11,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jazz_types::identity::{
     COMPOSITE_PUBLIC_KEY_BYTES, COMPOSITE_SIGNATURE_BYTES, COMPOSITE_TOKEN_CONTEXT,
-    CompositeSigningKey, DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM, DEVICE_ACCOUNT_KEY_VERSION,
-    DEVICE_ACCOUNT_PUBLISH_CONTEXT, DeviceAccountKeyPublish, SelfSignedCheck, SignInMechanism,
-    VerifiedSelfSigned, derive_ml_dsa_seed, derive_user_id, derive_verifying_key,
-    device_account_publish_signing_input, mint_jazz_composite_token_at, self_signed_token_mechanism,
-    sign_device_account_challenge_composite, sign_device_account_key_publish,
-    verify_composite_signature, verify_device_account_challenge_any,
-    verify_device_account_key_publish_at, verify_self_signed_proof_with_key_at,
+    CompositeSigningKey, DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM,
+    DEVICE_ACCOUNT_KEY_VERSION, DEVICE_ACCOUNT_PUBLISH_CONTEXT, DeviceAccountKeyPublish,
+    SelfSignedCheck, SignInMechanism, VerifiedSelfSigned, derive_ml_dsa_seed, derive_user_id,
+    derive_verifying_key, device_account_publish_signing_input, mint_jazz_composite_token_at,
+    self_signed_token_mechanism, sign_device_account_challenge_composite,
+    sign_device_account_key_publish, verify_composite_signature,
+    verify_device_account_challenge_any, verify_device_account_key_publish_at,
+    verify_self_signed_proof_with_key_at,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;

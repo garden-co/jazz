@@ -1171,7 +1171,8 @@ pub fn verify_device_account_key_publish_at(
     app: Uuid,
     now_seconds: u64,
 ) -> Result<VerifiedDeviceAccountKeyPublish, DeviceAccountKeyPublishError> {
-    if publish.mechanism != DEVICE_ACCOUNT_KEY_MECHANISM || publish.version != DEVICE_ACCOUNT_KEY_VERSION
+    if publish.mechanism != DEVICE_ACCOUNT_KEY_MECHANISM
+        || publish.version != DEVICE_ACCOUNT_KEY_VERSION
     {
         return Err(DeviceAccountKeyPublishError::UnsupportedMechanism(format!(
             "{}/{}",
