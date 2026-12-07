@@ -2335,6 +2335,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
+                serializable_unit: Cell::new(false),
                 origin_lookups: Cell::new(0),
                 core_merge_write: Cell::new(false),
                 unit_shape: Cell::new((0, false)),
@@ -9329,6 +9330,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 None => return Ok(None),
             },
         };
+        // A serializable write never reaches the merge (`INV-TX-20`): one
+        // whose row has a version its writer never saw is refused once the
+        // unit is applied (`check_serializable_bases`), and over a current
+        // image the decision would take the fast path. It stands as sent,
+        // with no decision and no mark.
+        if self.serializable_unit.get() {
+            if !text_marks::sealed_text(column) {
+                self.as_sent
+                    .borrow_mut()
+                    .entry(version)
+                    .or_default()
+                    .insert(column.stored.clone(), None);
+            }
+            return Ok(None);
+        }
         // Decide first, from metadata alone, for every text column.
         self.decide_text(table, row, held, (key, seq), &source, column, value)
             .await?;
@@ -9456,6 +9472,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<Option<(String, Sql)>, Error> {
+        debug_assert!(
+            !self.serializable_unit.get(),
+            "a serializable write reached the text merge (INV-TX-20)"
+        );
         let Some(held) = held else {
             return Ok(None);
         };
@@ -11751,6 +11771,10 @@ struct Store<
     /// Whether this store is admitting an upload as the authority, which
     /// alone records marks and copies (E2EE §5.7).
     pub(crate) deciding: Cell<bool>,
+    /// Whether the upload being applied is a serializable unit: its writes
+    /// never reach the text merge (SPEC 3 §3.7, `INV-TX-20`), so no merge
+    /// decision, plaintext merge or mark is made for it.
+    pub(crate) serializable_unit: Cell<bool>,
     /// How many mark lookups cell origins have made.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) origin_lookups: Cell<u64>,
@@ -14585,6 +14609,9 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                             include_deleted,
                             cut,
                             view: through.view.clone(),
+                            // A `LocalOnly` read asks for nothing, not even
+                            // missing merge inputs (E2EE §4.6).
+                            local_only: tier == ReadTier::LocalOnly,
                             ..ReadSpec::default()
                         };
                         // Judged by its answer's listing, it reads
