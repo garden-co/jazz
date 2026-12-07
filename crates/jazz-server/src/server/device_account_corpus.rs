@@ -17,7 +17,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use jazz::tools::AppId;
-use jazz::tools::identity::{derive_user_id, sign_device_account_key_publish};
+use jazz::tools::identity::{
+    DEVICE_ACCOUNT_ISSUER, derive_user_id, sign_device_account_key_publish,
+};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -31,7 +33,7 @@ const FIXTURE: &str = concat!(
     "/fixtures/server-device-account-tables-v1/jazz.sqlite.gz.base64"
 );
 /// SHA-256 of the decoded file.
-const SHA256: &str = "4f7d05b4acacffecd3e7cfd7c119db4e25251d45f0c6b6fa9a74b0edd638e9e8";
+const SHA256: &str = "5e02a802fbbf5bc9752cd0e05c30486a13e867461befb6c99359687ec6d3df6c";
 const ADMIN_SECRET: &str = "corpus-admin";
 /// The seed of the account that published.
 const SEED: [u8; 32] = [7; 32];
@@ -131,8 +133,18 @@ async fn produce_server_device_account_tables_v1() {
     let dir = tempfile::tempdir().unwrap();
     {
         let server = open(dir.path()).await;
-        let published = ok(&server, "publish-device-account-key", publish()).await;
-        println!("ACCOUNT: {}", published["account"]);
+        ok(&server, "publish-device-account-key", publish()).await;
+        // A publish founds nothing: the device's composite sign-in does.
+        let founded = ok(
+            &server,
+            "found-local-first",
+            json!({
+                "identity": { "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject() },
+                "proofMechanism": "jazz.sign.mldsa65-ed25519/1",
+            }),
+        )
+        .await;
+        println!("ACCOUNT: {}", founded["account"]);
         ok(
             &server,
             "device-account-settings",

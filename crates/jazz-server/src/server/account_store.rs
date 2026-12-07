@@ -98,12 +98,10 @@ impl StoredAccountRegistry {
     pub(crate) fn publish_device_account_key(
         &mut self,
         verified: &jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
-        app: Uuid,
     ) -> Result<crate::portable::device_account_keys::PublishOutcome, RegistryError> {
         self.storage
             .request(|reply| HostJob::PublishDeviceAccountKey {
                 verified: verified.clone(),
-                app,
                 reply,
             })
             .map_err(unavailable)?

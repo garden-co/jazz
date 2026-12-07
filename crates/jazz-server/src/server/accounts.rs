@@ -38,7 +38,6 @@ enum Request {
     ),
     PublishDeviceAccountKey(
         Box<VerifiedDeviceAccountKeyPublish>,
-        uuid::Uuid,
         oneshot::Sender<Result<PublishOutcome, RegistryError>>,
     ),
     DeviceAccountKey(
@@ -167,16 +166,9 @@ impl AccountRegistryOwner {
                             // requests keep one key between them.
                             let _ = response.send(registry.backend_signing_key());
                         }
-                        Request::PublishDeviceAccountKey(verified, app, response) => {
-                            let result = registry.publish_device_account_key(&verified, app);
-                            // A first publish may found the identity's account.
-                            if !matches!(
-                                result,
-                                Ok(PublishOutcome::Conflict | PublishOutcome::Refused)
-                            ) {
-                                notify.send_modify(|revision| *revision = revision.wrapping_add(1));
-                            }
-                            let _ = response.send(result);
+                        Request::PublishDeviceAccountKey(verified, response) => {
+                            // A publish never founds: no assignment changes.
+                            let _ = response.send(registry.publish_device_account_key(&verified));
                         }
                         Request::DeviceAccountKey(subject, response) => {
                             let _ = response.send(registry.device_account_key(&subject));
@@ -332,9 +324,8 @@ impl AccountRegistryOwner {
     pub(crate) async fn publish_device_account_key(
         &self,
         verified: VerifiedDeviceAccountKeyPublish,
-        app: uuid::Uuid,
     ) -> Result<PublishOutcome, RegistryError> {
-        self.ask(|reply| Request::PublishDeviceAccountKey(Box::new(verified), app, reply))
+        self.ask(|reply| Request::PublishDeviceAccountKey(Box::new(verified), reply))
             .await
     }
 
