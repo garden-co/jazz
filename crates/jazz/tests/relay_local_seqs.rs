@@ -4,9 +4,8 @@
 //! their own (between the accepted versions and the tab's), so the two
 //! numberings never collide in a tab's history.
 
+use crate::common::duplex_transport;
 use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -146,7 +145,7 @@ impl Net {
         };
         net.worker_online();
         for i in 0..tabs {
-            let tab = open_in(schema(), WORKER + 1 + i as u8, tab_author.clone());
+            let tab = open_in(schema(), WORKER + 1 + i as u8, tab_author);
             jazz::db::block_on(tab.set_non_durable_client());
             jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
             let (client_side, server_side) = duplex();
@@ -158,7 +157,7 @@ impl Net {
                         inner: server_side,
                         sent: Rc::clone(&sent),
                     }),
-                    tab_author.clone(),
+                    tab_author,
                 )
                 .unwrap();
             net.to_tabs.push(sent);
@@ -171,7 +170,7 @@ impl Net {
         let (client_side, server_side) = duplex();
         self.worker_up = Some(block_on(self.worker.connect_upstream(client_side)));
         self.core
-            .accept_subscriber(server_side, self.worker_as.clone())
+            .accept_subscriber(server_side, self.worker_as)
             .unwrap();
         jazz::db::block_on(self.worker.set_remote_link_hint(RemoteLinkHint::Live));
     }

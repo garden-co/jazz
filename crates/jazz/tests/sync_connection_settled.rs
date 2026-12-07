@@ -605,7 +605,7 @@ fn relay_passes_on(release: fn(&SyncMessage) -> bool) {
     pump3(&server, &relay, &tab);
     assert_eq!(a.titles(), titles(&["a before"]));
     let held = std::mem::take(&mut *link.held.borrow_mut());
-    let (go, stay): (Vec<_>, Vec<_>) = held.into_iter().partition(|m| release(m));
+    let (go, stay): (Vec<_>, Vec<_>) = held.into_iter().partition(release);
     assert!(!go.is_empty(), "something to release");
     *link.held.borrow_mut() = stay;
     link.to_client.borrow_mut().extend(go);
