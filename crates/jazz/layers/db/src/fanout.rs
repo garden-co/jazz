@@ -668,8 +668,8 @@ struct RootPlans {
 
 const ROOT_PLANS_MAX: usize = 32;
 
-/// `prepared` narrowed to the root rows `ids` (as a root filter, unordered
-/// and unbounded): a re-check's query.
+/// Recheck the changed root rows without a limit. A cursor needs the
+/// original order to decide which side of its boundary each row falls on.
 fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
     let mut prepared = prepared.clone();
     prepared.query.filters.push(crate::query::Predicate::In(
@@ -679,7 +679,9 @@ fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
             .map(crate::query::Operand::Literal)
             .collect(),
     ));
-    prepared.query.order_by.clear();
+    if prepared.query.after.is_none() {
+        prepared.query.order_by.clear();
+    }
     prepared.query.limit = None;
     prepared
 }
@@ -1325,7 +1327,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .to_owned();
         // With relations, the watches must also allow it: decided at each
         // refresh (`Group::rechecks`), as `refresh_where` rebuilds them.
-        let recheck = recheckable(&prepared.query, &root, &read, compiled);
+        // The incremental recheck keys rows by ID alone. A page over all
+        // branches may hold two occurrences of the same ID at different positions.
+        let branched_page = (prepared.query.after.is_some() || prepared.query.limit.is_some())
+            && prepared
+                .source_schema(&self.owner())
+                .tables
+                .get(&prepared.query.table)
+                .is_some_and(|table| !table.branch_by.is_empty());
+        let recheck = !branched_page && recheckable(&prepared.query, &root, &read, compiled);
         let branches = view_branches(
             prepared.schema.as_ref().unwrap_or(&self.owner()),
             &read,
@@ -3483,7 +3493,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         let was_awaiting = std::mem::take(&mut group.awaiting);
         group.set_unreadable(unreadable);
-        if let Some(mut event) = diff(&group.rows, &rows) {
+        if let Some(mut event) = diff(&group.rows, &rows, &group.unreadable) {
             self.add_splices(group, &prior, &mut event).await;
             group.push(event);
         } else if was_awaiting {
@@ -4674,13 +4684,22 @@ fn new_version(prior: &CurrentRow, row: &CurrentRow) -> bool {
     prior.seq != row.seq && (prior.seq.accepted() || !row.seq.accepted())
 }
 
-fn diff(before: &[CurrentRow], after: &[CurrentRow]) -> Option<SubscriptionEvent> {
+fn diff(
+    before: &[CurrentRow],
+    after: &[CurrentRow],
+    unreadable: &Arc<[UnreadableRow]>,
+) -> Option<SubscriptionEvent> {
     let old: HashMap<RowKey, (usize, &CurrentRow)> = before
         .iter()
         .enumerate()
         .map(|(i, row)| (row_key(row), (i, row)))
         .collect();
     let new: BTreeSet<RowKey> = after.iter().map(row_key).collect();
+    // Branch-local rows can share a public result key. An ID-keyed patch
+    // cannot address those occurrences individually; publish their ordered page.
+    if old.len() != before.len() || new.len() != after.len() {
+        return (before != after).then(|| opening(after, unreadable));
+    }
     let moved = moved_rows(before, after, &new);
     let mut added = Vec::new();
     let mut updated = Vec::new();

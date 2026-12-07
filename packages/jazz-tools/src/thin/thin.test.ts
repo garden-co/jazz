@@ -631,6 +631,27 @@ describe("thin client", () => {
     stopBob();
   }, 60_000);
 
+  it("applies the same cursor to a thin read and subscription", async () => {
+    const db = await thinDb(await startServer());
+    for (const text of ["first", "second", "third"]) {
+      await db.insert(app.notes, { text, done: false }).wait({ tier: "global" });
+    }
+    const ordered = app.notes.orderBy("id");
+    const rows = await db.all(ordered);
+    expect(rows).toHaveLength(3);
+    const page = ordered.after(rows[0]!).limit(1);
+    expect(await db.all(page)).toEqual(rows.slice(1, 2));
+    let ids: string[] = [];
+    const stop = db.subscribe(page, (next) => {
+      ids = next.map((row) => row.id);
+    });
+    try {
+      await expect.poll(() => ids).toEqual([rows[1]!.id]);
+    } finally {
+      stop();
+    }
+  });
+
   it("reopens live queries after a reconnect, replacing what they delivered", async () => {
     const server = await startServer();
     const db = await thinDb(server);

@@ -4659,13 +4659,17 @@ pub(crate) fn remote_query(query: &Query) -> std::borrow::Cow<'_, Query> {
     // A gather's closure runs through rows its later filters (or window)
     // leave out: the replica holds the whole closure and narrows it itself.
     if !query.reachable.is_empty()
-        && (!query.filters.is_empty() || query.limit.is_some() || query.offset > 0)
+        && (!query.filters.is_empty()
+            || query.after.is_some()
+            || query.limit.is_some()
+            || query.offset > 0)
     {
         let mut closure = query.clone();
         closure.filters.clear();
         closure.aggregate = None;
         closure.select = None;
         closure.order_by.clear();
+        closure.after = None;
         closure.limit = None;
         closure.offset = 0;
         return std::borrow::Cow::Owned(closure);
@@ -20260,9 +20264,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         request_scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         coverage: Option<&dyn Fn() -> bool>,
     ) -> Result<(SerializedReadResult, Vec<UnreadableRow>), Error> {
-        let query: Query = jazz_model::query::decode_client_query_postcard(query)
-            .map_err(|e| Error::new(ErrorCode::Query, format!("undecodable query: {e}")))?;
-        let mut prepared = self.prepare_query(&query)?;
+        let mut prepared = self.prepare_client_query(query)?;
         // An explicit identity reads what its policies let it see.
         let identity = request_scope.as_ref().map(|(author, _)| *author);
         if let Some((author, claims)) = request_scope {
