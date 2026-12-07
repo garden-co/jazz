@@ -865,14 +865,13 @@ impl Endpoint {
             return Ok(Response::text(401, "invalid_local_first_proof"));
         };
         // A composite proof counts only with the key its identity published.
-        if let Some(key) = &verified.composite_public_key
-            && self
-                .published_key(&verified.user_id.to_string())
-                .await
-                .as_ref()
-                != Some(key)
-        {
-            return Ok(Response::text(401, "invalid_local_first_proof"));
+        // A core that can't say is an outage (503), never a bad proof.
+        if let Some(key) = &verified.composite_public_key {
+            match self.published_key(&verified.user_id.to_string()).await {
+                Ok(published) if published.as_ref() == Some(key) => {}
+                Ok(_) => return Ok(Response::text(401, "invalid_local_first_proof")),
+                Err(()) => return Ok(Response::text(503, "account_registry_unavailable")),
+            }
         }
         let subject = verified.user_id;
         // The core applies the app's stage to what proved the key. Named only
@@ -1110,7 +1109,8 @@ impl Endpoint {
                 if jazz::tools::identity::self_signed_token_mechanism(token)
                     == jazz::tools::identity::SignInMechanism::Composite =>
             {
-                Some(self.published_key(subject).await?)
+                // A core that can't say leaves the founding unsaid.
+                Some(self.published_key(subject).await.ok()??)
             }
             _ => None,
         };
@@ -1435,9 +1435,9 @@ impl Endpoint {
     }
 
     /// The composite key `subject` published, asked of the core once and kept:
-    /// it never changes once written. `None` for none, or a core that can't
-    /// say (an older one answers 404 too).
-    async fn published_key(&self, subject: &str) -> Option<Vec<u8>> {
+    /// it never changes once written. `Ok(None)` for none (a 404, which an
+    /// older core answers too; never kept), `Err` for a core that can't say.
+    async fn published_key(&self, subject: &str) -> std::result::Result<Option<Vec<u8>>, ()> {
         if let Some(key) = self
             .inner
             .published_keys
@@ -1445,23 +1445,28 @@ impl Endpoint {
             .unwrap_or_else(|e| e.into_inner())
             .get(subject)
         {
-            return Some(key.clone());
+            return Ok(Some(key.clone()));
         }
-        let body = self
+        // Only a 404 means "no key"; anything else is a core that can't say.
+        let body = match self
             .admin("device-account-key", json!({ "subject": subject }))
             .await
-            .ok()?;
-        let answer: Value = serde_json::from_str(&body).ok()?;
+        {
+            Ok(body) => body,
+            Err(Refused::Coded(404, _) | Refused::Status(404)) => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let answer: Value = serde_json::from_str(&body).map_err(|_| ())?;
         if answer["mechanism"] != jazz::tools::identity::DEVICE_ACCOUNT_KEY_MECHANISM
             || answer["version"] != jazz::tools::identity::DEVICE_ACCOUNT_KEY_VERSION
         {
-            return None;
+            return Ok(None);
         }
         let key = base64::Engine::decode(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            answer["publicKey"].as_str()?,
+            answer["publicKey"].as_str().ok_or(())?,
         )
-        .ok()?;
+        .map_err(|_| ())?;
         let mut keys = self
             .inner
             .published_keys
@@ -1471,7 +1476,7 @@ impl Endpoint {
             keys.clear();
         }
         keys.insert(subject.to_owned(), key.clone());
-        Some(key)
+        Ok(Some(key))
     }
 
     /// A device account publishes its composite key

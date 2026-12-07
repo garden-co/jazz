@@ -248,7 +248,12 @@ pub(crate) async fn publish_key(
         return Ok(false);
     };
     match response.status().as_u16() {
-        200 => Ok(true),
+        // A 200 counts only with the answer a backend that took the publish
+        // gives (a proxy or an unrelated route can also say 200).
+        200 => Ok(response
+            .json::<serde_json::Value>()
+            .await
+            .is_ok_and(|answer| answer["published"] == true && answer["account"].is_string())),
         426 => Err(Error::Refused(UPDATE_REQUIRED.into())),
         _ => Ok(false),
     }
