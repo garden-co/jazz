@@ -49,7 +49,9 @@ enum Found<T> {
 }
 
 /// The cell a derivation is for: table (its name and stored name), row,
-/// branch key and column.
+/// branch key and column; and the cut of the read it is for, if the read
+/// has one (a serializable transaction's snapshot, or a replica's read
+/// held at its upstream position).
 #[derive(Clone, Copy)]
 struct Cell<'a> {
     table: &'a str,
@@ -57,6 +59,7 @@ struct Cell<'a> {
     row: RowUuid,
     key: &'a [u8],
     column: &'a crate::values::Column,
+    cut: Option<&'a crate::compile::Cut>,
 }
 
 /// An input as found: a stored cell, or the mark it is pending at.
@@ -69,6 +72,8 @@ enum Ref {
 /// A mark as gathered.
 struct Loaded {
     resolution: Option<MergeResolution>,
+    /// A resolution stored after the read's cut ([`MergeMark::after_cut`]).
+    after_cut: Option<MergeResolution>,
     inputs: Option<([Ref; 3], Vec<Vec<u8>>)>,
     row: Option<MergeMarkRow>,
 }
@@ -156,8 +161,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The effective-value inputs of the encrypted text cells of `rows`,
-    /// which `prepared` read, for the hooks that open them (H12); with
-    /// `fetch`, what is missing is asked for upstream. Empty
+    /// which `prepared` read at `cut` (none: the store's current state),
+    /// for the hooks that open them (H12); with `fetch`, what is missing
+    /// is asked for upstream. A resolution the cut does not see goes to the
+    /// hooks as [`MergeMark::after_cut`]: they derive the mark as the cut
+    /// shows it (E2EE §5.7 "Serializable transactions", SPEC 3
+    /// `INV-TX-14`), and take that resolution only where they cannot,
+    /// rather than leave the cell `merge-pending`. Empty
     /// without the `e2ee-text-merge` gate, for a table with no encrypted
     /// text column, and for an aggregate.
     pub(crate) async fn merge_cells(
@@ -165,6 +175,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         prepared: &PreparedQuery,
         rows: &[CurrentRow],
         view: Option<&crate::compile::View>,
+        cut: Option<&crate::compile::Cut>,
         fetch: bool,
     ) -> Result<MergeCells, Error> {
         let mut out = MergeCells::new();
@@ -211,6 +222,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     row: row.id,
                     key: &key,
                     column,
+                    cut,
                 };
                 match self.cell_derivation(cell, image, &mut fetches).await? {
                     Found::Held(None) => {}
@@ -605,7 +617,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // as a resolved mark whose own inputs are not held is (`load_mark`).
         // They go unchecked (`merge-mismatch` needs the inputs), and a
         // `merged` value that does not decrypt reads `invalid-ciphertext`
-        // rather than being derived from them.
+        // rather than being derived from them. A mark resolved after the
+        // read's cut counts as resolved here too: when a mark below it is
+        // missing this device cannot derive it, and the hooks take that
+        // resolution (`MergeMark::after_cut`); when none is, it is derived
+        // as the cut shows it.
         let mut needed = vec![top.clone()];
         let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
         while let Some(mark) = needed.pop() {
@@ -619,6 +635,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let found = &loaded[&mark];
             if found.resolution.is_none()
+                && found.after_cut.is_none()
                 && let Some((refs, _)) = &found.inputs
             {
                 for input in refs {
@@ -694,6 +711,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     key: mark.0.clone(),
                     at: mark.1,
                     resolution: found.resolution.clone(),
+                    after_cut: found.after_cut.clone(),
                     inputs: found.inputs.as_ref().map(|(refs, chain)| MergeInputs {
                         base: input(&refs[0]),
                         held: input(&refs[1]),
@@ -727,11 +745,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?;
         let mut mark = None;
         let mut resolution = None;
+        // A resolution accepted after the read's cut: the mark is resolved,
+        // but not at the cut. The hooks derive it as the cut shows it, and
+        // take this resolution only where they cannot.
+        let mut after_cut = None;
         for image in &images {
             match self.merge_text(&merges, image, "role").await?.as_deref() {
                 Some("mark") => mark = Some(image),
                 Some("resolution") => {
-                    resolution = Some(
+                    let seen = cell.cut.is_none_or(|cut| cut.sees((image.at, None)));
+                    *(if seen {
+                        &mut resolution
+                    } else {
+                        &mut after_cut
+                    }) = Some(
                         match self.merge_text(&merges, image, "kind").await?.as_deref() {
                             Some("merged") => MergeResolution::Merged(
                                 self.merge_bytes(&merges, image, "value")
@@ -745,9 +772,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => {}
             }
         }
-        // What a resolution of it repeats: only a pending mark needs it.
+        // At most one resolution per mark (the first is final, R20).
+        debug_assert!(
+            resolution.is_none() || after_cut.is_none(),
+            "a mark with two resolutions"
+        );
+        // What a resolution of it repeats: only a pending mark needs it
+        // (one resolved after the cut is not offered for resolving again).
         let mark_row = match mark {
-            Some(image) if resolution.is_none() => self.mark_row(&merges, image).await?,
+            Some(image) if resolution.is_none() && after_cut.is_none() => {
+                self.mark_row(&merges, image).await?
+            }
             _ => None,
         };
         let fetch = (
@@ -764,16 +799,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(Found::Held(Loaded {
                 resolution,
+                after_cut,
                 inputs: None,
                 row: mark_row,
             }));
         }
         let Some(mark) = mark else {
-            // A resolution stands without its mark; a mark this store does
-            // not hold yet is fetched with its inputs.
-            if resolution.is_some() {
+            // A resolution stands without its mark, one after the cut
+            // included (nothing could derive it here); a mark this store
+            // does not hold yet is fetched with its inputs.
+            if resolution.is_some() || after_cut.is_some() {
                 return Ok(Found::Held(Loaded {
                     resolution,
+                    after_cut,
                     inputs: None,
                     row: None,
                 }));
@@ -791,14 +829,30 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 fetches.rows.extend(own.rows);
                 Found::Held(Loaded {
                     resolution,
+                    after_cut,
                     inputs: Some(inputs),
                     row: mark_row,
                 })
             }
             (Found::Missing, Some(resolution)) => Found::Held(Loaded {
                 resolution: Some(resolution),
+                after_cut,
                 inputs: None,
                 row: mark_row,
+            }),
+            // Inputs not held: this device cannot derive it at the cut, so
+            // the resolution stored since gives its value, without fetching
+            // the inputs first. "Cannot derive" means from what the device
+            // holds now, not what it could fetch: a mark at or before the
+            // cut has one effective value whenever its resolution arrives
+            // (E2EE §5.7 "Branches"), so fetching would only re-derive it,
+            // and could differ only for a wrong resolution
+            // (`merge-mismatch`).
+            (Found::Missing, None) if after_cut.is_some() => Found::Held(Loaded {
+                resolution: None,
+                after_cut,
+                inputs: None,
+                row: None,
             }),
             (Found::Missing, None) => {
                 fetches.marks.extend(own.marks);

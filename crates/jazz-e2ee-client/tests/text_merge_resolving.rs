@@ -2,7 +2,9 @@
 //! §5.7 "Resolving", R20, `INV-E2EE-MERGE-4`): the writer after its own
 //! write, a live query after the resolution delay, a client writing the
 //! row; never a one-shot read, never inside an app's transaction, one
-//! resolution per commit.
+//! resolution per commit. A resolution adds no version, so it never makes
+//! a serializable transaction conflict, and one arriving after a
+//! transaction's snapshot leaves its reads as they were.
 //!
 //! ```text
 //!   alice-0 (editor) ─┐                 ┌─ resolve pass: due marks ──► one resolution per commit
@@ -29,8 +31,8 @@ use std::time::Duration;
 
 use common::{ALICE, ENVIRONMENT, app_id, new_space_key, text};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport, TransportError, Upstream,
-    block_on,
+    Db, DbConfig, DbIdentity, Error, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
+    Upstream, block_on,
 };
 use jazz::e2ee::{E2eeDeclarations, EncryptedColumn, EncryptionEntry, PlainType, TextMerge};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -41,9 +43,10 @@ use jazz::tools::deployment::artifact::system_tables::{
     MERGE_RESOLUTIONS, merge_resolutions_table,
 };
 use jazz::tools::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnType, Operation, PolicyExpr, RowDescriptor,
-    Schema, TableName, TablePolicies, TableSchema,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, OpenTransactionId, Operation, PolicyExpr,
+    RowDescriptor, Schema, TableName, TablePolicies, TableSchema,
 };
+use jazz::tx::DurabilityTier;
 use jazz::wire::{WireFeatures, current_wire_features};
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::registry::Registry;
@@ -145,10 +148,57 @@ fn declarations() -> E2eeDeclarations {
 struct Pipe {
     out: Rc<RefCell<VecDeque<SyncMessage>>>,
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+    /// A device's end, whose uploads [`HELD_BACK`] may spoil.
+    client: bool,
+    /// Every message this end sent, when kept.
+    sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+}
+
+thread_local! {
+    /// A test's devices never get a resolution of the mark at this seq
+    /// accepted: a resolver's upload of it arrives with a wrong inputs
+    /// digest, which the authority refuses (`stale-inputs`).
+    static HELD_BACK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Spoil the inputs digest of each resolution of the mark at `at` that
+/// `message` uploads.
+fn spoil_resolutions_of(message: &mut SyncMessage, at: i64) {
+    let SyncMessage::Commit { ops, .. } = message else {
+        return;
+    };
+    for op in ops.iter_mut() {
+        let jazz::db::WireWrite::Insert { table, cells, .. } = &mut op.write else {
+            continue;
+        };
+        // Cells travel under their stored names (`at~…`).
+        let named = |cells: &BTreeMap<String, Value>, name: &str| {
+            cells
+                .keys()
+                .find(|key| key.split('~').next() == Some(name))
+                .cloned()
+        };
+        if table != MERGE_RESOLUTIONS
+            || named(cells, "at").and_then(|key| cells.get(&key).cloned()) != Some(Value::I64(at))
+        {
+            continue;
+        }
+        if let Some(key) = named(cells, "inputs") {
+            cells.insert(key, Value::Bytes(vec![0; 16]));
+        }
+    }
 }
 
 impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+    fn send(&mut self, mut message: SyncMessage) -> Result<(), TransportError> {
+        if self.client
+            && let Some(at) = HELD_BACK.get()
+        {
+            spoil_resolutions_of(&mut message, at);
+        }
+        if let Some(sent) = &self.sent {
+            sent.borrow_mut().push(message.clone());
+        }
         self.out.borrow_mut().push_back(message);
         Ok(())
     }
@@ -168,11 +218,24 @@ fn author(i: usize) -> AuthorSubject {
 
 /// Link `client` to `server` as session `who` with `role`.
 fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
+    link_logged(server, client, who, role, None)
+}
+
+/// [`link`], keeping what `client` sends in `sent`.
+fn link_logged(
+    server: &Db,
+    client: &Db,
+    who: AuthorSubject,
+    role: &str,
+    sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+) -> Upstream {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let upstream = block_on(client.connect_upstream(Box::new(Pipe {
         out: up.clone(),
         inbound: down.clone(),
+        client: true,
+        sent,
     })));
     let claims = BTreeMap::from([(
         jazz::query::provider_claim_key("role"),
@@ -182,6 +245,8 @@ fn link(server: &Db, client: &Db, who: AuthorSubject, role: &str) -> Upstream {
         Box::new(Pipe {
             out: down,
             inbound: up,
+            client: false,
+            sent: None,
         }),
         who,
         Some(claims.clone()),
@@ -206,6 +271,8 @@ struct Net {
     server: Db,
     devices: Vec<Device>,
     space: uuid::Uuid,
+    /// The project's key, which every device holds.
+    key: Option<jazz_e2ee::protocol::content::HeldSpace>,
 }
 
 /// Each device's role: device 2 is a reader.
@@ -228,6 +295,7 @@ impl Net {
             server,
             devices: Vec::new(),
             space: uuid::Uuid::nil(),
+            key: None,
         };
         let mut key = None;
         for (i, role) in roles.into_iter().enumerate() {
@@ -296,8 +364,68 @@ impl Net {
                 .record_fixture_rotation_check(held.address());
             block_on(net.devices[i].client.keep(held)).unwrap();
         }
+        net.key = key;
         net.sync_all();
         net
+    }
+
+    /// Another of alice's devices (node `node`), an editor holding the
+    /// project's key, linked and holding the docs through a live query of
+    /// their title alone: it receives rows, marks and resolutions, and never
+    /// derives `body` live, so it never fetches merge inputs. `tick` syncs it.
+    fn late_device(&self, node: u8) -> (E2eeClient, Db, Upstream) {
+        self.late_device_logged(node, None)
+    }
+
+    /// [`Self::late_device`], keeping what it sends in `sent`.
+    fn late_device_logged(
+        &self,
+        node: u8,
+        sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+    ) -> (E2eeClient, Db, Upstream) {
+        let client = block_on(E2eeClient::open(ClientConfig {
+            store: Rc::new(MemoryStore::new()),
+            declarations: declarations(),
+            account_id: ALICE.to_owned(),
+            registry: Registry::builtin(),
+            random: Box::new(OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        client.advance_settle_clock(Duration::ZERO);
+        let who = AuthorSubject::for_test_bytes([node; 16]);
+        let db = block_on(Db::open(
+            DbConfig::new(
+                schema(),
+                DbIdentity {
+                    node: NodeUuid::from_bytes([node; 16]),
+                    author: who,
+                },
+            )
+            .with_e2ee(client.hooks()),
+        ))
+        .unwrap();
+        let link = link_logged(&self.server, &db, who, "editor", sent);
+        let tick = || {
+            for _ in 0..12 {
+                block_on(db.tick()).unwrap();
+                block_on(self.server.tick()).unwrap();
+            }
+            block_on(db.tick()).unwrap();
+        };
+        tick();
+        assert!(block_on(client.prepare(&db)).unwrap());
+        let held = self.key.clone().unwrap();
+        client.record_fixture_rotation_check(held.address());
+        block_on(client.keep(held)).unwrap();
+        let titles = Query::from("docs").select(["title"]);
+        // Kept open by the database for as long as it runs.
+        std::mem::forget(
+            block_on(db.subscribe(&db.prepare_query(&titles).unwrap(), Default::default()))
+                .unwrap(),
+        );
+        tick();
+        (client, db, link)
     }
 
     fn sync(&self, online: &[usize]) {
@@ -857,4 +985,386 @@ fn a_refused_resolution_never_reaches_the_app() {
         (0, true),
         "counted as the app's refused upload"
     );
+}
+
+// ---- serializable transactions ----
+
+/// `row`'s body as a read in the open transaction `open` of `db` shows it,
+/// locally (the transaction's first read pins its snapshot).
+fn tx_body(db: &Db, open: OpenTransactionId, row: RowUuid) -> Result<Option<String>, Error> {
+    let rows = block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))?;
+    let Some(row) = rows.iter().find(|r| r.row_uuid() == row) else {
+        return Ok(None);
+    };
+    Ok(match row.cell("body") {
+        Some(Value::String(text)) => Some(text),
+        other => panic!("not text: {other:?}"),
+    })
+}
+
+/// Contract: a resolution adds no version, so one accepted between a
+/// serializable transaction's read of the row and its commit causes no
+/// `SerializationConflict` (protocol §5.7 "Serializable transactions",
+/// SPEC 3 §3.7 `RowRead`), just as a plaintext merged value is fixed when
+/// it is accepted. The transaction's edit of the body, built on the merge
+/// it read, commits over the pending mark without a new mark: it saw every
+/// version of the row, so it never reaches the merge path.
+///
+/// ```text
+/// alice-0 ──begin serializable──read "a B C"─────────────edit, commit──► accepted
+/// alice-1 (wrote the marked edit) ──resolve──► authority ─┘ (no version)
+/// ```
+#[test]
+fn a_resolution_between_a_serializable_read_and_its_commit_is_no_conflict() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    assert_eq!(net.rows("mark").len(), 1);
+    let db = &net.devices[0].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    assert_eq!(
+        tx_body(db, open, row).unwrap().as_deref(),
+        Some("a B C"),
+        "the transaction reads the merge"
+    );
+    // The marked write's writer resolves; device 0 receives the resolution.
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1, "resolved mid-transaction");
+    block_on(db.tx_ref(open).update(
+        "docs",
+        row,
+        BTreeMap::from([("body".to_owned(), text("a B C d"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    let receipt = block_on(db.commit_serializable_handle(open)).unwrap();
+    net.sync_all();
+    block_on(db.wait_for_transaction(receipt.0, DurabilityTier::Global))
+        .expect("no serialization conflict");
+    assert_eq!(
+        net.rows("mark").len(),
+        1,
+        "a serializable write marks nothing"
+    );
+    for i in 0..3 {
+        assert_eq!(net.read(i, row).as_deref(), Some("a B C d"), "device {i}");
+    }
+}
+
+/// Contract: no resolution joins a serializable application transaction.
+/// A client writing the row inside one runs its resolve pass while the
+/// transaction is open: the row's mark resolves in a commit of its own
+/// (R20 would refuse a bundle `malformed`), the transaction commits on its
+/// own and is accepted, and neither creates a mark.
+#[test]
+fn no_resolution_joins_a_serializable_transaction() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let db = &net.devices[0].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    assert_eq!(tx_body(db, open, row).unwrap().as_deref(), Some("a B C"));
+    block_on(db.tx_ref(open).update(
+        "docs",
+        row,
+        BTreeMap::from([("title".to_owned(), text("in a transaction"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    // The resolver runs, and its commit settles, while the transaction is
+    // open.
+    net.settle(&[0]);
+    assert_eq!(net.rows("resolution").len(), 1, "resolved on its own");
+    let receipt = block_on(db.commit_serializable_handle(open)).unwrap();
+    net.settle(&[0]);
+    block_on(db.wait_for_transaction(receipt.0, DurabilityTier::Global))
+        .expect("the app's transaction is accepted on its own");
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(net.rows("mark").len(), 1);
+    let title = block_on(net.server.all(
+        &net.server.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap()
+    .into_iter()
+    .find(|r| r.row_uuid() == row)
+    .unwrap()
+    .cell("title");
+    assert_eq!(title, Some(text("in a transaction")));
+}
+
+/// Contract: derivation inside a serializable transaction uses the marks,
+/// resolutions and inputs visible at its snapshot, so a resolution that
+/// arrives later does not change what the transaction reads (SPEC 3
+/// `INV-TX-14`). The resolution here is a wrong one (the stored
+/// resolution wins, §5.7), so a read that took it would show it: outside
+/// the transaction the device reads the stored value at once, inside it
+/// still reads the merge it derived at its snapshot.
+///
+/// ```text
+/// alice-0 ──begin──read "a B C"──────────────────read "a B C"──► stable
+/// alice-1 (tampering) ──resolve "a B C!"──► authority ──► alice-0
+///                                                 └── outside: "a B C!"
+/// ```
+#[test]
+fn a_resolution_arriving_mid_transaction_leaves_its_reads_stable() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.devices[1].client.tamper_resolutions_for_test(true);
+    let db = &net.devices[0].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    assert_eq!(tx_body(db, open, row).unwrap().as_deref(), Some("a B C"));
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(
+        net.read(0, row).as_deref(),
+        Some("a B C!"),
+        "outside the transaction the stored resolution wins"
+    );
+    assert_eq!(
+        tx_body(db, open, row).unwrap().as_deref(),
+        Some("a B C"),
+        "the transaction reads its snapshot's derivation"
+    );
+    db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a transaction whose snapshot predates a mark's resolution,
+/// and that first reads the row only after the resolution arrived, derives
+/// the mark as its snapshot shows it, and never offers the mark (resolved
+/// since) to its resolver. Alice-2 holds the inputs; it pins its snapshot
+/// by reading another table first.
+///
+/// ```text
+/// alice-2 ──begin──read projects (pins)──────────────read docs: "a B C"
+/// alice-1 (tampering) ──resolve "a B C!"──► authority ──► alice-2
+///                                           alice-2's resolver: no candidate
+/// ```
+#[test]
+fn a_mark_resolved_after_the_snapshot_is_not_offered_for_resolving() {
+    let net = Net::with(false, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.devices[1].client.tamper_resolutions_for_test(true);
+    let db = &net.devices[2].db;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("projects")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))
+    .unwrap();
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    assert_eq!(
+        tx_body(db, open, row).unwrap().as_deref(),
+        Some("a B C"),
+        "the transaction derives the mark at its snapshot"
+    );
+    let metrics = net.metrics(2);
+    assert_eq!(metrics.unresolved, 0, "offered for resolving: {metrics:?}");
+    db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a resolution that lands after a serializable transaction's
+/// snapshot gives a cell the transaction could not derive its value. A
+/// device that holds the merged row and its mark but not the inputs fails
+/// the transaction's strict read `merge-pending`; once the writer's
+/// resolution arrives, the same read in the same transaction returns the
+/// resolution's value. A mark at or before the cut has one effective value
+/// whenever its resolution arrives (protocol §5.7 "Branches"), and the
+/// transaction showed no value before, so its reads stay stable (SPEC 3
+/// `INV-TX-14`).
+///
+/// ```text
+/// late device: begin serializable ── read ──✗ merge-pending
+/// alice-1 (the marked writer) ──resolution──► authority ──► late device
+/// late device: same transaction ── read ──► "a B C"
+/// ```
+#[test]
+fn a_resolution_after_the_snapshot_gives_a_transaction_the_value_it_could_not_derive() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let (_client, db, _link) = net.late_device(9);
+    let tick = || {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            net.sync_all();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    let read = || {
+        block_on(
+            db.tx_ref(open)
+                .all_prepared_at(&query, false, None, ReadTier::LocalOnly),
+        )
+    };
+    let error = read().expect_err("the inputs are not held");
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error:?}"
+    );
+    // The marked write's writer resolves; the resolution reaches the device.
+    net.settle(&[1]);
+    assert_eq!(net.rows("resolution").len(), 1);
+    tick();
+    let rows = read().expect("the resolution gives the cell its value");
+    let found = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
+    assert_eq!(found.cell("body"), Some(text("a B C")));
+    db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a mark resolved after a serializable transaction's snapshot
+/// counts as resolved when the marks below it are looked up, so a device
+/// that cannot derive it (a mark below it is not held) reads its
+/// resolution, as it would a mark resolved before the snapshot. A read
+/// that cannot derive a mark takes its stored resolution, wherever its cut
+/// lies (protocol §5.7).
+///
+/// The late device joins after the first merge (mark M1, whose inputs it
+/// never holds) and holds every version after it, so it holds the inputs
+/// of the second merge (M2), whose base is M1's effective value. M1 is
+/// never resolved (its resolution's upload is spoiled, so the authority
+/// refuses it); M2's resolution lands
+/// after the device's snapshot. On the root table: a read through a
+/// branch view never carries a cut (it reads its branches current, and a
+/// serializable transaction refuses views), so the draft-only reader of
+/// `text_merge_branches.rs` cannot reach this.
+///
+/// ```text
+/// alice-0, alice-1 ──concurrent──► M1 (never resolved)
+/// late device joins: holds M1's row, not its inputs
+/// alice-0, alice-1 ──concurrent──► M2 (base: M1's effective value)
+/// late device: begin, pin (another table)
+/// alice-1 ──resolve M2──► authority ──► late device
+/// late device: same transaction ── read ──► M2's resolution
+/// ```
+#[test]
+fn a_mark_resolved_after_the_snapshot_needs_no_mark_below_it() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let m1 = match net.rows("mark")[0].cell("at") {
+        Some(Value::I64(at)) => at,
+        other => panic!("at {other:?}"),
+    };
+    HELD_BACK.set(Some(m1));
+    let (_client, db, _link) = net.late_device(9);
+    let tick = || {
+        for _ in 0..12 {
+            block_on(db.tick()).unwrap();
+            block_on(net.server.tick()).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    };
+    // The second merge, over the first's effective value; the late device
+    // receives each version.
+    net.write(0, row, "body", "x a B C");
+    net.write(1, row, "body", "a B C y");
+    net.sync(&[0]);
+    tick();
+    net.sync(&[1]);
+    tick();
+    net.sync_all();
+    tick();
+    assert_eq!(net.rows("mark").len(), 2);
+    let merged = "x a B C y";
+    assert_eq!(net.read(0, row).as_deref(), Some(merged));
+
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    // The snapshot, pinned by a read of another table.
+    block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("projects")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))
+    .unwrap();
+    let read = || {
+        block_on(
+            db.tx_ref(open)
+                .all_prepared_at(&query, false, None, ReadTier::LocalOnly),
+        )
+    };
+    // No read of the doc before the resolution lands: a transaction's read
+    // asks for missing inputs (M1's), which would make M1 derivable.
+    net.settle(&[1]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 1, "M2's alone");
+    assert_ne!(resolutions[0].cell("at"), Some(Value::I64(m1)));
+    tick();
+    let rows = read().expect("M2's resolution gives the cell its value");
+    let found = rows.iter().find(|r| r.row_uuid() == row).expect("the row");
+    assert_eq!(found.cell("body"), Some(text(merged)));
+    db.abandon_transaction_handle(open).unwrap();
+}
+
+/// Contract: a `LocalOnly` read in a serializable transaction asks the
+/// authority for nothing, not even a mark's missing inputs (protocol
+/// §4.6): over a cell whose inputs the device does not hold, it fails
+/// `merge-pending` and sends no `FetchMergeInputs`.
+///
+/// ```text
+/// late device (holds the row and its mark, not the inputs):
+///   begin serializable ── LocalOnly read ──✗ merge-pending
+///   link upstream: no FetchMergeInputs
+/// ```
+#[test]
+fn a_local_only_transaction_read_fetches_no_merge_inputs() {
+    let net = Net::new(false);
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let (_client, db, _link) = net.late_device_logged(9, Some(Rc::clone(&sent)));
+    let fetches = || {
+        sent.borrow()
+            .iter()
+            .filter(|m| matches!(m, SyncMessage::FetchMergeInputs { .. }))
+            .count()
+    };
+    assert_eq!(fetches(), 0, "joining asked for no inputs");
+    let open = OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    let error = block_on(db.tx_ref(open).all_prepared_at(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        false,
+        None,
+        ReadTier::LocalOnly,
+    ))
+    .expect_err("the inputs are not held");
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error:?}"
+    );
+    db.abandon_transaction_handle(open).unwrap();
+    for _ in 0..3 {
+        block_on(db.tick()).unwrap();
+    }
+    assert_eq!(fetches(), 0, "a LocalOnly read asks for nothing");
 }
