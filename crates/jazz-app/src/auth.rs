@@ -387,8 +387,8 @@ impl DeviceKey {
     }
 
     /// Its composite key's publish for `app`, issued now.
-    pub(crate) fn publish(&self, app: AppId) -> Result<identity::LocalFirstKeyPublish> {
-        identity::sign_local_first_key_publish(&self.0, &app.to_string(), now()?)
+    pub(crate) fn publish(&self, app: AppId) -> Result<identity::DeviceAccountKeyPublish> {
+        identity::sign_device_account_key_publish(&self.0, &app.to_string(), now()?)
             .map_err(Error::Config)
     }
 }

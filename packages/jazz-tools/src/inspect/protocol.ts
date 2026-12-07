@@ -248,7 +248,7 @@ export interface InspectSessionInfo {
 }
 
 /** Device accounts and their post-quantum keys, app-wide: counts only. */
-export interface InspectLocalFirstKeyCounts {
+export interface InspectDeviceAccountKeyCounts {
   total: number;
   published: number;
   unpublished: number;

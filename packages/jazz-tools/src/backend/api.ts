@@ -41,7 +41,7 @@ export {
   type InspectHook,
   type InspectorOptions,
   type ClassicalKeys,
-  type LocalFirstKeyCounts,
+  type DeviceAccountKeyCounts,
 } from "./create-jazz.js";
 export { rivet } from "./rivet-provider.js";
 export { durableObjects } from "./durable-objects-provider.js";

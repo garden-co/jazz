@@ -146,7 +146,7 @@ pub enum WireErrorReason {
     /// app's auth gave it; connect again (tag 5).
     Reauthenticate,
     /// The app accepts only post-quantum (composite) sign-in for this
-    /// local-first account; an Ed25519-only client must update (tag 6).
+    /// device account; an Ed25519-only client must update (tag 6).
     PostQuantumRequired,
 }
 

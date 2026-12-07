@@ -19,21 +19,21 @@ import {
  */
 
 /** The core requires post-quantum sign-in and this account can't give it: the app must update. */
-export class LocalFirstUpdateRequiredError extends Error {
+export class DeviceAccountUpdateRequiredError extends Error {
   readonly code = "post_quantum_required";
   constructor() {
     super(
       "This app's server requires post-quantum sign-in for this device account. Update the app.",
     );
-    this.name = "LocalFirstUpdateRequiredError";
+    this.name = "DeviceAccountUpdateRequiredError";
   }
 }
 
 // Marks that an identity's composite key is published, in localStorage as
-// `jazz-local-first-published:<normalized audience>|<subject>` = "1". Only a
+// `jazz-device-account-published:<normalized audience>|<subject>` = "1". Only a
 // cache, safe to lose: without it the client publishes again (the same key
 // is a no-op that answers the same account) and marks it again.
-const MARK_PREFIX = "jazz-local-first-published:";
+const MARK_PREFIX = "jazz-device-account-published:";
 const published = new Set<string>();
 
 /** Keyed by the audience's normalized form, so an endpoint and its app id match as tokens do. */
@@ -145,7 +145,7 @@ const PUBLISH_TIMEOUT_MS = 5_000;
 /**
  * Publish `secret`'s composite key unless already marked for `audience`.
  * `registry` is `<server>/apps/<scope>/accounts`. Rejects only with
- * {@link LocalFirstUpdateRequiredError}.
+ * {@link DeviceAccountUpdateRequiredError}.
  */
 export async function publishBeforeSignIn(options: {
   secret: string;
@@ -193,7 +193,7 @@ async function publish(
       }, PUBLISH_TIMEOUT_MS);
     });
     const request = (options.fetch ?? globalThis.fetch)(
-      `${options.registry.replace(/\/$/, "")}/local-first-key`,
+      `${options.registry.replace(/\/$/, "")}/device-account-key`,
       {
         method: "POST",
         credentials: "omit",
@@ -216,7 +216,7 @@ async function publish(
     // Tokens for the client's scope and for the app's id reach the same core.
     markPublished(options.audience, subject);
     markPublished(appId, subject);
-  } else if (status === 426) throw new LocalFirstUpdateRequiredError();
+  } else if (status === 426) throw new DeviceAccountUpdateRequiredError();
   // 404 (a backend or core from before published keys) and anything else:
   // stay on Ed25519, unmarked.
 }

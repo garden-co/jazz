@@ -10,7 +10,7 @@ import {
   type InspectQuery,
   type InspectRowsAnswer,
   type InspectSessionInfo,
-  type InspectLocalFirstKeyCounts,
+  type InspectDeviceAccountKeyCounts,
 } from "jazz-tools/inspect";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
@@ -141,7 +141,7 @@ function formatValue(value: unknown): string {
 interface SessionsAnswer {
   scope: string;
   sessions: InspectSessionInfo[];
-  localFirstKeyCounts?: InspectLocalFirstKeyCounts | null;
+  deviceAccountKeyCounts?: InspectDeviceAccountKeyCounts | null;
 }
 
 export function BackendSessions() {
@@ -176,12 +176,12 @@ export function BackendSessions() {
         that runs as many instances shows only the ones on this instance.
       </p>
       {error ? <p className={styles.error}>{error}</p> : null}
-      {answer?.localFirstKeyCounts ? (
+      {answer?.deviceAccountKeyCounts ? (
         <p className={styles.note}>
-          Device accounts: {answer.localFirstKeyCounts.total}, of which{" "}
-          {answer.localFirstKeyCounts.published} published a post-quantum key and{" "}
-          {answer.localFirstKeyCounts.unpublished} didn't. Ed25519-only sign-in:{" "}
-          {answer.localFirstKeyCounts.classicalKeys}.
+          Device accounts: {answer.deviceAccountKeyCounts.total}, of which{" "}
+          {answer.deviceAccountKeyCounts.published} published a post-quantum key and{" "}
+          {answer.deviceAccountKeyCounts.unpublished} didn't. Ed25519-only sign-in:{" "}
+          {answer.deviceAccountKeyCounts.classicalKeys}.
         </p>
       ) : null}
       {answer && answer.sessions.length === 0 ? <p className={styles.note}>None open.</p> : null}

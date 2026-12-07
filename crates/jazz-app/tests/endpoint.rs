@@ -510,8 +510,9 @@ async fn a_device_account_syncs_when_the_app_lets_it_in() {
 async fn a_device_account_publishes_its_key_and_syncs_where_ed25519_is_refused() {
     let app = App::start_on(
         |server| {
-            server
-                .with_classical_keys(jazz_server::portable::local_first_keys::ClassicalKeys::Refuse)
+            server.with_classical_keys(
+                jazz_server::portable::device_account_keys::ClassicalKeys::Refuse,
+            )
         },
         AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
         "todo-service",
@@ -530,7 +531,7 @@ async fn a_device_account_publishes_its_key_and_syncs_where_ed25519_is_refused()
     let mark = dir
         .path()
         .join(key.account(app.app_id).0.to_string())
-        .join("local-first-key-published");
+        .join("device-account-key-published");
     assert!(mark.exists(), "the published key is marked in the store");
     let todo = phone
         .insert(NewTodo::new("From the phone", false))
@@ -2920,12 +2921,12 @@ async fn a_browsers_thin_transaction_commits_under_its_founding() {
 async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() {
     use jazz_app_support::jazz::tools::identity::{
         mint_jazz_composite_token_at, sign_device_account_challenge_composite,
-        sign_local_first_key_publish, sign_local_first_key_publish_with_ml_dsa_seed,
+        sign_device_account_key_publish, sign_device_account_key_publish_with_ml_dsa_seed,
     };
     let app_id = AppId::random();
     let server = JazzServer::builder()
         .with_app_id(app_id)
-        .with_classical_keys(jazz_server::portable::local_first_keys::ClassicalKeys::Refuse)
+        .with_classical_keys(jazz_server::portable::device_account_keys::ClassicalKeys::Refuse)
         .start()
         .await
         .expect("start a Jazz server");
@@ -2951,9 +2952,9 @@ async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() 
 
     let key = DeviceKey::generate().unwrap();
     let seed = seed_of(&key);
-    let publish = sign_local_first_key_publish(&seed, &app_id.to_string(), now()).unwrap();
+    let publish = sign_device_account_key_publish(&seed, &app_id.to_string(), now()).unwrap();
     let first = post(
-        "accounts/local-first-key",
+        "accounts/device-account-key",
         serde_json::to_vec(&publish).unwrap(),
     )
     .await;
@@ -2966,23 +2967,27 @@ async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() 
     let first: Value = serde_json::from_slice(&first.body).unwrap();
     assert_eq!(first["account"], json!(key.account(app_id).0.to_string()));
     let again = post(
-        "accounts/local-first-key",
+        "accounts/device-account-key",
         serde_json::to_vec(&publish).unwrap(),
     )
     .await;
     assert_eq!(again.status, 200);
-    let other =
-        sign_local_first_key_publish_with_ml_dsa_seed(&seed, &[1; 32], &app_id.to_string(), now())
-            .unwrap();
+    let other = sign_device_account_key_publish_with_ml_dsa_seed(
+        &seed,
+        &[1; 32],
+        &app_id.to_string(),
+        now(),
+    )
+    .unwrap();
     let conflict = post(
-        "accounts/local-first-key",
+        "accounts/device-account-key",
         serde_json::to_vec(&other).unwrap(),
     )
     .await;
     assert_eq!(conflict.status, 409);
     assert_eq!(
         serde_json::from_slice::<Value>(&conflict.body).unwrap(),
-        json!({ "error": "local_first_key_conflict" })
+        json!({ "error": "device_account_key_conflict" })
     );
 
     let token = mint_jazz_composite_token_at(&seed, &app_id.to_string(), 3600, now()).unwrap();
