@@ -524,21 +524,25 @@ impl std::task::Wake for Woken {
 /// with its last handle, not with the host's queue at thread exit.
 ///
 /// ```
-/// write ──wait global──► parked (no upstream)
-/// close ──► woken, fails "database is closed" ──► database dropped
+/// alice ──insert──► wait global ──► parked (no upstream)
+/// alice ──close──► wait woken, fails "database is closed" ──► database dropped
 /// ```
+///
+/// The last check is white-box (a `Weak` on the database): that a closed
+/// database is released is not visible through the binding, and it is
+/// what keeps a host's queue from dropping it at thread exit (jazz#6598).
 #[test]
 fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
-    let client = open(0xa1);
-    let write = client.insert("notes", &title("offline"), &none()).unwrap();
-    let mut parked = client.wait_for(write.seq, "global").unwrap();
+    let alice = open(0xa1);
+    let write = alice.insert("notes", &title("offline"), &none()).unwrap();
+    let mut parked = alice.wait_for(write.seq, "global").unwrap();
     let woken = std::sync::Arc::new(Woken::default());
     let waker = Waker::from(woken.clone());
     let mut context = Context::from_waker(&waker);
     assert!(parked.as_mut().poll(&mut context).is_pending());
 
-    let db = Rc::downgrade(&client.db);
-    block_on(client.close()).unwrap();
+    let db = Rc::downgrade(&alice.db);
+    block_on(alice.close()).unwrap();
     assert!(
         woken.0.load(std::sync::atomic::Ordering::SeqCst),
         "close wakes the parked wait"
@@ -550,7 +554,7 @@ fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
         other => panic!("expected the closed database's error, got {other:?}"),
     }
     // A wait asked for after the close fails at its first poll.
-    let mut late = client.wait_for(write.seq, "global").unwrap();
+    let mut late = alice.wait_for(write.seq, "global").unwrap();
     assert!(matches!(
         late.as_mut().poll(&mut context),
         Poll::Ready(Err(HostError::Engine(_)))
@@ -558,7 +562,7 @@ fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
     drop(late);
 
     // The host still holds the settled wait; the database goes anyway.
-    drop(client);
+    drop(alice);
     assert!(
         db.upgrade().is_none(),
         "a settled wait keeps the closed database alive"
@@ -571,7 +575,9 @@ fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
 /// queue initialized before the database first used them is torn down
 /// after them). Dropping it touches no destroyed thread-local: the
 /// process exits normally instead of aborting. Run in a child process,
-/// since a panic in a thread-local destructor aborts.
+/// since a panic in a thread-local destructor aborts. White-box (a
+/// thread-local holding alice's binding stands in for the host's queue):
+/// the destructor order a host's queue meets at exit has no public API.
 #[test]
 fn a_database_dropped_at_thread_exit_after_other_thread_locals_does_not_abort() {
     const CHILD: &str = "JAZZ_TEST_DROP_AT_THREAD_EXIT";
@@ -583,10 +589,10 @@ fn a_database_dropped_at_thread_exit_after_other_thread_locals_does_not_abort() 
         std::thread::spawn(|| {
             // First on this thread: its destructor runs last.
             HOST_QUEUE.with(|queue| queue.borrow_mut().clear());
-            let client = open(0xa1);
-            client.insert("notes", &title("x"), &none()).unwrap();
-            assert_eq!(titles(&client), ["x"]);
-            HOST_QUEUE.with(|queue| queue.borrow_mut().push(client));
+            let alice = open(0xa1);
+            alice.insert("notes", &title("x"), &none()).unwrap();
+            assert_eq!(titles(&alice), ["x"]);
+            HOST_QUEUE.with(|queue| queue.borrow_mut().push(alice));
         })
         .join()
         .unwrap();

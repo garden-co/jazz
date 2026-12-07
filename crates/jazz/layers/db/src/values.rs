@@ -74,7 +74,8 @@ thread_local! {
 }
 
 /// How many rollbacks `conn` has seen (see [`ROLLBACKS`]); `u64::MAX`
-/// once the thread is exiting, so nothing learned before holds.
+/// once the thread is exiting (its count is gone), so a cache that noted
+/// a real count before then no longer matches.
 pub(crate) fn rollbacks<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> u64 {
     ROLLBACKS
         .try_with(|rollbacks| {
