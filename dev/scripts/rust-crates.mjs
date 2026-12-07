@@ -88,10 +88,40 @@ function shippedDependencies(byName, pkg) {
   return pkg.dependencies.filter((dep) => dep.kind !== "dev" && byName.has(dep.name) && dep.path);
 }
 
+/** The workspace crates `pkg` names as dev dependencies with a version, which `cargo package` keeps. */
+function versionedDevDependencies(byName, pkg) {
+  return pkg.dependencies.filter(
+    (dep) => dep.kind === "dev" && byName.has(dep.name) && dep.path && dep.req !== "*",
+  );
+}
+
 /**
  * The crates of `plan` that `root` needs, itself included, in publish order:
  * what `cargo install <root>` fetches from crates.io besides third-party crates.
  */
+/**
+ * The crates of `plan` that `cargo package -p <root>` must package alongside
+ * `root`, in publish order: its shipped closure plus every workspace crate a
+ * packaged crate names as a versioned dev dependency (and their closures).
+ * `cargo package` keeps a dev dependency that has a version, and resolves it
+ * from crates.io unless it is packaged in the same run, so before a release
+ * (when the new version isn't on crates.io yet) leaving it out fails with
+ * "failed to select a version for the requirement".
+ */
+export function packagingClosureOf(plan, root) {
+  if (!plan.order.includes(root)) throw new Error(`${root} is not a published crate`);
+  const needed = new Set();
+  const visit = (name) => {
+    if (needed.has(name)) return;
+    needed.add(name);
+    const pkg = plan.byName.get(name);
+    for (const dep of shippedDependencies(plan.byName, pkg)) visit(dep.name);
+    for (const dep of versionedDevDependencies(plan.byName, pkg)) visit(dep.name);
+  };
+  visit(root);
+  return plan.order.filter((name) => needed.has(name));
+}
+
 export function closureOf(plan, root) {
   if (!plan.order.includes(root)) throw new Error(`${root} is not a published crate`);
   const needed = new Set();
