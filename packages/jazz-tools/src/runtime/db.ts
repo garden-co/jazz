@@ -3557,6 +3557,14 @@ export class Db {
    * other `audience` returns `null`, as does one with under 30 seconds left
    * (the session renews it). Ask for one per request, and don't log or
    * forward it: until it expires it also opens this account's sync.
+   *
+   * Once the account has published its post-quantum key, the proof is a
+   * post-quantum (ML-DSA-65 + Ed25519) token, checked against that key. Only
+   * `createJazz` from this version on checks it (`forReqUser`,
+   * `accountFor`, `withAttribution`): update every backend that checks these
+   * proofs before your clients. There is no Ed25519 fallback on purpose: under
+   * `deviceAccounts.classicalKeys` `"unpublished-only"` or `"refuse"` the core
+   * refuses a published account's Ed25519 proof anyway.
    */
   getDeviceAccountProof(options?: { ttlSeconds?: number; audience?: string }): string | null {
     if (!this._localFirstSecret) {
