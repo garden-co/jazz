@@ -32,7 +32,7 @@ context; it is valid only if both verify. Its Ed25519 half is the account's exis
 subject and founder account are unchanged.
 
 Before it signs in, an updated client posts the composite public key to
-`<basePath>/apps/<app>/accounts/local-first-key`, signed by the composite key over the identity's
+`<basePath>/apps/<app>/accounts/device-account-key`, signed by the composite key over the identity's
 subject, the app ID and the time (context `jazz-local-first-publish-v1`). The backend forwards it to
 the core, which checks both halves and that the Ed25519 half derives the subject, founds the
 identity's account if it has none, and stores the first key per identity and mechanism: the same key
@@ -44,8 +44,14 @@ A composite sign-in token is a JWT with header `alg: "ML-DSA-65-Ed25519"`, `jazz
 look up the account's published key; a composite token for an account with none is refused, never
 read as Ed25519. A link proof from a published account is the composite key and signature over the
 challenge (context `jazz-local-first-challenge-v1`), checked against the published key. Backends
-forward each proof's mechanism to the core, which applies `localFirst.classicalKeys`. The client's
-own runtime still receives an Ed25519 proof: it has no registry to look a published key up in.
+forward each proof's mechanism to the core, which applies `deviceAccounts.classicalKeys`. The client's
+own runtime still receives an Ed25519 proof, only to open its local database: it has no registry to
+look a published key up in. The sync connection and the backend's routes get the composite token.
+
+The core stores the setting as `device-account-settings` sends it. Without `allowLowering` it only
+raises the stored value (`accept` < `unpublished-only` < `refuse`, a value it doesn't know counting as
+strictest) in one conditional write, and answers the value in force; `createJazz` sends the option
+that way at start, and `jazz.deviceAccounts.setClassicalKeys()` sends `allowLowering`.
 
 ## Linking a signed-in user
 
