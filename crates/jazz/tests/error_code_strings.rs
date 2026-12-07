@@ -14,7 +14,7 @@ use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
 /// Every variant, spelled out. The exhaustive `match` in `pinned` stops this
 /// file compiling when a variant is added, so a new code must be pinned here.
-const ALL: [ErrorCode; 12] = [
+const ALL: [ErrorCode; 13] = [
     ErrorCode::Schema,
     ErrorCode::Query,
     ErrorCode::WriteRejected,
@@ -27,6 +27,7 @@ const ALL: [ErrorCode; 12] = [
     ErrorCode::UnsupportedStorageCodecs,
     ErrorCode::AuthorityChanged,
     ErrorCode::StoreOpenedWithoutMigrations,
+    ErrorCode::Closed,
 ];
 
 fn pinned(code: ErrorCode) -> &'static str {
@@ -43,6 +44,34 @@ fn pinned(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedStorageCodecs => "unsupported_storage_codecs",
         ErrorCode::AuthorityChanged => "authority_changed",
         ErrorCode::StoreOpenedWithoutMigrations => "store_opened_without_migrations",
+        ErrorCode::Closed => "closed",
+    }
+}
+
+/// Contract: `closed` is a local code. A refusal a closing database sends a
+/// peer crosses the sync wire as `storage`, byte for byte as before the code
+/// existed, so a peer that predates it still decodes the message (the wire
+/// carries `ErrorCode` by its postcard variant index).
+///
+/// ```text
+/// server (closing) ──Refused { code: closed }──► wire bytes == Refused { code: storage }
+///                                                └── decoded by any peer as storage
+/// ```
+#[test]
+fn a_closed_refusal_crosses_the_sync_wire_as_storage() {
+    let refused = |code| jazz::db::SyncMessage::Refused {
+        id: 7,
+        code,
+        message: "database is closing or closed".to_owned(),
+    };
+    let closed = postcard::to_allocvec(&refused(ErrorCode::Closed)).unwrap();
+    assert_eq!(
+        closed,
+        postcard::to_allocvec(&refused(ErrorCode::Storage)).unwrap()
+    );
+    match postcard::from_bytes(&closed).unwrap() {
+        jazz::db::SyncMessage::Refused { code, .. } => assert_eq!(code, ErrorCode::Storage),
+        other => panic!("expected a refusal, got {other:?}"),
     }
 }
 

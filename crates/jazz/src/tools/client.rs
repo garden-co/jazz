@@ -274,7 +274,9 @@ fn classify_tick_driver_error(error: &CoreError) -> TickFailure {
         | Schema
         | Query
         | WriteRejected
-        | HistoricalReadRequiresServer => TickFailure::Fatal,
+        | HistoricalReadRequiresServer
+        // The store closed under the driver: nothing more to tick.
+        | Closed => TickFailure::Fatal,
     }
 }
 

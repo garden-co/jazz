@@ -117,6 +117,7 @@ import { nativeRowFieldPlanCacheKey } from "./native-row-descriptor-key.js";
 import {
   nativeCoreErrorCode,
   nativeCoreErrorReason,
+  runtimeClosedError,
   type NativeCoreErrorReason,
 } from "./native-error-code.js";
 import { asUnsupportedStorageCodecsError } from "../unsupported-storage-codecs-error.js";
@@ -1885,9 +1886,9 @@ export class NativeRuntimeAdapter implements Runtime {
   ): Promise<Transport> {
     if (this !== this.ownerRuntime)
       return this.ownerRuntime.acceptPeer(claims, localEpoch, identity);
-    if (this.closed) throw new Error("Native runtime is closed");
+    if (this.closed) throw runtimeClosedError("Native runtime is closed");
     return this.runWhenCoreIdle(async () => {
-      if (this.closed) throw new Error("Native runtime is closed");
+      if (this.closed) throw runtimeClosedError("Native runtime is closed");
       // Reserve ownership before entering the binding: replay can suspend on
       // storage while ticks, other admissions and transport retirement arrive.
       let release!: () => void;
@@ -3064,7 +3065,7 @@ export class NativeRuntimeAdapter implements Runtime {
    */
   serveThinTransaction(request: Uint8Array): Promise<Uint8Array> {
     if (this !== this.ownerRuntime) return this.ownerRuntime.serveThinTransaction(request);
-    if (this.closed) return Promise.reject(new Error("the native runtime is closed"));
+    if (this.closed) return Promise.reject(runtimeClosedError("the native runtime is closed"));
     if (!this.db.serveThinTransaction)
       return Promise.reject(new Error("this native binding serves no thin transactions"));
     const served = this.db.serveThinTransaction(request);
@@ -3084,7 +3085,9 @@ export class NativeRuntimeAdapter implements Runtime {
   captureSnapshot(): Promise<SnapshotRef> {
     if (this !== this.ownerRuntime) return this.ownerRuntime.captureSnapshot();
     if (this.closed)
-      return Promise.reject(new Error("Cannot capture a snapshot: native runtime is closed"));
+      return Promise.reject(
+        runtimeClosedError("Cannot capture a snapshot: native runtime is closed"),
+      );
     if (!this.db.captureSnapshot) return Promise.reject(new UnsupportedSnapshotError());
     const captured = this.db.captureSnapshot();
     this.scheduleCoreTick();
@@ -3102,7 +3105,7 @@ export class NativeRuntimeAdapter implements Runtime {
       return this.ownerRuntime.beginTransaction(kind, id, sessionJson);
     }
     if (this.closed) {
-      throw new Error("Begin transaction failed: native runtime is closed");
+      throw runtimeClosedError("Begin transaction failed: native runtime is closed");
     }
     if (this.pendingTxs.has(id) || this.completedTxs.has(id)) {
       throw new Error(`Begin transaction failed: transaction ${id} has already been opened`);
@@ -3136,7 +3139,7 @@ export class NativeRuntimeAdapter implements Runtime {
   commitTransaction(openTransactionId: OpenTransactionId): TxId {
     if (this !== this.ownerRuntime) return this.ownerRuntime.commitTransaction(openTransactionId);
     if (this.closed) {
-      throw new Error("Commit transaction failed: native runtime is closed");
+      throw runtimeClosedError("Commit transaction failed: native runtime is closed");
     }
     const pending = this.pendingTxs.get(openTransactionId);
     if (!pending) {
@@ -3206,7 +3209,8 @@ export class NativeRuntimeAdapter implements Runtime {
     // terminal transport failure, closing the runtime or the caller's signal
     // ends the wait (#3923).
     for (;;) {
-      if (this.closed) throw new Error("Wait for transaction failed: native runtime is closed");
+      if (this.closed)
+        throw runtimeClosedError("Wait for transaction failed: native runtime is closed");
       signal?.throwIfAborted();
       this.throwServerTransportErrorForTier(tier, true);
       const observedServerWorkEpoch = this.serverTransportWorkEpoch;
@@ -3273,7 +3277,8 @@ export class NativeRuntimeAdapter implements Runtime {
     tier?: string | null,
     optionsJson?: string | null,
   ): Promise<unknown> {
-    if (this.closed || this.ownerRuntime.closed) throw new Error("Native runtime is closed");
+    if (this.closed || this.ownerRuntime.closed)
+      throw runtimeClosedError("Native runtime is closed");
     assertSupportedReadOptions(tier, optionsJson);
     this.noteFirstLoadWait(optionsJson);
     assertTransactionReadOpen(optionsJson, this.pendingTxs, this.completedTxs);
@@ -3377,7 +3382,8 @@ export class NativeRuntimeAdapter implements Runtime {
         );
     };
     const open = () => {
-      if (this.closed || this.ownerRuntime.closed) throw new Error("Native runtime is closed");
+      if (this.closed || this.ownerRuntime.closed)
+        throw runtimeClosedError("Native runtime is closed");
       if (subscription.cancelled) throw new Error("native operation was cancelled");
       const native = this.subscribeForContext(query, opts, readContext);
       return isPendingNativeOperation<ReadableStream<unknown> | Subscription>(native)
@@ -4226,7 +4232,7 @@ export class NativeRuntimeAdapter implements Runtime {
   /** Refuse every mutation once a foreground lease begins clean handoff. */
   private assertMutationAdmission(operation: string): void {
     if (this.ownerRuntime.closed) {
-      throw new Error(`${operation} failed: native runtime is closed`);
+      throw runtimeClosedError(`${operation} failed: native runtime is closed`);
     }
   }
 
@@ -4525,14 +4531,16 @@ export class NativeRuntimeAdapter implements Runtime {
   }
 
   private ensureClientSessionClaims(session: RuntimeSession | null): void | Promise<void> {
-    if (this.closed || this.ownerRuntime.closed) throw new Error("Native runtime is closed");
+    if (this.closed || this.ownerRuntime.closed)
+      throw runtimeClosedError("Native runtime is closed");
     if (!session || session.backendAuthority || this.readAuthorizationHost === "trusted-serving")
       return;
     if (canonicalJson(session.claims) === this.clientSessionClaimsKey) return;
     // Installing correlation claims mutates native state; wait for any active
     // core operation without reintroducing query preparation in TypeScript.
     const install = () => {
-      if (this.closed || this.ownerRuntime.closed) throw new Error("Native runtime is closed");
+      if (this.closed || this.ownerRuntime.closed)
+        throw runtimeClosedError("Native runtime is closed");
       return this.installClientSessionClaims(session.claims);
     };
     return this.ownerRuntime.coreOperation ? this.runWhenCoreIdle(install) : install();
