@@ -44,9 +44,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "deviceId"
-    ]
+    "indexed_columns": ["deviceId"]
   },
   "__e2ee_account_keys": {
     "columns": [
@@ -100,9 +98,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "accountId"
-    ]
+    "indexed_columns": ["accountId"]
   },
   "__e2ee_account_roots": {
     "columns": [
@@ -163,10 +159,7 @@
         "nullable": true
       }
     ],
-    "indexed_columns": [
-      "accountId",
-      "deviceId"
-    ]
+    "indexed_columns": ["accountId", "deviceId"]
   },
   "__e2ee_account_successors": {
     "columns": [
@@ -262,9 +255,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "accountId"
-    ]
+    "indexed_columns": ["accountId"]
   },
   "__e2ee_commitments": {
     "columns": [
@@ -318,9 +309,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "accountId"
-    ]
+    "indexed_columns": ["accountId"]
   },
   "__e2ee_device_approvals": {
     "columns": [
@@ -399,9 +388,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "deviceId"
-    ]
+    "indexed_columns": ["deviceId"]
   },
   "__e2ee_device_deliveries": {
     "columns": [
@@ -480,9 +467,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "deviceId"
-    ]
+    "indexed_columns": ["deviceId"]
   },
   "__e2ee_device_proofs": {
     "columns": [
@@ -547,10 +532,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "accountId",
-      "deviceId"
-    ]
+    "indexed_columns": ["accountId", "deviceId"]
   },
   "__e2ee_device_requests": {
     "columns": [
@@ -629,16 +611,8 @@
         "nullable": false
       }
     ],
-    "composite_indexes": [
-      [
-        "scopeId",
-        "identifier",
-        "accountId"
-      ]
-    ],
-    "indexed_columns": [
-      "accountId"
-    ]
+    "composite_indexes": [["scopeId", "identifier", "accountId"]],
+    "indexed_columns": ["accountId"]
   },
   "__e2ee_merge_resolutions": {
     "columns": [
@@ -734,14 +708,7 @@
         "nullable": true
       }
     ],
-    "composite_indexes": [
-      [
-        "tableId",
-        "rowId",
-        "columnId",
-        "at"
-      ]
-    ]
+    "composite_indexes": [["tableId", "rowId", "columnId", "at"]]
   },
   "__e2ee_public_account_successors": {
     "columns": [
@@ -816,9 +783,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "accountId"
-    ]
+    "indexed_columns": ["accountId"]
   },
   "__e2ee_public_device_approvals": {
     "columns": [
@@ -872,10 +837,7 @@
         "nullable": true
       }
     ],
-    "indexed_columns": [
-      "accountId",
-      "deviceId"
-    ]
+    "indexed_columns": ["accountId", "deviceId"]
   },
   "__e2ee_recovery_deliveries": {
     "columns": [
@@ -975,9 +937,7 @@
         "nullable": false
       }
     ],
-    "indexed_columns": [
-      "accountId"
-    ]
+    "indexed_columns": ["accountId"]
   },
   "__e2ee_space_deliveries": {
     "columns": [
@@ -1032,21 +992,10 @@
       }
     ],
     "composite_indexes": [
-      [
-        "scopeId",
-        "identifier",
-        "keyEpochId"
-      ],
-      [
-        "scopeId",
-        "identifier",
-        "recipientAccountId",
-        "keyEpochId"
-      ]
+      ["scopeId", "identifier", "keyEpochId"],
+      ["scopeId", "identifier", "recipientAccountId", "keyEpochId"]
     ],
-    "indexed_columns": [
-      "recipientAccountId"
-    ]
+    "indexed_columns": ["recipientAccountId"]
   },
   "__e2ee_space_successors": {
     "columns": [
@@ -1135,13 +1084,7 @@
         "nullable": false
       }
     ],
-    "composite_indexes": [
-      [
-        "scopeId",
-        "identifier",
-        "predecessor"
-      ]
-    ]
+    "composite_indexes": [["scopeId", "identifier", "predecessor"]]
   },
   "__e2ee_spaces": {
     "columns": [
@@ -1223,12 +1166,7 @@
         "nullable": false
       }
     ],
-    "composite_indexes": [
-      [
-        "scopeId",
-        "identifier"
-      ]
-    ]
+    "composite_indexes": [["scopeId", "identifier"]]
   },
   "pages": {
     "columns": [
