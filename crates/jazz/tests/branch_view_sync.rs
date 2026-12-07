@@ -2469,3 +2469,201 @@ fn a_row_asked_for_whole_is_judged_through_the_askers_view() {
     assert_eq!(through_view(), 1, "bob still reads it through the view");
     drop(live);
 }
+
+/// A row asked for whole ships through a branch view only as that view
+/// shows it now. Todos are readable when `public`, or by whoever's claim
+/// names the row's branch unless titled `SECRET`. Bob's claim names the
+/// draft; he reads main's public todo, and the draft view over main, live
+/// or as of a capture. Main's todo then turns `SECRET`, and he loses it. Asked for whole, it ships
+/// nothing of the secret version: he may not read it on main, his live
+/// view no longer shows it, and his frozen view shows only the cut's
+/// version (a frozen base's result says nothing of the current one).
+fn resend_after_the_todo_turns_secret(frozen_base: bool) {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    let schema = || {
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("todos")
+                        .column("branch_id", ColumnType::Uuid)
+                        .column("title", ColumnType::Text)
+                        .branch_by("branch_id")
+                        .policies(
+                            TablePolicies::new()
+                                .with_select(PolicyExpr::or(vec![
+                                    PolicyExpr::and(vec![
+                                        PolicyExpr::eq_session(
+                                            "branch_id",
+                                            vec!["claims".to_owned(), "branch".to_owned()],
+                                        ),
+                                        PolicyExpr::not(PolicyExpr::eq_literal(
+                                            "title",
+                                            jazz::tools::Value::Text("SECRET".to_owned()),
+                                        )),
+                                    ]),
+                                    PolicyExpr::eq_literal(
+                                        "title",
+                                        jazz::tools::Value::Text("public".to_owned()),
+                                    ),
+                                ]))
+                                .with_insert(PolicyExpr::True)
+                                .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                                .with_delete(PolicyExpr::True),
+                        ),
+                )
+                .build(),
+        )
+    };
+    let open_with = |node: u8, author: AuthorSubject| {
+        block_on(Db::open(DbConfig::new(
+            schema(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )))
+        .unwrap()
+    };
+    let bob = AuthorSubject::for_test_bytes([0xb0; 16]);
+    let claims = BTreeMap::from([(
+        jazz::query::provider_claim_key("branch"),
+        Value::Uuid(uuid::Uuid::from_bytes([0x20; 16])),
+    )]);
+    let server = open_with(0x01, AuthorSubject::SYSTEM);
+    block_on(server.set_authority()).unwrap();
+    let todo = RowUuid::from_bytes([0x7d; 16]);
+    block_on(server.insert(
+        "todos",
+        BTreeMap::from([("title".to_owned(), Value::String("public".to_owned()))]),
+        InsertOptions {
+            row_id: Some(todo),
+            target: ExactWriteTarget::Branch(branch(0x10)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let client = open_with(0x02, bob);
+    block_on(client.set_identity_claims(bob, claims.clone()));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let features = jazz::wire::current_wire_features();
+    std::mem::forget(block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        shipped: None,
+        features,
+    }))));
+    let received: Rc<RefCell<Vec<SyncMessage>>> = Rc::default();
+    struct Logged(Pipe, Rc<RefCell<Vec<SyncMessage>>>);
+    impl Transport for Logged {
+        fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+            self.1.borrow_mut().push(message.clone());
+            self.0.send(message)
+        }
+        fn try_recv(&mut self) -> Option<SyncMessage> {
+            self.0.try_recv()
+        }
+        fn features(&self) -> jazz::wire::WireFeatures {
+            self.0.features()
+        }
+    }
+    server
+        .accept_subscriber_with_claims(
+            Box::new(Logged(
+                Pipe {
+                    out: down,
+                    inbound: up.clone(),
+                    shipped: None,
+                    features,
+                },
+                received.clone(),
+            )),
+            bob,
+            Some(claims.clone()),
+        )
+        .unwrap();
+    block_on(server.set_identity_claims(bob, claims));
+    // Bob holds main's public todo, then reads the draft over main as of a
+    // capture.
+    let todos = client.prepare_query(&Query::from("todos")).unwrap();
+    let on_main =
+        block_on(client.subscribe(&todos, ReadOpts::default().branch_view(branch(0x10), None)))
+            .unwrap();
+    pump(&server, &client);
+    drop(on_main);
+    pump(&server, &client);
+    let base = if frozen_base {
+        BranchViewBase::Snapshot {
+            branch: branch(0x10),
+            snapshot: block_on(client.capture_snapshot()).unwrap(),
+        }
+    } else {
+        BranchViewBase::Current(branch(0x10))
+    };
+    let frozen = block_on(client.subscribe(
+        &todos,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..ReadOpts::default().branch_view(branch(0x20), Some(base))
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    // Main's todo turns secret.
+    block_on(server.update(
+        "todos",
+        todo,
+        BTreeMap::from([("title".to_owned(), Value::String("SECRET".to_owned()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: branch(0x10),
+                base: None,
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    pump(&server, &client);
+    let stored = client.stored_column_for_test("todos", "id").0;
+    let main_key = jazz::db::branch_key_for_test(&branch(0x10));
+    received.borrow_mut().clear();
+    up.borrow_mut().push_back(SyncMessage::ResendWhole {
+        rows: vec![(stored.clone(), *todo.0.as_bytes(), main_key.clone(), 0)],
+    });
+    pump(&server, &client);
+    let leaked = received.borrow().iter().any(|message| {
+        matches!(message, SyncMessage::Rows { images, .. }
+            if images.iter().any(|image| image.table == stored && image.key == main_key))
+    });
+    assert!(
+        !leaked,
+        "main's secret todo shipped through the {} view",
+        if frozen_base { "frozen" } else { "live" }
+    );
+    let on_main_now = block_on(client.all(
+        &todos,
+        ReadOpts {
+            tier: ReadTier::LocalOnly,
+            ..ReadOpts::default().branch_view(branch(0x10), None)
+        },
+    ))
+    .unwrap();
+    assert!(
+        on_main_now
+            .iter()
+            .all(|row| row.cell("title") != Some(Value::String("SECRET".to_owned()))),
+        "bob's store holds the secret version"
+    );
+    drop(frozen);
+}
+
+#[test]
+fn a_row_asked_for_whole_never_ships_past_a_frozen_view_s_cut() {
+    resend_after_the_todo_turns_secret(true);
+}
+
+#[test]
+fn a_row_asked_for_whole_never_ships_once_a_live_view_drops_it() {
+    resend_after_the_todo_turns_secret(false);
+}

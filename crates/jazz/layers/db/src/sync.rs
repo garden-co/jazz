@@ -16265,21 +16265,33 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     }
                     // A row the replica asked for whole (`ResendWhole`) is
                     // judged as the session reads it: a base row one of its
-                    // branch views shows it, unmasked, ships rather than
-                    // being evicted as a direct read of its own key would
-                    // be (SPEC 11: read policy over the effective view).
+                    // live branch views shows it, unmasked, ships rather
+                    // than being evicted as a direct read of its own key
+                    // would be (SPEC 11: read policy over the effective
+                    // view). Only a view over a live base: its result is
+                    // judged on the base's current version, the one that
+                    // ships. A frozen base's result holds the row as of its
+                    // cut, which says nothing of the current version.
                     let asked = asked_whole.contains(&(table.clone(), row, key.clone()));
                     let hidden = match inner.current_image(&table, row, &key).await? {
                         Some(image)
                             if through_head.contains(&(table.clone(), row, key.clone()))
                                 || readable(inner, &policies, &table, row, &key, policy).await?
-                                || (asked
-                                    && inner
-                                        .seen_through_view(
-                                            (&table, row, &key),
-                                            &inner.session_view_bases(index),
-                                        )
-                                        .await?) =>
+                                || (asked && {
+                                    let live: Vec<ViewBase> = inner
+                                        .session_view_bases(index)
+                                        .into_iter()
+                                        .filter(|view| view.cut.is_none())
+                                        .collect();
+                                    inner.seen_through_view((&table, row, &key), &live).await?
+                                        && inner
+                                            .live_view_shows(
+                                                (&table, row, &key),
+                                                image.at,
+                                                &live,
+                                            )
+                                            .await?
+                                }) =>
                         {
                             unreadable.remove(&(table.clone(), row, key.clone()));
                             images.push(image);
