@@ -329,10 +329,29 @@ pub(crate) async fn apply_publish(
             }
         }
     };
+    if !insert_key(storage, verified).await? {
+        // Another publish stored a key for the identity since it was read:
+        // the same key is the same account, another is a conflict (409),
+        // never a storage failure.
+        let stored = stored_key(storage, &verified.subject)
+            .await
+            .map_err(storage_error)?;
+        if stored.and_then(|key| key.bytes()).as_deref() != Some(&verified.public_key[..]) {
+            return Ok(Ok(PublishOutcome::Conflict));
+        }
+    }
+    Ok(Ok(PublishOutcome::Published(account)))
+}
+
+/// Store the identity's key unless one is stored already; whether it stored.
+async fn insert_key(
+    storage: &Storage<impl SqlConnection + Send>,
+    verified: &VerifiedDeviceAccountKeyPublish,
+) -> Result<bool, jazz::db::Error> {
     async {
         let mut statement = storage.prepare(
             "INSERT INTO _jazz_host_device_account_keys (subject, mechanism, version, public_key) \
-             VALUES (?1, ?2, ?3, ?4)",
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (subject, mechanism) DO NOTHING",
             true,
         )?;
         statement
@@ -345,8 +364,8 @@ pub(crate) async fn apply_publish(
             .await
     }
     .await
-    .map_err(storage_error)?;
-    Ok(Ok(PublishOutcome::Published(account)))
+    .map(|inserted| inserted > 0)
+    .map_err(storage_error)
 }
 
 /// Whether the stage accepts a proof of `principal` made with `mechanism`.
@@ -775,6 +794,195 @@ mod tests {
         }
         check("native", native());
         check("durable object emulation", emulated());
+    }
+
+    /// Every forwarded account route stages a device account's proof: under
+    /// `refuse`, an Ed25519-only `login-or-register`, `link` (its `from`) and
+    /// `found-local-first` are 426, and the same with a composite proof gets
+    /// past the stage (to the route's own answer).
+    #[test]
+    fn each_forwarded_route_stages_a_device_account_proof() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let alice = [22u8; 32];
+            publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
+            set(&storage, ClassicalKeys::Refuse);
+            let device =
+                serde_json::json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject(&alice) });
+            let user = serde_json::json!({ "issuer": "https://idp.example", "subject": "alice" });
+            let composite = || serde_json::json!("jazz.sign.mldsa65-ed25519/1");
+            for (route, mut body, past_stage) in [
+                (
+                    AccountRoute::LoginOrRegister,
+                    serde_json::json!({ "identity": device }),
+                    400,
+                ),
+                (
+                    AccountRoute::Link,
+                    serde_json::json!({ "from": device, "to": user }),
+                    200,
+                ),
+                (
+                    AccountRoute::FoundDeviceAccount,
+                    serde_json::json!({ "identity": device }),
+                    200,
+                ),
+            ] {
+                let ed25519 = serve(&storage, route, body.clone());
+                assert_eq!(ed25519.status, 426, "{name} {route:?} Ed25519: {ed25519:?}");
+                body["proofMechanism"] = composite();
+                let staged = serve(&storage, route, body);
+                assert_eq!(
+                    staged.status, past_stage,
+                    "{name} {route:?} composite: {staged:?}"
+                );
+            }
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// Two publishes of different keys that both read "no key yet" (a race
+    /// between two devices of one secret can't produce this, but a forged
+    /// second key can): the second insert stores nothing and is a conflict,
+    /// not a storage failure, and the first key stays.
+    #[test]
+    fn a_racing_second_key_is_a_conflict_not_a_failure() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let alice = [25u8; 32];
+            let first = identity::verify_device_account_key_publish_at(
+                &publish_body(&alice),
+                *app().uuid(),
+                NOW,
+            )
+            .unwrap();
+            let other = identity::verify_device_account_key_publish_at(
+                &sign_device_account_key_publish_with_ml_dsa_seed(
+                    &alice,
+                    &[26u8; 32],
+                    &app().to_string(),
+                    NOW,
+                )
+                .unwrap(),
+                *app().uuid(),
+                NOW,
+            )
+            .unwrap();
+            let insert = |verified| jazz::db::block_on(insert_key(&storage, verified)).unwrap();
+            assert!(insert(&first), "{name}: first");
+            assert!(!insert(&other), "{name}: the second key stores nothing");
+            let stored = jazz::db::block_on(published_key(&storage, &first.subject))
+                .unwrap()
+                .and_then(|key| key.bytes());
+            assert_eq!(stored, Some(first.public_key.clone()), "{name}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// The publish route refuses a publish for another app, and a key that
+    /// splices another ML-DSA-65 half beside the account's Ed25519 half
+    /// (under the account's own signature): 400, and nothing is stored.
+    #[test]
+    fn the_publish_route_checks_the_app_and_the_signature() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            let alice = [27u8; 32];
+            let honest = publish_body(&alice);
+            let foreign = sign_device_account_key_publish(
+                &alice,
+                "0b9a5c1e-3f0e-4e6c-8a37-2d1f5b7c9e01",
+                NOW,
+            )
+            .unwrap();
+            let mut spliced = identity::derive_composite_public_key(&[28u8; 32]);
+            let own = b64.decode(&honest.public_key).unwrap();
+            let ed_half = own.len() - 32;
+            spliced[ed_half..].copy_from_slice(&own[ed_half..]);
+            let spliced = DeviceAccountKeyPublish {
+                public_key: b64.encode(&spliced),
+                ..honest.clone()
+            };
+            for (case, body) in [("another app", foreign), ("spliced key", spliced)] {
+                let reply = serve(
+                    &storage,
+                    AccountRoute::PublishDeviceAccountKey,
+                    serde_json::to_value(body).unwrap(),
+                );
+                assert_eq!(reply.status, 400, "{name} {case}: {reply:?}");
+                assert_eq!(
+                    reply.body,
+                    RouteBody::Json(r#"{"error":"invalid_device_account_key_publish"}"#.to_owned()),
+                    "{name} {case}"
+                );
+            }
+            let stored = jazz::db::block_on(published_key(&storage, &subject(&alice))).unwrap();
+            assert!(stored.is_none(), "{name}: nothing was stored");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// A Durable Object admits a guest with `admit_guest` behind
+    /// `admit_by_core_secret` and maps the refusal with
+    /// `CoreSecretRefusal::from`. Under `refuse`, an Ed25519-only guest is
+    /// told `PostQuantumRequired` (tag 6) on either access, and a composite
+    /// guest of a published account gets in.
+    #[test]
+    fn a_durable_object_tells_an_ed25519_guest_tag_6_under_refuse() {
+        use crate::portable::admission::{
+            CoreSecretRefusal, UpgradeCredential, admit_by_core_secret,
+        };
+        use jazz::wire::WireErrorReason;
+        const SECRET: &str = "s3cr3t-0123456789-0123456789-0123456789";
+        let storage = emulated();
+        let alice = [21u8; 32];
+        publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
+        set(&storage, ClassicalKeys::Refuse);
+        let audience = app().to_string();
+        let admit = |token: &str, access: Option<&'static str>| {
+            let prelude = serde_json::from_value(serde_json::json!({
+                "peer_identity": peer(&alice).canonical(),
+                "auth": { "jwt_token": token },
+            }))
+            .unwrap();
+            let upgrade = UpgradeCredential {
+                credential: SECRET,
+                access,
+            };
+            admit_by_core_secret(
+                &prelude,
+                Some(upgrade),
+                SECRET,
+                NOW * 1000,
+                &mut |token, peer, audience, founding| {
+                    jazz::db::block_on(admit_guest(
+                        &storage,
+                        token,
+                        peer,
+                        audience,
+                        founding,
+                        app(),
+                        NOW,
+                        &|| false,
+                    ))
+                    .map_err(CoreSecretRefusal::from)
+                },
+            )
+        };
+        let ed25519 =
+            mint_jazz_self_signed_token_at(&alice, DEVICE_ACCOUNT_ISSUER, &audience, 3600, NOW)
+                .unwrap();
+        let composite = mint_jazz_composite_token_at(&alice, &audience, 3600, NOW).unwrap();
+        for access in [None, Some("backend")] {
+            let refused = admit(&ed25519, access).unwrap_err().into_wire();
+            assert_eq!(
+                refused.reason,
+                Some(WireErrorReason::PostQuantumRequired),
+                "{access:?}: {refused:?}"
+            );
+            assert!(admit(&composite, access).is_ok(), "{access:?}");
+        }
     }
 
     fn serve(

@@ -1711,7 +1711,7 @@ mod core_host {
                     now / 1000,
                     &|| encrypts,
                 ))
-                .map_err(|refusal| refusal.to_string())
+                .map_err(jazz_server::portable::admission::CoreSecretRefusal::from)
             };
             let admission = match admit_by_core_secret(&prelude, upgrade, &secret, now, &mut guest)
             {
