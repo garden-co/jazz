@@ -1126,6 +1126,7 @@ export async function loadMigrationHistory(options: {
         );
       history[hash] = { tables };
     }
+    checkWitnessTextMerges(entry, versions);
     migrations.push({
       from: entry.fromHash,
       ...(entry.toHash === currentShort ? {} : { to: entry.toHash }),
@@ -1133,6 +1134,44 @@ export async function loadMigrationHistory(options: {
     });
   }
   return { tables, history, migrations, current: current.hash };
+}
+
+/**
+ * A witness may give a `bytes` column a text strategy only where that column
+ * is an encrypted text column as stored: a column the version it describes
+ * declares encrypted. On a plain `bytes` column it is refused, as Rust
+ * refuses it in a version's tables.
+ */
+function checkWitnessTextMerges(
+  entry: LoadedMigrationFile,
+  versions: ReadonlyMap<string, Record<string, ReadableTable>>,
+): void {
+  for (const [side, hash] of [
+    ["from", entry.fromHash],
+    ["to", entry.toHash],
+  ] as const) {
+    const witness = entry.migration[side] as Record<string, unknown>;
+    const version = versions.get(hash);
+    for (const [table, source] of Object.entries(witness ?? {})) {
+      const declared = (version?.[table] as { encryption?: { columns?: object } } | undefined)
+        ?.encryption?.columns;
+      for (const [name, column] of Object.entries(witnessColumns(source as never))) {
+        if (
+          column.sqlType !== "BYTEA" ||
+          (column.mergeStrategy !== "text" &&
+            column.mergeStrategy !== "markdown" &&
+            column.mergeStrategy !== "html")
+        )
+          continue;
+        if (declared && Object.hasOwn(declared, name)) continue;
+        throw new Error(
+          `migrations/${entry.file}: ${side}.${table}.${name}: a text merge strategy on a ` +
+            "`bytes` column is only for an encrypted text column; declare the column " +
+            "encrypted as a string",
+        );
+      }
+    }
+  }
 }
 
 // ============================================================================

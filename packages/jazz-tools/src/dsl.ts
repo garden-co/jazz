@@ -498,7 +498,9 @@ function normalizeColumnMergeStrategy(
   if (strategy === "text" || strategy === "markdown" || strategy === "html") {
     // The one exception: an encrypted text column as stored, a required
     // `bytes` column that a migration witness spells `s.bytes().merge(...)`
-    // (E2EE protocol §1.5). Rust decides whether the app may have it.
+    // (E2EE protocol §1.5). schema.ts refuses it (readable-app.ts), and a
+    // witness keeps it only on a column its version declares encrypted
+    // (dev/migrations.ts `checkWitnessTextMerges`), as Rust does.
     if (sqlType !== "TEXT" && (sqlType !== "BYTEA" || nullable)) {
       throw new Error(`${strategy} merge strategy is only supported on TEXT columns.`);
     }

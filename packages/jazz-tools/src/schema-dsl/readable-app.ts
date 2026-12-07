@@ -210,6 +210,18 @@ export function readableApp(tables: Record<string, DefinedTable>): ReadableApp {
         }
         continue;
       }
+      // A text strategy on `bytes` is only an encrypted text column as
+      // stored (what a migration witness spells); in schema.ts such a
+      // column is a plain one, refused as Rust refuses it.
+      if (
+        column.sqlType === "BYTEA" &&
+        column.mergeStrategy !== undefined &&
+        TEXT_STRATEGIES.has(column.mergeStrategy)
+      )
+        refuse(
+          "a text merge strategy on a `bytes` column is only for an encrypted text column; " +
+            "declare the column encrypted as a string",
+        );
       const transform = builder._transform;
       if (transform) {
         const stored = readableType(column.sqlType);

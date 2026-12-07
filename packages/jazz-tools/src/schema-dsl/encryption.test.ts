@@ -354,6 +354,37 @@ const { definePermissions`,
     });
   });
 
+  // A witness may spell a text strategy on `bytes` only for an encrypted
+  // text column: on a plain one, the version it describes has no such
+  // column, and generate refuses it.
+  it("refuses a migration witness with a text strategy on a plain bytes column", async () => {
+    if (!(await textMergeGate())) return;
+    const root = await firstVersion();
+    await secondVersion(
+      root,
+      chat()
+        .replace(
+          "});\n\nconst { definePermissions",
+          `  files: s.table({ blob: s.bytes() }),
+});
+
+const { definePermissions`,
+        )
+        .replace(
+          "export const permissions = definePermissions({",
+          "export const permissions = definePermissions({\n  files: {},",
+        ),
+    );
+    const [stub] = (await readdir(join(root, "migrations"))).filter((file) => file.endsWith(".ts"));
+    const path = join(root, "migrations", stub!);
+    const text = await readFile(path, "utf8");
+    expect(text).toContain('"blob": s.bytes(),');
+    await writeFile(path, text.replace('"blob": s.bytes(),', '"blob": s.bytes().merge("text"),'));
+    await expect(generateApp({ cwd: root })).rejects.toThrow(
+      /to\.files\.blob: a text merge strategy on a `bytes` column is only for an encrypted text column; declare the column encrypted as a string/,
+    );
+  });
+
   it("fills a new encrypted column with a declared default without asking", async () => {
     const root = await firstVersion();
     const files = await secondVersion(
@@ -626,6 +657,19 @@ ${tables}
   }
 
   const ROOMS = "rooms: s.table({ name: s.string() }),";
+
+  // As Rust refuses it: a text strategy on `bytes` is only the stored
+  // column of an encrypted text column, which schema.ts never spells.
+  it("a text strategy on a plain bytes column", async () => {
+    for (const strategy of ["text", "markdown", "html"])
+      expect(await refusal(`files: s.table({ blob: s.bytes().merge("${strategy}") }),`)).toMatch(
+        /files\.blob: a text merge strategy on a `bytes` column is only for an encrypted text column; declare the column encrypted as a string/,
+      );
+    // Optional, it isn't even that column's stored shape.
+    expect(await refusal(`files: s.table({ blob: s.bytes().optional().merge("text") }),`)).toMatch(
+      /text merge strategy is only supported on TEXT columns/,
+    );
+  });
 
   it("a space that names no relation of the table", async () => {
     expect(
