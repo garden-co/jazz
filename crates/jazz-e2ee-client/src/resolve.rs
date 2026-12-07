@@ -203,6 +203,10 @@ pub(crate) struct Resolver {
     /// stored resolution wins").
     #[cfg(any(test, feature = "testing"))]
     pub(crate) tamper: bool,
+    /// Tests: seal `merged` values that do not decrypt (the sealed
+    /// record's last byte flipped), as a buggy resolver would.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) corrupt: bool,
 }
 
 /// A mark's row: (table, row, branch key), what `authorization-denied`
@@ -902,7 +906,14 @@ impl E2eeClient {
             &mut **self.shared.random.borrow_mut(),
         )
         .ok()?;
-        let stored = sealed.cells.into_iter().next()?.stored;
+        #[allow(unused_mut)]
+        let mut stored = sealed.cells.into_iter().next()?.stored;
+        #[cfg(any(test, feature = "testing"))]
+        if self.shared.merges.borrow().resolver.corrupt
+            && let Some(last) = stored.last_mut()
+        {
+            *last ^= 0x01;
+        }
         Some(resolution_row(key, &candidate.row, "merged", Some(stored)))
     }
 
@@ -984,6 +995,15 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn tamper_resolutions_for_test(&self, on: bool) {
         self.shared.merges.borrow_mut().resolver.tamper = on;
+    }
+
+    /// Tests: from now on this client's resolver seals `merged` values
+    /// that do not decrypt, as a buggy resolver would. Key holders derive
+    /// such a mark from its inputs instead (fetching them if need be) and
+    /// report `merge-resolution-unreadable` (protocol §5.7).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn corrupt_resolutions_for_test(&self, on: bool) {
+        self.shared.merges.borrow_mut().resolver.corrupt = on;
     }
 
     /// Whether [`Self::resolve_merges`] has anything to do or wait for.

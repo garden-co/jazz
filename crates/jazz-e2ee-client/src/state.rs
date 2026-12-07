@@ -184,6 +184,17 @@ pub enum Report {
         id: RowUuid,
         column: String,
     },
+    /// A stored `merged` resolution that does not open under the keys this
+    /// device holds for its cell (protocol §5.7, "The stored resolution
+    /// wins"): it is never an unreadable input, so the device derives the
+    /// mark from its inputs instead, and the row is `merge-pending` until
+    /// it holds them. Once per mark, as far as this client remembers (a
+    /// bounded set: past it, a mark may be told again).
+    MergeResolutionUnreadable {
+        table: String,
+        id: RowUuid,
+        column: String,
+    },
     /// The authority refused a resolution this client sent for a reason it
     /// does not retry (`no-such-pending`, `malformed`, or one Jazz does not
     /// name; protocol §5.7, "Resolving"). Nothing was stored: readers keep

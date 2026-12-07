@@ -102,6 +102,8 @@ mod flat_joins;
 mod follow_memo;
 #[path = "../follow_memo_policy.rs"]
 mod follow_memo_policy;
+#[path = "../fresh_store_mixed_lineages.rs"]
+mod fresh_store_mixed_lineages;
 #[path = "../frozen_reference_column.rs"]
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]

@@ -710,6 +710,13 @@ current connection's `Settled`. A node with no upstream settles locally
   the row's read policy as of that version: a read of history the replica
   could already ask for, scoped to what the merge needs. A resolved mark
   needs nothing more, and a session that may read none of it gets nothing.
+  The one exception is the mark asked for: when it is resolved, its own
+  inputs ship as well (with the recursion still only through unresolved
+  marks). A replica asks for a resolved mark only when its resolution does
+  not open there, and it derives the mark instead (E2EE §5.7, "The stored
+  resolution wins"), or when a chunked resolution's chunks have not
+  arrived yet (the row is then `merge-pending` until they or the inputs
+  do).
   A mark whose cell a copy of the row on another branch key inherits, which
   the session may read (or the base row it reads through a branch view),
   is answered with its mark and resolution rows (E2EE R19, read through

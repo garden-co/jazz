@@ -37,7 +37,8 @@
 //! **Steps.** Writes of one or two columns built on what the device shows,
 //! null writes, two writes of a cell in one commit (a chain), text edits
 //! (`editedFrom`) from the shown or an older value, occasional values past
-//! the inline limit (chunked), inserts, deletes and restores, team moves
+//! the inline limit (chunked; rarely past 64 KiB, so resolutions are
+//! chunked too), inserts, deletes and restores, team moves
 //! (access lost and regained), serializable transactions that read the
 //! cell strictly, syncs of random subsets for a full or a short while,
 //! reconnects (a fresh link: the resume path), device and relay restarts
@@ -1407,9 +1408,12 @@ fn mutate(rng: &mut Lcg, base: &str, strategy: ColumnMergeStrategy) -> String {
             tokens[at] = word(rng);
         }
         3 if rng.chance(1, 15) => {
-            // Past the 4 KiB inline limit of a text-merge column.
+            // Past the 4 KiB inline limit of a text-merge column; one in six
+            // past the 64 KiB inline limit of a bytes cell too, so the
+            // value's merges are stored as chunked resolutions (jazz#6589).
             let w = word(rng);
-            tokens.push("x".repeat(4500));
+            let run = if rng.chance(1, 6) { 66_000 } else { 4500 };
+            tokens.push("x".repeat(run));
             tokens.push(w);
         }
         _ => {
@@ -1691,6 +1695,7 @@ impl Run {
                     report,
                     jazz_e2ee_client::Report::MergeMismatch { .. }
                         | jazz_e2ee_client::Report::MergeResolutionRefused { .. }
+                        | jazz_e2ee_client::Report::MergeResolutionUnreadable { .. }
                 ) {
                     self.fail(format!("device {i} reported {report:?}"));
                 }
