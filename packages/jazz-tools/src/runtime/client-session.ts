@@ -1,4 +1,4 @@
-import { Utf8Decoder } from "./utf8.js";
+import { compareUtf8, Utf8Decoder } from "./utf8.js";
 import { runtimeRandomBytes } from "./runtime-entropy.js";
 import type { PublicSession, Session } from "./context.js";
 import { attachPublicSessionClaims, isUsableSubject, withCanonicalUser } from "./author-id.js";
@@ -142,16 +142,6 @@ function reservedJwtPayloadWithoutProof(payload: JwtPayload): Record<string, unk
   // the subject from it before constructing the session.
   const { jazz_pub_key: _proofKey, ...policyPayload } = payload;
   return policyPayload;
-}
-
-function compareUtf8([left]: [string, unknown], [right]: [string, unknown]): number {
-  const leftBytes = new TextEncoder().encode(left);
-  const rightBytes = new TextEncoder().encode(right);
-  for (let index = 0; index < Math.min(leftBytes.length, rightBytes.length); index += 1) {
-    const difference = leftBytes[index]! - rightBytes[index]!;
-    if (difference !== 0) return difference;
-  }
-  return leftBytes.length - rightBytes.length;
 }
 
 interface BufferLike {

@@ -1,4 +1,4 @@
-import type { JazzCore } from "./core-provider.js";
+import type { BackendLinkDemand, JazzCore } from "./core-provider.js";
 // The `vercel()` store: the app's core runs in a persistent Vercel Sandbox
 // in the app's own Vercel project, with its data on a Drive. The backend
 // creates the Sandbox on first use, wakes it when a request needs it and lets
@@ -25,16 +25,24 @@ import type {
 import { backendNative } from "./backend-native.js";
 import {
   FENCE_FILE,
-  HandoverAborted,
   MOVED_FILE,
+  DRIVE_NAME_MAX,
   clearStaleFence,
-  handOver,
+  describeError,
+  driveName,
   handoverGuardScript,
   liveName,
-  type HandoverSandbox,
-  type HandoverSdk,
   type SuccessorRemoval,
 } from "./vercel-handover.js";
+import {
+  DRIVER_DIR,
+  DRIVER_FORMAT,
+  FINAL as FINAL_DRIVER_PHASES,
+  driverStartScript,
+  parseTriggerOutput,
+  triggerScript,
+  type DriverConfig,
+} from "./vercel-handover-driver.js";
 import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
 import { accountAppId } from "../accounts/local-first.js";
@@ -271,16 +279,14 @@ export function formatDuration(ms: number): string {
  */
 export const DEFAULT_ROTATE_AFTER_MS = 20 * 60 * 60_000;
 /**
- * How long past `rotateAfterMs` a handover waits for a request to start it
- * (under `waitUntil`) before the keepalive's timer starts it anyway.
+ * An instance triggers a due handover at most this often (each trigger is
+ * idempotent; this only keeps them cheap).
  */
-const TIMER_HANDOVER_GRACE_MS = 30 * 60_000;
+const TRIGGER_EVERY_MS = 30_000;
 /** A wake's log names this step when it followed a handover to another Sandbox. */
 const FOLLOWED_STEP = "followed its handover";
 /** A wake that finds a handover cutting over checks its fence at most this often. */
 const FENCE_CHECK_MS = 10_000;
-/** After a handover that aborted, its session tries again this much later. */
-const HANDOVER_RETRY_MS = 10 * 60_000;
 
 /** What the core in a Sandbox is doing, from `coreStateScript` (`unknown`: the check failed). */
 type CoreState =
@@ -311,6 +317,15 @@ export const isNotFound = (error: unknown): boolean => {
 class LookupError extends Error {}
 
 /**
+ * The core's Sandbox no longer exists, and what asked for it may not create
+ * one: only a request, or app work on the backend's own link that needs
+ * the core, provisions a core. A reconnect nobody asked for never does, so
+ * a core deleted under a running instance (say, of a removed deployment) is
+ * never recreated around a fresh, empty Drive (#6372).
+ */
+class CoreGoneError extends Error {}
+
+/**
  * Whether `Sandbox.create` failed because a Sandbox of that name exists:
  * another instance won the race to create it. `@vercel/sandbox` throws an
  * `APIError` whose `response` is the API's answer and whose message carries
@@ -319,7 +334,10 @@ class LookupError extends Error {}
  * API uses for invalid requests, so the API's message decides.
  */
 const isNameTaken = (error: unknown) => {
-  const e = error as { response?: { status?: unknown }; json?: { error?: { message?: unknown } } };
+  const e = error as {
+    response?: { status?: unknown };
+    json?: { error?: { message?: unknown } };
+  };
   const status = typeof e?.response?.status === "number" ? e.response.status : undefined;
   if (status !== undefined && (status < 400 || status >= 500)) return false;
   const said = [String(error), String(e?.json?.error?.message ?? "")].join(" ");
@@ -512,9 +530,11 @@ set -C
 }
 
 /**
- * Claims the handover of the session started at `$1` (its start in
- * milliseconds), as `claimRecycleScript` claims a recycle: one handover per
- * session at a time, across every function instance.
+ * How jazz-tools 2.0.0-beta.7 and beta.8 functions claim the handover of the
+ * session started at `$1` (its start in milliseconds), before they drive it
+ * themselves. This version never runs it: its handover driver holds the
+ * same path as a directory, which makes this claim fail (see
+ * vercel-handover-driver.ts). Kept to test that against.
  *
  * @internal
  */
@@ -527,21 +547,6 @@ run=${shellQuote(`${root}/tmp`)}
 find "$run" -maxdepth 1 -name 'jazz-handover-claim-*' ! -name "jazz-handover-claim-$1" -delete 2>/dev/null
 set -C
 { : > "$run/jazz-handover-claim-$1"; } 2>/dev/null
-`;
-}
-
-/**
- * Gives back the claim on the session started at `$1`'s handover, so a later
- * attempt may try again.
- *
- * @internal
- */
-export function releaseHandoverScript(
-  /** @internal Prefix for /tmp, for tests. */
-  root = "",
-): string {
-  return `set -u
-rm -f ${shellQuote(`${root}/tmp`)}/"jazz-handover-claim-$1" 2>/dev/null || true
 `;
 }
 
@@ -832,7 +837,11 @@ function coreOptions(
               ...(blobs.endpoint === undefined ? {} : { endpoint: blobs.endpoint }),
               ...(blobs.prefix === undefined ? {} : { prefix: blobs.prefix }),
             },
-    trustedWorkload: { issuer: trust.issuer, audience: trust.audience, subject: trust.subject },
+    trustedWorkload: {
+      issuer: trust.issuer,
+      audience: trust.audience,
+      subject: trust.subject,
+    },
     // Warns, in its log and on its responses to this backend, when what its
     // store and its live subscriptions hold nears its memory: its cgroup
     // limit, else 2 GiB per vCPU.
@@ -1013,8 +1022,7 @@ export function onVercelDeployment(env: Record<string, string | undefined> = pro
 
 /** Vercel's limit on a Sandbox name. */
 export const SANDBOX_NAME_MAX = 128;
-/** Vercel's limit on a Drive name. */
-export const DRIVE_NAME_MAX = 64;
+export { DRIVE_NAME_MAX, driveName };
 
 // Project ids are mixed case with an underscore; names stay [a-z0-9-].
 const safeProject = (project: string) => project.toLowerCase().replace(/[^a-z0-9]+/g, "-");
@@ -1316,18 +1324,6 @@ export function coreName(
 }
 
 /**
- * The Drive a core keeps its data on: `<name>-data`, or, for a name too
- * long for Vercel's Drive names, its first part and a hash of the whole.
- */
-export function driveName(name: string): string {
-  const drive = `${name}-data`;
-  if (drive.length <= DRIVE_NAME_MAX) return drive;
-  const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
-  const head = name.slice(0, DRIVE_NAME_MAX - "-data".length - hash.length - 1);
-  return `${head}-${hash}-data`;
-}
-
-/**
  * The core addon's tarball for a jazz-tools version: npm's for a published
  * version, the GitHub release asset for a release candidate (rc builds are
  * attached to their release and never reach npm).
@@ -1351,7 +1347,9 @@ export function defaultCoreTarballUrl(version: string): string {
  * can't find it).
  */
 async function installedVersion(): Promise<string> {
-  const packageJson = (await import("jazz-tools/package.json", { with: { type: "json" } })) as {
+  const packageJson = (await import("jazz-tools/package.json", {
+    with: { type: "json" },
+  })) as {
     default: { version: string };
   };
   return packageJson.default.version;
@@ -1366,6 +1364,23 @@ export interface OpenVercelCoreOptions {
   env?: Record<string, string | undefined>;
   /** Reads the Blob store's environment claim (tests). */
   fetch?: typeof fetch;
+  /** @internal The handover driver to start (tests; default: this build's bundle). */
+  handoverDriver?: { source: string; id: string };
+}
+
+/** This build's handover driver (see scripts/bundle-handover-driver.mjs). */
+async function bundledHandoverDriver(): Promise<{
+  source: string;
+  id: string;
+}> {
+  const { HANDOVER_DRIVER, HANDOVER_DRIVER_ID } =
+    await import("./vercel-handover-driver-bundle.js");
+  if (!HANDOVER_DRIVER || !HANDOVER_DRIVER_ID) {
+    throw new Error(
+      "vercel(): this jazz-tools build has no handover driver (a build from source without scripts/bundle-handover-driver.mjs); set rotateAfterMs: 0, or build jazz-tools with `pnpm build`",
+    );
+  }
+  return { source: HANDOVER_DRIVER, id: HANDOVER_DRIVER_ID };
 }
 
 /**
@@ -1474,23 +1489,6 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       ...(credentialEnv && { env: credentialEnv }),
       detached: true,
     });
-  };
-
-  /** Install this version's core on a retired first Sandbox (see `installForwarderScript`). */
-  const installForwarder = async (sbx: SandboxHandle, activate: boolean) => {
-    const done = await sbx.runCommand({
-      cmd: "bash",
-      args: [
-        "-c",
-        installForwarderScript(version, tarballUrl, "", activate),
-        "jazz-install-forwarder",
-      ],
-    });
-    if (!done || done.exitCode !== 0) {
-      throw new Error(
-        `the install script exited with ${done?.exitCode ?? "no status"}: ${(await done?.stdout())?.slice(0, 300) ?? ""}`,
-      );
-    }
   };
 
   /**
@@ -1604,7 +1602,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   const resolveLive = async (): Promise<boolean> => {
     let baseSbx: SandboxHandle;
     try {
-      baseSbx = await sdk.Sandbox.get({ name: coreBase, resume: false, ...creds });
+      baseSbx = await sdk.Sandbox.get({
+        name: coreBase,
+        resume: false,
+        ...creds,
+      });
     } catch (error) {
       if (isNotFound(error)) {
         name = coreBase;
@@ -1725,9 +1727,16 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       return { kind: "unknown", why: String(error) };
     }
     const match = /^(listening|opening) (\d+)$/.exec(said);
-    if (match) return { kind: match[1] as "listening" | "opening", upSeconds: Number(match[2]) };
+    if (match)
+      return {
+        kind: match[1] as "listening" | "opening",
+        upSeconds: Number(match[2]),
+      };
     if (said === "starting" || said === "down") return { kind: said };
-    return { kind: "unknown", why: `the core's state check said ${JSON.stringify(said)}` };
+    return {
+      kind: "unknown",
+      why: `the core's state check said ${JSON.stringify(said)}`,
+    };
   };
 
   /**
@@ -1770,8 +1779,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     return true;
   };
 
-  /** Resume (or create) the Sandbox and wait until the server answers. */
-  const wake = async (): Promise<{ sbx: SandboxHandle; base: string }> => {
+  /**
+   * Resume the Sandbox, or create it if `mayCreate`, and wait until the
+   * server answers.
+   */
+  const wake = async (mayCreate: boolean): Promise<{ sbx: SandboxHandle; base: string }> => {
     const t0 = performance.now();
     const deadline = t0 + WAKE_DEADLINE_MS;
     const healthFails: Record<string, number> = {};
@@ -1809,6 +1821,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
           // Before resuming, which starts its server: a core elsewhere is
           // never woken.
           if (existing) refuseRegionMove(`core ${name}`, existing.region, region);
+          if (!existing && !mayCreate) {
+            throw new CoreGoneError(
+              `vercel(): core ${name} no longer exists; a reconnect nobody asked for doesn't recreate it (a request does, as does app work that needs the core)`,
+            );
+          }
           steps.add(existing ? "resumed" : "created");
           sbx = existing
             ? await sdk.Sandbox.get({
@@ -2059,12 +2076,56 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
     unreached.count >= UNREACHED_RECYCLE_COUNT &&
     Date.now() - unreached.since >= UNREACHED_RECYCLE_MS;
 
-  const ensure = (): Promise<NonNullable<typeof live>> => {
+  /** What app work on the backend's own link needs, as `createJazz` says (see `JazzCore.linkDemand`). */
+  let linkDemand: BackendLinkDemand | undefined;
+  /**
+   * Resolves once app work on the backend's own link needs the core (true):
+   * at once when it does now, else at the next work that does. With nothing
+   * saying (no `linkDemand`, while `createJazz` opens the link) it resolves
+   * at once (false); it also does when `signal` aborts.
+   *
+   * That link reconnects through this, so with nothing to do it never wakes
+   * a stopped core, as the warm instances of a removed deployment did for
+   * minutes (#6372). Only work that needs the core may create one that no
+   * longer exists: never a reconnect nobody asked for, which would bring
+   * back a deleted core with a fresh, empty Drive.
+   */
+  const demanded = (signal: AbortSignal) =>
+    new Promise<boolean>((resolve) => {
+      const demand = linkDemand;
+      if (!demand || signal.aborted) return resolve(false);
+      if (demand.needsServer()) return resolve(true);
+      const done = () => {
+        stop();
+        signal.removeEventListener("abort", done);
+        resolve(!signal.aborted);
+      };
+      const stop = demand.onServerDemand(done);
+      signal.addEventListener("abort", done, { once: true });
+    });
+
+  /**
+   * The core, awake. Only a request (`mayCreate`) creates a core that no
+   * longer exists; a reconnect of the backend's own session only resumes one.
+   * A request that joins a reconnect's wake which found no core wakes again.
+   */
+  const ensure = (mayCreate = true): Promise<NonNullable<typeof live>> => {
+    const joined = pending !== undefined && !pendingMayCreate;
+    const woken = ensureOnce(mayCreate);
+    if (!mayCreate || !joined) return woken;
+    return woken.catch((error: unknown) => {
+      if (error instanceof CoreGoneError) return ensureOnce(true);
+      throw error;
+    });
+  };
+  let pendingMayCreate = false;
+  const ensureOnce = (mayCreate: boolean): Promise<NonNullable<typeof live>> => {
     lastActivity = Date.now();
     if (live && !suspect && Date.now() - live.checkedAt < ENSURE_FRESH_MS)
       return Promise.resolve(live);
     if (failed && Date.now() - failed.at < START_FAILURE_HOLD_MS)
       return Promise.reject(failed.error);
+    if (!pending) pendingMayCreate = mayCreate;
     pending ??= (async () => {
       try {
         const running = live && !suspect ? await getRunning() : null;
@@ -2075,9 +2136,9 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
           const now = name === coreBase ? liveName(coreBase, running.tags) : name;
           if (now === name) {
             live.checkedAt = Date.now();
-            // A busy core whose session is old enough hands over, started
-            // here, in a request, so the function stays alive for it.
-            maybeRotate(running, "request");
+            // A busy core whose session is old enough hands over: its
+            // driver starts from here, in a request.
+            maybeTrigger(running, "request");
             return live;
           }
           console.info(`jazz: vercel(): core ${coreBase} is served by Sandbox ${now}`);
@@ -2096,7 +2157,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
           if (current) await recycle(current, why);
         }
         const before = live?.sbx.currentSession().startedAt.getTime();
-        const { sbx, base } = await wake();
+        const { sbx, base } = await wake(mayCreate);
         suspect = false;
         // Connections that failed to reach an earlier session say nothing
         // about this one: stopping it for them would throw away the wake.
@@ -2119,7 +2180,11 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
           name,
           base,
           appId: coreAppId,
-          core: await openRemote({ appId: coreAppId, url: base, backendCredential }),
+          core: await openRemote({
+            appId: coreAppId,
+            url: base,
+            backendCredential,
+          }),
           checkedAt: Date.now(),
         };
         if (replaced) void replaced.close().catch(() => {});
@@ -2136,112 +2201,117 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
   };
 
   const rotateAfterMs = options.rotateAfterMs ?? DEFAULT_ROTATE_AFTER_MS;
-  /** The handover this instance runs, if any. */
-  let rotating: Promise<void> | undefined;
   /**
-   * Hand the core over to a fresh Sandbox (see vercel-handover.ts), if this
-   * instance claims `source`'s session's handover; otherwise another
-   * instance runs it, or ran it.
+   * When this instance last triggered a handover, and the driver state it
+   * last logged: only to keep the trigger cheap and the log quiet. Nothing
+   * about the handover itself lives in a function (see
+   * vercel-handover-driver.ts).
    */
-  const rotate = async (source: SandboxHandle) => {
-    const session = String(source.currentSession().startedAt.getTime());
-    const claim = await source
-      .runCommand({
-        cmd: "bash",
-        args: ["-c", claimHandoverScript(), "jazz-claim-handover", session],
-      })
-      .catch(() => undefined);
-    if (claim?.exitCode !== 0) return;
-    const from = name;
-    const t0 = performance.now();
-    try {
-      const to = await handOver({
-        sdk: sdk as unknown as HandoverSdk,
-        creds,
+  let triggeredAt = 0;
+  let reportedDriver = "";
+  /** A session whose driver this instance saw finish (`retired`, `gave-up`, `not-live`): nothing to trigger. */
+  let finishedSession: number | undefined;
+  /**
+   * Start the handover driver of `sbx`'s session, in `sbx` (see
+   * vercel-handover-driver.ts), handing it this function's Vercel token.
+   * Idempotent: a driver that runs already goes on; one that finished stays
+   * finished. Its outcome is the driver's alone; this only logs its state.
+   */
+  const triggerHandover = async (sbx: SandboxHandle, sourceName: string) => {
+    const driver = params.handoverDriver ?? (await bundledHandoverDriver());
+    const session = sbx.currentSession().startedAt.getTime();
+    const apiToken = JSON.stringify(
+      options.credentials
+        ? {
+            token: options.credentials.token,
+            teamId: options.credentials.teamId,
+            projectId: options.credentials.projectId,
+          }
+        : { token: await functionOidcToken() },
+    );
+    const checked = await sbx.runCommand({
+      cmd: "bash",
+      args: ["-c", triggerScript(), "jazz-trigger-handover", String(session), driver.id],
+      env: { JAZZ_DRIVER_TOKEN: apiToken },
+    });
+    if (!checked || checked.exitCode !== 0) {
+      throw new Error(
+        `the trigger script exited with ${checked?.exitCode ?? "no status"}: ${(await checked?.stdout())?.slice(0, 300) ?? ""}`,
+      );
+    }
+    const found = parseTriggerOutput(await checked.stdout());
+    if (found.state && found.state.phase !== reportedDriver) {
+      reportedDriver = found.state.phase;
+      console.info(
+        `jazz: vercel(): core ${coreBase}'s handover driver in ${sourceName}: ${found.state.phase}${found.state.detail ? ` (${found.state.detail})` : ""}`,
+      );
+    }
+    if (found.state && FINAL_DRIVER_PHASES.has(found.state.phase)) {
+      finishedSession = session;
+      return;
+    }
+    if (found.running) return;
+    if (!found.filesReady) {
+      const config: DriverConfig = {
+        format: DRIVER_FORMAT,
         base: coreBase,
-        source: source as HandoverSandbox,
-        sourceName: from,
+        sourceName,
+        session,
         region,
         vcpus: options.vcpus ?? 1,
         idleMs,
-        driveName,
         maxDriveBytes: options.maxDriveBytes ?? 10 * 1024 ** 3,
-        startServer: (sbx) => startServer(sbx as SandboxHandle),
-        installForwarder: (sbx, activate) => installForwarder(sbx as SandboxHandle, activate),
-        startForwarder: async (sbx) => {
-          await (sbx as SandboxHandle).runCommand({
-            cmd: "bash",
-            args: ["-c", forwarderStartScript(trust, blobs), "jazz-start-forwarder"],
-            detached: true,
-          });
+        startScript: script.toString("utf8"),
+        ...(credentialEnv && { startEnv: credentialEnv }),
+        ...(sourceName === coreBase && {
+          forwarder: {
+            installInactive: installForwarderScript(version, tarballUrl, "", false),
+            installActive: installForwarderScript(version, tarballUrl, "", true),
+            start: forwarderStartScript(trust, blobs),
+          },
+        }),
+      };
+      await sbx.writeFiles([
+        {
+          path: `${DRIVER_DIR}/${driver.id}`,
+          content: Buffer.from(driver.source),
         },
-        healthy: (url, timeoutMs) => healthy(url, timeoutMs, {}),
-        onPhase: (phase, detail) =>
-          console.info(
-            `jazz: vercel(): handover of core ${coreBase} from ${from}: ${phase}${detail ? ` (${detail})` : ""}`,
-          ),
-      });
-      console.info(
-        `jazz: vercel(): core ${coreBase} handed over from ${from} to ${to} in ${since(t0)} ms`,
-      );
-      name = to;
-      distrust();
-    } catch (error) {
-      console.warn(
-        error instanceof HandoverAborted
-          ? `jazz: ${error.message}; trying again in ${HANDOVER_RETRY_MS / 60_000} minutes`
-          : `jazz: vercel(): handing core ${coreBase} over failed: ${String(error)}`,
-      );
-      // Another attempt in this session, later.
-      const retry = setTimeout(() => {
-        void source
-          .runCommand({
-            cmd: "bash",
-            args: ["-c", releaseHandoverScript(), "jazz-release-handover", session],
-          })
-          .catch(() => {});
-      }, HANDOVER_RETRY_MS);
-      (retry as { unref?: () => void }).unref?.();
+        {
+          path: `${DRIVER_DIR}/config-${session}.json`,
+          content: Buffer.from(JSON.stringify(config)),
+        },
+      ]);
     }
+    await sbx.runCommand({
+      cmd: "bash",
+      args: ["-c", driverStartScript(), "jazz-start-driver", String(session), driver.id],
+      detached: true,
+    });
+    console.info(
+      `jazz: vercel(): core ${coreBase}'s session in ${sourceName} is ${formatDuration(Date.now() - session)} old: started its handover driver`,
+    );
   };
 
   /**
-   * Start a handover of `sbx`'s core if its session is `rotateAfterMs`
-   * old. A handover must not be frozen half-way (Vercel freezes a function
-   * instance that has no request in flight, and a source fenced by a frozen
-   * handover stays down until the fence goes stale): it starts only from a
-   * request, under `waitUntil`, or from the keepalive while a socket's
-   * request is open; the keepalive starts one anyway once requests had
-   * their chance.
+   * Trigger `sbx`'s handover if its session is `rotateAfterMs` old (at most
+   * every `TRIGGER_EVERY_MS` per instance). From a request, under
+   * `waitUntil`, so the trigger's few calls finish; the handover itself
+   * never depends on this function again.
    */
-  /** The session this instance last tried to hand over, and when. */
-  let rotationTried: { session: number; at: number } | undefined;
-  const maybeRotate = (sbx: SandboxHandle, from: "request" | "timer") => {
-    if (rotateAfterMs <= 0 || rotating) return;
+  const maybeTrigger = (sbx: SandboxHandle, from: "request" | "timer") => {
+    if (rotateAfterMs <= 0) return;
     const session = sbx.currentSession().startedAt.getTime();
-    const age = Date.now() - session;
-    if (age < rotateAfterMs) return;
-    // From the keepalive's timer only while a socket's request is open, or
-    // once requests had their chance (a backend whose only traffic is its
-    // own Jazz client makes none): a freeze then costs at most a stale
-    // fence's settling (FENCE_STALE_MS plus a check), never a lost write.
-    if (
-      from === "timer" &&
-      sockets === 0 &&
-      age < rotateAfterMs + Math.min(TIMER_HANDOVER_GRACE_MS, rotateAfterMs / 4)
-    ) {
-      return;
-    }
-    // One try per session, then one every HANDOVER_RETRY_MS: an aborted
-    // handover, or one another instance claimed, isn't retried per request.
-    if (rotationTried?.session === session && Date.now() - rotationTried.at < HANDOVER_RETRY_MS) {
-      return;
-    }
-    rotationTried = { session, at: Date.now() };
-    rotating = rotate(sbx).finally(() => {
-      rotating = undefined;
-    });
-    if (from === "request") void keepFunctionAlive(rotating);
+    if (Date.now() - session < rotateAfterMs) return;
+    if (session === finishedSession) return;
+    if (Date.now() - triggeredAt < TRIGGER_EVERY_MS) return;
+    triggeredAt = Date.now();
+    const sourceName = name;
+    const triggered = triggerHandover(sbx, sourceName).catch((error: unknown) =>
+      console.warn(
+        `jazz: vercel(): triggering core ${coreBase}'s handover in ${sourceName} failed; the next request or keepalive tries again: ${describeError(error)}`,
+      ),
+    );
+    if (from === "request") void keepFunctionAlive(triggered);
   };
 
   // Keep the core awake while browsers are connected or requests are recent;
@@ -2264,7 +2334,7 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       .then((sbx) => {
         if (sbx.status !== "running") return;
         const session = sbx.currentSession();
-        maybeRotate(sbx, "timer");
+        maybeTrigger(sbx, "timer");
         const left = session.startedAt.getTime() + session.timeout - Date.now();
         if (left < idleMs - KEEPALIVE_MS) return session.extendTimeout(idleMs - left);
       })
@@ -2313,15 +2383,24 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
       void response.body?.cancel().catch(() => {});
       return takeResponseMemoryWarning(await send(again));
     },
-    WebSocket: wakingWebSocket(async () => (await ensure()).core, {
-      dropped: distrust,
-      unreached: connectionUnreached,
-      reached: connectionReached,
-    }),
+    // The backend's own session: its connections wait for app work that
+    // needs the core, and only such work may create one (see `demanded`).
+    WebSocket: wakingWebSocket(
+      async (mayCreate) => (await ensure(mayCreate)).core,
+      {
+        dropped: distrust,
+        unreached: connectionUnreached,
+        reached: connectionReached,
+      },
+      demanded,
+    ),
   });
 
   return {
     appId: first.appId,
+    linkDemand(demand) {
+      linkDemand = demand;
+    },
     ...route,
     adminSecret: first.core.adminSecret,
     backendSecret: first.core.backendSecret,
@@ -2446,8 +2525,11 @@ function resendable(request: Request, given?: unknown): boolean {
  * only waited for the wake), and `reached` once one opens.
  */
 function wakingWebSocket(
-  resolveCore: () => Promise<JazzCore>,
+  /** Wake the core; `mayCreate` lets the wake create it, when work needs it. */
+  resolveCore: (mayCreate: boolean) => Promise<JazzCore>,
   hooks: { dropped: () => void; unreached: () => void; reached: () => void },
+  /** Resolves once work needs the core (true), or nothing says (false); see `demanded` in `openVercelCore`. */
+  demanded: (signal: AbortSignal) => Promise<boolean>,
 ): WebSocketConstructor {
   return class WakingSocket implements DeferredConnectWebSocket {
     /** The client's handshake timeout runs only while a connection to the core is under way. */
@@ -2457,8 +2539,11 @@ function wakingWebSocket(
     private socket: WebSocket | undefined;
     private readonly listeners = new Map<string, Array<(event?: any) => void>>();
     private readonly path: string;
-    private readonly deadline = performance.now() + WAKE_DEADLINE_MS;
+    /** Set once work needs the core: waiting for work doesn't spend the wake's time. */
+    private deadline: number | undefined;
     private pause = 100;
+    /** Ends a wait for work when the client closes this socket. */
+    private readonly closing = new AbortController();
     /** Whether a connection to the core was made, not just waited for. */
     private tried = false;
 
@@ -2468,7 +2553,17 @@ function wakingWebSocket(
     }
 
     private connect(): void {
-      resolveCore().then(
+      void demanded(this.closing.signal).then((needed) => {
+        // Closed while it waited for work: it never wakes the core.
+        if (this.readyState >= 2) return;
+        this.deadline ??= performance.now() + WAKE_DEADLINE_MS;
+        this.reach(needed);
+      });
+    }
+
+    /** Wake the core (creating it only if work needs it), then connect to it. */
+    private reach(mayCreate: boolean): void {
+      resolveCore(mayCreate).then(
         (core) => {
           if (this.readyState >= 2) return;
           const Socket = core.clientTransport?.WebSocket ?? globalThis.WebSocket;
@@ -2508,7 +2603,7 @@ function wakingWebSocket(
 
     /** Connect again after a connection that never opened, if there is time left. */
     private retry(): boolean {
-      if (performance.now() + this.pause > this.deadline) return false;
+      if (performance.now() + this.pause > (this.deadline ?? 0)) return false;
       this.socket = undefined;
       // Waking again, under the wake deadline rather than the handshake timeout.
       this.emit("waking");
@@ -2532,6 +2627,7 @@ function wakingWebSocket(
 
     close(): void {
       if (this.readyState >= 2) return;
+      this.closing.abort();
       this.socket?.close();
       // A client gives up on a connection that doesn't open in time (its
       // handshake timeout): that one never reached the core either, if it
