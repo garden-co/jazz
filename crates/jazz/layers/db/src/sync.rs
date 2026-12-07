@@ -20609,7 +20609,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 /// here; other rejections reach remote readers as they did before.
 fn store_refusal(id: u64, event: &SubscriptionEvent) -> Option<SyncMessage> {
     match event {
-        SubscriptionEvent::Rejected { code, message, .. } if *code == ErrorCode::Storage => {
+        // A closing store refuses as a failing one did (and `Closed` crosses
+        // the wire as `Storage`).
+        SubscriptionEvent::Rejected { code, message, .. }
+            if matches!(code, ErrorCode::Storage | ErrorCode::Closed) =>
+        {
             Some(SyncMessage::Refused {
                 id,
                 code: *code,

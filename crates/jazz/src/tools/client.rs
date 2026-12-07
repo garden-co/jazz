@@ -292,7 +292,8 @@ fn tick_retry_delay(failures: u32) -> Duration {
 fn stopped_driver_error(error: &CoreError) -> JazzError {
     let message = format!("the client's sync driver stopped: {error}");
     match error.code {
-        crate::db::ErrorCode::Storage => JazzError::Storage(message),
+        // A store that closed under the driver reports as before `Closed`.
+        crate::db::ErrorCode::Storage | crate::db::ErrorCode::Closed => JazzError::Storage(message),
         crate::db::ErrorCode::UnsupportedStorageCodecs => JazzError::UnsupportedStorage(message),
         _ => JazzError::Sync(message),
     }

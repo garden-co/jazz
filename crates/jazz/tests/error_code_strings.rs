@@ -69,6 +69,13 @@ fn a_closed_refusal_crosses_the_sync_wire_as_storage() {
         closed,
         postcard::to_allocvec(&refused(ErrorCode::Storage)).unwrap()
     );
+    // The literal bytes: `Refused`'s variant index (10), id 7, `Storage`'s
+    // index (4), then the message's length and bytes. A peer of any version
+    // decodes exactly these.
+    let message = b"database is closing or closed";
+    let mut expected = vec![10, 7, 4, message.len() as u8];
+    expected.extend_from_slice(message);
+    assert_eq!(closed, expected);
     match postcard::from_bytes(&closed).unwrap() {
         jazz::db::SyncMessage::Refused { code, .. } => assert_eq!(code, ErrorCode::Storage),
         other => panic!("expected a refusal, got {other:?}"),
