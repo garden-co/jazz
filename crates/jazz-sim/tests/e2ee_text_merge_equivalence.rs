@@ -1173,6 +1173,22 @@ impl World {
             .collect()
     }
 
+    /// The docs the draft holds a copy of, on the authority.
+    fn draft_copies(&self) -> BTreeSet<RowUuid> {
+        if !self.config.branched {
+            return BTreeSet::new();
+        }
+        let opts = ReadOpts::for_read_tier(ReadTier::LocalOnly).branch_view(branch(DRAFT), None);
+        block_on(self.server.all(
+            &self.server.prepare_query(&Query::from("docs")).unwrap(),
+            opts,
+        ))
+        .unwrap()
+        .iter()
+        .map(|doc| doc.row_uuid())
+        .collect()
+    }
+
     /// The docs on main the draft holds no copy of, on the authority.
     fn uncopied_rows(&self) -> BTreeSet<RowUuid> {
         let on = |key: [u8; 16]| -> BTreeSet<RowUuid> {
@@ -2016,6 +2032,27 @@ impl Run {
         self.limited_view(device, view) && base_pending.contains(row)
     }
 
+    /// Whether `device` may leave `row` out of `view` (`masked`: the rows
+    /// the draft holds a copy of, on the authority): the draft-only reader
+    /// may not read main, so its main view holds only base images it got
+    /// through the draft view, and one a draft copy now masks is no longer
+    /// shown to it anywhere. The encrypted app may drop such an image
+    /// where the plaintext app keeps it: whenever its relay asks again for
+    /// the marked row whole (after a restart, or after its annotation
+    /// cache dropped it), the authority answers under the reader's own
+    /// policy on main, an eviction. At any check, settled or not, the row
+    /// may only be absent (a settled `merge-pending` still fails), every
+    /// row shown must be the twin's, and no other row may be left out.
+    fn masked_cache(
+        &self,
+        device: usize,
+        view: View,
+        row: &RowUuid,
+        masked: &BTreeSet<RowUuid>,
+    ) -> bool {
+        draft_only(self.config, device) && view == View::Main && masked.contains(row)
+    }
+
     /// Whether `device` reads `view` as the draft-only reader: through a
     /// draft view, without access to main.
     fn limited_view(&self, device: usize, view: View) -> bool {
@@ -2047,6 +2084,8 @@ impl Run {
         // cell inherits an unresolved mark on main.
         let copied = self.encrypted.base_pending_rows();
         let inherited_resolved = self.encrypted.inherited_rows(true);
+        // The docs the draft holds a copy of: they mask main's.
+        let masked = self.encrypted.draft_copies();
         for device in 0..DEVICES {
             // A read waiting for chunks (a large value) gets a round of
             // sync, in both twins alike, until both read.
@@ -2145,6 +2184,7 @@ impl Run {
                         }
                         Some(Err("merge-pending")) if !settled => self.pending_seen += 1,
                         Some(Err("merge-pending")) if self.known_pending(device, *view, row, &copied) => {}
+                        None if self.masked_cache(device, *view, row, &masked) => {}
                         other => self.fail(format!(
                             "device {device}, {view:?}, row {row:?}: plaintext shows {doc:?}, encrypted shows {other:?}"
                         )),
@@ -2170,12 +2210,19 @@ impl Run {
                     .collect();
                 match self.encrypted.read_strict(device, *view).unwrap_or(Err("merge-pending".to_owned())) {
                     Ok(strict) if strict == expected => {}
+                    Ok(strict)
+                        if strict.iter().all(|(row, doc)| expected.get(row) == Some(doc))
+                            && expected.keys().all(|row| {
+                                strict.contains_key(row)
+                                    || self.masked_cache(device, *view, row, &masked)
+                            }) => {}
                     Ok(strict) => self.fail(format!(
                         "device {device}, {view:?}: a strict read returned {strict:?}, the plaintext app shows {expected:?}"
                     )),
                     Err(reason)
                         if reason == "merge-pending"
-                            && (!settled || (self.limited_view(device, *view) && !copied.is_empty())) => {}
+                            && (!settled
+                                || (self.limited_view(device, *view) && !copied.is_empty())) => {}
                     Err(reason) => self.fail(format!("device {device}, {view:?}: a strict read failed: {reason}")),
                 }
             }
@@ -2203,7 +2250,23 @@ impl Run {
                 }
                 if settled {
                     let mut live = live;
-                    if self.limited_view(device, view) {
+                    let left_out_masked = |live: &BTreeMap<RowUuid, Doc>| {
+                        twin.iter()
+                            .filter(|(row, _)| !live.contains_key(*row))
+                            .all(|(row, _)| self.masked_cache(device, view, row, &masked))
+                    };
+                    if draft_only(self.config, device) && view == View::Main {
+                        // Every row it shows is the twin's; it leaves out
+                        // only masked base images.
+                        if let Some((row, doc)) =
+                            live.iter().find(|(row, doc)| twin.get(*row) != Some(*doc))
+                        {
+                            self.fail(format!("device {device}, {view:?}: settled, live shows {row:?} as {doc:?}, plaintext live {:?}", twin.get(row)));
+                        }
+                        if !left_out_masked(&live) {
+                            self.fail(format!("device {device}, {view:?}: settled, live {live:?} leaves out a row it can read; plaintext live {twin:?}"));
+                        }
+                    } else if self.limited_view(device, view) {
                         // Copies whose main mark is unresolved are not
                         // compared; every other row must be equal.
                         live.retain(|row, _| twin.contains_key(row));
@@ -2726,6 +2789,18 @@ fn a_draft_only_reader_reads_main_s_resolutions_through_the_head() {
         reads > 0,
         "seed 15 no longer reads a main resolution through the head"
     );
+}
+
+/// Seed 158 (60 steps): the relayed draft-only reader holds main's image of
+/// a doc it saw through the draft view, then a draft copy masks it, main's
+/// cell is marked, and the relay restarts: it asks again for the marked row
+/// whole, and the authority answers under the reader's own policy on main
+/// with an eviction. The encrypted reader drops that masked image where the
+/// plaintext one keeps it, on its main view (which it may not read): never
+/// a row it can read, never a value other than the twin's.
+#[test]
+fn a_masked_base_image_dropped_after_a_relay_restart_is_no_difference() {
+    run_seed(158, 60);
 }
 
 /// Seed 11 (60 steps): a row deleted through a live draft view while
