@@ -668,8 +668,8 @@ struct RootPlans {
 
 const ROOT_PLANS_MAX: usize = 32;
 
-/// `prepared` narrowed to the root rows `ids` (as a root filter, unordered
-/// and unbounded): a re-check's query.
+/// Recheck the changed root rows without a limit. A cursor needs the
+/// original order to decide which side of its boundary each row falls on.
 fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
     let mut prepared = prepared.clone();
     prepared.query.filters.push(crate::query::Predicate::In(

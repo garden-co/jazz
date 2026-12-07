@@ -955,6 +955,40 @@ fn cursor_pages_match_the_full_order_across_nulls_and_ties() {
     }
 }
 
+/// Alice subscribes after a task ranked 10. A new task ranked 11 enters
+/// the page even though its ID sorts before the cursor's ID.
+#[test]
+fn cursor_subscription_rechecks_inserted_tasks_by_rank() {
+    use jazz::db::SubscriptionEvent::Delta;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&public_schema()).unwrap());
+    insert_task(&db, row(2), "alice", 10, "cursor");
+    let query = Query::from("tasks").order_by("rank", OrderDirection::Asc);
+    let first = block_on(db.all(&db.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    let page = db
+        .prepare_query(&query.after(cursor_fields(&first[0])).limit(2))
+        .unwrap();
+    let mut stream = block_on(db.subscribe(&page, ReadOpts::default())).unwrap();
+    assert!(
+        matches!(stream.try_next_event(), Some(Delta { reset: true, added, .. }) if added.is_empty())
+    );
+
+    insert_task(&db, row(1), "alice", 11, "next");
+    let Some(Delta {
+        reset: false,
+        added,
+        ..
+    }) = stream.try_next_event()
+    else {
+        panic!("expected the newly inserted task to enter the cursor page");
+    };
+    assert_eq!(
+        added.iter().map(|task| task.row_uuid()).collect::<Vec<_>>(),
+        [row(1)]
+    );
+}
+
 /// Alice sorts tasks by descending rank, breaking ties by ascending ID.
 #[test]
 fn cursor_pages_respect_an_explicit_id_direction() {
