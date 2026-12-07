@@ -253,7 +253,11 @@ pub(crate) async fn publish_key(
         200 => Ok(response
             .json::<serde_json::Value>()
             .await
-            .is_ok_and(|answer| answer["published"] == true && answer["account"].is_string())),
+            // `account` is null until a sign-in founds the identity's account.
+            .is_ok_and(|answer| {
+                answer["published"] == true
+                    && (answer["account"].is_string() || answer["account"].is_null())
+            })),
         426 => Err(Error::Refused(UPDATE_REQUIRED.into())),
         _ => Ok(false),
     }

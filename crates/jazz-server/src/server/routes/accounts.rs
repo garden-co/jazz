@@ -147,9 +147,7 @@ pub(super) async fn publish_device_account_key_for_admin(
     let app = *state.app_id.uuid();
     let verified = accounts::verify_publish(&publish, app, state.auth_config.clock.now_seconds())
         .map_err(fail)?;
-    let outcome = owner(&state)?
-        .publish_device_account_key(verified, app)
-        .await;
+    let outcome = owner(&state)?.publish_device_account_key(verified).await;
     accounts::publish_answer(outcome).map(Json).map_err(fail)
 }
 
@@ -1126,6 +1124,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again["account"], first["account"]);
+        // A publish founds nothing; the device's composite sign-in does.
+        assert_eq!(first["account"], serde_json::Value::Null);
+        let founded = post(
+            "found-local-first",
+            serde_json::json!({
+                "identity": { "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject },
+                "proofMechanism": "jazz.sign.mldsa65-ed25519/1",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(founded.status(), StatusCode::OK);
 
         let key: serde_json::Value = post(
             "device-account-key",
@@ -1267,13 +1277,13 @@ mod tests {
                 400,
             ),
             (
-                "link",
-                serde_json::json!({ "from": device, "to": user }),
+                "found-local-first",
+                serde_json::json!({ "identity": device }),
                 200,
             ),
             (
-                "found-local-first",
-                serde_json::json!({ "identity": device }),
+                "link",
+                serde_json::json!({ "from": device, "to": user }),
                 200,
             ),
         ] {

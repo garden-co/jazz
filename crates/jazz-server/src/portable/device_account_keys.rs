@@ -14,16 +14,15 @@
 //! socket admission and the account routes a backend forwards. Only
 //! device-account identities are staged.
 
-use jazz::account_registry::{AccountCommand, AccountId, Principal};
+use jazz::account_registry::{AccountId, Principal};
 use jazz::storage::{OptionalExtension, SqlConnection, Storage, ToSql};
 use jazz::tools::identity::{
     DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM, DEVICE_ACCOUNT_KEY_VERSION,
     SignInMechanism, VerifiedDeviceAccountKeyPublish,
 };
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use super::accounts::{RegistryError, apply_command, storage_error, unavailable};
+use super::accounts::{RegistryError, storage_error, unavailable};
 
 pub(crate) const CREATE: &str = "
 CREATE TABLE IF NOT EXISTS _jazz_host_device_account_keys (
@@ -132,8 +131,9 @@ pub struct KeyCounts {
 /// What a verified publish did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
-    /// The key is the identity's (stored now or before); its account.
-    Published(AccountId),
+    /// The key is the identity's (stored now or before); its account, if a
+    /// sign-in founded one yet.
+    Published(Option<AccountId>),
     /// The identity published another key.
     Conflict,
     /// The stage refuses a first key for an identity that signed in before.
@@ -254,7 +254,15 @@ pub async fn counts(
         Some(DEVICE_ACCOUNT_ISSUER),
     )
     .await?;
-    let published = count("SELECT count(*) FROM _jazz_host_device_account_keys", None).await?;
+    // Of those device accounts, how many published: a key whose identity has
+    // no account yet (a sign-in hasn't founded it) isn't counted until then.
+    let published = count(
+        "SELECT count(*) FROM _jazz_host_device_account_keys AS k WHERE EXISTS \
+         (SELECT 1 FROM _jazz_host_account_identities AS i \
+          WHERE i.issuer = ?1 AND i.subject = k.subject)",
+        Some(DEVICE_ACCOUNT_ISSUER),
+    )
+    .await?;
     Ok(KeyCounts {
         total,
         published,
@@ -263,33 +271,30 @@ pub async fn counts(
     })
 }
 
-/// Store a verified publish in its own scope. The same key again answers its
-/// account; a different key is a conflict. A first key founds an identity the
-/// registry has not assigned, under every stage; for one that signed in
-/// before, the stage decides.
+/// Store a verified publish in its own scope (see [`apply_publish`]).
 pub async fn publish(
     storage: &Storage<impl SqlConnection + Send>,
     verified: &VerifiedDeviceAccountKeyPublish,
-    app: Uuid,
 ) -> Result<PublishOutcome, RegistryError> {
     storage
         .scope("jazz_device_account_key_publish", async |storage| {
-            apply_publish(storage, verified, app).await
+            apply_publish(storage, verified).await
         })
         .await
         .map_err(unavailable)?
 }
 
-/// Inside the caller's transaction: the same key again answers its account;
-/// a different key is a conflict. A first key founds an identity the
-/// registry has not assigned (in `app`, as `found-local-first`) and is
-/// stored under every stage: nothing was ever signed in as it. For an
-/// identity that signed in before, the stage decides whether its Ed25519
-/// attestation still counts ([`ClassicalKeys::Refuse`] refuses it).
+/// Inside the caller's transaction: the same key again answers as before; a
+/// different key is a conflict. A publish only stores the key: it never
+/// founds an account, which a sign-in does, in the client's namespace. A
+/// first key of an identity the registry doesn't know is stored under every
+/// stage (nothing was ever signed in as it); for one that signed in before,
+/// the stage decides whether its Ed25519 attestation still counts
+/// ([`ClassicalKeys::Refuse`] refuses it). The answer names the identity's
+/// account where it has one.
 pub(crate) async fn apply_publish(
     storage: &Storage<impl SqlConnection + Send>,
     verified: &VerifiedDeviceAccountKeyPublish,
-    app: Uuid,
 ) -> Result<Result<PublishOutcome, RegistryError>, jazz::db::Error> {
     let principal = Principal {
         issuer: DEVICE_ACCOUNT_ISSUER.to_owned(),
@@ -307,28 +312,15 @@ pub(crate) async fn apply_publish(
         if existing.bytes().as_deref() != Some(&verified.public_key[..]) {
             return Ok(Ok(PublishOutcome::Conflict));
         }
-        return Ok(match assigned {
-            Some(account) => Ok(PublishOutcome::Published(account)),
-            None => Err(unavailable("a published key's identity has no account")),
-        });
+        return Ok(Ok(PublishOutcome::Published(assigned)));
     }
-    let account = match assigned {
-        Some(account) => match classical_keys(storage).await {
+    if assigned.is_some() {
+        match classical_keys(storage).await {
             Ok(stage) if !stage.admits_ed25519(false) => return Ok(Ok(PublishOutcome::Refused)),
-            Ok(_) => account,
+            Ok(_) => {}
             Err(error) => return Ok(Err(error)),
-        },
-        None => {
-            let command = AccountCommand::FoundDeviceAccount {
-                principal: principal.clone(),
-                app,
-            };
-            match apply_command(storage, &command).await? {
-                Ok(result) => super::accounts::assignment_of(result).account,
-                Err(error) => return Ok(Err(error)),
-            }
         }
-    };
+    }
     if !insert_key(storage, verified).await? {
         // Another publish stored a key for the identity since it was read:
         // the same key is the same account, another is a conflict (409),
@@ -340,7 +332,7 @@ pub(crate) async fn apply_publish(
             return Ok(Ok(PublishOutcome::Conflict));
         }
     }
-    Ok(Ok(PublishOutcome::Published(account)))
+    Ok(Ok(PublishOutcome::Published(assigned)))
 }
 
 /// Store the identity's key unless one is stored already; whether it stored.
@@ -596,9 +588,10 @@ mod tests {
 
     /// Under "refuse", a device restored from the secret of an account that
     /// published republishes (200: its key matches) and signs in with the
-    /// composite; a brand-new identity founds its account by publishing and
-    /// signs in with the composite too. A first key for an identity that
-    /// signed in with Ed25519 before is refused.
+    /// composite. A brand-new identity's publish stores its key and founds
+    /// nothing (no account yet); its composite sign-in founds the account,
+    /// which a publish then names. A first key for an identity that signed in
+    /// with Ed25519 before is refused.
     #[test]
     fn refuse_admits_restored_and_new_accounts_through_the_composite() {
         fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
@@ -611,15 +604,17 @@ mod tests {
             sign_in(&storage, &restored, true, ClassicalKeys::Refuse)
                 .unwrap_or_else(|error| panic!("{name}: restored: {error}"));
 
-            let founded = publish(&storage, &publish_body(&new), ClassicalKeys::Refuse)
+            let stored = publish(&storage, &publish_body(&new), ClassicalKeys::Refuse)
                 .unwrap_or_else(|failure| panic!("{name}: new: {failure:?}"));
-            assert_eq!(
-                Some(AccountId(founded.account)),
-                peer(&new).account_id(),
-                "{name}"
-            );
+            assert_eq!(stored.account, None, "{name}: a publish founds nothing");
             sign_in(&storage, &new, true, ClassicalKeys::Refuse)
                 .unwrap_or_else(|error| panic!("{name}: new: {error}"));
+            let founded = publish(&storage, &publish_body(&new), ClassicalKeys::Refuse).unwrap();
+            assert_eq!(
+                founded.account.map(AccountId),
+                peer(&new).account_id(),
+                "{name}: its sign-in founded it"
+            );
 
             sign_in(&storage, &legacy, false, ClassicalKeys::Accept).unwrap();
             let refused =
@@ -797,9 +792,10 @@ mod tests {
     }
 
     /// Every forwarded account route stages a device account's proof: under
-    /// `refuse`, an Ed25519-only `login-or-register`, `link` (its `from`) and
-    /// `found-local-first` are 426, and the same with a composite proof gets
-    /// past the stage (to the route's own answer).
+    /// `refuse`, an Ed25519-only `login-or-register`, `found-local-first` and
+    /// `link` (its `from`) are 426, and the same with a composite proof gets
+    /// past the stage (to the route's own answer; the composite
+    /// `found-local-first` founds the account `link` then links).
     #[test]
     fn each_forwarded_route_stages_a_device_account_proof() {
         fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
@@ -817,13 +813,13 @@ mod tests {
                     400,
                 ),
                 (
-                    AccountRoute::Link,
-                    serde_json::json!({ "from": device, "to": user }),
+                    AccountRoute::FoundDeviceAccount,
+                    serde_json::json!({ "identity": device }),
                     200,
                 ),
                 (
-                    AccountRoute::FoundDeviceAccount,
-                    serde_json::json!({ "identity": device }),
+                    AccountRoute::Link,
+                    serde_json::json!({ "from": device, "to": user }),
                     200,
                 ),
             ] {

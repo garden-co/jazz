@@ -307,7 +307,12 @@ async function publish(
         published?: unknown;
         account?: unknown;
       } | null;
-      if (answer?.published !== true || typeof answer.account !== "string") status = 502;
+      // `account` is null until a sign-in founds the identity's account.
+      if (
+        answer?.published !== true ||
+        (answer.account !== null && typeof answer.account !== "string")
+      )
+        status = 502;
     }
   } catch {
     // Offline, unreachable or slow: Ed25519 for now, published on a later sign-in.
