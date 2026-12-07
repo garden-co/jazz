@@ -116,6 +116,8 @@ jobs:
           JAZZ_TM_ASSERT_EXACT: "1"
           JAZZ_TM_DRAIN_SECS: "15"
         shell: bash
+        # GitHub runs bash with -e: each config's failure is caught below so
+        # every config runs, and the step fails at the end if any did.
         run: |
           set -uo pipefail
           cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load --no-run
@@ -123,7 +125,7 @@ jobs:
           while read -r writers kb secs seed; do
             echo "::group::${writers} writers, ${kb} KB, ${secs} s, seed ${seed}"
             if ! JAZZ_TM_WRITERS="$writers" JAZZ_TM_DOC_KB="$kb" JAZZ_TM_SECS="$secs" JAZZ_SEED="$seed" \
-              cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load; then
+              cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load </dev/null; then
               echo "::error::not exact: ${writers} writers, ${kb} KB, seed ${seed}"
               failed=1
             fi
@@ -273,6 +275,7 @@ jobs:
       [
         oracle-300,
         e2ee-text-merge-fuzz,
+        e2ee-text-merge-load,
         browser-soak,
         benchmark-api,
         durable-object-release-host,

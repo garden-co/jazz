@@ -6,8 +6,8 @@
 //!   schedule (seeded) ──┬─► encrypted world: authority + W writers + 1 reader (real E2EE clients)
 //!                       └─► plaintext twin:  authority + W writers + 1 reader
 //!   each writer types 5–10 keystrokes/s into its own paragraph of one doc;
-//!   its editor flushes what it typed every FLUSH ms as a text edit of what
-//!   it shows; every device holds the doc live.
+//!   its editor flushes what it typed every FLUSH ms (100 by default) as a
+//!   text edit of what it shows; every device holds the doc live.
 //! ```
 //!
 //! Measured per world: the share of uploaded writes that took the merge
@@ -20,10 +20,19 @@
 //! over 16 and 50 ms), bytes up and down by message kind, resolutions by
 //! trigger, and merge-budget fallbacks.
 //!
-//! **Fidelity.** Every writer types its own pseudo-random sequence, so at
-//! the end each paragraph must hold exactly what its writer typed, and
-//! every device must show the same note. `JAZZ_TM_ASSERT_EXACT=1` fails the
-//! run (exit 1) otherwise: the regression check for lost or doubled text.
+//! **The editor.** It keeps its field as `textFieldSync` does (an edit of the
+//! value it last wrote or applied; its own writes coming back are echoes),
+//! but batches keystrokes: `textFieldSync` writes on every input event, this
+//! editor every `JAZZ_TM_FLUSH_MS` (100 ms by default), a fixed stand-in for
+//! a typing app's render loop. A write refused for chunks not yet local, or
+//! while the note is merge-pending, is tried again on the next step.
+//!
+//! **Fidelity.** Every writer types its own pseudo-random sequence, so the
+//! final note is fully determined: the first note with each writer's
+//! paragraph holding exactly what it typed. Each device's store is read once
+//! more at the end and compared whole. `JAZZ_TM_ASSERT_EXACT=1` fails the run
+//! (exit 1, after both worlds ran) otherwise: the regression check for lost,
+//! doubled or damaged text.
 //!
 //! Scenarios (env):
 //! - `JAZZ_TM_WRITERS` (2), `JAZZ_TM_READERS` (1), `JAZZ_TM_DOC_KB` (10),
@@ -367,6 +376,9 @@ mod load {
     }
 
     struct World {
+        /// The note as first written: with what each writer typed in its
+        /// paragraph, what every device must end with.
+        initial: String,
         /// What the clients reported, by kind.
         reports: Rc<std::cell::RefCell<BTreeMap<String, u64>>>,
         _dir: tempfile::TempDir,
@@ -407,6 +419,7 @@ mod load {
         fn new(encrypted: bool, config: &Config) -> World {
             let mut sim = Sim::new(config.seed, SimulatorTransportCodec::WireFrames);
             sim.negotiate_current_features();
+            sim.count_bytes_by_kind();
             let dir = tempfile::tempdir_in(
                 std::env::var("JAZZ_TM_DIR")
                     .unwrap_or_else(|_| std::env::temp_dir().display().to_string()),
@@ -510,6 +523,7 @@ mod load {
             // The doc, written by writer 0.
             let mut rng = Lcg::new(config.seed ^ 0xd0c);
             let text = initial_doc(config.doc_bytes, config.writers, &mut rng);
+            let initial = text.clone();
             block_on(sim.db(&name(0)).insert(
                 "docs",
                 BTreeMap::from([
@@ -567,6 +581,7 @@ mod load {
                 })
                 .collect();
             let mut world = World {
+                initial,
                 reports,
                 _dir: dir,
                 encrypted,
@@ -927,31 +942,58 @@ mod load {
             out
         }
 
-        /// Whether every device shows the same note and each writer's
-        /// paragraph holds exactly what it typed (`INV-E2EE-MERGE-3` as a
-        /// user sees it: no keystroke lost or doubled).
+        /// Whether every device ends with exactly the note its writers made:
+        /// the first note with each writer's paragraph holding what it typed,
+        /// nothing lost, doubled or damaged anywhere (`INV-E2EE-MERGE-3` as a
+        /// user sees it). Read once more from each device's store, not from
+        /// its live query.
         fn fidelity(&self) -> JsonValue {
-            let first = &self.devices[0].shown;
-            let agree = self.devices.iter().all(|device| &device.shown == first);
-            let paragraphs: Vec<JsonValue> = self
-                .writers
-                .iter()
-                .enumerate()
-                .map(|(w, writer)| {
-                    let expected: String = (0..writer.flushed).map(|n| keystroke(w, n)).collect();
-                    let marker = marker(w);
-                    let got = first
-                        .find(&marker)
-                        .map(|at| {
-                            let rest = &first[at + marker.len()..];
-                            &rest[..rest.find('\n').unwrap_or(rest.len())]
-                        })
-                        .unwrap_or("");
-                    json!({"typed": expected.len(), "shown": got.len(), "exact": got == expected})
+            let mut expected = self.initial.clone();
+            for (w, writer) in self.writers.iter().enumerate() {
+                let marker = marker(w);
+                let typed: String = (0..writer.flushed).map(|n| keystroke(w, n)).collect();
+                expected = expected.replacen(&marker, &format!("{marker}{typed}"), 1);
+            }
+            let stored: Vec<Option<String>> = (0..self.devices.len())
+                .map(|i| {
+                    let db = self.sim.db(&name(i));
+                    let rows = block_on(db.all(
+                        &db.prepare_query(&Query::from("docs")).unwrap(),
+                        ReadOpts::for_read_tier(ReadTier::LocalOnly),
+                    ))
+                    .ok()?;
+                    match rows.first()?.cell("body")? {
+                        Value::String(text) => Some(text),
+                        Value::Nullable(Some(inner)) => match *inner {
+                            Value::String(text) => Some(text),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
                 })
                 .collect();
-            let exact = agree && paragraphs.iter().all(|p| p["exact"] == json!(true));
-            json!({"devices_agree": agree, "exact": exact, "paragraphs": paragraphs})
+            let agree = stored.iter().all(|text| *text == stored[0]);
+            let devices: Vec<JsonValue> = stored
+                .iter()
+                .map(|text| match text {
+                    None => json!({"read": false}),
+                    Some(text) => json!({
+                        "exact": *text == expected,
+                        "bytes": text.len(),
+                        "regions": regions(text, self.config.writers),
+                    }),
+                })
+                .collect();
+            let exact = stored
+                .iter()
+                .all(|text| text.as_deref() == Some(expected.as_str()));
+            json!({
+                "devices_agree": agree,
+                "exact": exact,
+                "expected_bytes": expected.len(),
+                "typed": self.writers.iter().map(|writer| writer.flushed).collect::<Vec<_>>(),
+                "devices": devices,
+            })
         }
 
         fn converged(&self) -> bool {
@@ -1172,6 +1214,8 @@ mod load {
             writers_resolve: env_u64("JAZZ_TM_WRITERS_RESOLVE", 1) == 1,
         };
         let worlds = std::env::var("JAZZ_TM_WORLDS").unwrap_or_else(|_| "both".to_owned());
+        let assert_exact = env_u64("JAZZ_TM_ASSERT_EXACT", 0) == 1;
+        let mut inexact = false;
         for encrypted in [false, true] {
             match (worlds.as_str(), encrypted) {
                 ("encrypted", false) | ("plain", true) => continue,
@@ -1180,17 +1224,19 @@ mod load {
             let mut world = World::new(encrypted, &config);
             let out = world.run();
             println!("{}", serde_json::to_string(&out).unwrap());
-            // The regression check: `JAZZ_TM_ASSERT_EXACT=1` fails the run
-            // when a paragraph lost or doubled a keystroke, or devices differ.
-            if std::env::var_os("JAZZ_TM_ASSERT_EXACT").is_some()
-                && out["fidelity"]["exact"] != json!(true)
-            {
+            // The regression check: `JAZZ_TM_ASSERT_EXACT=1` fails the run,
+            // after both worlds ran, when any device's note is not exactly
+            // what was typed.
+            if assert_exact && out["fidelity"]["exact"] != json!(true) {
                 eprintln!(
                     "{} world: the note is not what was typed: {}",
                     out["world"], out["fidelity"]
                 );
-                std::process::exit(1);
+                inexact = true;
             }
+        }
+        if inexact {
+            std::process::exit(1);
         }
     }
 }

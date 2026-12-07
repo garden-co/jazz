@@ -87,7 +87,8 @@ pub struct LinkStats {
     pub row_images: u64,
     /// Messages by `SyncMessage` variant.
     pub by_kind: BTreeMap<String, u64>,
-    /// Encoded bytes by `SyncMessage` variant.
+    /// Encoded bytes by `SyncMessage` variant, once
+    /// [`Sim::count_bytes_by_kind`] is on.
     pub bytes_by_kind: BTreeMap<String, u64>,
 }
 
@@ -162,6 +163,8 @@ struct NetState {
     /// Whether links negotiate this build's optional wire features (off:
     /// none, as before).
     features: bool,
+    /// Whether link stats count bytes by message kind.
+    bytes_by_kind: bool,
 }
 
 impl NetState {
@@ -189,6 +192,7 @@ impl Transport for SimTransport {
             rng,
             codec,
             links,
+            bytes_by_kind,
             ..
         } = &mut *net;
         let link = links
@@ -215,11 +219,13 @@ impl Transport for SimTransport {
             queue.stats.row_images += images.len() as u64;
         }
         let message_kind = kind(&message);
-        *queue
-            .stats
-            .bytes_by_kind
-            .entry(message_kind.clone())
-            .or_default() += frames.iter().map(|frame| frame.len() as u64).sum::<u64>();
+        if *bytes_by_kind {
+            *queue
+                .stats
+                .bytes_by_kind
+                .entry(message_kind.clone())
+                .or_default() += frames.iter().map(|frame| frame.len() as u64).sum::<u64>();
+        }
         *queue.stats.by_kind.entry(message_kind).or_default() += 1;
         if let Some(log) = &mut queue.log {
             log.push(message.clone());
@@ -323,6 +329,7 @@ impl Sim {
                 codec,
                 links: BTreeMap::new(),
                 features: false,
+                bytes_by_kind: false,
             })),
             nodes: Vec::new(),
             connections: BTreeMap::new(),
@@ -335,6 +342,11 @@ impl Sim {
     /// merges among them) from now on.
     pub fn negotiate_current_features(&self) {
         self.net.borrow_mut().features = true;
+    }
+
+    /// Count encoded bytes by message kind in link stats from now on.
+    pub fn count_bytes_by_kind(&self) {
+        self.net.borrow_mut().bytes_by_kind = true;
     }
 
     /// Time every node's ticks from now on ([`Self::take_tick_times`]).
@@ -580,11 +592,15 @@ impl Sim {
                 std::time::Instant::now(),
                 crate::phase_attribution::codec_so_far(),
             );
-            let started = std::time::Instant::now();
+            let started = self
+                .tick_times
+                .borrow()
+                .is_some()
+                .then(std::time::Instant::now);
             block_on(node.db.tick()).unwrap_or_else(|error| {
                 panic!("tick {} failed: {error}", node.name);
             });
-            if let Some(times) = self.tick_times.borrow_mut().as_mut() {
+            if let (Some(started), Some(times)) = (started, self.tick_times.borrow_mut().as_mut()) {
                 *times.entry(node.name.clone()).or_default() += started.elapsed();
             }
             #[cfg(feature = "cold-settle-attribution")]
