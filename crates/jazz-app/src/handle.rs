@@ -1369,7 +1369,8 @@ async fn connect_user(
                 Credential::Device {
                     key,
                     app,
-                    composite,
+                    composite: std::sync::Arc::new(composite.into()),
+                    mark,
                 },
             ))
         }
