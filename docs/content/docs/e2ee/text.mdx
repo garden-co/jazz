@@ -73,7 +73,7 @@ was saved, and the cell is `merge-pending` until a device saves one. That's usua
 write, and a live query updates by itself when it arrives.
 
 Jazz also reports what happened as it goes, in `db.encryption.onReport` (`encryption.reports()` in
-Swift, Kotlin and Go, `take_reports()` in Rust):
+Swift and Kotlin, `db.Encryption().Reports(ctx)` in Go, `take_reports()` in Rust):
 
 - `merge-fallback`: a merge would take too long, so the later write was kept whole, as a plain
   text column does. The other edit stays in the row's history.
@@ -94,6 +94,11 @@ long the oldest unsaved one has been waiting, for your dashboards.
 - Store [anchors and ranges](/docs/writing/text#anchors-and-ranges) for an encrypted text column in
   an encrypted column too, such as an encrypted JSON column. They contain words of the text around
   them, so a plain column would show those words to the server.
+
+- Roll it out in order. Every client, relay and server of your app must run a Jazz version that
+  supports encrypted text before you deploy the column: upgrade your servers and relays first,
+  then release your app's clients, and deploy the column last. Once the column is deployed, a
+  client on an older Jazz can't open the app at all, and the server refuses to sync it with one.
 
 ## What the server sees
 
