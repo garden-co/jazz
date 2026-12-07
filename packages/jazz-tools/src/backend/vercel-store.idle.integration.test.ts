@@ -7,6 +7,7 @@ import {
   type Socket,
 } from "node:net";
 import { createJazz, vercel } from "./index.js";
+import { jazzBusy } from "./create-jazz.js";
 import { openVercelCore } from "./vercel-store.js";
 import {
   app,
@@ -70,7 +71,7 @@ async function backendOnVercel() {
     sdk: fake.sdk,
     backendCredential: core.credential,
   });
-  const jazz = await createJazz({ app, permissions, store }).ready();
+  const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
   cleanups.push(() => jazz.close());
   const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
   /** Drop the connections the router passes, as a stopping session does. */
@@ -78,6 +79,25 @@ async function backendOnVercel() {
     for (const socket of passing) socket.destroy();
   };
   return { jazz, fake, row, cut, store };
+}
+
+/** Every request is alice's. */
+const authenticate = (_request: Request) => ({
+  userId: "alice",
+  expiresAt: Math.floor(Date.now() / 1000) + 3600,
+});
+
+/** A hot reload that changes the permissions bundle, so a new backend session replaces the first. */
+async function reloadWithOtherPermissions(store: ReturnType<typeof vercel>) {
+  await createJazz({
+    app,
+    permissions: {
+      ...permissions,
+      tables: { notes: { read: "true", insert: "true", update: "true" } },
+    },
+    store,
+    authenticate,
+  }).ready();
 }
 
 /** What the backend asked of Vercel, but the keepalive's extensions. */
@@ -183,20 +203,38 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     ]);
   }, 60_000);
 
+  it("wakes the core for a write made on a session a hot reload retired", async () => {
+    const { jazz, fake, cut, store } = await backendOnVercel();
+    // A request's Db, taken before the reload: it stays on the old session,
+    // which retires but stays open a while for writes like this one.
+    await jazz.createAccountFor("alice");
+    const alices = await jazz.forReqUser(new Request("http://app.test/api"));
+    await reloadWithOtherPermissions(store);
+    expect(jazzBusy(jazz)).toBe("a session a reload replaced is still closing");
+
+    fake.state.status = "stopped";
+    cut();
+    fake.calls.length = 0;
+    await sleep(2_000);
+    expect(asked(fake)).toEqual([]);
+
+    alices.insert(app.notes, { text: "from the retired session" });
+    const deadline = Date.now() + 30_000;
+    while (asked(fake).length < 2 && Date.now() < deadline) await sleep(200);
+    expect(asked(fake)).toEqual([
+      "resume jazz-prj-test-production",
+      expect.stringMatching(/^start /),
+    ]);
+    const delivered = await jazz.db.all(app.notes.where({ text: "from the retired session" }), {
+      tier: "remote",
+    });
+    expect(delivered).toHaveLength(1);
+  }, 90_000);
+
   it("still waits for work after a hot reload swaps in a new backend session", async () => {
     const { jazz, fake, row, cut, store } = await backendOnVercel();
-
-    // A hot reload with other permissions: a new backend session, and its
-    // own link, replace the first.
-    const reloaded = await createJazz({
-      app,
-      permissions: {
-        ...permissions,
-        tables: { notes: { read: "true", insert: "true", update: "false" } },
-      },
-      store,
-    }).ready();
-    expect(reloaded).toBe(jazz);
+    await reloadWithOtherPermissions(store);
+    expect(jazzBusy(jazz)).toBe("a session a reload replaced is still closing");
 
     fake.state.status = "stopped";
     cut();
