@@ -8388,3 +8388,154 @@ mod logical_hash_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod review_logical_cache_equivalence {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    /// Emulates `Chunks`' kept hashes: handed in on install, kept on success.
+    fn run<T>(
+        stores: &[&PreparedLargeValue],
+        cache: Option<&mut HashMap<LogicalKey, ContentHash>>,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        let mut inputs = ChunkInputs::default();
+        let mut cache = cache;
+        loop {
+            match attempt(&mut inputs) {
+                Ok(v) => {
+                    let fresh = inputs.take_fresh_logical_hashes();
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.extend(fresh);
+                    }
+                    return Ok(v);
+                }
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        let chunk = stores
+                            .iter()
+                            .flat_map(|p| p.staged_chunks.iter())
+                            .find(|c| c.node_ref.object_hash.0 == request.object_hash)
+                            .expect("node");
+                        if let Some(c) = cache.as_deref() {
+                            for (key, hash) in c.iter().filter(|(k, _)| k.0 == request) {
+                                inputs.install_logical_hash(key.clone(), *hash);
+                            }
+                        }
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(e)) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn cached_logical_hashes_give_the_same_answers() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut cache = HashMap::new();
+        let mut compared = 0;
+        let mut refused = 0;
+        let alphabet = ["a", "é", "😀", "q", " "];
+        let docs: Vec<PreparedLargeValue> = (0..4)
+            .map(|d| {
+                let t: String = (0..LEAF_MAX_BYTES * (2 + d))
+                    .map(|_| alphabet[rng.below(5) as usize])
+                    .collect();
+                prepare(
+                    if d == 3 {
+                        LargeValueKind::Bytes
+                    } else {
+                        LargeValueKind::String
+                    },
+                    t.as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let all: Vec<&PreparedLargeValue> = docs.iter().collect();
+        for round in 0..60 {
+            let p = &docs[rng.below(docs.len() as u64) as usize];
+            let mut v = p.value_ref.clone();
+            for _ in 0..rng.below(6) {
+                let at = rng.below(v.byte_length / 4) * 4; // ascii-ish; may hit a boundary error
+                if let Ok(TailEditOutcome::Updated(n)) = run(&all, None, |i| {
+                    replace_tail_attempt(&v, at, 0, b"xy".to_vec(), i)
+                }) {
+                    v = n;
+                }
+            }
+            // Forgeries: wrong root logical hash, root swapped to another doc's root,
+            // root swapped to a child node, kind swapped.
+            let other = &docs[rng.below(docs.len() as u64) as usize];
+            let child = p
+                .staged_chunks
+                .iter()
+                .find(|c| c.node_ref != p.value_ref.root)
+                .map(|c| c.node_ref.clone());
+            let mut variants = vec![v.clone()];
+            let mut f = v.clone();
+            f.logical_hash = ContentHash([round as u8; 32]);
+            variants.push(f);
+            let mut f = v.clone();
+            f.root = other.value_ref.root.clone();
+            variants.push(f);
+            if let Some(c) = child {
+                let mut f = v.clone();
+                f.root = c;
+                variants.push(f);
+            }
+            let mut f = v.clone();
+            f.kind = if f.kind == LargeValueKind::Bytes {
+                LargeValueKind::String
+            } else {
+                LargeValueKind::Bytes
+            };
+            f.utf16_length = if f.kind == LargeValueKind::Bytes {
+                None
+            } else {
+                Some(f.byte_length)
+            };
+            if f.kind == LargeValueKind::Bytes {
+                for e in &mut f.edit_tail {
+                    e.utf16_offset = 0;
+                    e.delete_utf16_length = 0;
+                    e.insert_utf16_length = 0;
+                }
+            }
+            variants.push(f);
+            for w in &variants {
+                let a = run(&all, None, |i| materialize_attempt(w, i));
+                let b = run(&all, Some(&mut cache), |i| materialize_attempt(w, i));
+                assert_eq!(a, b, "materialize round {round}");
+                let a = run(&all, None, |i| validate_edit_tail_attempt(w, i));
+                let b = run(&all, Some(&mut cache), |i| validate_edit_tail_attempt(w, i));
+                assert_eq!(a, b, "validate round {round}");
+                let end = rng.below(w.byte_length.max(1));
+                let a = run(&all, None, |i| byte_range_attempt(w, 0..end, i));
+                let b = run(&all, Some(&mut cache), |i| byte_range_attempt(w, 0..end, i));
+                assert_eq!(a, b, "range round {round}");
+                compared += 3;
+                if a.is_err() {
+                    refused += 1;
+                }
+            }
+        }
+        eprintln!(
+            "compared {compared}, refused ranges {refused}, cached {}",
+            cache.len()
+        );
+        assert!(refused > 20 && !cache.is_empty());
+    }
+}
