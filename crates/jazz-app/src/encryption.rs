@@ -317,6 +317,10 @@ mod plan {
             self.0.stop();
             DEVICE.with(|device| device.borrow_mut().take());
         }
+
+        fn waiting_reader(&self) -> Option<Rc<dyn jazz::db::WaitingReader>> {
+            Some(self.0.waiting_reader())
+        }
     }
 
     /// The loop holds the runtime, so a client that is dropped (an open that
@@ -329,8 +333,17 @@ mod plan {
     }
 
     /// An operation's failure as this crate's error: the runtime names it
-    /// `code: message`.
+    /// `code: message`. A removal completion that a failure ended after
+    /// it tried some requests comes as `removals: {"error", "outcomes"}`:
+    /// its error is that failure's, as it is told alone. The outcomes are
+    /// not part of [`Error::Encryption`], so they are left out here.
     fn failure(text: String) -> Error {
+        if let Some(detail) = text.strip_prefix("removals: ")
+            && let Ok(serde_json::Value::Object(mut detail)) = serde_json::from_str(detail)
+            && let Some(serde_json::Value::String(source)) = detail.remove("error")
+        {
+            return failure(source);
+        }
         match text.split_once(": ") {
             Some((code, message)) => Error::Encryption {
                 code: code.to_owned(),
@@ -480,6 +493,54 @@ mod plan {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Contract: a removal completion that a store failure ended after a
+        /// refusal fails with the store failure's own code and message, as
+        /// before the runtime sent the outcomes with it. The text is the
+        /// runtime's for that case.
+        #[test]
+        fn a_removal_completion_ended_by_a_failure_keeps_the_failures_code() {
+            let text = format!(
+                "removals: {}",
+                serde_json::json!({
+                    "error": "store: the private store failed: account read failed",
+                    "outcomes": [{
+                        "deviceId": "26b3d51b-3fd3-4d7f-a889-f2fdc5792b1e",
+                        "error": "device-not-active: E2EE operation refused",
+                    }],
+                }),
+            );
+            let error = failure(text);
+            assert!(
+                matches!(
+                    &error,
+                    Error::Encryption { code, message }
+                        if code == "store"
+                            && message == "the private store failed: account read failed"
+                ),
+                "{error:?}"
+            );
+        }
+
+        /// Contract: an operation's failure keeps the runtime's code and
+        /// message, and text with none is `error`.
+        #[test]
+        fn an_operations_failure_keeps_the_runtimes_code() {
+            assert!(matches!(
+                failure("store: the private store failed: a: b".to_owned()),
+                Error::Encryption { code, message }
+                    if code == "store" && message == "the private store failed: a: b"
+            ));
+            assert!(matches!(
+                failure("no code here".to_owned()),
+                Error::Encryption { code, message } if code == "error" && message == "no code here"
+            ));
+        }
+    }
 }
 
 /// The handle to a device's encryption runtime ([`Jazz::encryption`]).
@@ -490,8 +551,9 @@ mod plan {
 /// and browser bindings make (`ready`, `devices`, `challenge`, `answer`,
 /// `approvalCode`, `approve`, `remove`, `requestRemoval`, `completeRemovals`,
 /// `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList`,
-/// `keysDeliver`, `keysRotate`, `deviceId`); [`Encryption::ready`] also
-/// registers or uses the account secret's recovery.
+/// `keysDeliver`, `keysRotate`, `deviceId`, `mergeResolutionMetrics`);
+/// [`Encryption::ready`] also registers or uses the account secret's
+/// recovery.
 #[derive(Clone)]
 pub struct Encryption {
     pub(crate) jazz: Jazz,
@@ -572,10 +634,55 @@ impl Encryption {
     }
 
     /// The reports waiting, as JSON texts (`type`: `unreadable`,
-    /// `missing-key`, `challenged`, `ready-failed`, ...).
+    /// `missing-key`, `challenged`, `ready-failed`, `merge-fallback`,
+    /// `merge-mismatch`, `merge-resolution-refused`, ...).
     pub async fn take_reports(&self) -> Result<Vec<String>> {
         with_runtime!(self, (), |_| async { plan::take_reports() })
     }
+
+    /// How saving merged values of encrypted text columns is going on this
+    /// device since it opened (E2EE protocol §5.7). Memory only: it never
+    /// waits for the runtime's loop.
+    pub async fn merge_resolution_metrics(&self) -> Result<MergeResolutionMetrics> {
+        let value = self
+            .call("mergeResolutionMetrics", Value::Object(Default::default()))
+            .await?;
+        serde_json::from_value(value).map_err(|error| Error::Encryption {
+            code: "unsupported".to_owned(),
+            message: format!("the runtime answered metrics this client cannot read: {error}"),
+        })
+    }
+}
+
+/// How saving merged values of encrypted text columns is going on a
+/// device ([`Encryption::merge_resolution_metrics`]). Every device that
+/// reads an encrypted text cell edited on two devices at once computes the
+/// merge; one device that may update the row saves it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct MergeResolutionMetrics {
+    /// Merges this device computed that no device has saved yet, as far
+    /// as it knows.
+    pub unresolved: u64,
+    /// How long ago this device first saw the oldest of them, in
+    /// milliseconds; `None` when there is none.
+    pub oldest_unresolved_ms: Option<u64>,
+    /// Merged values this device sent whose outcome it doesn't know yet.
+    pub in_flight: u64,
+    /// Merges of this device's own edits that it saved right after writing.
+    pub resolved_by_writer: u64,
+    /// Merges this device saved because it wrote the row again.
+    pub resolved_by_write: u64,
+    /// Merges this device saved for another device, after a live query had
+    /// them unsaved for a while.
+    pub resolved_by_fallback: u64,
+    /// Merges another device saved first, which this device took instead.
+    pub adopted: u64,
+    /// Merges retried after the server found their inputs stale.
+    pub retried: u64,
+    /// Merges the server refused for another reason; not tried again.
+    pub refused: u64,
 }
 
 impl Jazz {

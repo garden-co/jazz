@@ -16,7 +16,11 @@ import {
   KEEP_AWAKE_MIN_LEFT_MS,
   KEEP_AWAKE_STEP_MS,
   RETIRED_VERSION,
+  COPY_DEADLINE_MS,
+  HandoverUnsettled,
+  SUCCESSOR_SESSION_MS,
   clearStaleFence,
+  describeError,
   type SuccessorRemoval,
   fenceFile,
   fencedTrust,
@@ -25,6 +29,7 @@ import {
   handOver,
   liveGeneration,
   liveName,
+  type HandoverParams,
   type HandoverPhase,
   type HandoverSandbox,
   type HandoverSdk,
@@ -68,6 +73,8 @@ function fakeVercel(script: {
   duringUpdate?: (boxes: Map<string, FakeBox>) => void;
   /** Writing the source's moved file fails this many times (Infinity: always). */
   movedWriteFails?: number;
+  /** Sandboxes whose lookups fail with a 503. */
+  unreadable?: string[];
   /** Whether installing the forwarding core on a retired base works (default). */
   forwarder?: "installs" | "fails";
 }) {
@@ -151,7 +158,9 @@ function fakeVercel(script: {
         const finalizing = [...b.files.keys()].some((p) => p.endsWith(".finalize"));
         const status = finalizing
           ? { state: "finished" }
-          : (steps[Math.min(agentReads++, steps.length - 1)] ?? { state: "starting" });
+          : (steps[Math.min(agentReads++, steps.length - 1)] ?? {
+              state: "starting",
+            });
         return Buffer.from(
           JSON.stringify({
             heartbeat: clock,
@@ -179,9 +188,16 @@ function fakeVercel(script: {
       b.status = "stopped";
       b.core = false;
     },
-    async update({ tags, snapshotExpiration }) {
+    async update({ tags, snapshotExpiration }, opts) {
       script.duringUpdate?.(boxes);
-      if (script.updateFails === "hangs") return new Promise<void>(() => {});
+      if (script.updateFails === "hangs") {
+        return new Promise<void>((_, reject) =>
+          opts?.signal?.addEventListener("abort", () => {
+            calls.push(`${b.name}: tags update aborted`);
+            reject(new Error("aborted"));
+          }),
+        );
+      }
       if (script.updateFails) {
         if (script.updateFails === "applied") b.tags = { ...tags };
         if (script.updateFails === "unreadable") baseUnreadable = true;
@@ -202,12 +218,20 @@ function fakeVercel(script: {
     Sandbox: {
       async get({ name }) {
         if (baseUnreadable && name === BASE) throw new Error("Status code 503 is not ok");
+        if (script.unreadable?.includes(String(name)))
+          throw Object.assign(new Error("Status code 503 is not ok"), {
+            response: { status: 503 },
+          });
         const b = boxes.get(String(name));
-        if (!b) throw Object.assign(new Error("404 not found"), { response: { status: 404 } });
+        if (!b)
+          throw Object.assign(new Error("404 not found"), {
+            response: { status: 404 },
+          });
         return handle(b);
       },
       async create(params) {
         const name = String(params.name);
+        created = params;
         calls.push(`create ${name} ports ${JSON.stringify(params.ports)}`);
         calls.push(
           `create ${name} snapshots ${JSON.stringify({ expiration: params.snapshotExpiration, keep: params.keepLastSnapshots })}`,
@@ -236,7 +260,14 @@ function fakeVercel(script: {
       },
     },
   };
-  const run = async (sourceName = BASE, extra: { now?: () => number } = {}) => {
+  let created: Record<string, unknown> | undefined;
+  const run = async (
+    sourceName = BASE,
+    extra: { now?: () => number } & Pick<
+      HandoverParams,
+      "deadline" | "precondition" | "insideSource"
+    > = {},
+  ) => {
     const phases: HandoverPhase[] = [];
     const source = await sdk.Sandbox.get({ name: sourceName });
     const started: string[] = [];
@@ -271,13 +302,19 @@ function fakeVercel(script: {
       healthy: async (url) =>
         url.includes(`${BASE}-g`) ? script.successorHealthy !== false : true,
       onPhase: (phase) => phases.push(phase),
+      ...(extra.deadline !== undefined && { deadline: extra.deadline }),
+      ...(extra.precondition && { precondition: extra.precondition }),
+      ...(extra.insideSource && { insideSource: true }),
       now: extra.now ?? (() => clock),
       sleep: async (ms) => {
         clock += ms;
       },
     }).then(
       (to) => ({ to, error: undefined as Error | undefined }),
-      (error: unknown) => ({ to: undefined as string | undefined, error: error as Error }),
+      (error: unknown) => ({
+        to: undefined as string | undefined,
+        error: error as Error,
+      }),
     );
     return { ...result, phases, started };
   };
@@ -299,6 +336,7 @@ function fakeVercel(script: {
     restore,
     tick: (ms: number) => (clock += ms),
     now: () => clock,
+    created: () => created,
   };
 }
 
@@ -386,7 +424,10 @@ describe("vercel() handover", () => {
     // many minutes with no older deployment using it.
     const vercel = fakeVercel({ agent: [{ state: "copying" }, following] });
     try {
-      const base = vercel.box(BASE, { "/data/trust": TRUST, "/data/app-id": "app\n" });
+      const base = vercel.box(BASE, {
+        "/data/trust": TRUST,
+        "/data/app-id": "app\n",
+      });
       base.startedAt = new Date(vercel.now() - base.timeout + 60_000);
       const { phases } = await vercel.run();
       expect(phases.at(-1)).toBe("retired");
@@ -668,7 +709,10 @@ describe("vercel() handover", () => {
   });
 
   it("throws nothing away when a commit's outcome can't be known", async () => {
-    const vercel = fakeVercel({ agent: [following], updateFails: "unreadable" });
+    const vercel = fakeVercel({
+      agent: [following],
+      updateFails: "unreadable",
+    });
     try {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { error, started } = await vercel.run();
@@ -690,7 +734,10 @@ describe("vercel() handover", () => {
   });
 
   it("keeps the source fenced when it can't record where its core moved", async () => {
-    const vercel = fakeVercel({ agent: [following], movedWriteFails: Infinity });
+    const vercel = fakeVercel({
+      agent: [following],
+      movedWriteFails: Infinity,
+    });
     try {
       vercel.box(BASE, { "/data/trust": TRUST });
       const { to, phases } = await vercel.run();
@@ -724,7 +771,12 @@ describe("vercel() handover", () => {
       agent: [
         {
           state: "following",
-          wal: { sent: 1_000, fileBytes: 500_000_000, frames: 3, caughtUpAt: "now" },
+          wal: {
+            sent: 1_000,
+            fileBytes: 500_000_000,
+            frames: 3,
+            caughtUpAt: "now",
+          },
         },
       ],
     });
@@ -740,7 +792,10 @@ describe("vercel() handover", () => {
   it("isn't caught up until the agent reached the WAL's end", async () => {
     const vercel = fakeVercel({
       agent: [
-        { state: "following", wal: { sent: 100, fileBytes: 100, frames: 3, caughtUpAt: null } },
+        {
+          state: "following",
+          wal: { sent: 100, fileBytes: 100, frames: 3, caughtUpAt: null },
+        },
       ],
     });
     try {
@@ -770,7 +825,9 @@ describe("vercel() handover", () => {
       vercel.box(`${BASE}-g1`, { "/data/trust": TRUST });
       vercel.drives.add(`${BASE}-g1-data`);
       let clock = 0;
-      const { to, phases } = await vercel.run(`${BASE}-g1`, { now: () => (clock += 1) + late });
+      const { to, phases } = await vercel.run(`${BASE}-g1`, {
+        now: () => (clock += 1) + late,
+      });
       expect(to).toBe(`${BASE}-g2`);
       expect(phases).not.toContain("retired");
       const g1 = vercel.boxes.get(`${BASE}-g1`)!;
@@ -856,6 +913,187 @@ describe("vercel() handover", () => {
   });
 });
 
+describe("vercel() handover driven from inside its source", () => {
+  it("gives the successor a session long enough for the whole handover", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error).toBeUndefined();
+      // Not 15 minutes: a driver that stalls never loses its successor to a
+      // session that ended (as the first real handover did).
+      expect(vercel.created()?.timeout).toBe(SUCCESSOR_SESSION_MS);
+      expect(SUCCESSOR_SESSION_MS).toBeGreaterThan(COPY_DEADLINE_MS);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("gives up the copy early enough for the cutover to fit before its deadline", async () => {
+    const vercel = fakeVercel({ agent: [{ state: "copying" }] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const deadline = vercel.now() + 10 * 60_000;
+      const { error, phases } = await vercel.run(BASE, { deadline });
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/the copy did not catch up by its deadline/);
+      expect(phases).toEqual(["successor-created", "copying", "aborted"]);
+      // Two minutes before it, for the cutover.
+      expect(vercel.now()).toBeLessThanOrEqual(deadline - 2 * 60_000 + 1_000);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.drives.size).toBe(0);
+      expect(vercel.boxes.get(BASE)!.core).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts cleanly once its precondition fails (its API token runs out)", async () => {
+    const vercel = fakeVercel({ agent: [{ state: "copying" }] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const expiresAt = vercel.now() + 30_000;
+      const { error, phases } = await vercel.run(BASE, {
+        precondition: () =>
+          vercel.now() > expiresAt ? "the Vercel API token expires in 0 s" : undefined,
+      });
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/the Vercel API token expires in 0 s/);
+      expect(phases).toEqual(["successor-created", "copying", "aborted"]);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.boxes.get(BASE)!.core).toBe(true);
+      expect(vercel.boxes.get(BASE)!.files.has(FENCE_FILE)).toBe(false);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("reports retired before it deletes the generation it runs in, leaving its Drive to the next sweep", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST }).tags = {
+        [LIVE_TAG]: `${BASE}-g1`,
+        [GENERATION_TAG]: "1",
+      };
+      vercel.box(`${BASE}-g1`, { "/data/trust": TRUST });
+      vercel.drives.add(`${BASE}-g1-data`);
+      const order: string[] = [];
+      const { error, phases } = await vercel.run(`${BASE}-g1`, {
+        insideSource: true,
+      });
+      expect(error).toBeUndefined();
+      expect(phases.at(-1)).toBe("retired");
+      order.push(...vercel.calls.filter((c) => c.includes(`${BASE}-g1: delete`)));
+      expect(order).toEqual([`${BASE}-g1: delete`]);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      // Its own Drive can't go while its Sandbox holds it.
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
+      expect(vercel.calls).not.toContain(`delete drive ${BASE}-g1-data`);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("sweeps retired generations below the live one, never the base or the live one", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST }).tags = {
+        [LIVE_TAG]: `${BASE}-g2`,
+        [GENERATION_TAG]: "2",
+      };
+      vercel.box(`${BASE}-g1`);
+      vercel.drives.add(`${BASE}-g1-data`);
+      vercel.box(`${BASE}-g2`, { "/data/trust": TRUST });
+      vercel.drives.add(`${BASE}-g2-data`);
+      const { error, to } = await vercel.run(`${BASE}-g2`, {
+        insideSource: true,
+      });
+      expect(error).toBeUndefined();
+      expect(to).toBe(`${BASE}-g3`);
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(false);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(false);
+      expect(vercel.boxes.has(BASE)).toBe(true);
+      expect(vercel.boxes.has(`${BASE}-g3`)).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("aborts a commit call that hangs, so it can't land after the driver settled the fence", async () => {
+    const vercel = fakeVercel({ agent: [following], updateFails: "hangs" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverUnsettled);
+      expect(vercel.calls).toContain(`${BASE}: tags update aborted`);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("creates nothing once too little time is left before its deadline", async () => {
+    const vercel = fakeVercel({ agent: [following] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error, phases } = await vercel.run(BASE, { deadline: vercel.now() + 2 * 60_000 });
+      expect(error).toBeInstanceOf(HandoverAborted);
+      expect(error!.message).toMatch(/too little time is left before the handover's deadline/);
+      expect(phases).toEqual(["aborted"]);
+      expect(vercel.created()).toBeUndefined();
+      expect(vercel.drives.size).toBe(0);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("sweeps no retired generation whose lookup failed for another reason than not found", async () => {
+    const vercel = fakeVercel({ agent: [following], unreadable: [`${BASE}-g1`] });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST }).tags = {
+        [LIVE_TAG]: `${BASE}-g2`,
+        [GENERATION_TAG]: "2",
+      };
+      vercel.box(`${BASE}-g1`);
+      vercel.drives.add(`${BASE}-g1-data`);
+      vercel.box(`${BASE}-g2`, { "/data/trust": TRUST });
+      const { error } = await vercel.run(`${BASE}-g2`, { insideSource: true });
+      expect(error).toBeUndefined();
+      expect(vercel.boxes.has(`${BASE}-g1`)).toBe(true);
+      expect(vercel.drives.has(`${BASE}-g1-data`)).toBe(true);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("calls a commit whose outcome isn't known unsettled, for the driver to settle", async () => {
+    const vercel = fakeVercel({ agent: [following], updateFails: "lost" });
+    try {
+      vercel.box(BASE, { "/data/trust": TRUST });
+      const { error } = await vercel.run();
+      expect(error).toBeInstanceOf(HandoverUnsettled);
+    } finally {
+      vercel.restore();
+    }
+  });
+
+  it("says what Vercel's API answered in its errors: the HTTP status and body", () => {
+    const apiError = Object.assign(new Error("Conflict"), {
+      message: "Drive is attached",
+      response: { status: 409, statusText: "Conflict" },
+      json: { error: { code: "drive_attached" } },
+    });
+    expect(describeError(apiError)).toBe(
+      'Drive is attached (HTTP 409 Conflict: {"error":{"code":"drive_attached"}})',
+    );
+    const textError = Object.assign(new Error(""), {
+      response: { status: 502, statusText: "Bad Gateway" },
+      text: "<html>bad gateway</html>",
+    });
+    expect(describeError(textError)).toBe("(HTTP 502 Bad Gateway: <html>bad gateway</html>)");
+    expect(describeError(new Error("plain"))).toBe("Error: plain");
+  });
+});
+
 describe("vercel() handover fence recovery", () => {
   const sandbox = (files: Record<string, string>) => {
     const map = new Map<string, Buffer>(Object.entries(files).map(([k, v]) => [k, Buffer.from(v)]));
@@ -938,7 +1176,9 @@ describe("vercel() handover fence recovery", () => {
   it("keeps the source fenced, and never touches a Drive, when the commit lands while its successor is deleted", async () => {
     const { sbx, map } = fenced();
     let tags = BASE;
-    const { done, ops } = removal({ deleteSandbox: () => (tags = `${BASE}-g1`) });
+    const { done, ops } = removal({
+      deleteSandbox: () => (tags = `${BASE}-g1`),
+    });
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       expect(await clearStaleFence(sbx, BASE, BASE, async () => tags, stale, ops)).toBe("unknown");
@@ -991,11 +1231,19 @@ describe("vercel() handover fence recovery", () => {
 
   it("never settles a fence of another format, or one that doesn't parse", async () => {
     for (const raw of [
-      JSON.stringify({ format: 2, attempt: "a", successor: `${BASE}-g1`, since: 1_000 }),
+      JSON.stringify({
+        format: 2,
+        attempt: "a",
+        successor: `${BASE}-g1`,
+        since: 1_000,
+      }),
       JSON.stringify({ attempt: "a", successor: `${BASE}-g1`, since: 1_000 }),
       '{"format":1,"since":',
     ]) {
-      const { sbx, map } = sandbox({ [FENCE_FILE]: raw, "/data/trust": "fenced" });
+      const { sbx, map } = sandbox({
+        [FENCE_FILE]: raw,
+        "/data/trust": "fenced",
+      });
       expect(await clearStaleFence(sbx, BASE, BASE, async () => BASE, 10 * FENCE_STALE_MS)).toBe(
         "unknown",
       );

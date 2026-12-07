@@ -45,6 +45,7 @@ function makeClient() {
   const client = {
     getSchema: () => new Map(Object.entries(app.wasmSchema)),
     queryInternal: query,
+    readingFromServer: () => () => undefined,
     beginTransaction,
     onMutationError: vi.fn(),
   } as unknown as JazzClient;

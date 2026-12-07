@@ -3,7 +3,6 @@
 //! Tests that need a process of their own (durable_file re-executes and
 //! measures its binary) stay separate targets.
 
-#[allow(dead_code)]
 #[path = "../common/mod.rs"]
 mod common;
 
@@ -72,8 +71,20 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_marks.rs"]
+mod e2ee_text_merge_marks;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_resolutions.rs"]
+mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_serializable.rs"]
+mod e2ee_text_merge_serializable;
+#[cfg(feature = "e2ee-text-merge")]
+#[path = "../e2ee_text_merge_wire.rs"]
+mod e2ee_text_merge_wire;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
@@ -94,6 +105,8 @@ mod flat_joins;
 mod follow_memo;
 #[path = "../follow_memo_policy.rs"]
 mod follow_memo_policy;
+#[path = "../fresh_store_mixed_lineages.rs"]
+mod fresh_store_mixed_lineages;
 #[path = "../frozen_reference_column.rs"]
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]
@@ -102,6 +115,8 @@ mod gather_policy_double_ref;
 mod held_rows;
 #[path = "../history_reads.rs"]
 mod history_reads;
+#[path = "../history_truncation.rs"]
+mod history_truncation;
 #[path = "../host_tables.rs"]
 mod host_tables;
 #[path = "../include_live.rs"]
@@ -116,6 +131,8 @@ mod kept_plans;
 mod large_value_append;
 #[path = "../large_value_chunk_store.rs"]
 mod large_value_chunk_store;
+#[path = "../large_value_keys.rs"]
+mod large_value_keys;
 #[path = "../large_value_read_scaling.rs"]
 mod large_value_read_scaling;
 #[path = "../large_value_streaming_create.rs"]
@@ -150,6 +167,8 @@ mod mutation_admission;
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../open_long_lineage.rs"]
+mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
 #[path = "../parameterized_subscription_routing.rs"]
@@ -204,6 +223,8 @@ mod relay_local_seqs;
 mod relay_policy_subscriptions;
 #[path = "../relay_serves_on_arrival.rs"]
 mod relay_serves_on_arrival;
+#[path = "../relay_tick_missing_chunks.rs"]
+mod relay_tick_missing_chunks;
 #[path = "../relayed_read_refusal.rs"]
 mod relayed_read_refusal;
 #[path = "../remote_read_after_bulk_writes.rs"]
@@ -308,6 +329,8 @@ mod system_table_upgrade;
 mod text_affix_predicates;
 #[path = "../text_merge.rs"]
 mod text_merge;
+#[path = "../text_merge_fn_pinning.rs"]
+mod text_merge_fn_pinning;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]

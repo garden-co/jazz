@@ -6,8 +6,8 @@
 # libjazz_ffi and the Kotlin jar come from the release if attached, else from that dry-run's workflow artifacts.
 . "$(dirname "$0")/lib.sh"; set -e
 # AG_NEED: what this job uses, comma-separated: npm (rc tarballs), server (jazz-tools-linux-x64), languages
-# (libjazz_ffi + Kotlin jar). Default all. Each CI job fetches only its own, so no job waits on a shared download.
-AG_NEED=${AG_NEED:-npm,server,languages}; need() { case ",$AG_NEED," in *",$1,"*) return 0;; esac; return 1; }
+# (libjazz_ffi + Kotlin jar), rivet (jazz-rivet-linux-x64). Default all. Each CI job fetches only its own, so no job waits on a shared download.
+AG_NEED=${AG_NEED:-npm,server,languages,rivet}; need() { case ",$AG_NEED," in *",$1,"*) return 0;; esac; return 1; }
 R=${GITHUB_REPOSITORY:-garden-co/jazz}
 # Supply chain (#supply-chain's rule, rn-device-acceptance.yml's pattern): files imported from another run are only
 # used if that run built the commit being gated, AG_EXPECT_SHA (the workflow's jazz_sha, or the RC tag's commit), on a
@@ -62,6 +62,17 @@ if [ "$1" = --run ]; then   # no release: workflow artifacts of a release-artifa
     get "$RUNID" jazz-kotlin-dist && echo "note: Kotlin jar from jazz-kotlin-dist" || echo "note: no Kotlin jar yet (t9 kotlin builds from source)"
   fi
   need languages && { echo "languages from: ${langs:-none}"; [ -n "$langs" ] || echo "note: no language artifacts in run $RUNID (t9 go/swift will fail)"; }
+  # jazz-rivet: release-rivet, from its own job (a release build, the longest one). While the run is in progress,
+  # poll every 15 s up to AG_RIVET_WAIT_S (1800 s); once it has finished without release-rivet, fail at once.
+  if need rivet; then end=$(( $(date +%s) + ${AG_RIVET_WAIT_S:-1800} ))
+    until get "$RUNID" release-rivet; do
+      st=$(ag_retry 3 gh run view "$RUNID" -R "$R" --json status -q .status) || st=unknown
+      [ "$st" = completed ] && { echo "missing artifact release-rivet in run $RUNID (the run finished without it)"; exit 1; }
+      [ "$(date +%s)" -ge $end ] && { echo "missing artifact release-rivet in run $RUNID (not there after ${AG_RIVET_WAIT_S:-1800} s; run $st)"; exit 1; }
+      sleep 15
+    done
+    sha256sum -c SHA256SUMS-rivet; chmod +x jazz-rivet-linux-x64; echo "release-rivet from run $RUNID at $(date -u +%H:%M:%S)"
+  fi
   V=$(ls jazz-tools-*.tgz | sed -E 's/^jazz-tools-(.*)\.tgz$/\1/' | head -1); echo "$V" > VERSION
   sha256sum -c NPM-SHA256SUMS --ignore-missing
   mkdir -p /tmp/jazz-rc-npm && cp ./*.tgz /tmp/jazz-rc-npm/   # dry-run tarballs link each other by file:/tmp/jazz-rc-npm/<tgz>
@@ -76,14 +87,24 @@ if [ -n "$RUN" ]; then   # a language run for a tag: it must have built the tag'
 fi
 FETCH=$(cd "$AG/../.." && pwd)/.github/actions/fetch-release-artifacts/fetch.sh
 mkdir -p "$AG_TGZ"
-names=; need npm && names="jazz-tools-$V.tgz
+names=
+# RC tarballs live on their GitHub prerelease. Final releases publish them to npm.
+if need rivet && need npm && [[ "$V" != *-rc.* ]]; then
+  ag_retry 3 npm pack --pack-destination "$AG_TGZ" "jazz-tools@$V" "jazz-wasm@$V" "jazz-napi@$V" "@garden-co/jazz-napi-linux-x64-gnu@$V"
+elif need npm; then names="jazz-tools-$V.tgz
 jazz-wasm-$V.tgz
 jazz-napi-$V.tgz
 garden-co-jazz-napi-linux-x64-gnu-$V.tgz"
+fi
 need server && names="$names
 jazz-tools-linux-x64"
 [ -z "$names" ] || FETCH_REPO=$R FETCH_TAG=$TAG FETCH_DEST=$AG_TGZ FETCH_NAMES="$names" bash "$FETCH"
 echo "$V" > "$AG_TGZ/VERSION"; cd "$AG_TGZ"
+if need rivet; then
+  ag_retry 3 gh release download "$TAG" -R "$R" --clobber -p jazz-rivet-linux-x64 -p jazz-rivet-linux-x64.sha256
+  sha256sum jazz-rivet-linux-x64 | cmp - jazz-rivet-linux-x64.sha256
+  chmod +x jazz-rivet-linux-x64
+fi
 if ! need languages; then :
 elif gh release view "$TAG" -R "$R" --json assets -q '.assets[].name' | grep -qx "libjazz_ffi-linux-x86_64.tar.gz"; then
   FETCH_REPO=$R FETCH_TAG=$TAG FETCH_DEST=$AG_TGZ FETCH_NAMES="libjazz_ffi-linux-x86_64.tar.gz

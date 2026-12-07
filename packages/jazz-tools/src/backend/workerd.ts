@@ -19,6 +19,7 @@ export {
   routeToJazzBackend,
   serveJazz,
   type JazzBackendApp,
+  type JazzBackendOptions,
 } from "./workerd-backend.js";
 
 // The same encryption names as under Node (index.ts), so an app's backend
@@ -46,6 +47,8 @@ export {
 export type {
   Encryption,
   EncryptionReport,
+  MergeResolutionMetrics,
+  UnreadableCode,
   UnreadableRow,
   PrivateStore,
   StoredDocument,

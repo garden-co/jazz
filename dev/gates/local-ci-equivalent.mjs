@@ -55,6 +55,7 @@ export const ciPartitionJobs = Object.freeze({
   "next-trace-decide": "test-next-trace",
   "next-trace": "test-next-trace",
   "react-native": "test-react-native",
+  "e2ee-text-merge-napi": "test-e2ee-text-merge-napi",
   "jazz-ffi-bindings": "test-jazz-ffi-bindings",
   "crates-package": "test-crates-package",
   go: "test-go",
@@ -303,12 +304,18 @@ export const ciPartitions = Object.freeze({
     // The exhaustive target-class compile lives here rather than in front of
     // the TypeScript artifact build: it gates the same push, but no longer
     // delays the longest job's native artifacts by a serial workspace check.
+    // It runs as Clippy, so tests, benches and examples are linted under the
+    // CI features in the same compile (`pnpm lint` above covers the default
+    // features' libs and bins); Clippy checks everything `cargo check` does.
     command("all Rust workspace target classes", "cargo", [
-      "check",
+      "clippy",
       "--workspace",
       ...RUST_WORKSPACE_TARGETS,
       "--features",
       RUST_CI_FEATURES,
+      "--",
+      "-D",
+      "warnings",
     ]),
     // The published API crates' docs are their Rust reference: broken
     // intra-doc links (a feature-gated item linked from the default build,
@@ -430,6 +437,75 @@ export const ciPartitions = Object.freeze({
       "--features",
       "jazz-core/testing",
     ]),
+    // Encrypted text merges with their gate on, until it goes: the
+    // workspace run keeps the gate off (no workspace crate turns it on), so
+    // its gate-off tests run there and its gate-on ones here. Every target
+    // compiled only with the gate, or whose assertions follow it: jazz-core's
+    // integration tests; the lib unit tests of jazz-core and its layers
+    // (jazz-model, jazz-protocol, jazz-db) and of jazz-e2ee-client; the
+    // client's derivation, resolving and branch tests; jazz-codegen's
+    // encrypted bindings test; the equivalence fuzz against a plaintext
+    // twin; and the editors' check against what each writer typed. A new gated test file must be added here too.
+    command("encrypted text merges with the e2ee-text-merge gate", "node", [
+      "dev/gates/run-rust-tests.mjs",
+      "--require-nextest",
+      "--timeout-seconds",
+      "900",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "-p",
+      "jazz-core",
+      "-p",
+      "jazz-e2ee-client",
+      "-p",
+      "jazz-sim",
+      "-p",
+      "jazz-model",
+      "-p",
+      "jazz-protocol",
+      "-p",
+      "jazz-db",
+      "-p",
+      "jazz-codegen",
+      "--lib",
+      "--test",
+      "integration",
+      "--test",
+      "text_merges",
+      "--test",
+      "text_merge_resolving",
+      "--test",
+      "text_merge_branches",
+      "--test",
+      "e2ee_text_merge_equivalence",
+      "--test",
+      "e2ee_text_merge_editors",
+      "--test",
+      "encrypted",
+      "--features",
+      "jazz-core/testing,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge,jazz-model/testing,jazz-protocol/testing,jazz-db/testing,jazz-codegen/e2ee-text-merge",
+    ]),
+    // The Rust and FFI bindings (Swift, Kotlin and Go call jazz-ffi) with
+    // the gate on: encrypted text columns end to end through `Jazz::open`
+    // and the JSON surface, their reports and resolving's metrics.
+    command("encrypted text merges through the bindings, gate on", "node", [
+      "dev/gates/run-rust-tests.mjs",
+      "--require-nextest",
+      "--timeout-seconds",
+      "600",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "-p",
+      "jazz-app-support",
+      "-p",
+      "jazz-ffi",
+      "--test",
+      "encrypted_text_merges",
+      "--features",
+      "jazz-app-support/e2ee-client,jazz-app-support/e2ee-text-merge,jazz-ffi/e2ee-text-merge",
+    ]),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
     // starts with it: running it here as well only lengthened this job.
@@ -496,6 +572,53 @@ export const ciPartitions = Object.freeze({
         "vitest.react-native.config.ts",
       ],
       { env: { JAZZ_RN_TEST_BRIDGE: "1" } },
+    ),
+  ]),
+  // Encrypted text merges with the gate on, until it goes (plan step 10):
+  // a jazz-napi built with `e2ee-text-merge` (its own sealed fingerprint,
+  // dev/artifacts/provenance.mjs), the Jazz Tools build admitted against it,
+  // then the TypeScript suites whose cases follow the gate. With
+  // JAZZ_E2EE_TEXT_MERGE=1 those suites fail rather than skip if the binding
+  // turns out to be gate-off.
+  "e2ee-text-merge-napi": Object.freeze([
+    command(
+      "gate-on jazz-napi correctness-artifact producer",
+      "pnpm",
+      ["build:correctness-artifacts"],
+      { env: { JAZZ_E2EE_TEXT_MERGE: "1" } },
+    ),
+    command(
+      "admitted Jazz Tools build for the gate-on jazz-napi",
+      "node",
+      [
+        "dev/gates/run-correctness-consumer.mjs",
+        "--",
+        "pnpm",
+        "exec",
+        "turbo",
+        "run",
+        "build",
+        "--filter=jazz-tools",
+        "--only",
+      ],
+      { env: { JAZZ_E2EE_TEXT_MERGE: "1" } },
+    ),
+    command(
+      "encrypted text merge TypeScript tests, gate on",
+      "node",
+      [
+        "dev/gates/run-correctness-consumer.mjs",
+        "--",
+        "pnpm",
+        "--dir",
+        "packages/jazz-tools",
+        "exec",
+        "vitest",
+        "run",
+        "src/schema-dsl/encryption.test.ts",
+        "src/encryption/text-merges.test.ts",
+      ],
+      { env: { JAZZ_E2EE_TEXT_MERGE: "1" } },
     ),
   ]),
   // The exact browser corpus receipt runs in the TypeScript partition, which
@@ -662,10 +785,13 @@ export function planFor({ mode, partition } = {}) {
 export function assertFullWorkspaceCoverage(commands) {
   const workspaceCheck = commands.find(
     ({ executable, args }) =>
-      executable === "cargo" && args[0] === "check" && args.includes("--workspace"),
+      executable === "cargo" && args[0] === "clippy" && args.includes("--workspace"),
   );
   if (!workspaceCheck)
     throw new Error("CI-equivalent plan omits the workspace target-class check.");
+  const lintArgs = workspaceCheck.args.slice(workspaceCheck.args.indexOf("--") + 1);
+  if (!workspaceCheck.args.includes("--") || lintArgs.join(" ") !== "-D warnings")
+    throw new Error("CI-equivalent workspace check must deny every Clippy warning.");
   for (const target of RUST_WORKSPACE_TARGETS)
     if (!workspaceCheck.args.includes(target))
       throw new Error(`CI-equivalent workspace check omits required target class ${target}.`);

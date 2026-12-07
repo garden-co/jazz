@@ -76,6 +76,19 @@ impl<R: RandomSource + ?Sized> rand_core::TryRng for Rng<'_, R> {
 
 impl<R: RandomSource + ?Sized> rand_core::TryCryptoRng for Rng<'_, R> {}
 
+/// Whether `public_key` is a recipient [`seal`] can ever seal to: a
+/// small-order point (on the curve or its twist) gives every sender an
+/// all-zero shared secret, which the KEM refuses, and is
+/// [`Error::InvalidInput`]. A clamped scalar is a multiple of the cofactor,
+/// so it sends exactly those points to zero, as any ephemeral key would.
+pub fn check_public_key(public_key: &[u8; PUBLIC_KEY_BYTES]) -> Result<()> {
+    let shared = curve25519_dalek::montgomery::MontgomeryPoint(*public_key).mul_clamped([1; 32]);
+    if shared.0 == [0; 32] {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
 /// Single-shot base-mode seal. Returns the encapsulated key and the
 /// ciphertext with its 16-byte tag.
 pub fn seal(

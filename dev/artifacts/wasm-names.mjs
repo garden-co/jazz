@@ -184,6 +184,24 @@ export function assertNoBackendExports(module) {
     );
 }
 
+// What only jazz-wasm's `e2ee-client` feature (crates/jazz-wasm/src/encryption.rs)
+// exports, by wasm-bindgen's export names (`__wbg_encryptionruntime_free`,
+// `wasmdb_openMemoryEncrypted`, `wasmdb_encryptionCall`, ...). The plain build
+// leaves it out so apps that declare no encryption never download it.
+const ENCRYPTION_EXPORT =
+  /encryptionruntime|openMemoryEncrypted|openMemoryKeyless|openMemoryAsBackendKeyless|wasmdb_encryption|takeEncryptionReports/i;
+
+/** Throw when `module` (the plain browser build) exports the encryption runtime. */
+export function assertNoEncryptionExports(module) {
+  const found = WebAssembly.Module.exports(new WebAssembly.Module(module))
+    .map(({ name }) => name)
+    .filter((name) => ENCRYPTION_EXPORT.test(name));
+  if (found.length)
+    throw new Error(
+      `the plain browser WASM exports the encryption runtime's ${found.join(", ")}; it belongs behind jazz-wasm's \`e2ee-client\` feature`,
+    );
+}
+
 /** Rewrite the WASM file at `path` in place. */
 export function stripSymbolHashesInFile(path) {
   writeFileSync(path, stripSymbolHashes(readFileSync(path)));

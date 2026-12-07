@@ -586,7 +586,11 @@ type NativeDb = {
     descriptors: unknown,
     options?: LargeValueUpdateOptions,
   ): void;
-  connectUpstream(): Transport | Promise<Transport>;
+  /**
+   * `features`: the wire features the carrier negotiated, for a link with no
+   * session context to pass (a server `Hello` without an authority).
+   */
+  connectUpstream(features?: number): Transport | Promise<Transport>;
   connectUpstreamWithSession?(
     protocolVersion: number,
     features: number,
@@ -3817,7 +3821,11 @@ export class NativeRuntimeAdapter implements Runtime {
   private async connectNegotiatedUpstream(negotiation: WebSocketNegotiation): Promise<Transport> {
     const authority = negotiation.authority;
     const connectWithSession = this.db.connectUpstreamWithSession;
-    if (!authority || !connectWithSession) return await this.db.connectUpstream();
+    // Without session context the link still takes what was negotiated: an
+    // app with an encrypted text column refuses a link without
+    // FEATURE_ENCRYPTED_TEXT_MERGE (SPEC 8 §8.1.1).
+    if (!authority || !connectWithSession)
+      return await this.db.connectUpstream(negotiation.features);
     const localEpoch = runtimeConnectionIncarnation();
     return await connectWithSession.call(
       this.db,
@@ -6731,10 +6739,27 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   identity_mismatch: "write_rejected",
   // A skipped catalogue version, never a write's fate.
   schema_version_unsupported: "write_rejected",
+  // A text merge the server's build can't run: the write stays as it was.
+  unsupported_merge_function: "write_rejected",
   // Refused when the call is made (the key or the space's root is missing),
   // never a write's fate once it is accepted.
   "key-pending": "write_rejected",
   "space-pending": "write_rejected",
+  // A write of an encrypted text column over a link without encrypted text
+  // merges: refused by the authority, a write's fate.
+  "encrypted-text-merge-unsupported": "write_rejected",
+  // A strict read that cannot establish an encrypted text cell's effective
+  // value yet, never a write's fate.
+  "merge-pending": "write_rejected",
+  // A resolution's fate (E2EE protocol R20): only the runtime's own
+  // resolution commits carry them.
+  "no-such-pending": "write_rejected",
+  "already-resolved": "write_rejected",
+  "stale-inputs": "write_rejected",
+  malformed: "write_rejected",
+  // A text-merge or chunked write over a version a history truncation
+  // removed: refused by the authority, a write's fate.
+  base_truncated: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */
@@ -6777,6 +6802,7 @@ function extractWriteRejectedReason(message: string): string | null {
 export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Array {
   const parsed = JSON.parse(queryJson) as {
     array_subqueries?: unknown;
+    after?: unknown;
     conditions?: unknown;
     table?: unknown;
     limit?: unknown;
@@ -6792,6 +6818,7 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
   }
   const table = parsed.table;
   if (parsed.relation_ir != null) {
+    if (parsed.after !== undefined) throw unsupportedQueryEncodingError("after with relation_ir");
     const lossless = parseRelationQueryJsonLossless(queryJson) as {
       relation_ir?: unknown;
     };
@@ -6810,10 +6837,21 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
   }
   const predicates = readFlatConditions(parsed.conditions);
   if (!predicates) throw unsupportedQueryEncodingError();
+  if (parsed.after !== undefined && !isRecord(parsed.after))
+    throw unsupportedQueryEncodingError("after");
   return queryWithPredicates(
     table,
     predicates.map((filter) => coerceQueryPredicate(table, filter, schema)),
     {
+      after:
+        parsed.after &&
+        Object.fromEntries(
+          Object.entries(parsed.after).map(([column, value]) => {
+            const literal = readLiteral({ Literal: value });
+            if (!literal) throw unsupportedQueryEncodingError(`after column ${column}`);
+            return [column, literal];
+          }),
+        ),
       limit: readLimitIfPresent(parsed.limit),
       offset: readOffset(parsed.offset),
       orderBy: readRootOrderBy(parsed.order_by ?? parsed.orderBy),

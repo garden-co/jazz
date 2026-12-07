@@ -6108,7 +6108,7 @@ mod tests {
 
     #[test]
     fn json_admission_matches_serde_for_ascii_whitespace() {
-        for whitespace in [b' ', b'\t', b'\n', b'\r', b'\x0b', b'\x0c'] {
+        for whitespace in *b" \t\n\r\x0b\x0c" {
             for (prefix, suffix) in [("", "0"), ("0", ""), ("[0,", "1]"), ("{\"key\":", "0}")] {
                 let bytes = [prefix.as_bytes(), &[whitespace], suffix.as_bytes()].concat();
                 assert_json_admission_matches_serde(&bytes);

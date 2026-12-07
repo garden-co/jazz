@@ -9,6 +9,7 @@ use super::{
 };
 use crate::ids::NodeUuid;
 use crate::query::Query;
+use crate::storage::SqlConnection;
 use crate::values::CurrentRow;
 
 /// A ledger read: rows of one cut, each with the authority position it was
@@ -61,7 +62,7 @@ pub enum TransactionFate {
     Unknown,
 }
 
-impl TxRef<'_> {
+impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     /// A ledger read of `prepared` in this serializable transaction: every
     /// row at the transaction's snapshot with its accepted position, and
     /// the snapshot as the common cut. A row not yet accepted (this store's
@@ -136,7 +137,7 @@ impl TxRef<'_> {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// A provisional read of `prepared` (protocol §0 item 6): the rows this
     /// store holds accepted, and its own pending writes, each marked which.
     /// It reads one table: joins, traversals, inheritance and relations are
@@ -211,6 +212,17 @@ impl Db {
             ErrorCode::NotObserved,
             format!("{what} needs the authority's positions: this store has never had an upstream"),
         ))
+    }
+
+    /// Whether the accepted version at `seq` is one of this store's own
+    /// commits, as kept across restarts: an encrypting client resolves the
+    /// marks of its own writes at once (E2EE §5.7, "Resolving"). One
+    /// indexed lookup.
+    pub async fn own_commit_at(&self, seq: u64) -> Result<bool, Error> {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        let me = *inner.identity.node.as_bytes();
+        inner.settled_at(me, seq).await
     }
 
     /// The fate of this store's own commit `tx` (a [`super::TxReceipt`] or

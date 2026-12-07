@@ -21,8 +21,7 @@
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -86,6 +85,7 @@ fn inherits_from(operation: Operation) -> PolicyExpr {
         table_column: "scopeId".to_owned(),
         id_column: "identifier".to_owned(),
         tables: vec!["projects".to_owned()],
+        branch_column: None,
     }
 }
 

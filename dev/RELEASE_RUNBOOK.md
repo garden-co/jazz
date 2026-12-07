@@ -254,6 +254,25 @@ fork jazz-wasm uses), which is published last, at its own version. Published cra
 upstream `sqlite-wasm-rs`: the root `[patch.crates-io]` only applies inside
 this workspace (and only to wasm builds).
 
+Before publish, `release-artifacts.yml` packages `jazz-rivet` and the Jazz crates it
+needs as crates.io will get them (`publish-crates.mjs --package <dir> jazz-rivet`) and
+installs it from those files with `cargo install --locked`, offline and outside the
+workspace (`dev/scripts/install-packaged-crate.mjs`). Its `release-rivet` artifact holds
+the `.crate` files, that `jazz-rivet-linux-x64` and `SHA256SUMS-rivet`, and the adopter
+gate runs that binary with the RC backend on Node 24 Bookworm slim. The RC and final
+GitHub Releases attach the same binary and its standalone `jazz-rivet-linux-x64.sha256`.
+
+Before the approval, in dry runs and publishes alike, `release-publish.yml`'s
+`rivet-image` job builds the Linux x64 Node base image from that binary (checksum and
+attestation verified) and smoke-tests it with a real Rivet engine (`smoke.sh`); `ready`
+waits for it, so a failure blocks every publish leg. It saves that exact image as the
+run's `rivet-image` artifact. After the approval, `rivet-image-publish` loads it, checks
+its image ID, and, in publish mode only, pushes `ghcr.io/garden-co/jazz-rivet:<version>`
+(never `latest`) and attests it (`gh attestation verify oci://ghcr.io/garden-co/jazz-rivet:<version> --repo garden-co/jazz`).
+If that tag already exists, it is left alone and the job warns. After the first push,
+set the package visibility to public in GitHub Packages and verify that the image can be
+pulled without authentication.
+
 `release-publish.yml` publishes the crates (its `crates` leg, in the `publish`
 environment, with the other legs). Before the approval its `crates-verify` job
 verifies every package (`cargo package`). After it, the leg checks that every

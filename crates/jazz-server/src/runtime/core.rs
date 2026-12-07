@@ -40,8 +40,11 @@
 use super::*;
 
 /// The runtime's engine without a host thread (see the module docs).
-pub struct ServerCore {
-    owner: Owner,
+pub struct ServerCore<
+    #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
+    #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
+> {
+    owner: Owner<C>,
     next_session: u64,
     edges: HashMap<ServerSession, CoreEdge>,
     /// The server's budget for split thin requests being joined.
@@ -61,7 +64,7 @@ struct CoreEdge {
     egress: Arc<Egress>,
 }
 
-impl ServerCore {
+impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
     /// How often a host ticks an idle core while sessions are open (see
     /// the module docs).
     pub const IDLE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -72,7 +75,7 @@ impl ServerCore {
     /// whether the store already holds one. `app` names it in logs.
     pub fn open(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
     ) -> Result<Self, String> {
@@ -92,7 +95,7 @@ impl ServerCore {
     /// one.
     pub fn open_with_chunk_store(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
@@ -111,7 +114,7 @@ impl ServerCore {
     /// catalogue admission and the registry's tables commit, together.
     pub fn open_deployment(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
         change: CatalogueChange,
@@ -125,7 +128,7 @@ impl ServerCore {
 
     fn open_on(
         schema: JazzSchema,
-        file: StoreFile,
+        file: StoreFile<C>,
         any_stored_catalogue: bool,
         app: Option<String>,
         chunk_store: Option<Arc<dyn jazz::chunk_store::ChunkStore>>,
@@ -188,7 +191,7 @@ impl ServerCore {
     }
 
     /// The core's store.
-    pub fn db(&self) -> &Db {
+    pub fn db(&self) -> &Db<C> {
         &self.owner.db
     }
 
@@ -259,6 +262,16 @@ impl ServerCore {
             .owner
             .open_session(session, served_as, claims, bundle, output, egress);
         self.settle(session, opened)
+    }
+
+    /// The wire features `session`'s link negotiated, before its first
+    /// message: the engine serves it by them (SPEC 8 §8.1.1).
+    pub fn set_session_features(
+        &mut self,
+        session: ServerSession,
+        features: jazz::wire::WireFeatures,
+    ) {
+        self.owner.set_session_features(session, features);
     }
 
     /// Observe accepted query registrations on a sync session whose host can hibernate.
@@ -552,6 +565,8 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
+    type SqliteCore = ServerCore<jazz::storage::DefaultConnection>;
+
     /// `notes` (open to all) and `locked` (no one may insert, except a
     /// trusted link served as SYSTEM).
     fn source() -> jazz::tools::public_schema::Schema {
@@ -577,7 +592,7 @@ mod tests {
             .build()
     }
 
-    fn core() -> ServerCore {
+    fn core() -> SqliteCore {
         let schema = JazzSchema::new(&source()).unwrap();
         ServerCore::open(
             schema,
@@ -590,7 +605,7 @@ mod tests {
 
     /// A core on `notes`, which only its creator's account reads, whose
     /// store was just created: its ticks have a creator index to build.
-    fn creator_core() -> ServerCore {
+    fn creator_core() -> SqliteCore {
         let own = TablePolicies::new()
             .with_select(PolicyExpr::eq_session(
                 "$createdBy.account",
@@ -614,7 +629,7 @@ mod tests {
     }
 
     /// Whether a read of `notes` by its creator seeks the creator index.
-    fn creator_indexed(core: &ServerCore) -> bool {
+    fn creator_indexed(core: &SqliteCore) -> bool {
         let alice = AuthorSubject::authenticated("urn:jazz:test", "alice")
             .unwrap()
             .with_account(jazz::account_registry::AccountId(uuid::Uuid::from_u128(
@@ -632,7 +647,7 @@ mod tests {
 
     /// Tick while the core wants a tick, as a host that ticks on demand
     /// does between wake-ups: how many ticks that took.
-    fn tick_while_wanted(core: &mut ServerCore) -> usize {
+    fn tick_while_wanted(core: &mut SqliteCore) -> usize {
         let mut ticks = 0;
         while core.wants_tick() {
             assert!(ticks < 8, "still wants a tick after {ticks}: it spins");
@@ -788,14 +803,14 @@ mod tests {
     fn first_deployment_on_managed_storage_rolls_back_and_retries() {
         use jazz::storage::{Storage, managed_emulation::EmulatedObjectSql};
         let backend = EmulatedObjectSql::open_in_memory().unwrap();
-        let observer = Storage::from_backend(backend.clone());
+        let observer = Storage::from_connection(backend.clone().connect());
         jazz::db::block_on(
             observer.execute_batch("CREATE TABLE tasks (v TEXT); INSERT INTO tasks VALUES ('bob')"),
         )
         .unwrap();
         let file = || {
-            jazz::db::block_on(StoreFile::from_storage(Storage::from_backend(
-                backend.clone(),
+            jazz::db::block_on(StoreFile::from_storage(Storage::from_connection(
+                backend.clone().connect(),
             )))
             .unwrap()
         };
@@ -880,7 +895,7 @@ mod tests {
     }
 
     fn thin_session(
-        core: &mut ServerCore,
+        core: &mut SqliteCore,
         identity: AuthorSubject,
         trust: CommitUnitTrust,
     ) -> ServerSession {
@@ -895,7 +910,7 @@ mod tests {
         session
     }
 
-    fn send_thin(core: &mut ServerCore, session: ServerSession, id: u64, op: jazz::thin::ThinOp) {
+    fn send_thin(core: &mut SqliteCore, session: ServerSession, id: u64, op: jazz::thin::ThinOp) {
         let request = jazz::thin::ThinRequest { id, op };
         assert!(
             core.receive_thin_request(session, request, 1024, false)
@@ -905,7 +920,7 @@ mod tests {
     }
 
     /// The thin answers in what the core has for `session`.
-    fn answers(core: &mut ServerCore, session: ServerSession) -> Vec<(u64, jazz::thin::ThinBody)> {
+    fn answers(core: &mut SqliteCore, session: ServerSession) -> Vec<(u64, jazz::thin::ThinBody)> {
         let mut assembler = jazz::thin::ThinAssembler::default();
         let mut out = Vec::new();
         for batch in core.take_output(session) {
@@ -1236,7 +1251,7 @@ mod tests {
     /// `portable`, and apply the change, superseding other bundles when it
     /// publishes a new one.
     fn deploy(
-        core: &mut ServerCore,
+        core: &mut SqliteCore,
         request: crate::portable::deployment::DeployRequest,
     ) -> crate::portable::catalogue::DeploymentResponse {
         let rows = jazz::db::block_on(core.db().catalogue()).unwrap();
@@ -1468,7 +1483,7 @@ mod tests {
         let mut core = core();
         let v1 = deploy_request(&source());
         let first = bundle(&deploy(&mut core, deploy_request(&source())));
-        let open = |core: &mut ServerCore| {
+        let open = |core: &mut SqliteCore| {
             core.open_session(
                 alice(),
                 BTreeMap::new(),

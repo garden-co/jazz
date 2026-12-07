@@ -63,6 +63,9 @@ Add these entries to your `wrangler.jsonc`, next to what you already have:
 
 ```jsonc title="wrangler.jsonc"
 {
+  // With a compatibility_date of 2025-09-15 or later: Jazz needs the Node
+  // built-ins (node:fs among them) nodejs_compat gives from that date. Jazz's
+  // own Durable Object tests run on 2026-04-01.
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [
@@ -114,8 +117,16 @@ keeps chunks in SQLite until their uploads succeed, and checks their hashes on r
 ## WebSocket hibernation
 
 Every browser's sync socket passes through the backend object, which stays awake (and billed for
-duration) while any browser is connected. The core can hibernate even while your backend's socket
-to it is open: give the store `lifecycle: "hibernate"`. On wake, the core restores
+duration) while any browser tab is open. Awake around the clock, one object bills about 10,800 GB-s
+a day (128 MB for 86,400 seconds), against the Free plan's 13,000 GB-s a day.
+
+Once no browser is connected, no request is running, and your code holds no subscription or open
+transaction on `jazz.db`, the backend object closes its Jazz after 30 seconds, including its own
+socket to the core, so Cloudflare can evict it and stops billing it. The next request opens a new
+Jazz with the function you pass to `jazzWorker`: create the Jazz, and anything that uses it, inside
+that function.
+
+The core can hibernate even while your backend's socket to it is open: give the store `lifecycle: "hibernate"`. On wake, the core restores
 live query watches, and each subscription sends its full current result on its first matching
 change.
 

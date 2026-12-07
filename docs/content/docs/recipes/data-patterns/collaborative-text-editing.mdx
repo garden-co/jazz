@@ -94,6 +94,11 @@ function NoteBody({ note }: { note: { id: string; body: string } }) {
 }
 ```
 
+On a [thin client](/docs/setup/web-client/thin-client), a subscription shows a write only after
+the server applied it, so while someone types it delivers older versions of their own text. The
+sync recognizes those as its own writes coming back, not as edits, so use it there too rather
+than a controlled field that adopts every value that differs from what it shows.
+
 Render it with `key={note.id}`, so that it starts over for each note. Keep the field
 uncontrolled, with a `defaultValue` that never changes: a controlled field resets its whole text
 on each merged value, which moves the cursor and can drop a keystroke typed in between. Because

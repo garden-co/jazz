@@ -275,7 +275,7 @@ impl WasmDb {
         )?;
         let inner: WasmDbInner = owner.open_inner()?;
         let host = Rc::downgrade(&inner.host);
-        *inner.host.encryption.borrow_mut() = Some(runtime.builder.attach(
+        let encryption = runtime.builder.attach(
             Rc::clone(&inner.binding.db),
             Box::new(move || {
                 let Some(host) = host.upgrade() else { return };
@@ -284,7 +284,12 @@ impl WasmDb {
                     let _ = scheduler.call1(&JsValue::NULL, &JsValue::from_str("immediate"));
                 }
             }),
-        ));
+        );
+        // Reads that wait for the server acquire the keys they lack.
+        inner
+            .binding
+            .set_waiting_reader(Some(encryption.waiting_reader()));
+        *inner.host.encryption.borrow_mut() = Some(encryption);
         Ok(owner)
     }
 
