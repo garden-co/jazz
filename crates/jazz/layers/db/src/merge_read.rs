@@ -1042,7 +1042,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         else {
             return Ok(None);
         };
-        let sql = Sql::from(cell);
+        // A chunked cell (a `merged` value or a chain past the inline
+        // limit) comes in an image as its descriptor, which is no stored
+        // cell: read its bytes through it, or the value would read as null.
+        if let super::sync::Cell::Large(descriptor) = cell {
+            let value =
+                jazz_types::large_values::decode_large_value_ref(descriptor).map_err(|e| {
+                    Error::new(
+                        ErrorCode::Storage,
+                        format!("a chunked cell of `__e2ee_merge_resolutions`: {e}"),
+                    )
+                })?;
+            let bytes = Value::Bytes(self.chunks.value_bytes(&value).await?);
+            return Ok(Some(match column.ty {
+                ValueType::Nullable(_) => Value::Nullable(Some(Box::new(bytes))),
+                _ => bytes,
+            }));
+        }
+        let sql = Sql::try_from(cell)?;
         column_from_sql(column, sql.as_ref(), &self.chunks).await
     }
 

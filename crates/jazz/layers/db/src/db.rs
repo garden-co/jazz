@@ -5148,18 +5148,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .iter()
             .map(|d| ((d.table.as_str(), d.column.as_str()), &d.default))
             .collect();
+        // A dropped column's default is a stored value, never chunked: one
+        // that is is malformed, and refused.
         let cells: Vec<LensCell> = cells
             .into_iter()
-            .map(|cell| LensCell {
-                table: cell.table,
-                column: cell.column,
-                since: crate::ids::SchemaVersionId::from_bytes(cell.since),
-                rule: match cell.source {
-                    Some(source) => LensCellRule::Copy(source),
-                    None => LensCellRule::Dropped(Sql::from(&cell.default)),
-                },
+            .map(|cell| {
+                Ok(LensCell {
+                    rule: match cell.source {
+                        Some(source) => LensCellRule::Copy(source),
+                        None => LensCellRule::Dropped(Sql::try_from(&cell.default)?),
+                    },
+                    table: cell.table,
+                    column: cell.column,
+                    since: crate::ids::SchemaVersionId::from_bytes(cell.since),
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let entries: Vec<(
             crate::ids::SchemaVersionId,
             crate::values::StoredNames,

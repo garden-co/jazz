@@ -694,17 +694,43 @@ impl From<Sql> for Cell {
     }
 }
 
-impl From<&Cell> for Sql {
-    fn from(value: &Cell) -> Self {
-        match value {
+impl Cell {
+    /// The SQL value of a cell of a column whose values are never chunked
+    /// (ids, references, fixed-size or bounded cells): a chunked cell there
+    /// is malformed, so it is `None`, and the caller takes it as it takes a
+    /// cell of the wrong type. A column that may hold a value over the
+    /// inline limit is read through [`Store::stored_forms`] or the chunk
+    /// store instead.
+    pub(crate) fn small(&self) -> Option<Sql> {
+        Sql::try_from(self).ok()
+    }
+}
+
+/// A cell as the SQL value it stores, for a cell that holds one: a chunked
+/// cell ([`Cell::Large`], [`Cell::Delta`]) names no stored value until it
+/// is interned ([`Store::stored_cells`]) and is refused. There is no
+/// infallible conversion on purpose (jazz#6591): reading a chunked cell as
+/// NULL silently keyed, joined and merged values over the inline limit as
+/// NULL. A caller reads a column that can hold a chunked value through
+/// [`Store::stored_forms`] (keys and correlations) or the chunk store (its
+/// bytes); one that cannot propagates the error.
+impl TryFrom<&Cell> for Sql {
+    type Error = Error;
+
+    fn try_from(value: &Cell) -> Result<Self, Error> {
+        Ok(match value {
             Cell::Null => Sql::Null,
             Cell::Int(v) => Sql::Integer(*v),
             Cell::Real(v) => Sql::Real(*v),
             Cell::Text(v) => Sql::Text(v.clone()),
             Cell::Blob(v) => Sql::Blob(v.clone()),
-            // Not a stored cell until interned ([`Store::stored_cells`]).
-            Cell::Large(_) | Cell::Delta(_) => Sql::Null,
-        }
+            Cell::Large(_) | Cell::Delta(_) => {
+                return Err(Error::new(
+                    ErrorCode::Storage,
+                    "a chunked cell read as a stored value: it holds none until interned",
+                ));
+            }
+        })
     }
 }
 
@@ -4726,11 +4752,12 @@ fn composite<'p>(parts: impl IntoIterator<Item = (&'p str, &'p Sql)>) -> (String
 
 /// The composite watches (see [`composite`]) a written row of `table` with
 /// `cells` matches: one per column set `sets` names whose cells the row
-/// holds, none of them NULL. A row NULL in a set's column (or holding a
-/// chunked value there, which an image's cell shows as NULL) matches no
-/// key over that set: a key is followed only over the parts whose parent
-/// cell is not NULL ([`Store::follow_support`]), and the parts left out
-/// make a smaller set (or the single key of one column) that it matches.
+/// holds, none of them NULL. A row NULL in a set's column matches no key
+/// over that set: a key is followed only over the parts whose parent cell
+/// is not NULL ([`Store::follow_support`]), and the parts left out make a
+/// smaller set (or the single key of one column) that it matches. A
+/// chunked cell is given as one of the cells this store holds its value
+/// as ([`Store::stored_forms`]), as the follow keys it.
 fn composite_keys<'s>(
     table: &str,
     sets: impl IntoIterator<Item = &'s Vec<String>>,
@@ -4751,15 +4778,34 @@ fn composite_keys<'s>(
     keys
 }
 
-fn image_cell(image: &Image, column: &str) -> Option<Sql> {
+/// `column`'s cell of `image`, `None` when the image has no such column.
+fn image_cell<'i>(image: &'i Image, column: &str) -> Option<std::borrow::Cow<'i, Cell>> {
     if column == "id" {
-        return Some(Sql::Blob(image.id.to_vec()));
+        return Some(std::borrow::Cow::Owned(Cell::Blob(image.id.to_vec())));
     }
     image
         .cells
         .iter()
         .find(|(name, _)| name == column)
-        .map(|(_, cell)| Sql::from(cell))
+        .map(|(_, cell)| std::borrow::Cow::Borrowed(cell))
+}
+
+/// Every combination of one value from each part's options, in order.
+fn combinations<T: Clone>(options: &[(String, Vec<T>)]) -> Vec<Vec<(String, T)>> {
+    let mut all = vec![Vec::new()];
+    for (name, values) in options {
+        all = all
+            .into_iter()
+            .flat_map(|prefix: Vec<(String, T)>| {
+                values.iter().map(move |value| {
+                    let mut next = prefix.clone();
+                    next.push((name.clone(), value.clone()));
+                    next
+                })
+            })
+            .collect();
+    }
+    all
 }
 
 /// The elements of an array cell, a UUID as its stored blob: the values
@@ -5773,20 +5819,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     member,
                     parent,
                 } => {
-                    if let Some(value) = image_cell(image, frontier) {
-                        let reach = Reach {
-                            edges,
-                            member,
-                            parent,
-                        };
+                    let reach = Reach {
+                        edges,
+                        member,
+                        parent,
+                    };
+                    for value in self.image_values(image, frontier).await? {
                         self.follow_edges(&reach, value, floor, follow).await?;
                     }
                     continue;
                 }
-                Support::Include { column, target } => match image_cell(image, column) {
-                    Some(value @ Sql::Blob(_)) => (target, "id", vec![value], &[][..], None, false),
-                    _ => continue,
-                },
+                Support::Include { column, target } => {
+                    let ids: Vec<Sql> = self
+                        .image_values(image, column)
+                        .await?
+                        .into_iter()
+                        .filter(|value| matches!(value, Sql::Blob(_)))
+                        .collect();
+                    (target, "id", ids, &[][..], None, false)
+                }
                 Support::Array {
                     table,
                     nested,
@@ -5795,59 +5846,67 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     ..
                 } if !composite.is_empty() => {
                     // One composite key: the children equal to the row on
-                    // every equality at once, each by the parent's cell as
-                    // its image carries it, or by the reading session's
-                    // value. A policy `=` is the null-safe `IS`, so a part
-                    // whose value is NULL or missing (a chunked cell, which
-                    // an image does not show, or a session without that
+                    // every equality at once, each by the parent's cell
+                    // (a chunked one as each cell this store holds its
+                    // value as, [`Store::stored_forms`]: one key per
+                    // combination), or by the reading session's value. A
+                    // policy `=` is the null-safe `IS`, so a part whose
+                    // value is NULL or missing (a session without that
                     // value, or a walk without a policy subject) is left
                     // out: that only widens the support, and a written
                     // child with a NULL there still matches the key of the
                     // parts left. So no composite key holds a NULL, as no
                     // written row's does ([`composite_keys`]).
-                    let parts: Vec<(String, Sql)> = composite
-                        .iter()
-                        .filter_map(|also| {
-                            let value = match &also.from {
-                                AlsoFrom::Outer(outer) => image_cell(image, outer),
-                                AlsoFrom::Session(path) => session_value(path, follow.identity),
-                                AlsoFrom::Fixed(value) => Some(value.clone()),
-                            };
-                            match value {
-                                Some(Sql::Null) | None => None,
-                                Some(value) => Some((also.inner.clone(), value)),
+                    let mut options: Vec<(String, Vec<Sql>)> = Vec::new();
+                    let mut from_row = false;
+                    for also in composite {
+                        let values = match &also.from {
+                            AlsoFrom::Outer(outer) => {
+                                let values = self.image_values(image, outer).await?;
+                                // A key needs a part from the row: fixed
+                                // parts alone would follow every space of
+                                // a table.
+                                from_row |= !values.is_empty();
+                                values
                             }
-                        })
-                        .collect();
-                    // A key needs a part from the row: fixed parts alone
-                    // would follow every space of a table.
-                    let from_row = composite.iter().any(|also| {
-                        matches!(&also.from, AlsoFrom::Outer(outer)
-                            if !matches!(image_cell(image, outer), Some(Sql::Null) | None))
-                    });
+                            AlsoFrom::Session(path) => session_value(path, follow.identity)
+                                .into_iter()
+                                .filter(|value| !matches!(value, Sql::Null))
+                                .collect(),
+                            AlsoFrom::Fixed(value) => {
+                                Some(value.clone()).filter(|value| !matches!(value, Sql::Null)).into_iter().collect()
+                            }
+                        };
+                        if !values.is_empty() {
+                            options.push((also.inner.clone(), values));
+                        }
+                    }
                     if !from_row {
                         continue;
                     }
-                    // One part left is the single key of its column, as a
-                    // correlation on that column alone follows it; none
-                    // left, nothing, as a NULL leading equality alone.
-                    let (column, composite) = match &parts[..] {
-                        [] => continue,
-                        [(column, _)] => (column, &[][..]),
-                        [(column, _), ..] => (column, &parts[..]),
-                    };
-                    self.follow_value(
-                        table,
-                        column,
-                        parts[0].1.clone(),
-                        false,
-                        composite,
-                        nested,
-                        *policy_depth,
-                        floor,
-                        follow,
-                    )
-                    .await?;
+                    for parts in combinations(&options) {
+                        // One part left is the single key of its column, as
+                        // a correlation on that column alone follows it;
+                        // none left, nothing, as a NULL leading equality
+                        // alone.
+                        let (column, composite) = match &parts[..] {
+                            [] => continue,
+                            [(column, _)] => (column, &[][..]),
+                            [(column, _), ..] => (column, &parts[..]),
+                        };
+                        self.follow_value(
+                            table,
+                            column,
+                            parts[0].1.clone(),
+                            false,
+                            composite,
+                            nested,
+                            *policy_depth,
+                            floor,
+                            follow,
+                        )
+                        .await?;
+                    }
                     continue;
                 }
                 Support::Array {
@@ -5859,28 +5918,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     nested,
                     policy_depth,
                     ..
-                } => match image_cell(image, outer) {
-                    Some(Sql::Null) | None => continue,
-                    Some(value) if *outer_array => {
-                        let elements = array_elements(&value).unwrap_or_default();
-                        (
-                            table,
-                            inner.as_str(),
-                            elements,
-                            &nested[..],
-                            *policy_depth,
-                            *inner_array,
-                        )
-                    }
-                    Some(value) => (
+                } => {
+                    let values = self.image_values(image, outer).await?;
+                    let values = if *outer_array {
+                        values
+                            .iter()
+                            .flat_map(|value| array_elements(value).unwrap_or_default())
+                            .collect()
+                    } else {
+                        values
+                    };
+                    (
                         table,
                         inner.as_str(),
-                        vec![value],
+                        values,
                         &nested[..],
                         *policy_depth,
                         *inner_array,
-                    ),
-                },
+                    )
+                }
             };
             for value in values {
                 self.follow_value(
@@ -6238,9 +6294,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                     continue;
                 }
-                if let Some(parent) = image_cell(&found, reach.parent) {
-                    frontier.push(parent);
-                }
+                frontier.extend(self.image_values(&found, reach.parent).await?);
                 let row_key = follow.watch.row(reach.edges, found.id);
                 let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
                 if self
@@ -6484,6 +6538,39 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// The values `cell`, a cell of an image of this store's, is held as
+    /// in this store: the SQL value a cell that has one stores, and for a
+    /// chunked cell ([`Cell::Large`]) each cell this store holds its value
+    /// as ([`crate::large::cells_of`]). Queries compare chunked cells by
+    /// identity (SPEC 19.5), so a row keyed, joined or correlated on a
+    /// value over the inline limit matches the others on one of these:
+    /// keys and follows over all of them never miss a row SQL matches,
+    /// and wake or ship extra only for another cell of the same value.
+    /// An image never carries a [`Cell::Delta`] (only the wire does).
+    pub(crate) async fn stored_forms(&self, cell: &Cell) -> Result<Vec<Sql>, Error> {
+        let Cell::Large(descriptor) = cell else {
+            return Ok(vec![Sql::try_from(cell)?]);
+        };
+        let value = jazz_types::large_values::decode_large_value_ref(descriptor)
+            .map_err(|e| Error::new(ErrorCode::Storage, format!("large value: {e}")))?;
+        Ok(crate::large::cells_of(&self.conn, &value)
+            .await?
+            .into_iter()
+            .map(Sql::Integer)
+            .collect())
+    }
+
+    /// `column`'s cell of `image` as its [`Self::stored_forms`], leaving
+    /// out NULL: none when the image has no such column or it is NULL.
+    async fn image_values(&self, image: &Image, column: &str) -> Result<Vec<Sql>, Error> {
+        let Some(cell) = image_cell(image, column) else {
+            return Ok(Vec::new());
+        };
+        let mut values = self.stored_forms(&cell).await?;
+        values.retain(|value| !matches!(value, Sql::Null));
+        Ok(values)
+    }
+
     /// `image`'s chunked cells as deltas over the version of the row
     /// `shipped` says the replica holds, and `shipped` updated for it
     /// (SPEC 19.8).
@@ -6684,12 +6771,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             {
                 cells.push((
                     name.clone(),
-                    self.enum_cell(&image.table, name, Sql::from(cell)).await?,
+                    self.enum_cell(&image.table, name, Sql::try_from(cell)?).await?,
                 ));
                 continue;
             }
             let Some((stored, part)) = crate::values::author_part(name) else {
-                cells.push((name.clone(), Sql::from(cell)));
+                cells.push((name.clone(), Sql::try_from(cell)?));
                 continue;
             };
             let entry = parts.entry(stored).or_default();
@@ -15500,23 +15587,39 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ))];
                 if let Some(image) = inner.current_image(table, *row, key).await? {
                     let sets = &composite_sets[table.as_str()];
-                    let mut cells = Vec::with_capacity(image.cells.len() + 1);
+                    let mut cells: Vec<(String, Vec<Sql>)> =
+                        Vec::with_capacity(image.cells.len() + 1);
                     if !sets.is_empty() {
-                        cells.push(("id".to_owned(), Sql::Blob(row.0.as_bytes().to_vec())));
+                        cells.push((
+                            "id".to_owned(),
+                            vec![Sql::Blob(row.0.as_bytes().to_vec())],
+                        ));
                     }
                     for (column, cell) in &image.cells {
-                        let cell = Sql::from(cell);
-                        // An array cell matches a reverse array relation's
-                        // watch on each element it holds.
-                        for element in array_elements(&cell).unwrap_or_default() {
-                            keys.push(wk((table.clone(), column.clone(), watch_key(&element))));
+                        // A chunked cell keys as each cell this store
+                        // holds its value as, as a watch on it was made
+                        // ([`Store::stored_forms`]).
+                        let forms = inner.stored_forms(cell).await?;
+                        for form in &forms {
+                            // An array cell matches a reverse array
+                            // relation's watch on each element it holds.
+                            for element in array_elements(form).unwrap_or_default() {
+                                keys.push(wk((table.clone(), column.clone(), watch_key(&element))));
+                            }
+                            keys.push(wk((table.clone(), column.clone(), watch_key(form))));
                         }
-                        keys.push(wk((table.clone(), column.clone(), watch_key(&cell))));
                         if !sets.is_empty() {
-                            cells.push((column.clone(), cell));
+                            cells.push((column.clone(), forms));
                         }
                     }
-                    keys.extend(composite_keys(table, sets.iter(), &cells));
+                    // A column with no form here is missing from the
+                    // row's composite keys, as a NULL one is.
+                    cells.retain(|(_, forms)| !forms.is_empty());
+                    if !sets.is_empty() {
+                        for cells in combinations(&cells) {
+                            keys.extend(composite_keys(table, sets.iter(), &cells));
+                        }
+                    }
                     // A mark, copy or resolution row ships to whoever holds its
                     // target row (SPEC 8 §8.4): it matches the target's id watch.
                     if let Some(target) = inner.merge_row_target(&image).await? {

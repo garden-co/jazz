@@ -483,7 +483,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .cells
                 .iter()
                 .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
+                .and_then(|(_, cell)| cell.small())
         };
         let (
             Some(Sql::Blob(table_id)),
@@ -819,7 +819,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     continue;
                 }
                 let role = image.cells.iter().find_map(|(name, cell)| {
-                    (name == merges.stored_name("role")).then(|| Sql::from(cell))
+                    (name == merges.stored_name("role")).then(|| cell.small()).flatten()
                 });
                 match role {
                     Some(Sql::Text(role)) if role == b"resolution" => resolved = true,
@@ -839,8 +839,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let refs = ["base", "held", "sent"].map(|name| {
                 mark.cells.iter().find_map(|(cell_name, cell)| {
                     (cell_name == merges.stored_name(name))
-                        .then(|| match Sql::from(cell) {
-                            Sql::Blob(bytes) => CellRef::decode(&bytes),
+                        .then(|| match cell.small() {
+                            Some(Sql::Blob(bytes)) => CellRef::decode(&bytes),
                             _ => None,
                         })
                         .flatten()
@@ -920,7 +920,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .cells
                 .iter()
                 .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
+                .and_then(|(_, cell)| cell.small())
         };
         let mut targets = BTreeSet::new();
         for image in &mine {
@@ -998,7 +998,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .cells
                     .iter()
                     .find(|(cell, _)| cell == merges.stored_name(name))
-                    .map(|(_, cell)| Sql::from(cell))
+                    .and_then(|(_, cell)| cell.small())
             };
             let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) =
                 (cell("tableId"), cell("rowId"))
@@ -1036,7 +1036,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .cells
                 .iter()
                 .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
+                .and_then(|(_, cell)| cell.small())
         };
         let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) = (cell("tableId"), cell("rowId"))
         else {
@@ -1153,7 +1153,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .cells
                 .iter()
                 .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
+                .and_then(|(_, cell)| cell.small())
         };
         let (
             Some(Sql::Blob(table_id)),
