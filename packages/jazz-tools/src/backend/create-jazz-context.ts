@@ -419,7 +419,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     try {
       if (signal?.aborted) throw new Error("Graceful shutdown cancelled");
       if (this.runtime instanceof NativeRuntimeAdapter) {
-        await this.runtime.waitForPendingWrites("global");
+        await this.runtime.waitForPendingWrites("global", { signal });
       }
       // Success keeps the fence until shutdown; failure restores the live source.
     } catch (error) {
