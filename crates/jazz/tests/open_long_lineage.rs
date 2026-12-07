@@ -61,8 +61,9 @@ fn a_fresh_store_opens_along_a_long_lineage_hashing_each_version_a_few_times() {
 /// What a store file holds of its schema: each table's columns (name,
 /// declared type, not null, default, primary key position), each index's
 /// and trigger's table and SQL, and every row of the `_jazz_*` tables.
-/// Not the tables' own SQL, whose text records how each was built (one
-/// `CREATE TABLE`, or one altered column by column).
+/// Not the tables' own SQL, whose text SQLite rewrites when a table is
+/// altered: comparing it would tell how a table was built, not what it
+/// holds. Used to require that reopening a file changes nothing.
 pub(crate) fn stored_schema(path: &std::path::Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut out = Vec::new();
@@ -122,6 +123,7 @@ pub(crate) fn stored_schema(path: &std::path::Path) -> Vec<String> {
 /// migrations gave it: each table's base columns (a renamed one keeps the
 /// stored name it was created with), its provenance columns, then each
 /// column a migration added, in migration order, with its `DEFAULT NULL`;
+/// every version's stored names, a renamed column keeping its stored name;
 /// the same in its history table; its clock index; and the large-value
 /// triggers for its text columns (one set for the base ones, one per added
 /// column) beside the commit seq triggers. No table was altered after it
@@ -266,6 +268,67 @@ fn a_fresh_store_creates_each_table_once_with_every_column_its_migrations_added(
             "{table}__h"
         );
     }
+    // Every version's stored names, admitted in order: each column keeps
+    // the stored name it was created with, under whatever name it has in
+    // that version.
+    let stored_column = |t: usize, newest: &str| stored[&table_name(t)].1[newest].clone();
+    let mut by_version: Vec<Vec<(String, String)>> = (0..long_lineage::TABLES)
+        .map(|t| {
+            columns[t]
+                .iter()
+                .filter(|(_, added)| !added)
+                .enumerate()
+                .map(|(c, (newest, _))| (format!("c{c}"), stored_column(t, newest)))
+                .collect()
+        })
+        .collect();
+    let mut expected_names = Vec::new();
+    let snapshot = |by_version: &Vec<Vec<(String, String)>>| {
+        let mut rows: Vec<String> = Vec::new();
+        for (t, columns) in by_version.iter().enumerate() {
+            let table = &stored[&table_name(t)].0;
+            rows.push(format!("{} -> {table}", table_name(t)));
+            for (name, stored) in columns {
+                rows.push(format!("{}.{name} -> {stored}", table_name(t)));
+            }
+        }
+        rows.sort();
+        rows
+    };
+    expected_names.push(snapshot(&by_version));
+    for (table, change) in &changes {
+        let t: usize = table.strip_prefix("table_").unwrap().parse().unwrap();
+        match change {
+            Change::Add(column) => {
+                by_version[t].push((column.clone(), stored_column(t, column)));
+            }
+            Change::Rename { from, to } => {
+                by_version[t].iter_mut().find(|(c, _)| c == from).unwrap().0 = to.clone();
+            }
+        }
+        expected_names.push(snapshot(&by_version));
+    }
+    for (n, expected) in expected_names.iter().enumerate() {
+        let mut statement = conn
+            .prepare("SELECT tbl, col, stored_tbl, stored_col FROM _jazz_names WHERE n = ?1")
+            .unwrap();
+        let mut rows: Vec<String> = statement
+            .query_map([n as i64 + 1], |r| {
+                let (table, column, stored_table, stored_column): (String, String, String, String) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok(if column.is_empty() {
+                    format!("{table} -> {stored_table}")
+                } else {
+                    format!("{table}.{column} -> {stored_column}")
+                })
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.sort();
+        assert_eq!(&rows, expected, "names of version {}", n + 1);
+    }
+
     drop(conn);
     assert_each_object_created_once(&path);
 
