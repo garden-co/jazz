@@ -197,6 +197,14 @@ the shard ownership above are outside this repository and stay exploratory
   waits again (`INV-SHARD-21`), so it never numbers below a position its
   old leader handed out.
 
+**Rows placed with another row.** A row of
+`__e2ee_merge_resolutions` (a mark, copy or resolution of an encrypted text
+cell) has no ownership of its own: it is placed by its target row's key
+(E2EE protocol §5.7, "Relays and shards"). `ShardRole::placement` names
+the rows a part's ops are placed and held by, the target row for such a
+row; it moves with its target row when that row's ownership key changes
+(`INV-SHARD-7`), which the gateway carries out.
+
 ## Open Questions
 
 - 🔶 [#1781](https://github.com/garden-co/jazz/issues/1781) — Sharding design.

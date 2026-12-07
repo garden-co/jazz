@@ -79,4 +79,53 @@ class EncryptionTest {
         result = """{"delivered":5,"failed":1}"""
         assertEquals(KeyDeliveryResult(delivered = 5, failed = 1), encryption.keysDeliver())
     }
+
+    @Test
+    fun delivery_names_each_failed_space_and_its_reason() = runTest {
+        val native = object : Native by FakeNative() {
+            override fun encryptionCall(op: String, argsJson: String): String =
+                """{"delivered":2,"failed":1,"failures":[{"space":{"scopeId":"s","id":"p"},"reason":"database: refused"}]}"""
+        }
+        assertEquals(
+            KeyDeliveryResult(
+                delivered = 2,
+                failed = 1,
+                failures = listOf(DeliveryFailure(DeliverySpace(scopeId = "s", id = "p"), "database: refused")),
+            ),
+            Encryption(native) { it() }.keysDeliver(),
+        )
+    }
+
+    @Test
+    fun merge_resolution_metrics_decode_the_runtimes_names() = runTest {
+        var answer =
+            """{"unresolved":2,"oldestUnresolvedMs":1500,"inFlight":1,"resolvedByWriter":3,""" +
+                """"resolvedByWrite":4,"resolvedByFallback":5,"adopted":6,"retried":7,"refused":8}"""
+        val native = object : Native by FakeNative() {
+            override fun encryptionCall(op: String, argsJson: String): String {
+                assertEquals("mergeResolutionMetrics", op)
+                assertEquals("{}", argsJson)
+                return answer
+            }
+        }
+        val encryption = Encryption(native) { it() }
+        assertEquals(
+            MergeResolutionMetrics(
+                unresolved = 2,
+                oldestUnresolvedMs = 1500,
+                inFlight = 1,
+                resolvedByWriter = 3,
+                resolvedByWrite = 4,
+                resolvedByFallback = 5,
+                adopted = 6,
+                retried = 7,
+                refused = 8,
+            ),
+            encryption.mergeResolutionMetrics(),
+        )
+        answer =
+            """{"unresolved":0,"oldestUnresolvedMs":null,"inFlight":0,"resolvedByWriter":0,""" +
+                """"resolvedByWrite":0,"resolvedByFallback":0,"adopted":0,"retried":0,"refused":0}"""
+        assertEquals(null, encryption.mergeResolutionMetrics().oldestUnresolvedMs)
+    }
 }

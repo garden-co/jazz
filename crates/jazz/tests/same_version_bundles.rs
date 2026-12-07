@@ -40,8 +40,7 @@ use jazz::tools::{
 
 use common::{compile_schema, read_and_allow_all_writes};
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 /// `users(name)`, with an index on `name` when `indexed`, and with a
 /// `role` column defaulting to `role` when one is given.

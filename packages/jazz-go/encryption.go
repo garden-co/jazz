@@ -315,11 +315,55 @@ func (e *Encryption) State(ctx context.Context) (EncryptionState, error) {
 }
 
 // Reports are the reports waiting (type "unreadable", "missing-key",
-// "challenged", "ready-failed", ...), each as JSON.
+// "challenged", "ready-failed", "merge-fallback", "merge-mismatch",
+// "merge-resolution-refused", ...), each as JSON.
 func (e *Encryption) Reports(ctx context.Context) ([]json.RawMessage, error) {
 	var reports []json.RawMessage
 	err := e.Call(ctx, "reports", nil, &reports)
 	return reports, err
+}
+
+// MergeResolutionMetrics is how saving merged values of encrypted text
+// columns is going on a device. Every device that reads an encrypted text
+// cell edited on two devices at once computes the merge; one device that may
+// update the row saves it.
+type MergeResolutionMetrics struct {
+	// Unresolved counts merges this device computed that no device has
+	// saved yet, as far as it knows.
+	Unresolved uint64 `json:"unresolved"`
+	// OldestUnresolvedMs is how long ago this device first saw the oldest of
+	// them, in milliseconds; nil when there is none.
+	OldestUnresolvedMs *uint64 `json:"oldestUnresolvedMs"`
+	// InFlight counts merged values this device sent whose outcome it
+	// doesn't know yet.
+	InFlight uint64 `json:"inFlight"`
+	// ResolvedByWriter counts merges of this device's own edits that it
+	// saved right after writing.
+	ResolvedByWriter uint64 `json:"resolvedByWriter"`
+	// ResolvedByWrite counts merges this device saved because it wrote the
+	// row again.
+	ResolvedByWrite uint64 `json:"resolvedByWrite"`
+	// ResolvedByFallback counts merges this device saved for another
+	// device, after a live query had them unsaved for a while.
+	ResolvedByFallback uint64 `json:"resolvedByFallback"`
+	// Adopted counts merges another device saved first, which this device
+	// took instead.
+	Adopted uint64 `json:"adopted"`
+	// Retried counts merges retried after the server found their inputs
+	// stale.
+	Retried uint64 `json:"retried"`
+	// Refused counts merges the server refused for another reason; they are
+	// not tried again.
+	Refused uint64 `json:"refused"`
+}
+
+// MergeResolutionMetrics is how saving merged values of encrypted text
+// columns is going on this device since it opened. Memory only: it never
+// waits for the runtime.
+func (e *Encryption) MergeResolutionMetrics(ctx context.Context) (MergeResolutionMetrics, error) {
+	var metrics MergeResolutionMetrics
+	err := e.Call(ctx, "mergeResolutionMetrics", map[string]any{}, &metrics)
+	return metrics, err
 }
 
 // DeviceID is this installation's device ID.
@@ -410,15 +454,31 @@ func (e *Encryption) RemoveDevice(ctx context.Context, deviceID string) error {
 	return e.Call(ctx, "remove", map[string]any{"deviceId": deviceID}, nil)
 }
 
+// DeliverySpace is a space a delivery pass failed over: its scope (table
+// identity) and row.
+type DeliverySpace struct {
+	ScopeID string `json:"scopeId"`
+	ID      string `json:"id"`
+}
+
+// DeliveryFailure is a space whose delivery pass failed, and why, as
+// "<code>: <message>".
+type DeliveryFailure struct {
+	Space  DeliverySpace `json:"space"`
+	Reason string        `json:"reason"`
+}
+
 // KeyDeliveryResult counts the deliveries written and the spaces whose
-// delivery failed in one pass.
+// delivery failed in one pass, each failed space in Failures with its reason.
 type KeyDeliveryResult struct {
-	Delivered uint64 `json:"delivered"`
-	Failed    uint64 `json:"failed"`
+	Delivered uint64            `json:"delivered"`
+	Failed    uint64            `json:"failed"`
+	Failures  []DeliveryFailure `json:"failures"`
 }
 
 // KeysDeliver runs a delivery pass for new members, newly approved devices
-// and rotated spaces. Check result.Failed for failures within the pass.
+// and rotated spaces. Check result.Failed for failures within the pass, and
+// result.Failures for each failed space and its reason.
 func (e *Encryption) KeysDeliver(ctx context.Context) (KeyDeliveryResult, error) {
 	var result KeyDeliveryResult
 	err := e.Call(ctx, "keysDeliver", map[string]any{}, &result)

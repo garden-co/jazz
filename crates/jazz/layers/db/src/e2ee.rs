@@ -126,6 +126,53 @@ pub trait E2eeHooks {
     /// Report that a rewritten query may miss rows of epochs it could not search.
     fn report_incomplete_query(&self, _table: &str, _space: &SpaceAddress) {}
 
+    /// The merge annotations this replica's upstream sent (SPEC 8 §8.4.1),
+    /// for the runtime to keep in private local state: a replica that
+    /// restarts offline then still knows which cells are pending
+    /// (protocol §5.7). [`crate::db::Db::restore_merge_annotations`] gives
+    /// them back. The default keeps nothing.
+    fn merge_annotations_received(&self, _merges: &[crate::db::MergeAnnotation]) {}
+
+    /// Whether the hooks hold the effective value of the mark at (`key`,
+    /// `at`) of `table`'s row `row`, column `column`, derived earlier: the
+    /// store then gathers nothing below it (protocol §5.7: a mark nobody
+    /// resolves costs each reader one merge). The default holds none.
+    fn merge_derived(
+        &self,
+        _table: &str,
+        _row: RowUuid,
+        _column: &str,
+        _key: &[u8],
+        _at: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the stored `merged` resolution of the mark at (`key`, `at`)
+    /// of `table`'s row `row`, column `column`, did not open under the
+    /// hooks' keys (protocol §5.7): the store then gathers the mark's
+    /// inputs as for a pending mark, and fetches what it lacks, so the
+    /// hooks derive it instead. The default: every resolution opens.
+    fn merge_resolution_unopened(
+        &self,
+        _table: &str,
+        _row: RowUuid,
+        _column: &str,
+        _key: &[u8],
+        _at: u64,
+    ) -> bool {
+        false
+    }
+
+    /// The marks whose stored resolution a read just found does not open
+    /// ([`Self::merge_resolution_unopened`]), each once, as (table, row,
+    /// column, branch key, at): the store fetches their inputs, which a
+    /// resolved mark's gather does not ask for, and re-runs the reads
+    /// waiting on them when they arrive. The default: none.
+    fn take_unopened_merges(&self) -> Vec<(String, RowUuid, String, Vec<u8>, u64)> {
+        Vec::new()
+    }
+
     /// Begin sealing a streamed large value into `target`. Called before
     /// any source byte is read.
     fn seal_stream(&self, target: &StreamTarget<'_>) -> Result<Box<dyn StreamSealer>, SealError>;
@@ -237,6 +284,10 @@ pub struct ReadSite<'a> {
     /// reads before writing (protocol §4.4): any row the hook would leave
     /// out fails the read.
     pub strict: bool,
+    /// A live query's read (a subscription's run or update), as opposed to
+    /// a one-shot read: only a live query's reader resolves pending merges
+    /// it holds (protocol §5.7, "Resolving").
+    pub live: bool,
     /// The table the rows are of.
     pub table: &'a str,
     /// The query read, as executed (after [`E2eeHooks::plan_query`]).
@@ -248,9 +299,124 @@ pub struct ReadSite<'a> {
     /// Columns a schema migration added to rows stored before them, with
     /// the value such a row reads ([`ReadSite::is_lens_default`]).
     pub lens_defaults: &'a BTreeMap<String, Value>,
+    /// What the store holds toward the effective value of each encrypted
+    /// text cell of the rows whose origin has a mark (protocol §5.7, core
+    /// hooks H12). A cell not in it reads as stored. Empty without the
+    /// `e2ee-text-merge` gate.
+    pub merges: &'a MergeCells,
+}
+
+/// The encrypted text cells of one read whose origin has a mark, by row,
+/// the row's version (its stored `_clock`) and column.
+pub type MergeCells = BTreeMap<(RowUuid, i64, String), MergeCell>;
+
+/// One encrypted text cell's effective value as far as the store can tell
+/// (protocol §5.7): how to derive it, or that its inputs are not all held
+/// yet.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MergeCell {
+    /// An input, a mark row or the cell's origin is not held yet: the
+    /// store is fetching it. The row is `merge-pending` (left out of a
+    /// lenient read; a strict read fails).
+    Pending,
+    /// The cell's effective value is its origin mark's.
+    Derive(MergeDerivation),
+}
+
+/// The marks a cell's effective value depends on, each once, every mark
+/// after the marks its inputs name: the last is the cell's origin. A
+/// derivation evaluates them in order, so none recurses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeDerivation {
+    pub marks: Vec<MergeMark>,
+}
+
+/// The effective value of a cell whose origin is a mark (protocol §5.7,
+/// "Effective value"), with what deriving it takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeMark {
+    /// The mark's branch key and seq.
+    pub key: Vec<u8>,
+    pub at: u64,
+    /// The mark's resolution, once one is stored.
+    pub resolution: Option<MergeResolution>,
+    /// A resolution stored after the cut of the read (a serializable
+    /// transaction's snapshot), which the read does not see: the hooks use
+    /// it only when they cannot derive the mark from what the device holds
+    /// (an input not held, which is then not fetched, or one they lack the
+    /// key or format for). A mark at or before the cut has
+    /// one effective value whenever its resolution arrives (E2EE §5.7
+    /// "Branches"), so a reader that could show no value at the cut shows
+    /// it, and one that derives keeps its snapshot's value (SPEC 3
+    /// `INV-TX-14`). Always `None` with `resolution` set.
+    pub after_cut: Option<MergeResolution>,
+    /// The mark's inputs. `None` for a resolved mark whose inputs this
+    /// store does not hold (a resolution needs none), and for a mark the
+    /// hooks said they hold the value of ([`E2eeHooks::merge_derived`]).
+    pub inputs: Option<MergeInputs>,
+    /// The mark row's own identity, as a resolution of it names it
+    /// (protocol §1.3, R20): `None` when the store holds a resolution
+    /// without its mark row.
+    pub row: Option<MergeMarkRow>,
+}
+
+/// What a resolution of a mark repeats from its mark row (protocol §1.3):
+/// the target's catalogue identities and the inputs digest it merged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeMarkRow {
+    pub table_id: uuid::Uuid,
+    pub column_id: uuid::Uuid,
+    pub inputs: Vec<u8>,
+}
+
+/// A mark's merge inputs, each as stored (protocol §5.7, "Merge inputs").
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeInputs {
+    pub base: MergeInput,
+    pub held: MergeInput,
+    pub sent: MergeInput,
+    /// What the commit sent for the cell before its last write, oldest
+    /// first, as stored.
+    pub chain: Vec<Vec<u8>>,
+}
+
+/// One merge input.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MergeInput {
+    /// A stored cell, effective as stored (a `Sent` ref, or an `Effective`
+    /// one whose origin has no mark): the bytes, `None` for no value.
+    Stored(Option<Vec<u8>>),
+    /// An `Effective` ref whose origin is the mark at this index of the
+    /// derivation's marks, an earlier one.
+    Mark(usize),
+}
+
+/// A stored resolution (protocol §5.7, "Resolution").
+#[derive(Clone, PartialEq)]
+pub enum MergeResolution {
+    /// The merged value, sealed as a cell record.
+    Merged(Vec<u8>),
+    /// The mark's `sent` did not decrypt: the stored bytes stand.
+    Unreadable,
+}
+
+impl std::fmt::Debug for MergeResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MergeResolution::Merged(bytes) => write!(f, "Merged(<{} bytes>)", bytes.len()),
+            MergeResolution::Unreadable => f.write_str("Unreadable"),
+        }
+    }
 }
 
 impl ReadSite<'_> {
+    /// What the store gathered toward the effective value of `row`'s
+    /// encrypted text cell `column`, when its origin is a mark.
+    pub fn merge_cell(&self, row: &CurrentRow, column: &str) -> Option<&MergeCell> {
+        self.merges
+            .get(&(row.row_uuid(), row.seq().t(), column.to_owned()))
+    }
+
     /// Whether `row`'s `column` holds the value a migration gave the rows
     /// stored before the column existed, rather than one a writer stored.
     /// The store cannot tell such a row from one a writer gave that same
@@ -309,6 +475,10 @@ pub enum UnreadableCode {
     SpacePending,
     EmptyCell,
     StaleSpace,
+    /// A cell of an encrypted text column whose merge inputs this device
+    /// does not hold yet and is fetching (protocol §5.7): withdrawn once
+    /// the effective value is derived.
+    MergePending,
 }
 
 impl UnreadableCode {
@@ -322,6 +492,7 @@ impl UnreadableCode {
             UnreadableCode::SpacePending => "space-pending",
             UnreadableCode::EmptyCell => "empty-cell",
             UnreadableCode::StaleSpace => "stale-space",
+            UnreadableCode::MergePending => "merge-pending",
         }
     }
 

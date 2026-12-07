@@ -82,6 +82,18 @@ error or routes to a history-complete authority; it never fabricates a partial
 answer (`INV-TIME-4`). Historical reads are immutable one-shots rather than live
 subscriptions.
 
+One exception: rows whose history was removed on purpose. A history
+truncation (ch. 4 §4.10) deletes a row's superseded versions, so a read at a
+cut below the row's floor answers from what the row still holds, and omits
+the row where nothing it holds is at or before the cut. The answer is
+partial for that row by design: the versions it would need are gone
+everywhere the authority can reach, and refusing every past read of the
+table would make a truncated table unreadable at any past cut. The same
+holds for the rules that read a row's past: a serializable snapshot open
+across a truncation sees the row's older version vanish, and its commit is
+refused as a conflict (`INV-TX-14`, `INV-TX-16`); history reads and
+`$acceptedAt` answers about the removed versions change after the fact.
+
 ### 11.2 Branch columns
 
 Each table names a subset of its ordinary columns in `branchBy`:

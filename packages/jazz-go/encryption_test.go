@@ -394,3 +394,37 @@ func TestDeviceListKeepsRemovalRequests(t *testing.T) {
 		t.Fatalf("unexpected removal requests: %+v", devices)
 	}
 }
+
+func TestKeyDeliveryNamesEachFailedSpaceAndItsReason(t *testing.T) {
+	var result KeyDeliveryResult
+	if err := json.Unmarshal([]byte(`{"delivered":2,"failed":1,"failures":[{"space":{"scopeId":"s","id":"p"},"reason":"database: refused"}]}`), &result); err != nil {
+		t.Fatal(err)
+	}
+	want := KeyDeliveryResult{Delivered: 2, Failed: 1, Failures: []DeliveryFailure{{Space: DeliverySpace{ScopeID: "s", ID: "p"}, Reason: "database: refused"}}}
+	if fmt.Sprint(result) != fmt.Sprint(want) {
+		t.Fatalf("decoded %+v, want %+v", result, want)
+	}
+}
+
+func TestMergeResolutionMetricsDecodeTheRuntimesNames(t *testing.T) {
+	var metrics MergeResolutionMetrics
+	if err := json.Unmarshal([]byte(`{"unresolved":2,"oldestUnresolvedMs":1500,"inFlight":1,"resolvedByWriter":3,"resolvedByWrite":4,"resolvedByFallback":5,"adopted":6,"retried":7,"refused":8}`), &metrics); err != nil {
+		t.Fatal(err)
+	}
+	oldest := uint64(1500)
+	want := MergeResolutionMetrics{Unresolved: 2, OldestUnresolvedMs: &oldest, InFlight: 1, ResolvedByWriter: 3, ResolvedByWrite: 4, ResolvedByFallback: 5, Adopted: 6, Retried: 7, Refused: 8}
+	if metrics.OldestUnresolvedMs == nil || *metrics.OldestUnresolvedMs != oldest {
+		t.Fatalf("decoded oldest %v, want %d", metrics.OldestUnresolvedMs, oldest)
+	}
+	metrics.OldestUnresolvedMs, want.OldestUnresolvedMs = nil, nil
+	if metrics != want {
+		t.Fatalf("decoded %+v, want %+v", metrics, want)
+	}
+	var none MergeResolutionMetrics
+	if err := json.Unmarshal([]byte(`{"unresolved":0,"oldestUnresolvedMs":null,"inFlight":0,"resolvedByWriter":0,"resolvedByWrite":0,"resolvedByFallback":0,"adopted":0,"retried":0,"refused":0}`), &none); err != nil {
+		t.Fatal(err)
+	}
+	if none.OldestUnresolvedMs != nil {
+		t.Fatalf("no unresolved merge decoded an age: %d", *none.OldestUnresolvedMs)
+	}
+}

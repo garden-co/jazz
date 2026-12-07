@@ -249,9 +249,14 @@ pub fn space_root(
 #[derive(Debug)]
 pub struct RotationRecords {
     pub successor: SpaceSuccessor,
-    /// One delivery of the new version to each recipient given: at most
-    /// [`DELIVERY_BATCH`].
+    /// One delivery of the new version to each recipient given, at most
+    /// [`DELIVERY_BATCH`], except those in `skipped`.
     pub deliveries: Vec<SpaceDelivery>,
+    /// Recipients whose key the seal refused (see
+    /// [`ProtocolError::is_recipient_key_failure`]): left out, so that one
+    /// member's bad key never stops a rotation. They get the version later
+    /// from any holder, once they publish a key that can be sealed to.
+    pub skipped: Vec<String>,
     pub key: Key32,
 }
 
@@ -394,15 +399,23 @@ fn successor(
         key: &key,
     };
     let mut deliveries = Vec::with_capacity(recipients.len());
+    let mut skipped = Vec::new();
     for recipient in recipients {
         if recipient.account_id() == writer.account_id {
             continue;
         }
-        deliveries.push(seal_delivery(writer, &new_version, recipient, rng)?);
+        match seal_delivery(writer, &new_version, recipient, rng) {
+            Ok(delivery) => deliveries.push(delivery),
+            Err(error) if error.is_recipient_key_failure() => {
+                skipped.push(recipient.account_id().to_owned());
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(RotationRecords {
         successor,
         deliveries,
+        skipped,
         key: key.into(),
     })
 }

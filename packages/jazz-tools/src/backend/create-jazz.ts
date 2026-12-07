@@ -66,6 +66,8 @@ import type { SessionCore } from "../session/state.js";
 import {
   backendDbAttributedTo,
   backendDbForSession,
+  backendNeedsServer,
+  onBackendServerDemand,
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
@@ -505,6 +507,17 @@ function streamCredentials(request: Request): string {
   return hash.digest("base64url");
 }
 
+/** What {@link Jazz.truncateHistory} did. */
+export interface HistoryTruncation {
+  /** The operation's id, recorded on the core with each truncated row. */
+  operation: string;
+  /** The position below which the rows' history is now missing. */
+  floor: number;
+  /** The rows truncated: those of `ids` the table holds. */
+  rows: string[];
+  /** Superseded versions deleted, over every row and branch. */
+  versionsDeleted: number;
+}
 /** A WebSocket as the `ws` package (and Vercel's `upgradeWebSocket`) hands it over. */
 export interface WsLikeSocket {
   send(data: Uint8Array): void;
@@ -656,6 +669,31 @@ export interface Jazz {
    * method. `to` must not have its own account yet. Returns the account id.
    */
   linkIdentity(link: { from: string; to: string }): Promise<{ account: string }>;
+  /**
+   * Truncate the history of rows `ids` of `table`: each row keeps its current
+   * version (live or deleted) on every branch, and every version it
+   * superseded is deleted on the core, with the large values only those
+   * versions referenced. For retention limits and redaction: update the
+   * row to blank what must go (a soft delete alone keeps the values), then
+   * truncate its history.
+   *
+   * Afterwards, reads at a point in the past before the truncation leave
+   * the row out, and a client's text edit or large-value edit made over a
+   * removed version is refused with reason `base_truncated`. Clients keep
+   * the history they already synced, and until the store scrubs freed
+   * pages the removed versions may remain on the core's disk.
+   *
+   * Ids the table doesn't hold are skipped; at most 1000 per call. Throws
+   * for an unknown table, a system table, or one that isn't supported yet:
+   * a table with `branchBy` (its drafts read frozen bases from history) or
+   * with encrypted text-merge columns. A row that stays busy (written
+   * moments ago, or held by a cross-shard commit) throws with `status` 503
+   * after a few tries: retry later.
+   */
+  truncateHistory(
+    table: { readonly _table: string } | string,
+    ids: readonly string[],
+  ): Promise<HistoryTruncation>;
   /** Close every session, the backend database and the core. */
   close(): Promise<void>;
 }
@@ -1124,6 +1162,8 @@ interface OpenedJazz extends Omit<Jazz, "ready" | "db" | "attach"> {
   markAttached(): void;
   /** Apply a later `createJazz` call's app, permissions and options to this open store. */
   reload(options: CreateJazzOptions): Promise<void>;
+  /** What keeps this Jazz from closing as idle now, or undefined when nothing does. */
+  busy(): string | undefined;
 }
 
 /**
@@ -1165,6 +1205,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     published?: string,
   ): Promise<{ session: SessionCore<JazzClient>; client: JazzClient }> {
     pin = published ?? (await publish(next));
+    // The link the new session opens connects at once.
+    core.linkDemand?.(undefined);
     const session = await openJazzSession({
       appId,
       env: environment,
@@ -1179,7 +1221,12 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       await session.close();
       throw opened.error ?? new Error(`Jazz backend session did not open (${opened.status})`);
     }
-    return { session, client: opened.client };
+    const client = opened.client;
+    core.linkDemand?.({
+      needsServer: () => backendNeedsServer(client),
+      onServerDemand: (listener) => onBackendServerDemand(client, listener),
+    });
+    return { session, client };
   }
 
   let session: SessionCore<JazzClient>;
@@ -3490,6 +3537,14 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return backend.db;
     },
     linkIdentity,
+    busy() {
+      if (liveSessions.size > 0 || clientSockets.size > 0 || streams.size > 0 || thinClients > 0)
+        return "client sessions are open";
+      if (retiring.size > 0) return "a session a reload replaced is still closing";
+      if (backendNeedsServer(backend))
+        return "app work on jazz.db needs the core (a subscription, an open transaction, a remote read, or writes on their way)";
+      return undefined;
+    },
     async forReqUser(request) {
       const who = await requestSession(request, "forReqUser", true);
       if (!who) throw signedOut("forReqUser");
@@ -3518,6 +3573,45 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (typeof userId !== "string" || userId === "")
         throw new Error("createAccountFor: pass the user's id, as your authenticate names it");
       return accountOf(userId);
+    },
+    async truncateHistory(table, ids) {
+      const name = typeof table === "string" ? table : table?._table;
+      if (typeof name !== "string" || name === "")
+        throw new Error("truncateHistory: pass a table of your app, as in `app.todos`");
+      if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
+        throw new Error("truncateHistory: pass the ids of the rows, as strings");
+      if (ids.length > 1000) throw new Error("truncateHistory: pass at most 1000 ids per call");
+      const request = () =>
+        core.handle(
+          "POST",
+          `/apps/${encodeURIComponent(accountAppId(appId))}/admin/history/truncate`,
+          [
+            ["x-jazz-admin-secret", core.adminSecret],
+            ["content-type", "application/json"],
+          ],
+          new TextEncoder().encode(JSON.stringify({ table: name, ids })),
+          "admin",
+        );
+      // A row written moments ago is busy until the core has sent the
+      // change to its sessions (a tick away): try a few times.
+      let response = await request();
+      for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+        response = await request();
+      }
+      const text = new TextDecoder().decode(response.body);
+      if (response.status !== 200) {
+        let message = text;
+        try {
+          message = (JSON.parse(text) as { error?: string }).error ?? text;
+        } catch {
+          // Not JSON: the body as it is.
+        }
+        throw Object.assign(new Error(`truncateHistory failed (${response.status}): ${message}`), {
+          status: response.status,
+        });
+      }
+      return JSON.parse(text) as HistoryTruncation;
     },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
@@ -4115,6 +4209,24 @@ const storeUnavailableUpgrade = (retryAfter: number) =>
 
 const BAD_UPGRADE = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 
+/** Each facade's {@link jazzBusy}. */
+const busyOf = new WeakMap<Jazz, () => string | undefined>();
+
+/**
+ * What keeps `jazz` from closing as idle now (a client session, an app
+ * subscription or open transaction on `jazz.db`, writes not yet at the core,
+ * the store opening), or undefined when nothing does. For hosts that close
+ * an idle Jazz and open a new one on the next request (`jazzBackend`).
+ * Requests in flight are the host's to count.
+ *
+ * @internal
+ */
+export function jazzBusy(jazz: Jazz): string | undefined {
+  const busy = busyOf.get(jazz);
+  if (!busy) throw new Error("jazzBusy: not a Jazz that createJazz returned");
+  return busy();
+}
+
 /** The `Jazz` every `createJazz` for one store returns. */
 function facade(entry: Entry): Jazz {
   const use = () => settled(entry);
@@ -4179,6 +4291,12 @@ function facade(entry: Entry): Jazz {
         }
       };
       const upgradeJazz = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+        // Node stops handling a socket's errors once it hands it over as an
+        // upgrade. Until `ws` takes it (and after a refusal Jazz writes
+        // itself, such as the 503 while the store opens or after a close),
+        // a client that resets it would raise an uncaught ECONNRESET and
+        // crash the host's process.
+        socket.on("error", () => socket.destroy());
         const now = settledNow(entry);
         if (now) return take(now, req, socket, head);
         use().then(
@@ -4258,6 +4376,7 @@ function facade(entry: Entry): Jazz {
     accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
     revokeUser: async (userId) => (await use()).revokeUser(userId),
+    truncateHistory: async (table, ids) => (await use()).truncateHistory(table, ids),
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();
@@ -4267,6 +4386,15 @@ function facade(entry: Entry): Jazz {
       return (entry.closing ??= closeEntry(entry, early));
     },
   } as Omit<Jazz, "appId"> as Jazz;
+  busyOf.set(jazz, () => {
+    if (entry.closing) return "it is closing";
+    // A failed open clears `opening`; a later try sets it again.
+    if (entry.opening && !entry.opened) return "its store is opening";
+    if (entry.reloading) return "it is applying a later createJazz call";
+    if (early.pending()) return "writes made before the store opened are waiting for it";
+    if (heldSockets > 0) return "sockets are waiting for the store to open";
+    return entry.opened?.busy();
+  });
   // Not enumerable, so printing or comparing a Jazz before it opens reads it not.
   Object.defineProperty(jazz, "appId", {
     get() {

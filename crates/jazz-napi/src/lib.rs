@@ -550,6 +550,19 @@ pub fn test_wire_frame_corpus_features() -> String {
     jazz::wire::current_wire_features().to_string()
 }
 
+/// The wire features a carrier negotiated with the server, which this
+/// binding must have been compiled with.
+fn negotiated_features(features: u32) -> js::Result<jazz::wire::WireFeatures> {
+    let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
+    if unsupported != 0 {
+        return Err(napi::Error::from_reason(format!(
+            "server negotiated wire features {features:#x}, but this native binding was not compiled with {unsupported:#x}"
+        ))
+        .into());
+    }
+    Ok(u64::from(features))
+}
+
 /// Test-only: whether this build takes encrypted text columns (the
 /// `e2ee-text-merge` gate), so the TypeScript tests know which of `main`'s
 /// refusal or the accepted column to expect.
@@ -2239,14 +2252,19 @@ impl NapiDb {
             let inner = owner.inner.borrow();
             let inner = inner.as_ref().expect("just opened");
             let host = Rc::downgrade(&inner.host);
-            *inner.host.encryption.borrow_mut() = Some(runtime.builder.attach(
+            let encryption = runtime.builder.attach(
                 Rc::clone(&inner.binding.db),
                 Box::new(move || {
                     if let Some(host) = host.upgrade() {
                         host.request_tick();
                     }
                 }),
-            ));
+            );
+            // Reads that wait for the server acquire the keys they lack.
+            inner
+                .binding
+                .set_waiting_reader(Some(encryption.waiting_reader()));
+            *inner.host.encryption.borrow_mut() = Some(encryption);
         }
         Ok(owner)
     }
@@ -3367,10 +3385,20 @@ impl NapiDb {
     }
 
     /// Connect to the server over byte frames the host carries: each frame
-    /// is one postcard `SyncMessage`.
+    /// is one postcard `SyncMessage`. `features` are the optional wire
+    /// features the carrier negotiated in the peers' `Hello`s, when it has
+    /// no session context for [`Self::connect_upstream_with_session`] (a
+    /// server `Hello` that names no authority): they must be compiled in.
+    /// Without them the link takes none, so an app with an encrypted text
+    /// column refuses it (SPEC 8 §8.1.1).
     #[napi(js_name = "connectUpstream")]
-    pub fn connect_upstream(&self) -> js::Result<Transport> {
-        Ok(self.transport(self.binding()?.connect_upstream()))
+    pub fn connect_upstream(&self, features: Option<u32>) -> js::Result<Transport> {
+        let features = features.map(negotiated_features).transpose()?;
+        let link = self.binding()?.connect_upstream();
+        if let Some(features) = features {
+            link.set_features(features);
+        }
+        Ok(self.transport(link))
     }
 
     /// Connect after the carrier accepted the server Hello. Negotiated
@@ -3395,17 +3423,11 @@ impl NapiDb {
         if local_node.len() != 16 {
             return Err(napi::Error::from_reason("local peer identity must be 16 bytes").into());
         }
-        let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
-        if unsupported != 0 {
-            return Err(napi::Error::from_reason(format!(
-                "server negotiated wire features {features:#x}, but this native binding was not compiled with {unsupported:#x}"
-            ))
-            .into());
-        }
+        let features = negotiated_features(features)?;
         // The link sends what the server negotiated it can take (a
         // serializable commit that read through a branch view, say).
         let link = self.binding()?.connect_upstream();
-        link.set_features(u64::from(features));
+        link.set_features(features);
         Ok(self.transport(link))
     }
 

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { isProhibitedSymbol } from "../check-no-lattice-sha3-symbols.mjs";
+import { isProhibitedSymbol, snapshotArtifactPaths } from "../check-no-lattice-sha3-symbols.mjs";
 import { planFor } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -106,7 +106,7 @@ test("the package build checks the published WASM module after building it", () 
   const job = workflow.slice(workflow.indexOf("\n  build-wasm:\n"));
   const end = job.indexOf("\n  build-", 1);
   const steps = end === -1 ? job : job.slice(0, end);
-  const build = steps.indexOf("run: pnpm --filter jazz-wasm build\n");
+  const build = steps.indexOf("run: pnpm --filter jazz-wasm build:full\n");
   const check = steps.indexOf(
     "run: node dev/gates/check-no-lattice-sha3-symbols.mjs crates/jazz-wasm/pkg/jazz_wasm_bg.wasm\n",
   );
@@ -182,5 +182,43 @@ test("CI checks the native libraries the bindings partition builds", () => {
   assert.match(
     gate,
     /check-no-lattice-sha3-symbols\.mjs" \\\n\s+"\$root\/target\/debug\/libjazz_ffi\.so" \\\n\s+"\$output_dir\/jazz-native-relay"\n/,
+  );
+});
+
+test("the package build checks the published plain WASM module in its own job", () => {
+  const workflow = fs.readFileSync(
+    path.join(root, ".github/workflows/build-jazz-packages.yml"),
+    "utf8",
+  );
+  const job = workflow.slice(workflow.indexOf("\n  build-wasm-plain:\n"));
+  const end = job.indexOf("\n  build-", 1);
+  const steps = end === -1 ? job : job.slice(0, end);
+  const build = steps.indexOf("run: pnpm --filter jazz-wasm build:plain\n");
+  const check = steps.indexOf(
+    "run: node dev/gates/check-no-lattice-sha3-symbols.mjs crates/jazz-wasm/plain/pkg/jazz_wasm_plain_bg.wasm\n",
+  );
+  const upload = steps.indexOf("name: jazz-wasm-plain-pkg");
+  assert.ok(build >= 0, "the build-wasm-plain job builds the plain package");
+  assert.ok(check > build, "the build-wasm-plain job checks the module after building it");
+  assert.ok(upload > check, "before uploading it");
+});
+
+test("the correctness-artifact check covers the plain WASM module too", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "symbols-snapshot-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const napiGeneration = path.join(dir, "napi");
+  fs.mkdirSync(napiGeneration);
+  fs.writeFileSync(path.join(napiGeneration, "jazz-napi.linux-x64-gnu.node"), "");
+  assert.deepEqual(
+    snapshotArtifactPaths({
+      wasmPackage: path.join(dir, "wasm"),
+      wasmPlainPackage: path.join(dir, "wasm-plain"),
+      napiGeneration,
+    }),
+    [
+      path.join(dir, "wasm", "jazz_wasm_bg.wasm"),
+      path.join(dir, "wasm-plain", "jazz_wasm_plain_bg.wasm"),
+      path.join(napiGeneration, "jazz-napi.linux-x64-gnu.node"),
+    ],
   );
 });
