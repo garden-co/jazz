@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS _jazz_host_device_account_settings (
 ";
 
 /// The row of `_jazz_host_device_account_settings` that holds the stage, as
-/// [`ClassicalKeys::as_str`]; no row is the default.
+/// [`ClassicalKeys::as_str`]. An app's core writes it at open ([`decide`]);
+/// a store with no row (no app's core opened it yet) reads as `Accept`.
 const CLASSICAL_KEYS_SETTING: &str = "classical-keys";
 
 /// The refusal of an Ed25519-only sign-in, publish or link the stage does
@@ -55,7 +56,8 @@ pub const POST_QUANTUM_REQUIRED: &str = "post_quantum_required";
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ClassicalKeys {
-    /// Ed25519 or the composite key (the default).
+    /// Ed25519 or the composite key. What a store reads as before its core
+    /// writes a stage, and what an app that already has device accounts gets.
     #[default]
     Accept,
     /// Ed25519 only for identities that never published a composite key.
@@ -173,26 +175,82 @@ async fn stored_key(
     }))
 }
 
-/// The stage the app's backend last set ([`set_classical_keys`]).
+/// The stage the app's backend last set ([`set_classical_keys`]), or the
+/// one its core decided (`decide`).
 pub async fn classical_keys(
     storage: &Storage<impl SqlConnection + Send>,
 ) -> Result<ClassicalKeys, RegistryError> {
-    let value = async {
-        let mut statement = storage.prepare(
-            "SELECT value FROM _jazz_host_device_account_settings WHERE name = ?1",
-            true,
-        )?;
-        statement
-            .query_row([CLASSICAL_KEYS_SETTING], |row| row.get::<_, String>(0))
-            .await
-            .optional()
-    }
-    .await
-    .map_err(unavailable)?;
+    let value = stored_classical_keys(storage).await.map_err(unavailable)?;
     // A value this build doesn't know fails closed, not back to "accept".
     value.map_or(Ok(ClassicalKeys::Accept), |value| {
         value.parse().map_err(unavailable)
     })
+}
+
+async fn stored_classical_keys(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<Option<String>, jazz::storage::SqlError> {
+    let mut statement = storage.prepare(
+        "SELECT value FROM _jazz_host_device_account_settings WHERE name = ?1",
+        true,
+    )?;
+    statement
+        .query_row([CLASSICAL_KEYS_SETTING], |row| row.get::<_, String>(0))
+        .await
+        .optional()
+}
+
+/// Inside the caller's transaction, when an app's core opens: with no stage
+/// stored, store `configured` (the stage the app's backend opened its
+/// in-process core with), or else decide one, as a backend's setting is
+/// stored, so it never changes unless a backend sets another. A registry
+/// that holds no device-account identity yet is a new app, which starts at
+/// [`ClassicalKeys::Refuse`]; one that holds any is an existing app, which
+/// keeps [`ClassicalKeys::Accept`] and so refuses no one it admitted
+/// before. The stage stored now, or `None` when one was stored already.
+pub(crate) async fn decide(
+    storage: &Storage<impl SqlConnection + Send>,
+    configured: Option<ClassicalKeys>,
+) -> Result<Option<ClassicalKeys>, jazz::db::Error> {
+    storage.execute_batch(CREATE).await.map_err(storage_error)?;
+    if stored_classical_keys(storage)
+        .await
+        .map_err(storage_error)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    if let Some(stage) = configured {
+        store_classical_keys(storage, stage, false).await?;
+        return Ok(Some(stage));
+    }
+    let holds_device_accounts = async {
+        // A store whose registry was never opened holds no one.
+        let mut registry = storage.prepare(
+            "SELECT count(*) > 0 FROM sqlite_master \
+             WHERE type = 'table' AND name = '_jazz_host_account_identities'",
+            true,
+        )?;
+        if !registry.query_row([], |row| row.get::<_, bool>(0)).await? {
+            return Ok(false);
+        }
+        let mut statement = storage.prepare(
+            "SELECT EXISTS (SELECT 1 FROM _jazz_host_account_identities WHERE issuer = ?1)",
+            true,
+        )?;
+        statement
+            .query_row([DEVICE_ACCOUNT_ISSUER], |row| row.get::<_, bool>(0))
+            .await
+    }
+    .await
+    .map_err(storage_error)?;
+    let stage = if holds_device_accounts {
+        ClassicalKeys::Accept
+    } else {
+        ClassicalKeys::Refuse
+    };
+    store_classical_keys(storage, stage, false).await?;
+    Ok(Some(stage))
 }
 
 /// Store `stage`. Unless `allow_lowering`, a stage less strict than the one
@@ -449,6 +507,34 @@ mod tests {
 
     fn publish_body(seed: &[u8; 32]) -> DeviceAccountKeyPublish {
         sign_device_account_key_publish(seed, &app().to_string(), NOW).unwrap()
+    }
+
+    /// A configured stage is stored only while none is: a stored stage,
+    /// set or decided, stays.
+    #[test]
+    fn a_configured_stage_never_replaces_a_stored_one() {
+        fn check(name: &str, storage: &Storage<impl SqlConnection + Send>) {
+            let decide = |configured| {
+                jazz::db::block_on(
+                    storage.scope("test_decide", async |conn| decide(conn, configured).await),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                decide(Some(ClassicalKeys::UnpublishedOnly)),
+                Some(ClassicalKeys::UnpublishedOnly),
+                "{name}"
+            );
+            assert_eq!(decide(Some(ClassicalKeys::Accept)), None, "{name}");
+            assert_eq!(decide(None), None, "{name}");
+            assert_eq!(
+                jazz::db::block_on(classical_keys(storage)).unwrap(),
+                ClassicalKeys::UnpublishedOnly,
+                "{name}"
+            );
+        }
+        check("native", &native());
+        check("durable object emulation", &emulated());
     }
 
     fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
@@ -1050,7 +1136,7 @@ mod tests {
             assert_eq!(
                 read.body,
                 RouteBody::Json(r#"{"classicalKeys":"accept"}"#.to_owned()),
-                "{name}: the default"
+                "{name}: a store with no stage reads as accept"
             );
             let set = serve(
                 &storage,

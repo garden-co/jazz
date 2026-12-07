@@ -295,6 +295,51 @@ describe("post-quantum sign-in", () => {
     );
   }, 60_000);
 
+  it("on a new app, a device whose publish fails is refused, keeps publishing and syncs without a restart", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    // The first three publishes fail (a backend hiccup): the two at open and
+    // the first renewal's. The device signs in with Ed25519, which a new app
+    // refuses, and renews again until a publish goes through.
+    let publishes = 0;
+    const server: Server = createServer((req, res) => {
+      if (req.url?.endsWith("/accounts/device-account-key") && ++publishes <= 3) {
+        res.statusCode = 503;
+        return void res.end();
+      }
+      jazz.nodeHandler(req, res, () => {
+        res.statusCode = 404;
+        res.end();
+      });
+    });
+    await jazz.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise((resolve) => {
+          server.closeAllConnections();
+          server.close(resolve);
+        }),
+    );
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const alice = await device(origin);
+    expect(tokenMechanism(alice.client.db.getDeviceAccountProof()!)).toBe("ed25519");
+    // Written while refused: its Global wait outlasts the refusals.
+    const row = await alice.client.db
+      .insert(app.todos, { title: "written while refused", owner: alice.account })
+      .wait({ tier: "global" });
+    expect(row.id).toEqual(expect.any(String));
+    expect(publishes).toBeGreaterThan(3);
+    expect(tokenMechanism(alice.client.db.getDeviceAccountProof()!)).toBe(
+      COMPOSITE_PROOF_MECHANISM,
+    );
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      total: 1,
+      published: 1,
+      classicalKeys: "refuse",
+    });
+  }, 60_000);
+
   it("a composite link proof counts only with the key its account published", async () => {
     const jazz = await createJazz({
       app,
@@ -369,12 +414,15 @@ describe("post-quantum sign-in", () => {
       });
     const dir = await mkdtemp(join(tmpdir(), "jazz-pq-lost-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    // Under "refuse" a signed-in account can't publish a first key again:
+    // only its Ed25519 key would attest it. "unpublished-only" lets it.
     const backendOn = () =>
       createJazz({
         app,
         permissions,
         store: sqlite({ path: join(dir, "store"), blobs: "sqlite" }),
         authenticate,
+        deviceAccounts: { classicalKeys: "unpublished-only" },
       }).ready();
 
     const first = await backendOn();
@@ -471,24 +519,89 @@ describe("post-quantum sign-in", () => {
     expect(await response.json()).toMatchObject({ founded: "app" });
   }, 60_000);
 
-  it("an Ed25519-only client still signs in under the default", async () => {
+  it("a new app refuses Ed25519-only sign-in from the start; one created with accept admits it", async () => {
+    // Unset, a new store's core starts at "refuse": a brand-new device still
+    // gets in with its published key, an Ed25519-only sign-in doesn't.
     const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
     cleanups.push(() => jazz.close());
     const origin = await serve(jazz);
     const published = await device(origin);
-    const appId = jazz.appId;
-    // An older client of a published account, and of one that never published.
-    const fresh = generateSecret();
-    for (const secret of [published.session.exportDeviceKey(), fresh]) {
-      const token = signToken(secret, { audience: appId });
-      await expect(jazz.accountFor(route(origin, token), opt)).resolves.toEqual(expect.any(String));
+    const key = published.session.exportDeviceKey();
+    await expect(
+      jazz.accountFor(route(origin, signCompositeToken(key, { audience: jazz.appId })), opt),
+    ).resolves.toBe(published.account);
+    for (const secret of [key, generateSecret()]) {
+      const token = signToken(secret, { audience: jazz.appId });
+      await expect(jazz.accountFor(route(origin, token), opt)).rejects.toMatchObject({
+        code: "post_quantum_required",
+      });
     }
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      total: 1,
+      published: 1,
+      unpublished: 0,
+      classicalKeys: "refuse",
+    });
+
+    // An app that keeps older clients sets "accept" from its first start: an
+    // older client of a published account, and of one that never published.
+    const older = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
+    cleanups.push(() => older.close());
+    const olderOrigin = await serve(older);
+    const olderPublished = await device(olderOrigin);
+    for (const secret of [olderPublished.session.exportDeviceKey(), generateSecret()]) {
+      const token = signToken(secret, { audience: older.appId });
+      await expect(older.accountFor(route(olderOrigin, token), opt)).resolves.toEqual(
+        expect.any(String),
+      );
+    }
+    await expect(older.deviceAccounts.keyCounts()).resolves.toMatchObject({
       total: 2,
       published: 1,
       unpublished: 1,
       classicalKeys: "accept",
     });
+  }, 60_000);
+
+  it("an in-process store from before the default starts at the configured stage", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jazz-pq-configured-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const start = (classicalKeys?: ClassicalKeys) =>
+      createJazz({
+        app,
+        permissions,
+        store: sqlite({ path: join(dir, "store"), blobs: "sqlite" }),
+        authenticate,
+        ...(classicalKeys ? { deviceAccounts: { classicalKeys } } : {}),
+      }).ready();
+    const first = await start();
+    await first.close();
+    // A store an earlier version wrote holds data but no stage: its core
+    // opens with the store, before createJazz could send the option.
+    const { DatabaseSync } = await import("node:sqlite");
+    const files = await readdir(dir, { recursive: true });
+    const file = files.map(String).find((name) => name.endsWith("jazz.sqlite"));
+    const sql = new DatabaseSync(join(dir, file!));
+    sql.exec("DELETE FROM _jazz_host_device_account_settings");
+    sql.close();
+
+    const jazz = await start("accept");
+    cleanups.push(() => jazz.close());
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "accept",
+    });
+    await expect(
+      jazz.accountFor(
+        route("http://app", signToken(generateSecret(), { audience: jazz.appId })),
+        opt,
+      ),
+    ).resolves.toEqual(expect.any(String));
   }, 60_000);
 
   it.each<[ClassicalKeys, { published: boolean; unpublished: boolean }]>([
@@ -502,8 +615,15 @@ describe("post-quantum sign-in", () => {
       cleanups.push(() => rm(dir, { recursive: true, force: true }));
       const store = () => sqlite({ path: join(dir, "store"), blobs: "sqlite" });
 
-      // Both accounts exist before the setting changes: alice published, bob didn't.
-      const before = await createJazz({ app, permissions, store: store(), authenticate }).ready();
+      // Both accounts exist before the setting changes: alice published, bob
+      // didn't, under an app that started at "accept".
+      const before = await createJazz({
+        app,
+        permissions,
+        store: store(),
+        authenticate,
+        deviceAccounts: { classicalKeys: "accept" },
+      }).ready();
       const origin = await serve(before);
       const alice = generateSecret();
       const bob = generateSecret();

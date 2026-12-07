@@ -217,7 +217,7 @@ describe("recovering a post-quantum sign-in", () => {
     expect(tokenMechanism(signIn(ivan))).toBe(COMPOSITE_PROOF_MECHANISM);
   });
 
-  it("publishes once more after a 426 on an Ed25519 token; update_required doesn't renew otherwise", async () => {
+  it("publishes again after each refusal of an Ed25519 token; update_required doesn't renew otherwise", async () => {
     const judy = generateSecret();
     // The publish failed (offline, or past its timeout): Ed25519.
     const offline = (async () => {
@@ -228,12 +228,11 @@ describe("recovering a post-quantum sign-in", () => {
     expect(tokenMechanism(ed25519)).toBe("ed25519");
     // update_required alone never renews a token.
     expect(isRenewableAuthFailure("update_required")).toBe(false);
-    // One more try is allowed, and only one until a publish succeeds.
+    // Every refusal renews while publishing fails; the caller spaces them out.
     expect(renewsAfterRefusal(ed25519, "update_required")).toBe(true);
-    expect(renewsAfterRefusal(ed25519, "update_required")).toBe(false);
+    expect(renewsAfterRefusal(ed25519, "update_required")).toBe(true);
     await publishTo(judy, REGISTRY, backend(200).fetch);
     expect(tokenMechanism(signIn(judy))).toBe(COMPOSITE_PROOF_MECHANISM);
-    expect(renewsAfterRefusal(ed25519, "update_required")).toBe(true);
     // A composite token refused for want of an update is final.
     expect(renewsAfterRefusal(signIn(judy), "update_required")).toBe(false);
     // Not a device account's token: nothing to recover.

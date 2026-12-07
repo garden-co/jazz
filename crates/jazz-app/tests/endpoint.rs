@@ -6,6 +6,7 @@
 #[path = "bindings/todos.rs"]
 mod bindings;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -133,6 +134,8 @@ struct App {
     url: String,
     /// Who each socket was admitted as.
     admitted: Arc<Mutex<Vec<Admitted>>>,
+    /// How many of the next key publishes the host answers 503.
+    failed_publishes: Arc<AtomicUsize>,
     host: tokio::task::JoinHandle<()>,
 }
 
@@ -186,7 +189,13 @@ impl App {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/jazz", listener.local_addr().unwrap());
         let admitted = Arc::new(Mutex::new(Vec::new()));
-        let host = tokio::spawn(host(listener, endpoint.clone(), admitted.clone()));
+        let failed_publishes = Arc::new(AtomicUsize::new(0));
+        let host = tokio::spawn(host(
+            listener,
+            endpoint.clone(),
+            admitted.clone(),
+            failed_publishes.clone(),
+        ));
         Self {
             app_id,
             server,
@@ -194,6 +203,7 @@ impl App {
             endpoint,
             url,
             admitted,
+            failed_publishes,
             host,
         }
     }
@@ -216,16 +226,31 @@ impl App {
 
 /// A host's HTTP server, as small as it gets: requests go to
 /// `Endpoint::handle`, upgraded sockets to `Endpoint::serve_socket`.
-async fn host(listener: TcpListener, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Admitted>>>) {
+async fn host(
+    listener: TcpListener,
+    endpoint: Endpoint,
+    admitted: Arc<Mutex<Vec<Admitted>>>,
+    failed_publishes: Arc<AtomicUsize>,
+) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
-        tokio::spawn(serve(stream, endpoint.clone(), admitted.clone()));
+        tokio::spawn(serve(
+            stream,
+            endpoint.clone(),
+            admitted.clone(),
+            failed_publishes.clone(),
+        ));
     }
 }
 
-async fn serve(stream: TcpStream, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Admitted>>>) {
+async fn serve(
+    stream: TcpStream,
+    endpoint: Endpoint,
+    admitted: Arc<Mutex<Vec<Admitted>>>,
+    failed_publishes: Arc<AtomicUsize>,
+) {
     let mut head = vec![0; 16384];
     let n = loop {
         let n = stream.peek(&mut head).await.unwrap_or(0);
@@ -343,6 +368,18 @@ async fn serve(stream: TcpStream, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Ad
         .unwrap_or(0);
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await.unwrap();
+    if path.ends_with("/accounts/device-account-key")
+        && failed_publishes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    {
+        let _ = stream
+            .write_all(b"HTTP/1.1 503 X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await;
+        return;
+    }
     let response = endpoint
         .handle(Request {
             method: method.into(),
@@ -562,6 +599,59 @@ async fn a_device_account_publishes_its_key_and_syncs_where_ed25519_is_refused()
     })
     .await;
     again.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// A device account whose key publish fails signs in with Ed25519, which a
+/// new app refuses. Each refusal renews, publishing again, until a publish
+/// goes through: then it signs in with the composite key and syncs what it
+/// wrote meanwhile, without reopening.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_account_whose_publish_failed_publishes_again_and_syncs() {
+    let app = App::start_on(
+        |server| {
+            server.with_classical_keys(
+                jazz_server::portable::device_account_keys::ClassicalKeys::Refuse,
+            )
+        },
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        "todo-service",
+        |endpoint| endpoint,
+    )
+    .await;
+    // The publish at open and the first renewal's fail.
+    app.failed_publishes.store(2, Ordering::SeqCst);
+    let key = DeviceKey::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Jazz::open(
+        client_files(),
+        app.user(Auth::Device(key.clone()))
+            .storage(jazz_app_support::Storage::Dir(dir.path().to_owned())),
+    )
+    .await
+    .expect("open as a device account");
+    let mark = dir
+        .path()
+        .join(key.account(app.app_id).0.to_string())
+        .join("device-account-key-published");
+    assert!(!mark.exists(), "its publish failed");
+    let todo = phone
+        .insert(NewTodo::new("Written while refused", false))
+        .await
+        .unwrap();
+    let seen = eventually(async || {
+        let rows = app
+            .backend
+            .all_with(todos::query(), ReadTier::Remote)
+            .await
+            .unwrap();
+        (!rows.is_empty()).then_some(rows)
+    })
+    .await;
+    assert_eq!(seen, vec![todo]);
+    assert_eq!(app.failed_publishes.load(Ordering::SeqCst), 0);
+    assert!(mark.exists(), "the published key is marked in the store");
+    phone.shutdown().await.unwrap();
     app.stop().await;
 }
 

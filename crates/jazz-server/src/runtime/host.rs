@@ -172,6 +172,12 @@ pub(crate) enum HostJob {
         reply:
             WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
     },
+    /// With no stage stored, store this one: the one the app's backend
+    /// configured, before the runtime opens and would decide one.
+    ConfigureClassicalKeys(
+        crate::portable::device_account_keys::ClassicalKeys,
+        WriteReply<Option<crate::portable::device_account_keys::ClassicalKeys>>,
+    ),
     /// The stage, and whether it may lower the stored one.
     SetClassicalKeys(
         crate::portable::device_account_keys::ClassicalKeys,
@@ -211,6 +217,11 @@ impl HostJob {
                 async |conn| {
                     crate::portable::device_account_keys::apply_publish(conn, &verified).await
                 },
+                reply,
+            ),
+            Self::ConfigureClassicalKeys(stage, reply) => state.write(
+                "jazz_device_account_settings_decide",
+                async |conn| crate::portable::device_account_keys::decide(conn, Some(stage)).await,
                 reply,
             ),
             Self::SetClassicalKeys(stage, allow_lowering, reply) => state.write(
