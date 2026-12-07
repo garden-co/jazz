@@ -1659,4 +1659,279 @@ mod tests {
             endpoint_founded
         );
     }
+
+    const GUARD_APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+    const GUARD_NOW: u64 = 1_800_000_000;
+
+    /// A composite JWT with this header and these claims, validly signed by
+    /// `seed`'s composite key: only the field under test is wrong.
+    fn composite_jwt(
+        seed: &[u8; 32],
+        header: serde_json::Value,
+        claims: serde_json::Value,
+    ) -> String {
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let signature = CompositeSigningKey::derive(seed)
+            .sign(COMPOSITE_TOKEN_CONTEXT, input.as_bytes())
+            .unwrap();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    fn good_header() -> serde_json::Value {
+        serde_json::json!({
+            "alg": COMPOSITE_TOKEN_ALG,
+            "typ": "JWT",
+            "jazz_mech": DEVICE_ACCOUNT_KEY_MECHANISM,
+            "jazz_mech_v": DEVICE_ACCOUNT_KEY_VERSION,
+        })
+    }
+
+    fn good_claims(seed: &[u8; 32]) -> serde_json::Value {
+        serde_json::json!({
+            "iss": DEVICE_ACCOUNT_ISSUER,
+            "sub": derive_user_id(seed).to_string(),
+            "aud": GUARD_APP,
+            "iat": GUARD_NOW - 10,
+            "exp": GUARD_NOW + 50,
+        })
+    }
+
+    fn verify_with_alice_key(token: &str, audience: &str) -> Result<VerifiedSelfSigned, String> {
+        let key = derive_composite_public_key(&alice_seed());
+        verify_self_signed_proof_with_key_at(
+            token,
+            &SelfSignedCheck::at(audience, GUARD_NOW).with_key(Some(&key)),
+        )
+    }
+
+    /// Every claim and header check of a composite token refuses on its own:
+    /// each case is signed by the right key and differs from a token that
+    /// verifies in one field only.
+    #[test]
+    fn each_composite_token_check_refuses_on_its_own() {
+        let alice = alice_seed();
+        let ok = composite_jwt(&alice, good_header(), good_claims(&alice));
+        let verified = verify_with_alice_key(&ok, GUARD_APP).unwrap();
+        assert_eq!(verified.user_id, derive_user_id(&alice).to_string());
+        assert_eq!(verified.mechanism, SignInMechanism::Composite);
+
+        let with_claim = |field: &str, value: serde_json::Value| {
+            let mut claims = good_claims(&alice);
+            claims[field] = value;
+            composite_jwt(&alice, good_header(), claims)
+        };
+        let with_header = |field: &str, value: serde_json::Value| {
+            let mut header = good_header();
+            header[field] = value;
+            composite_jwt(&alice, header, good_claims(&alice))
+        };
+        let refused = |name: &str, token: String, audience: &str, words: &str| {
+            let error = verify_with_alice_key(&token, audience)
+                .map(|v| v.user_id)
+                .expect_err(name);
+            assert!(error.contains(words), "{name}: {error}");
+        };
+
+        // Audience: a token for this app, checked for another.
+        refused(
+            "audience",
+            ok.clone(),
+            "0b9a5c1e-3f0e-4e6c-8a37-2d1f5b7c9e01",
+            "audience mismatch",
+        );
+        // sub: alice's key signs a token naming bob.
+        refused(
+            "sub vs key",
+            with_claim(
+                "sub",
+                serde_json::json!(derive_user_id(&bob_seed()).to_string()),
+            ),
+            GUARD_APP,
+            "sub mismatch",
+        );
+        // iss: not a device account.
+        refused(
+            "iss",
+            with_claim("iss", serde_json::json!("urn:jazz:anonymous")),
+            GUARD_APP,
+            "invalid issuer",
+        );
+        // Times.
+        refused(
+            "iat in the future",
+            with_claim("iat", serde_json::json!(GUARD_NOW + 61)),
+            GUARD_APP,
+            "issued in the future",
+        );
+        refused(
+            "expired",
+            with_claim("exp", serde_json::json!(GUARD_NOW)),
+            GUARD_APP,
+            "expired",
+        );
+        refused(
+            "ttl over the cap",
+            with_claim(
+                "exp",
+                serde_json::json!(GUARD_NOW - 10 + DEFAULT_MAX_TTL_SECONDS + 1),
+            ),
+            GUARD_APP,
+            "exceeds max",
+        );
+        // Header: another version of the mechanism.
+        refused(
+            "jazz_mech_v",
+            with_header(
+                "jazz_mech_v",
+                serde_json::json!(DEVICE_ACCOUNT_KEY_VERSION + 1),
+            ),
+            GUARD_APP,
+            "unsupported composite token",
+        );
+    }
+
+    fn publish_with_key(
+        seed: &[u8; 32],
+        audience: &str,
+        issued_at: u64,
+    ) -> DeviceAccountKeyPublish {
+        sign_device_account_key_publish(seed, audience, issued_at).unwrap()
+    }
+
+    /// The publish is fresh to within 600 s either side, for this app only.
+    #[test]
+    fn a_publish_is_fresh_and_for_this_app() {
+        let app = Uuid::parse_str(GUARD_APP).unwrap();
+        let alice = alice_seed();
+        for issued_at in [GUARD_NOW - 600, GUARD_NOW, GUARD_NOW + 600] {
+            let publish = publish_with_key(&alice, GUARD_APP, issued_at);
+            assert_eq!(
+                verify_device_account_key_publish_at(&publish, app, GUARD_NOW)
+                    .unwrap()
+                    .subject,
+                derive_user_id(&alice).to_string(),
+                "issued at {issued_at}"
+            );
+        }
+        for issued_at in [GUARD_NOW - 601, GUARD_NOW + 601] {
+            let publish = publish_with_key(&alice, GUARD_APP, issued_at);
+            assert_eq!(
+                verify_device_account_key_publish_at(&publish, app, GUARD_NOW),
+                Err(DeviceAccountKeyPublishError::Stale),
+                "issued at {issued_at}"
+            );
+        }
+        let other_app = Uuid::parse_str("0b9a5c1e-3f0e-4e6c-8a37-2d1f5b7c9e01").unwrap();
+        let publish = publish_with_key(&alice, GUARD_APP, GUARD_NOW);
+        assert_eq!(
+            verify_device_account_key_publish_at(&publish, other_app, GUARD_NOW),
+            Err(DeviceAccountKeyPublishError::WrongAudience)
+        );
+    }
+
+    /// Without the publish signature check, anyone could publish their own
+    /// ML-DSA-65 key beside a victim's Ed25519 key: the key's Ed25519 half
+    /// alone names the subject. Each case keeps alice's Ed25519 half.
+    #[test]
+    fn a_publish_needs_both_halves_to_sign_it() {
+        let app = Uuid::parse_str(GUARD_APP).unwrap();
+        let alice = alice_seed();
+        let honest = publish_with_key(&alice, GUARD_APP, GUARD_NOW);
+        let alice_key = URL_SAFE_NO_PAD.decode(&honest.public_key).unwrap();
+
+        // Mallory's ML-DSA-65 half beside alice's Ed25519 half, under alice's signature.
+        let mallory_key = derive_composite_public_key(&bob_seed());
+        let mut spliced = mallory_key[..ML_DSA_PUBLIC_KEY_BYTES].to_vec();
+        spliced.extend_from_slice(&alice_key[ML_DSA_PUBLIC_KEY_BYTES..]);
+        let swapped_key = DeviceAccountKeyPublish {
+            public_key: URL_SAFE_NO_PAD.encode(&spliced),
+            ..honest.clone()
+        };
+        // The same spliced key, signed by mallory's whole composite key.
+        let mallory = CompositeSigningKey::derive(&bob_seed());
+        let input = device_account_publish_signing_input(
+            GUARD_APP,
+            GUARD_NOW,
+            DEVICE_ACCOUNT_KEY_MECHANISM,
+            &swapped_key.public_key,
+            &derive_user_id(&alice).to_string(),
+            DEVICE_ACCOUNT_KEY_VERSION,
+        );
+        let signed_by_mallory = DeviceAccountKeyPublish {
+            signature: URL_SAFE_NO_PAD.encode(
+                mallory
+                    .sign(DEVICE_ACCOUNT_PUBLISH_CONTEXT, input.as_bytes())
+                    .unwrap(),
+            ),
+            ..swapped_key.clone()
+        };
+        // An honest publish's signature with one byte flipped in each half.
+        let flipped = |at: usize| {
+            let mut signature = URL_SAFE_NO_PAD.decode(&honest.signature).unwrap();
+            signature[at] ^= 1;
+            DeviceAccountKeyPublish {
+                signature: URL_SAFE_NO_PAD.encode(signature),
+                ..honest.clone()
+            }
+        };
+        for (name, publish) in [
+            ("spliced key, alice's signature", swapped_key),
+            ("spliced key, mallory's signature", signed_by_mallory),
+            ("ML-DSA half flipped", flipped(0)),
+            ("Ed25519 half flipped", flipped(ML_DSA_SIGNATURE_BYTES)),
+        ] {
+            assert_eq!(
+                verify_device_account_key_publish_at(&publish, app, GUARD_NOW),
+                Err(DeviceAccountKeyPublishError::InvalidSignature),
+                "{name}"
+            );
+        }
+        assert!(verify_device_account_key_publish_at(&honest, app, GUARD_NOW).is_ok());
+    }
+
+    /// The Ed25519 half is checked with `verify_strict`: a small-order
+    /// ("weak") public key with the identity point as R and S = 0 passes
+    /// cofactorless `verify` for every message, and must not count. The
+    /// ML-DSA-65 half here is valid, so only the Ed25519 check can refuse it.
+    #[test]
+    fn a_weak_ed25519_half_is_refused() {
+        use ed25519_dalek::Verifier;
+        let message = b"any message at all";
+        let representative = composite_representative(COMPOSITE_TOKEN_CONTEXT, message).unwrap();
+        let alice = CompositeSigningKey::derive(&alice_seed());
+        let ml_signature = alice
+            .ml
+            .expanded_key()
+            .sign_deterministic(&representative, COMPOSITE_LABEL)
+            .unwrap()
+            .encode();
+        // The identity point: a small-order Ed25519 public key.
+        let mut weak_public = [0u8; 32];
+        weak_public[0] = 1;
+        // R = the identity point, S = 0.
+        let mut weak_signature = [0u8; 64];
+        weak_signature[0] = 1;
+        let weak = VerifyingKey::from_bytes(&weak_public).unwrap();
+        let signature = ed25519_dalek::Signature::from_bytes(&weak_signature);
+        assert!(
+            weak.verify(&representative, &signature).is_ok(),
+            "cofactorless verify accepts it"
+        );
+        assert!(weak.verify_strict(&representative, &signature).is_err());
+
+        let mut public_key = alice.public_key()[..ML_DSA_PUBLIC_KEY_BYTES].to_vec();
+        public_key.extend_from_slice(&weak_public);
+        let mut composite = ml_signature.to_vec();
+        composite.extend_from_slice(&weak_signature);
+        assert!(!verify_composite_signature(
+            &public_key,
+            COMPOSITE_TOKEN_CONTEXT,
+            message,
+            &composite
+        ));
+    }
 }
