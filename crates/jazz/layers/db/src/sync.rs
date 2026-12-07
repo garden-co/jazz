@@ -694,18 +694,6 @@ impl From<Sql> for Cell {
     }
 }
 
-impl Cell {
-    /// The SQL value of a cell of a column whose values are never chunked
-    /// (ids, references, fixed-size or bounded cells): a chunked cell there
-    /// is malformed, so it is `None`, and the caller takes it as it takes a
-    /// cell of the wrong type. A column that may hold a value over the
-    /// inline limit is read through [`Store::stored_forms`] or the chunk
-    /// store instead.
-    pub(crate) fn small(&self) -> Option<Sql> {
-        Sql::try_from(self).ok()
-    }
-}
-
 /// A cell as the SQL value it stores, for a cell that holds one: a chunked
 /// cell ([`Cell::Large`], [`Cell::Delta`]) names no stored value until it
 /// is interned ([`Store::stored_cells`]) and is refused. There is no
@@ -17332,6 +17320,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 fetch.at,
                 (&policies, policy),
                 false,
+                true,
                 &inner.session_view_bases(index),
                 &mut extras,
             )
