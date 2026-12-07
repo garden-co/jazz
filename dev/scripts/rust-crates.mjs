@@ -99,6 +99,18 @@ function versionedDevDependencies(byName, pkg) {
  * The crates of `plan` that `root` needs, itself included, in publish order:
  * what `cargo install <root>` fetches from crates.io besides third-party crates.
  */
+export function closureOf(plan, root) {
+  if (!plan.order.includes(root)) throw new Error(`${root} is not a published crate`);
+  const needed = new Set();
+  const visit = (name) => {
+    if (needed.has(name)) return;
+    needed.add(name);
+    for (const dep of shippedDependencies(plan.byName, plan.byName.get(name))) visit(dep.name);
+  };
+  visit(root);
+  return plan.order.filter((name) => needed.has(name));
+}
+
 /**
  * The crates of `plan` that `cargo package -p <root>` must package alongside
  * `root`, in publish order: its shipped closure plus every workspace crate a
@@ -117,18 +129,6 @@ export function packagingClosureOf(plan, root) {
     const pkg = plan.byName.get(name);
     for (const dep of shippedDependencies(plan.byName, pkg)) visit(dep.name);
     for (const dep of versionedDevDependencies(plan.byName, pkg)) visit(dep.name);
-  };
-  visit(root);
-  return plan.order.filter((name) => needed.has(name));
-}
-
-export function closureOf(plan, root) {
-  if (!plan.order.includes(root)) throw new Error(`${root} is not a published crate`);
-  const needed = new Set();
-  const visit = (name) => {
-    if (needed.has(name)) return;
-    needed.add(name);
-    for (const dep of shippedDependencies(plan.byName, plan.byName.get(name))) visit(dep.name);
   };
   visit(root);
   return plan.order.filter((name) => needed.has(name));
