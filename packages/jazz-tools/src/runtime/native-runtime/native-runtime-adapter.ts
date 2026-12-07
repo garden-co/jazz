@@ -6843,7 +6843,15 @@ export function encodeQueryJson(queryJson: string, schema: WasmSchema): Uint8Arr
     table,
     predicates.map((filter) => coerceQueryPredicate(table, filter, schema)),
     {
-      after: parsed.after,
+      after:
+        parsed.after &&
+        Object.fromEntries(
+          Object.entries(parsed.after).map(([column, value]) => {
+            const literal = readLiteral({ Literal: value });
+            if (!literal) throw unsupportedQueryEncodingError(`after column ${column}`);
+            return [column, literal];
+          }),
+        ),
       limit: readLimitIfPresent(parsed.limit),
       offset: readOffset(parsed.offset),
       orderBy: readRootOrderBy(parsed.order_by ?? parsed.orderBy),

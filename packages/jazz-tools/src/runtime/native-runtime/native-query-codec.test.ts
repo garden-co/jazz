@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
+import { encodeQueryJson } from "./native-runtime-adapter.js";
 
 import {
   queryWithPredicates,
@@ -17,7 +18,7 @@ describe("native query codec", () => {
   it("encodes the cursor request accepted by the Rust planner", () => {
     const fixture = JSON.parse(
       readFileSync(
-        new URL("../../../../../crates/jazz/fixtures/client_cursor_query_v1.json", import.meta.url),
+        new URL("../../../../../crates/jazz/fixtures/cursor_query_v1.json", import.meta.url),
         "utf8",
       ),
     );
@@ -26,6 +27,15 @@ describe("native query codec", () => {
       after: fixture.after,
     });
     expect(bytesToHex(bytes)).toBe(fixture.query_hex);
+    const request = {
+      table: "tasks",
+      order_by: [{ column: "rank", direction: "Asc" }],
+      after: fixture.after,
+      limit: 25,
+    };
+    expect(bytesToHex(encodeQueryJson(JSON.stringify(request), {}))).toBe(
+      fixture.limited_query_hex,
+    );
   });
 
   it("pins forward, reverse, nested, projected, required and partial query layouts", () => {

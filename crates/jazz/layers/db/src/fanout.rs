@@ -679,7 +679,9 @@ fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
             .map(crate::query::Operand::Literal)
             .collect(),
     ));
-    prepared.query.order_by.clear();
+    if prepared.query.after.is_none() {
+        prepared.query.order_by.clear();
+    }
     prepared.query.limit = None;
     prepared
 }
@@ -1327,7 +1329,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // refresh (`Group::rechecks`), as `refresh_where` rebuilds them.
         // The incremental recheck keys rows by ID alone. A page over all
         // branches may hold two occurrences of the same ID at different positions.
-        let branched_page = prepared.query.limit.is_some()
+        let branched_page = (prepared.query.after.is_some() || prepared.query.limit.is_some())
             && prepared
                 .source_schema(&self.owner())
                 .tables

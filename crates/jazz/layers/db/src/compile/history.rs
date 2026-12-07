@@ -96,17 +96,8 @@ impl Ctx<'_> {
             // Every listed version contributes, current or superseded.
             return self.compile_aggregate(query, aggregate, versions, &source, alias, &wheres);
         }
-        let order = self.order_sql(versions, alias, &query.order_by)?;
-        // Versions of one row share its id: their seq orders them.
-        let tie = match query.order_by.last().map(|key| key.direction) {
-            Some(OrderDirection::Desc) => "DESC",
-            _ => "ASC",
-        };
-        let mut order = format!("{order}, {alias}._clock {tie}");
-        // One commit may write this ID on several branches at the same clock.
-        if !versions.branch_by.is_empty() {
-            order.push_str(&format!(", {alias}._branch {tie}"));
-        }
+        let terms = row_order_terms(versions, alias, &query.order_by, RowSource::History)?;
+        let order = order_clause(&terms);
         let columns = projection
             .iter()
             .map(|(name, ..)| Ok(format!(", {}", column_sql(versions, alias, name)?)))

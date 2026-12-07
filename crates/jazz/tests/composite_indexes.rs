@@ -6,7 +6,8 @@ use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, UpdateOptions, block_on,
+    CurrentRow, Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, UpdateOptions,
+    block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{MigrationLens, SchemaVersion, TableLens};
@@ -15,12 +16,27 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, Schema, SchemaBuilder, SchemaHash, TableSchemaBuilder};
 
+#[path = "common/duplex_transport.rs"]
+mod duplex_transport;
+
 use crate::common;
 
 use common::{allow_all_policies, physical_column, unhashed};
 
 fn row(byte: u8) -> RowUuid {
     RowUuid::from_bytes([byte; 16])
+}
+
+fn cursor_fields(row: &CurrentRow) -> BTreeMap<String, Value> {
+    row.cells()
+        .map(|(name, value)| {
+            (
+                name.to_owned(),
+                value.cloned().unwrap_or(Value::Nullable(None)),
+            )
+        })
+        .chain([("id".into(), Value::Uuid(row.row_uuid().0))])
+        .collect()
 }
 
 fn tasks_table() -> TableSchemaBuilder {
@@ -311,6 +327,37 @@ fn assert_page_uses_composite_index(db: &Db, owner: &str) {
     let (_, plan) = db.explain_query_plan(&page, None).unwrap();
     assert!(unhashed(&plan).contains("tasks__ix(owner,rank)"), "{plan}");
     assert!(!plan.contains("TEMP B-TREE FOR ORDER BY"), "{plan}");
+}
+
+/// Alice resumes her task list inside a tied rank. The composite index seeks
+/// past both boundary values and serves the remaining ties in id order.
+#[test]
+fn cursor_page_seeks_past_the_tied_row() {
+    let schema = JazzSchema::new(&public_schema()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let db = open_file_db(directory.path(), &schema);
+    for id in 1..=4 {
+        insert_task(&db, row(id), "alice", 7, "tied");
+    }
+    let query = Query::from("tasks")
+        .filter(eq(col("owner"), lit(Value::String("alice".into()))))
+        .order_by("rank", OrderDirection::Desc)
+        .limit(2);
+    let first = block_on(db.all(&db.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    let last = first.last().unwrap();
+    let next = db
+        .prepare_query(&query.clone().after(cursor_fields(last)))
+        .unwrap();
+    let prepared = next;
+    let rows = block_on(db.all(&prepared, ReadOpts::default())).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+        [row(2), row(1)]
+    );
+    let (_, plan) = db.explain_query_plan(&prepared, None).unwrap();
+    let plan = unhashed(&plan);
+    assert!(plan.contains("(rank,id)<(?,?)"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 }
 
 /// Admit `composite` as the identity-lens descendant of `plain`, as a
@@ -731,4 +778,491 @@ fn adding_an_index_only_column_to_an_existing_store_backfills_its_index() {
         )
         .unwrap();
     assert_eq!(entries, 2, "the index holds the rows stored before it");
+}
+
+/// Alice pages through ties and NULLs with uniform and mixed sort directions.
+/// Uniform directions follow the declared index across NULL boundaries.
+#[test]
+fn cursor_pages_match_the_full_order_across_nulls_and_ties() {
+    let schema = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("tasks")
+                .nullable_column("rank", ColumnType::Integer)
+                .nullable_column("name", ColumnType::Text)
+                .nullable_column("bucket", ColumnType::Integer)
+                .column("visible", ColumnType::Boolean)
+                .composite_index(["rank", "name", "bucket"])
+                .policies(common::read_and_allow_all_writes(
+                    jazz::tools::PolicyExpr::eq_literal(
+                        "visible",
+                        jazz::tools::Value::Boolean(true),
+                    ),
+                )),
+        )
+        .build();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&schema).unwrap());
+    for (i, (rank, name)) in [
+        (None, None),
+        (Some(2), None),
+        (Some(1), Some("z")),
+        (None, Some("z")),
+        (Some(2), Some("b")),
+        (None, None),
+        (Some(2), Some("b")),
+        (Some(2), Some("a")),
+        (None, None),
+        (Some(2), Some("b")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cells = BTreeMap::from([("visible".to_owned(), Value::Bool(i < 8))]);
+        if i % 3 == 1 {
+            cells.insert("bucket".into(), Value::I32(1));
+        }
+        if let Some(rank) = rank {
+            cells.insert("rank".to_owned(), Value::I32(rank));
+        }
+        if let Some(name) = name {
+            cells.insert("name".to_owned(), Value::String(name.into()));
+        }
+        block_on(db.insert(
+            "tasks",
+            cells,
+            InsertOptions {
+                row_id: Some(row(i as u8 + 1)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    use OrderDirection::{Asc, Desc};
+    for (rank, name, bucket) in [
+        (Asc, Asc, Asc),
+        (Desc, Desc, Desc),
+        (Asc, Desc, Asc),
+        (Desc, Asc, Desc),
+    ] {
+        let query = Query::from("tasks")
+            .order_by("rank", rank)
+            .order_by("name", name)
+            .order_by("bucket", bucket);
+        let read = |q: &jazz::db::PreparedQuery| {
+            block_on(db.all_for_identity(
+                q,
+                ReadOpts::default(),
+                AuthorSubject::for_test_bytes([11; 16]),
+            ))
+            .unwrap()
+        };
+        let all = read(&db.prepare_query(&query).unwrap());
+        assert_eq!(all.len(), 8);
+        let mut first_statement = None;
+        let mut page_shapes = std::collections::HashSet::new();
+        for (i, last) in all.iter().enumerate() {
+            let next = db
+                .prepare_query(
+                    &query
+                        .clone()
+                        .limit(2)
+                        .filter(jazz::query::ne(col("id"), lit(Value::Uuid(row(99).0))))
+                        .after(cursor_fields(last)),
+                )
+                .unwrap();
+            let page = read(&next);
+            let want = &all[i + 1..(i + 3).min(all.len())];
+            assert_eq!(
+                page.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+                want.iter().map(|r| r.row_uuid()).collect::<Vec<_>>()
+            );
+            let (sql, plan) = db.explain_query_plan(&next, None).unwrap();
+            let expected = first_statement.get_or_insert_with(|| sql.clone());
+            assert_eq!(&sql, expected, "every cursor uses the same SQL");
+            assert!(
+                page_shapes.insert(*next.shape()),
+                "each cursor position identifies its page"
+            );
+            if rank == name && name == bucket {
+                let plan = unhashed(&plan);
+                assert!(
+                    plan.contains("SEARCH")
+                        && !plan.contains("TEMP B-TREE")
+                        && !plan.contains("SCAN t "),
+                    "{sql}\n{plan}"
+                );
+            }
+        }
+
+        let page = db
+            .prepare_query(&query.limit(2).after(cursor_fields(&all[0])))
+            .unwrap();
+        let mut stream = block_on(db.subscribe_for_identity(
+            &page,
+            ReadOpts::default(),
+            AuthorSubject::for_test_bytes([11; 16]),
+        ))
+        .unwrap();
+        use jazz::db::SubscriptionEvent::Delta;
+        let Some(Delta {
+            reset: true, added, ..
+        }) = stream.try_next_event()
+        else {
+            panic!("expected opening cursor page")
+        };
+        assert_eq!(
+            added.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+            [all[1].row_uuid(), all[2].row_uuid()]
+        );
+        let set_visible = |visible| {
+            block_on(db.update(
+                "tasks",
+                all[1].row_uuid(),
+                BTreeMap::from([("visible".into(), Value::Bool(visible))]),
+                UpdateOptions::default(),
+            ))
+            .unwrap()
+        };
+        set_visible(false);
+        let Some(Delta {
+            reset: false,
+            added,
+            removed,
+            ..
+        }) = stream.try_next_event()
+        else {
+            panic!("expected cursor page refill")
+        };
+        assert_eq!(
+            removed.iter().map(|r| r.row_uuid).collect::<Vec<_>>(),
+            [all[1].row_uuid()]
+        );
+        assert_eq!(
+            added.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+            [all[3].row_uuid()]
+        );
+        set_visible(true);
+    }
+}
+
+/// Alice sorts tasks by descending rank, breaking ties by ascending ID.
+#[test]
+fn cursor_pages_respect_an_explicit_id_direction() {
+    use OrderDirection::{Asc, Desc};
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&public_schema()).unwrap());
+    for (id, rank) in [(1, 9), (2, 7), (3, 9), (4, 9)] {
+        insert_task(&db, row(id), "alice", rank, "task");
+    }
+    let query = Query::from("tasks")
+        .order_by("rank", Desc)
+        .order_by("id", Asc)
+        .limit(2);
+    let first = block_on(db.all(&db.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    let last = first.last().unwrap();
+    let next = db
+        .prepare_query(&query.clone().after(cursor_fields(last)))
+        .unwrap();
+    let page = block_on(db.all(&next, ReadOpts::default())).unwrap();
+    assert_eq!(
+        page.iter().map(|task| task.row_uuid()).collect::<Vec<_>>(),
+        [row(4), row(2)]
+    );
+}
+
+/// Alice resumes an indexed text list using a saved row. A missing projected
+/// sort key is reported at cursor preparation.
+#[test]
+fn cursor_page_uses_the_stored_index_and_saved_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&public_schema()).unwrap());
+    for id in 1..=4 {
+        insert_task(&db, row(id), "alice", 7, "tied");
+    }
+    let list = Query::from("tasks")
+        .order_by("owner", OrderDirection::Asc)
+        .order_by("rank", OrderDirection::Asc);
+    let first = block_on(db.all(
+        &db.prepare_query(&list.clone().limit(2)).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap();
+    let last = &first[1];
+    block_on(db.delete("tasks", last.row_uuid(), Default::default())).unwrap();
+    let mut fields = cursor_fields(last);
+    let next = db
+        .prepare_query(&list.clone().after(fields.clone()))
+        .unwrap();
+    fields.insert("rank".into(), Value::String("7".into()));
+    assert!(
+        db.prepare_query(&list.clone().after(fields.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("wrong type")
+    );
+    let prepared = next;
+    let (_, plan) = db.explain_query_plan(&prepared, None).unwrap();
+    assert!(
+        unhashed(&plan).contains("(owner,rank,id)>(?,?,?)"),
+        "{plan}"
+    );
+    let rows = block_on(db.all(&prepared, ReadOpts::default())).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+        [row(3), row(4)]
+    );
+    let partial = block_on(db.all(
+        &db.prepare_query(&list.clone().select(["title"])).unwrap(),
+        ReadOpts::default(),
+    ))
+    .unwrap();
+    assert!(
+        db.prepare_query(&list.clone().after(cursor_fields(&partial[0])))
+            .unwrap_err()
+            .to_string()
+            .contains("missing selected order column")
+    );
+    // Only (owner, rank) is indexed. Paging by rank alone still works.
+    insert_task(&db, row(5), "bob", 6, "lower rank");
+    insert_task(&db, row(6), "bob", 8, "higher rank");
+    for (direction, expected) in [
+        (OrderDirection::Asc, vec![row(3), row(4), row(6)]),
+        (OrderDirection::Desc, vec![row(1), row(5)]),
+    ] {
+        let query = Query::from("tasks").order_by("rank", direction);
+        let page = db
+            .prepare_query(&query.clone().after(cursor_fields(last)))
+            .unwrap();
+        let rows = block_on(db.all(&page, ReadOpts::default())).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+/// Alice’s replica subscribes from a saved cursor. The server skips the cursor
+/// row and enforces Alice’s read policy before applying the limit.
+#[test]
+fn cursor_page_syncs_only_the_next_visible_task() {
+    let alice = AuthorSubject::for_test_bytes([1; 16]);
+    let bob = AuthorSubject::for_test_bytes([2; 16]);
+    let schema =
+        common::compile_schema(
+            &SchemaBuilder::new()
+                .table(tasks_table().policies(common::read_and_allow_all_writes(
+                    common::session_eq("owner", &["identity", "subject"]),
+                )))
+                .build(),
+        );
+    let config = |node, author| {
+        DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )
+    };
+    let server = block_on(Db::open_history_complete(config(0, AuthorSubject::SYSTEM))).unwrap();
+    insert_task(&server, row(1), &alice.principal_parts().1, 0, "cursor");
+    insert_task(
+        &server,
+        row(2),
+        &bob.principal_parts().1,
+        0,
+        "private to Bob",
+    );
+    insert_task(
+        &server,
+        row(3),
+        &alice.principal_parts().1,
+        0,
+        "next for Alice",
+    );
+    let client = block_on(Db::open(config(1, alice))).unwrap();
+    let (client_side, server_side) = duplex_transport::duplex();
+    let _upstream = block_on(client.connect_upstream(client_side));
+    server.accept_subscriber(server_side, alice).unwrap();
+    let page = client
+        .prepare_query(
+            &Query::from("tasks")
+                .limit(1)
+                .after(BTreeMap::from([("id".into(), Value::Uuid(row(1).0))])),
+        )
+        .unwrap();
+    let _stream = block_on(client.subscribe(&page, ReadOpts::default())).unwrap();
+    for _ in 0..4 {
+        block_on(client.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(client.tick()).unwrap();
+    let local = client.prepare_query(&Query::from("tasks")).unwrap();
+    let rows = block_on(client.all(
+        &local,
+        ReadOpts {
+            tier: jazz::db::ReadTier::LocalOnly,
+            ..ReadOpts::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.row_uuid()).collect::<Vec<_>>(),
+        [row(3)]
+    );
+}
+
+/// Alice pages across an enum in declaration order. A descending text page
+/// includes chunked text below an inline cursor, but the materialized text
+/// of a chunked row cannot reconstruct its physical cursor.
+#[test]
+fn cursor_pages_follow_enum_and_chunked_text_order() {
+    let schema = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("tasks")
+                .column("label", ColumnType::Text)
+                .column(
+                    "priority",
+                    ColumnType::Enum {
+                        variants: vec!["urgent".into(), "later".into()],
+                    },
+                )
+                .index_only(["label", "priority"])
+                .policies(allow_all_policies()),
+        )
+        .build();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&schema).unwrap());
+    for (i, label) in ["x".repeat(100_000), "alpha".into(), "omega".into()]
+        .into_iter()
+        .enumerate()
+    {
+        let cells = BTreeMap::from([
+            ("label".into(), Value::String(label)),
+            (
+                "priority".into(),
+                Value::String(if i == 1 { "urgent" } else { "later" }.into()),
+            ),
+        ]);
+        block_on(db.insert(
+            "tasks",
+            cells,
+            InsertOptions {
+                row_id: Some(row(i as u8 + 1)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    for (key, direction, wanted) in [
+        ("label", OrderDirection::Desc, [row(3), row(2), row(1)]),
+        ("priority", OrderDirection::Asc, [row(2), row(1), row(3)]),
+    ] {
+        let query = Query::from("tasks").order_by(key, direction);
+        let read = |q: &jazz::db::PreparedQuery| block_on(db.all(q, ReadOpts::default())).unwrap();
+        let all = read(&db.prepare_query(&query).unwrap());
+        assert_eq!(all.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(), wanted);
+        let next = db
+            .prepare_query(&query.clone().after(cursor_fields(&all[1])))
+            .unwrap();
+        let (_, plan) = db.explain_query_plan(&next, None).unwrap();
+        assert!(unhashed(&plan).contains(&format!("({key},id)")), "{plan}");
+        assert_eq!(
+            read(&next).iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+            wanted[2..]
+        );
+        if key == "label" {
+            assert!(
+                db.prepare_query(&query.clone().after(cursor_fields(&all[2])))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("chunked text")
+            );
+        }
+    }
+}
+
+/// Alice sees each matching task once when multiple OR alternatives match it
+/// and the ordered query has a page window.
+#[test]
+fn overlapping_ordered_filters_apply_the_page_window_once() {
+    use jazz::query::{all_of, any_of, is_null};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&public_schema()).unwrap());
+    for id in 1..=3 {
+        insert_task(&db, row(id), "alice", 1, "task");
+    }
+    let mut alternatives = vec![all_of([is_null(col("rank"))])];
+    alternatives
+        .extend((0..5).map(|_| all_of([eq(col("owner"), lit(Value::String("alice".into())))])));
+    let query = Query::from("tasks")
+        .filter(any_of(alternatives))
+        .order_by("id", OrderDirection::Asc)
+        .offset(1)
+        .limit(2);
+    let rows = block_on(db.all(&db.prepare_query(&query).unwrap(), ReadOpts::default())).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+        [row(2), row(3)]
+    );
+}
+
+/// Alice resumes a TypeScript cursor on the Rust binding. The shared bytes
+/// pin the request format and an older decoder must refuse the entire request.
+#[test]
+fn cursor_query_v1_uses_the_rust_planner() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/cursor_query_v1.json")).unwrap();
+    let bytes = hex::decode(fixture["query_hex"].as_str().unwrap()).unwrap();
+    assert!(postcard::take_from_bytes::<String>(&bytes).is_err());
+    let schema = SchemaBuilder::new()
+        .table(tasks_table().index_only(["rank"]))
+        .build();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_file_db(dir.path(), &JazzSchema::new(&schema).unwrap());
+    insert_task(&db, row(1), "alice", 7, "before");
+    insert_task(&db, row(2), "alice", 7, "next");
+    let page = db.prepare_client_query(&bytes).unwrap();
+    let jazz_schema = JazzSchema::new(&schema).unwrap();
+    let query = page.query();
+    assert!(query.after.is_some() && query.filters.is_empty());
+    for (q, key) in [
+        (query.clone(), "query_hex"),
+        (query.clone().limit(25), "limited_query_hex"),
+    ] {
+        let pinned = hex::decode(fixture[key].as_str().unwrap()).unwrap();
+        assert_eq!(postcard::to_allocvec(&q).unwrap(), pinned);
+        assert_eq!(postcard::from_bytes::<Query>(&pinned).unwrap(), q);
+        let shape = q.validate(&jazz_schema).unwrap();
+        if q.limit.is_none() {
+            assert_eq!(
+                hex::encode(shape.canonical_bytes()),
+                fixture["shape_preimage_hex"].as_str().unwrap()
+            );
+        }
+        shape.bind(BTreeMap::new()).unwrap();
+        let mut later = q.clone();
+        later
+            .after
+            .as_mut()
+            .unwrap()
+            .insert("id".into(), Value::Uuid(row(2).0));
+        assert_ne!(
+            shape.shape_id(),
+            later.validate(&jazz_schema).unwrap().shape_id()
+        );
+        let mut first = q.clone();
+        first.after = None;
+        assert_ne!(
+            shape.shape_id(),
+            first.validate(&jazz_schema).unwrap().shape_id()
+        );
+    }
+
+    let rows = block_on(db.all(&page, ReadOpts::default())).unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.row_uuid()).collect::<Vec<_>>(),
+        [row(2)]
+    );
 }
