@@ -50,10 +50,19 @@ async function written(handWritten: string, files: { app: string; permissions: s
   return (await writeAppFiles(handWritten, files.permissions, { generated: { by } })).app;
 }
 
-/** Whether the jazz-napi under test takes encrypted text columns (the `e2ee-text-merge` gate). */
+/**
+ * Whether the jazz-napi under test takes encrypted text columns (the
+ * `e2ee-text-merge` gate). CI's gate-on job sets JAZZ_E2EE_TEXT_MERGE=1, where
+ * a gate-off binding is a failure, not a reason to test `main`'s refusal.
+ */
 async function textMergeGate(): Promise<boolean> {
   const napi = (await loadNapiModule()) as { __testE2eeTextMerge?: () => boolean };
-  return napi.__testE2eeTextMerge?.() === true;
+  const gated = napi.__testE2eeTextMerge?.() === true;
+  if (process.env.JAZZ_E2EE_TEXT_MERGE === "1" && !gated)
+    throw new Error(
+      "JAZZ_E2EE_TEXT_MERGE=1, but the jazz-napi under test is built without the gate",
+    );
+  return gated;
 }
 
 function withoutMarker(text: string): unknown {

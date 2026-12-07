@@ -84,7 +84,7 @@ pub(crate) fn not_found<T: crate::Table>(
     id: ObjectId,
 ) -> crate::Error {
     let message = error.to_string();
-    if message.contains("NotObserved") {
+    if row_not_observed(&message) {
         crate::Error::NotFound {
             table: T::NAME,
             id: id.uuid().to_string(),
@@ -94,6 +94,19 @@ pub(crate) fn not_found<T: crate::Table>(
     } else {
         error.into()
     }
+}
+
+/// Whether a write failed because this client can't see the row (code
+/// `NotObserved`), rather than for an encryption reason that shares the
+/// code: a key still being fetched (`key-pending`) or an encrypted text
+/// cell whose merge inputs aren't held yet (`merge-pending`, E2EE protocol
+/// §5.7). Those keep their reason, so the caller can wait and write again.
+#[doc(hidden)]
+pub fn row_not_observed(message: &str) -> bool {
+    message.contains("NotObserved")
+        && !["NotObserved: key-pending", "NotObserved: merge-pending"]
+            .iter()
+            .any(|reason| message.contains(reason))
 }
 
 /// How an update edits columns in place, as TS's `update` options do:
@@ -340,5 +353,24 @@ impl crate::transaction::OpenTransaction {
     ) -> Result<()> {
         self.on(move |tx| async move { tx.update_edited(id, update, edits) })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_not_observed;
+
+    /// An edit of an unseen row is "no such row"; one refused for want of a
+    /// key or of an encrypted text cell's merge inputs keeps its reason.
+    #[test]
+    fn only_an_unseen_row_is_not_found() {
+        assert!(row_not_observed("NotObserved: row 7 is not visible"));
+        assert!(!row_not_observed(
+            "NotObserved: key-pending: space s/p has no held key"
+        ));
+        assert!(!row_not_observed(
+            "NotObserved: merge-pending: `tasks.body` of row 7 has a merge whose inputs this device does not hold yet"
+        ));
+        assert!(!row_not_observed("WriteRejected: refused"));
     }
 }

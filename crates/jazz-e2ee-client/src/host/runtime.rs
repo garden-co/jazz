@@ -1153,6 +1153,12 @@ impl Encryption {
                 .collect();
             return Ok(json!({ "active": active, "queued": queued }));
         }
+        if op == "mergeResolutionMetrics" {
+            // Memory only: never waits for the loop's turn.
+            return Ok(merge_resolution_metrics_json(
+                &self.client.merge_resolution_metrics(),
+            ));
+        }
         // The delivery pass belongs to the loop, which takes its turn itself.
         // A space's row is a local catalogue lookup: it never waits for the
         // loop's work.
@@ -2762,6 +2768,25 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
     }
 }
 
+/// Resolving's metrics (protocol §5.7) as every binding's
+/// `mergeResolutionMetrics` answers them: counts, and the oldest unresolved
+/// mark's age in milliseconds (`null` when there is none).
+fn merge_resolution_metrics_json(metrics: &crate::MergeResolutionMetrics) -> Value {
+    json!({
+        "unresolved": metrics.unresolved,
+        "oldestUnresolvedMs": metrics
+            .oldest_unresolved
+            .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+        "inFlight": metrics.in_flight,
+        "resolvedByWriter": metrics.resolved_by_writer,
+        "resolvedByWrite": metrics.resolved_by_write,
+        "resolvedByFallback": metrics.resolved_by_fallback,
+        "adopted": metrics.adopted,
+        "retried": metrics.retried,
+        "refused": metrics.refused,
+    })
+}
+
 /// A future that settles as a JSON text, for a JS promise.
 pub type JsonFuture = Pin<Box<dyn Future<Output = Result<Value, String>>>>;
 
@@ -3704,6 +3729,35 @@ mod tests {
                 "type": "unsupported-account-key", "recordId": "record",
                 "signerId": "signer", "capability": "signing-version"
             })
+        );
+    }
+
+    /// Contract: every binding reads resolving's metrics with these names,
+    /// the oldest unresolved mark's age in whole milliseconds.
+    #[test]
+    fn merge_resolution_metrics_are_json_with_stable_names() {
+        let metrics = crate::MergeResolutionMetrics {
+            unresolved: 2,
+            oldest_unresolved: Some(std::time::Duration::from_micros(1_500_900)),
+            in_flight: 1,
+            resolved_by_writer: 3,
+            resolved_by_write: 4,
+            resolved_by_fallback: 5,
+            adopted: 6,
+            retried: 7,
+            refused: 8,
+        };
+        assert_eq!(
+            merge_resolution_metrics_json(&metrics),
+            json!({
+                "unresolved": 2, "oldestUnresolvedMs": 1500, "inFlight": 1,
+                "resolvedByWriter": 3, "resolvedByWrite": 4, "resolvedByFallback": 5,
+                "adopted": 6, "retried": 7, "refused": 8,
+            })
+        );
+        assert_eq!(
+            merge_resolution_metrics_json(&crate::MergeResolutionMetrics::default())["oldestUnresolvedMs"],
+            Value::Null
         );
     }
 

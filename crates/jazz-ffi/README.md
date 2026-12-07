@@ -489,6 +489,7 @@ Use `encryption_call(op, args_json)` for the runtime operations below. In C, pas
 | `spaceRow`                                                                                | Resolve the address of a space. Pass its `table` and row `id`, then use the returned `scopeId` and `identifier` in the member row.                                          |
 | `prepareSpace`, `retryWithCurrentKey`                                                     | Prepare a space for a write or retry the write with the current key.                                                                                                        |
 | `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |
+| `mergeResolutionMetrics`                                                                  | How saving merged values of encrypted text columns is going on this device: `unresolved`, `oldestUnresolvedMs` (or `null`), `inFlight`, and saved merges by trigger.         |
 
 `keysRotate` returns `{"delivered": number}` with the number of deliveries in the
 transaction that commits the new key, up to 100. The runtime delivers the key to the

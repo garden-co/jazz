@@ -15,7 +15,7 @@ import {
 import { fileURLToPath } from "node:url";
 import { basename, join, relative, resolve } from "node:path";
 import {
-  artifactFeatures,
+  artifactExtraFeatures,
   nativeArtifactFingerprint,
   verifyManifest,
   writeManifest,
@@ -611,8 +611,8 @@ export function buildArtifact(kind, profile = "release", extraArgs = []) {
   let published = false;
   const args = [
     ...selectedArgs,
-    ...(artifactFeatures(kind) === "default,rn-test-bridge"
-      ? ["--features", "rn-test-bridge"]
+    ...(artifactExtraFeatures(kind).length > 0
+      ? ["--features", artifactExtraFeatures(kind).join(",")]
       : []),
     ...extraArgs,
     ...(wasmStage ? ["--out-dir", wasmStage.outDir] : []),
