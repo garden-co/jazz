@@ -596,7 +596,7 @@ export function artifactFeatures(kind) {
     return "console_error_panic_hook,transport-compression-ruzstd";
   if (kind !== "napi") return "default";
   // Encrypted text merges, until they ship: the gate-on TypeScript job
-  // (dev/gates/local-ci-equivalent.mjs `typescript-e2ee-text-merge`) builds
+  // (dev/gates/local-ci-equivalent.mjs `e2ee-text-merge-napi`) builds
   // jazz-napi with `e2ee-text-merge`, under its own fingerprint.
   return [
     "default",

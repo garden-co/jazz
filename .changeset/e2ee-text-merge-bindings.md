@@ -13,4 +13,9 @@ Encrypted text merges in the bindings (still behind the `e2ee-text-merge` gate, 
 - **Fix:** in Rust and the FFI, a text edit (`edit_text`, `editedFrom`) of an encrypted text cell whose merge inputs aren't held yet now fails `merge-pending` instead of "no such row".
 - **Fix:** `migrations create` for a `schema.ts` project that adds an encrypted text column leaves Jazz's system tables (`__e2ee_merge_resolutions`) out of the migration, as the Rust writer does, and its witnesses' `s.bytes().merge(...)` (the column as stored) now loads.
 
-Without the gate nothing else changes.
+Outside the gate:
+
+- The `connectUpstream` fallback (a server `Hello` that names no authority) now takes every feature the carrier negotiated (compression, scope views, serializable branch reads, affix predicates, ...), where it took none.
+- `migrations create` for a `schema.ts` app leaves Jazz's system tables out of every migration, as the Rust writer already did.
+- The TS DSL lets a required `bytes` column take a text strategy (an encrypted text column as stored). Rust still refuses it on a plain column.
+- New API: `mergeResolutionMetrics` in every language and the `UnreadableCode` type.
