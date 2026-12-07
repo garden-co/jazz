@@ -210,9 +210,11 @@ A device account's key is an Ed25519 key. Its secret also derives a post-quantum
 together with that Ed25519 key, where a signature counts only if both halves verify. The first time
 an updated client signs in, it publishes that key through your backend, then signs in with it from
 then on. Every client does this once updated: browser and Node, React Native and Expo, and native
-apps (Swift, Kotlin, Go). Every device of the account derives the same key from the same secret, so a
-restored key or a second device publishes again with no effect and signs in the same way. Nothing in
-your app code changes.
+apps (Swift, Kotlin, Go). Every device of the account derives the same key from the same secret. A
+second device, or a device restoring the key with `restoreDeviceAccount`, publishes it again before it
+signs in or looks the account up (publishing the same key again changes nothing), then signs in with
+it, under every setting. A device on an older client can't, so under `"unpublished-only"` and
+`"refuse"` it needs the update too. Nothing in your app code changes.
 
 Older clients keep signing in with Ed25519, and so does an updated one whose backend predates
 published keys. Which of those sign-ins your app still accepts is `deviceAccounts.classicalKeys` on
@@ -265,10 +267,26 @@ await jazz.deviceAccounts.setClassicalKeys("unpublished-only"); // resolves with
 
 Once an account has published, `db.getDeviceAccountProof()` returns a post-quantum proof too, and only
 `createJazz` from this version on checks it (`forReqUser`, `accountFor`, `withAttribution`). If more
-than one backend checks these proofs, update all of them before your clients.
+than one backend checks these proofs, update all of them before your clients. A device keeps a mark
+that its key is published on your server. If the server no longer has the key (a reset or restored
+core, an app re-imported under the same id), the device's next refused sign-in drops the mark and
+publishes again, and the proofs it hands out after that are good again.
 
-Under `"accept"` and `"unpublished-only"` an account is only as safe as Ed25519 for whoever can still
-sign in with it. Data encrypted end to end is not covered by this switch yet.
+### Risks and limits
+
+- **The first publish.** Under `"accept"` and `"unpublished-only"`, an account that hasn't published
+  yet is only as safe as Ed25519: whoever holds its key can publish their own post-quantum key for it
+  first, and a published key can't be changed. Jazz accepts this risk while no practical attack on
+  Ed25519 is known.
+- **Clients that skip your backend.** Only clients that publish through `createJazz` or a Rust
+  `Endpoint` get a post-quantum key. A client that talks straight to a core stays on Ed25519, so
+  under `"refuse"` every existing account is locked out for it.
+- **Transient failures.** A publish that fails or takes longer than 5 seconds leaves that sign-in on
+  Ed25519. Under `"unpublished-only"` or `"refuse"`, the client publishes once more after the refusal
+  and signs in again with the post-quantum key; if that is refused too, `"update_required"` stays.
+- **Stale marks.** Published marks are kept per server, and a mark whose key the server no longer has
+  heals on the next sign-in, as above.
+- **End-to-end encryption.** Data encrypted end to end is not covered by this switch yet.
 
 ## Permissions by auth mode
 

@@ -39,6 +39,14 @@ identity's account if it has none, and stores the first key per identity and mec
 again succeeds, another key is refused (409). A backend or core from before published keys answers
 404 and the client stays on Ed25519.
 
+A 200 counts only with the backend's answer (`{"account", "published": true}`); the client then keeps
+a mark, per server registry URL, audience and subject, and signs in with the composite key. A
+restore (`restoreDeviceAccount`) publishes before its founding lookup, so the lookup's proof is
+composite. A composite sign-in or lookup the server refuses as invalid drops the subject's marks and
+publishes again (the server may have lost the key). An Ed25519 sign-in refused with
+`post_quantum_required` (its publish failed or timed out) publishes once more and retries; a second
+such refusal is final.
+
 A composite sign-in token is a JWT with header `alg: "ML-DSA-65-Ed25519"`, `jazz_mech` and
 `jazz_mech_v`, the usual claims and no embedded key (context `jazz-local-first-token-v1`). Verifiers
 look up the account's published key; a composite token for an account with none is refused, never
