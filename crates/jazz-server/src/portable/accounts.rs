@@ -788,6 +788,10 @@ pub struct DeviceAccountSettings {
 pub struct EncryptionSettingsRequest {
     #[serde(default, rename = "classicalKeys")]
     pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
 }
 
 /// What `encryption-settings` answers: the stage, not its cuts (which only
@@ -827,8 +831,9 @@ impl EncryptionCore for WithoutCore {
 }
 
 /// `encryption-settings`: store what the request sets (with `core`'s
-/// position as a stricter stage's cut) and tell `core`'s clients, then
-/// answer the setting in force.
+/// position as a stricter stage's cut; a lower stage only with
+/// `allowLowering`) and tell `core`'s clients, then answer the setting in
+/// force.
 pub async fn encryption_settings_route(
     storage: &Storage<impl SqlConnection + Send>,
     request: EncryptionSettingsRequest,
@@ -839,7 +844,7 @@ pub async fn encryption_settings_route(
             let now = core.accepted_through().map_err(registry_failure)?;
             let settings = storage
                 .scope("jazz_encryption_settings", async |storage| {
-                    encryption_settings::store(storage, next, now).await
+                    encryption_settings::store(storage, next, now, request.allow_lowering).await
                 })
                 .await
                 .map_err(|error| registry_failure(unavailable(error)))?;

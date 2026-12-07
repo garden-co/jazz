@@ -7,6 +7,7 @@
 use super::*;
 use crate::portable::accounts::{self as registry, RegistryError};
 use crate::portable::backend_signing_key as signing;
+use crate::portable::encryption_settings::ClassicalKeys;
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Principal};
 
 type JobReply<T> = oneshot::Sender<Result<T, String>>;
@@ -195,9 +196,11 @@ pub(crate) enum HostJob {
     ),
     /// Set the encryption stage at the core's accepted position and tell
     /// the core, in one step of the store's thread (no commit lands
-    /// between). Without a running core, only a store with no schema.
+    /// between). Without a running core, only a store with no schema. The
+    /// stage, and whether it may lower the stored one.
     SetEncryptionSettings(
         crate::portable::encryption_settings::ClassicalKeys,
+        bool,
         WriteReply<crate::portable::encryption_settings::EncryptionSettings>,
     ),
     /// `(total, published)` device counts over the running core's rows;
@@ -255,11 +258,12 @@ impl HostJob {
                 },
                 reply,
             ),
-            Self::SetEncryptionSettings(next, reply) => {
+            Self::SetEncryptionSettings(next, allow_lowering, reply) => {
                 let _ = reply.send(state.core_db().and_then(|db| {
                     let now = db.map_or(0, Db::accepted_through);
                     let settings = state.written("jazz_encryption_settings", async |conn| {
-                        crate::portable::encryption_settings::store(conn, next, now).await
+                        crate::portable::encryption_settings::store(conn, next, now, allow_lowering)
+                            .await
                     })?;
                     if db.is_some()
                         && let State::Running(owner) = state
@@ -337,6 +341,9 @@ pub(super) struct StoreThread {
     pub(super) fault: Arc<Mutex<Option<String>>>,
     /// The app the store serves (see [`AppStore::set_app`]).
     pub(super) app: Arc<Mutex<Option<String>>>,
+    /// The encryption stage the app's backend configured (see
+    /// [`AppStore::configure_encryption`]).
+    pub(super) encryption_configured: Arc<Mutex<Option<ClassicalKeys>>>,
     /// The running runtime's held-rows gauge (see [`AppStore::held_rows`]).
     pub(super) held: HeldGauge,
     /// Tests: runtime ticks so far.
@@ -778,6 +785,8 @@ impl AppStore {
         let tick_queued = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(None));
         let app = Arc::new(Mutex::new(None));
+        let encryption_configured = Arc::new(Mutex::new(None));
+        let thread_encryption_configured = Arc::clone(&encryption_configured);
         let held = HeldGauge::default();
         let (thread_provider, thread_ticks, thread_fault, thread_app, thread_held) = (
             Arc::clone(&provider),
@@ -816,6 +825,7 @@ impl AppStore {
                     tick_queued: thread_ticks,
                     fault: thread_fault,
                     app: thread_app,
+                    encryption_configured: thread_encryption_configured,
                     held: thread_held,
                     state: State::Idle(Ok(file)),
                     started: None,
@@ -848,6 +858,7 @@ impl AppStore {
                 tick_queued,
                 fault,
                 app,
+                encryption_configured,
                 held,
                 #[cfg(test)]
                 ticks,
@@ -860,6 +871,16 @@ impl AppStore {
     pub fn set_app(&self, app: impl Into<String>) {
         if let Ok(mut slot) = self.inner.app.lock() {
             *slot = Some(app.into());
+        }
+    }
+
+    /// The `encryption.classicalKeys` the app's backend configured for a
+    /// core it opens itself: stored when the runtime opens on a store that
+    /// holds no stage yet, in place of the one the core would decide.
+    /// Takes effect when the runtime next opens.
+    pub fn configure_encryption(&self, stage: ClassicalKeys) {
+        if let Ok(mut slot) = self.inner.encryption_configured.lock() {
+            *slot = Some(stage);
         }
     }
 
@@ -1125,6 +1146,7 @@ pub(super) struct StoreLoop<C: jazz::storage::SqlConnection + Send> {
     pub(super) tick_queued: Arc<AtomicBool>,
     pub(super) fault: Arc<Mutex<Option<String>>>,
     pub(super) app: Arc<Mutex<Option<String>>>,
+    pub(super) encryption_configured: Arc<Mutex<Option<ClassicalKeys>>>,
     pub(super) held: HeldGauge,
     pub(super) state: State<C>,
     /// What the running runtime was opened with, to restart it.
@@ -1325,6 +1347,10 @@ impl<C: jazz::storage::SqlConnection + Send> StoreLoop<C> {
                     self.app.lock().ok().and_then(|app| app.clone()),
                     self.provider.open_reader().is_ok(),
                     initial,
+                    self.encryption_configured
+                        .lock()
+                        .ok()
+                        .and_then(|stage| *stage),
                 )
             }))
             .unwrap_or_else(|panic| {

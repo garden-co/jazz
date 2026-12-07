@@ -54,6 +54,7 @@ enum Request {
     ),
     EncryptionSettings(
         Option<ClassicalKeys>,
+        bool,
         oneshot::Sender<Result<EncryptionSettings, RegistryError>>,
     ),
     EncryptionKeyCounts(oneshot::Sender<Result<EncryptionKeyCounts, RegistryError>>),
@@ -189,8 +190,9 @@ impl AccountRegistryOwner {
                             let _ =
                                 response.send(registry.set_classical_keys(stage, allow_lowering));
                         }
-                        Request::EncryptionSettings(next, response) => {
-                            let _ = response.send(registry.encryption_settings(next));
+                        Request::EncryptionSettings(next, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.encryption_settings(next, allow_lowering));
                         }
                         Request::EncryptionKeyCounts(response) => {
                             let _ = response.send(registry.encryption_key_counts());
@@ -366,12 +368,14 @@ impl AccountRegistryOwner {
             .await
     }
 
-    /// Set the encryption stage to `next` if given; the settings in force.
+    /// Set the encryption stage to `next` if given (lowering it only if
+    /// `allow_lowering`); the settings in force.
     pub(crate) async fn encryption_settings(
         &self,
         next: Option<ClassicalKeys>,
+        allow_lowering: bool,
     ) -> Result<EncryptionSettings, RegistryError> {
-        self.ask(|reply| Request::EncryptionSettings(next, reply))
+        self.ask(|reply| Request::EncryptionSettings(next, allow_lowering, reply))
             .await
     }
 

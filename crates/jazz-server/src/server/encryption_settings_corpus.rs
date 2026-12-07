@@ -147,7 +147,7 @@ async fn stored(server: &BuiltServer) -> EncryptionSettings {
         .accounts
         .as_ref()
         .expect("registry")
-        .encryption_settings(None)
+        .encryption_settings(None, false)
         .await
         .unwrap()
 }
@@ -214,7 +214,11 @@ async fn write_corpus(fixture: &str, loosen: bool) {
         println!("REFUSE_FROM: {}", accept_a_note(&server).await);
         settings(&server, json!({ "classicalKeys": "refuse" })).await;
         if loosen {
-            settings(&server, json!({ "classicalKeys": "accept" })).await;
+            settings(
+                &server,
+                json!({ "classicalKeys": "accept", "allowLowering": true }),
+            )
+            .await;
         }
         server.shutdown().await;
     }
@@ -249,7 +253,11 @@ async fn pinned_encryption_settings_read_back_and_accept_current_writes() {
     );
     assert_eq!(stored(&server).await, refused);
     assert_eq!(told(&server).await, Some(refused.stage()));
-    settings(&server, json!({ "classicalKeys": "unpublished-only" })).await;
+    settings(
+        &server,
+        json!({ "classicalKeys": "unpublished-only", "allowLowering": true }),
+    )
+    .await;
     server.shutdown().await;
 
     let server = open(dir.path()).await;
