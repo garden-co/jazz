@@ -3078,6 +3078,43 @@ pub fn tail_base_descriptor(value: &LargeValueRef) -> Result<LargeValueRef, Erro
     Ok(replay)
 }
 
+/// The digest of `value`'s tail base (the descriptor with its tail undone)
+/// and, for each `k` that `want` asks for, the digest of that base with
+/// the first `k` edits of the tail: two descriptors whose digests at `k`
+/// match have the same base and the same first `k` edits. `want` is asked
+/// for each `k` from 1 to the tail's length, with the base digest.
+pub fn edit_tail_digests(
+    value: &LargeValueRef,
+    mut want: impl FnMut(&[u8; 32], usize) -> bool,
+) -> Result<([u8; 32], Vec<(usize, [u8; 32])>), Error> {
+    const DOMAIN: &[u8] = b"jazz-large-value-edit-tail-prefix-v1";
+    let base = encode_large_value_ref(&tail_base_descriptor(value)?)?;
+    let mut hasher = crate::sha256::Hasher::new();
+    hasher.update(&(DOMAIN.len() as u64).to_le_bytes());
+    hasher.update(DOMAIN);
+    hasher.update(&(base.len() as u64).to_le_bytes());
+    hasher.update(&base);
+    let base = *hasher.finalize().as_bytes();
+    let mut prefixes = Vec::new();
+    for (index, edit) in value.edit_tail.iter().enumerate() {
+        for field in [
+            edit.offset,
+            edit.delete_length,
+            edit.utf16_offset,
+            edit.delete_utf16_length,
+            edit.insert_utf16_length,
+            edit.insert_bytes.len() as u64,
+        ] {
+            hasher.update(&field.to_le_bytes());
+        }
+        hasher.update(&edit.insert_bytes);
+        if want(&base, index + 1) {
+            prefixes.push((index + 1, *hasher.finalize().as_bytes()));
+        }
+    }
+    Ok((base, prefixes))
+}
+
 /// Reconstruct and replay an untrusted descriptor's tail against its immutable
 /// base tree. Shape validation alone cannot prove that text UTF-16 coordinates
 /// describe the same byte splice, or that a JSON edit is a whole-value replace.
@@ -3085,9 +3122,47 @@ pub fn validate_edit_tail_attempt(
     value: &LargeValueRef,
     inputs: &mut ChunkInputs,
 ) -> Result<(), AttemptError> {
-    let mut replay = tail_base_descriptor(value)?;
+    validate_edit_tail_from_attempt(value, 0, inputs)
+}
 
-    for expected in &value.edit_tail {
+/// [`validate_edit_tail_attempt`] for a descriptor whose tail base and
+/// first `from` tail edits are those of a descriptor whose tail already
+/// replayed (matched by [`edit_tail_digests`]): the replay starts after
+/// them, from the state the full replay reaches there. Each replay step is
+/// a function of the descriptor it extends and the authenticated tree
+/// alone, so the outcome is the full replay's.
+pub fn validate_edit_tail_from_attempt(
+    value: &LargeValueRef,
+    from: usize,
+    inputs: &mut ChunkInputs,
+) -> Result<(), AttemptError> {
+    let mut replay = tail_base_descriptor(value)?;
+    let from = from.min(value.edit_tail.len());
+    // The full replay's state after the first `from` edits: the base with
+    // those edits pushed and the lengths they make, as
+    // `replace_tail_with_bounds_attempt` computes them.
+    for edit in &value.edit_tail[..from] {
+        let inserted = u64::try_from(edit.insert_bytes.len()).map_err(|_| Error::MetricOverflow)?;
+        replay.byte_length = replay
+            .byte_length
+            .checked_sub(edit.delete_length)
+            .and_then(|length| length.checked_add(inserted))
+            .ok_or(Error::MetricOverflow)?;
+        replay.utf16_length = match replay.kind {
+            LargeValueKind::Bytes => None,
+            LargeValueKind::String | LargeValueKind::Json => Some(
+                replay
+                    .utf16_length
+                    .ok_or(Error::MalformedScalar)?
+                    .checked_sub(edit.delete_utf16_length)
+                    .and_then(|length| length.checked_add(edit.insert_utf16_length))
+                    .ok_or(Error::MetricOverflow)?,
+            ),
+        };
+        replay.edit_tail.push(edit.clone());
+    }
+
+    for expected in &value.edit_tail[from..] {
         let outcome = replace_tail_with_bounds_attempt(
             &replay,
             expected.offset,
@@ -8264,6 +8339,417 @@ mod tests {
                 assert_eq!(mapped, logical[range]);
             }
         }
+    }
+}
+
+/// Unit tests, not black-box ones: resuming a replay is only reachable
+/// through an authority's cache of checked tails, whose hits no public API
+/// shows, so the equivalence is checked on the replay itself.
+#[cfg(test)]
+mod resumed_replay_tests {
+    use super::*;
+
+    struct Tree(PreparedLargeValue);
+
+    impl Tree {
+        fn run<T>(
+            &self,
+            mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+        ) -> Result<T, Error> {
+            let mut inputs = ChunkInputs::default();
+            loop {
+                match attempt(&mut inputs) {
+                    Ok(value) => return Ok(value),
+                    Err(AttemptError::Blocked) => {
+                        for request in inputs.take_missing_chunks() {
+                            let chunk = self
+                                .0
+                                .staged_chunks
+                                .iter()
+                                .find(|chunk| chunk.node_ref.object_hash.0 == request.object_hash)
+                                .expect("a node of the value");
+                            inputs.install_chunk(request, chunk.encoded.clone().into());
+                        }
+                    }
+                    Err(AttemptError::LargeValue(error)) => return Err(error),
+                }
+            }
+        }
+    }
+
+    /// A xorshift generator: deterministic cases without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound.max(1)
+        }
+    }
+
+    /// Resuming a replay after any prefix that replays (as a cached check
+    /// would) gives the full replay's verdict, for valid tails and for tails
+    /// with one field of one edit, or the value's lengths, altered.
+    ///
+    /// ```text
+    /// valid tail ── alter one field at edit i ──► verdict(from 0) == verdict(from k), k ≤ i
+    /// ```
+    #[test]
+    fn a_resumed_replay_matches_the_full_replay() {
+        let text: String = "zero 😀 one é two ".repeat(4_000);
+        let tree = Tree(prepare(LargeValueKind::String, text.as_bytes()).unwrap());
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..12 {
+            // A valid tail of 2 to 9 edits, at character boundaries.
+            let mut value = tree.0.value_ref.clone();
+            for _ in 0..(2 + rng.below(8)) {
+                let mut at = rng.below(value.byte_length);
+                let current = tree
+                    .run(|inputs| materialize_attempt(&value, inputs))
+                    .unwrap();
+                let current = String::from_utf8(current).unwrap();
+                while !current.is_char_boundary(at as usize) {
+                    at -= 1;
+                }
+                let mut end = (at + rng.below(6)).min(value.byte_length);
+                while !current.is_char_boundary(end as usize) {
+                    end += 1;
+                }
+                let insert = ["", "x", "é", "😀", "ab"][rng.below(5) as usize];
+                let outcome = tree
+                    .run(|inputs| {
+                        replace_tail_attempt(
+                            &value,
+                            at,
+                            end - at,
+                            insert.as_bytes().to_vec(),
+                            inputs,
+                        )
+                    })
+                    .unwrap();
+                let (TailEditOutcome::Updated(next) | TailEditOutcome::ConsolidationRequired(next)) =
+                    outcome;
+                value = next;
+            }
+            let n = value.edit_tail.len();
+            // Unaltered, then one alteration at a random edit.
+            let mut altered = value.clone();
+            let at = rng.below(n as u64) as usize;
+            let edit = &mut altered.edit_tail[at];
+            match case % 6 {
+                0 => edit.offset += 1,
+                1 => edit.utf16_offset += 1,
+                2 => {
+                    edit.delete_utf16_length += 1;
+                    altered.utf16_length = altered.utf16_length.map(|units| units - 1);
+                }
+                3 => edit.insert_utf16_length += 1,
+                4 => edit.delete_length += 1,
+                _ => altered.byte_length += 1,
+            }
+            // A cached check matches only with the same tail base: an
+            // alteration that moves the base (undoing the tail by its
+            // claimed lengths) leaves no checked prefix at all.
+            let same_base =
+                tail_base_descriptor(&altered).ok() == tail_base_descriptor(&value).ok();
+            let checked = if same_base { at } else { 0 };
+            for (candidate, valid_prefix) in [(&value, n), (&altered, checked)] {
+                let full = tree.run(|inputs| validate_edit_tail_attempt(candidate, inputs));
+                for from in 0..=valid_prefix {
+                    let resumed =
+                        tree.run(|inputs| validate_edit_tail_from_attempt(candidate, from, inputs));
+                    assert_eq!(
+                        resumed.is_ok(),
+                        full.is_ok(),
+                        "case {case}, from {from}: {resumed:?} vs {full:?}"
+                    );
+                }
+            }
+            assert!(
+                tree.run(|inputs| validate_edit_tail_attempt(&value, inputs))
+                    .is_ok()
+            );
+        }
+    }
+
+    /// Two descriptors share a digest at `k` exactly when they share the
+    /// tail base and the first `k` edits.
+    #[test]
+    fn tail_digests_name_the_base_and_the_edits() {
+        let tree = Tree(prepare(LargeValueKind::String, "abc ".repeat(30_000).as_bytes()).unwrap());
+        let edit = |value: &LargeValueRef, at: u64, insert: &str| match tree
+            .run(|inputs| replace_tail_attempt(value, at, 0, insert.as_bytes().to_vec(), inputs))
+            .unwrap()
+        {
+            TailEditOutcome::Updated(next) => next,
+            TailEditOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+        };
+        let one = edit(&tree.0.value_ref, 10, "x");
+        let two = edit(&one, 20, "y");
+        let other = edit(&one, 20, "z");
+        let digests = |value: &LargeValueRef| edit_tail_digests(value, |_, _| true).unwrap();
+        let (base_one, one) = digests(&one);
+        let (base_two, two) = digests(&two);
+        let (base_other, other) = digests(&other);
+        assert_eq!(base_one, base_two);
+        assert_eq!(base_two, base_other);
+        assert_eq!(one[0], two[0], "the same first edit");
+        assert_eq!(two[0], other[0]);
+        assert_ne!(two[1], other[1], "different second edits");
+
+        // Every field of an edit is in the digest: altering any one of them,
+        // with the value's lengths moved so the tail base stays put (as a
+        // cancelling lie would), changes it, or leaves a descriptor too
+        // malformed to digest at all (which then matches nothing).
+        let alter: [fn(&mut ReplaceEdit); 7] = [
+            |edit| edit.offset += 1,
+            |edit| edit.delete_length += 1,
+            |edit| edit.insert_bytes.push(b'q'),
+            |edit| edit.utf16_offset += 1,
+            |edit| edit.delete_utf16_length += 1,
+            |edit| edit.insert_utf16_length += 1,
+            |edit| edit.insert_bytes[0] = b'w',
+        ];
+        let genuine = match tree
+            .run(|inputs| replace_tail_attempt(&tree.0.value_ref, 10, 2, b"xy".to_vec(), inputs))
+            .unwrap()
+        {
+            TailEditOutcome::Updated(next) => next,
+            TailEditOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+        };
+        let (genuine_base, genuine_prefixes) = edit_tail_digests(&genuine, |_, _| true).unwrap();
+        let mut digested = 0;
+        for (index, alter) in alter.iter().enumerate() {
+            let mut altered = genuine.clone();
+            alter(&mut altered.edit_tail[0]);
+            let (base, base_utf16) = tail_base_lengths(&genuine).unwrap();
+            let (moved, moved_utf16) = tail_base_lengths(&altered).unwrap();
+            altered.byte_length = altered.byte_length + base - moved;
+            altered.utf16_length = altered
+                .utf16_length
+                .zip(base_utf16.zip(moved_utf16))
+                .map(|(units, (base, moved))| units + base - moved);
+            let Ok((altered_base, altered_prefixes)) = edit_tail_digests(&altered, |_, _| true)
+            else {
+                continue;
+            };
+            digested += 1;
+            assert_eq!(
+                altered_base, genuine_base,
+                "field {index}: the base is kept"
+            );
+            assert_ne!(altered_prefixes[0], genuine_prefixes[0], "field {index}");
+        }
+        assert!(digested >= 5, "{digested} alterations digested");
+    }
+}
+
+#[cfg(test)]
+mod review_tail_resume_equivalence {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    fn run<T>(
+        prepared: &PreparedLargeValue,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        let mut inputs = ChunkInputs::default();
+        for c in &prepared.staged_chunks {
+            inputs.install_chunk(
+                ChunkRequest {
+                    object_hash: c.node_ref.object_hash.0,
+                },
+                c.encoded.clone().into(),
+            );
+        }
+        loop {
+            match attempt(&mut inputs) {
+                Ok(value) => return Ok(value),
+                Err(AttemptError::Blocked) => {
+                    let missing = inputs.take_missing_chunks();
+                    if missing.is_empty() {
+                        panic!("blocked with nothing missing");
+                    }
+                    for request in missing {
+                        let chunk = prepared
+                            .staged_chunks
+                            .iter()
+                            .find(|c| c.node_ref.object_hash.0 == request.object_hash)
+                            .expect("node");
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Emulates `Chunks::{note_validated_tail, validated_prefix}`.
+    #[derive(Default)]
+    struct Noted(HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>);
+    impl Noted {
+        fn note(&mut self, value: &LargeValueRef) {
+            let n = value.edit_tail.len();
+            if n == 0 {
+                return;
+            }
+            let (base, p) = edit_tail_digests(value, |_, at| at == n).unwrap();
+            self.0
+                .entry(base)
+                .or_default()
+                .entry(n)
+                .or_default()
+                .insert(p.last().unwrap().1);
+        }
+        fn prefix(&self, value: &LargeValueRef) -> usize {
+            let Ok((base, p)) = edit_tail_digests(value, |_, _| true) else {
+                return 0;
+            };
+            let Some(lengths) = self.0.get(&base) else {
+                return 0;
+            };
+            p.iter()
+                .rev()
+                .find(|(k, d)| lengths.get(k).is_some_and(|s| s.contains(d)))
+                .map_or(0, |(k, _)| *k)
+        }
+    }
+
+    fn boundaries(s: &str) -> Vec<u64> {
+        let mut b: Vec<u64> = s.char_indices().map(|(i, _)| i as u64).collect();
+        b.push(s.len() as u64);
+        b
+    }
+
+    #[test]
+    fn resumed_validation_matches_full_validation() {
+        let alphabet = ["a", "b", "é", "😀", "z", "\n"];
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut checked = 0usize;
+        let mut resumed = 0usize;
+        let mut refused = 0usize;
+        for round in 0..4 {
+            let mut text = String::new();
+            for _ in 0..(LEAF_TARGET_BYTES + round * 101) / 2 {
+                text.push_str(alphabet[rng.below(alphabet.len() as u64) as usize]);
+            }
+            let prepared = prepare(LargeValueKind::String, text.as_bytes()).unwrap();
+            let mut noted = Noted::default();
+            let mut value = prepared.value_ref.clone();
+            let mut chain = vec![value.clone()];
+            for _ in 0..10 {
+                let b = boundaries(&text);
+                let at = b[rng.below(b.len() as u64) as usize];
+                let ends: Vec<u64> = b
+                    .iter()
+                    .copied()
+                    .filter(|e| *e >= at && *e <= at + 12)
+                    .collect();
+                let end = ends[rng.below(ends.len() as u64) as usize];
+                let ins: String = (0..rng.below(4))
+                    .map(|_| alphabet[rng.below(6) as usize])
+                    .collect();
+                let TailEditOutcome::Updated(next) = run(&prepared, |i| {
+                    replace_tail_attempt(&value, at, end - at, ins.as_bytes().to_vec(), i)
+                })
+                .unwrap() else {
+                    break;
+                };
+                text.replace_range(at as usize..end as usize, &ins);
+                value = next;
+                // Note some (not all) chain values, as admits/derivations would.
+                if rng.below(3) != 0 {
+                    noted.note(&value);
+                }
+                chain.push(value.clone());
+            }
+            for target in &chain {
+                for variant in 0..14 {
+                    let mut w = target.clone();
+                    let n = w.edit_tail.len();
+                    if n > 0 && variant > 0 {
+                        let j = rng.below(n as u64) as usize;
+                        let cancel = variant % 2 == 0;
+                        let e = &mut w.edit_tail[j];
+                        let (db, du): (i64, i64) = match variant / 2 {
+                            0 => {
+                                e.offset = e.offset.wrapping_add(1);
+                                (0, 0)
+                            }
+                            1 => {
+                                e.utf16_offset = e.utf16_offset.wrapping_add(1);
+                                (0, 0)
+                            }
+                            2 => {
+                                e.delete_utf16_length = e.delete_utf16_length.wrapping_add(1);
+                                (0, -1)
+                            }
+                            3 => {
+                                e.insert_utf16_length = e.insert_utf16_length.wrapping_add(1);
+                                (0, 1)
+                            }
+                            4 => {
+                                e.insert_bytes.push(b'q');
+                                e.insert_utf16_length += 1;
+                                (1, 1)
+                            }
+                            5 => {
+                                e.delete_length = e.delete_length.wrapping_add(1);
+                                (-1, 0)
+                            }
+                            _ => {
+                                e.offset = e.offset.saturating_sub(1);
+                                (0, 0)
+                            }
+                        };
+                        if !cancel {
+                            // leave final lengths alone: base shifts
+                        } else {
+                            w.byte_length = (w.byte_length as i64 + db) as u64;
+                            if let Some(u) = &mut w.utf16_length {
+                                *u = (*u as i64 + du) as u64;
+                            }
+                        }
+                    }
+                    let full = run(&prepared, |i| validate_edit_tail_attempt(&w, i));
+                    let from = noted.prefix(&w);
+                    let part = run(&prepared, |i| validate_edit_tail_from_attempt(&w, from, i));
+                    assert_eq!(
+                        full.is_ok(),
+                        part.is_ok(),
+                        "round {round} variant {variant} from {from}: {full:?} vs {part:?}"
+                    );
+                    checked += 1;
+                    if from > 0 {
+                        resumed += 1;
+                    }
+                    if full.is_err() {
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("checked {checked}, resumed {resumed}, refused {refused}");
+        assert!(resumed > 50 && refused > 50);
     }
 }
 
