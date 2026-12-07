@@ -1366,6 +1366,40 @@ mod tests {
     const ADMIN: (&str, &str) = ("x-jazz-admin-secret", JazzServer::ADMIN_SECRET);
     const BACKEND: (&str, &str) = ("x-jazz-backend-secret", JazzServer::BACKEND_SECRET);
 
+    /// An app that encrypts one column: its schema with Jazz's system
+    /// tables and its permissions, and its encryption declarations.
+    fn encrypted_app() -> (
+        jazz::tools::public_schema::Schema,
+        jazz::tools::deployment::artifact::DeclaredEncryption,
+    ) {
+        const APP: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": {
+            "projects": { "columns": { "name": "string", "ownerId": "uuid" } },
+            "tasks": {
+                "columns": { "projectId": "uuid", "title": "bytes" },
+                "relations": { "project": { "rel": "projects", "column": "projectId" } },
+                "encryption": { "space": "projectId", "scope": "projects",
+                    "columns": { "title": "string" } }
+            }
+        } }"#;
+        const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": {
+            "projects": {
+                "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)",
+                "insert": "$createdBy.account = session.user",
+                "update": "ownerId = session.user"
+            },
+            "tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }
+        } }"#;
+        let app = jazz::tools::deployment::artifact::load(APP.as_bytes(), PERMISSIONS.as_bytes())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut source = app.current_schema().clone();
+        for (table, policies) in app.permissions() {
+            source.get_mut(table).unwrap().policies = policies.clone();
+        }
+        (source, app.encryption().clone())
+    }
+
     /// The app's backend sets `encryption.classicalKeys` with its admin
     /// secret (never the backend secret) through `encryption-settings`;
     /// `{}` reads it back without its cuts, a body naming anything else is
@@ -1436,8 +1470,9 @@ mod tests {
 
     /// An app that declares encryption: `encryption-key-counts` counts the
     /// devices with a key row, and of those the ones that committed to both
-    /// post-quantum mechanisms as devices. Rows written by the core itself
-    /// here, as the counts read rows and never verify them.
+    /// post-quantum mechanisms as devices, beside the stage the new app's
+    /// core decided (`refuse`). Rows written by the core itself here, as
+    /// the counts read rows and never verify them.
     ///
     /// ```text
     /// alice's device: key row ───────────────────────────► unpublished
@@ -1450,34 +1485,10 @@ mod tests {
         use jazz::tools::deployment::artifact::system_tables::{COMMITMENTS, DEVICE_KEYS};
         use std::collections::BTreeMap;
 
-        const APP: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
-            "tables": {
-                "projects": { "columns": { "name": "string", "ownerId": "uuid" } },
-                "tasks": {
-                    "columns": { "projectId": "uuid", "title": "bytes" },
-                    "relations": { "project": { "rel": "projects", "column": "projectId" } },
-                    "encryption": { "space": "projectId", "scope": "projects",
-                        "columns": { "title": "string" } }
-                }
-            } }"#;
-        const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
-            "tables": {
-                "projects": {
-                    "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)",
-                    "insert": "$createdBy.account = session.user",
-                    "update": "ownerId = session.user"
-                },
-                "tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }
-            } }"#;
-        let app = jazz::tools::deployment::artifact::load(APP.as_bytes(), PERMISSIONS.as_bytes())
-            .unwrap_or_else(|error| panic!("{error}"));
-        let mut source = app.current_schema().clone();
-        for (table, policies) in app.permissions() {
-            source.get_mut(table).unwrap().policies = policies.clone();
-        }
+        let (source, encryption) = encrypted_app();
         let core = JazzServer::builder()
             .with_schema(source)
-            .with_encryption(app.encryption().clone())
+            .with_encryption(encryption)
             .start()
             .await
             .expect("start an encrypted app");
@@ -1495,7 +1506,7 @@ mod tests {
                 StatusCode::OK,
                 serde_json::json!({
                     "total": total, "published": published,
-                    "unpublished": total - published, "classicalKeys": "accept",
+                    "unpublished": total - published, "classicalKeys": "refuse",
                 }),
             )
         };
@@ -1555,6 +1566,289 @@ mod tests {
         insert(DEVICE_KEYS, key(carol)).await;
         insert(COMMITMENTS, commitment(carol, "jazz.sign.mldsa65-ed25519")).await;
         assert_eq!(counts().await, answer(3, 1), "bob committed to both");
+        core.shutdown().await;
+    }
+
+    /// The settings `core` stores, read from its own store.
+    async fn stored_settings(
+        core: &JazzServer,
+    ) -> crate::portable::encryption_settings::EncryptionSettings {
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .with_db_for_test(|db| {
+                jazz::db::block_on(db.host_write("test_read", async |conn| {
+                    crate::portable::encryption_settings::read(conn).await
+                }))
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The stage `core` tells its clients.
+    async fn told_stage(core: &JazzServer) -> Option<jazz::protocol::EncryptionStage> {
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .with_db_for_test(|db| Ok(db.encryption_stage()))
+            .await
+            .unwrap()
+    }
+
+    /// Whether `core` serves a client whose link cannot read the stage.
+    async fn admits_older_clients(core: &JazzServer) -> bool {
+        let older = jazz::wire::FEATURE_TYPED_ERROR_REASON;
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .admits_link_for_test(older)
+            .await
+            .unwrap()
+    }
+
+    /// Insert a device key row, so the app holds E2EE data.
+    async fn insert_device_key(core: &JazzServer) {
+        use jazz::records::Value;
+        use jazz::tools::deployment::artifact::system_tables::DEVICE_KEYS;
+        let cells: std::collections::BTreeMap<String, Value> = [
+            ("deviceId", Value::Uuid(uuid::Uuid::new_v4())),
+            ("publicKey", Value::Bytes(vec![1; 32])),
+            ("mechanism", Value::String("jazz.wrap.x25519".to_owned())),
+            ("version", Value::I64(1)),
+            ("signingPublicKey", Value::Bytes(vec![2; 32])),
+            (
+                "signingMechanism",
+                Value::String("jazz.sign.ed25519".to_owned()),
+            ),
+            ("signingVersion", Value::I64(1)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .with_db_for_test(move |db| {
+                jazz::db::block_on(db.insert(DEVICE_KEYS, cells, Default::default()))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Delete every stored encryption setting, as a store written before
+    /// the core decided one.
+    async fn forget_settings(core: &JazzServer) {
+        core.server_state()
+            .runtime()
+            .unwrap()
+            .with_db_for_test(|db| {
+                jazz::db::block_on(db.host_write("test_forget", async |conn| {
+                    conn.execute_batch(
+                        "DELETE FROM _jazz_host_device_account_settings \
+                         WHERE name LIKE 'encryption.%'",
+                    )
+                    .await
+                    .map_err(crate::portable::accounts::storage_error)
+                }))
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// An encrypted app on a persistent store in `dir`.
+    async fn start_encrypted(dir: &std::path::Path, app_id: jazz::tools::AppId) -> JazzServer {
+        let (source, encryption) = encrypted_app();
+        JazzServer::builder()
+            .with_app_id(app_id)
+            .with_data_dir(dir)
+            .with_persistent_storage()
+            .with_schema(source)
+            .with_encryption(encryption)
+            .start()
+            .await
+            .expect("start an encrypted app")
+    }
+
+    /// A new encrypting app, whose E2EE tables hold no rows, starts at
+    /// `refuse` (E2EE §2.13 "Default stage"): the core stores it with both
+    /// cuts at its accepted position, tells it, and refuses clients that
+    /// cannot read the stage.
+    #[tokio::test]
+    async fn a_new_encrypting_app_starts_at_refuse() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_encrypted(dir.path(), jazz::tools::AppId::random()).await;
+        let stored = stored_settings(&core).await;
+        assert_eq!(stored.classical_keys, ClassicalKeys::Refuse);
+        let cut = stored.refuse_from.expect("a refusal cut");
+        assert_eq!(stored.unpublished_from, Some(cut));
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Refuse {
+                unpublished_from: cut,
+                from: cut,
+            })
+        );
+        assert!(!admits_older_clients(&core).await);
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, serde_json::json!({})).await,
+            (
+                StatusCode::OK,
+                serde_json::json!({ "classicalKeys": "refuse" })
+            )
+        );
+        core.shutdown().await;
+    }
+
+    /// A running core whose deployment first brings Jazz's E2EE system
+    /// tables decides then, as opening would have: `refuse`, told at once.
+    #[tokio::test]
+    async fn a_deployment_that_brings_encryption_decides_the_stage() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let (source, encryption) = encrypted_app();
+        let core = JazzServer::start()
+            .await
+            .expect("start a core with no schema");
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, serde_json::json!({})).await,
+            (
+                StatusCode::OK,
+                serde_json::json!({ "classicalKeys": "accept" })
+            )
+        );
+        crate::server::deployment::publish_source_bundle(
+            core.server_state(),
+            &source,
+            Some(encryption),
+        )
+        .await
+        .unwrap();
+        let stored = stored_settings(&core).await;
+        assert_eq!(stored.classical_keys, ClassicalKeys::Refuse);
+        assert_eq!(told_stage(&core).await, Some(stored.stage()));
+        assert!(!admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
+    /// An encrypting app whose store already holds E2EE rows and no stored
+    /// stage (one from before the default) starts at `accept`, stored, and
+    /// keeps serving clients that cannot read the stage.
+    #[tokio::test]
+    async fn an_encrypting_app_holding_e2ee_rows_starts_at_accept() {
+        use crate::portable::encryption_settings::{ClassicalKeys, EncryptionSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let app_id = jazz::tools::AppId::random();
+        let core = start_encrypted(dir.path(), app_id).await;
+        insert_device_key(&core).await;
+        forget_settings(&core).await;
+        core.shutdown().await;
+
+        let core = start_encrypted(dir.path(), app_id).await;
+        assert_eq!(
+            stored_settings(&core).await,
+            EncryptionSettings {
+                classical_keys: ClassicalKeys::Accept,
+                unpublished_from: None,
+                refuse_from: None,
+            }
+        );
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Accept)
+        );
+        assert!(admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
+    /// A stage the backend set wins over the decision: set before the app
+    /// encrypts, there is none; set after it, the switch rules apply
+    /// (`unpublished-only` after the decided `refuse` keeps its cut).
+    #[tokio::test]
+    async fn an_explicit_setting_wins_over_the_decided_stage() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let (source, encryption) = encrypted_app();
+        let core = JazzServer::start()
+            .await
+            .expect("start a core with no schema");
+        let accept = serde_json::json!({ "classicalKeys": "accept" });
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, accept.clone()).await,
+            (StatusCode::OK, accept.clone())
+        );
+        crate::server::deployment::publish_source_bundle(
+            core.server_state(),
+            &source,
+            Some(encryption),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_settings(&core).await.classical_keys,
+            ClassicalKeys::Accept
+        );
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Accept)
+        );
+        assert!(admits_older_clients(&core).await);
+        core.shutdown().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_encrypted(dir.path(), jazz::tools::AppId::random()).await;
+        let cut = stored_settings(&core).await.unpublished_from;
+        let unpublished = serde_json::json!({ "classicalKeys": "unpublished-only" });
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, unpublished.clone()).await,
+            (StatusCode::OK, unpublished)
+        );
+        let stored = stored_settings(&core).await;
+        assert_eq!(stored.classical_keys, ClassicalKeys::UnpublishedOnly);
+        assert_eq!((stored.unpublished_from, stored.refuse_from), (cut, None));
+        core.shutdown().await;
+    }
+
+    /// The decided stage is stored: a restart after the app came to hold
+    /// E2EE rows keeps `refuse` and its cuts instead of deciding again.
+    #[tokio::test]
+    async fn the_decided_stage_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_id = jazz::tools::AppId::random();
+        let core = start_encrypted(dir.path(), app_id).await;
+        let decided = stored_settings(&core).await;
+        insert_device_key(&core).await;
+        core.shutdown().await;
+
+        let core = start_encrypted(dir.path(), app_id).await;
+        assert_eq!(stored_settings(&core).await, decided);
+        assert_eq!(told_stage(&core).await, Some(decided.stage()));
+        assert!(!admits_older_clients(&core).await);
+        core.shutdown().await;
+    }
+
+    /// An app that does not encrypt gets no decision: nothing is stored, it
+    /// tells `accept`, and it serves clients that cannot read the stage.
+    #[tokio::test]
+    async fn an_app_that_does_not_encrypt_gets_no_decided_stage() {
+        use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchema};
+        let schema = SchemaBuilder::new()
+            .table(TableSchema::builder("notes").column("title", ColumnType::Text))
+            .build();
+        let core = JazzServer::start_with_schema(schema)
+            .await
+            .expect("start a plain app");
+        assert_eq!(
+            stored_settings(&core).await,
+            crate::portable::encryption_settings::EncryptionSettings::default()
+        );
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Accept)
+        );
+        assert!(admits_older_clients(&core).await);
         core.shutdown().await;
     }
 }

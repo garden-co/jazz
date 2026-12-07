@@ -535,6 +535,10 @@ struct Owner<
     /// The [`Db::encryption_stage_version`] whose settings the open
     /// sessions were last checked against ([`admits_link`]).
     encryption_stage_checked: u64,
+    /// Whether an admitted version had Jazz's E2EE system tables when the
+    /// core last decided its encryption stage
+    /// ([`crate::portable::encryption_settings::decide`]).
+    encrypting: bool,
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
@@ -1491,13 +1495,11 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 }),
             )?;
         }
-        // The encryption stage the app's backend last set, which every
+        // The encryption stage the app's backend last set, or the one the
+        // core decides for an encrypting app that has none, which every
         // session that negotiated it is told after its `Welcome`.
-        let encryption = block_on(
-            db.host_write("jazz_encryption_settings_read", async |conn| {
-                crate::portable::encryption_settings::read(conn).await
-            }),
-        )?;
+        let (encryption, _) = crate::portable::encryption_settings::decide(&db, false)?;
+        let encrypting = db.admits_table(jazz::tools::deployment::artifact::system_tables::MEMBERS);
         db.set_encryption_stage(encryption.stage());
         let refuses_older_clients = std::cell::Cell::new(encryption.refuses_older_clients());
         db.require_session_pins();
@@ -1520,6 +1522,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             reconnects: ReconnectPacer::default(),
             refuses_older_clients,
             encryption_stage_checked: 0,
+            encrypting,
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
         })
@@ -1563,6 +1566,18 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     fn reload_catalogue(&mut self) -> Result<(), String> {
         self.catalogue =
             Catalogue::load(&block_on(self.db.catalogue()).map_err(|error| error.to_string())?)?;
+        // The first version that brings Jazz's E2EE system tables decides
+        // the stage of an app with none stored, as opening would have; its
+        // tables are new, so they hold no rows.
+        if !self.encrypting && self.encrypts() {
+            let (encryption, decided) =
+                crate::portable::encryption_settings::decide(&self.db, true)
+                    .map_err(|error| error.to_string())?;
+            self.encrypting = true;
+            if decided {
+                self.set_encryption_settings(encryption);
+            }
+        }
         Ok(())
     }
 
