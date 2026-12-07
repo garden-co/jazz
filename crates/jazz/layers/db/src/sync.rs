@@ -19030,6 +19030,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .enumerate()
             .flat_map(|(index, op)| op.bases.iter().map(move |base| (index, base.clone())))
             .collect();
+        let probes = crate::db::row_history::BaseProbe::of(&ops);
         let ops: Vec<StagedOp> = match ops.into_iter().map(from_wire).collect::<Result<_, _>>() {
             Ok(ops) => ops,
             Err(error) => return Err((error, Vec::new())),
@@ -19249,10 +19250,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 })
                 .await
             } else {
-                inner
-                    .resolve_bases(id, identity.as_ref(), &prepared, &bases)
-                    .await
-                    .map(|built| (Vec::new(), built, HashMap::new()))
+                (async {
+                    let built = inner
+                        .resolve_bases(id, identity.as_ref(), &prepared, &bases)
+                        .await?;
+                    // A text merge or chunked edit over a truncated base
+                    // has nothing to apply over (SPEC 4 §4.10).
+                    inner.refuse_truncated_bases(&probes, &built).await?;
+                    Ok((Vec::new(), built, HashMap::new()))
+                })
+                .await
             };
             match resolved {
                 Ok(resolved) => resolved,
@@ -20531,8 +20538,8 @@ const PRUNED_TXS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_pruned_txs \
 /// ([`crate::values::rollbacks`]) when it was seen.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Known {
-    holds: bool,
-    rollbacks: u64,
+    pub(crate) holds: bool,
+    pub(crate) rollbacks: u64,
 }
 
 #[cfg(feature = "testing")]
