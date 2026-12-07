@@ -46,6 +46,10 @@ has the full list and the reasons.
 
 ## What the server can do
 
+- End-to-end encryption protects your data from a server that is read, such as a leaked backup or
+  a curious operator. It doesn't protect against a server an attacker controls while your devices
+  use it: such a server can withhold or replay data, show stale device lists, and add members
+  through your permissions, as described below.
 - The server sees everything that isn't an encrypted column: row IDs, plain columns, who is a
   member of which space, and who wrote each row and when. It needs these to check your
   permissions, which run on the server, so they can't be encrypted.
@@ -98,6 +102,22 @@ has the full list and the reasons.
   a space's newest key. Offline, it can't read rows written before the space's last key change.
   It gets the earlier keys back once it's online. A runtime that lacks a key-wrapping mechanism
   the saving runtime used has the same gap for the keys behind links of that mechanism.
+
+## Post-quantum keys
+
+- Keys and data delivered before a device published its post-quantum keys stay as strong as
+  X25519. Someone who recorded them can try to open them later.
+- A space's current key stays as strong as X25519 until the space's key next changes. Call
+  `db.encryption.keys.rotate(space)` to move a space to post-quantum delivery sooner.
+- Under `"accept"`, an account's key stays as strong as X25519 until the account next removes a
+  device or retires a recovery key.
+- Devices on releases older than post-quantum support can't open X-Wing deliveries. Under
+  `"unpublished-only"` or `"refuse"` the server refuses them (`update_required`) until they update.
+  Moving back to `"accept"` doesn't let them back in.
+  Under `"refuse"`, an account with an active device that never published gets no new keys on that
+  device.
+- Apps that pass an explicit list of allowed mechanisms must list the post-quantum ones, or their
+  devices can't use them.
 
 ## Rust, Swift, Kotlin and Go
 

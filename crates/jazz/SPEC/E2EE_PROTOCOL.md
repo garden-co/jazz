@@ -387,15 +387,17 @@ wherever it enters JSON. Optional columns
 | `__e2ee_commitments`               | `accountId`, `subjectKind`, `subjectId`, `mechanism`, `version`, `commitment`, `signature`                                                                                                | random          | public     | A post-quantum commitment of a device or recovery root, signed by that subject (§2.9, "Commitment").    |
 
 A commitment's `subjectKind` is `device` or `recovery-root`, and
-`subjectId` is that device's or recovery root's ID. This version writes
-only `recovery-root` commitments. A `commitment` under a mechanism the
+`subjectId` is that device's or recovery root's ID. Recovery roots write
+an SLH-DSA commitment (§2.9); devices and recovery roots publish their
+post-quantum keys as rows of this table too (§2.13). A `commitment` under a mechanism the
 reader knows has exactly that mechanism's key length (32 bytes for
 `jazz.commit.slh-dsa-sha2-128s` v1): any other length makes the record
 invalid, even when its signature verifies. One under a mechanism or version
 the reader does not know is unsupported, not invalid.
 
-`action` is `remove-device` or `retire-recovery-root`; the matching target
-column is set. `retiredRecoveryRootIds` is an ID list (§0) of recovery root
+`action` is `remove-device`, `retire-recovery-root` or `rotate-keys`
+(§2.13); the matching target column is set, and a `rotate-keys` successor
+sets none. `retiredRecoveryRootIds` is an ID list (§0) of recovery root
 IDs, versions 4, 7 or 8. A `retire-recovery-root` successor leaves
 `removedDeviceId` unset and lists exactly one root, its target; a
 `remove-device` successor sets `removedDeviceId` and lists every still
@@ -1999,6 +2001,163 @@ and opens the envelope. A device removed by an account rotation (§2.8) keeps
 the account keys it held, so it can still open what was sealed to those
 epochs and nothing sealed afterwards. A reset starts a new chain, and the new
 generation opens nothing sealed to the old one (§2.11).
+
+### 2.13 Post-quantum keys
+
+E2EE does not protect against an actively compromised server; this section
+protects what a recording of today's traffic would reveal to a future
+quantum computer. Each device and recovery root publishes two post-quantum
+keys beside its classical ones: an X-Wing sealing key
+(`jazz.wrap.hpke-xwing` v1, 1216 bytes) and an ML-DSA-65 + Ed25519 composite
+signing key (`jazz.sign.mldsa65-ed25519` v1, 1984 bytes), both in
+`E2EE_CRYPTO_FORMAT.md`. A device's own Ed25519 signature authenticates its
+post-quantum keys.
+
+**Derivation.** Nothing new is stored. A subject seed `s` is
+`BLAKE2b-256(key = Ed25519 seed, input =
+UTF8("jazz.e2ee.device-pq-seed.v1") ‖ 0x00)` for a device (the first 32
+bytes of its `jazz.sodium.sign` v1 secret key; a device of another signing
+mechanism has no post-quantum keys), and `BLAKE2b-256(key = recovery seed,
+input = UTF8("jazz.e2ee.recovery-pq-seed.v1") ‖ 0x00)` for a recovery root
+(the `seed` of §2.9). The X-Wing key pair is the mechanism's `DeriveKeyPair`
+of `BLAKE2b-256(key = s, input = UTF8("jazz.e2ee.pq-sealing-key.v1") ‖
+0x00)`; the composite key pair is derived from the seed `BLAKE2b-256(key = s,
+input = UTF8("jazz.e2ee.pq-signing-key.v1") ‖ 0x00)`. Fixture:
+`fixtures/e2ee-post-quantum-keys-v1.txt`.
+
+**Published keys.** A key is a `__e2ee_commitments` row (§1.2) `{subjectKind,
+subjectId, mechanism, version, commitment: public key, signature}`, one per
+mechanism, signed with the subject's classical signing key over the bytes of
+§2.9 "Commitment", whose `epoch` is the account's generation as of the row
+(0 before the account has a root). A row is **valid** iff its account
+matches, its mechanism is one of the two above with that exact key length,
+its subject is a device whose key row was accepted before it or with it (in
+the same transaction) or a valid recovery root registered before it or with
+it, and its signature verifies under that
+subject's classical key. The first valid row per (subject, mechanism), by
+position then ID, **counts**; a later row with another key is ignored. A
+subject has **published** when both of its keys count. The rows are signed
+classically under every stage, so the stage rules below do not apply to
+them; but under `refuse`, a row accepted at or after the cut does not count
+for a subject whose classical keys were accepted before the cut.
+
+**Stage.** The app's `encryption.classicalKeys` setting says how far
+classical keys are still trusted: `accept` (the default), `unpublished-only`
+or `refuse`. When a stricter stage begins, the core stores the newest
+position it had accepted then (its **cut**), and sends the stage and cuts to
+clients in the sync message `encryption-stage-v1` (`8_sync_protocol.md`);
+the stage's rules hold for records accepted after the cut, and "from the
+cut" below means that. A client of a core that sends none uses `accept`, and
+a stage it cannot read is `refuse` with cuts at infinity (nothing new is
+classical, no verdict on a record changes). Records accepted at or before a
+cut keep the rules they were written under.
+
+- **Older clients.** Under `unpublished-only` and `refuse`, the core
+  refuses sync from a client whose link did not negotiate the stage
+  (`FEATURE_ENCRYPTION_STAGE`, `8_sync_protocol.md`), with the update
+  refusal `post_quantum_required`, and ends such a session already open
+  when the stage tightens. That client would know neither the stage's rules
+  nor the `rotate-keys` action below, so it would keep sealing to an
+  account key that a later-removed device holds. Under `accept` it is
+  served, unless a stricter stage was ever stored: loosening to `accept`
+  keeps the cuts and the refusal, since accounts may hold records written
+  under the stricter stage.
+- **Signatures.** Wherever a record's signature is checked against a
+  device's or recovery root's signing key (§2.4–§2.12, §3), a composite
+  signature is accepted under that subject's composite key counted before
+  the record. A classical signature is accepted under `accept`; under
+  `unpublished-only`, from its cut, only from a signer whose composite key
+  did not count before the record; under `refuse`, from its cut, never.
+  Writers sign with their composite key only when the stage is not `accept`
+  and that key counts, so that older clients verify them under `accept`.
+- **Sealing.** A writer seals a new account key (an approval §2.5, a
+  rotation §2.8, a recovery delivery §2.9, a reset §2.11) to the
+  recipient's counted X-Wing key, else, except under `refuse`, to its
+  classical key. A space key (§3.4, §3.5) is sealed to the recipient
+  account's first valid X-Wing sealing key record of its current epoch,
+  else, except under `refuse`, to its classical record. Under `refuse` a
+  recipient with no X-Wing key is refused (`unsupported-recipient`). An
+  epoch's own sealing key record (§2.12) is X-Wing when every device
+  delivery of its creation was X-Wing, else classical. Under `accept`, a
+  rotation (§2.8) whose record is X-Wing also publishes a classical record
+  of the same epoch, signed by the same device in the same transaction, so
+  that members on older releases, which seal only to classical records,
+  follow the rotation; current writers select the X-Wing record. A root's
+  (§2.3, §2.11) is X-Wing only under `refuse`, so that members on older
+  releases can seal to a new account; the upgrade below follows it.
+- **Frozen subjects.** Under `refuse`, a device or recovery root whose
+  classical keys were accepted before the cut and that has not published is
+  **frozen**: its key rows can no longer count, nothing new is sealed to it,
+  and a rotation at or after the cut leaves it out of the members whose
+  deliveries are checked (§2.4 step 3: membership is the active devices,
+  minus the target, minus the frozen devices). An account can therefore
+  still remove a stolen upgraded device while it has frozen devices; they
+  simply get nothing. A recovery root that never published cannot approve
+  under `refuse` (`post-quantum-key-required`).
+
+**Upgrade.** A new device publishes its keys in its request's transaction.
+A device that requested before this version publishes its missing keys in a
+transaction of its own at its next account read. Under `accept`, the
+account's key moves to X-Wing at its next ordinary rotation (a device
+removal or a recovery root's retirement, §2.8): its deliveries go to each
+member's X-Wing key, and its epoch has both sealing key records (above).
+Under `unpublished-only` once every active device has published, and under
+`refuse` at once, when the current epoch's key was reachable under a
+classical key (it has no X-Wing sealing key record, or one of its approvals
+reached a device that had no X-Wing key yet), an active device writes a
+successor with `action: "rotate-keys"`: no target, target ID empty, no
+retired roots, otherwise a rotation as in §2.8. Its key reaches every member
+under X-Wing, and its epoch's sealing key record is X-Wing only, so new space
+key versions are sealed to X-Wing from then on. No `rotate-keys` successor
+is written under `accept`: older releases do not know the action and would
+stop following the account's chain. A client writes it only when its core
+sent the stage: an older core's derived policy refuses the action (R8);
+derived policies are rebuilt at every deploy, so the app's next deploy
+admits it.
+A recovery root publishes its keys in its registration's transaction (§2.9
+"Register", including a device account's start), whose delivery is then
+sealed to the root's X-Wing key: under `refuse` a new root has no other way
+to get one. A root registered before this version publishes them at its
+next registration or after a restore. A frozen root is skipped at a device
+account's start and refused (`post-quantum-key-required`) when registered
+explicitly. A refused publication is reported
+(`post-quantum-keys-refused`) and the account carries on with classical
+keys. Recovery roots do not block the rotation: a classical root keeps
+getting classical deliveries under `accept` and `unpublished-only` until it
+is used or registered again.
+
+Required behavioural tests, each a separate case: the upgrade rotation's
+deliveries and sealing key are X-Wing only, it is withheld under
+`unpublished-only` while a device has not published, and never written
+under `accept`; under `accept` a removal after every device published
+publishes an X-Wing and a classical sealing key record, and a reader
+allowing only classical mechanisms follows it and selects the classical
+one; the core refuses a link without the stage under `unpublished-only`
+and `refuse`, serves it under `accept`, and ends one already open when the
+stage tightens; under `refuse` nothing is sealed
+to a classical key; an Ed25519 approval by a published signer is refused
+from the `unpublished-only` cut and counts before it, and every Ed25519
+approval from the `refuse` cut; a composite signature with either half
+broken is refused; two frozen devices do not stop removing a stolen
+upgraded device, which gets no new key; a reader allowing only classical
+mechanisms replays an account carrying key rows; a recovery root that never
+published cannot approve under `refuse`; a key row signed by another
+device does not count. Fixture: `fixtures/e2ee-post-quantum-keys-v1.txt`
+also pins a `rotate-keys` successor's signed bytes.
+
+**Known limits.**
+
+- Keys and content delivered before the upgrade stay as strong as X25519. A
+  space's current key version stays so until the space rotates (an app can
+  rotate it, §3.5).
+- Under `accept`, an account's key stays as strong as X25519 until its next
+  device removal or recovery root retirement, and members on older releases
+  keep sealing space keys to its classical record after that.
+- Older releases cannot open X-Wing deliveries. Under `unpublished-only`
+  and `refuse` their apps are refused sync and must update.
+- Under `refuse`, a device that had not published by the cut gets no new
+  keys; to get them back it is removed and enrols again as a new device.
+- Apps with explicit mechanism allow-lists must list both mechanisms.
 
 ## 3. Spaces
 
