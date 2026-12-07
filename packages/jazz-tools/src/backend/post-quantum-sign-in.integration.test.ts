@@ -191,6 +191,35 @@ describe("post-quantum sign-in", () => {
     });
   }, 60_000);
 
+  it("under refuse, a device that published syncs and calls the backend: its Ed25519 author copy never signs in", async () => {
+    // The client keeps an Ed25519 copy of each composite token for its own
+    // runtime's author proof. Under "refuse" any Ed25519 sign-in is 426, so a
+    // copy reaching the socket or a backend route would fail this.
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "refuse" },
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz);
+
+    const alice = await device(origin);
+    const row = await alice.client.db
+      .insert(app.todos, { title: "under refuse", owner: alice.account })
+      .wait({ tier: "global" });
+    const proof = alice.client.db.getDeviceAccountProof()!;
+    expect(tokenMechanism(proof)).toBe(COMPOSITE_PROOF_MECHANISM);
+    const db = await jazz.forReqUser(route(origin, proof));
+    expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      published: 1,
+      unpublished: 0,
+      classicalKeys: "refuse",
+    });
+  }, 60_000);
+
   it("publishing the same key again succeeds; another key for the same identity is refused and changes nothing", async () => {
     const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
     cleanups.push(() => jazz.close());
