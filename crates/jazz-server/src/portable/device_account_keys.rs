@@ -201,7 +201,7 @@ async fn stored_classical_keys(
 }
 
 /// The stage a new app starts at: stored by its first device-account
-/// founding ([`store_new_app_stage`]) when no stage is stored by then.
+/// founding (`store_new_app_stage`) when no stage is stored by then.
 pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Refuse;
 
 /// Inside the caller's transaction, when an app's core opens, with no stage
