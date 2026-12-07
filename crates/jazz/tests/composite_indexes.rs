@@ -16,12 +16,7 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, Schema, SchemaBuilder, SchemaHash, TableSchemaBuilder};
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
-
-use crate::common;
-
-use common::{allow_all_policies, physical_column, unhashed};
+use crate::common::{self, allow_all_policies, duplex_transport, physical_column, unhashed};
 
 fn row(byte: u8) -> RowUuid {
     RowUuid::from_bytes([byte; 16])
