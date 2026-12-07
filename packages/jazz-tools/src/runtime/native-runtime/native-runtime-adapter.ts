@@ -6757,6 +6757,9 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   "already-resolved": "write_rejected",
   "stale-inputs": "write_rejected",
   malformed: "write_rejected",
+  // A text-merge or chunked write over a version a history truncation
+  // removed: refused by the authority, a write's fate.
+  base_truncated: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

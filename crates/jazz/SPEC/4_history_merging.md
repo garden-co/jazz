@@ -23,6 +23,8 @@ Invariant digest:
 - `INV-HIST-27`: A read of a table any admitted version declares latest-only that needs a version the table may have dropped MUST fail with a typed not-supported error or ship whole, never answer with another version; a subscription resuming over a latest-only input that changed since it settled MUST open fresh; and a write to a latest-only table is never maybe conflicting.
 - `INV-HIST-28`: On the authority, the dedupe entry of an accepted commit that wrote only tables its version declares latest-only MAY be dropped once the same node's next commit is accepted; each node's newest entry, every rejected commit's entry and every cross-shard part's entry MUST be kept. A resend of a commit whose entry was dropped, at or below the node's newest dropped tx, MUST be answered as accepted without being applied again, a cross-shard part the shard still awaits MUST be applied instead, and a later write built on such a commit MUST be accepted as a blind write.
 - `INV-HIST-29`: A replica's read of a latest-only table under per-query visibility (SPEC 8 §8.4) MUST read the table as the replica holds it rather than at its read's settled position, as a branch view does (a known limit): the table keeps no version to read back to.
+- `INV-HIST-30`: A history truncation of a row (`Db::truncate_history`, authority only) MUST keep the row's current version on every branch and MAY delete every accepted version it superseded, and MUST record the row's floor (the position below which its history is missing) durably, as `row-history-v1`. It MUST NOT drop a dedupe entry, and MUST be refused while a cross-shard commit holds the row or the row has changes not yet dispatched.
+- `INV-HIST-31`: A write that authors a text-merging column, or carries chunked values as edits or trees over a version, whose writer's chain (§4.6) starts at a version below its row's floor that the authority no longer holds MUST be refused with reason `base_truncated`; any other write over such a base MUST apply as a blind write.
 - `INV-HIST-11`: Content and deletion state MUST be separate layers; content writes MUST NOT change the deletion register, and a current `DeletionEvent::Deleted` MUST hide the content-current row until a current `DeletionEvent::Restored` reveals it.
 - `INV-HIST-12`: Accepted globally settled versions that become per-layer winners MUST be reflected in `jazz_{table}_global_current` or `jazz_{table}_register_global_current`.
 - `INV-HIST-13`: Re-ingesting the same commit unit with identical version rows in a different order MUST be idempotent and MUST NOT create a conflict.
@@ -964,6 +966,78 @@ A replica reads each live result as of its read's settled position while
 it holds others' newer versions (ch. 8 §8.4), a cut a latest-only table
 cannot serve: it reads such a table as it holds it, as a branch view does
 (a known limit, `INV-HIST-29`).
+
+### 4.10 History truncation
+
+An app's backend can truncate the history of specific rows
+(`jazz.truncateHistory(table, ids)`, an admin operation of the authority;
+`Db::truncate_history` in Core). It is meant for retention limits and
+redaction: an ordinary update blanks the columns to scrub, optionally a soft
+delete hides the row, and the truncation then deletes the versions that
+still hold the old values. A soft delete alone keeps the cells (§4.4), so
+the update is what removes them from the current version.
+
+For each listed row, on every branch, the authority keeps the current
+version (live or deleted) and deletes every accepted version it superseded,
+including the newest one, which latest-only pruning keeps (§4.9), and the
+as-sent copies text merges keep of their writers' values (§4.3), which hold
+old values too. Chunks referenced only by the deleted versions are
+reclaimed by their refcounts (ch. 19). Dedupe entries stay, so a resend of
+an accepted commit is still answered rather than applied again
+(`INV-HIST-30`). One call truncates at most 1000 rows, in one transaction.
+
+A truncation is refused with a retryable error while a cross-shard commit
+holds one of the rows (ch. 15), or while a row has changes the authority
+has not yet fanned out to its sessions, since that fanout reads the version
+the change superseded. It is refused outright for:
+
+- a table with `branchBy`: a branch view over a frozen base reads the base's
+  row as it was at the cut from history (ch. 11 §11.3), so the view would
+  lose the row, as latest-only tables refuse `branchBy` for (§4.9);
+- a table with an encrypted text-merging column: its current cells may
+  derive from merge inputs kept in history (E2EE protocol §5.7);
+- system tables.
+
+The authority records each truncated row in `_jazz_row_history`
+(`row-history-v1`): its stored table, its id, its **floor** (the position
+below which its history is missing; every version accepted later is at or
+above it), the operation id, and an `erased` column reserved for row
+erasure, `NULL` for a truncation. A later truncation raises the floor and
+replaces the operation id, so the record keeps the latest operation per
+row. The table holds ids and positions only and is never shipped to
+clients. It is created by the first truncation.
+
+What reads or builds on the removed versions:
+
+- **Reads at a past cut** (snapshot references, explicit positions,
+  `history.<table>`) below a row's floor answer from what the row still
+  holds: the kept version where it is at or before the cut, otherwise the
+  row is absent. This bends `INV-TIME-4` (ch. 11 §11.1): see there.
+- **A text merge or chunked edit built on a removed version** has no base
+  to merge or apply over; merging over none would overwrite every edit
+  since its base (`INV-HIST-24`). It is refused with reason
+  `base_truncated` (`INV-HIST-31`). That holds also when the write's own
+  base is an earlier write of its writer accepted since, while the chain
+  of its writer's writes starts at a removed version (the merge falls back
+  on that one). A link of the chain accepted before the truncation, whose
+  as-sent copy is gone, superseded that first version, so the same check
+  covers it. The refusal takes its commit with it, as every refusal does
+  (`INV-HIST-20`).
+- **Any other write built on a removed version** (plain columns, counters)
+  applies per cell in arrival order, as on a latest-only table (§4.9).
+- **Serializable transactions** whose read set names a removed version
+  conflict, as their check finds the version gone.
+- **A subscription resuming** from before a truncation cannot read its
+  prior result back where it held a removed version, but needs no special
+  case: the resumed read's held rows replace the replica's (ch. 8 §8.6),
+  and a cached row they no longer hold is asked for whole, so a row that
+  left the result while the replica was away leaves it on resume.
+
+Replicas keep the history they already received. Live readers are not told
+to drop it yet, and a replica that never resumes keeps its copy, so a
+truncation removes data from the authority, not from every device. Until
+the store scrubs freed SQLite pages, deleted versions may also remain on
+the authority's disk: the removal is logical.
 
 ## Open Questions
 

@@ -85,6 +85,7 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::AlreadyResolved => "already-resolved",
         Reason::StaleInputs => "stale-inputs",
         Reason::Malformed => "malformed",
+        Reason::BaseTruncated => "base_truncated",
     }
 }
 
@@ -168,7 +169,7 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
 /// R20), whether or not the build has the `e2ee-text-merge` gate.
 #[test]
 fn every_build_recognises_encryption_refusals() {
-    assert_eq!(Reason::ALL.len(), 22);
+    assert_eq!(Reason::ALL.len(), 23);
     for (name, reason) in [
         ("no-such-pending", Reason::NoSuchPending),
         ("already-resolved", Reason::AlreadyResolved),
