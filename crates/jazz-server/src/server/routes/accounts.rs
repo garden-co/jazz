@@ -207,7 +207,8 @@ pub(super) async fn device_account_settings_for_admin(
 }
 
 /// `encryption-settings`: admin secret only. A set that moves the stage
-/// wakes the runtime, so its clients are told on its next tick.
+/// wakes the runtime, so its clients are told on its next tick. A lower
+/// stage only with `allowLowering`.
 pub(super) async fn encryption_settings_for_admin(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -218,7 +219,7 @@ pub(super) async fn encryption_settings_for_admin(
         &state.auth_config,
     )?;
     let settings = owner(&state)?
-        .encryption_settings(request.classical_keys)
+        .encryption_settings(request.classical_keys, request.allow_lowering)
         .await
         .map_err(failure)?;
     if let (Some(_), Some(runtime)) = (request.classical_keys, state.runtime()) {
@@ -1661,16 +1662,27 @@ mod tests {
 
     /// An encrypted app on a persistent store in `dir`.
     async fn start_encrypted(dir: &std::path::Path, app_id: jazz::tools::AppId) -> JazzServer {
+        start_configured(dir, app_id, None).await
+    }
+
+    /// [`start_encrypted`], opened by a backend that configured `stage`
+    /// for the core it opens (`encryption.classicalKeys` on `sqlite()`).
+    async fn start_configured(
+        dir: &std::path::Path,
+        app_id: jazz::tools::AppId,
+        stage: Option<crate::portable::encryption_settings::ClassicalKeys>,
+    ) -> JazzServer {
         let (source, encryption) = encrypted_app();
-        JazzServer::builder()
+        let mut builder = JazzServer::builder()
             .with_app_id(app_id)
             .with_data_dir(dir)
             .with_persistent_storage()
             .with_schema(source)
-            .with_encryption(encryption)
-            .start()
-            .await
-            .expect("start an encrypted app")
+            .with_encryption(encryption);
+        if let Some(stage) = stage {
+            builder = builder.with_encryption_classical_keys(stage);
+        }
+        builder.start().await.expect("start an encrypted app")
     }
 
     /// A new encrypting app, whose E2EE tables hold no rows, starts at
@@ -1765,8 +1777,10 @@ mod tests {
     }
 
     /// A stage the backend set wins over the decision: set before the app
-    /// encrypts, there is none; set after it, the switch rules apply
-    /// (`unpublished-only` after the decided `refuse` keeps its cut).
+    /// encrypts, there is none. Set after it, a backend's setting only
+    /// raises the decided `refuse`, so `unpublished-only` changes nothing
+    /// unless it allows lowering; then the switch rules apply
+    /// (`unpublished-only` after `refuse` keeps its cut).
     #[tokio::test]
     async fn an_explicit_setting_wins_over_the_decided_stage() {
         use crate::portable::encryption_settings::ClassicalKeys;
@@ -1803,11 +1817,76 @@ mod tests {
         let unpublished = serde_json::json!({ "classicalKeys": "unpublished-only" });
         assert_eq!(
             command(&core, "encryption-settings", ADMIN, unpublished.clone()).await,
+            (
+                StatusCode::OK,
+                serde_json::json!({ "classicalKeys": "refuse" })
+            )
+        );
+        assert_eq!(
+            stored_settings(&core).await.classical_keys,
+            ClassicalKeys::Refuse
+        );
+        assert_eq!(
+            command(
+                &core,
+                "encryption-settings",
+                ADMIN,
+                serde_json::json!({ "classicalKeys": "unpublished-only", "allowLowering": true }),
+            )
+            .await,
             (StatusCode::OK, unpublished)
         );
         let stored = stored_settings(&core).await;
         assert_eq!(stored.classical_keys, ClassicalKeys::UnpublishedOnly);
         assert_eq!((stored.unpublished_from, stored.refuse_from), (cut, None));
+        core.shutdown().await;
+    }
+
+    /// A backend that opens its core itself with `encryption.classicalKeys`
+    /// starts a new store at that stage instead of the decided one, stored
+    /// as a backend's setting (a stricter stage with its cuts); a store
+    /// that holds a stage keeps it.
+    #[tokio::test]
+    async fn a_configured_stage_is_stored_in_place_of_the_decided_one() {
+        use crate::portable::encryption_settings::{ClassicalKeys, EncryptionSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let app_id = jazz::tools::AppId::random();
+        let core = start_configured(dir.path(), app_id, Some(ClassicalKeys::Accept)).await;
+        assert_eq!(
+            stored_settings(&core).await,
+            EncryptionSettings {
+                classical_keys: ClassicalKeys::Accept,
+                unpublished_from: None,
+                refuse_from: None,
+            }
+        );
+        assert_eq!(
+            told_stage(&core).await,
+            Some(jazz::protocol::EncryptionStage::Accept)
+        );
+        assert!(admits_older_clients(&core).await);
+        core.shutdown().await;
+
+        // Reopened with another configured stage: the stored one stays.
+        let core = start_configured(dir.path(), app_id, Some(ClassicalKeys::Refuse)).await;
+        assert_eq!(
+            stored_settings(&core).await.classical_keys,
+            ClassicalKeys::Accept
+        );
+        assert!(admits_older_clients(&core).await);
+        core.shutdown().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_configured(
+            dir.path(),
+            jazz::tools::AppId::random(),
+            Some(ClassicalKeys::UnpublishedOnly),
+        )
+        .await;
+        let stored = stored_settings(&core).await;
+        assert_eq!(stored.classical_keys, ClassicalKeys::UnpublishedOnly);
+        assert!(stored.unpublished_from.is_some() && stored.refuse_from.is_none());
+        assert!(!admits_older_clients(&core).await);
         core.shutdown().await;
     }
 

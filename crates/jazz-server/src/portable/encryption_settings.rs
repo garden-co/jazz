@@ -153,13 +153,23 @@ pub async fn encryption_settings(
 
 /// Inside the caller's transaction, with the registry's tables made: set
 /// the stage to `next` at the core's accepted position `now`
-/// ([`EncryptionSettings::switched`]); the settings now in force.
+/// ([`EncryptionSettings::switched`]); the settings now in force. Unless
+/// `allow_lowering`, a `next` less strict than the stored stage (`accept` <
+/// `unpublished-only` < `refuse`; a stored value this build doesn't know
+/// reads as `refuse`) changes nothing, so a backend starting with an older
+/// setting (a stale deploy, a preview) can't quietly lower it. Read and
+/// written in the one transaction, so no other write lands between.
 pub(crate) async fn store(
     storage: &Storage<impl SqlConnection + Send>,
     next: ClassicalKeys,
     now: u64,
+    allow_lowering: bool,
 ) -> Result<EncryptionSettings, jazz::db::Error> {
-    let settings = read(storage).await?.switched(next, now);
+    let current = read(storage).await?;
+    if !allow_lowering && next < current.classical_keys {
+        return Ok(current);
+    }
+    let settings = current.switched(next, now);
     async {
         let mut put = storage.prepare(
             "INSERT INTO _jazz_host_device_account_settings (name, value) VALUES (?1, ?2) \
@@ -190,9 +200,11 @@ pub(crate) async fn store(
 
 /// The settings an encrypting app's core serves when it opens or first
 /// admits a version with Jazz's E2EE system tables, and whether it just
-/// decided them (E2EE §2.13 "Default stage"). With no stage stored, set or
-/// decided, the core decides one once and stores it as the backend would
-/// set it at the core's accepted position: `refuse` while the system tables
+/// stored them (E2EE §2.13 "Default stage"). With no stage stored, set or
+/// decided, the core stores `configured` (the stage the app's backend
+/// opened its in-process core with, whether or not the app encrypts) or
+/// else decides one once, and stores it as the backend would set it at the
+/// core's accepted position: `refuse` while the system tables
 /// hold no rows (a new app starts post-quantum), `accept` once any holds one
 /// (an existing app upgrades without refusing anyone). A stored stage is
 /// never decided again, so the decision cannot flip once the app holds
@@ -207,6 +219,7 @@ pub(crate) async fn store(
 pub fn decide<C: SqlConnection + Send>(
     db: &Db<C>,
     first_tables: bool,
+    configured: Option<ClassicalKeys>,
 ) -> Result<(EncryptionSettings, bool), jazz::db::Error> {
     use jazz::tools::deployment::artifact::system_tables::MEMBERS;
     let stored = jazz::db::block_on(
@@ -217,13 +230,11 @@ pub fn decide<C: SqlConnection + Send>(
     if let Some(settings) = stored {
         return Ok((settings, false));
     }
-    if !db.admits_table(MEMBERS) {
-        return Ok((EncryptionSettings::default(), false));
-    }
-    let next = if !first_tables && holds_e2ee_rows(db)? {
-        ClassicalKeys::Accept
-    } else {
-        ClassicalKeys::Refuse
+    let next = match configured {
+        Some(stage) => stage,
+        None if !db.admits_table(MEMBERS) => return Ok((EncryptionSettings::default(), false)),
+        None if !first_tables && holds_e2ee_rows(db)? => ClassicalKeys::Accept,
+        None => ClassicalKeys::Refuse,
     };
     let now = db.accepted_through();
     jazz::db::block_on(
@@ -233,7 +244,7 @@ pub fn decide<C: SqlConnection + Send>(
                 .map_err(storage_error)?;
             match read_stored(conn).await? {
                 Some(settings) => Ok((settings, false)),
-                None => Ok((store(conn, next, now).await?, true)),
+                None => Ok((store(conn, next, now, false).await?, true)),
             }
         }),
     )
@@ -451,10 +462,24 @@ mod tests {
                 "{name}"
             );
             assert_eq!(stored(&storage), at(Refuse, Some(4), Some(9)), "{name}");
+            // Without allowLowering a looser stage changes nothing: the
+            // answer names the stage still in force.
+            assert_eq!(
+                serve(
+                    &storage,
+                    settings,
+                    serde_json::json!({ "classicalKeys": "accept" }),
+                    &core,
+                )
+                .body,
+                json(r#"{"classicalKeys":"refuse"}"#),
+                "{name}"
+            );
+            assert_eq!(stored(&storage), at(Refuse, Some(4), Some(9)), "{name}");
             serve(
                 &storage,
                 settings,
-                serde_json::json!({ "classicalKeys": "accept" }),
+                serde_json::json!({ "classicalKeys": "accept", "allowLowering": true }),
                 &core,
             );
             assert_eq!(core.told.get(), Some(EncryptionStage::Accept), "{name}");

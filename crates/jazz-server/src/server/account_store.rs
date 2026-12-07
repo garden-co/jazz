@@ -148,10 +148,12 @@ impl StoredAccountRegistry {
     }
 
     /// The encryption settings in force, once the stage is set to `next`
-    /// if given (see [`HostJob::SetEncryptionSettings`]).
+    /// if given, lowering it only if `allow_lowering` (see
+    /// [`HostJob::SetEncryptionSettings`]).
     pub(crate) fn encryption_settings(
         &mut self,
         next: Option<ClassicalKeys>,
+        allow_lowering: bool,
     ) -> Result<EncryptionSettings, RegistryError> {
         match next {
             None => self
@@ -160,7 +162,7 @@ impl StoredAccountRegistry {
                 .map_err(unavailable)?,
             Some(next) => self
                 .storage
-                .request(|reply| HostJob::SetEncryptionSettings(next, reply))
+                .request(|reply| HostJob::SetEncryptionSettings(next, allow_lowering, reply))
                 .map_err(unavailable),
         }
     }
@@ -172,7 +174,7 @@ impl StoredAccountRegistry {
             .storage
             .request(HostJob::EncryptionKeyCounts)
             .map_err(unavailable)?;
-        let classical_keys = self.encryption_settings(None)?.classical_keys;
+        let classical_keys = self.encryption_settings(None, false)?.classical_keys;
         Ok(EncryptionKeyCounts::new(total, published, classical_keys))
     }
 

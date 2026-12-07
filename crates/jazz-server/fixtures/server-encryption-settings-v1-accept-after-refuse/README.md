@@ -25,8 +25,8 @@ Producer: `produce_server_encryption_settings_v1_accept_after_refuse` in
 - accepted a third note, at position `62434051899392`;
 - was sent `encryption-settings` `{"classicalKeys":"refuse"}`, which kept the
   unpublished-only cut and recorded that position as the refusal cut;
-- was sent `encryption-settings` `{"classicalKeys":"accept"}`, which kept
-  both cuts;
+- was sent `encryption-settings`
+  `{"classicalKeys":"accept","allowLowering":true}`, which kept both cuts;
 - shut down, which checkpoints the WAL into the file.
 
 Its rows:

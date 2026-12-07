@@ -143,6 +143,9 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
                 app,
                 initial,
                 registry_tables,
+                // A Durable Object's core is never opened in its backend's
+                // process, so it has no configured stage.
+                None,
                 |config| match chunk_store {
                     Some(store) => config.with_chunk_store(store).with_host_chunk_io(),
                     None => config,

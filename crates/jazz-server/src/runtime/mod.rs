@@ -1361,6 +1361,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         registry_available: bool,
         initial: Option<InitialCatalogue>,
+        configured_encryption: Option<crate::portable::encryption_settings::ClassicalKeys>,
     ) -> Result<Self, CatalogueApplyError> {
         const REGISTRY_REQUIRED: &str = "this app encrypts columns, which needs the account registry \
             of an app's store: open the store for an app (`set_app`) with its host tables";
@@ -1387,6 +1388,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             app,
             initial,
             false,
+            configured_encryption,
             |config| match &chunk_store {
                 Some(choice) if choice.network => config
                     .with_chunk_store(Arc::clone(&choice.store))
@@ -1423,7 +1425,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// store's configuration. With `registry_tables`, the account
     /// registry's tables are made in `initial`'s transaction, for a host
     /// whose registry lives in this store: the deployment and the registry
-    /// commit together or not at all.
+    /// commit together or not at all. `configured_encryption` is the stage
+    /// the app's backend configured for a core it opened itself
+    /// ([`crate::portable::encryption_settings::decide`]).
+    #[allow(clippy::too_many_arguments)]
     fn open_on(
         schema: JazzSchema,
         file: StoreFile<C>,
@@ -1431,6 +1436,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         initial: Option<InitialCatalogue>,
         registry_tables: bool,
+        configured_encryption: Option<crate::portable::encryption_settings::ClassicalKeys>,
         configure: impl FnOnce(jazz::db::DbConfig) -> jazz::db::DbConfig,
     ) -> Result<Self, CatalogueApplyError> {
         let rows =
@@ -1489,10 +1495,12 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 }),
             )?;
         }
-        // The encryption stage the app's backend last set, or the one the
-        // core decides for an encrypting app that has none, which every
-        // session that negotiated it is told after its `Welcome`.
-        let (encryption, _) = crate::portable::encryption_settings::decide(&db, false)?;
+        // The encryption stage the app's backend last set, or with none the
+        // one it configured for an in-process core, or else the one the core
+        // decides for an encrypting app, which every session that
+        // negotiated it is told after its `Welcome`.
+        let (encryption, _) =
+            crate::portable::encryption_settings::decide(&db, false, configured_encryption)?;
         let encrypting = db.admits_table(jazz::tools::deployment::artifact::system_tables::MEMBERS);
         db.set_encryption_stage(encryption.stage());
         let refuses_older_clients = std::cell::Cell::new(encryption.refuses_older_clients());
@@ -1565,7 +1573,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         // tables are new, so they hold no rows.
         if !self.encrypting && self.encrypts() {
             let (encryption, decided) =
-                crate::portable::encryption_settings::decide(&self.db, true)
+                crate::portable::encryption_settings::decide(&self.db, true, None)
                     .map_err(|error| error.to_string())?;
             self.encrypting = true;
             if decided {
@@ -4126,6 +4134,7 @@ mod tests {
             None,
             false,
             Some((change, Vec::new())),
+            None,
         );
         assert!(matches!(
             result,

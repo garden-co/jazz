@@ -9220,7 +9220,9 @@ mod tests {
         assert_eq!(server_close_reason(&mut ws).await, "websocket idle timeout");
     }
 
-    /// Set `encryption.classicalKeys` through the admin route.
+    /// Set `encryption.classicalKeys` through the admin route to exactly
+    /// `stage`, lowering it if need be (as `jazz.encryption.setClassicalKeys`
+    /// does).
     async fn set_classical_keys(addr: std::net::SocketAddr, state: &Arc<ServerState>, stage: &str) {
         let answer = crate::http_client()
             .post(format!(
@@ -9228,7 +9230,7 @@ mod tests {
                 state.app_id
             ))
             .header("x-jazz-admin-secret", "admin-secret")
-            .json(&serde_json::json!({ "classicalKeys": stage }))
+            .json(&serde_json::json!({ "classicalKeys": stage, "allowLowering": true }))
             .send()
             .await
             .expect("encryption-settings");
