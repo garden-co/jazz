@@ -15,7 +15,12 @@ import {
   DeviceAccountUpdateRequiredError,
   mintSignInToken,
   publishBeforeSignIn,
+  renewsAfterRefusal,
 } from "./local-first-sign-in.js";
+import { isRenewableAuthFailure } from "./auth-state.js";
+import { reusableLocalFirstToken } from "../accounts/persistence.js";
+import { signToken } from "../local-first-auth/identity.js";
+import { signCompositeToken } from "../local-first-auth/composite.js";
 import { verifyLocalFirstToken } from "./local-first-token.js";
 import { authFailureReasonOf } from "./auth-state.js";
 
@@ -29,7 +34,10 @@ function backend(status: number) {
   const posts: { url: string; body: DeviceAccountKeyPublication }[] = [];
   const fetch = (async (url: string, init: RequestInit) => {
     posts.push({ url, body: JSON.parse(init.body as string) as DeviceAccountKeyPublication });
-    return new Response(null, { status });
+    // A 200 as a backend that took the publish answers it.
+    return status === 200
+      ? Response.json({ account: "d31c2893-e3f2-5285-9034-66bb6757657c", published: true })
+      : new Response(null, { status });
   }) as unknown as typeof globalThis.fetch;
   return { posts, fetch };
 }
@@ -158,6 +166,101 @@ describe("checking a local-first token", () => {
     expect(verifyLocalFirstToken(token, APP, compositePublicKeyOf(frank))).toBe(
       identityOf(frank).subject,
     );
+  });
+});
+
+describe("recovering a post-quantum sign-in", () => {
+  const publishTo = (secret: string, registry: string, fetch: typeof globalThis.fetch) =>
+    publishBeforeSignIn({ secret, audience: APP, registry, appId: APP, fetch });
+
+  it("counts a 200 only with the answer of a backend that took the publish", async () => {
+    const grace = generateSecret();
+    // A proxy, or a route that isn't the publish route, can say 200 too.
+    const proxy = (async () => new Response("<html>ok</html>")) as unknown as typeof fetch;
+    await publishTo(grace, REGISTRY, proxy);
+    expect(tokenMechanism(signIn(grace))).toBe("ed25519");
+    await publishTo(grace, REGISTRY, backend(200).fetch);
+    expect(tokenMechanism(signIn(grace))).toBe(COMPOSITE_PROOF_MECHANISM);
+  });
+
+  it("keeps a published mark per server: another server of the same app id publishes again", async () => {
+    const heidi = generateSecret();
+    const production = backend(200);
+    await publishTo(heidi, REGISTRY, production.fetch);
+    expect(tokenMechanism(signIn(heidi))).toBe(COMPOSITE_PROOF_MECHANISM);
+    // Staging shares the app id but has never seen the key.
+    const staging = backend(404);
+    await publishTo(heidi, "https://staging.example/jazz/apps/" + APP + "/accounts", staging.fetch);
+    expect(staging.posts).toHaveLength(1);
+    expect(tokenMechanism(signIn(heidi))).toBe("ed25519");
+    // Back on production, the mark it kept still holds: no second publish.
+    await publishTo(heidi, REGISTRY, production.fetch);
+    expect(production.posts).toHaveLength(1);
+    expect(tokenMechanism(signIn(heidi))).toBe(COMPOSITE_PROOF_MECHANISM);
+  });
+
+  it("drops a stale mark when a composite token is refused, and publishes again", async () => {
+    const ivan = generateSecret();
+    const server = backend(200);
+    await publishTo(ivan, REGISTRY, server.fetch);
+    const composite = signIn(ivan);
+    expect(tokenMechanism(composite)).toBe(COMPOSITE_PROOF_MECHANISM);
+    // The core lost the key (a reset or restored core): the composite token
+    // is refused as invalid, which a renewal must be able to fix.
+    expect(renewsAfterRefusal(composite, "invalid")).toBe(true);
+    expect(tokenMechanism(signIn(ivan))).toBe("ed25519");
+    await publishTo(ivan, REGISTRY, server.fetch);
+    expect(server.posts).toHaveLength(2);
+    expect(tokenMechanism(signIn(ivan))).toBe(COMPOSITE_PROOF_MECHANISM);
+    // Other refusals of a composite token keep the mark.
+    expect(renewsAfterRefusal(signIn(ivan), "revoked")).toBe(false);
+    expect(tokenMechanism(signIn(ivan))).toBe(COMPOSITE_PROOF_MECHANISM);
+  });
+
+  it("publishes once more after a 426 on an Ed25519 token; update_required doesn't renew otherwise", async () => {
+    const judy = generateSecret();
+    // The publish failed (offline, or past its timeout): Ed25519.
+    const offline = (async () => {
+      throw new TypeError("fetch failed");
+    }) as unknown as typeof fetch;
+    await publishTo(judy, REGISTRY, offline);
+    const ed25519 = signIn(judy);
+    expect(tokenMechanism(ed25519)).toBe("ed25519");
+    // update_required alone never renews a token.
+    expect(isRenewableAuthFailure("update_required")).toBe(false);
+    // One more try is allowed, and only one until a publish succeeds.
+    expect(renewsAfterRefusal(ed25519, "update_required")).toBe(true);
+    expect(renewsAfterRefusal(ed25519, "update_required")).toBe(false);
+    await publishTo(judy, REGISTRY, backend(200).fetch);
+    expect(tokenMechanism(signIn(judy))).toBe(COMPOSITE_PROOF_MECHANISM);
+    expect(renewsAfterRefusal(ed25519, "update_required")).toBe(true);
+    // A composite token refused for want of an update is final.
+    expect(renewsAfterRefusal(signIn(judy), "update_required")).toBe(false);
+    // Not a device account's token: nothing to recover.
+    expect(renewsAfterRefusal("a.b.c", "update_required")).toBe(false);
+  });
+});
+
+describe("reusing a kept token", () => {
+  it("reuses a fresh Ed25519 token, but not one from before its identity published, nor a composite one without its author twin", async () => {
+    const kim = generateSecret();
+    const now = Math.floor(Date.now() / 1000);
+    const ed25519 = signToken(kim, { audience: APP, ttlSeconds: 3600, now });
+    expect(reusableLocalFirstToken(ed25519, APP, now)).toBe(true);
+    // A composite token kept from another load has no Ed25519 twin here.
+    const kept = signCompositeToken(kim, { audience: APP, ttlSeconds: 3600, now });
+    expect(reusableLocalFirstToken(kept, APP, now)).toBe(false);
+    await publishBeforeSignIn({
+      secret: kim,
+      audience: APP,
+      registry: REGISTRY,
+      appId: APP,
+      fetch: backend(200).fetch,
+    });
+    // Published since: the Ed25519 token is not reused.
+    expect(reusableLocalFirstToken(ed25519, APP, now)).toBe(false);
+    // A composite token minted here, with its twin, is.
+    expect(reusableLocalFirstToken(signIn(kim), APP, now)).toBe(true);
   });
 });
 

@@ -6,7 +6,11 @@ import {
   type JWTAuth,
   type RememberedBackendUser,
 } from "./enrollment.js";
-import { hasAuthorToken, isMarkedPublished } from "../runtime/local-first-sign-in.js";
+import {
+  hasAuthorToken,
+  isMarkedPublished,
+  renewsAfterRefusal,
+} from "../runtime/local-first-sign-in.js";
 import { tokenMechanism } from "../local-first-auth/composite.js";
 import type { AccountHandle, AccountManager } from "./state.js";
 import { accountAppId, localFirstAccountId, localFirstFactory } from "./local-first.js";
@@ -752,8 +756,21 @@ export async function prepareAccountManager(options: {
   restoredFoundingPrimers.set(manager, async (root) => {
     const locate = options.founding?.locate;
     if (!locate || knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
+    // Publish first, so a published account's lookup proves it with its
+    // composite key: under a stage that refuses its Ed25519 key, an Ed25519
+    // proof would be refused (426) and the restore with it. A backend from
+    // before published keys, or one that can't be reached, leaves Ed25519.
+    await options.publish?.(root);
     // A fresh proof by the key itself: the backend answers only its holder.
-    const located = await locate(options.mintToken(root, options.appId)).catch(() => undefined);
+    const proof = options.mintToken(root, options.appId);
+    let located = await locate(proof).catch(() => undefined);
+    // A composite proof the backend refused: this device's published mark
+    // may be stale (a core that lost the key). Drop it, publish again, and
+    // ask once more.
+    if (!located && options.publish && renewsAfterRefusal(proof, "invalid")) {
+      await options.publish(root);
+      located = await locate(options.mintToken(root, options.appId)).catch(() => undefined);
+    }
     if (knownRoots.has(root) || knownFoundings.has(foundingKey(root))) return;
     // Not located (offline, or no answer): restoring it now would bind it to
     // a namespace it may not have, for good. Refused until the backend says.

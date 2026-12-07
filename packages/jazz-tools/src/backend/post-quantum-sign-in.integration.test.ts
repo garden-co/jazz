@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,12 +13,15 @@ import { ed25519KeyOf, identityOf } from "../local-first-auth/identity.js";
 import { generateSecret, signToken } from "../local-first-auth/index.js";
 import {
   COMPOSITE_PROOF_MECHANISM,
+  signCompositeChallenge,
   signCompositeToken,
   signKeyPublication,
   tokenMechanism,
   type DeviceAccountKeyPublication,
 } from "../local-first-auth/composite.js";
-import { forgetPublishedMarks } from "../runtime/local-first-sign-in.js";
+import { forgetPublishedMarks, publishBeforeSignIn } from "../runtime/local-first-sign-in.js";
+import { accountRegistryUrl } from "../accounts/context.js";
+import { clientScope } from "../runtime/client-scope.js";
 import { testApp, testPermissions } from "../testing/index.js";
 import {
   acceptDeviceAccounts,
@@ -219,6 +222,202 @@ describe("post-quantum sign-in", () => {
       classicalKeys: "refuse",
     });
   }, 60_000);
+
+  it.each<ClassicalKeys>(["unpublished-only", "refuse"])(
+    "under %s, restoring a published account's key on another device signs in with its post-quantum key",
+    async (stage) => {
+      const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+      cleanups.push(() => jazz.close());
+      const origin = await serve(jazz);
+      const alice = await device(origin);
+      const row = await alice.client.db
+        .insert(app.todos, { title: "before the switch", owner: alice.account })
+        .wait({ tier: "global" });
+      await jazz.deviceAccounts.setClassicalKeys(stage);
+
+      // Another device: no published mark, only the key.
+      forgetPublishedMarks();
+      const restored = await device(origin, alice.session.exportDeviceKey());
+      expect(restored.account).toBe(alice.account);
+      expect(tokenMechanism(restored.client.db.getDeviceAccountProof()!)).toBe(
+        COMPOSITE_PROOF_MECHANISM,
+      );
+      await expect
+        .poll(async () => (await restored.client.db.all(app.todos)).map((todo) => todo.id), {
+          timeout: 10_000,
+        })
+        .toEqual([row.id]);
+    },
+    60_000,
+  );
+
+  it("a stale published mark heals: the refused composite sign-in drops it and publishes again", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz);
+    const appId = jazz.appId;
+    // A device that once published to a server at this address (a core
+    // since reset): its mark says published, this core has no key.
+    const secret = generateSecret();
+    const { posts, fetch } = {
+      posts: [] as string[],
+      fetch: (async (url: string) => {
+        posts.push(url);
+        return Response.json({ account: "d31c2893-e3f2-5285-9034-66bb6757657c", published: true });
+      }) as unknown as typeof globalThis.fetch,
+    };
+    // The mark exactly as the client keeps it for this server.
+    const scope = clientScope({ serverUrl: `${origin}/jazz` });
+    await publishBeforeSignIn({
+      secret,
+      audience: scope,
+      registry: accountRegistryUrl(`${origin}/jazz`, scope),
+      appId,
+      fetch,
+    });
+    expect(posts).toHaveLength(1);
+    const subject = identityOf(secret).subject;
+    expect(await jazz.deviceAccounts.keyCounts()).toMatchObject({ published: 0 });
+
+    const healed = await device(origin, secret);
+    const row = await healed.client.db
+      .insert(app.todos, { title: "after the reset", owner: healed.account })
+      .wait({ tier: "global" });
+    expect(row.id).toEqual(expect.any(String));
+    // Its key is published again, on this core.
+    const counts = await jazz.deviceAccounts.keyCounts();
+    expect(counts.published).toBe(counts.total);
+    const proof = healed.client.db.getDeviceAccountProof()!;
+    expect(tokenMechanism(proof)).toBe(COMPOSITE_PROOF_MECHANISM);
+    expect(JSON.parse(atob(proof.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))).sub).toBe(
+      subject,
+    );
+  }, 60_000);
+
+  it("a composite link proof counts only with the key its account published", async () => {
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate: (request) => {
+        const user = request.headers.get("x-test-user");
+        return user
+          ? { userId: user, expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+          : acceptDeviceAccounts(request);
+      },
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz);
+    const appId = jazz.appId;
+    const accounts = `${origin}/jazz/apps/${appId}/accounts`;
+    const link = async (secret: string, userId: string) => {
+      const user = { "x-test-user": userId, "content-type": "application/json" };
+      const { challenge } = (await (
+        await fetch(`${accounts}/backend-link/challenge`, { method: "POST", headers: user })
+      ).json()) as { challenge: string };
+      const response = await fetch(`${accounts}/backend-link`, {
+        method: "POST",
+        headers: user,
+        body: JSON.stringify({
+          challenge,
+          proof: signCompositeChallenge(secret, challenge),
+          appId,
+        }),
+      });
+      return response.status;
+    };
+
+    // Alice's account published another composite key (its Ed25519 half is
+    // hers): her own composite key's proof is someone else's key here.
+    const alice = generateSecret();
+    expect(await publish(origin, appId, alice, otherKeyPublication(alice, appId))).toBe(200);
+    expect(await link(alice, "alice")).toBe(401);
+    // Bob's proof by the key he published links.
+    const bob = generateSecret();
+    expect(await publish(origin, appId, bob)).toBe(200);
+    expect(await link(bob, "bob")).toBe(200);
+  }, 60_000);
+
+  it("a signed-in device whose server lost its key publishes again when its composite sign-in is refused", async () => {
+    // One address, one store: the backend restarts on it after the core
+    // lost its published keys.
+    const listen = async (jazz: Jazz, port = 0) => {
+      const server: Server = createServer((req, res) =>
+        jazz.nodeHandler(req, res, () => {
+          res.statusCode = 404;
+          res.end();
+        }),
+      );
+      await jazz.attach(server);
+      // Upgraded sockets too, which closeAllConnections() doesn't reach.
+      const sockets = new Set<import("node:net").Socket>();
+      server.on("connection", (socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+      });
+      open.set(server, sockets);
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      return server;
+    };
+    const open = new Map<Server, Set<import("node:net").Socket>>();
+    const stop = (server: Server) =>
+      new Promise<void>((resolve) => {
+        for (const socket of open.get(server) ?? []) socket.destroy();
+        server.closeAllConnections();
+        server.close(() => resolve());
+      });
+    const dir = await mkdtemp(join(tmpdir(), "jazz-pq-lost-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const backendOn = () =>
+      createJazz({
+        app,
+        permissions,
+        store: sqlite({ path: join(dir, "store"), blobs: "sqlite" }),
+        authenticate,
+      }).ready();
+
+    const first = await backendOn();
+    const before = await listen(first);
+    const port = (before.address() as { port: number }).port;
+    const origin = `http://127.0.0.1:${port}`;
+    const alice = await device(origin);
+    await alice.client.db
+      .insert(app.todos, { title: "on the first core", owner: alice.account })
+      .wait({ tier: "global" });
+    expect(tokenMechanism(alice.client.db.getDeviceAccountProof()!)).toBe(
+      COMPOSITE_PROOF_MECHANISM,
+    );
+    await stop(before);
+    await first.close();
+
+    // The core loses its published keys (a restore from an older backup,
+    // say) but keeps its data: its store is the same, the key row is gone.
+    const { DatabaseSync } = await import("node:sqlite");
+    const files = await readdir(dir, { recursive: true });
+    const file = files.map(String).find((name) => name.endsWith("jazz.sqlite"));
+    expect(file).toBeDefined();
+    const sql = new DatabaseSync(join(dir, file!));
+    sql.exec("DELETE FROM _jazz_host_device_account_keys");
+    sql.close();
+
+    const reset = await backendOn();
+    cleanups.push(() => reset.close());
+    const after = await listen(reset, port);
+    cleanups.push(() => stop(after));
+    expect(await reset.deviceAccounts.keyCounts()).toMatchObject({ published: 0 });
+    // The device reconnects with its composite token, which the core
+    // refuses (no published key); the refusal drops its mark, it publishes
+    // again, and its writes reach the core.
+    await expect
+      .poll(async () => (await reset.deviceAccounts.keyCounts()).published, {
+        timeout: 30_000,
+      })
+      .toBe(1);
+    const row = await alice.client.db
+      .insert(app.todos, { title: "after the keys were lost", owner: alice.account })
+      .wait({ tier: "global" });
+    expect(row.id).toEqual(expect.any(String));
+  }, 90_000);
 
   it("publishing the same key again succeeds; another key for the same identity is refused and changes nothing", async () => {
     const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
