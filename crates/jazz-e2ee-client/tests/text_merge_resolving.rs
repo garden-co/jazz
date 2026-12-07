@@ -1559,13 +1559,40 @@ fn a_resolution_that_does_not_open_is_derived_never_taken_as_unreadable() {
 /// then the derived value.
 #[test]
 fn a_resolution_that_does_not_open_is_merge_pending_until_its_inputs_arrive() {
+    merge_pending_until_the_inputs_arrive(large, true);
+}
+
+/// A body of three edit sites, a few bytes: its resolution is stored
+/// inline, so nothing about it is missing but its inputs.
+fn small(a: &str, b: &str, c: &str) -> String {
+    format!("{a} one {b} two {c}")
+}
+
+/// [`a_resolution_that_does_not_open_is_merge_pending_until_its_inputs_arrive`]
+/// with a resolution under the 64 KiB inline limit: its value is held,
+/// so the only thing that asks for the inputs is the read that finds the
+/// resolution does not open (`take_unopened_merges`), and the only thing
+/// that gathers them once they arrive is `merge_resolution_unopened`.
+#[test]
+fn an_inline_resolution_that_does_not_open_fetches_its_inputs() {
+    merge_pending_until_the_inputs_arrive(small, false);
+}
+
+/// Devices 0 and 1 edit concurrently while device 2 is offline; device 1
+/// resolves with a value that does not decrypt. Device 2, a reader holding
+/// neither the mark's inputs nor its derivation, comes back: `merge-pending`
+/// (a strict read fails) until the inputs it fetches arrive, then the
+/// derived value. With `pending`, the test looks while the fetch is out
+/// (an inline value's fetch is answered within the ticks that bring the
+/// row, so there is nothing to look at).
+fn merge_pending_until_the_inputs_arrive(body: fn(&str, &str, &str) -> String, pending: bool) {
     let net = Net::with(true, "reader");
-    let row = net.insert(0, &large("a", "b", "c"));
+    let row = net.insert(0, &body("a", "b", "c"));
     net.sync_all();
     net.offline(2);
     net.devices[1].client.corrupt_resolutions_for_test(true);
-    net.write(0, row, "body", &large("A", "b", "c"));
-    net.write(1, row, "body", &large("a", "B", "c"));
+    net.write(0, row, "body", &body("A", "b", "c"));
+    net.write(1, row, "body", &body("a", "B", "c"));
     net.sync(&[0]);
     net.sync(&[1]);
     for _ in 0..4 {
@@ -1580,15 +1607,175 @@ fn a_resolution_that_does_not_open_is_merge_pending_until_its_inputs_arrive() {
         block_on(net.server.tick()).unwrap();
         block_on(net.devices[2].db.tick()).unwrap();
     }
-    let db = &net.devices[2].db;
-    let strict = block_on(db.all_strict(
-        &db.prepare_query(&Query::from("docs")).unwrap(),
-        ReadOpts::for_read_tier(ReadTier::LocalOnly),
-    ));
-    let error = strict.expect_err("merge-pending");
-    assert_eq!(error.reason.map(|r| r.as_str()), Some("merge-pending"));
-    assert_eq!(net.read(2, row), None, "left out while pending");
+    if pending {
+        let db = &net.devices[2].db;
+        let strict = block_on(db.all_strict(
+            &db.prepare_query(&Query::from("docs")).unwrap(),
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+        ));
+        let error = strict.expect_err("merge-pending");
+        assert_eq!(error.reason.map(|r| r.as_str()), Some("merge-pending"));
+        assert_eq!(net.read(2, row), None, "left out while pending");
+    }
     net.sync_all();
-    let merged = large("A", "B", "c");
-    assert!(net.read(2, row).as_deref() == Some(merged.as_str()));
+    let merged = body("A", "B", "c");
+    assert!(
+        net.read(2, row).as_deref() == Some(merged.as_str()),
+        "derived once the inputs arrived"
+    );
+    let reports = net.devices[2].client.take_reports();
+    assert!(
+        reports
+            .iter()
+            .any(|r| matches!(r, Report::MergeResolutionUnreadable { id, .. } if *id == row)),
+        "{reports:?}"
+    );
+}
+
+/// Device 2, a reader without a live query of `body`, back online after
+/// devices 0 and 1 merged an inline `body` and device 1 resolved it with a
+/// value that does not decrypt. Everything the server ships has arrived;
+/// device 2 has derived nothing.
+fn quiet_reader_behind_an_unopenable_resolution() -> (Net, RowUuid) {
+    let net = Net::with(false, "reader");
+    let row = net.insert(0, &small("a", "b", "c"));
+    net.sync_all();
+    net.offline(2);
+    net.devices[1].client.corrupt_resolutions_for_test(true);
+    net.write(0, row, "body", &small("A", "b", "c"));
+    net.write(1, row, "body", &small("a", "B", "c"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    for _ in 0..4 {
+        net.resolve(&[0, 1]);
+        net.sync(&[0, 1]);
+    }
+    assert_eq!(net.rows("resolution").len(), 1);
+    net.online(2);
+    net.sync(&[2]);
+    (net, row)
+}
+
+/// A read of device 2 that may ask the server for what it lacks.
+fn read_fetching(net: &Net, row: RowUuid) -> Option<String> {
+    let db = &net.devices[2].db;
+    let rows = block_on(db.all(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::for_read_tier(ReadTier::LocalFirst),
+    ))
+    .unwrap();
+    let row = rows.iter().find(|r| r.row_uuid() == row)?;
+    match row.cell("body") {
+        Some(Value::String(text)) => Some(text),
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+/// Contract: the read that finds a resolution does not open asks for the
+/// mark's inputs itself (`take_unopened_merges`): nothing else would, since
+/// the resolved mark's gather asks for nothing and no live query of the
+/// row runs again. One read, then the network alone: the next local read
+/// derives the mark.
+#[test]
+fn the_read_that_finds_a_resolution_does_not_open_fetches_its_inputs() {
+    let (net, row) = quiet_reader_behind_an_unopenable_resolution();
+    assert_eq!(read_fetching(&net, row), None, "merge-pending at first");
+    net.sync(&[2]);
+    assert!(
+        net.read(2, row).as_deref() == Some(small("A", "B", "c").as_str()),
+        "derived from the inputs that read fetched"
+    );
+}
+
+/// Contract: once the hooks know a resolution does not open, every later
+/// gather of its mark takes its inputs and asks for what is missing
+/// (`merge_resolution_unopened`), so a fetch whose answer is lost (the link
+/// dropped) is asked again by the next read, not left `merge-pending`.
+#[test]
+fn a_lost_fetch_for_an_unopenable_resolution_is_asked_again() {
+    let (net, row) = quiet_reader_behind_an_unopenable_resolution();
+    // The first read finds the resolution does not open while the device
+    // is offline: its fetch goes nowhere.
+    net.offline(2);
+    assert_eq!(read_fetching(&net, row), None, "merge-pending at first");
+    net.online(2);
+    net.sync(&[2]);
+    assert_eq!(net.read(2, row), None, "still pending: the fetch was lost");
+    // A fetch is not repeated within the operation timeout: it passes.
+    net.devices[2].db.forget_merge_fetches_for_test();
+    assert_eq!(read_fetching(&net, row), None, "asked again");
+    net.sync(&[2]);
+    assert!(
+        net.read(2, row).as_deref() == Some(small("A", "B", "c").as_str()),
+        "derived from the inputs the second read fetched"
+    );
+}
+
+/// Contract: a mark whose resolution does not open is gathered as a pending
+/// mark is, down through the marks its inputs name, so a missing mark
+/// below it is asked for (the gather's walk below an unopened mark). Two
+/// marks, both resolved with values that do not open: device 0's second
+/// write missed device 1's marked write, so its own mark's `held` is that
+/// mark. Device 2, a quiet reader, loses the fetch of each, one at a time.
+#[test]
+fn a_mark_below_an_unopenable_resolution_is_fetched_too() {
+    let net = Net::with(false, "reader");
+    // Offline from before the insert: the first mark's `base` is no input
+    // of the second's, so only a fetch of the first mark brings it.
+    net.offline(2);
+    let row = net.insert(0, &small("a", "b", "c"));
+    net.sync(&[0, 1]);
+    net.devices[0].client.corrupt_resolutions_for_test(true);
+    net.devices[1].client.corrupt_resolutions_for_test(true);
+    // The first mark: device 1's write over device 0's, resolved by its
+    // writer. Device 0 does not see it.
+    net.write(0, row, "body", &small("A", "b", "c"));
+    net.write(1, row, "body", &small("a", "B", "c"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    for _ in 0..4 {
+        net.resolve(&[1]);
+        net.sync(&[1]);
+    }
+    // The second mark: device 0 writes again on its own value; its `held`
+    // is the first mark's version.
+    net.write(0, row, "body", &small("A", "b", "C"));
+    for _ in 0..6 {
+        net.sync(&[0, 1]);
+        net.resolve(&[0, 1]);
+    }
+    assert_eq!(net.rows("mark").len(), 2);
+    assert_eq!(net.rows("resolution").len(), 2);
+    net.online(2);
+    net.sync(&[2]);
+    let lost = |net: &Net| {
+        // Read offline: whatever the read asks for is lost.
+        net.offline(2);
+        assert_eq!(read_fetching(net, row), None, "merge-pending");
+        net.online(2);
+        net.sync(&[2]);
+        net.devices[2].db.forget_merge_fetches_for_test();
+    };
+    // The top mark's resolution does not open; its fetch is lost. Asked
+    // again, its inputs bring the first mark's version, then the first
+    // mark's resolution does not open either; that fetch is lost too.
+    lost(&net);
+    assert_eq!(
+        read_fetching(&net, row),
+        None,
+        "the top mark's inputs asked again"
+    );
+    net.sync(&[2]);
+    lost(&net);
+    // Asked again from below the top mark: nothing else would.
+    assert_eq!(
+        read_fetching(&net, row),
+        None,
+        "the first mark's inputs asked"
+    );
+    net.sync(&[2]);
+    assert!(
+        net.read(2, row).as_deref() == Some(small("A", "B", "C").as_str()),
+        "both marks derived"
+    );
 }

@@ -188,7 +188,8 @@ pub enum Report {
     /// device holds for its cell (protocol §5.7, "The stored resolution
     /// wins"): it is never an unreadable input, so the device derives the
     /// mark from its inputs instead, and the row is `merge-pending` until
-    /// it holds them. Once per mark.
+    /// it holds them. Once per mark, as far as this client remembers (a
+    /// bounded set: past it, a mark may be told again).
     MergeResolutionUnreadable {
         table: String,
         id: RowUuid,
