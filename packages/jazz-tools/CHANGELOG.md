@@ -1,16 +1,5 @@
 # jazz-tools
 
-## 2.0.0-beta.8
-
-### Patch Changes
-
-- 1ab45a1: End-to-end encryption: a member added by this client now gets the space's key even when the delivery pass that follows the change finds nothing to deliver yet or fails. Before, a member added in the transaction that creates the space (before the server accepted the space's root), or a pass that failed, left that member without the key for the rest of the session unless the app called `db.encryption.keys.deliver()` again, reconnected or restarted. The space now stays due until a pass over it succeeds with its root accepted, tried again after 2 s, doubling to 32 s; the sixth failed attempt in a row leaves it to those other moments. A failed attempt is still reported as `delivery-failed`.
-- 1ffefc7: Encrypted text columns, schema side, behind the `e2ee-text-merge` cargo feature (off by default, so existing apps behave as before). With it on, an encrypted `string` column may take the `text`, `markdown` or `html` merge strategy: the strategy and merge-function version (`mergeFn`) sit on its stored `bytes` column, and the column's sealed type gains a `merge` key. `counter` and `g-set` stay refused, and so does an equality index on such a column. The first version that declares one gains Jazz's `__e2ee_merge_resolutions` system table, and every later version keeps it. The table is insert-only and closed to sessions until encrypted text merges ship. Columns may also pin a merge-function version, `mergeFn`; a schema whose columns pin none keeps its hash. Keep the gate off in releases until the feature ships: a build without it does not admit a catalogue in which a deployment already carries `__e2ee_merge_resolutions`, as with any system table it doesn't know.
-- 5c2853e: Local writes and reads are cheaper again. Since 2.0.0-beta.5, each local write moved its large internal state through every layer of the commit, and each read of a store that hadn't received a namespace yet ran an extra SQLite query. Writes now keep that state in one place, and the store remembers that it has no namespace yet. In instruction counts, a local update under a row policy costs about 19% less, and a two-query task detail read about 5% less. Nothing else changes.
-- e2ce816: `jazz-text` versions its merge: `MERGE_FN` (1) and `merge(version, format, base, held, sent, budget)`, which refuses a version it doesn't implement with a typed `Unsupported` error. Version 1 is today's merge, byte for byte, and a frozen conformance corpus (`crates/jazz-text/fixtures/text_merge_vectors_v1.json`) pins it. Long, heavily edited values no longer recurse once per diff split, so they no longer overflow small stacks (WASM, iOS secondary threads).
-  - jazz-wasm@2.0.0-beta.8
-  - jazz-rn@2.0.0-beta.8
-
 ## 2.0.0-beta.7
 
 ### Patch Changes
