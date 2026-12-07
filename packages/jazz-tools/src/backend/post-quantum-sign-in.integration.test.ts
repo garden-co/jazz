@@ -96,6 +96,11 @@ async function device(origin: string, key?: string) {
   return { session, client, account: client.session!.user! };
 }
 
+/** Publish `secret`'s key through `jazz`'s handler, as a client does. */
+async function publishToCore(jazz: Jazz, appId: string, secret: string): Promise<number> {
+  return publish(await serve(jazz), appId, secret);
+}
+
 /** Publish `secret`'s key the way a client does, and answer the backend's status. */
 async function publish(
   origin: string,
@@ -298,12 +303,15 @@ describe("post-quantum sign-in", () => {
   it("on a new app, a device whose publish fails is refused, keeps publishing and syncs without a restart", async () => {
     const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
     cleanups.push(() => jazz.close());
-    // The first three publishes fail (a backend hiccup): the two at open and
-    // the first renewal's. The device signs in with Ed25519, which a new app
-    // refuses, and renews again until a publish goes through.
+    // A first device founds the app's first account, which stores the new
+    // app's "refuse". Then a second device's first three publishes fail (a
+    // backend hiccup): the two at open and the first renewal's. It signs in
+    // with Ed25519, which the app refuses, and renews again until a publish
+    // goes through.
+    let failing = false;
     let publishes = 0;
     const server: Server = createServer((req, res) => {
-      if (req.url?.endsWith("/accounts/device-account-key") && ++publishes <= 3) {
+      if (failing && req.url?.endsWith("/accounts/device-account-key") && ++publishes <= 3) {
         res.statusCode = 503;
         return void res.end();
       }
@@ -322,6 +330,14 @@ describe("post-quantum sign-in", () => {
         }),
     );
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const founder = await device(origin);
+    await founder.client.db
+      .insert(app.todos, { title: "the app's first", owner: founder.account })
+      .wait({ tier: "global" });
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
+    failing = true;
     const alice = await device(origin);
     expect(tokenMechanism(alice.client.db.getDeviceAccountProof()!)).toBe("ed25519");
     // Written while refused: its Global wait outlasts the refusals.
@@ -334,8 +350,8 @@ describe("post-quantum sign-in", () => {
       COMPOSITE_PROOF_MECHANISM,
     );
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
-      total: 1,
-      published: 1,
+      total: 2,
+      published: 2,
       classicalKeys: "refuse",
     });
   }, 60_000);
@@ -663,6 +679,84 @@ describe("post-quantum sign-in", () => {
     60_000,
   );
 
+  it("a new app's stage is decided at its first device-account sign-in: a remote core opened first without the option, then a backend's accept, ends at accept", async () => {
+    // A core as an app's own core starts: no stage stored before a sign-in.
+    const appId = crypto.randomUUID();
+    const core = await startLocalJazzServer({ appId, inMemory: true, classicalKeys: null });
+    cleanups.push(() => core.stop());
+    const store = () => remote({ url: core.url, appId, secret: core.adminSecret });
+    // A preview or a CLI deploy opens the core first, without the option.
+    const first = await createJazz({ app, permissions, store: store(), authenticate }).ready();
+    cleanups.push(() => first.close());
+    // Then the app's backend starts with "accept", before anyone signed in.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const second = await createJazz({
+      app,
+      permissions,
+      store: store(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
+    cleanups.push(() => second.close());
+    await expect(second.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "accept",
+    });
+    // The first device-account sign-in founds an account and keeps "accept".
+    await expect(
+      second.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+    ).resolves.toEqual(expect.any(String));
+    await expect(first.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      total: 1,
+      classicalKeys: "accept",
+    });
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("classicalKeys"));
+  }, 60_000);
+
+  it("once a first sign-in decided refuse, a backend's accept is ignored with a warning that says how to lower it", async () => {
+    const appId = crypto.randomUUID();
+    const core = await startLocalJazzServer({ appId, inMemory: true, classicalKeys: null });
+    cleanups.push(() => core.stop());
+    const store = () => remote({ url: core.url, appId, secret: core.adminSecret });
+    const first = await createJazz({ app, permissions, store: store(), authenticate }).ready();
+    cleanups.push(() => first.close());
+    // The first device-account sign-in (composite, after a publish) founds
+    // the app's first account: the new app's stage is stored, "refuse".
+    const secret = generateSecret();
+    expect(await publishToCore(first, appId, secret)).toBe(200);
+    await first.accountFor(
+      route("http://app", signCompositeToken(secret, { audience: appId })),
+      opt,
+    );
+    await expect(first.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(async () => warn.mockRestore());
+    const second = await createJazz({
+      app,
+      permissions,
+      store: store(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "accept" },
+    }).ready();
+    cleanups.push(() => second.close());
+    await expect(second.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
+    const warning = warn.mock.calls
+      .map((call) => String(call[0]))
+      .find((message) => message.includes("classicalKeys"));
+    expect(warning).toContain('the core keeps its stricter "refuse"');
+    expect(warning).toContain('setClassicalKeys("accept")');
+    expect(warning).toContain('"allowLowering":true');
+    // Lowered on purpose, it holds.
+    await expect(second.deviceAccounts.setClassicalKeys("accept")).resolves.toBe("accept");
+    await expect(
+      second.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+    ).resolves.toEqual(expect.any(String));
+  }, 60_000);
+
   it("sets deviceAccounts.classicalKeys on a remote core, which applies and keeps it; a backend only raises it unless it lowers it explicitly", async () => {
     const appId = crypto.randomUUID();
     const core = await startLocalJazzServer({ appId, inMemory: true });
@@ -706,7 +800,7 @@ describe("post-quantum sign-in", () => {
       classicalKeys: "refuse",
     });
     expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('keeps its stricter deviceAccounts.classicalKeys "refuse"'),
+      expect.stringContaining('the core keeps its stricter "refuse"'),
     );
     await expect(
       jazz.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),

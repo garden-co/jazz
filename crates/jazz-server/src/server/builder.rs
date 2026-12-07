@@ -114,8 +114,9 @@ impl ServerBuilder {
     }
 
     /// The device-account stage the app's backend configured, for a core it
-    /// opens itself: stored when the store holds none yet, in place of the
-    /// one the core would decide when it opens. A store that holds a stage
+    /// opens itself: stored when the store holds none yet, before the runtime
+    /// opens (so before any device-account founding could store the new
+    /// app's stage). A store that holds a stage
     /// keeps it (a backend's setting then only raises it).
     pub fn with_classical_keys(
         mut self,
@@ -910,12 +911,13 @@ mod tests {
     }
 
     /// The stage a new in-process core starts at: the one its backend
-    /// configured, or else the one the core decides when it opens.
+    /// configured, or else none stored (read as `accept`) until its first
+    /// device-account founding stores the new app's stage.
     #[tokio::test]
     async fn a_configured_stage_is_stored_in_place_of_the_decided_one() {
         use crate::portable::device_account_keys::ClassicalKeys;
         for (configured, expected) in [
-            (None, ClassicalKeys::Refuse),
+            (None, ClassicalKeys::Accept),
             (Some(ClassicalKeys::Accept), ClassicalKeys::Accept),
             (
                 Some(ClassicalKeys::UnpublishedOnly),

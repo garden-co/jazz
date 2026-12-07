@@ -87,5 +87,36 @@ describe.skipIf(!hostBuilt && !process.env.CI)(
         code: "post_quantum_required",
       });
     }, 120_000);
+
+    it("decides a new object's stage at its first sign-in: opened first without the option, then a backend's accept, it ends at accept", async () => {
+      // A fresh object.
+      await stop();
+      await rm(persist, { recursive: true, force: true });
+      persist = await mkdtemp(join(tmpdir(), "jazz-do-classical-keys-"));
+      const ed25519 = (jazz: Jazz, appId: string) =>
+        jazz.accountFor(
+          new Request("http://app/api", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${signToken(generateSecret(), { audience: appId })}`,
+            },
+          }),
+          { deviceAccounts: true },
+        );
+      // Opened first by a backend without the option: nothing is decided.
+      const unset = await start();
+      await expect(unset.jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+        total: 0,
+        classicalKeys: "accept",
+      });
+      // Then the app's backend sets "accept" before anyone signed in: it
+      // holds through the first founding.
+      const accepting = await start({ classicalKeys: "accept" });
+      await expect(ed25519(accepting.jazz, accepting.appId)).resolves.toEqual(expect.any(String));
+      await expect(accepting.jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+        total: 1,
+        classicalKeys: "accept",
+      });
+    }, 120_000);
   },
 );

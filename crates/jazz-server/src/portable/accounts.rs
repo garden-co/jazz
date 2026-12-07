@@ -416,7 +416,15 @@ impl<C: SqlConnection> AccountState for Sql<'_, C> {
         }
         .await
         .map(|_| ())
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        // A device-account founding decides a new app's stage, in this same
+        // transaction (a no-op once one is stored).
+        if principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            super::device_account_keys::store_new_app_stage(self.0)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     async fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), RegistryError> {
@@ -1426,6 +1434,15 @@ mod tests {
         jazz::db::block_on(open(&storage)).unwrap();
         // Opening again finds the tables and keeps them.
         jazz::db::block_on(open(&storage)).unwrap();
+        // These tests sign device accounts in with Ed25519 alone, which a new
+        // app's first founding would answer with "refuse": keep "accept", as
+        // an app keeping older clients sets it.
+        jazz::db::block_on(crate::portable::device_account_keys::set_classical_keys(
+            &storage,
+            crate::portable::device_account_keys::ClassicalKeys::Accept,
+            true,
+        ))
+        .unwrap();
         storage
     }
 
@@ -1892,8 +1909,7 @@ mod tests {
     /// namespace of an app that does not encrypt, are founded.
     #[test]
     fn found_device_account_in_another_namespace_is_refused_by_an_encrypting_app() {
-        let storage = Storage::open_in_memory().unwrap();
-        jazz::db::block_on(open(&storage)).unwrap();
+        let storage = open_registry(Storage::open_in_memory().unwrap());
         let identity = |byte: u8| serde_json::json!({ "issuer": jazz::identity::DEVICE_ACCOUNT_ISSUER, "subject": Uuid::from_bytes([byte; 16]).to_string() });
         let found = |body: serde_json::Value, encrypts: bool| {
             let mut ids = Uuid::new_v4;

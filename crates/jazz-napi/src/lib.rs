@@ -3620,6 +3620,9 @@ struct JazzServerStartOptions {
     max_connections_per_user: Option<u32>,
     /// Trust this OIDC workload instead of the shared secrets.
     trusted_workload: Option<TrustedWorkloadOptions>,
+    /// The device-account stage a new store starts at, before any sign-in
+    /// (`ServerBuilder::with_classical_keys`); a store that holds one keeps it.
+    classical_keys: Option<jazz_server::portable::device_account_keys::ClassicalKeys>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3712,7 +3715,7 @@ impl JazzServer {
     #[napi(factory, ts_return_type = "Promise<JazzServer>")]
     pub async fn start(
         #[napi(
-            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string } }"
+            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\" }"
         )]
         options: JsonValue,
     ) -> napi::Result<Self> {
@@ -3772,6 +3775,9 @@ impl JazzServer {
         let mut server_builder = ServerBuilder::new(app_id).with_auth_config(auth_config);
         if let Some(max) = opts.max_connections_per_user {
             server_builder = server_builder.with_max_websocket_connections_per_user(max as usize);
+        }
+        if let Some(stage) = opts.classical_keys {
+            server_builder = server_builder.with_classical_keys(stage);
         }
         if let Some(schema) = core_server_shell_schema {
             server_builder = server_builder.with_core_server_shell_schema(schema);
