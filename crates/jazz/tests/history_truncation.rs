@@ -776,7 +776,7 @@ const FIXTURE_SHA256: &str = "0f43edc9534d7587f6af30fcb1652ff3717146baf06a563388
 /// updated twice and then had its history truncated. Run once; a change
 /// to `row-history-v1` adds a new fixture beside it.
 #[test]
-#[ignore = "manual corpus producer; run once per row-history encoding"]
+#[ignore = "#1787: manual corpus producer; run once per row-history encoding"]
 fn produce_row_history_corpus_v1() {
     use sha2::Digest;
     use std::io::Write;
