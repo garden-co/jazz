@@ -17198,6 +17198,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 fetch.at,
                 (&policies, policy),
                 false,
+                true,
                 &inner.session_view_bases(index),
                 &mut extras,
             )

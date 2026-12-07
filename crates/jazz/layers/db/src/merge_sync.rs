@@ -732,7 +732,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// name with their annotations, recursing through each `Effective`
     /// input that is pending itself. Each version only as far as the
     /// reader may read it. `skip_own`: leave out the mark's own version
-    /// (`sent`), which its writer holds. `views`: the session's branch
+    /// (`sent`), which its writer holds. `asked`: a session asked for
+    /// this mark (`FetchMergeInputs`), so its own inputs ship even when it
+    /// is resolved: a replica asks for a resolved mark only when its
+    /// resolution does not open there, and derives it instead (E2EE §5.7).
+    /// The walk still recurses through unresolved marks only. `views`: the session's branch
     /// views; a mark or resolution of the walk R19 does not admit on its
     /// own key is admitted read through a head
     /// ([`Self::merge_row_through_head`]); the inputs never are.
@@ -744,10 +748,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         at: u64,
         reader: Reader<'_>,
         skip_own: bool,
+        asked: bool,
         views: &[ViewBase],
         extras: &mut MergeExtras,
     ) -> Result<(), Error> {
-        let mut todo = vec![(key.to_vec(), at)];
+        let asked_for = (key.to_vec(), at);
+        let mut todo = vec![asked_for.clone()];
         let mut seen = BTreeSet::new();
         let merges = self.merge_table()?;
         while let Some((key, at)) = todo.pop() {
@@ -791,10 +797,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 extras.push_image(image);
             }
-            // A resolved mark needs nothing more; one this reader may not
-            // read (or a relay lacks) ships nothing.
-            let Some(mark) = mark.filter(|_| !resolved) else {
-                if !resolved && !self.authority.get() {
+            // A resolved mark needs nothing more, unless it is the one asked
+            // for; one this reader may not read (or a relay lacks) ships
+            // nothing.
+            let wanted = !resolved || (asked && (key.clone(), at) == asked_for);
+            let Some(mark) = mark.filter(|_| wanted) else {
+                if wanted && !self.authority.get() {
                     extras.incomplete = true;
                 }
                 continue;
@@ -915,6 +923,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     seq,
                     reader,
                     true,
+                    false,
                     &[],
                     &mut extras,
                 )

@@ -261,7 +261,8 @@ fn link_logged(
 struct Device {
     client: E2eeClient,
     db: Db,
-    _link: Upstream,
+    link: RefCell<Option<Upstream>>,
+    role: String,
     /// A live read of the docs: of every column, or (a device without a
     /// live query of `body`) of `title` alone.
     live: Option<RefCell<jazz::db::SubscriptionStream>>,
@@ -337,7 +338,8 @@ impl Net {
             net.devices.push(Device {
                 client,
                 db,
-                _link: link,
+                link: RefCell::new(Some(link)),
+                role: role.to_owned(),
                 live,
             });
             net.sync(&[i]);
@@ -438,6 +440,22 @@ impl Net {
         for &i in online {
             block_on(self.devices[i].db.tick()).unwrap();
         }
+    }
+
+    /// Device `i` goes offline: its link is dropped, and nothing the
+    /// server sends meanwhile reaches it.
+    fn offline(&self, i: usize) {
+        let device = &self.devices[i];
+        if let Some(old) = device.link.borrow_mut().take() {
+            device.db.detach_connection(&old);
+        }
+    }
+
+    /// Device `i` comes back online over a fresh link (the resume path).
+    fn online(&self, i: usize) {
+        let device = &self.devices[i];
+        let fresh = link(&self.server, &device.db, author(i), &device.role);
+        *device.link.borrow_mut() = Some(fresh);
     }
 
     fn sync_all(&self) {
@@ -1367,4 +1385,210 @@ fn a_local_only_transaction_read_fetches_no_merge_inputs() {
         block_on(db.tick()).unwrap();
     }
     assert_eq!(fetches(), 0, "a LocalOnly read asks for nothing");
+}
+
+// ---- resolutions past the inline limit, and ones that do not open ----
+
+/// A body of three edit sites `a`, `b` and `c` far apart, about 85 KB:
+/// sealed, it is past the 64 KiB inline limit of a bytes cell, so a
+/// resolution of it is stored chunked.
+fn large(a: &str, b: &str, c: &str) -> String {
+    let filler = |from: usize| {
+        (from..from + 7_000)
+            .map(|n| format!("w{n}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!("{a}\n{}\n{b}\n{}\n{c}\n", filler(0), filler(7_000))
+}
+
+/// The shape of the load bench's corruption, without its timing: devices 0
+/// and 1 edit concurrently (device 1's write is marked, and resolved by its
+/// writer) while device 2 is offline; device 2 edits the value it shows and
+/// comes back. Its write's mark has device 1's resolved mark as its `held`
+/// input, whose inputs device 2 never held and never derived.
+fn offline_third_editor(net: &Net, corrupt: bool) -> RowUuid {
+    let row = net.insert(0, &large("a", "b", "c"));
+    net.sync_all();
+    net.offline(2);
+    net.devices[1].client.corrupt_resolutions_for_test(corrupt);
+    net.write(0, row, "body", &large("A", "b", "c"));
+    net.write(1, row, "body", &large("a", "B", "c"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    for _ in 0..4 {
+        net.resolve(&[0, 1]);
+        net.sync(&[0, 1]);
+    }
+    net.devices[1].client.corrupt_resolutions_for_test(false);
+    assert_eq!(net.rows("mark").len(), 1);
+    assert_eq!(net.rows("resolution").len(), 1, "the writer resolved");
+    // Device 2 edits what it shows: the inserted value.
+    block_on(net.devices[2].db.update_with_large_value_mutations(
+        "docs",
+        row,
+        BTreeMap::new(),
+        vec![jazz::db::LargeValueUpdate::TextEdit {
+            column: "body".to_owned(),
+            text: large("a", "b", "C"),
+            edited_from: large("a", "b", "c"),
+        }],
+        Default::default(),
+    ))
+    .unwrap();
+    net.online(2);
+    row
+}
+
+/// Regression (the load bench's corruption, seed 99 at 100 KB): a stored
+/// resolution past the 64 KiB inline limit reached readers as empty bytes,
+/// which do not decrypt. A device that had not derived the mark itself
+/// then took it as an unreadable `held`, so its own concurrent write stood
+/// as sent and dropped the other writers' edits for everyone. Every
+/// device must end with all three edits, and no resolution may differ
+/// from its derivation or fail to open.
+#[test]
+fn a_resolution_past_the_inline_limit_is_read_whole() {
+    let net = Net::with(true, "editor");
+    let row = offline_third_editor(&net, false);
+    net.settle(&[0, 1, 2]);
+    net.sync_all();
+    // Device 2's editor types on at the end of what it shows: a value
+    // that lost the other writers' edits would take the fast path and
+    // lose them for everyone.
+    let shown = net.read(2, row).expect("device 2 shows the doc");
+    block_on(net.devices[2].db.update_with_large_value_mutations(
+        "docs",
+        row,
+        BTreeMap::new(),
+        vec![jazz::db::LargeValueUpdate::TextEdit {
+            column: "body".to_owned(),
+            text: format!("{shown}D\n"),
+            edited_from: shown,
+        }],
+        Default::default(),
+    ))
+    .unwrap();
+    net.settle(&[0, 1, 2]);
+    net.sync_all();
+    let merged = format!("{}D\n", large("A", "B", "C"));
+    let lost: Vec<usize> = (0..3)
+        .filter(|&i| net.read(i, row).as_deref() != Some(merged.as_str()))
+        .collect();
+    assert!(lost.is_empty(), "devices {lost:?} lost edits");
+    let resolutions = net.rows("resolution");
+    assert_eq!(
+        resolutions.len(),
+        2,
+        "device 2's second write took the fast path"
+    );
+    for resolution in &resolutions {
+        let stored = match resolution.cell("value") {
+            Some(Value::Bytes(bytes)) => bytes.len(),
+            Some(Value::Nullable(Some(inner))) => match *inner {
+                Value::Bytes(bytes) => bytes.len(),
+                other => panic!("value {other:?}"),
+            },
+            other => panic!("value {other:?}"),
+        };
+        assert!(stored > 64 * 1024, "stored chunked: {stored} bytes");
+    }
+    for i in 0..3 {
+        let reports = net.devices[i].client.take_reports();
+        assert!(
+            !reports.iter().any(|r| matches!(
+                r,
+                Report::MergeMismatch { .. } | Report::MergeResolutionUnreadable { .. }
+            )),
+            "device {i}: {reports:?}"
+        );
+    }
+}
+
+/// Contract (protocol §5.7, "The stored resolution wins"): a stored
+/// resolution that does not decrypt never makes its mark unreadable. A
+/// device holding neither the mark's inputs nor its own derivation reports
+/// `merge-resolution-unreadable` and leaves the row `merge-pending` (a
+/// strict read fails) while it fetches the inputs, then derives the mark:
+/// its own write never stands as sent.
+#[test]
+fn a_resolution_that_does_not_open_is_derived_never_taken_as_unreadable() {
+    let net = Net::with(true, "editor");
+    let row = offline_third_editor(&net, true);
+    // Device 2 takes in its write's fate and the resolved mark below it,
+    // but not yet the inputs it asks for.
+    for _ in 0..3 {
+        block_on(net.server.tick()).unwrap();
+        block_on(net.devices[2].db.tick()).unwrap();
+    }
+    let stands_as_sent = large("a", "b", "C");
+    let merged = large("A", "B", "C");
+    for _ in 0..12 {
+        match net.read(2, row) {
+            None => {}
+            Some(shown) => {
+                assert!(shown != stands_as_sent, "device 2 shows its write as sent");
+                if shown == merged {
+                    break;
+                }
+            }
+        }
+        net.resolve(&[2]);
+        net.sync(&[2]);
+    }
+    let reports = net.devices[2].client.take_reports();
+    assert!(
+        reports
+            .iter()
+            .any(|r| matches!(r, Report::MergeResolutionUnreadable { id, .. } if *id == row)),
+        "{reports:?}"
+    );
+    net.settle(&[0, 1, 2]);
+    net.sync_all();
+    for i in 0..3 {
+        assert!(
+            net.read(i, row).as_deref() == Some(merged.as_str()),
+            "device {i} lost an edit"
+        );
+    }
+}
+
+/// Contract: a resolution that does not open, on a device that holds
+/// neither the mark's inputs nor its derivation, is `merge-pending` (a
+/// strict read fails with it) until the inputs it fetches arrive, and
+/// then the derived value.
+#[test]
+fn a_resolution_that_does_not_open_is_merge_pending_until_its_inputs_arrive() {
+    let net = Net::with(true, "reader");
+    let row = net.insert(0, &large("a", "b", "c"));
+    net.sync_all();
+    net.offline(2);
+    net.devices[1].client.corrupt_resolutions_for_test(true);
+    net.write(0, row, "body", &large("A", "b", "c"));
+    net.write(1, row, "body", &large("a", "B", "c"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    for _ in 0..4 {
+        net.resolve(&[0, 1]);
+        net.sync(&[0, 1]);
+    }
+    assert_eq!(net.rows("resolution").len(), 1);
+    net.online(2);
+    // The new image and its merge rows arrive; the fetch of the inputs
+    // they need is not answered yet.
+    for _ in 0..3 {
+        block_on(net.server.tick()).unwrap();
+        block_on(net.devices[2].db.tick()).unwrap();
+    }
+    let db = &net.devices[2].db;
+    let strict = block_on(db.all_strict(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::for_read_tier(ReadTier::LocalOnly),
+    ));
+    let error = strict.expect_err("merge-pending");
+    assert_eq!(error.reason.map(|r| r.as_str()), Some("merge-pending"));
+    assert_eq!(net.read(2, row), None, "left out while pending");
+    net.sync_all();
+    let merged = large("A", "B", "c");
+    assert!(net.read(2, row).as_deref() == Some(merged.as_str()));
 }

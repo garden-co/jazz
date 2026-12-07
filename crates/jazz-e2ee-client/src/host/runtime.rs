@@ -2733,6 +2733,10 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::MergeMismatch { table, id, column } => json!({
             "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
         }),
+        Report::MergeResolutionUnreadable { table, id, column } => json!({
+            "type": "merge-resolution-unreadable", "table": table, "id": id.0.to_string(),
+            "column": column,
+        }),
         Report::MergeResolutionRefused {
             table,
             id,
