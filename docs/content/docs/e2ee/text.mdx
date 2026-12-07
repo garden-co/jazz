@@ -62,6 +62,9 @@ column is when a device doesn't yet have the earlier versions it needs to merge:
   `merge-pending` instead.
 - Offline, a device merges what it already holds. A row whose earlier versions it never fetched
   stays `merge-pending` until it's back online.
+- If a device can't decrypt a merge another device saved, it computes the merge itself from the
+  earlier versions instead, and reports `merge-resolution-unreadable`. Until it has those
+  versions, the row is `merge-pending`.
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-text-merge-pending-ts
@@ -81,20 +84,31 @@ Swift and Kotlin, `db.Encryption().Reports(ctx)` in Go, `take_reports()` in Rust
   showing the merge, and one of them saves it.
 - `merge-mismatch`: a saved merge differs from the one this device computes. Jazz shows the saved
   one. This check is off in apps and on in Jazz's own tests.
+- `merge-resolution-unreadable`: a merge another device saved doesn't decrypt on this device, so
+  this device computes it from the earlier versions instead.
 
 `db.encryption.mergeResolutionMetrics()` counts the merges this device has seen and saved, and how
 long the oldest unsaved one has been waiting, for your dashboards.
 
-## Limits
+## Sizes and limits
 
-- An encrypted text column is stored and synced as one value. Text splices, reading a range of
-  the text and streaming a large document in pages aren't supported yet, so each edit sends the
-  whole encrypted value. Very large, very busy documents cost more than plain text columns.
+An encrypted text column is stored and synced as one value: each edit sends the whole encrypted
+text, and each device that merges reads the whole text. That suits notes and short documents:
+
+- With many people editing the same text at once, keep it to about 4 KB (about a page of prose).
+- With one or two people editing it, about 30 KB works well.
+- Longer documents, or documents many people edit live, aren't a good fit yet: they need
+  encrypted edits synced on their own, which Jazz doesn't do yet. Split a long document into
+  several rows, such as one per section, or keep it in a plain text column.
+
+Also:
+
+- Text splices, reading a range of the text and streaming a large document in pages aren't
+  supported on encrypted text columns yet.
 - Every device that reads a merge it hasn't seen saved computes it, once.
 - Store [anchors and ranges](/docs/writing/text#anchors-and-ranges) for an encrypted text column in
   an encrypted column too, such as an encrypted JSON column. They contain words of the text around
   them, so a plain column would show those words to the server.
-
 - Roll it out in order. Every client, relay and server of your app must run a Jazz version that
   supports encrypted text before you deploy the column: upgrade your servers and relays first,
   then release your app's clients, and deploy the column last. Once the column is deployed, a
