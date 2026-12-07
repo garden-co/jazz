@@ -2037,14 +2037,16 @@ impl Run {
     }
 
     /// Whether `device` may leave `row` out of `view` (`masked`: the rows
-    /// the draft holds a copy of): the draft-only reader may not read main,
-    /// so its main view holds only base images it got through the draft
-    /// view, and one a draft copy now masks is no longer shown to it
-    /// anywhere. The encrypted app may drop such an image where the
-    /// plaintext app keeps it (a relay that asks again for a marked row
-    /// whole is answered under the reader's own policy on main: an
-    /// eviction). Every row it shows must still be the twin's, and it may
-    /// leave out no other row.
+    /// the draft holds a copy of, on the authority): the draft-only reader
+    /// may not read main, so its main view holds only base images it got
+    /// through the draft view, and one a draft copy now masks is no longer
+    /// shown to it anywhere. The encrypted app may drop such an image
+    /// where the plaintext app keeps it: whenever its relay asks again for
+    /// the marked row whole (after a restart, or after its annotation
+    /// cache dropped it), the authority answers under the reader's own
+    /// policy on main, an eviction. At any check, settled or not, the row
+    /// may only be absent (a settled `merge-pending` still fails), every
+    /// row shown must be the twin's, and no other row may be left out.
     fn masked_cache(
         &self,
         device: usize,
@@ -2186,8 +2188,7 @@ impl Run {
                         }
                         Some(Err("merge-pending")) if !settled => self.pending_seen += 1,
                         Some(Err("merge-pending")) if self.known_pending(device, *view, row, &copied) => {}
-                        None | Some(Err("merge-pending"))
-                            if self.masked_cache(device, *view, row, &masked) => {}
+                        None if self.masked_cache(device, *view, row, &masked) => {}
                         other => self.fail(format!(
                             "device {device}, {view:?}, row {row:?}: plaintext shows {doc:?}, encrypted shows {other:?}"
                         )),
