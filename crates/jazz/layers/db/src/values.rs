@@ -39,9 +39,14 @@ pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
 /// Open a tag-undo log for a scope opening on `conn` ([`close_tag_undo`]
 /// closes it).
 pub(crate) fn open_tag_undo(key: usize) {
-    TAG_UNDO.with(|undo| undo.borrow_mut().entry(key).or_default().push(Vec::new()));
+    let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().entry(key).or_default().push(Vec::new()));
 }
 
+// Every access to `TAG_UNDO` and `ROLLBACKS` goes through `try_with`: a
+// store can be dropped, and roll back and forget its logs, by another
+// thread-local's destructor at thread exit (a host's queue of pending
+// promises holding the store's last handle), after these are destroyed.
+// A thread that is exiting has nothing left to undo or count.
 thread_local! {
     /// By connection: each open savepoint's undo log, innermost last: the
     /// enum columns whose tags changed inside it, as they were before.
@@ -57,8 +62,8 @@ fn undo_key<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> usize {
 /// Drop `conn`'s undo logs as it closes: a savepoint left open dies with
 /// it, and a later connection may get its handle's address.
 pub(crate) fn forget_tag_undo<Driver: SqlConnection + Send>(conn: &Storage<Driver>) {
-    TAG_UNDO.with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
-    ROLLBACKS.with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
+    let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().remove(&undo_key(conn)));
+    let _ = ROLLBACKS.try_with(|rollbacks| rollbacks.borrow_mut().remove(&undo_key(conn)));
 }
 
 thread_local! {
@@ -68,20 +73,24 @@ thread_local! {
     static ROLLBACKS: RefCell<std::collections::HashMap<usize, u64>> = RefCell::default();
 }
 
-/// How many rollbacks `conn` has seen (see [`ROLLBACKS`]).
+/// How many rollbacks `conn` has seen (see [`ROLLBACKS`]); `u64::MAX`
+/// once the thread is exiting (its count is gone), so a cache that noted
+/// a real count before then no longer matches.
 pub(crate) fn rollbacks<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> u64 {
-    ROLLBACKS.with(|rollbacks| {
-        rollbacks
-            .borrow()
-            .get(&undo_key(conn))
-            .copied()
-            .unwrap_or(0)
-    })
+    ROLLBACKS
+        .try_with(|rollbacks| {
+            rollbacks
+                .borrow()
+                .get(&undo_key(conn))
+                .copied()
+                .unwrap_or(0)
+        })
+        .unwrap_or(u64::MAX)
 }
 
 /// Count a rollback on the connection whose [`rollback_key`] is `key`.
 pub(crate) fn note_rollback(key: usize) {
-    ROLLBACKS.with(|rollbacks| *rollbacks.borrow_mut().entry(key).or_default() += 1);
+    let _ = ROLLBACKS.try_with(|rollbacks| *rollbacks.borrow_mut().entry(key).or_default() += 1);
 }
 
 /// `conn`'s key for [`note_rollback`], for a hook that cannot borrow it.
@@ -95,7 +104,7 @@ pub(crate) fn tags_changing<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     tags: &ColumnTags,
 ) {
-    TAG_UNDO.with(|undo| {
+    let _ = TAG_UNDO.try_with(|undo| {
         if let Some(frame) = undo
             .borrow_mut()
             .get_mut(&undo_key(conn))
@@ -112,7 +121,7 @@ pub(crate) fn tags_changing<Driver: SqlConnection + Send>(
 /// its columns' tags are put back. `all` closes every open log (SQLite
 /// rolled the whole transaction back).
 pub(crate) fn close_tag_undo(key: usize, kept: bool, all: bool) {
-    TAG_UNDO.with(|undo| {
+    let _ = TAG_UNDO.try_with(|undo| {
         let mut undo = undo.borrow_mut();
         let Some(frames) = undo.get_mut(&key) else {
             return;
@@ -1813,7 +1822,7 @@ thread_local! {
 /// loudly ([`refuse_deferred_tables`]).
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn note_deferred_tables(key: usize, ddl: Option<&DeferredDdl>) {
-    DEFERRED_TABLES.with(|tables| {
+    let _ = DEFERRED_TABLES.try_with(|tables| {
         let mut tables = tables.borrow_mut();
         match ddl {
             Some(ddl) => {
@@ -1837,7 +1846,9 @@ pub(crate) fn note_deferred_tables(key: usize, ddl: Option<&DeferredDdl>) {
 /// nothing, where replaying each version's DDL would find the table.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn refuse_deferred_tables(key: usize, sql: &str) {
-    DEFERRED_TABLES.with(|tables| {
+    // `try_with`: a store dropped at thread exit still runs SQL (see
+    // `TAG_UNDO`).
+    let _ = DEFERRED_TABLES.try_with(|tables| {
         if let Some(names) = tables.borrow().get(&key)
             && let Some(name) = names.iter().find(|name| sql.contains(name.as_str()))
         {

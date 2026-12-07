@@ -1232,9 +1232,11 @@ fn a_batch_counts_the_wrong_object_as_a_failed_fetch() {
         block_on(server.tick()).unwrap();
         if let Some(io) = server.take_chunk_io().unwrap() {
             let done = run_elsewhere(io, store.clone());
-            reported = done.fetches_failed();
-            let _ = block_on(server.finish_chunk_io(done));
-            if reported.is_some() {
+            let failed = done.fetches_failed();
+            let finished = block_on(server.finish_chunk_io(done));
+            if failed.is_some() {
+                assert!(finished.is_err(), "the failed fetch is reported");
+                reported = failed;
                 break;
             }
         }

@@ -3599,7 +3599,13 @@ impl NapiDb {
         if self.owns_runtime {
             inner.host.mutation_errors.borrow_mut().take();
             inner.host.upstream_mutation_errors.borrow_mut().take();
-            block_on(inner.binding.close()).map_err(host_error)?;
+            let closed = block_on(inner.binding.close());
+            // Reject the waits the close ended now, dropping their futures
+            // and with them the closed database: left in the queue, they
+            // would keep it until the queue's thread-local is destroyed.
+            drop(inner);
+            settle_promises();
+            closed.map_err(host_error)?;
         }
         Ok(Either::A(Vec::new().into()))
     }

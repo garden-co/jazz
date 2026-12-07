@@ -74,6 +74,7 @@ function makeClient(initialLink: RemoteLinkState = "connected") {
     onMutationError: vi.fn(),
     query,
     queryInternal: query,
+    readingFromServer: () => () => undefined,
     subscribe,
     subscribeInternal: subscribe,
     unsubscribe: vi.fn((id: number) => {

@@ -799,13 +799,24 @@ pub async fn open_file(
 /// fate, a subscription's next event. The database does not register
 /// wakers; its waits complete when a later tick or write changes their
 /// state, so every tick and every local write wakes all of them.
+///
+/// Closing the runtime closes its progress ([`Progress::close`]): a host
+/// keeps a parked future until it settles (Node's queue of pending
+/// promises, the browser's executor), so a wait nothing will complete any
+/// more must end at close, not when the host's queue goes at thread exit.
 #[derive(Clone, Default)]
-pub struct Progress(Rc<RefCell<Vec<Waker>>>);
+pub struct Progress(Rc<ProgressState>);
+
+#[derive(Default)]
+struct ProgressState {
+    wakers: RefCell<Vec<Waker>>,
+    closed: Cell<bool>,
+}
 
 impl Progress {
     /// Wake `context`'s task on the next progress.
     pub fn park(&self, context: &Context<'_>) {
-        let mut wakers = self.0.borrow_mut();
+        let mut wakers = self.0.wakers.borrow_mut();
         if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
             wakers.push(context.waker().clone());
         }
@@ -813,25 +824,45 @@ impl Progress {
 
     /// Something may have progressed: every parked task polls again.
     pub fn wake_all(&self) {
-        let wakers = std::mem::take(&mut *self.0.borrow_mut());
+        let wakers = std::mem::take(&mut *self.0.wakers.borrow_mut());
         for waker in wakers {
             waker.wake();
         }
     }
 
+    /// The runtime closed: every parked future still pending fails
+    /// "database is closed" at its next poll, dropping what it holds (the
+    /// database among it), and every parked task is woken to poll.
+    pub fn close(&self) {
+        self.0.closed.set(true);
+        self.wake_all();
+    }
+
+    /// Whether [`Self::close`] ran.
+    pub fn is_closed(&self) -> bool {
+        self.0.closed.get()
+    }
+
     /// `future`, parking its waker here whenever it is pending.
-    pub fn parked<F: Future>(&self, future: F) -> Parked<F> {
+    pub fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
         Parked {
-            future: Box::pin(future),
+            future: Some(Box::pin(future)),
             progress: self.clone(),
             kick: None,
         }
     }
 }
 
-/// A future that parks on [`Progress`] while pending.
+/// The error a parked future fails with once its runtime closed.
+fn closed_error() -> HostError {
+    HostError::Engine(Error::new(ErrorCode::Storage, "database is closed"))
+}
+
+/// A future that parks on [`Progress`] while pending, and fails once its
+/// progress closed (see [`Progress::close`]).
 pub struct Parked<F: Future> {
-    future: Pin<Box<F>>,
+    /// `None` once it failed for a close.
+    future: Option<Pin<Box<F>>>,
     progress: Progress,
     /// Asked for a tick after the future's first poll: what it queued for
     /// the upstream (a remote read, or a local-first read's refresh) goes
@@ -839,12 +870,21 @@ pub struct Parked<F: Future> {
     kick: Option<Rc<Hooks>>,
 }
 
-impl<F: Future> Future for Parked<F> {
-    type Output = F::Output;
+impl<T, F: Future<Output = HostResult<T>>> Future for Parked<F> {
+    type Output = HostResult<T>;
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
-        let poll = self.future.as_mut().poll(context);
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<HostResult<T>> {
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(Err(closed_error()));
+        };
+        // A wait the close's last tick completed still resolves.
+        let poll = future.as_mut().poll(context);
         if poll.is_pending() {
+            if self.progress.is_closed() {
+                self.future = None;
+                self.kick = None;
+                return Poll::Ready(Err(closed_error()));
+            }
             self.progress.park(context);
         }
         if let Some(hooks) = self.kick.take() {
@@ -1054,6 +1094,9 @@ pub struct Binding<
     /// What a read that waits for the server runs through: the encryption
     /// runtime's, once registered ([`Binding::set_waiting_reader`]).
     waiting: Rc<RefCell<Option<Rc<dyn crate::db::WaitingReader>>>>,
+    /// A schema view ([`Binding::register_schema`]): it shares its owner's
+    /// hooks, and closing it leaves the owner's waits parked.
+    view: bool,
 }
 
 impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
@@ -1069,6 +1112,7 @@ impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
             admitted: self.admitted.clone(),
             requeue: self.requeue.clone(),
             waiting: self.waiting.clone(),
+            view: self.view,
         }
     }
 }
@@ -1120,6 +1164,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             admitted: Rc::default(),
             requeue: Rc::new(Cell::new(true)),
             waiting: Rc::default(),
+            view: false,
         }
     }
 
@@ -1144,7 +1189,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
 
     /// `future`, parked on this binding's progress, asking for a tick
     /// after its first poll (it may have queued a request upstream).
-    fn parked<F: Future>(&self, future: F) -> Parked<F> {
+    fn parked<T, F: Future<Output = HostResult<T>>>(&self, future: F) -> Parked<F> {
         Parked {
             kick: Some(Rc::clone(&self.hooks)),
             ..self.hooks.progress.parked(future)
@@ -1252,6 +1297,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let view = block_on(self.db.register_schema_view(schema))?;
         Ok(Self {
             db: Rc::new(view),
+            view: true,
             ..self.clone()
         })
     }
@@ -1864,9 +1910,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let opts = read_opts(opts)?;
         let explicit = author.is_some();
         let author = self.read_author(author)?;
-        let query: Query = jazz_model::query::decode_client_query_postcard(query)
-            .map_err(|error| HostError::Argument(format!("undecodable query: {error}")))?;
-        let mut prepared = self.db.prepare_query(&query)?;
+        let mut prepared = self.db.prepare_client_query(query)?;
         let waiting = self.waiting_reader(&opts);
         let stream = match author {
             Some(author) => {
@@ -1950,10 +1994,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         self.hooks.after_write();
         let db = self.db.clone();
         let progress = self.hooks.progress.clone();
-        let future =
-            Box::pin(
-                async move { Ok(advice_str(progress.parked(db.permission_advice(id)).await)) },
-            );
+        let future = Box::pin(
+            progress.parked(async move { Ok(advice_str(db.permission_advice(id).await)) }),
+        );
         Ok((id, future))
     }
 
@@ -2345,9 +2388,17 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         })
     }
 
-    /// Close the database (a schema view leaves its owner open).
+    /// Close the database (a schema view leaves its owner open). A
+    /// runtime's close also ends every wait still parked on it: each fails
+    /// "database is closed" and lets go of the database (see
+    /// [`Progress::close`]). The close's last tick settles what it can
+    /// first.
     pub async fn close(&self) -> HostResult<()> {
-        Ok(self.db.close().await?)
+        let closed = self.db.close().await;
+        if !self.view {
+            self.hooks.progress.close();
+        }
+        Ok(closed?)
     }
 }
 

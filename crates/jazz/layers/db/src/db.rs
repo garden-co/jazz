@@ -34,6 +34,8 @@ pub use crate::options::{
 use crate::compile::{Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, View};
 use crate::tools::{CmpOp, PolicyExpr};
 
+#[path = "cursor.rs"]
+pub(crate) mod cursor;
 #[path = "fanout.rs"]
 mod fanout;
 #[cfg(any(test, feature = "testing"))]
@@ -3784,6 +3786,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
     }
 
+    /// Decode the client query and prepare it against the executing schema.
+    pub fn prepare_client_query(&self, bytes: &[u8]) -> Result<PreparedQuery, Error> {
+        let query = jazz_model::query::decode_client_query_postcard(bytes)
+            .map_err(|error| crate::values::query_error(format!("undecodable query: {error}")))?;
+        self.prepare_query(&query)
+    }
+
     pub fn prepare_query(&self, query: &Query) -> Result<PreparedQuery, Error> {
         self.prepare_query_bound(query, BTreeMap::new())
     }
@@ -3794,6 +3803,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         binding: BTreeMap<String, Value>,
     ) -> Result<PreparedQuery, Error> {
         let schema = self.execution_schema(&self.inner.published_schema.borrow());
+        query
+            .validate_cursor_shape()
+            .map_err(|e| crate::values::query_error(e.to_string()))?;
         let mut validated = self.inner.validated_shapes.borrow_mut();
         let normalized = normalize_relation(query, &schema)?;
         let query = normalized.as_ref().unwrap_or(query);
