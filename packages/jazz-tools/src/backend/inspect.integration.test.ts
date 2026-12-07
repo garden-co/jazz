@@ -1386,20 +1386,22 @@ describe("Large values through the Inspector (#5202)", () => {
 });
 
 describe("explain through an inherited clause", () => {
-  const nestedApp = s.defineApp(
-    {
-      projects: s.table({ owner: s.uuid() }, {}),
-      tasks: s.table(
-        { title: s.string(), projectId: s.uuid() },
-        { project: s.rel("projects", "projectId") },
-      ),
+  const nestedApp = testApp({
+    tables: {
+      projects: { columns: { owner: "uuid" } },
+      tasks: {
+        columns: { title: "string", projectId: "uuid" },
+        relations: { project: { rel: "projects", column: "projectId" } },
+      },
     },
-    { migrations: "none" },
-  );
-  const nestedPermissions = s.definePermissions(nestedApp, ({ policy, session, allowedTo }) => {
-    policy.projects.allowRead.where({ owner: session.user });
-    policy.tasks.allowRead.where(allowedTo.read("project"));
   });
+  const nestedPermissions = {
+    format: 1,
+    tables: {
+      projects: { read: "owner = session.user" },
+      tasks: { read: "allowedTo.read(project)" },
+    },
+  };
 
   it("names the parent row each row points to, and its own verdict", async () => {
     const jazz = await createJazz({

@@ -78,6 +78,8 @@ mod e2ee_text_merge_marks;
 mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
+#[path = "../e2ee_text_merge_serializable.rs"]
+mod e2ee_text_merge_serializable;
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
 #[path = "../enum_tags.rs"]
