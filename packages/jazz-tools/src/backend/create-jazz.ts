@@ -66,7 +66,8 @@ import type { SessionCore } from "../session/state.js";
 import {
   backendDbAttributedTo,
   backendDbForSession,
-  backendHoldsLiveWork,
+  backendNeedsServer,
+  onBackendServerDemand,
   openJazzSession,
   type JazzClient,
 } from "./create-jazz-session.js";
@@ -1204,6 +1205,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     published?: string,
   ): Promise<{ session: SessionCore<JazzClient>; client: JazzClient }> {
     pin = published ?? (await publish(next));
+    // The link the new session opens connects at once.
+    core.linkDemand?.(undefined);
     const session = await openJazzSession({
       appId,
       env: environment,
@@ -1218,7 +1221,12 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       await session.close();
       throw opened.error ?? new Error(`Jazz backend session did not open (${opened.status})`);
     }
-    return { session, client: opened.client };
+    const client = opened.client;
+    core.linkDemand?.({
+      needsServer: () => backendNeedsServer(client),
+      onServerDemand: (listener) => onBackendServerDemand(client, listener),
+    });
+    return { session, client };
   }
 
   let session: SessionCore<JazzClient>;
@@ -3533,8 +3541,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       if (liveSessions.size > 0 || clientSockets.size > 0 || streams.size > 0 || thinClients > 0)
         return "client sessions are open";
       if (retiring.size > 0) return "a session a reload replaced is still closing";
-      if (backendHoldsLiveWork(backend))
-        return "the app holds a subscription, an open transaction or an unsent write on jazz.db";
+      if (backendNeedsServer(backend))
+        return "app work on jazz.db needs the core (a subscription, an open transaction, a remote read, or writes on their way)";
       return undefined;
     },
     async forReqUser(request) {
