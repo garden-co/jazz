@@ -13,7 +13,7 @@
       "body": "{\"classicalKeys\":\"accept\"}"
     },
     {
-      "name": "publish a key",
+      "name": "publish a key (no account yet: a publish founds nothing)",
       "command": "publish-device-account-key",
       "request": {
         "audience": "6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b",
@@ -25,7 +25,7 @@
       },
       "status": 200,
       "contentType": "json",
-      "body": "{\"account\":\"d31c2893-e3f2-5285-9034-66bb6757657c\",\"published\":true}"
+      "body": "{\"account\":null,\"published\":true}"
     },
     {
       "name": "publish the same key again",
@@ -40,7 +40,21 @@
       },
       "status": 200,
       "contentType": "json",
-      "body": "{\"account\":\"d31c2893-e3f2-5285-9034-66bb6757657c\",\"published\":true}"
+      "body": "{\"account\":null,\"published\":true}"
+    },
+    {
+      "name": "a composite sign-in founds the account",
+      "command": "found-local-first",
+      "request": {
+        "identity": {
+          "issuer": "urn:jazz:local-first",
+          "subject": "fa65957a-8b63-53c8-8187-fb1568365fa1"
+        },
+        "proofMechanism": "jazz.sign.mldsa65-ed25519/1"
+      },
+      "status": 200,
+      "contentType": "json",
+      "body": "{\"account\":\"d31c2893-e3f2-5285-9034-66bb6757657c\",\"identity\":{\"issuer\":\"urn:jazz:local-first\",\"subject\":\"fa65957a-8b63-53c8-8187-fb1568365fa1\"},\"generation\":0}"
     },
     {
       "name": "look up a published key",

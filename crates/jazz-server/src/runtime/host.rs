@@ -169,7 +169,6 @@ pub(crate) enum HostJob {
     BackendSigningKey(WriteReply<signing::Key>),
     PublishDeviceAccountKey {
         verified: jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
-        app: uuid::Uuid,
         reply:
             WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
     },
@@ -207,14 +206,10 @@ impl HostJob {
                 async |conn| registry::record_revocation(conn, &principal, before_ms, now_ms).await,
                 reply,
             ),
-            Self::PublishDeviceAccountKey {
-                verified,
-                app,
-                reply,
-            } => state.write(
+            Self::PublishDeviceAccountKey { verified, reply } => state.write(
                 "jazz_device_account_key_publish",
                 async |conn| {
-                    crate::portable::device_account_keys::apply_publish(conn, &verified, app).await
+                    crate::portable::device_account_keys::apply_publish(conn, &verified).await
                 },
                 reply,
             ),

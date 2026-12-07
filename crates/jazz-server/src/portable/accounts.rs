@@ -766,7 +766,8 @@ pub struct DeviceAccountSettings {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishDeviceAccountKeyResponse {
-    pub account: Uuid,
+    /// The identity's account, or `null` until a sign-in founds one.
+    pub account: Option<Uuid>,
     pub published: bool,
 }
 
@@ -785,7 +786,7 @@ pub fn publish_answer(
 ) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
     match outcome.map_err(registry_failure)? {
         PublishOutcome::Published(account) => Ok(PublishDeviceAccountKeyResponse {
-            account: account.0,
+            account: account.map(|account| account.0),
             published: true,
         }),
         PublishOutcome::Conflict => Err(refuse_json(409, "device_account_key_conflict")),
@@ -811,7 +812,7 @@ pub async fn publish_device_account_key_route(
     now_seconds: u64,
 ) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
     let verified = verify_publish(&publish, app_id, now_seconds)?;
-    publish_answer(device_account_keys::publish(storage, &verified, app_id).await)
+    publish_answer(device_account_keys::publish(storage, &verified).await)
 }
 
 /// `device-account-settings`: store what the request sets, then answer the
@@ -1199,8 +1200,6 @@ pub async fn serve(
                     context.now_ms / 1000,
                 )
                 .await;
-                // A first publish may found the identity's account.
-                effects.assignments_changed = changed(&result);
                 json(result)
             }
             AccountRoute::DeviceAccountKey => {
