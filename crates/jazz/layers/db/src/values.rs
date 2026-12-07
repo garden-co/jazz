@@ -1658,11 +1658,26 @@ impl Schema {
     /// rows read the default without being rewritten) and new indexes.
     pub fn union(&mut self, other: &Schema) -> Result<String, Error> {
         let mut ddl = String::new();
+        self.union_into(other, &mut UnionDdl::Script(&mut ddl))?;
+        Ok(ddl)
+    }
+
+    /// [`Self::union`] for a store none of whose tables exist yet: the DDL
+    /// is kept in `deferred`, to be run once with [`DeferredDdl::script`].
+    pub(crate) fn union_deferred(
+        &mut self,
+        other: &Schema,
+        deferred: &mut DeferredDdl,
+    ) -> Result<(), Error> {
+        self.union_into(other, &mut UnionDdl::Deferred(deferred))
+    }
+
+    fn union_into(&mut self, other: &Schema, ddl: &mut UnionDdl<'_>) -> Result<(), Error> {
         for table in other.tables.values() {
             let name = &table.stored;
             match self.tables.get_mut(name) {
                 None => {
-                    ddl.push_str(&table.ddl());
+                    ddl.create(table);
                     self.tables.insert(name.clone(), table.physical());
                 }
                 Some(physical) => {
@@ -1685,13 +1700,7 @@ impl Schema {
                             Some(value) => sql_literal(column.cell_sql(value)?)?,
                             None => "NULL".to_owned(),
                         };
-                        for target in [name.clone(), format!("{name}__h")] {
-                            ddl.push_str(&format!(
-                                "ALTER TABLE {} ADD COLUMN {} DEFAULT {default};\n",
-                                quote(&target),
-                                column_def(column)
-                            ));
-                        }
+                        ddl.add_column(name, format!("{} DEFAULT {default}", column_def(column)));
                         let mut stored = column.clone();
                         stored.name = column.stored.clone();
                         if crate::large::large_capable(column) {
@@ -1701,7 +1710,7 @@ impl Schema {
                     }
                     if let Some(first) = large.first() {
                         let columns: Vec<&Column> = large.iter().collect();
-                        ddl.push_str(&crate::large::triggers(
+                        ddl.push(&crate::large::triggers(
                             physical,
                             &columns,
                             Some(&first.stored),
@@ -1711,13 +1720,141 @@ impl Schema {
                         let index = table.stored_index(index);
                         if !physical.indexes.contains(&index) {
                             physical.indexes.push(index.clone());
-                            ddl.push_str(&physical.index_ddl(&index));
+                            ddl.push(&physical.index_ddl(&index));
                         }
                     }
                 }
             }
         }
-        Ok(ddl)
+        Ok(())
+    }
+}
+
+/// Where [`Schema::union`] puts the DDL it brings a store up with.
+enum UnionDdl<'a> {
+    /// Into one script, to run now.
+    Script(&'a mut String),
+    /// Kept to run later, all at once.
+    Deferred(&'a mut DeferredDdl),
+}
+
+impl UnionDdl<'_> {
+    fn create(&mut self, table: &Table) {
+        match self {
+            Self::Script(script) => script.push_str(&table.ddl()),
+            Self::Deferred(deferred) => deferred.created.push(table.clone()),
+        }
+    }
+
+    /// Add a column (its definition with its default) to stored table
+    /// `table` and its history table.
+    fn add_column(&mut self, table: &str, definition: String) {
+        match self {
+            Self::Deferred(deferred) if deferred.created.iter().any(|t| t.stored == table) => {
+                deferred
+                    .added
+                    .entry(table.to_owned())
+                    .or_default()
+                    .push(definition);
+            }
+            Self::Script(script) => push_add_column(script, table, &definition),
+            Self::Deferred(deferred) => push_add_column(&mut deferred.after, table, &definition),
+        }
+    }
+
+    fn push(&mut self, sql: &str) {
+        match self {
+            Self::Script(script) => script.push_str(sql),
+            Self::Deferred(deferred) => deferred.after.push_str(sql),
+        }
+    }
+}
+
+fn push_add_column(script: &mut String, table: &str, definition: &str) {
+    for target in [table.to_owned(), format!("{table}__h")] {
+        script.push_str(&format!(
+            "ALTER TABLE {} ADD COLUMN {definition};\n",
+            quote(&target)
+        ));
+    }
+}
+
+/// The DDL of a store whose tables do not exist yet, as one schema version
+/// after another is unioned into it ([`Schema::union_deferred`]): each
+/// table as it was first created, the columns later versions added to it,
+/// and the indexes and triggers they added. Its [`Self::script`] creates
+/// each table with every column at once, where running each version's DDL
+/// in turn creates it and then alters it once per added column. Both leave
+/// the same tables, columns, defaults, indexes and triggers, but SQLite
+/// re-reads its whole schema after every `ALTER TABLE`: for an app with a
+/// long migration history and many tables that dominated opening a fresh
+/// store (each version re-read every table of every version before it).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeferredDdl {
+    /// Tables in the order they were created, as first created.
+    created: Vec<Table>,
+    /// Column definitions (with their defaults) added to each created
+    /// stored table afterwards, in order.
+    added: BTreeMap<String, Vec<String>>,
+    /// Everything else, in order, to run after the tables exist.
+    after: String,
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// Tests: the tables each store (by [`crate::storage::Storage::key`])
+    /// has deferred, quoted as SQL names them.
+    static DEFERRED_TABLES: RefCell<BTreeMap<usize, Vec<String>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Tests: note that the store keyed `key` defers `ddl` (or no longer
+/// defers any, for `None`), so a statement naming one of its tables fails
+/// loudly ([`refuse_deferred_tables`]).
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn note_deferred_tables(key: usize, ddl: Option<&DeferredDdl>) {
+    DEFERRED_TABLES.with(|tables| {
+        let mut tables = tables.borrow_mut();
+        match ddl {
+            Some(ddl) => {
+                let names = ddl
+                    .created
+                    .iter()
+                    .flat_map(|t| [quote(&t.stored), quote(&format!("{}__h", t.stored))])
+                    .collect();
+                tables.insert(key, names);
+            }
+            None => {
+                tables.remove(&key);
+            }
+        }
+    });
+}
+
+/// Tests: panic if `sql`, run on the store keyed `key`, names a table
+/// whose DDL that store has deferred. Until [`DeferredDdl::script`] runs,
+/// such a statement would fail, or (`PRAGMA table_info`) silently find
+/// nothing, where replaying each version's DDL would find the table.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn refuse_deferred_tables(key: usize, sql: &str) {
+    DEFERRED_TABLES.with(|tables| {
+        if let Some(names) = tables.borrow().get(&key)
+            && let Some(name) = names.iter().find(|name| sql.contains(name.as_str()))
+        {
+            panic!("a statement names table {name}, whose DDL is deferred: {sql}");
+        }
+    });
+}
+
+impl DeferredDdl {
+    pub(crate) fn script(&self) -> String {
+        let mut script = String::new();
+        for table in &self.created {
+            let added = self.added.get(&table.stored).map_or(&[][..], Vec::as_slice);
+            script.push_str(&table.ddl_adding(added));
+        }
+        script.push_str(&self.after);
+        script
     }
 }
 
@@ -1812,11 +1949,18 @@ impl Table {
     /// DDL for one table. Columns are declared without a type so SQLite
     /// keeps every value's storage class as bound (no affinity coercion).
     pub fn ddl(&self) -> String {
+        self.ddl_adding(&[])
+    }
+
+    /// [`Self::ddl`] with the column definitions `added` (each with its
+    /// default, as `ALTER TABLE ... ADD COLUMN` takes it) after its own.
+    fn ddl_adding(&self, added: &[String]) -> String {
         let table = self;
         let mut sql = String::new();
         let columns: String = table
             .stored()
             .map(|column| format!(", {}", column_def(column)))
+            .chain(added.iter().map(|definition| format!(", {definition}")))
             .collect();
         let name = quote(&table.stored);
         let history = quote(&format!("{}__h", table.stored));
