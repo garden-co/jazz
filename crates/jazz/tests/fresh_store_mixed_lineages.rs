@@ -146,6 +146,18 @@ tags~6632de: label~9a8d1c, $createdAt, $updatedAt, $createdBy, $updatedBy, blob~
 todos: title~e4b369, rank~2900b1, $createdAt, $updatedAt, $createdBy, $updatedBy, note~7e7f18 = NULL, count~446e5b = 5
   indexes: todos__by_clock, todos__ix(note~7e7f18), todos__ix(title~e4b369)
   triggers: __lv_del, __lv_del_note~7e7f18, __lv_ins, __lv_ins_note~7e7f18, __lv_upd of title~e4b369, __lv_upd_note~7e7f18 of note~7e7f18, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 1:
+  todos -> todos
+  todos.rank -> rank~2900b1
+  todos.title -> title~e4b369
+names of version 2:
+  tags -> tags~6632de
+  tags.label -> label~9a8d1c
+  todos -> todos
+  todos.count -> count~446e5b
+  todos.note -> note~7e7f18
+  todos.rank -> rank~2900b1
+  todos.title -> title~e4b369
 names of version 3:
   tags -> tags~6632de
   tags.blob -> blob~cb2e47
@@ -230,6 +242,28 @@ fn mixed_renames_copies_drops_readds() {
 todos: title~18443a, extra~5df19e, $createdAt, $updatedAt, $createdBy, $updatedBy, name2~a7ce22 = NULL, extra~72f6cf = NULL
   indexes: todos__by_clock
   triggers: __lv_del, __lv_del_name2~a7ce22, __lv_ins, __lv_ins_name2~a7ce22, __lv_upd of title~18443a, __lv_upd_name2~a7ce22 of name2~a7ce22, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 1:
+  todos -> todos
+  todos.extra -> extra~5df19e
+  todos.title -> title~18443a
+names of version 2:
+  todos -> todos
+  todos.extra -> extra~5df19e
+  todos.name -> title~18443a
+names of version 3:
+  todos -> todos
+  todos.extra -> extra~5df19e
+  todos.name -> title~18443a
+  todos.name2 -> name2~a7ce22
+names of version 4:
+  todos -> todos
+  todos.name -> title~18443a
+  todos.name2 -> name2~a7ce22
+names of version 5:
+  todos -> todos
+  todos.extra -> extra~72f6cf
+  todos.name -> title~18443a
+  todos.name2 -> name2~a7ce22
 names of version 6:
   tasks -> todos
   tasks.extra -> extra~72f6cf
@@ -308,6 +342,10 @@ fn mixed_direct_type_change() {
 t: k~94d22b, x~9e12a8, $createdAt, $updatedAt, $createdBy, $updatedBy, x~f83389 = NULL
   indexes: t__by_clock
   triggers: __lv_del, __lv_del_x~f83389, __lv_ins, __lv_ins_x~f83389, __lv_upd of k~94d22b, __lv_upd_x~f83389 of x~f83389, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 1:
+  t -> t
+  t.k -> k~94d22b
+  t.x -> x~9e12a8
 names of version 2:
   t -> t
   t.k -> k~94d22b
@@ -358,6 +396,20 @@ b~844659: y~f67a12, z~3d81c9, $createdAt, $updatedAt, $createdBy, $updatedBy
 c~50ae9f: w~899836, $createdAt, $updatedAt, $createdBy, $updatedBy
   indexes: c~50ae9f__by_clock
   triggers: __lv_del, __lv_ins, __lv_upd of w~899836, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 1:
+  a -> a
+  a.x -> x~639c39
+  b -> b
+  b.y -> y~0eed65
+names of version 2:
+  a -> a
+  a.x -> x~639c39
+names of version 3:
+  a -> a
+  a.x -> x~639c39
+  b -> b~844659
+  b.y -> y~f67a12
+  b.z -> z~3d81c9
 names of version 4:
   a -> a
   a.x -> x~639c39
@@ -400,6 +452,12 @@ fn mixed_enums() {
 t: status~feff19, $createdAt, $updatedAt, $createdBy, $updatedBy, kind~a9a2d8 = NULL
   indexes: t__by_clock
   triggers: __seq_v1_ins, __seq_v1_upd of _clock
+names of version 1:
+  t -> t
+  t.status -> status~feff19
+names of version 2:
+  t -> t
+  t.status -> status~feff19
 names of version 3:
   t -> t
   t.kind -> kind~a9a2d8
@@ -443,6 +501,10 @@ fn mixed_branch_columns() {
 docs: space~1237ac, body~2f8131, $createdAt, $updatedAt, $createdBy, $updatedBy, region~8589a6 = 'eu'
   indexes: docs__by_clock
   triggers: __lv_del, __lv_del_region~8589a6, __lv_ins, __lv_ins_region~8589a6, __lv_upd of space~1237ac, body~2f8131, __lv_upd_region~8589a6 of region~8589a6, __seq_v1_ins, __seq_v1_upd of _clock
+names of version 1:
+  docs -> docs
+  docs.body -> body~2f8131
+  docs.space -> space~1237ac
 names of version 2:
   docs -> docs
   docs.body -> body~2f8131
