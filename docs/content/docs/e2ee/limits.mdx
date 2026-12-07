@@ -24,11 +24,10 @@ has the full list and the reasons.
   plain columns. Reading `projects` with its `tasks` included fails when `tasks` is encrypted, so
   query the tasks of each project on their own. Joins and history reads of an encrypted table
   aren't supported yet either.
-- Encrypted columns only support last-writer-wins: when two devices change the same encrypted
-  column at once, one write replaces the other. A column with a
-  [merge strategy](/docs/recipes/local-first/how-sync-works), such as a counter or
-  `.merge("text")`, can't be encrypted yet. We plan to support other merge strategies on encrypted
-  columns soon.
+- Text columns with a `text`, `markdown` or `html` merge strategy can be encrypted: see
+  [Encrypted text](/docs/e2ee/text), including its limits. Other encrypted columns only support
+  last-writer-wins: when two devices change the same encrypted column at once, one write replaces
+  the other. A counter or a set column can't be encrypted yet.
 - Jazz doesn't encrypt a plain column that already holds data. To encrypt existing data, copy it
   into a new table that declares the encrypted columns. Clients write the copies, because only
   they hold the keys.
