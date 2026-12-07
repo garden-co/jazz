@@ -962,15 +962,17 @@ impl Machine {
                 app,
                 composite,
                 ..
-            } if composite.load(Ordering::Relaxed) => {
+            } if composite.load(Ordering::Relaxed) && reason != TokenReason::Expired => {
                 let renewed = key
                     .mint(*app, DEVICE_TOKEN_TTL_SECS, true)
                     .and_then(|token| Ok(self.client.update_auth_token(token)?));
                 self.renewed(reason, renewed, replies);
                 ControlFlow::Continue(())
             }
-            // Its key isn't published (that publish failed): publish again,
-            // and sign in with the composite key once it takes. A failed one
+            // Its key isn't published (that publish failed), or its sign-in
+            // was refused (a composite one: the server may have lost the key,
+            // say on a new store): publish again, and sign in with the
+            // composite key once it takes. A failed one drops the mark and
             // signs in with Ed25519 again; if the app refuses that, the
             // refusal renews again, after the streak's backoff.
             Credential::Device {
@@ -992,12 +994,13 @@ impl Machine {
                         let token: TokenFuture = Box::pin(async move {
                             let published =
                                 crate::backend::publish_key(&endpoint, app, &key).await?;
-                            if published {
-                                if let Some(mark) = &mark {
-                                    let _ = std::fs::write(mark, b"");
-                                }
-                                composite.store(true, Ordering::Relaxed);
+                            if let Some(mark) = &mark {
+                                let _ = match published {
+                                    true => std::fs::write(mark, b""),
+                                    false => std::fs::remove_file(mark),
+                                };
                             }
+                            composite.store(published, Ordering::Relaxed);
                             Ok(Some(key.mint(app, DEVICE_TOKEN_TTL_SECS, published)?))
                         });
                         self.pending = Some(Pending {
