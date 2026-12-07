@@ -239,11 +239,21 @@ export const jazz = createJazz({
   either starts a new device account, or, if they had signed up, signs in with your auth and gets
   their data through the account their sign-in is linked to.
 
-Left unset, a new app is post-quantum from the start: its core stores `"refuse"` when it first opens,
-before any device account exists. An app that already has device accounts upgrades without notice:
-its core stores `"accept"`, so its users' older clients keep signing in, and you tighten it later.
-Either way the core decides once and keeps the value. An app that must keep older clients from the
-start, such as one whose native builds already shipped, sets `"accept"` before its first deploy.
+Left unset, a new app is post-quantum from the start: its first device-account sign-in stores
+`"refuse"`, in the same step that creates that account. An app that already has device accounts
+upgrades without notice: its core stores `"accept"` when it first opens on the new version, so its
+users' older clients keep signing in, and you tighten it later. Either way the value is stored once
+and kept. Opening the core (a preview, a CLI deploy, a restart) decides nothing; a backend's
+`"accept"` that reaches the core before the first device-account sign-in wins. An app that must keep
+older clients from the start, such as one whose native builds already shipped, sets `"accept"`.
+
+Watch for a store that is new to an existing app: a new Durable Object, a reset development or
+staging store, independent shards, or data imported after the core first opened. Its first
+device-account sign-in stores `"refuse"` like a new app's, and from then on a backend's `"accept"`
+is ignored (the option only raises the value), with a warning in your backend's logs that says so.
+Lower it once, on purpose, with `jazz.deviceAccounts.setClassicalKeys("accept")`, or POST
+`{"classicalKeys":"accept","allowLowering":true}` to the core's
+`/apps/<appId>/admin/accounts/device-account-settings` with its admin secret.
 
 `await jazz.deviceAccounts.keyCounts()` tells you how far the switch has gone before you tighten it:
 
@@ -287,8 +297,13 @@ publishes again, and the proofs it hands out after that are good again.
   first, and a published key can't be changed. Jazz accepts this risk while no practical attack on
   Ed25519 is known.
 - **Clients that skip your backend.** Only clients that publish through `createJazz` or a Rust
-  `Endpoint` get a post-quantum key. A client that talks straight to a core stays on Ed25519, so
-  under `"refuse"` every existing account is locked out for it.
+  `Endpoint` get a post-quantum key. Device accounts that connect straight to a core with Ed25519 are
+  no longer supported: a new app refuses them from its first device-account sign-in, and under
+  `"refuse"` every existing account is locked out for them. The local server from `jazz-tools/dev`
+  (`startLocalJazzServer`, for tests and development) still accepts them unless you pass
+  `classicalKeys`.
+- **Sessions your backend states.** A custom backend that states a device account's session on a
+  socket (rather than relaying the device's own proof) is treated as an Ed25519 sign-in.
 - **Transient failures.** A publish that fails or takes longer than 5 seconds leaves that sign-in on
   Ed25519. Under `"unpublished-only"` or `"refuse"`, the client publishes again after each refusal,
   waiting longer each time (up to 5 minutes), and signs in with the post-quantum key once a publish
