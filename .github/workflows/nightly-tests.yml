@@ -26,6 +26,9 @@ name: Nightly tests
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
+# - e2ee-text-merge-clippy: Clippy over every workspace target with the
+#   e2ee-text-merge gate on. PR CI lints the gate-off build only (the lint
+#   partition); gate-on code would cost every merge group a second compile.
 #
 # A scheduled failure opens (or reopens) one issue per job.
 
@@ -303,6 +306,31 @@ jobs:
       - name: One hour of differential fuzz
         run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 3600 "${GITHUB_RUN_ID}"
 
+  e2ee-text-merge-clippy:
+    name: Clippy with the e2ee-text-merge gate on
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # The lint partition's CI features plus the e2ee-text-merge gate's test
+      # features (dev/gates/local-ci-equivalent.mjs).
+      - name: Clippy every target with the gate on
+        run: >-
+          cargo clippy --workspace --all-targets
+          --features jazz-core/testing,jazz-core/transport-compression-zstd,jazz-server/test,jazz-tools/test,jazz-app-support/axum,jazz-app-support/test-relay,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge,jazz-model/testing,jazz-protocol/testing,jazz-db/testing,jazz-codegen/e2ee-text-merge
+          -- -D warnings
+
   report:
     name: Report nightly failures
     if: ${{ always() && github.event_name == 'schedule' }}
@@ -317,6 +345,7 @@ jobs:
         durable-object-release-host,
         commit-seq-older-core,
         text-merge-differential-fuzz,
+        e2ee-text-merge-clippy,
       ]
     runs-on: ubuntu-latest
     permissions:
