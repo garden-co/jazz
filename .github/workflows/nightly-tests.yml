@@ -86,6 +86,41 @@ jobs:
           JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
         run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_equivalence -- --nocapture
 
+  e2ee-text-merge-editors:
+    name: Encrypted text merge editors at scale
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # Editors typing into one note, checked against what each typed
+      # (tests/e2ee_text_merge_editors.rs), past CI's two seeds of 3 writers
+      # on 80 KB. A failing seed prints the line that replays it.
+      - name: Run 6 seeds of 4 writers on 200 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "6"
+          JAZZ_E2EE_EDITORS_WRITERS: "4"
+          JAZZ_E2EE_EDITORS_KB: "200"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_editors -- --nocapture
+      - name: Run 4 seeds of 8 writers on 100 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "4"
+          JAZZ_E2EE_EDITORS_WRITERS: "8"
+          JAZZ_E2EE_EDITORS_KB: "100"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_editors -- --nocapture
+
   browser-soak:
     name: Worker-bridge browser soak
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -220,6 +255,7 @@ jobs:
       [
         oracle-300,
         e2ee-text-merge-fuzz,
+        e2ee-text-merge-editors,
         browser-soak,
         benchmark-api,
         durable-object-release-host,

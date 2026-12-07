@@ -148,6 +148,31 @@ pub trait E2eeHooks {
         false
     }
 
+    /// Whether the stored `merged` resolution of the mark at (`key`, `at`)
+    /// of `table`'s row `row`, column `column`, did not open under the
+    /// hooks' keys (protocol §5.7): the store then gathers the mark's
+    /// inputs as for a pending mark, and fetches what it lacks, so the
+    /// hooks derive it instead. The default: every resolution opens.
+    fn merge_resolution_unopened(
+        &self,
+        _table: &str,
+        _row: RowUuid,
+        _column: &str,
+        _key: &[u8],
+        _at: u64,
+    ) -> bool {
+        false
+    }
+
+    /// The marks whose stored resolution a read just found does not open
+    /// ([`Self::merge_resolution_unopened`]), each once, as (table, row,
+    /// column, branch key, at): the store fetches their inputs, which a
+    /// resolved mark's gather does not ask for, and re-runs the reads
+    /// waiting on them when they arrive. The default: none.
+    fn take_unopened_merges(&self) -> Vec<(String, RowUuid, String, Vec<u8>, u64)> {
+        Vec::new()
+    }
+
     /// Begin sealing a streamed large value into `target`. Called before
     /// any source byte is read.
     fn seal_stream(&self, target: &StreamTarget<'_>) -> Result<Box<dyn StreamSealer>, SealError>;

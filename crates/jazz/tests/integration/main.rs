@@ -105,6 +105,8 @@ mod flat_joins;
 mod follow_memo;
 #[path = "../follow_memo_policy.rs"]
 mod follow_memo_policy;
+#[path = "../fresh_store_mixed_lineages.rs"]
+mod fresh_store_mixed_lineages;
 #[path = "../frozen_reference_column.rs"]
 mod frozen_reference_column;
 #[path = "../gather_policy_double_ref.rs"]
@@ -113,6 +115,8 @@ mod gather_policy_double_ref;
 mod held_rows;
 #[path = "../history_reads.rs"]
 mod history_reads;
+#[path = "../history_truncation.rs"]
+mod history_truncation;
 #[path = "../host_tables.rs"]
 mod host_tables;
 #[path = "../include_live.rs"]
