@@ -483,9 +483,20 @@ export interface CreateJazzOptions {
      * a space's current key stays so until the space rotates.
      * `jazz.encryption.keyCounts()` counts how many devices have published.
      *
-     * createJazz sends it to its core when it starts (and on a reload), on
-     * every store: the core keeps it with its data. Left unset, createJazz
-     * sends nothing and the core keeps what it has (`"accept"` on a new one).
+     * A new encrypting app's core starts at `"refuse"` (an app whose core
+     * already holds E2EE data, at `"accept"`), and keeps that until it is
+     * set. createJazz sends this option to its core when it starts (and on a
+     * reload), on every store: the core keeps it with its data. With
+     * `sqlite()` or `memory()`, a new store starts at the value set here.
+     * Left unset, createJazz sends nothing and the core keeps what it has;
+     * `jazz.encryption.keyCounts()` shows it.
+     *
+     * Once the core has a stage, this only ever raises it (`"accept"` <
+     * `"unpublished-only"` < `"refuse"`): a backend that starts with a less
+     * strict value, such as a stale deploy or a preview, leaves the stricter
+     * one in force and warns. To keep older clients on a remote core, set
+     * `"accept"` before the app's first deploy, or call
+     * `jazz.encryption.setClassicalKeys("accept")`.
      */
     classicalKeys?: ClassicalKeys;
   };
@@ -735,6 +746,14 @@ export interface Jazz {
      * core's current `encryption.classicalKeys`. Counts only: nothing about who.
      */
     keyCounts(): Promise<EncryptionKeyCounts>;
+    /**
+     * Set the core's `encryption.classicalKeys` to exactly `stage`, lowering
+     * it if need be (the option only ever raises it). Resolves with the stage
+     * now in force. Lowering lets classical-only deliveries and signatures
+     * back in, so do it on purpose (an admin route or a script), not on every
+     * start.
+     */
+    setClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys>;
   };
   /**
    * The backend's own database (backend permissions), with every write
@@ -1316,9 +1335,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   // and the core governs this backend's sessions by its permissions alone.
   let pin: string | undefined;
   const classicalKeys = options.deviceAccounts?.classicalKeys;
+  const encryptionClassicalKeys = options.encryption?.classicalKeys;
   const core = await store.open({
     routeClient: routeJazzCoreClient,
     ...(classicalKeys === undefined ? {} : { classicalKeys }),
+    ...(encryptionClassicalKeys === undefined ? {} : { encryptionClassicalKeys }),
     connect: (transport, options) => attachCore(transport, () => pin, options),
   });
   const appId = core.appId;
@@ -1682,14 +1703,35 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   }
 
   /**
-   * Send `next`'s `encryption.classicalKeys` to the core, which stores it.
-   * Unset, nothing is sent or read. A core from before the setting can't take
-   * one: setting it there throws.
+   * Send `next`'s `encryption.classicalKeys` to the core, which stores it
+   * unless its own stage is stricter. Unset, nothing is sent or read. A core
+   * from before the setting can't take one: setting it there throws.
    */
   async function sendEncryptionSettings(next: CreateJazzOptions): Promise<void> {
     const classicalKeys = next.encryption?.classicalKeys;
     if (classicalKeys === undefined) return;
-    const answer = await adminAccountsAnswer("encryption-settings", { classicalKeys });
+    checkEncryptionKeys(await storeEncryptionKeys(classicalKeys, false), classicalKeys);
+  }
+
+  /** `jazz.encryption.setClassicalKeys()`: set exactly `stage`, lowering it if need be. */
+  async function setEncryptionClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys> {
+    if (!CLASSICAL_KEYS_VALUES.includes(stage)) {
+      throw new Error(
+        `jazz.encryption.setClassicalKeys: expected "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(stage)}`,
+      );
+    }
+    return storeEncryptionKeys(stage, true);
+  }
+
+  /** Send an encryption stage to the core; answers the one in force after it. */
+  async function storeEncryptionKeys(
+    classicalKeys: ClassicalKeys,
+    allowLowering: boolean,
+  ): Promise<ClassicalKeys> {
+    const answer = await adminAccountsAnswer("encryption-settings", {
+      classicalKeys,
+      ...(allowLowering ? { allowLowering } : {}),
+    });
     const text = new TextDecoder().decode(answer.body);
     if (answer.status === 404) {
       throw new Error(
@@ -1701,18 +1743,20 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         `createJazz: sending encryption.classicalKeys to the core failed (${answer.status}): ${text}`,
       );
     }
-    checkEncryptionKeys(
-      (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys,
-      classicalKeys,
-    );
+    return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
   }
 
-  /** Warn when the core's stage isn't the one this backend set (another backend of the core set it since). */
+  /**
+   * Warn when the core's stage isn't the one this backend set: the core kept
+   * a stricter one, or another backend of the core lowered it since.
+   */
   function checkEncryptionKeys(core: ClassicalKeys, set = options.encryption?.classicalKeys): void {
     if (set === undefined || core === set || warnedEncryptionKeys.has(core)) return;
     warnedEncryptionKeys.add(core);
     console.warn(
-      `createJazz: the core's encryption.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core set it since.`,
+      CLASSICAL_KEYS_VALUES.indexOf(core) > CLASSICAL_KEYS_VALUES.indexOf(set)
+        ? `createJazz: the core keeps its stricter encryption.classicalKeys ${JSON.stringify(core)} over this backend's ${JSON.stringify(set)}; the option only raises it. To lower it, call jazz.encryption.setClassicalKeys(${JSON.stringify(set)}).`
+        : `createJazz: the core's encryption.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core lowered it since.`,
     );
   }
 
@@ -4013,7 +4057,10 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return accountOf(userId);
     },
     deviceAccounts: { keyCounts: deviceAccountKeyCounts, setClassicalKeys },
-    encryption: { keyCounts: encryptionKeyCounts },
+    encryption: {
+      keyCounts: encryptionKeyCounts,
+      setClassicalKeys: setEncryptionClassicalKeys,
+    },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
         throw new Error("revokeUser: pass the user's id, as your authenticate names it");
@@ -4790,7 +4837,10 @@ function facade(entry: Entry): Jazz {
       keyCounts: async () => (await use()).deviceAccounts.keyCounts(),
       setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
     },
-    encryption: { keyCounts: async () => (await use()).encryption.keyCounts() },
+    encryption: {
+      keyCounts: async () => (await use()).encryption.keyCounts(),
+      setClassicalKeys: async (stage) => (await use()).encryption.setClassicalKeys(stage),
+    },
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();

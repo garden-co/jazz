@@ -1,3 +1,7 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { app } from "../../tests/fixtures/encrypted/jazz.generated.js";
 import permissions from "../../tests/fixtures/encrypted/jazz.permissions.json";
@@ -117,7 +121,38 @@ it("under refuse, upgraded devices share a space and read each other's encrypted
   ).resolves.toBe("reply");
 }, 120_000);
 
-it("sets encryption.classicalKeys on a remote core, which keeps it; a backend that set another value warns", async () => {
+it("an in-process store from before the default starts at the configured encryption.classicalKeys", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "jazz-pq-e2ee-configured-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const first = await serveEncryptedTestApp({ app, permissions, dir }, cleanups);
+  await expect(first.jazz.encryption.keyCounts()).resolves.toMatchObject({
+    classicalKeys: "refuse",
+  });
+  await first.stop();
+  // A store an earlier version wrote holds the app's tables but no stage:
+  // its core opens with the store, before createJazz could send the option,
+  // and would decide "refuse".
+  const files = await readdir(dir, { recursive: true });
+  const file = files.map(String).find((name) => name.endsWith("jazz.sqlite"));
+  const sql = new DatabaseSync(join(dir, file!));
+  sql.exec("DELETE FROM _jazz_host_device_account_settings WHERE name LIKE 'encryption.%'");
+  sql.close();
+
+  // The option is stored in place of that decision, so the core reads
+  // "accept" and no warning says it kept a stricter one.
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  cleanups.push(async () => warn.mockRestore());
+  const host = await serveEncryptedTestApp(
+    { app, permissions, dir, encryption: { classicalKeys: "accept" } },
+    cleanups,
+  );
+  await expect(host.jazz.encryption.keyCounts()).resolves.toMatchObject({
+    classicalKeys: "accept",
+  });
+  expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("encryption.classicalKeys"));
+}, 60_000);
+
+it("sets encryption.classicalKeys on a remote core, which keeps it; a backend only raises it unless it lowers it explicitly", async () => {
   const appId = crypto.randomUUID();
   const core = await startLocalJazzServer({ appId, inMemory: true });
   cleanups.push(() => core.stop());
@@ -144,13 +179,28 @@ it("sets encryption.classicalKeys on a remote core, which keeps it; a backend th
   await expect(other.encryption.keyCounts()).resolves.toMatchObject({ classicalKeys: "refuse" });
   expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("encryption.classicalKeys"));
 
-  // A third backend sets another value: the first, which set "refuse",
-  // warns when it next reads the core's.
-  await open({ classicalKeys: "unpublished-only" });
+  // A third backend starts with a less strict value (a stale deploy): the
+  // core keeps "refuse", and the third warns that only an explicit call
+  // lowers it.
+  const third = await open({ classicalKeys: "unpublished-only" });
+  await expect(third.encryption.keyCounts()).resolves.toMatchObject({ classicalKeys: "refuse" });
+  expect(warn).toHaveBeenCalledWith(
+    expect.stringContaining('keeps its stricter encryption.classicalKeys "refuse"'),
+  );
+
+  // Lowering it is explicit. The first, which set "refuse", warns when it
+  // next reads the core's.
+  await expect(third.encryption.setClassicalKeys("unpublished-only")).resolves.toBe(
+    "unpublished-only",
+  );
   await expect(first.encryption.keyCounts()).resolves.toMatchObject({
     classicalKeys: "unpublished-only",
   });
   expect(warn).toHaveBeenCalledWith(
     expect.stringContaining('encryption.classicalKeys is "unpublished-only"'),
   );
+
+  // A stricter value from a starting backend still raises it.
+  await open({ classicalKeys: "refuse" });
+  await expect(first.encryption.keyCounts()).resolves.toMatchObject({ classicalKeys: "refuse" });
 }, 60_000);
