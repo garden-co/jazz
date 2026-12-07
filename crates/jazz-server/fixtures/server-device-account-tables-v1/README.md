@@ -10,12 +10,12 @@ The file is never regenerated once it ships: a change it would not read
 bumps the host-table layout and adds a new corpus beside this one.
 
 - `jazz.sqlite.gz.base64`: SHA-256 of the SQLite file
-  `b48b7ee723d9bf7770f9495eb13525fc4bc370c251042ba76a7938857c324f20`.
+  `4f7d05b4acacffecd3e7cfd7c119db4e25251d45f0c6b6fa9a74b0edd638e9e8`.
 
 Producer: `produce_server_device_account_tables_v1` in
 `crates/jazz-server/src/server/device_account_corpus.rs` (ignored;
 `JAZZ_WRITE_SERVER_DEVICE_ACCOUNT_TABLES=1`). A server with a data dir and no
-schema (app `AppId::from_name("server-device-account-tables-corpus")`) was:
+schema (app `AppId::from_name("server-local-first-tables-corpus")`) was:
 
 - sent `publish-device-account-key` for the device account of seed `[7; 32]`
   (subject `e88416f6-67c8-5e26-8d53-25074d802540`), which founded account

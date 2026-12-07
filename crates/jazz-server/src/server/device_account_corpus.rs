@@ -31,13 +31,13 @@ const FIXTURE: &str = concat!(
     "/fixtures/server-device-account-tables-v1/jazz.sqlite.gz.base64"
 );
 /// SHA-256 of the decoded file.
-const SHA256: &str = "b48b7ee723d9bf7770f9495eb13525fc4bc370c251042ba76a7938857c324f20";
+const SHA256: &str = "4f7d05b4acacffecd3e7cfd7c119db4e25251d45f0c6b6fa9a74b0edd638e9e8";
 const ADMIN_SECRET: &str = "corpus-admin";
 /// The seed of the account that published.
 const SEED: [u8; 32] = [7; 32];
 
 fn app_id() -> AppId {
-    AppId::from_name("server-device-account-tables-corpus")
+    AppId::from_name("server-local-first-tables-corpus")
 }
 
 fn subject() -> String {
@@ -91,8 +91,10 @@ async fn ok(server: &BuiltServer, operation: &str, body: Json) -> Json {
 }
 
 fn publish() -> Json {
-    serde_json::to_value(sign_device_account_key_publish(&SEED, &app_id().to_string(), now()).unwrap())
-        .unwrap()
+    serde_json::to_value(
+        sign_device_account_key_publish(&SEED, &app_id().to_string(), now()).unwrap(),
+    )
+    .unwrap()
 }
 
 fn hex(bytes: &[u8]) -> String {
