@@ -102,7 +102,11 @@ impl Ctx<'_> {
             Some(OrderDirection::Desc) => "DESC",
             _ => "ASC",
         };
-        let order = format!("{order}, {alias}._clock {tie}");
+        let mut order = format!("{order}, {alias}._clock {tie}");
+        // One commit may write this ID on several branches at the same clock.
+        if !versions.branch_by.is_empty() {
+            order.push_str(&format!(", {alias}._branch {tie}"));
+        }
         let columns = projection
             .iter()
             .map(|(name, ..)| Ok(format!(", {}", column_sql(versions, alias, name)?)))

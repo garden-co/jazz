@@ -1012,7 +1012,14 @@ impl<'a> Ctx<'a> {
             let from = self.source(table)?;
             return self.compile_aggregate(query, aggregate, table, &from, alias, &wheres);
         }
-        let order = self.order_sql(table, alias, &query.order_by)?;
+        let mut order = self.order_sql(table, alias, &query.order_by)?;
+        if !table.branch_by.is_empty() {
+            let direction = match query.order_by.last().map(|key| key.direction) {
+                Some(OrderDirection::Desc) => "DESC",
+                _ => "ASC",
+            };
+            order.push_str(&format!(", {alias}._branch {direction}"));
+        }
         let columns = projection
             .iter()
             .map(|(name, ..)| Ok(format!(", {}", column_sql(table, alias, name)?)))

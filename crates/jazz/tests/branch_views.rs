@@ -342,6 +342,67 @@ fn open_file_db(path: &std::path::Path, schema: &JazzSchema) -> Db {
     .unwrap()
 }
 
+/// Alice pages through history after a single transaction writes her document on
+/// two branches. The clock orders versions and the branch orders same-clock copies.
+#[test]
+fn history_pages_order_same_clock_versions_by_branch() {
+    let (_, schema) = open_db();
+    let db = open_history_complete_db_with_schema(schema);
+    let id = RowUuid::from_bytes([77; 16]);
+    let tx = db.mergeable_tx().unwrap();
+    for branch in [2, 1] {
+        tx.insert(
+            "todos",
+            BTreeMap::from([("title".into(), Value::String("original".into()))]),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                target: jazz::db::ExactWriteTarget::Branch(selector(branch)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    db.update(
+        "todos",
+        id,
+        BTreeMap::from([("title".into(), Value::String("revised".into()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: selector(1),
+                base: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (direction, expected) in [
+        (
+            OrderDirection::Asc,
+            [(1, "original"), (2, "original"), (1, "revised")],
+        ),
+        (
+            OrderDirection::Desc,
+            [(1, "revised"), (2, "original"), (1, "original")],
+        ),
+    ] {
+        let query = Query::from("history.todos")
+            .filter(eq(col("id"), lit(Value::Uuid(id.0))))
+            .order_by("id", direction)
+            .limit(1);
+        for (offset, (branch, title)) in expected.into_iter().enumerate() {
+            let page = db.prepare_query(&query.clone().offset(offset)).unwrap();
+            let rows = db.all(&page, ReadOpts::default()).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].cell("branch_id"),
+                Some(Value::Uuid(uuid::Uuid::from_bytes([branch; 16])))
+            );
+            assert_eq!(rows[0].cell("title"), Some(Value::String(title.into())));
+        }
+    }
+}
+
 #[test]
 fn indexed_branch_view_masks_base_before_applying_the_predicate() {
     let (db, _schema) = open_db();

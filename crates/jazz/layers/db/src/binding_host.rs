@@ -1864,7 +1864,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let opts = read_opts(opts)?;
         let explicit = author.is_some();
         let author = self.read_author(author)?;
-        let mut prepared = self.db.prepare_client_query(query)?;
+        let query: Query = jazz_model::query::decode_client_query_postcard(query)
+            .map_err(|error| HostError::Argument(format!("undecodable query: {error}")))?;
+        let mut prepared = self.db.prepare_query(&query)?;
         let waiting = self.waiting_reader(&opts);
         let stream = match author {
             Some(author) => {

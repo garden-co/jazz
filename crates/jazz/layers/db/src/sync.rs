@@ -20260,7 +20260,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         request_scope: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         coverage: Option<&dyn Fn() -> bool>,
     ) -> Result<(SerializedReadResult, Vec<UnreadableRow>), Error> {
-        let mut prepared = self.prepare_client_query(query)?;
+        let query: Query = jazz_model::query::decode_client_query_postcard(query)
+            .map_err(|e| Error::new(ErrorCode::Query, format!("undecodable query: {e}")))?;
+        let mut prepared = self.prepare_query(&query)?;
         // An explicit identity reads what its policies let it see.
         let identity = request_scope.as_ref().map(|(author, _)| *author);
         if let Some((author, claims)) = request_scope {
