@@ -211,6 +211,8 @@ the removed member may hold. Listen for this with `onReport`:
 - `rotation-failed`: the key wasn't changed before a write. The next write tries again. After a
   permission refusal, this client stops trying for the session.
 - `delivery-failed`: Jazz couldn't deliver keys to the space's members. It tries again later.
+- `merge-fallback`, `merge-resolution-refused` and `merge-mismatch`: about merges of
+  [encrypted text columns](/docs/e2ee/text#what-users-see).
 
 ## On the backend
 
