@@ -1420,6 +1420,17 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
         .map_err(CatalogueApplyError::from)?;
         block_on(db.set_authority())?;
+        // A core opened for an app decides its device-account stage once,
+        // if none is stored, before it serves anyone: in its own store's
+        // transaction, so a sign-in founding an account can't slip between
+        // the registry's read and the stored stage.
+        if app.is_some() {
+            block_on(
+                db.host_write("jazz_device_account_settings_decide", async |conn| {
+                    crate::portable::device_account_keys::decide(conn).await
+                }),
+            )?;
+        }
         db.require_session_pins();
         db.track_closed_subscribers();
         db.set_slow_query_threshold(slow_query_threshold());

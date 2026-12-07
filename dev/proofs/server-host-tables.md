@@ -97,8 +97,11 @@ A key row is written once, by the core after it verified the publish, and
 never changed or deleted: publishing the same key again changes nothing, and
 another key for the same subject and mechanism is refused. The key's bytes
 and the mechanism's name and version are those of
-`crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json`. No
-settings row means `"accept"`; a value the core does not know makes every
+`crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json`. A
+core opened for an app writes the settings row when it opens without one:
+`"refuse"` while `_jazz_host_account_identities` holds no device-account
+identity, `"accept"` once it holds one, through the same upsert as a
+backend's write. Until then no settings row means `"accept"`; a value the core does not know makes every
 staged sign-in fail unavailable rather than fall back to a weaker setting.
 A `device-account-settings` write only raises the stored value (`accept` <
 `unpublished-only` < `refuse`, an unknown value counting as strictest), in
