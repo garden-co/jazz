@@ -961,6 +961,19 @@ pub(super) struct Fanout {
 /// it subscribes, and an account has one code per login identity.
 const CREATOR_KEY: &str = "$createdBy";
 
+/// A gone row's image as the stored values its cells name, to match it
+/// against correlations and policy evidence; `None` (undecided: every
+/// group the table may change wakes) when a cell is chunked. A chunked
+/// cell names no stored value (jazz#6591), and the cell the row held may
+/// be gone with it; a gone row past the inline limit only re-runs more.
+fn gone_cells(image: &crate::db::sync::Image) -> Option<Vec<(String, Sql)>> {
+    image
+        .cells
+        .iter()
+        .map(|(column, cell)| Some((column.clone(), Sql::try_from(cell).ok()?)))
+        .collect()
+}
+
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
     value.key()
@@ -2071,10 +2084,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 if !columns.contains(column) {
                     continue;
                 }
+                // A chunked cell names no stored value, and the cell the
+                // row held may be gone with it: every live query keyed on
+                // the column wakes (a key on it is rare, and waking more
+                // is only a re-run, never a stale result).
+                let Ok(value) = Sql::try_from(cell) else {
+                    for ((t, c, _), groups) in &self.fan.borrow().keys {
+                        if *t == image.table && c == column {
+                            wake(groups, &image.table, row, &image.key);
+                        }
+                    }
+                    continue;
+                };
                 if let Some(groups) = self.fan.borrow().keys.get(&(
                     image.table.clone(),
                     column.to_owned(),
-                    canon(&Sql::from(cell)),
+                    canon(&value),
                 )) {
                     wake(groups, &image.table, row, &image.key);
                 }
@@ -2175,15 +2200,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         for image in &gone {
             if self.fan.borrow().related.contains_key(&image.table) {
-                let cells: Vec<(String, Sql)> = image
-                    .cells
-                    .iter()
-                    .map(|(column, cell)| (column.clone(), Sql::from(cell)))
-                    .collect();
+                let cells = gone_cells(image);
                 related(
                     &image.table,
                     RowUuid::from_bytes(image.id),
-                    Some(std::slice::from_ref(&cells)),
+                    cells.as_ref().map(std::slice::from_ref),
                 );
             }
         }
@@ -2233,12 +2254,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         for image in &gone {
             if self.fan.borrow().evidence.contains_key(&image.table) {
-                let cells: Vec<(String, Sql)> = image
-                    .cells
-                    .iter()
-                    .map(|(column, cell)| (column.clone(), Sql::from(cell)))
-                    .collect();
-                evident(&image.table, Some(std::slice::from_ref(&cells)), true);
+                let cells = gone_cells(image);
+                evident(&image.table, cells.as_ref().map(std::slice::from_ref), true);
             }
         }
         self.fan.borrow().stats.borrow_mut().unevidenced += unread;

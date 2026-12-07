@@ -1216,7 +1216,7 @@ pub(crate) fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Opt
             debug_assert!(false, "a chunked `{name}` in a merge row");
             None
         }
-        cell => Some(Sql::from(cell)),
+        cell => Sql::try_from(cell).ok(),
     }
 }
 

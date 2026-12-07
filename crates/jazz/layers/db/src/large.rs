@@ -1438,6 +1438,60 @@ async fn record_base<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// The epochs over `value`'s root and base (`encoded_base`): `(id,
+/// edits, count)`, oldest first.
+async fn epochs_over<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+    encoded_base: &[u8],
+) -> Result<Vec<(i64, Vec<u8>, i64)>, Error> {
+    let root = value.root.object_hash.as_bytes().as_slice();
+    (async {
+        let mut statement = conn.prepare(
+            "SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2 ORDER BY id",
+            true,
+        )?;
+        {
+            statement
+                .query_map(crate::storage::params![root, encoded_base], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)
+}
+
+/// Every cell this store holds `value` as, read only: one per epoch over
+/// its tree whose edits begin with its tail. Cells compare by identity
+/// (SPEC 19.5), so a row holds a value it is keyed or joined on as one of
+/// these, and no other value is among them: each names `value` itself
+/// (`INV-CONTENT-2`). Empty when no epoch here names it.
+pub(crate) async fn cells_of<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<Vec<i64>, Error> {
+    let base = lv::tail_base_descriptor(value).map_err(corrupt)?;
+    let encoded_base = lv::encode_large_value_ref(&base).map_err(corrupt)?;
+    let n = value.edit_tail.len();
+    let edits = epoch::encode_edits(
+        value.kind,
+        base.byte_length,
+        base.utf16_length,
+        &value.edit_tail,
+    )
+    .map_err(corrupt)?;
+    Ok(epochs_over(conn, value, &encoded_base)
+        .await?
+        .into_iter()
+        .filter(|(_, held, _)| held.starts_with(&edits))
+        .map(|(id, ..)| id * SPAN + n as i64)
+        .collect())
+}
+
 /// The chunked cell of `value`, whose tail fits one epoch: the epoch over
 /// its tree whose edits start with its tail, else one whose edits its tail
 /// extends (appended to), else a new epoch. An epoch only grows, so every
@@ -1464,23 +1518,7 @@ pub(crate) async fn intern<Driver: SqlConnection + Send>(
         ));
     }
     let root = value.root.object_hash.as_bytes().as_slice();
-    let candidates: Vec<(i64, Vec<u8>, i64)> = (async {
-        let mut statement = conn.prepare(
-            "SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2",
-            true,
-        )?;
-        {
-            statement
-                .query_map(crate::storage::params![root, encoded_base], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .await?
-                .collect::<_>()
-                .await
-        }
-    })
-    .await
-    .map_err(storage)?;
+    let candidates = epochs_over(conn, value, &encoded_base).await?;
     let mut extend: Option<(i64, i64)> = None;
     for (id, held, count) in &candidates {
         // Edits are self-delimiting and concatenated, so a byte prefix of
