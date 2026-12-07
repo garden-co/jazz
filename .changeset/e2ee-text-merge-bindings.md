@@ -17,5 +17,5 @@ Outside the gate:
 
 - The `connectUpstream` fallback (a server `Hello` that names no authority) now takes every feature the carrier negotiated (compression, scope views, serializable branch reads, affix predicates, ...), where it took none.
 - `migrations create` for a `schema.ts` app leaves Jazz's system tables out of every migration, as the Rust writer already did.
-- A text strategy on a `bytes` column is refused in `schema.ts`, with Rust's message, as before. A migration witness may spell it only for the stored column of an encrypted text column, which its version declares encrypted.
+- A migration witness may give a `bytes` column a text strategy only for the stored column of an encrypted text column, which its version declares encrypted; `generate` used to accept it on any `bytes` column. In `schema.ts`, Rust refuses it on a plain `bytes` column, as before.
 - New API: `mergeResolutionMetrics` in every language and the `UnreadableCode` type.
