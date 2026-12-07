@@ -44,8 +44,6 @@ const published = new Set<string>();
  * `publishBeforeSignIn`, which every sign-in runs before it mints).
  */
 const signsInComposite = new Map<string, boolean>();
-/** Identities that got one more publish after a 426 (see `renewsAfterRefusal`). */
-const retriedAfterRefusal = new Set<string>();
 
 function identityKey(audience: string, subject: string): string {
   return `${normalizeAudience(audience)}|${subject}`;
@@ -126,10 +124,10 @@ function forgetPublished(subject: string): void {
  * - A composite token refused as `invalid` drops the identity's marks, so the
  *   renewal publishes again (and signs in with Ed25519 if that fails).
  * - An Ed25519 token refused with `update_required` (a publish that failed
- *   or timed out, then a stage that needs the composite key) renews once
- *   more: that renewal publishes again and, after a 200, signs in with the
- *   composite key. A second `update_required` before a publish succeeds is
- *   final.
+ *   or timed out, then a stage that needs the composite key) renews: that
+ *   renewal publishes again and, after a 200, signs in with the composite
+ *   key. While publishing keeps failing, each refusal renews again, spaced
+ *   out by the caller's renewal backoff.
  */
 export function renewsAfterRefusal(token: string | undefined, reason: string): boolean {
   if (token === undefined) return false;
@@ -140,10 +138,7 @@ export function renewsAfterRefusal(token: string | undefined, reason: string): b
     forgetPublished(claims.sub);
     return true;
   }
-  if (!composite && reason === "update_required" && !retriedAfterRefusal.has(claims.sub)) {
-    retriedAfterRefusal.add(claims.sub);
-    return true;
-  }
+  if (!composite && reason === "update_required") return true;
   return false;
 }
 
@@ -162,7 +157,6 @@ function parseClaims(token: string): { iss?: unknown; sub?: unknown } | undefine
 export function forgetPublishedMarks(): void {
   published.clear();
   signsInComposite.clear();
-  retriedAfterRefusal.clear();
   withoutPublish.clear();
 }
 
@@ -325,7 +319,6 @@ async function publish(
     // Tokens for the client's scope and for the app's id reach the same core.
     markPublished(options.registry, options.audience, subject);
     markPublished(options.registry, appId, subject);
-    retriedAfterRefusal.delete(subject);
   } else if (status === 426) throw new DeviceAccountUpdateRequiredError();
   // 404 (a backend or core from before published keys) and anything else:
   // stay on Ed25519, unmarked.

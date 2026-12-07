@@ -295,6 +295,51 @@ describe("post-quantum sign-in", () => {
     );
   }, 60_000);
 
+  it("on a new app, a device whose publish fails is refused, keeps publishing and syncs without a restart", async () => {
+    const jazz = await createJazz({ app, permissions, store: memory(), authenticate }).ready();
+    cleanups.push(() => jazz.close());
+    // The first three publishes fail (a backend hiccup): the two at open and
+    // the first renewal's. The device signs in with Ed25519, which a new app
+    // refuses, and renews again until a publish goes through.
+    let publishes = 0;
+    const server: Server = createServer((req, res) => {
+      if (req.url?.endsWith("/accounts/device-account-key") && ++publishes <= 3) {
+        res.statusCode = 503;
+        return void res.end();
+      }
+      jazz.nodeHandler(req, res, () => {
+        res.statusCode = 404;
+        res.end();
+      });
+    });
+    await jazz.attach(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise((resolve) => {
+          server.closeAllConnections();
+          server.close(resolve);
+        }),
+    );
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const alice = await device(origin);
+    expect(tokenMechanism(alice.client.db.getDeviceAccountProof()!)).toBe("ed25519");
+    // Written while refused: its Global wait outlasts the refusals.
+    const row = await alice.client.db
+      .insert(app.todos, { title: "written while refused", owner: alice.account })
+      .wait({ tier: "global" });
+    expect(row.id).toEqual(expect.any(String));
+    expect(publishes).toBeGreaterThan(3);
+    expect(tokenMechanism(alice.client.db.getDeviceAccountProof()!)).toBe(
+      COMPOSITE_PROOF_MECHANISM,
+    );
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      total: 1,
+      published: 1,
+      classicalKeys: "refuse",
+    });
+  }, 60_000);
+
   it("a composite link proof counts only with the key its account published", async () => {
     const jazz = await createJazz({
       app,

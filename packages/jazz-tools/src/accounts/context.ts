@@ -204,6 +204,8 @@ export async function createAccountDbWithRuntimeSource(
     const opened = db;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let refreshing = false;
+    /** A refusal came while a refresh ran: renew once it ends. */
+    let renewAfterRefresh = false;
     let stopped = false;
     let failedRefreshes = 0;
     /** The token this account last signed in with. */
@@ -234,7 +236,13 @@ export async function createAccountDbWithRuntimeSource(
     };
     // Always through the timer, never inline: `schedule()` runs inside a
     // refresh, which an inline refresh would find still running and skip.
-    const renew = () => scheduleIn(renewals.next());
+    // A refusal of the token a running refresh just handed over (it still
+    // renews the founding proof) waits for that refresh, whose own
+    // scheduling would otherwise replace it.
+    const renew = () => {
+      if (refreshing) renewAfterRefresh = true;
+      else scheduleIn(renewals.next());
+    };
     const refresh = async () => {
       if (refreshing || stopped) return;
       refreshing = true;
@@ -252,6 +260,10 @@ export async function createAccountDbWithRuntimeSource(
         scheduleIn(authRetryDelay(failedRefreshes++));
       } finally {
         refreshing = false;
+        if (renewAfterRefresh && !stopped) {
+          renewAfterRefresh = false;
+          renew();
+        }
       }
     };
     // The refresh cycle below renews every refusal a new token can fix. A
