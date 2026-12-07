@@ -187,11 +187,12 @@ describe("post-quantum sign-in", () => {
         timeout: 10_000,
       })
       .toEqual([row.id]);
-    // The second device's own first account published too; alice's key again was a no-op.
-    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
-      total: 2,
-      published: 2,
-    });
+    // Alice's key again was a no-op. The second device's own first account
+    // published too, and is counted once a sign-in founds it: every account
+    // that exists has published.
+    const counts = await jazz.deviceAccounts.keyCounts();
+    expect(counts.published).toBe(counts.total);
+    expect(counts.total).toBeGreaterThanOrEqual(1);
   }, 60_000);
 
   it("under refuse, a device that published syncs and calls the backend: its Ed25519 author copy never signs in", async () => {
@@ -454,6 +455,14 @@ describe("post-quantum sign-in", () => {
     expect(await publish(origin, appId, alice)).toBe(200);
     const proof = signCompositeToken(alice, { audience: appId });
     expect(proof.length).toBeGreaterThan(4096);
+    // A publish founds nothing: the lookup finds no account until a sign-in.
+    const before = await fetch(`${origin}/jazz/apps/${appId}/accounts/founding`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: proof,
+    });
+    expect(await before.json()).toMatchObject({ founded: null });
+    await jazz.accountFor(route(origin, proof), opt);
     const response = await fetch(`${origin}/jazz/apps/${appId}/accounts/founding`, {
       method: "POST",
       headers: { "content-type": "text/plain" },

@@ -2912,11 +2912,12 @@ async fn a_browsers_thin_transaction_commits_under_its_founding() {
 }
 
 /// Under "refuse", a device account publishes its composite key through the
-/// endpoint (founding its account; the same key again answers the same
-/// account, another key 409), then proves itself with the composite only:
-/// its composite founding proof (larger than an Ed25519 one) is read, and its
-/// composite link proof links, the endpoint forwarding what proved it. The
-/// same identity's Ed25519 link proof is refused with 426.
+/// endpoint (which founds nothing: the answer names no account yet; the same
+/// key again answers the same, another key 409), then proves itself with the
+/// composite only: its composite founding proof (larger than an Ed25519 one)
+/// is read and finds no account yet, and its composite link proof founds and
+/// links it, the endpoint forwarding what proved it. The same identity's
+/// Ed25519 link proof is refused with 426.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() {
     use jazz_app_support::jazz::tools::identity::{
@@ -2965,7 +2966,7 @@ async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() 
         String::from_utf8_lossy(&first.body)
     );
     let first: Value = serde_json::from_slice(&first.body).unwrap();
-    assert_eq!(first["account"], json!(key.account(app_id).0.to_string()));
+    assert_eq!(first["account"], Value::Null, "a publish founds nothing");
     let again = post(
         "accounts/device-account-key",
         serde_json::to_vec(&publish).unwrap(),
@@ -2996,7 +2997,8 @@ async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() 
     assert_eq!(founding.status, 200);
     assert_eq!(
         serde_json::from_slice::<Value>(&founding.body).unwrap()["founded"],
-        json!("app")
+        Value::Null,
+        "no account until a sign-in founds one"
     );
 
     let challenge = challenge_for_app(&endpoint, &path, "ruth").await;
@@ -3022,7 +3024,7 @@ async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() 
     );
     assert_eq!(
         serde_json::from_slice::<Value>(&linked.body).unwrap()["account"],
-        first["account"]
+        json!(key.account(app_id).0.to_string())
     );
     endpoint.shutdown().await.unwrap();
     backend.shutdown().await.unwrap();
