@@ -173,7 +173,7 @@ pub(crate) enum HostJob {
             WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
     },
     /// With no stage stored, store this one: the one the app's backend
-    /// configured, before the runtime opens and would decide one.
+    /// configured, before the runtime opens.
     ConfigureClassicalKeys(
         crate::portable::device_account_keys::ClassicalKeys,
         WriteReply<Option<crate::portable::device_account_keys::ClassicalKeys>>,

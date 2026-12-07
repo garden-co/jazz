@@ -1019,6 +1019,24 @@ fn register_external_login<C: SqlConnection + Send>(host: &dyn CoreHost<C>) {
     .unwrap();
 }
 
+/// Forget the stored stage, as a store from before this build has none.
+fn clear_stage<C: SqlConnection + Send>(host: &dyn CoreHost<C>) {
+    block_on(
+        host.store()
+            .unwrap()
+            .host_write("test_clear_stage", async |conn| {
+                conn.execute(
+                    "DELETE FROM _jazz_host_device_account_settings WHERE name = 'classical-keys'",
+                    [],
+                )
+                .await
+                .map_err(accounts::storage_error)?;
+                Ok(())
+            }),
+    )
+    .unwrap();
+}
+
 /// Store `stage` in `host`'s store as a backend's setting is stored.
 fn set_stage<C: SqlConnection + Send>(
     host: &dyn CoreHost<C>,
@@ -1048,42 +1066,47 @@ fn reopen<C: SqlConnection + Send, H: CoreHost<C>>(host: &mut Host<C, H>, app: &
     host.core = Some(core);
 }
 
-/// A new app's core stores `refuse` when it first opens, and keeps it: a
-/// device account founded later, and a restart, change nothing.
+/// A new app's core stores no stage when it opens: its first device-account
+/// founding stores [`NEW_APP_STAGE`](super::device_account_keys::NEW_APP_STAGE),
+/// in the founding's transaction, and it stays across a restart and later
+/// foundings.
 ///
 /// ```text
-/// first deploy, registry empty ──► stored "refuse"
-/// device account founded, core reopened ──► still "refuse"
+/// first deploy, registry empty ──► no stage stored (reads "accept")
+/// first device account founded  ──► NEW_APP_STAGE stored
+/// second founded, core reopened ──► still NEW_APP_STAGE
 /// ```
 #[test]
-fn a_new_apps_core_stores_refuse_and_keeps_it() {
-    use super::device_account_keys::ClassicalKeys;
+fn a_new_apps_first_device_founding_decides_its_stage() {
+    use super::device_account_keys::NEW_APP_STAGE;
     fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
         let mut host = Host::new(backing);
         let app = plain();
-        assert_eq!(stored_stage(&host.host), None, "{name}");
         host.deploy(&app.deployment_body(false)).unwrap();
         assert_eq!(
             stored_stage(&host.host),
-            Some(ClassicalKeys::Refuse),
-            "{name}"
+            None,
+            "{name}: open decides nothing"
         );
-
-        found_device_account(&host.host, 1);
-        reopen(&mut host, &app);
+        register_external_login(&host.host);
         assert_eq!(
             stored_stage(&host.host),
-            Some(ClassicalKeys::Refuse),
-            "{name}"
+            None,
+            "{name}: an external login neither"
         );
+        found_device_account(&host.host, 1);
+        assert_eq!(stored_stage(&host.host), Some(NEW_APP_STAGE), "{name}");
+        found_device_account(&host.host, 3);
+        reopen(&mut host, &app);
+        assert_eq!(stored_stage(&host.host), Some(NEW_APP_STAGE), "{name}");
     }
     check("native file", FileHost::new());
     check("durable object emulation", ObjectHost::new());
 }
 
-/// A core that first opens on a registry already holding a device account
-/// (an existing app) stores `accept`, refusing no one it admitted before.
-/// An external login alone doesn't make the app an existing one.
+/// A core that opens on a registry already holding a device account (an
+/// existing app, upgraded) stores `accept`, refusing no one it admitted
+/// before. An external login alone doesn't make the app an existing one.
 #[test]
 fn an_existing_apps_core_stores_accept() {
     use super::device_account_keys::ClassicalKeys;
@@ -1091,58 +1114,122 @@ fn an_existing_apps_core_stores_accept() {
         let mut host = Host::new(backing);
         register_external_login(&host.host);
         if device {
+            // Founded before this build: the registry holds a device account
+            // and no stage.
             found_device_account(&host.host, 2);
+            clear_stage(&host.host);
         }
         host.deploy(&plain().deployment_body(false)).unwrap();
-        let expected = if device {
-            ClassicalKeys::Accept
-        } else {
-            ClassicalKeys::Refuse
-        };
-        assert_eq!(stored_stage(&host.host), Some(expected), "{name}");
+        let expected = device.then_some(ClassicalKeys::Accept);
+        assert_eq!(stored_stage(&host.host), expected, "{name}");
     }
     check("native file", FileHost::new(), true);
     check("durable object emulation", ObjectHost::new(), true);
     check("native file, external login only", FileHost::new(), false);
 }
 
-/// A stage the backend set before the core first opened is kept, even a
-/// laxer one; one it sets later replaces the decided one as any setting
-/// does (lowering it only when it says so).
+/// A backend's setting stored before the first founding wins, even a laxer
+/// one: the founding stores nothing over it. Once the founding has stored
+/// the new app's stage, a backend's setting only raises it, and lowers it
+/// only when it says so (`allowLowering`).
 #[test]
-fn a_backend_setting_wins_over_the_decision() {
-    use super::device_account_keys::ClassicalKeys;
+fn a_backend_setting_before_the_first_founding_wins() {
+    use super::device_account_keys::{ClassicalKeys, NEW_APP_STAGE};
     fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, new: fn() -> H) {
         let app = plain();
+        // Opened first without the option, then a backend sets "accept":
+        // a preview or CLI deploy opening the core locks nothing in.
         let mut host = Host::new(new());
-        set_stage(&host.host, ClassicalKeys::Accept, false);
         host.deploy(&app.deployment_body(false)).unwrap();
-        assert_eq!(
-            stored_stage(&host.host),
-            Some(ClassicalKeys::Accept),
-            "{name}"
-        );
+        set_stage(&host.host, ClassicalKeys::Accept, false);
+        found_device_account(&host.host, 4);
         reopen(&mut host, &app);
         assert_eq!(
             stored_stage(&host.host),
             Some(ClassicalKeys::Accept),
-            "{name}"
+            "{name}: set before the founding"
         );
 
+        // The founding first: a laxer setting doesn't lower it; an explicit
+        // one does.
         let mut host = Host::new(new());
         host.deploy(&app.deployment_body(false)).unwrap();
+        found_device_account(&host.host, 5);
+        set_stage(&host.host, ClassicalKeys::Accept, false);
         assert_eq!(
             stored_stage(&host.host),
-            Some(ClassicalKeys::Refuse),
-            "{name}"
+            Some(NEW_APP_STAGE.max(ClassicalKeys::Accept)),
+            "{name}: a laxer setting after the founding"
         );
         set_stage(&host.host, ClassicalKeys::UnpublishedOnly, true);
         reopen(&mut host, &app);
         assert_eq!(
             stored_stage(&host.host),
             Some(ClassicalKeys::UnpublishedOnly),
-            "{name}"
+            "{name}: lowered on purpose"
         );
+    }
+    check("native file", FileHost::new);
+    check("durable object emulation", ObjectHost::new);
+}
+
+/// Two first foundings in one transaction (as two would run one after the
+/// other on the store's one writer) store the stage once and both succeed;
+/// a backend's setting and a founding in either order leave the stage the
+/// first of them stored (the setting only raising a founding's).
+#[test]
+fn first_foundings_and_a_backend_setting_store_one_stage() {
+    use super::device_account_keys::{ClassicalKeys, NEW_APP_STAGE};
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, new: fn() -> H) {
+        let app = plain();
+        let mut host = Host::new(new());
+        host.deploy(&app.deployment_body(false)).unwrap();
+        block_on(
+            host.host
+                .store()
+                .unwrap()
+                .host_write("test_two_foundings", async |conn| {
+                    accounts::create_tables(conn).await?;
+                    for subject in [6u8, 7] {
+                        accounts::execute(
+                            conn,
+                            &jazz::account_registry::AccountCommand::FoundDeviceAccount {
+                                principal: Principal {
+                                    issuer: jazz::identity::DEVICE_ACCOUNT_ISSUER.into(),
+                                    subject: uuid::Uuid::from_bytes([subject; 16]).to_string(),
+                                },
+                                app: *accounts::device_account_founding_app(APP_NAME).uuid(),
+                            },
+                        )
+                        .await
+                        .map_err(accounts::storage_error)?;
+                    }
+                    Ok(())
+                }),
+        )
+        .unwrap();
+        assert_eq!(stored_stage(&host.host), Some(NEW_APP_STAGE), "{name}");
+
+        for (first_set, stage) in [
+            (true, ClassicalKeys::UnpublishedOnly),
+            (false, ClassicalKeys::UnpublishedOnly),
+        ] {
+            let mut host = Host::new(new());
+            host.deploy(&app.deployment_body(false)).unwrap();
+            if first_set {
+                set_stage(&host.host, stage, false);
+                found_device_account(&host.host, 8);
+                assert_eq!(stored_stage(&host.host), Some(stage), "{name}: set first");
+            } else {
+                found_device_account(&host.host, 8);
+                set_stage(&host.host, stage, false);
+                assert_eq!(
+                    stored_stage(&host.host),
+                    Some(NEW_APP_STAGE.max(stage)),
+                    "{name}: founded first"
+                );
+            }
+        }
     }
     check("native file", FileHost::new);
     check("durable object emulation", ObjectHost::new);

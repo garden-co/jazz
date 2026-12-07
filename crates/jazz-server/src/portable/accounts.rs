@@ -416,7 +416,15 @@ impl<C: SqlConnection> AccountState for Sql<'_, C> {
         }
         .await
         .map(|_| ())
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        // A device-account founding decides a new app's stage, in this same
+        // transaction (a no-op once one is stored).
+        if principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+            super::device_account_keys::store_new_app_stage(self.0)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     async fn put_link(&mut self, nonce: Uuid, link: &LinkIntent) -> Result<(), RegistryError> {
