@@ -16263,10 +16263,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if write_only.contains(&(table.clone(), row, key.clone())) {
                         continue;
                     }
+                    // A row the replica asked for whole (`ResendWhole`) is
+                    // judged as the session reads it: a base row one of its
+                    // branch views shows it, unmasked, ships rather than
+                    // being evicted as a direct read of its own key would
+                    // be (SPEC 11: read policy over the effective view).
+                    let asked = asked_whole.contains(&(table.clone(), row, key.clone()));
                     let hidden = match inner.current_image(&table, row, &key).await? {
                         Some(image)
                             if through_head.contains(&(table.clone(), row, key.clone()))
-                                || readable(inner, &policies, &table, row, &key, policy).await? =>
+                                || readable(inner, &policies, &table, row, &key, policy).await?
+                                || (asked
+                                    && inner
+                                        .seen_through_view(
+                                            (&table, row, &key),
+                                            &inner.session_view_bases(index),
+                                        )
+                                        .await?) =>
                         {
                             unreadable.remove(&(table.clone(), row, key.clone()));
                             images.push(image);
