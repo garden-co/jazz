@@ -19172,6 +19172,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.forget_decisions();
                 inner.start_decision_log();
                 inner.deciding.set(!relay);
+                inner.serializable_unit.set(serializable);
                 let applied = (async {
                     inner.note_inherited_merge_bases(&prepared).await?;
                     inner
@@ -19204,6 +19205,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.inherited_merge_bases.take();
                 inner.forget_decisions();
                 inner.deciding.set(false);
+                inner.serializable_unit.set(false);
                 // Rows a text merge changed are not as their writer sent them
                 // (an unmerged text write notes no value as sent).
                 merged = inner
