@@ -180,6 +180,33 @@ public struct KeyDeliveryResult: Decodable, Sendable {
     }
 }
 
+/// How saving merged values of encrypted text columns is going on a device
+/// (`Encryption.mergeResolutionMetrics()`). Every device that reads an
+/// encrypted text cell edited on two devices at once computes the merge; one
+/// device that may update the row saves it.
+public struct MergeResolutionMetrics: Decodable, Sendable, Equatable {
+    /// Merges this device computed that no device has saved yet, as far as it knows.
+    public let unresolved: UInt64
+    /// How long ago this device first saw the oldest of them, in
+    /// milliseconds; `nil` when there is none.
+    public let oldestUnresolvedMs: UInt64?
+    /// Merged values this device sent whose outcome it doesn't know yet.
+    public let inFlight: UInt64
+    /// Merges of this device's own edits that it saved right after writing.
+    public let resolvedByWriter: UInt64
+    /// Merges this device saved because it wrote the row again.
+    public let resolvedByWrite: UInt64
+    /// Merges this device saved for another device, after a live query had
+    /// them unsaved for a while.
+    public let resolvedByFallback: UInt64
+    /// Merges another device saved first, which this device took instead.
+    public let adopted: UInt64
+    /// Merges retried after the server found their inputs stale.
+    public let retried: UInt64
+    /// Merges the server refused for another reason; not tried again.
+    public let refused: UInt64
+}
+
 /// The app's end-to-end encryption: this device's account, its other devices,
 /// its recovery and its keys. Every call refuses for an app that declares
 /// none (`JazzError.refused`, code `not-declared`).
@@ -233,9 +260,16 @@ public struct Encryption: Sendable {
     }
 
     /// The reports waiting (`type`: `unreadable`, `missing-key`, `challenged`,
-    /// `ready-failed`, ...).
+    /// `ready-failed`, `merge-fallback`, `merge-mismatch`,
+    /// `merge-resolution-refused`, ...).
     public func reports() async throws -> [JSONValue] {
         try await call("reports", as: [JSONValue].self)
+    }
+
+    /// How saving merged values of encrypted text columns is going on this
+    /// device since it opened. Memory only: it never waits for the runtime.
+    public func mergeResolutionMetrics() async throws -> MergeResolutionMetrics {
+        try await call("mergeResolutionMetrics", as: MergeResolutionMetrics.self)
     }
 
     /// This installation's device ID.
