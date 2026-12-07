@@ -3029,6 +3029,111 @@ async fn a_composite_key_publishes_and_proves_the_device_account_under_refuse() 
     server.shutdown().await;
 }
 
+/// A composite link proof counts only with the key its account published:
+/// an account that published another composite key (its own Ed25519 half,
+/// another ML-DSA-65 half) can't link with a proof by its derived key (401),
+/// one by the key it published links, and a core that can't answer the
+/// lookup is an outage (503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_composite_link_proof_needs_the_key_its_account_published() {
+    use jazz_app_support::jazz::tools::identity::{
+        sign_device_account_challenge_composite, sign_device_account_key_publish,
+        sign_device_account_key_publish_with_ml_dsa_seed,
+    };
+    let app_id = AppId::random();
+    let server = JazzServer::builder()
+        .with_app_id(app_id)
+        .start()
+        .await
+        .expect("start a Jazz server");
+    let backend = Jazz::open(
+        AppFiles::new(bindings::APP, Some(PERMISSIONS.as_bytes().to_vec())),
+        Config::new(app_id)
+            .server(server.base_url())
+            .backend(Backend::new(
+                server.backend_secret(),
+                server.admin_secret(),
+                "todo-service",
+            )),
+    )
+    .await
+    .expect("open the app's backend");
+    let endpoint = Endpoint::new(&backend, authenticate).unwrap();
+    let path = |route: &str| format!("/jazz/apps/{app_id}/{route}");
+    let publish = async |body: Vec<u8>| {
+        let mut request = Request::new("POST", path("accounts/device-account-key"));
+        request.body = body;
+        endpoint.handle(request).await.status
+    };
+    let link = async |user: &str, proof: String, challenge: String| {
+        let mut request = Request::new("POST", path("accounts/backend-link"))
+            .header("authorization", format!("Bearer token-{user}"));
+        request.body =
+            serde_json::to_vec(&json!({ "challenge": challenge, "proof": proof })).unwrap();
+        endpoint.handle(request).await
+    };
+
+    let alice = seed_of(&DeviceKey::generate().unwrap());
+    let other = sign_device_account_key_publish_with_ml_dsa_seed(
+        &alice,
+        &[2; 32],
+        &app_id.to_string(),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(publish(serde_json::to_vec(&other).unwrap()).await, 200);
+    let challenge = challenge_for_app(&endpoint, &path, "ruth").await;
+    let refused = link(
+        "ruth",
+        sign_device_account_challenge_composite(&alice, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        401,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
+
+    let bob = seed_of(&DeviceKey::generate().unwrap());
+    let own = sign_device_account_key_publish(&bob, &app_id.to_string(), now()).unwrap();
+    assert_eq!(publish(serde_json::to_vec(&own).unwrap()).await, 200);
+    let challenge = challenge_for_app(&endpoint, &path, "sam").await;
+    let linked = link(
+        "sam",
+        sign_device_account_challenge_composite(&bob, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        linked.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&linked.body)
+    );
+
+    // A core that can't answer the key lookup is an outage (503), never a
+    // bad proof (401).
+    let carol = seed_of(&DeviceKey::generate().unwrap());
+    let challenge = challenge_for_app(&endpoint, &path, "tess").await;
+    server.shutdown().await;
+    let unavailable = link(
+        "tess",
+        sign_device_account_challenge_composite(&carol, &challenge).unwrap(),
+        challenge,
+    )
+    .await;
+    assert_eq!(
+        unavailable.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&unavailable.body)
+    );
+    endpoint.shutdown().await.ok();
+    backend.shutdown().await.ok();
+}
+
 /// A link challenge the endpoint issues for `user`.
 async fn challenge_for_app(
     endpoint: &Endpoint,

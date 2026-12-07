@@ -55,7 +55,9 @@ describe("React Native post-quantum sign-in", () => {
   it("publishes the device account's key before it signs in, then signs in with the composite token natively", async () => {
     const native = nativeRelay();
     mocks.install.mockReturnValue(native);
-    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response("{}"));
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) =>
+      Response.json({ account: "d31c2893-e3f2-5285-9034-66bb6757657c", published: true }),
+    );
     vi.stubGlobal("fetch", fetch);
     const manager = await createAccountManager(config, { publishesKeys: true });
     const token = await accountToken(manager.createLocalFirst(), registry);

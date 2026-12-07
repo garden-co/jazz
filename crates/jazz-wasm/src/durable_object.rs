@@ -1734,6 +1734,32 @@ mod core_host {
             let guest = (admission.credential == WebSocketCredential::Session)
                 .then_some(admission.identity);
             if let Some(revocation) = &revocation {
+                // A backend can state a device account's session, but not
+                // what proved it on a socket: the stage takes it as Ed25519.
+                if revocation.principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+                    match self.stated_stage_admits(&revocation.principal) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return refused(error_frame(
+                                &jazz_server::portable::admission::CoreSecretRefusal::from(
+                                    jazz_server::portable::guest::GuestRefusal::PostQuantumRequired,
+                                )
+                                .into_wire(),
+                                client_features,
+                            ));
+                        }
+                        Err(error) => {
+                            return refused(error_frame(
+                                &jazz::wire::WireError::new(
+                                    jazz::wire::WireErrorCode::NotReady,
+                                    jazz::wire::WireRetry::Later,
+                                    error,
+                                ),
+                                client_features,
+                            ));
+                        }
+                    }
+                }
                 match self.revocation_mark(&revocation.principal) {
                     Ok(mark) if accounts::session_revoked(mark, revocation.authenticated_at_ms) => {
                         return refused(error_frame(&revoked(), client_features));
@@ -2814,6 +2840,21 @@ mod core_host {
         }
 
         /// The revocation mark of `principal`'s sessions, if any.
+        /// Whether the stage admits a backend-stated device-account session
+        /// (as an Ed25519 proof).
+        fn stated_stage_admits(
+            &mut self,
+            principal: &jazz::account_registry::Principal,
+        ) -> Result<bool, String> {
+            let storage = self.registry()?;
+            jazz::db::block_on(jazz_server::portable::device_account_keys::stage_admits(
+                &storage,
+                principal,
+                jazz::tools::identity::SignInMechanism::Ed25519,
+            ))
+            .map_err(|error| error.to_string())
+        }
+
         fn revocation_mark(
             &mut self,
             principal: &jazz::account_registry::Principal,
