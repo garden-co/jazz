@@ -53,6 +53,14 @@ raises the stored value (`accept` < `unpublished-only` < `refuse`, a value it do
 strictest) in one conditional write, and answers the value in force; `createJazz` sends the option
 that way at start, and `jazz.deviceAccounts.setClassicalKeys()` sends `allowLowering`.
 
+A published key can't be changed or removed. So whoever holds an account's Ed25519 key can publish
+their own post-quantum key for it while the account has none, and can found an identity Jazz has
+never seen under any setting. That is an accepted risk: no practical attack on Ed25519 is known
+today. If that changes, an admin route could delete a published key. Under `"refuse"`, recovery
+would need a replace instead, because a first publish of an existing account is refused there.
+Either would also have to clear `createJazz`'s cache of published keys and the clients' published
+marks.
+
 ## Linking a signed-in user
 
 The provider keeps its normal user ID. It does not rewrite it, accept a Jazz-specific signup proof, or mint custom linking claims.
