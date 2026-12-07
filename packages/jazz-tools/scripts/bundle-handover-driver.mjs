@@ -11,9 +11,9 @@
 // sandbox test to pass with it.
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DRIVER_SANDBOX_SDK_VERSION = "3.9.1";
@@ -21,6 +21,33 @@ export const DRIVER_SANDBOX_SDK_VERSION = "3.9.1";
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const entry = resolve(packageRoot, "src/backend/vercel-handover-driver-main.ts");
 const outFile = resolve(packageRoot, "dist/backend/vercel-handover-driver-bundle.js");
+
+/**
+ * Each npm package among the bundle's inputs, once, with its LICENSE and
+ * NOTICE files (or the licence its package.json names, when it ships no
+ * file); throws for a package with neither.
+ */
+async function bundledLicenses(inputs) {
+  const packages = new Map();
+  for (const input of inputs) {
+    const match = /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(input);
+    if (match) packages.set(match[1], undefined);
+  }
+  const sections = [];
+  for (const dir of [...packages.keys()].sort()) {
+    const absolute = resolve(packageRoot, dir);
+    const pkg = JSON.parse(await readFile(join(absolute, "package.json"), "utf8"));
+    const files = (await readdir(absolute)).filter((f) => /^(licen[cs]e|notice)/i.test(f)).sort();
+    const texts = await Promise.all(files.map((f) => readFile(join(absolute, f), "utf8")));
+    if (texts.length === 0 && !pkg.license) {
+      throw new Error(`${pkg.name}, bundled into the handover driver, names no licence`);
+    }
+    sections.push(
+      `${pkg.name}@${pkg.version} (${pkg.license ?? "see below"})\n\n${texts.join("\n\n") || `Licensed under ${pkg.license}.`}`,
+    );
+  }
+  return sections.join("\n\n---\n\n");
+}
 
 /** The bundled driver: its source, and the file name it goes by in a Sandbox. */
 export async function bundleHandoverDriver() {
@@ -58,6 +85,7 @@ main(process.argv.slice(2)).then(
     keepNames: true,
     write: false,
     legalComments: "none",
+    metafile: true,
     define: { JAZZ_DRIVER_SDK_VERSION: JSON.stringify(version) },
     logLevel: "silent",
   });
@@ -66,7 +94,11 @@ main(process.argv.slice(2)).then(
       `bundling the handover driver warned: ${result.warnings.map((w) => w.text).join("; ")}`,
     );
   }
-  const source = result.outputFiles[0].text;
+  // The licences of every package the bundle includes, appended to it:
+  // they ship with jazz-tools, inside this script (Apache-2.0 and MIT both
+  // ask for their text to go along).
+  const notices = await bundledLicenses(Object.keys(result.metafile.inputs));
+  const source = `${result.outputFiles[0].text}\n/*! Bundled third-party code and its licences:\n\n${notices.replaceAll("*/", "* /")}\n*/\n`;
   const id = `driver-${createHash("sha256").update(source).digest("hex").slice(0, 16)}.js`;
   return { source, id, sdkVersion: version };
 }

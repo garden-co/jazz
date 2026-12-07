@@ -18,8 +18,8 @@ import * as path from "node:path";
 import { Drive, Sandbox } from "@vercel/sandbox";
 import {
   DRIVER_FORMAT,
-  freshestToken,
-  parseDriverToken,
+  claimSession,
+  readDriverTokens,
   runDriver,
   type DriverConfig,
   type DriverState,
@@ -68,25 +68,27 @@ const isNotFound = (error: unknown) =>
 type SdkSandbox = Awaited<ReturnType<typeof Sandbox.get>>;
 
 /** Credentials for one API call: the freshest token with time left. */
-type Creds = () => { token: string; teamId?: string; projectId?: string };
+export type Creds = () => { token: string; teamId?: string; projectId?: string };
 
 /**
  * A Sandbox reached through the API with the freshest token: its handle is
  * fetched again whenever a fresher token came, so a handover outlives any
  * one token.
  */
-async function apiSandbox(
+export async function apiSandbox(
   creds: Creds,
   name: string,
   first?: SdkSandbox,
+  /** @internal `Sandbox.get`, for tests. */
+  get: (params: Parameters<typeof Sandbox.get>[0]) => Promise<SdkSandbox> = (params) =>
+    Sandbox.get(params),
 ): Promise<HandoverSandbox> {
   let tokenOf = creds().token;
-  let handle =
-    first ?? (await timed(`get ${name}`, Sandbox.get({ name, resume: false, ...creds() })));
+  let handle = first ?? (await timed(`get ${name}`, get({ name, resume: false, ...creds() })));
   const fresh = async () => {
     const c = creds();
     if (c.token !== tokenOf) {
-      handle = await timed(`get ${name}`, Sandbox.get({ name, resume: false, ...c }));
+      handle = await timed(`get ${name}`, get({ name, resume: false, ...c }));
       tokenOf = c.token;
     }
     return handle;
@@ -253,32 +255,7 @@ export async function main(argv: string[]): Promise<number> {
       `${new Date().toISOString()} jazz handover-driver core ${config.base} (${config.sourceName}): ${line}`,
     );
 
-  const token = (): DriverToken | undefined => {
-    const now = Date.now();
-    const tokens: DriverToken[] = [];
-    let names: string[] = [];
-    try {
-      names = fs.readdirSync(tokensDir).filter((n) => n.endsWith(".json"));
-    } catch {
-      return undefined;
-    }
-    for (const name of names) {
-      const file = path.join(tokensDir, name);
-      const parsed = (() => {
-        try {
-          return parseDriverToken(fs.readFileSync(file, "utf8"));
-        } catch {
-          return undefined;
-        }
-      })();
-      if (!parsed || parsed.expiresAt <= now) {
-        fs.rmSync(file, { force: true });
-        continue;
-      }
-      tokens.push(parsed);
-    }
-    return freshestToken(tokens, now);
-  };
+  const token = (): DriverToken | undefined => readDriverTokens(tokensDir, Date.now());
   const creds: Creds = () => {
     const t = token();
     if (!t) throw new Error("no Vercel API token is left (only backend requests bring one)");
@@ -387,26 +364,7 @@ export async function main(argv: string[]): Promise<number> {
       fs.renameSync(temp, stateFile);
     },
     token,
-    claim: () => {
-      for (;;) {
-        try {
-          const stat = fs.lstatSync(claimPath);
-          // A directory is only ever this driver's (one per session, by its
-          // lock); a file is an earlier version's function's claim.
-          return stat.isDirectory() ? "ours" : "held";
-        } catch (error) {
-          if ((error as { code?: string }).code !== "ENOENT") throw error;
-        }
-        try {
-          fs.mkdirSync(claimPath);
-          // Not empty, so `find -delete` of an earlier version can't remove it either.
-          fs.writeFileSync(path.join(claimPath, "driver"), `${process.pid}\n`);
-          return "ours";
-        } catch (error) {
-          if ((error as { code?: string }).code !== "EEXIST") throw error;
-        }
-      }
-    },
+    claim: () => claimSession(claimPath, process.pid),
     live,
     handOver: async (params) =>
       handOver({

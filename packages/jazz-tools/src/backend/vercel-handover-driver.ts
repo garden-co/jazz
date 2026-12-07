@@ -65,6 +65,8 @@
 // The driver keeps both Sandboxes' sessions alive while an attempt runs
 // (`handOver` extends them), and the source's while it settles.
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
   FENCE_STALE_MS,
   HandoverAborted,
@@ -390,6 +392,16 @@ export async function runDriver(d: DriverDeps): Promise<DriverState> {
         continue;
       }
       if (d.claim() === "held") {
+        // The earlier version's handover may have committed meanwhile:
+        // then there is nothing left to hand over from here.
+        const live = await d.live().catch(() => undefined);
+        if (live !== undefined && live !== config.sourceName) {
+          enter(
+            "not-live",
+            `the base names ${live} as live, not this Sandbox: nothing to hand over`,
+          );
+          return state;
+        }
         if (state.phase !== "waiting-claim") {
           enter(
             "waiting-claim",
@@ -408,6 +420,17 @@ export async function runDriver(d: DriverDeps): Promise<DriverState> {
           );
         }
         await d.sleep(WAIT_POLL_MS);
+        continue;
+      }
+      // A fence no attempt of this driver holds any more (an abort whose
+      // cleanup failed, or a restart from `aborted` or `backoff`): settled
+      // before anything else, so no attempt copies from a fenced source.
+      if (await d.fenced()) {
+        const outcome = await settle(
+          "a handover fence is on the source's Drive though no attempt holds it; settling it by the base's tags once it is stale",
+        );
+        if (outcome === "moved")
+          return await retired("the commit had landed: the source is marked moved");
         continue;
       }
       let live: string;
@@ -526,6 +549,61 @@ export function freshestToken(tokens: DriverToken[], now: number): DriverToken |
     if (!best || token.expiresAt > best.expiresAt) best = token;
   }
   return best;
+}
+
+/**
+ * The freshest token the triggers dropped in `dir` that hasn't expired at
+ * `now`; expired and unreadable drops are removed.
+ */
+export function readDriverTokens(dir: string, now: number): DriverToken | undefined {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return undefined;
+  }
+  const tokens: DriverToken[] = [];
+  for (const name of names) {
+    const file = path.join(dir, name);
+    let parsed: DriverToken | undefined;
+    try {
+      parsed = parseDriverToken(fs.readFileSync(file, "utf8"));
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || parsed.expiresAt <= now) {
+      fs.rmSync(file, { force: true });
+      continue;
+    }
+    tokens.push(parsed);
+  }
+  return freshestToken(tokens, now);
+}
+
+/**
+ * Takes (or keeps) the session's handover claim at `claimPath`, as a
+ * directory holding `driver` (the driver's pid): `ours`. An earlier
+ * version's function claims the same path as a file: `held`, and never
+ * taken over (see the top of this file).
+ */
+export function claimSession(claimPath: string, pid: number): "ours" | "held" {
+  for (;;) {
+    try {
+      // A directory is only ever this driver's (one per session, by its
+      // lock); a file is an earlier version's function's claim.
+      return fs.lstatSync(claimPath).isDirectory() ? "ours" : "held";
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    try {
+      fs.mkdirSync(claimPath);
+      // Not empty, so `find -delete` of an earlier version can't remove it either.
+      fs.writeFileSync(path.join(claimPath, "driver"), `${pid}\n`);
+      return "ours";
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") throw error;
+    }
+  }
 }
 
 const shellQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;

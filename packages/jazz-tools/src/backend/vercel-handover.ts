@@ -461,6 +461,12 @@ export async function handOver(params: HandoverParams): Promise<string> {
   const statusFile = `/tmp/jazz-handover-${attempt}.json`;
   const finalizeFile = `/tmp/jazz-handover-${attempt}.finalize`;
   let successor: HandoverSandbox | undefined;
+  /**
+   * Whether this attempt began provisioning its successor (its Drive, then
+   * its Sandbox): an abort then removes whatever of it exists by name, even
+   * a Sandbox whose create call failed or timed out and landed anyway.
+   */
+  let provisioning = false;
   let fencedAt: number | undefined;
   let originalTrust: Buffer | null = null;
   /** The forwarding core's install during the copy (see `copying`). */
@@ -550,11 +556,24 @@ export async function handOver(params: HandoverParams): Promise<string> {
         }
       }
     }
-    if (successor) {
-      await successor.stop().catch(() => {});
-      await successor
-        .delete?.()
-        .catch((error) => problems.push(`deleting ${successorName}: ${describeError(error)}`));
+    if (provisioning) {
+      // Never live (the base names another Sandbox, or this commit never
+      // landed): it holds nothing anyone uses.
+      const created =
+        successor ??
+        (await sdk.Sandbox.get({ name: successorName, resume: false, ...creds }).catch(
+          (error: unknown) => {
+            if ((error as { response?: { status?: unknown } })?.response?.status !== 404)
+              problems.push(`looking up ${successorName}: ${describeError(error)}`);
+            return undefined;
+          },
+        ));
+      if (created) {
+        await created.stop().catch(() => {});
+        await created
+          .delete?.()
+          .catch((error) => problems.push(`deleting ${successorName}: ${describeError(error)}`));
+      }
       await deleteDrive(successorDrive).catch((error) =>
         problems.push(`deleting Drive ${successorDrive}: ${describeError(error)}`),
       );
@@ -619,6 +638,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
       return await abort("too little time is left before the handover's deadline to start it");
     }
     if (blocked()) return await abort(blocked()!);
+    provisioning = true;
     await sdk.Drive.getOrCreate({
       name: successorDrive,
       region: params.region,
