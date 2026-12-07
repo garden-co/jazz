@@ -669,10 +669,8 @@ test("the nightly gate-on Clippy covers the lint and e2ee-text-merge gate featur
   assert.deepEqual(run.slice(0, 4), ["cargo", "clippy", "--workspace", "--all-targets"]);
   assert.deepEqual(run.slice(-3), ["--", "-D", "warnings"]);
   const features = new Set(run[run.indexOf("--features") + 1].split(","));
-  const gate = Object.values(ciPartitions)
-    .flat()
-    .find(({ label }) => label === "encrypted text merges with the e2ee-text-merge gate");
-  const gateFeatures = gate.args[gate.args.indexOf("--features") + 1].split(",");
-  for (const feature of [...RUST_CI_FEATURES.split(","), ...gateFeatures])
+  // The gate-on command it once mirrored is gone with the gate (its
+  // features are no-ops); the job goes in the PR stacked on the removal.
+  for (const feature of RUST_CI_FEATURES.split(","))
     assert.ok(features.has(feature), `nightly gate-on Clippy omits ${feature}`);
 });
