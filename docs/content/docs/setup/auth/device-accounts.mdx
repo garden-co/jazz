@@ -234,7 +234,7 @@ export const jazz = createJazz({
   client of that account is refused until it updates. Accounts that haven't published yet publish on
   their next sign-in from an updated client.
 - **`"refuse"`**: no Ed25519-only sign-in at all, nor a first publish attested by Ed25519. A brand-new
-  device account still works (its first publish founds it). **An existing account that never
+  device account still works: it publishes its key, then its first sign-in creates the account. **An existing account that never
   published can no longer sign in, from any client**: nothing left proves the key is theirs. Its user
   either starts a new device account, or, if they had signed up, signs in with your auth and gets
   their data through the account their sign-in is linked to.

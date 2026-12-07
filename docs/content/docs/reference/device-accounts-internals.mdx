@@ -34,12 +34,15 @@ subject and founder account are unchanged.
 Before it signs in, an updated client posts the composite public key to
 `<basePath>/apps/<app>/accounts/device-account-key`, signed by the composite key over the identity's
 subject, the app ID and the time (context `jazz-local-first-publish-v1`). The backend forwards it to
-the core, which checks both halves and that the Ed25519 half derives the subject, founds the
-identity's account if it has none, and stores the first key per identity and mechanism: the same key
-again succeeds, another key is refused (409). A backend or core from before published keys answers
+the core, which checks both halves and that the Ed25519 half derives the subject, and stores the first
+key per identity and mechanism: the same key again succeeds, another key is refused (409). A publish
+never founds an account: the client's sign-in does, in its own namespace, so the answer's `account`
+is `null` until then. Under `"refuse"`, a first key for an identity the core already knows is refused
+(426); a brand-new identity's key is stored and its composite sign-in founds the account. A backend or core from before published keys answers
 404 and the client stays on Ed25519.
 
-A 200 counts only with the backend's answer (`{"account", "published": true}`); the client then keeps
+A 200 counts only with the backend's answer (`{"account", "published": true}`, `account` possibly
+`null`); the client then keeps
 a mark, per server registry URL, audience and subject, and signs in with the composite key. A
 restore (`restoreDeviceAccount`) publishes before its founding lookup, so the lookup's proof is
 composite. A composite sign-in or lookup the server refuses as invalid drops the subject's marks and
