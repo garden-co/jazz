@@ -97,7 +97,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // Boxed: a read's future stays small, and a table without encrypted
         // text columns pays nothing.
         let merges = if self.reads_sealed_text(prepared) {
-            Box::pin(self.merge_cells(prepared, rows, read.view.as_ref(), !read.local_only)).await?
+            Box::pin(self.merge_cells(
+                prepared,
+                rows,
+                read.view.as_ref(),
+                read.cut.as_ref(),
+                !read.local_only,
+            ))
+            .await?
         } else {
             Default::default()
         };

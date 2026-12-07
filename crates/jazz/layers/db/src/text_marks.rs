@@ -310,6 +310,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<(), Error> {
+        debug_assert!(
+            !self.serializable_unit.get(),
+            "a serializable write reached the text-merge decision (INV-TX-20)"
+        );
         let cell = (
             table.stored.clone(),
             row,
@@ -422,6 +426,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if !decided.sealed {
                 continue;
             }
+            debug_assert!(
+                !self.serializable_unit.get(),
+                "a serializable unit recorded a mark (INV-TX-20)"
+            );
             self.insert_mark((&stored, row, &key, &column), &decided, &chain, retention)
                 .await?;
         }
