@@ -31,4 +31,4 @@ export {
   verifyCompositeChallenge,
   verifyCompositeToken,
 } from "./composite.js";
-export type { LocalFirstKeyPublication, SignCompositeTokenOptions } from "./composite.js";
+export type { DeviceAccountKeyPublication, SignCompositeTokenOptions } from "./composite.js";
