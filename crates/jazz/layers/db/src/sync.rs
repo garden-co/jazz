@@ -16389,14 +16389,46 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Ids the replica holds no version of any more: nobody watches
                 // them.
                 let mut gone = Vec::new();
+                // The session's views over a live base, for rows asked for
+                // whole: built once per tick, and only when one was asked.
+                let live_views: Vec<ViewBase> = if asked_whole.is_empty() {
+                    Vec::new()
+                } else {
+                    inner
+                        .session_view_bases(index)
+                        .into_iter()
+                        .filter(|view| view.cut.is_none())
+                        .collect()
+                };
                 for (table, row, key) in touched {
                     if write_only.contains(&(table.clone(), row, key.clone())) {
                         continue;
                     }
+                    // A row the replica asked for whole (`ResendWhole`) is
+                    // judged as the session reads it: a base row one of its
+                    // live branch views shows it, unmasked, ships rather
+                    // than being evicted as a direct read of its own key
+                    // would be (SPEC 11: read policy over the effective
+                    // view). Only a view over a live base: its result is
+                    // judged on the base's current version, the one that
+                    // ships. A frozen base's result holds the row as of its
+                    // cut, which says nothing of the current version.
+                    let asked = asked_whole.contains(&(table.clone(), row, key.clone()));
                     let hidden = match inner.current_image(&table, row, &key).await? {
                         Some(image)
                             if through_head.contains(&(table.clone(), row, key.clone()))
-                                || readable(inner, &policies, &table, row, &key, policy).await? =>
+                                || readable(inner, &policies, &table, row, &key, policy).await?
+                                || (asked
+                                    && inner
+                                        .seen_through_view((&table, row, &key), &live_views)
+                                        .await?
+                                    // Defensive: the view's own query, run
+                                    // again, shows the row at the version
+                                    // that ships (no test reaches a stale
+                                    // result here).
+                                    && inner
+                                        .live_view_shows((&table, row, &key), image.at, &live_views)
+                                        .await?) =>
                         {
                             unreadable.remove(&(table.clone(), row, key.clone()));
                             images.push(image);

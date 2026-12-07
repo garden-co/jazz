@@ -137,6 +137,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether one of the live `views` (a live base, not waiting for
+    /// chunks) shows `stored`'s row `row` on base key `key` now, at
+    /// `version`: the view's own query, narrowed to the row, run again
+    /// under its reader returns it at that version. What a row asked for
+    /// whole may ship through a view is exactly what the view shows.
+    pub(crate) async fn live_view_shows(
+        &self,
+        (stored, row, key): (&str, RowUuid, &[u8]),
+        version: Pos,
+        views: &[ViewBase],
+    ) -> Result<bool, Error> {
+        for view in views.iter().filter(|view| {
+            view.cut.is_none()
+                && !view.awaiting
+                && view.table == stored
+                && view.base == key
+                && view.head != key
+        }) {
+            let ViewRows::Live(group) = &view.rows else {
+                continue;
+            };
+            let Some(group) = group.upgrade() else {
+                continue;
+            };
+            let (prepared, reader, read) = group.borrow().rerun();
+            if self
+                .run(&prepared.narrowed(&[row]), reader, &read)
+                .await?
+                .iter()
+                .any(|shown| shown.id == row && shown.seq == version)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `extras` with the tx ids of its history versions.
     pub(crate) async fn with_tx_ids(&self, mut extras: MergeExtras) -> Result<MergeExtras, Error> {
         if !extras.history.is_empty() {
