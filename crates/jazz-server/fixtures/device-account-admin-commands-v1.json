@@ -116,6 +116,27 @@
       "status": 422,
       "contentType": "text",
       "body": null
+    },
+    {
+      "name": "a less strict setting keeps the stricter one",
+      "command": "device-account-settings",
+      "request": {
+        "classicalKeys": "accept"
+      },
+      "status": 200,
+      "contentType": "json",
+      "body": "{\"classicalKeys\":\"unpublished-only\"}"
+    },
+    {
+      "name": "lowering it needs allowLowering",
+      "command": "device-account-settings",
+      "request": {
+        "classicalKeys": "accept",
+        "allowLowering": true
+      },
+      "status": 200,
+      "contentType": "json",
+      "body": "{\"classicalKeys\":\"accept\"}"
     }
   ]
 }

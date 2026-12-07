@@ -139,9 +139,10 @@ impl StoredAccountRegistry {
     pub(crate) fn set_classical_keys(
         &mut self,
         stage: crate::portable::device_account_keys::ClassicalKeys,
+        allow_lowering: bool,
     ) -> Result<(), RegistryError> {
         self.storage
-            .request(|reply| HostJob::SetClassicalKeys(stage, reply))
+            .request(|reply| HostJob::SetClassicalKeys(stage, allow_lowering, reply))
             .map_err(unavailable)
     }
 

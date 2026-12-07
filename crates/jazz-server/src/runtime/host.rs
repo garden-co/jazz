@@ -170,10 +170,13 @@ pub(crate) enum HostJob {
     PublishDeviceAccountKey {
         verified: jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
         app: uuid::Uuid,
-        reply: WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
+        reply:
+            WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
     },
+    /// The stage, and whether it may lower the stored one.
     SetClassicalKeys(
         crate::portable::device_account_keys::ClassicalKeys,
+        bool,
         WriteReply<()>,
     ),
 }
@@ -215,10 +218,15 @@ impl HostJob {
                 },
                 reply,
             ),
-            Self::SetClassicalKeys(stage, reply) => state.write(
+            Self::SetClassicalKeys(stage, allow_lowering, reply) => state.write(
                 "jazz_device_account_settings",
                 async |conn| {
-                    crate::portable::device_account_keys::store_classical_keys(conn, stage).await
+                    crate::portable::device_account_keys::store_classical_keys(
+                        conn,
+                        stage,
+                        allow_lowering,
+                    )
+                    .await
                 },
                 reply,
             ),

@@ -100,6 +100,9 @@ and the mechanism's name and version are those of
 `crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json`. No
 settings row means `"accept"`; a value the core does not know makes every
 staged sign-in fail unavailable rather than fall back to a weaker setting.
+A `device-account-settings` write only raises the stored value (`accept` <
+`unpublished-only` < `refuse`, an unknown value counting as strictest), in
+one upsert, unless the request says `allowLowering`.
 
 The deploy catalogue is not a host table. Schemas, lenses and every
 permissions revision are the store's own catalogue tables (`_jazz_schemas`,

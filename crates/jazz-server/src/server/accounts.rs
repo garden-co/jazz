@@ -1,7 +1,9 @@
 //! Dedicated owner for the Rust account registry and its durable adapter.
 use super::account_store::{RegistryError, StoredAccountRegistry};
 use crate::kv::HostSql;
-use crate::portable::device_account_keys::{ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey};
+use crate::portable::device_account_keys::{
+    ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey,
+};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
 use jazz::tools::identity::VerifiedDeviceAccountKeyPublish;
 use std::sync::mpsc;
@@ -45,7 +47,11 @@ enum Request {
     ),
     DeviceAccountKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
     ClassicalKeys(oneshot::Sender<Result<ClassicalKeys, RegistryError>>),
-    SetClassicalKeys(ClassicalKeys, oneshot::Sender<Result<(), RegistryError>>),
+    SetClassicalKeys(
+        ClassicalKeys,
+        bool,
+        oneshot::Sender<Result<(), RegistryError>>,
+    ),
     Close(mpsc::Sender<Result<(), String>>),
 }
 
@@ -181,8 +187,9 @@ impl AccountRegistryOwner {
                         Request::ClassicalKeys(response) => {
                             let _ = response.send(registry.classical_keys());
                         }
-                        Request::SetClassicalKeys(stage, response) => {
-                            let _ = response.send(registry.set_classical_keys(stage));
+                        Request::SetClassicalKeys(stage, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.set_classical_keys(stage, allow_lowering));
                         }
                         Request::Close(response) => {
                             drop(registry);
@@ -350,8 +357,9 @@ impl AccountRegistryOwner {
     pub(crate) async fn set_classical_keys(
         &self,
         stage: ClassicalKeys,
+        allow_lowering: bool,
     ) -> Result<(), RegistryError> {
-        self.ask(|reply| Request::SetClassicalKeys(stage, reply))
+        self.ask(|reply| Request::SetClassicalKeys(stage, allow_lowering, reply))
             .await
     }
 

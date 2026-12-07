@@ -20,7 +20,9 @@ use jazz::account_registry::{
     LinkIntent, Principal,
 };
 use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
-use jazz::tools::identity::{DeviceAccountKeyPublish, SignInMechanism, VerifiedDeviceAccountKeyPublish};
+use jazz::tools::identity::{
+    DeviceAccountKeyPublish, SignInMechanism, VerifiedDeviceAccountKeyPublish,
+};
 
 use crate::portable::device_account_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
 use serde::{Deserialize, Serialize};
@@ -746,6 +748,10 @@ pub struct DeviceAccountKeysRequest {}
 pub struct DeviceAccountSettingsRequest {
     #[serde(default, rename = "classicalKeys")]
     pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
 }
 
 /// The core's device-account settings, as `device-account-settings` answers them.
@@ -815,7 +821,7 @@ pub async fn device_account_settings_route(
     request: DeviceAccountSettingsRequest,
 ) -> Result<DeviceAccountSettings, RouteFailure> {
     if let Some(stage) = request.classical_keys {
-        device_account_keys::set_classical_keys(storage, stage)
+        device_account_keys::set_classical_keys(storage, stage, request.allow_lowering)
             .await
             .map_err(registry_failure)?;
     }
@@ -1197,7 +1203,9 @@ pub async fn serve(
                 effects.assignments_changed = changed(&result);
                 json(result)
             }
-            AccountRoute::DeviceAccountKey => json(device_account_key_route(storage, parse(body)?).await),
+            AccountRoute::DeviceAccountKey => {
+                json(device_account_key_route(storage, parse(body)?).await)
+            }
             AccountRoute::DeviceAccountKeys => {
                 let DeviceAccountKeysRequest {} = parse(body)?;
                 json(

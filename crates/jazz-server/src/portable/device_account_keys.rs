@@ -17,8 +17,8 @@
 use jazz::account_registry::{AccountCommand, AccountId, Principal};
 use jazz::storage::{OptionalExtension, SqlConnection, Storage, ToSql};
 use jazz::tools::identity::{
-    DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM, DEVICE_ACCOUNT_KEY_VERSION, SignInMechanism,
-    VerifiedDeviceAccountKeyPublish,
+    DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM, DEVICE_ACCOUNT_KEY_VERSION,
+    SignInMechanism, VerifiedDeviceAccountKeyPublish,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -48,7 +48,12 @@ const CLASSICAL_KEYS_SETTING: &str = "classical-keys";
 pub const POST_QUANTUM_REQUIRED: &str = "post_quantum_required";
 
 /// What an Ed25519-only sign-in of a device-account identity still gets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Ordered from least to most strict: a backend's setting only raises the
+/// stage unless it explicitly allows lowering it ([`set_classical_keys`]).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClassicalKeys {
     /// Ed25519 or the composite key (the default).
@@ -190,13 +195,18 @@ pub async fn classical_keys(
     })
 }
 
+/// Store `stage`. Unless `allow_lowering`, a stage less strict than the one
+/// stored is ignored and the stored one stays, so a backend starting with an
+/// older setting (a stale deploy, a preview) can't quietly lower it. A stored
+/// value this build doesn't know counts as the strictest.
 pub async fn set_classical_keys(
     storage: &Storage<impl SqlConnection + Send>,
     stage: ClassicalKeys,
+    allow_lowering: bool,
 ) -> Result<(), RegistryError> {
     storage
         .scope("jazz_device_account_settings", async |storage| {
-            store_classical_keys(storage, stage).await
+            store_classical_keys(storage, stage, allow_lowering).await
         })
         .await
         .map_err(unavailable)
@@ -205,13 +215,19 @@ pub async fn set_classical_keys(
 pub(crate) async fn store_classical_keys(
     storage: &Storage<impl SqlConnection + Send>,
     stage: ClassicalKeys,
+    allow_lowering: bool,
 ) -> Result<(), jazz::db::Error> {
+    // One statement, so a concurrent raise can't be undone by a read-then-write.
+    const SET: &str = "INSERT INTO _jazz_host_device_account_settings (name, value) VALUES (?1, ?2) \
+         ON CONFLICT (name) DO UPDATE SET value = excluded.value";
+    const RAISE: &str = "INSERT INTO _jazz_host_device_account_settings (name, value) VALUES (?1, ?2) \
+         ON CONFLICT (name) DO UPDATE SET value = excluded.value \
+         WHERE (CASE excluded.value WHEN 'accept' THEN 0 WHEN 'unpublished-only' THEN 1 \
+                WHEN 'refuse' THEN 2 ELSE 3 END) \
+             > (CASE _jazz_host_device_account_settings.value WHEN 'accept' THEN 0 \
+                WHEN 'unpublished-only' THEN 1 WHEN 'refuse' THEN 2 ELSE 3 END)";
     async {
-        let mut statement = storage.prepare(
-            "INSERT INTO _jazz_host_device_account_settings (name, value) VALUES (?1, ?2) \
-             ON CONFLICT (name) DO UPDATE SET value = excluded.value",
-            true,
-        )?;
+        let mut statement = storage.prepare(if allow_lowering { SET } else { RAISE }, true)?;
         statement
             .execute([CLASSICAL_KEYS_SETTING, stage.as_str()])
             .await
@@ -378,8 +394,9 @@ mod tests {
     use jazz::ids::AuthorSubject;
     use jazz::tools::AppId;
     use jazz::tools::identity::{
-        self, DeviceAccountKeyPublish, mint_jazz_composite_token_at, mint_jazz_self_signed_token_at,
-        sign_device_account_key_publish, sign_device_account_key_publish_with_ml_dsa_seed,
+        self, DeviceAccountKeyPublish, mint_jazz_composite_token_at,
+        mint_jazz_self_signed_token_at, sign_device_account_key_publish,
+        sign_device_account_key_publish_with_ml_dsa_seed,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -424,7 +441,7 @@ mod tests {
     }
 
     fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
-        jazz::db::block_on(set_classical_keys(storage, stage)).unwrap();
+        jazz::db::block_on(set_classical_keys(storage, stage, true)).unwrap();
     }
 
     /// A publish once the app's backend set `stage`.
@@ -690,6 +707,71 @@ mod tests {
                 }),
             );
             assert_eq!(composite.status, 200, "{name}: composite: {composite:?}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// A backend's setting only raises the stage: one starting with a less
+    /// strict value (a stale deploy) leaves the stricter stage in force, and
+    /// the answer says which. Lowering takes `allowLowering`. A stored value
+    /// this build doesn't know is never overwritten by a plain setting.
+    #[test]
+    fn a_setting_only_raises_the_stage_unless_lowering_is_allowed() {
+        fn settings(
+            storage: &Storage<impl SqlConnection + Send>,
+            body: serde_json::Value,
+        ) -> serde_json::Value {
+            let reply = serve(storage, AccountRoute::DeviceAccountSettings, body);
+            assert_eq!(reply.status, 200, "{reply:?}");
+            let accounts::RouteBody::Json(text) = reply.body else {
+                panic!("not json: {reply:?}");
+            };
+            serde_json::from_str(&text).unwrap()
+        }
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            let stage = |body| settings(&storage, body)["classicalKeys"].clone();
+            for (from, to) in [(0, 1), (0, 2), (1, 2)] {
+                let (from, to) = (STAGES[from].as_str(), STAGES[to].as_str());
+                stage(serde_json::json!({ "classicalKeys": from, "allowLowering": true }));
+                assert_eq!(
+                    stage(serde_json::json!({ "classicalKeys": to })),
+                    to,
+                    "{name}: {from} -> {to}"
+                );
+                assert_eq!(
+                    stage(serde_json::json!({ "classicalKeys": from })),
+                    to,
+                    "{name}: {to} kept against {from}"
+                );
+                assert_eq!(
+                    stage(serde_json::json!({ "classicalKeys": from, "allowLowering": true })),
+                    from,
+                    "{name}: {to} lowered to {from}"
+                );
+            }
+            jazz::db::block_on(async {
+                storage
+                    .prepare(
+                        "UPDATE _jazz_host_device_account_settings SET value = 'sometimes' \
+                         WHERE name = 'classical-keys'",
+                        true,
+                    )?
+                    .execute([])
+                    .await
+            })
+            .unwrap();
+            let kept = serve(
+                &storage,
+                AccountRoute::DeviceAccountSettings,
+                serde_json::json!({ "classicalKeys": "refuse" }),
+            );
+            assert_eq!(kept.status, 503, "{name}: unknown kept: {kept:?}");
+            assert_eq!(
+                stage(serde_json::json!({ "classicalKeys": "refuse", "allowLowering": true })),
+                "refuse",
+                "{name}: an explicit setting replaces an unknown value"
+            );
         }
         check("native", native());
         check("durable object emulation", emulated());

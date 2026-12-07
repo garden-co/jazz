@@ -229,7 +229,7 @@ impl JazzServer {
                 .as_ref()
                 .ok_or("no account registry")?;
             registry
-                .set_classical_keys(stage)
+                .set_classical_keys(stage, true)
                 .await
                 .map_err(|error| format!("set classicalKeys: {error:?}"))?;
         }

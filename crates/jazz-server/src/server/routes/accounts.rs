@@ -147,7 +147,9 @@ pub(super) async fn publish_device_account_key_for_admin(
     let app = *state.app_id.uuid();
     let verified = accounts::verify_publish(&publish, app, state.auth_config.clock.now_seconds())
         .map_err(fail)?;
-    let outcome = owner(&state)?.publish_device_account_key(verified, app).await;
+    let outcome = owner(&state)?
+        .publish_device_account_key(verified, app)
+        .await;
     accounts::publish_answer(outcome).map(Json).map_err(fail)
 }
 
@@ -196,7 +198,10 @@ pub(super) async fn device_account_settings_for_admin(
     )?;
     let owner = owner(&state)?;
     if let Some(stage) = request.classical_keys {
-        owner.set_classical_keys(stage).await.map_err(failure)?;
+        owner
+            .set_classical_keys(stage, request.allow_lowering)
+            .await
+            .map_err(failure)?;
     }
     Ok(Json(accounts::DeviceAccountSettings {
         classical_keys: owner.classical_keys().await.map_err(failure)?,
@@ -1078,7 +1083,9 @@ mod tests {
                 .send()
         };
         let stage = serde_json::json!({ "classicalKeys": "unpublished-only" });
-        let by_backend = post("device-account-settings", stage.clone()).await.unwrap();
+        let by_backend = post("device-account-settings", stage.clone())
+            .await
+            .unwrap();
         assert_eq!(by_backend.status(), StatusCode::UNAUTHORIZED);
         let by_admin = client
             .post(format!("{admin}/device-account-settings"))
@@ -1104,7 +1111,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let first = post("publish-device-account-key", body.clone()).await.unwrap();
+        let first = post("publish-device-account-key", body.clone())
+            .await
+            .unwrap();
         assert_eq!(first.status(), StatusCode::OK);
         let first: serde_json::Value = first.json().await.unwrap();
         assert_eq!(first["published"], true);
@@ -1116,13 +1125,15 @@ mod tests {
             .unwrap();
         assert_eq!(again["account"], first["account"]);
 
-        let key: serde_json::Value =
-            post("device-account-key", serde_json::json!({ "subject": subject }))
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+        let key: serde_json::Value = post(
+            "device-account-key",
+            serde_json::json!({ "subject": subject }),
+        )
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(key["publicKey"], body["publicKey"]);
         let missing = post(
             "device-account-key",
