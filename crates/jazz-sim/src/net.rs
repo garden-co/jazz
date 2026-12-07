@@ -87,6 +87,8 @@ pub struct LinkStats {
     pub row_images: u64,
     /// Messages by `SyncMessage` variant.
     pub by_kind: BTreeMap<String, u64>,
+    /// Encoded bytes by `SyncMessage` variant.
+    pub bytes_by_kind: BTreeMap<String, u64>,
 }
 
 impl LinkStats {
@@ -98,6 +100,9 @@ impl LinkStats {
         for (kind, count) in &other.by_kind {
             *self.by_kind.entry(kind.clone()).or_default() += count;
         }
+        for (kind, bytes) in &other.bytes_by_kind {
+            *self.bytes_by_kind.entry(kind.clone()).or_default() += bytes;
+        }
     }
 
     pub fn to_json(&self) -> JsonValue {
@@ -107,6 +112,7 @@ impl LinkStats {
             "frames": self.frames,
             "row_images": self.row_images,
             "by_kind": self.by_kind,
+            "bytes_by_kind": self.bytes_by_kind,
         })
     }
 }
@@ -153,6 +159,9 @@ struct NetState {
     rng: Lcg,
     codec: SimulatorTransportCodec,
     links: BTreeMap<String, LinkState>,
+    /// Whether links negotiate this build's optional wire features (off:
+    /// none, as before).
+    features: bool,
 }
 
 impl NetState {
@@ -180,6 +189,7 @@ impl Transport for SimTransport {
             rng,
             codec,
             links,
+            ..
         } = &mut *net;
         let link = links
             .get_mut(&self.client)
@@ -204,7 +214,13 @@ impl Transport for SimTransport {
         if let SyncMessage::Rows { images, .. } = &message {
             queue.stats.row_images += images.len() as u64;
         }
-        *queue.stats.by_kind.entry(kind(&message)).or_default() += 1;
+        let message_kind = kind(&message);
+        *queue
+            .stats
+            .bytes_by_kind
+            .entry(message_kind.clone())
+            .or_default() += frames.iter().map(|frame| frame.len() as u64).sum::<u64>();
+        *queue.stats.by_kind.entry(message_kind).or_default() += 1;
         if let Some(log) = &mut queue.log {
             log.push(message.clone());
         }
@@ -216,6 +232,14 @@ impl Transport for SimTransport {
         };
         queue.items.push_back((at, payload));
         Ok(())
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        if self.net.borrow().features {
+            jazz::wire::current_wire_features()
+        } else {
+            jazz::wire::FEATURE_NONE
+        }
     }
 
     fn try_recv(&mut self) -> Option<SyncMessage> {
@@ -285,6 +309,8 @@ pub struct Sim {
     connections: BTreeMap<String, Connection>,
     /// Settle rounds run so far.
     rounds: std::cell::Cell<u64>,
+    /// Wall time each node spent in `tick`, when timing is on.
+    tick_times: RefCell<Option<BTreeMap<String, std::time::Duration>>>,
 }
 
 impl Sim {
@@ -296,11 +322,33 @@ impl Sim {
                 rng: Lcg::new(seed),
                 codec,
                 links: BTreeMap::new(),
+                features: false,
             })),
             nodes: Vec::new(),
             connections: BTreeMap::new(),
             rounds: std::cell::Cell::new(0),
+            tick_times: RefCell::new(None),
         }
+    }
+
+    /// Links negotiate this build's optional wire features (encrypted text
+    /// merges among them) from now on.
+    pub fn negotiate_current_features(&self) {
+        self.net.borrow_mut().features = true;
+    }
+
+    /// Time every node's ticks from now on ([`Self::take_tick_times`]).
+    pub fn time_ticks(&self) {
+        *self.tick_times.borrow_mut() = Some(BTreeMap::new());
+    }
+
+    /// Wall time each node spent ticking since the last call.
+    pub fn take_tick_times(&self) -> BTreeMap<String, std::time::Duration> {
+        self.tick_times
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Add a node. Nodes tick in the order they were added.
@@ -532,9 +580,13 @@ impl Sim {
                 std::time::Instant::now(),
                 crate::phase_attribution::codec_so_far(),
             );
+            let started = std::time::Instant::now();
             block_on(node.db.tick()).unwrap_or_else(|error| {
                 panic!("tick {} failed: {error}", node.name);
             });
+            if let Some(times) = self.tick_times.borrow_mut().as_mut() {
+                *times.entry(node.name.clone()).or_default() += started.elapsed();
+            }
             #[cfg(feature = "cold-settle-attribution")]
             crate::phase_attribution::record(
                 &format!("tick_{}", node.name),
