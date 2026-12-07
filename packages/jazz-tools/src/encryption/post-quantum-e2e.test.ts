@@ -67,13 +67,14 @@ it("refuses an unknown encryption.classicalKeys before opening anything", () => 
   ).toThrow(/encryption\.classicalKeys must be "accept", "unpublished-only" or "refuse"/);
 });
 
-it("a new device publishes its post-quantum keys on its own, and the count shows it", async () => {
+it("a new app starts at refuse; a new device publishes its post-quantum keys on its own, and the count shows it", async () => {
+  // No setting sent and no encrypted data yet, so the core decides "refuse".
   const host = await serve();
   await expect(host.jazz.encryption.keyCounts()).resolves.toEqual({
     total: 0,
     published: 0,
     unpublished: 0,
-    classicalKeys: "accept",
+    classicalKeys: "refuse",
   });
   await device(host);
   await device(host);
@@ -81,7 +82,7 @@ it("a new device publishes its post-quantum keys on its own, and the count shows
     total: 2,
     published: 2,
     unpublished: 0,
-    classicalKeys: "accept",
+    classicalKeys: "refuse",
   });
 }, 90_000);
 
