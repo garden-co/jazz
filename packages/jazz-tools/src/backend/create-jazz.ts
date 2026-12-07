@@ -1593,7 +1593,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     warnedClassicalKeys.add(core);
     console.warn(
       CLASSICAL_KEYS_VALUES.indexOf(core) > CLASSICAL_KEYS_VALUES.indexOf(set)
-        ? `createJazz: the core keeps its stricter deviceAccounts.classicalKeys ${JSON.stringify(core)} over this backend's ${JSON.stringify(set)}; the option only raises it. To lower it, call jazz.deviceAccounts.setClassicalKeys(${JSON.stringify(set)}).`
+        ? `createJazz: deviceAccounts.classicalKeys is ${JSON.stringify(set)} here, but the core keeps its stricter ${JSON.stringify(core)} and ignores this backend's value (the option only raises it). ` +
+            `A new app's core starts at "refuse" at its first device-account sign-in unless a backend set a stage before, and an existing app's store can be new too (a new Durable Object, a reset or staging store, data imported after the core first opened). ` +
+            `Device accounts that sign in with Ed25519 alone (older clients) are refused until you lower it on purpose, once: call \`await jazz.deviceAccounts.setClassicalKeys(${JSON.stringify(set)})\`, or POST {"classicalKeys":${JSON.stringify(set)},"allowLowering":true} to the core's /apps/<appId>/admin/accounts/device-account-settings with its admin secret.`
         : `createJazz: the core's deviceAccounts.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core lowered it since.`,
     );
   }

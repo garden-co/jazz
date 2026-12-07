@@ -202,7 +202,7 @@ async fn stored_classical_keys(
 
 /// The stage a new app starts at: stored by its first device-account
 /// founding ([`store_new_app_stage`]) when no stage is stored by then.
-pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Accept;
+pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Refuse;
 
 /// Inside the caller's transaction, when an app's core opens, with no stage
 /// stored: store `configured` (the stage the app's backend opened its
@@ -503,15 +503,20 @@ mod tests {
         AppId::from_string("6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b").unwrap()
     }
 
+    /// A registry whose stage starts at "accept" (as an app keeping older
+    /// clients sets it), so each test sets the stage it is about; the new
+    /// app's stage is the subject of `core_deploy_tests`.
     fn native() -> Storage<impl SqlConnection + Send> {
         let storage = Storage::open_in_memory().unwrap();
         jazz::db::block_on(accounts::open(&storage)).unwrap();
+        jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Accept, true)).unwrap();
         storage
     }
 
     fn emulated() -> Storage<impl SqlConnection + Send> {
         let storage = Storage::managed_emulation_in_memory().unwrap();
         jazz::db::block_on(accounts::open(&storage)).unwrap();
+        jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Accept, true)).unwrap();
         storage
     }
 
@@ -557,8 +562,16 @@ mod tests {
                 "{name}"
             );
         }
-        check("native", &native());
-        check("durable object emulation", &emulated());
+        // Stores with no stage yet (the other tests' stores start at accept).
+        fn fresh<C: SqlConnection + Send>(storage: Storage<C>) -> Storage<C> {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            storage
+        }
+        check("native", &fresh(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            &fresh(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
