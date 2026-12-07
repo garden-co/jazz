@@ -3446,6 +3446,9 @@ inputs instead.
 - Derivation inside a transaction uses the marks, resolutions and inputs
   visible at its snapshot. A resolution arriving later does not change the
   derived plaintext, so snapshot reads stay stable (SPEC 3 `INV-TX-14`).
+  A read that cannot derive a mark takes its stored resolution, wherever
+  its cut lies: the stored resolution wins, and such a read had shown no
+  other value for the cell.
 
 **Branches.**
 
