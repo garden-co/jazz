@@ -425,8 +425,8 @@ export interface CreateJazzOptions {
      * Which device accounts may still sign in with their Ed25519 key alone.
      * An updated client publishes its account's post-quantum key (ML-DSA-65
      * together with Ed25519) on its first sign-in, then signs in with it.
-     * - `"accept"` (the default): any device account, published or not.
-     *   Older clients keep working.
+     * - `"accept"`: any device account, published or not. Older clients
+     *   keep working.
      * - `"unpublished-only"`: only accounts that have not published a
      *   post-quantum key. A published account must sign in with it, so an
      *   older client of a published account is refused.
@@ -439,15 +439,20 @@ export interface CreateJazzOptions {
      * updated clients show it as an "update the app" error. `jazz.deviceAccounts.keyCounts()`
      * counts how many accounts have published.
      *
-     * createJazz sends it to its core when it starts (and on a reload), on
-     * every store: the core keeps it with its data. Left unset, createJazz
-     * sends nothing and the core keeps what it has (`"accept"` on a new one);
+     * A new app's core starts at `"refuse"` (an app whose core already holds
+     * device accounts, at `"accept"`), and keeps that until it is set.
+     * createJazz sends this option to its core when it starts (and on a
+     * reload), on every store: the core keeps it with its data. With
+     * `sqlite()` or `memory()`, a new store starts at the value set here.
+     * Left unset, createJazz sends nothing and the core keeps what it has;
      * `jazz.deviceAccounts.keyCounts()` shows it.
      *
-     * This only ever raises the core's stage (`"accept"` < `"unpublished-only"`
-     * < `"refuse"`): a backend that starts with a less strict value, such as a
-     * stale deploy or a preview, leaves the stricter one in force and warns.
-     * To lower it, call `jazz.deviceAccounts.setClassicalKeys()`.
+     * Once the core has a stage, this only ever raises it (`"accept"` <
+     * `"unpublished-only"` < `"refuse"`): a backend that starts with a less
+     * strict value, such as a stale deploy or a preview, leaves the stricter
+     * one in force and warns. To keep older clients on a remote core, set
+     * `"accept"` before the app's first deploy, or call
+     * `jazz.deviceAccounts.setClassicalKeys("accept")`.
      */
     classicalKeys?: ClassicalKeys;
   };
@@ -1247,8 +1252,10 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   // The bundle this backend published: every socket to the core carries it,
   // and the core governs this backend's sessions by its permissions alone.
   let pin: string | undefined;
+  const classicalKeys = options.deviceAccounts?.classicalKeys;
   const core = await store.open({
     routeClient: routeJazzCoreClient,
+    ...(classicalKeys === undefined ? {} : { classicalKeys }),
     connect: (transport, options) => attachCore(transport, () => pin, options),
   });
   const appId = core.appId;
@@ -3976,11 +3983,20 @@ export function createJazz(options: CreateJazzOptions): Jazz {
  * `{ migrations: "none" }`, as a test's are. Not exported to apps.
  */
 export function createTestJazz(options: CreateJazzOptions): Jazz {
-  jazzSettings(options);
+  // A test core starts at "accept" unless the test sets classicalKeys
+  // itself, so tests of Ed25519 sign-in don't meet a new app's "refuse".
+  const tested: CreateJazzOptions = {
+    ...options,
+    deviceAccounts: {
+      ...options.deviceAccounts,
+      classicalKeys: options.deviceAccounts?.classicalKeys ?? "accept",
+    },
+  };
+  jazzSettings(tested);
   // A test's app is defined in code: the project's committed files describe
   // another, so there is nothing to compare it with.
-  testHarnessOptions.add(options);
-  return openFacade(options);
+  testHarnessOptions.add(tested);
+  return openFacade(tested);
 }
 
 /** The options of `createTestJazz` calls, which skip {@link checkRunningBindings}. */
