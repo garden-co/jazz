@@ -6,8 +6,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
@@ -357,11 +356,14 @@ impl jazz::db::Transport for CountingPipe {
 }
 
 /// (client side, server side, rows the server side shipped).
-fn counting_pipe() -> (
+/// Client side, server side, and the count of messages sent through.
+type CountingPipeEnds = (
     Box<dyn jazz::db::Transport>,
     Box<dyn jazz::db::Transport>,
     std::rc::Rc<std::cell::Cell<usize>>,
-) {
+);
+
+fn counting_pipe() -> CountingPipeEnds {
     let up = std::rc::Rc::default();
     let down = std::rc::Rc::default();
     let shipped = std::rc::Rc::new(std::cell::Cell::new(0));

@@ -8,8 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriptionEvent,
@@ -637,7 +636,7 @@ fn writes_complete_in_one_poll_while_another_operation_waits() {
         row(1, 3),
         cells(vec![("title", text("served"))]),
         jazz::db::UpsertOptions {
-            identity: as_alice.clone(),
+            identity: as_alice,
             ..Default::default()
         },
     ))

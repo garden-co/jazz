@@ -303,12 +303,18 @@ export const ciPartitions = Object.freeze({
     // The exhaustive target-class compile lives here rather than in front of
     // the TypeScript artifact build: it gates the same push, but no longer
     // delays the longest job's native artifacts by a serial workspace check.
+    // It runs as Clippy, so tests, benches and examples are linted under the
+    // CI features in the same compile (`pnpm lint` above covers the default
+    // features' libs and bins); Clippy checks everything `cargo check` does.
     command("all Rust workspace target classes", "cargo", [
-      "check",
+      "clippy",
       "--workspace",
       ...RUST_WORKSPACE_TARGETS,
       "--features",
       RUST_CI_FEATURES,
+      "--",
+      "-D",
+      "warnings",
     ]),
     // The published API crates' docs are their Rust reference: broken
     // intra-doc links (a feature-gated item linked from the default build,
@@ -662,10 +668,13 @@ export function planFor({ mode, partition } = {}) {
 export function assertFullWorkspaceCoverage(commands) {
   const workspaceCheck = commands.find(
     ({ executable, args }) =>
-      executable === "cargo" && args[0] === "check" && args.includes("--workspace"),
+      executable === "cargo" && args[0] === "clippy" && args.includes("--workspace"),
   );
   if (!workspaceCheck)
     throw new Error("CI-equivalent plan omits the workspace target-class check.");
+  const lintArgs = workspaceCheck.args.slice(workspaceCheck.args.indexOf("--") + 1);
+  if (!workspaceCheck.args.includes("--") || lintArgs.join(" ") !== "-D warnings")
+    throw new Error("CI-equivalent workspace check must deny every Clippy warning.");
   for (const target of RUST_WORKSPACE_TARGETS)
     if (!workspaceCheck.args.includes(target))
       throw new Error(`CI-equivalent workspace check omits required target class ${target}.`);

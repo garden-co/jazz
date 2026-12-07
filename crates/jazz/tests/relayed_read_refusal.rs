@@ -6,9 +6,8 @@
 //! waiting for an answer no link will give. Its local-first reads read the
 //! relay's store, the foreground's local view, as when there is no server.
 
+use crate::common::duplex_transport;
 use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
 
 use std::collections::BTreeMap;
 use std::pin::pin;

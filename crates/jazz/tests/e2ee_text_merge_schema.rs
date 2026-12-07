@@ -147,13 +147,11 @@ fn the_loaders_refuse_what_the_spec_rules_out() {
         "{error}"
     );
 
-    let indexed = format!(
-        r#"{{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
-        "tables": {{ "notes": {{
-            "columns": {{ "body": {{ "type": "bytes", "merge": "text" }}, "__e2ee_eq_body": "bytes" }},
-            "encryption": {{ "space": "id", "scope": "notes",
-                "columns": {{ "body": "string" }}, "equality": ["body"] }} }} }} }}"#
-    );
+    let indexed = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": { "notes": {
+            "columns": { "body": { "type": "bytes", "merge": "text" }, "__e2ee_eq_body": "bytes" },
+            "encryption": { "space": "id", "scope": "notes",
+                "columns": { "body": "string" }, "equality": ["body"] } } } }"#;
     let error = refusal(load_app(indexed.as_bytes()));
     assert!(
         error.contains("an encrypted text column takes no equality index"),

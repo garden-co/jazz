@@ -73,3 +73,7 @@ harness = false
 [[bench]]
 name = "s9_durable_execution"
 harness = false
+
+[[bench]]
+name = "e2ee_text_merge_load"
+harness = false

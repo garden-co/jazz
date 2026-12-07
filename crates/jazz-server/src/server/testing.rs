@@ -590,6 +590,14 @@ fn apply_storage_mode(
     }
 }
 
+/// The app a persistent store in `data_dir` records, if it holds one.
+fn recorded_app_id(data_dir: &std::path::Path) -> Option<AppId> {
+    let recorded = super::identity::read_store_identity(data_dir)
+        .ok()?
+        .app_id?;
+    Some(AppId::from_string(&recorded).unwrap_or_else(|_| AppId::from_name(&recorded)))
+}
+
 #[cfg(test)]
 mod tests {
     use reqwest::StatusCode;
@@ -686,12 +694,4 @@ mod tests {
         assert_eq!(server.shutdown().await, ShutdownPhase::Failed);
         drop(active_request);
     }
-}
-
-/// The app a persistent store in `data_dir` records, if it holds one.
-fn recorded_app_id(data_dir: &std::path::Path) -> Option<AppId> {
-    let recorded = super::identity::read_store_identity(data_dir)
-        .ok()?
-        .app_id?;
-    Some(AppId::from_string(&recorded).unwrap_or_else(|_| AppId::from_name(&recorded)))
 }
