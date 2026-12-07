@@ -60,7 +60,10 @@ fn replace_holds_v1_bytes() {
         rows: vec![("notes".into(), [1; 16])],
     };
     let bytes = [b"\x15\x07\x01\x05notes".as_slice(), &[1; 16]].concat();
-    assert_eq!(encode_frames(message).unwrap(), [bytes.clone()]);
+    assert_eq!(
+        encode_frames(message).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
     assert!(matches!(
         jazz::db::decode_message(&bytes),
         Ok(SyncMessage::ReplaceHolds { id: 7, .. })
@@ -1315,104 +1318,103 @@ fn produce_sqlite_sync_wire_corpus_v1() {
         reader: reader.to_owned(),
         batch_hex,
     };
-    let corpus = Corpus {
-        format: FORMAT.to_owned(),
-        messages,
-        fates,
-        frames: vec![
-            entry(
-                "client hello",
-                "server-opening",
-                batch(&[hello(WirePeerRole::Client)]),
-            ),
-            entry("core hello", "client", batch(&[hello(WirePeerRole::Core)])),
-            entry(
-                "relay hello",
-                "server-opening",
-                batch(&[hello(WirePeerRole::Relay)]),
-            ),
-            entry(
-                "two messages in one batch",
-                "server",
-                batch(&[subscribe.clone(), unsubscribe]),
-            ),
-            entry("structured error", "client", batch(&[error])),
-            entry(
-                "a split message in one batch",
-                "client",
-                batch(&split(&rows)),
-            ),
-            entry(
-                "a split commit in one batch",
-                "server",
-                batch(&split(&whole_commit)),
-            ),
-        ]
-        .into_iter()
-        .chain(
-            shapes
-                .iter()
-                .map(|(name, reader, frame)| entry(name, reader, batch(&[frame.clone()]))),
-        )
-        .collect(),
-        rejections: vec![
-            entry(
-                "unknown sync message discriminant",
-                "server",
-                batch(&[vec![0x7f]]),
-            ),
-            entry(
-                "unknown sync message discriminant",
-                "client",
-                batch(&[vec![0x7f]]),
-            ),
-            entry("truncated commit", "server", batch(&[commit])),
-            entry(
-                "a sync message with bytes after it",
-                "server",
-                batch(&[[subscribe.as_slice(), &[0]].concat()]),
-            ),
-            entry(
-                "a client hello followed by a message in the opening batch",
-                "server-opening",
-                batch(&[hello(WirePeerRole::Client), subscribe.clone()]),
-            ),
-            entry(
-                "a sync message as the opening batch",
-                "server-opening",
-                batch(&[subscribe.clone()]),
-            ),
-            entry(
-                "unsupported Groove-era v5 hello",
-                "server-opening",
-                batch(&[unhex(&v5_hello)]),
-            ),
-            entry(
-                "a client-bound frame with tag 0 that is not a hello",
-                "client",
-                batch(&[subscribe]),
-            ),
-            entry(
-                "a client-bound frame with tag 1 that is not an error",
-                "client",
-                batch(&[vec![1, 0xff]]),
-            ),
-            entry("not a websocket frame batch", "server", hex(&[0xff, 0xff])),
-            entry(
-                "a split message's last part with no part before it",
-                "client",
-                batch(&[split(&rows)[1].clone()]),
-            ),
-            entry(
-                "a whole message between a split message's parts",
-                "client",
-                batch(&{
-                    let [head, tail] = split(&rows);
-                    [head, rows.clone(), tail]
-                }),
-            ),
-        ],
-    };
+    let corpus =
+        Corpus {
+            format: FORMAT.to_owned(),
+            messages,
+            fates,
+            frames: vec![
+                entry(
+                    "client hello",
+                    "server-opening",
+                    batch(&[hello(WirePeerRole::Client)]),
+                ),
+                entry("core hello", "client", batch(&[hello(WirePeerRole::Core)])),
+                entry(
+                    "relay hello",
+                    "server-opening",
+                    batch(&[hello(WirePeerRole::Relay)]),
+                ),
+                entry(
+                    "two messages in one batch",
+                    "server",
+                    batch(&[subscribe.clone(), unsubscribe]),
+                ),
+                entry("structured error", "client", batch(&[error])),
+                entry(
+                    "a split message in one batch",
+                    "client",
+                    batch(&split(&rows)),
+                ),
+                entry(
+                    "a split commit in one batch",
+                    "server",
+                    batch(&split(&whole_commit)),
+                ),
+            ]
+            .into_iter()
+            .chain(shapes.iter().map(|(name, reader, frame)| {
+                entry(name, reader, batch(std::slice::from_ref(frame)))
+            }))
+            .collect(),
+            rejections: vec![
+                entry(
+                    "unknown sync message discriminant",
+                    "server",
+                    batch(&[vec![0x7f]]),
+                ),
+                entry(
+                    "unknown sync message discriminant",
+                    "client",
+                    batch(&[vec![0x7f]]),
+                ),
+                entry("truncated commit", "server", batch(&[commit])),
+                entry(
+                    "a sync message with bytes after it",
+                    "server",
+                    batch(&[[subscribe.as_slice(), &[0]].concat()]),
+                ),
+                entry(
+                    "a client hello followed by a message in the opening batch",
+                    "server-opening",
+                    batch(&[hello(WirePeerRole::Client), subscribe.clone()]),
+                ),
+                entry(
+                    "a sync message as the opening batch",
+                    "server-opening",
+                    batch(std::slice::from_ref(&subscribe)),
+                ),
+                entry(
+                    "unsupported Groove-era v5 hello",
+                    "server-opening",
+                    batch(&[unhex(&v5_hello)]),
+                ),
+                entry(
+                    "a client-bound frame with tag 0 that is not a hello",
+                    "client",
+                    batch(&[subscribe]),
+                ),
+                entry(
+                    "a client-bound frame with tag 1 that is not an error",
+                    "client",
+                    batch(&[vec![1, 0xff]]),
+                ),
+                entry("not a websocket frame batch", "server", hex(&[0xff, 0xff])),
+                entry(
+                    "a split message's last part with no part before it",
+                    "client",
+                    batch(&[split(&rows)[1].clone()]),
+                ),
+                entry(
+                    "a whole message between a split message's parts",
+                    "client",
+                    batch(&{
+                        let [head, tail] = split(&rows);
+                        [head, rows.clone(), tail]
+                    }),
+                ),
+            ],
+        };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join(CORPUS);

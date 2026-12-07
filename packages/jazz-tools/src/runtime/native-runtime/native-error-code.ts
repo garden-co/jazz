@@ -95,7 +95,10 @@ export type NativeCoreErrorReason =
   | "no-such-pending"
   | "already-resolved"
   | "stale-inputs"
-  | "malformed";
+  | "malformed"
+  // A text-merge or chunked write built on a version a history truncation
+  // removed (`jazz.truncateHistory`): it has no base to merge over.
+  | "base_truncated";
 
 /** Every reason this build knows; a test checks it against the engine's `Reason::ALL`. */
 export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCoreErrorReason>([
@@ -121,6 +124,7 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "already-resolved",
   "stale-inputs",
   "malformed",
+  "base_truncated",
 ]);
 
 /** The core `Reason` a thrown value carries, or `undefined` when it has none this build knows. */

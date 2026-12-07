@@ -75,9 +75,10 @@ trusted with repository secrets and write the shared compile cache, so only
 admins may push `merge-group/**`, and only approved PRs go into a group. A green full run posts a `full-suite` commit status on
 its head and, for a merge group, on each PR head the group merged cleanly;
 branch protection requires it on main, so every PR into main (Dependabot,
-docs-only and hotfixes included) goes through a merge group or a dispatched
-full run, and pushing to a covered PR voids its coverage. Like `test-rust`,
-the status trusts repository writers: the workflow that posts it comes from
-the ref under test.
+docs-only and hotfixes included) goes through a merge group, and pushing to a
+covered PR voids its coverage. A hotfix goes into a group of its own. Like
+`test-rust`, the status trusts repository writers: the workflow that posts it
+comes from the ref under test.
 PRs into `release` still run the full suite. To get a full run earlier,
-dispatch the CI workflow on your branch.
+dispatch the CI workflow on your branch: it tests the branch as it is, not
+merged with main, so it posts `test-rust` but never `full-suite`.

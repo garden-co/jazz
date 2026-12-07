@@ -21,8 +21,7 @@
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

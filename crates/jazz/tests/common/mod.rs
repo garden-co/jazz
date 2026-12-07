@@ -3,6 +3,7 @@
 use jazz::schema::JazzSchema;
 use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
+pub mod duplex_transport;
 pub mod long_lineage;
 pub mod member_chat;
 pub mod store_file;

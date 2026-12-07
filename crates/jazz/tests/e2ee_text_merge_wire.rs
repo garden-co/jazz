@@ -55,11 +55,6 @@ fn seal(text: &str) -> Vec<u8> {
         .collect()
 }
 
-fn unseal(bytes: &[u8]) -> String {
-    assert_eq!(bytes.first(), Some(&b'S'), "not a sealed cell: {bytes:?}");
-    String::from_utf8(bytes[1..].iter().map(|b| b ^ 0x5a).collect()).unwrap()
-}
-
 /// `docs.body` is an encrypted text column, readable by the doc's team;
 /// `__e2ee_merge_resolutions` reads as its target row (R19). `sealed`:
 /// whether `body` is encrypted at all.

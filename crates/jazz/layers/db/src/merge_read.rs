@@ -1080,7 +1080,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => bytes,
             }));
         }
-        let sql = Sql::from(cell);
+        let sql = Sql::try_from(cell)?;
         column_from_sql(column, sql.as_ref(), &self.chunks).await
     }
 

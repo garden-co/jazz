@@ -612,11 +612,15 @@ pub enum Reason {
     /// §7).
     #[serde(rename = "malformed")]
     Malformed,
+    /// A text-merging or chunked write built on a version a history
+    /// truncation removed: it has no base to merge or apply over (code
+    /// `WriteRejected`, SPEC 4 §4.10).
+    BaseTruncated,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 22] = [
+    pub const ALL: [Reason; 23] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -639,6 +643,7 @@ impl Reason {
         Reason::AlreadyResolved,
         Reason::StaleInputs,
         Reason::Malformed,
+        Reason::BaseTruncated,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -674,6 +679,7 @@ impl Reason {
             Reason::AlreadyResolved => "already-resolved",
             Reason::StaleInputs => "stale-inputs",
             Reason::Malformed => "malformed",
+            Reason::BaseTruncated => "base_truncated",
         }
     }
 
