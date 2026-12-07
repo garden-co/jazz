@@ -113,6 +113,8 @@ impl JazzServerBuilder {
 
     /// What an Ed25519-only device-account sign-in still gets, set once the
     /// server starts as an app's backend sets it (`device-account-settings`).
+    /// Unset, a test server's new store starts at `accept` (not the stage a
+    /// new app's core decides), so tests of Ed25519 sign-in run as before.
     pub fn with_classical_keys(
         mut self,
         stage: crate::portable::device_account_keys::ClassicalKeys,
@@ -199,7 +201,12 @@ impl JazzServer {
             clock: auth_clock.clone(),
         };
 
-        let server_builder = ServerBuilder::new(app_id).with_auth_config(auth_config);
+        let server_builder = ServerBuilder::new(app_id)
+            .with_auth_config(auth_config)
+            .with_classical_keys(
+                classical_keys
+                    .unwrap_or(crate::portable::device_account_keys::ClassicalKeys::Accept),
+            );
         let mut server_builder =
             apply_storage_mode(server_builder, storage_data_dir, persistent_storage);
 

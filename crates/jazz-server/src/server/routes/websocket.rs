@@ -2402,6 +2402,7 @@ mod tests {
             })
             .with_storage(StorageBackend::InMemory)
             .with_schema(Schema::new())
+            .with_classical_keys(crate::portable::device_account_keys::ClassicalKeys::Accept)
             .build()
             .await
             .expect("build websocket test state")
