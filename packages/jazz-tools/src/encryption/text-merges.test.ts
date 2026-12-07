@@ -118,6 +118,7 @@ describe("encrypted text columns", () => {
     const reports: EncryptionReport[] = [
       { type: "merge-fallback", table: "tasks", id: "t", column: "body" },
       { type: "merge-mismatch", table: "tasks", id: "t", column: "body" },
+      { type: "merge-resolution-unreadable", table: "tasks", id: "t", column: "body" },
       {
         type: "merge-resolution-refused",
         table: "tasks",
@@ -129,6 +130,7 @@ describe("encrypted text columns", () => {
     expect(reports.map((report) => report.type)).toEqual([
       "merge-fallback",
       "merge-mismatch",
+      "merge-resolution-unreadable",
       "merge-resolution-refused",
     ]);
   });
