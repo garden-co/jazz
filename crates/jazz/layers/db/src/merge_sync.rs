@@ -441,13 +441,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let Some(image) = self.current_image(table, row, &[]).await? else {
             return Ok(false);
         };
-        let cell = |name: &str| {
-            image
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |name: &str| small_merge_cell(&merges, &image, name);
         let (
             Some(Sql::Blob(table_id)),
             Some(Sql::Blob(target)),
@@ -787,9 +781,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                     continue;
                 }
-                let role = image.cells.iter().find_map(|(name, cell)| {
-                    (name == merges.stored_name("role")).then(|| Sql::from(cell))
-                });
+                let role = small_merge_cell(&merges, &image, "role");
                 match role {
                     Some(Sql::Text(role)) if role == b"resolution" => resolved = true,
                     Some(Sql::Text(role)) if role == b"mark" => mark = Some(image.clone()),
@@ -807,16 +799,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 continue;
             };
-            let refs = ["base", "held", "sent"].map(|name| {
-                mark.cells.iter().find_map(|(cell_name, cell)| {
-                    (cell_name == merges.stored_name(name))
-                        .then(|| match Sql::from(cell) {
-                            Sql::Blob(bytes) => CellRef::decode(&bytes),
-                            _ => None,
-                        })
-                        .flatten()
-                })
-            });
+            let refs =
+                ["base", "held", "sent"].map(|name| match small_merge_cell(&merges, &mark, name) {
+                    Some(Sql::Blob(bytes)) => CellRef::decode(&bytes),
+                    _ => None,
+                });
             for cell in refs.into_iter().flatten() {
                 match cell {
                     CellRef::Sent(from, seq) => {
@@ -886,13 +873,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mine = self
             .images_where(&merges.stored, false, "_clock = ?1", &[&(seq as i64)])
             .await?;
-        let cell = |image: &Image, name: &str| {
-            image
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |image: &Image, name: &str| small_merge_cell(&merges, image, name);
         let mut targets = BTreeSet::new();
         for image in &mine {
             let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row)), Some(Sql::Blob(column_id))) = (
@@ -965,13 +946,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?;
         let mut out = Vec::new();
         for image in newer {
-            let cell = |name: &str| {
-                image
-                    .cells
-                    .iter()
-                    .find(|(cell, _)| cell == merges.stored_name(name))
-                    .map(|(_, cell)| Sql::from(cell))
-            };
+            let cell = |name: &str| small_merge_cell(&merges, &image, name);
             let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) =
                 (cell("tableId"), cell("rowId"))
             else {
@@ -1003,13 +978,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if image.table != merges.stored {
             return Ok(None);
         }
-        let cell = |name: &str| {
-            image
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |name: &str| small_merge_cell(&merges, image, name);
         let (Some(Sql::Blob(table_id)), Some(Sql::Blob(row))) = (cell("tableId"), cell("rowId"))
         else {
             return Ok(None);
@@ -1120,13 +1089,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if merge.table != merges.stored {
             return Ok(None);
         }
-        let cell = |name: &str| {
-            merge
-                .cells
-                .iter()
-                .find(|(cell, _)| cell == merges.stored_name(name))
-                .map(|(_, cell)| Sql::from(cell))
-        };
+        let cell = |name: &str| small_merge_cell(&merges, merge, name);
         let (
             Some(Sql::Blob(table_id)),
             Some(Sql::Blob(column_id)),
@@ -1194,6 +1157,30 @@ pub(crate) struct MergeRowOf {
     pub(crate) key: Vec<u8>,
     pub(crate) at: u64,
     pub(crate) role: String,
+}
+
+/// A small cell of a merge row's `image` (an identity, `branch`, `role`,
+/// `at`, `kind` or a ref), as stored, by `merges`' column `name`. Never
+/// `value` or `chain`: those may be chunked, and an image carries a
+/// chunked cell as its descriptor, which `Sql::from` reads as NULL. They
+/// are read whole through `Store::merge_value` (jazz#6589; the class:
+/// jazz#6591). A chunked cell here is a corrupt row: absent, never NULL.
+pub(crate) fn small_merge_cell(merges: &Table, image: &Image, name: &str) -> Option<Sql> {
+    debug_assert!(
+        !matches!(name, "value" | "chain"),
+        "`{name}` may be chunked: read it through `Store::merge_value`"
+    );
+    let (_, cell) = image
+        .cells
+        .iter()
+        .find(|(cell, _)| cell == merges.stored_name(name))?;
+    match cell {
+        Cell::Large(_) | Cell::Delta(_) => {
+            debug_assert!(false, "a chunked `{name}` in a merge row");
+            None
+        }
+        cell => Some(Sql::from(cell)),
+    }
 }
 
 /// A `FetchMergeInputs` a relay could not answer whole from its store yet.
