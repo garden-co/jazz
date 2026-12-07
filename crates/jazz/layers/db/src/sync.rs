@@ -5873,9 +5873,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                                 .into_iter()
                                 .filter(|value| !matches!(value, Sql::Null))
                                 .collect(),
-                            AlsoFrom::Fixed(value) => {
-                                Some(value.clone()).filter(|value| !matches!(value, Sql::Null)).into_iter().collect()
-                            }
+                            AlsoFrom::Fixed(value) => Some(value.clone())
+                                .filter(|value| !matches!(value, Sql::Null))
+                                .into_iter()
+                                .collect(),
                         };
                         if !values.is_empty() {
                             options.push((also.inner.clone(), values));
@@ -6771,7 +6772,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             {
                 cells.push((
                     name.clone(),
-                    self.enum_cell(&image.table, name, Sql::try_from(cell)?).await?,
+                    self.enum_cell(&image.table, name, Sql::try_from(cell)?)
+                        .await?,
                 ));
                 continue;
             }
@@ -15590,10 +15592,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let mut cells: Vec<(String, Vec<Sql>)> =
                         Vec::with_capacity(image.cells.len() + 1);
                     if !sets.is_empty() {
-                        cells.push((
-                            "id".to_owned(),
-                            vec![Sql::Blob(row.0.as_bytes().to_vec())],
-                        ));
+                        cells.push(("id".to_owned(), vec![Sql::Blob(row.0.as_bytes().to_vec())]));
                     }
                     for (column, cell) in &image.cells {
                         // A chunked cell keys as each cell this store

@@ -819,7 +819,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     continue;
                 }
                 let role = image.cells.iter().find_map(|(name, cell)| {
-                    (name == merges.stored_name("role")).then(|| cell.small()).flatten()
+                    (name == merges.stored_name("role"))
+                        .then(|| cell.small())
+                        .flatten()
                 });
                 match role {
                     Some(Sql::Text(role)) if role == b"resolution" => resolved = true,

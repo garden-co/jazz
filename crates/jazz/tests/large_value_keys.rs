@@ -12,8 +12,8 @@ use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, ReadTier,
-    SubscriptionEvent, SubscriptionStream, block_on, duplex,
+    Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, ReadTier, SubscriptionEvent,
+    SubscriptionStream, block_on, duplex,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{JoinCorrelation, Query};
@@ -38,9 +38,7 @@ fn open(node: u8, author: AuthorSubject) -> Db {
     // matching docs as support.
     let echoes = TableSchemaBuilder::new("echoes")
         .column("body", ColumnType::Text)
-        .policies(
-            allow_all_policies().with_select(exists("docs", vec![outer_eq("body", "body")])),
-        );
+        .policies(allow_all_policies().with_select(exists("docs", vec![outer_eq("body", "body")])));
     let schema = SchemaBuilder::new()
         .table(docs)
         .table(quotes)
@@ -83,17 +81,19 @@ fn insert(db: &Db, table: &str, n: u8, body: Value) {
 }
 
 fn insert_cells(db: &Db, table: &str, n: u8, cells: Vec<(&str, Value)>) {
-    block_on(db.insert(
-        table,
-        cells
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
-        InsertOptions {
-            row_id: Some(row(n)),
-            ..Default::default()
-        },
-    ))
+    block_on(
+        db.insert(
+            table,
+            cells
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+            InsertOptions {
+                row_id: Some(row(n)),
+                ..Default::default()
+            },
+        ),
+    )
     .unwrap();
 }
 
@@ -142,8 +142,7 @@ struct Live {
 impl Live {
     fn new(db: &Db, query: &Query) -> Live {
         let stream =
-            block_on(db.subscribe(&db.prepare_query(query).unwrap(), ReadOpts::default()))
-                .unwrap();
+            block_on(db.subscribe(&db.prepare_query(query).unwrap(), ReadOpts::default())).unwrap();
         let mut live = Live {
             stream,
             shown: BTreeSet::new(),
@@ -202,7 +201,10 @@ fn a_local_join_on_a_large_value_follows_its_joined_rows() {
     // The quote goes: so does the doc it joined.
     delete(&db, "quotes", 10);
     assert!(ids(&db, &quoted_docs()).is_empty());
-    assert!(live.drain().is_empty(), "a deleted joined row left its doc shown");
+    assert!(
+        live.drain().is_empty(),
+        "a deleted joined row left its doc shown"
+    );
 }
 
 /// The same, synced: a client's subscription to the join sees each write
@@ -227,7 +229,11 @@ fn a_synced_join_on_a_large_value_follows_its_joined_rows() {
 
     update(&writer, "quotes", 10, large(2));
     pump(&server, &[&reader, &writer]);
-    assert_eq!(live.drain(), &BTreeSet::from([row(2)]), "a joined row moved");
+    assert_eq!(
+        live.drain(),
+        &BTreeSet::from([row(2)]),
+        "a joined row moved"
+    );
 
     delete(&writer, "quotes", 10);
     pump(&server, &[&reader, &writer]);
@@ -267,7 +273,11 @@ fn a_synced_join_on_two_large_values_follows_its_joined_rows() {
 
     update(&writer, "quotes", 10, large(2));
     pump(&server, &[&reader, &writer]);
-    assert_eq!(live.drain(), &BTreeSet::from([row(2)]), "a joined row moved");
+    assert_eq!(
+        live.drain(),
+        &BTreeSet::from([row(2)]),
+        "a joined row moved"
+    );
 
     delete(&writer, "quotes", 10);
     pump(&server, &[&reader, &writer]);
@@ -306,4 +316,43 @@ fn a_policy_correlated_on_a_large_value_follows_its_evidence() {
     delete(&writer, "docs", 3);
     pump(&server, &[&reader, &writer]);
     assert!(live.drain().is_empty(), "the evidence deleted");
+}
+
+/// Edits to joined large values reach the subscriber: an edit is a new
+/// cell over the same tree (SPEC 19.3), so an appended quote no longer
+/// joins its doc, and the same append to the doc joins them again. The
+/// edits cross the wire as deltas; the server keys and follows the cells
+/// they made.
+#[test]
+fn a_synced_join_on_a_large_value_follows_edits() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let reader = open(1, user(1));
+    let writer = open(2, user(2));
+    connect(&server, &reader, user(1));
+    connect(&server, &writer, user(2));
+    insert(&writer, "docs", 1, large(1));
+    insert(&writer, "quotes", 10, large(1));
+    pump(&server, &[&reader, &writer]);
+    let mut live = Live::new(&reader, &quoted_docs());
+    pump(&server, &[&reader, &writer]);
+    assert_eq!(live.drain(), &BTreeSet::from([row(1)]));
+
+    let append = |table: &str, n: u8| {
+        block_on(writer.append_value(table, row(n), "body", " and more".into())).unwrap();
+        pump(&server, &[&reader, &writer]);
+    };
+    append("quotes", 10);
+    assert_eq!(ids(&server, &quoted_docs().select(["id"])), BTreeSet::new());
+    assert!(live.drain().is_empty(), "the quote was edited away");
+
+    append("docs", 1);
+    assert_eq!(
+        ids(&server, &quoted_docs().select(["id"])),
+        BTreeSet::from([row(1)])
+    );
+    assert_eq!(
+        live.drain(),
+        &BTreeSet::from([row(1)]),
+        "the doc edited to match"
+    );
 }
