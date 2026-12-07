@@ -215,13 +215,13 @@ restored key or a second device publishes again with no effect and signs in the 
 your app code changes.
 
 Older clients keep signing in with Ed25519, and so does an updated one whose backend predates
-published keys. Which of those sign-ins your app still accepts is `localFirst.classicalKeys` on
+published keys. Which of those sign-ins your app still accepts is `deviceAccounts.classicalKeys` on
 `createJazz`:
 
 ```ts title="jazz.ts"
 export const jazz = createJazz({
   // ...
-  localFirst: { classicalKeys: "unpublished-only" },
+  deviceAccounts: { classicalKeys: "unpublished-only" },
 });
 ```
 
@@ -237,23 +237,35 @@ export const jazz = createJazz({
   either starts a new device account, or, if they had signed up, signs in with your auth and gets
   their data through the account their sign-in is linked to.
 
-`await jazz.localFirst.keyCounts()` tells you how far the switch has gone before you tighten it:
+`await jazz.deviceAccounts.keyCounts()` tells you how far the switch has gone before you tighten it:
 
 ```ts
-const { total, published, unpublished, classicalKeys } = await jazz.localFirst.keyCounts();
+const { total, published, unpublished, classicalKeys } = await jazz.deviceAccounts.keyCounts();
 ```
 
 The Inspector's Sessions page shows the same counts. Only counts are kept: nothing new about who.
 
 A refused sign-in answers HTTP 426 (`post_quantum_required`). An updated client reports it
-as an auth failure with reason `"update_required"` (and `LocalFirstUpdateRequiredError` from a sign-in
+as an auth failure with reason `"update_required"` (and `DeviceAccountUpdateRequiredError` from a sign-in
 that publishes): tell the user to update the app. An older client sees a plain failed sign-in.
 
 `createJazz` sends the setting to its core when it starts, whatever the store (`sqlite()`, `memory()`,
-`remote()`, `vercel()`, Durable Objects, Rivet), and the core keeps it with its data. If several
-backends share a core, give them the same value: each sends its own, and a backend warns when the
-core's differs from its own. Leaving the option unset sends nothing and keeps what the core has
-(`jazz.localFirst.keyCounts()` shows it).
+`remote()`, `vercel()`, Durable Objects, Rivet), and the core keeps it with its data. The option only
+ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"refuse"`): a backend
+that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
+in force and logs a warning. If several backends share a core, give them the same value. Leaving the
+option unset sends nothing and keeps what the core has (`jazz.deviceAccounts.keyCounts()` shows it).
+
+To lower it on purpose, call `setClassicalKeys` once, from an admin route or a script, not on every
+start:
+
+```ts
+await jazz.deviceAccounts.setClassicalKeys("unpublished-only"); // resolves with the setting now in force
+```
+
+Once an account has published, `db.getDeviceAccountProof()` returns a post-quantum proof too, and only
+`createJazz` from this version on checks it (`forReqUser`, `accountFor`, `withAttribution`). If more
+than one backend checks these proofs, update all of them before your clients.
 
 Under `"accept"` and `"unpublished-only"` an account is only as safe as Ed25519 for whoever can still
 sign in with it. Data encrypted end to end is not covered by this switch yet.

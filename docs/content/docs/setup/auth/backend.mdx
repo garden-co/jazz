@@ -439,11 +439,11 @@ signing in to a linked account, so a leaked key doesn't give access to a linked 
 linking. Users then need their normal sign-in, which may prevent them from reopening the account
 while offline.
 
-`localFirst.classicalKeys` on `createJazz` decides which device accounts may still sign in with
+`deviceAccounts.classicalKeys` on `createJazz` decides which device accounts may still sign in with
 their Ed25519 key alone once updated clients sign in with a post-quantum key: `"accept"` (the
 default), `"unpublished-only"` or `"refuse"`. See
 [Post-quantum sign-in](/docs/setup/auth/device-accounts#post-quantum-sign-in) for what each does and
-`jazz.localFirst.keyCounts()` for how many accounts have switched.
+`jazz.deviceAccounts.keyCounts()` for how many accounts have switched.
 
 To link from your own backend code instead, for example a second identity your auth issued, call:
 
