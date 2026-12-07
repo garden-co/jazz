@@ -2932,6 +2932,12 @@ pub(crate) struct Client {
     /// settlement: the serving half runs again in the same tick, so a
     /// relay's subscribers see it without waiting for another tick.
     relay_ready: bool,
+    /// As a relay: sessions' Global fates held until `known` covers
+    /// them, in the order they came (see [`HeldFate`]).
+    held_fates: Vec<HeldFate>,
+    /// As a relay holding fates: its last ask for its upstream's position
+    /// (see [`Db::ask_position_for_held_fates`]).
+    position_probe: Option<PositionProbe>,
     /// The server said it has not admitted this client's schema version.
     unadmitted: bool,
     /// This store committed writes before it became a replica (see
@@ -2992,6 +2998,63 @@ pub(crate) struct Relayed {
 /// A session's commit a relay uploads: (session, the commit's id, the rows
 /// it wrote).
 type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
+
+/// As a relay: a session's Global `Fate` held back while the position its
+/// commit landed at is past what this relay knows (its `known`), with
+/// what ships with it. The session reads through this relay, which answers
+/// at `known`: told the commit is Global earlier, the session could read
+/// at a cut without it and find its own accepted row past that cut. So a
+/// session's Global means a read through its relay sees the write. Released
+/// once `known` covers it, or when no later position can come (see
+/// [`Client::holds_fates`]).
+struct HeldFate {
+    /// Where the commit landed at the authority.
+    at: u64,
+    session: usize,
+    fate: SyncMessage,
+    touched: Vec<(String, RowUuid, Vec<u8>)>,
+    committed: Vec<(String, RowUuid, Vec<u8>, Rank)>,
+    echoes: Vec<Echo>,
+}
+
+/// A relay's asks for its upstream's position while it holds sessions'
+/// fates (see [`Db::ask_position_for_held_fates`]). Times are the store's
+/// clock (Unix ms: its configured or test clock, as commit stamps read).
+struct PositionProbe {
+    /// When this relay began asking for the fates it now holds.
+    since: u64,
+    /// Whether it said, once, that it held them past
+    /// [`POSITION_PROBE_SLOW_AFTER_MS`].
+    logged: bool,
+    /// The ask in flight: its link ([`Client::connection`]), read and
+    /// table.
+    asking: Option<(u64, u64, String)>,
+    /// The link it asked on, and the tables that link refused to read:
+    /// another is asked, and none once each was refused.
+    refused: (u64, BTreeSet<String>),
+    /// The wait before asking again once an ask is answered with fates
+    /// still held.
+    wait: u64,
+    /// When to ask next (`None`: not before something changes).
+    next: Option<u64>,
+}
+
+/// The first wait (ms) before a relay asks again for its upstream's
+/// position, doubling to [`POSITION_PROBE_LAST_MS`] while its fates stay
+/// held, and to [`POSITION_PROBE_SLOW_MS`] once they have been held for
+/// [`POSITION_PROBE_SLOW_AFTER_MS`].
+const POSITION_PROBE_FIRST_MS: u64 = 100;
+const POSITION_PROBE_LAST_MS: u64 = 5_000;
+const POSITION_PROBE_SLOW_AFTER_MS: u64 = 60_000;
+const POSITION_PROBE_SLOW_MS: u64 = 60_000;
+
+/// What ships with a held fate, gathered before the fate is made.
+#[derive(Default)]
+struct HeldShipping {
+    touched: Vec<(String, RowUuid, Vec<u8>)>,
+    committed: Vec<(String, RowUuid, Vec<u8>, Rank)>,
+    echoes: Vec<Echo>,
+}
 
 /// The relations among `arrays` that a row needs to be admitted, nested
 /// ones too, reduced to what admits it: no columns, no partial reads.
@@ -10056,6 +10119,18 @@ impl Client {
         link.reported && link.hint == RemoteLinkHint::NoServer
     }
 
+    /// Whether a session's Global fate landed `at` waits for this relay's
+    /// position to cover it ([`HeldFate`]). Not when one never will: its
+    /// host says there is no server, it is stranded, or its upstream
+    /// serves another authority history. Those release what is held.
+    fn holds_fates(&self, at: u64) -> bool {
+        // A stranded store never holds one: it refuses every upstream from
+        // the moment it becomes a replica, so no fate reaches it. Checked
+        // all the same, so a later way to strand a relay cannot hold fates
+        // forever.
+        at > self.known && !self.no_server() && !self.stranded && self.authority_changed().is_none()
+    }
+
     fn new(node: [u8; 16]) -> Self {
         let hint = Rc::new(StdCell::new(Link {
             hint: RemoteLinkHint::NoServer,
@@ -10099,6 +10174,8 @@ impl Client {
             arrived: false,
             relayed_fetches: Vec::new(),
             relay_ready: false,
+            held_fates: Vec::new(),
+            position_probe: None,
             unadmitted: false,
             stranded: false,
             uncatalogued: None,
@@ -12202,6 +12279,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let conn = self.inner.without_overlay().conn.clone();
         conn.db_scope("sync_tick", async || self.client_apply().await)
             .await?;
+        // What this tick's position (`ConnectionSettled`) or link now
+        // covers of the sessions' held Global fates goes out with it.
+        self.inner.without_overlay().release_held_fates();
+        self.ask_position_for_held_fates().await?;
         self.notify().await;
         let arrived = {
             let inner = self.inner.without_overlay();
@@ -12918,11 +12999,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 else {
                                     continue;
                                 };
-                                // Reconcile the writer at settlement even
-                                // without a live subscription. Acceptance may
-                                // have merged concurrent upstream changes;
-                                // refusal restores the upstream versions.
-                                session.touched.extend(rows);
                                 let outcome = match &fate {
                                     Ok(()) if accepted => {
                                         Outcome::accepted(landed.seq, accepted_at)
@@ -12937,11 +13013,31 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         error: wire_error(error),
                                     },
                                 };
-                                session.outbox.push(SyncMessage::Fate {
+                                let fate = SyncMessage::Fate {
                                     id: session_id,
                                     outcome,
                                     global,
-                                });
+                                };
+                                // A Global acceptance past what this relay
+                                // knows waits for its position, rows and
+                                // all (see `HeldFate`).
+                                if accepted && global && client.holds_fates(landed.seq) {
+                                    client.held_fates.push(HeldFate {
+                                        at: landed.seq,
+                                        session: index,
+                                        fate,
+                                        touched: rows,
+                                        committed: Vec::new(),
+                                        echoes: Vec::new(),
+                                    });
+                                    continue;
+                                }
+                                // Reconcile the writer at settlement even
+                                // without a live subscription. Acceptance may
+                                // have merged concurrent upstream changes;
+                                // refusal restores the upstream versions.
+                                session.touched.extend(rows);
+                                session.outbox.push(fate);
                             }
                         }
                     }
@@ -13722,6 +13818,39 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         client.reset_reads(None);
     }
 
+    /// Sends sessions the Global fates this relay held (see [`HeldFate`])
+    /// that its position now covers, or all of them once no later
+    /// position can come; the serving half runs again for them this tick.
+    fn release_held_fates(&self) {
+        let released = {
+            let Some(mut client) = self.client_mut() else {
+                return;
+            };
+            let client = &mut *client;
+            if client.held_fates.is_empty() {
+                return;
+            }
+            let (keep, released): (Vec<_>, Vec<_>) = std::mem::take(&mut client.held_fates)
+                .into_iter()
+                .partition(|held| client.holds_fates(held.at));
+            client.held_fates = keep;
+            client.relay_ready |= !released.is_empty();
+            released
+        };
+        let mut sessions = self.sessions.borrow_mut();
+        for held in released {
+            // A session that went away took its held fates with it
+            // (`forget_relayed`).
+            let Some(session) = sessions.get_mut(held.session).filter(|s| s.open) else {
+                continue;
+            };
+            session.committed.extend(held.committed);
+            session.touched.extend(held.touched);
+            session.echoes.extend(held.echoes);
+            session.outbox.push(held.fate);
+        }
+    }
+
     /// Session `index` closed: what this relay owed it is dropped, so a
     /// later session in its slot is not handed it.
     fn forget_relayed(&self, index: usize) {
@@ -13729,6 +13858,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return;
         };
         let client = &mut *client;
+        client.held_fates.retain(|held| held.session != index);
         let answers = &mut client.answers;
         let reads = &mut client.reads;
         client.relayed_fetches.retain(|fetch| {
@@ -18242,27 +18372,44 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     (seq, at) if seq == through && !resent && result.is_ok() => Some(at as u64),
                     _ => None,
                 };
+                // A resend of a commit this relay already settled upstream,
+                // past what the relay knows: its Global fate, and the rows
+                // that ship with it, wait for the relay's position (see
+                // `HeldFate`), as the first fate did.
+                let mut held = (result.is_ok()
+                    && landed.accepted()
+                    && inner
+                        .client()
+                        .is_some_and(|client| client.holds_fates(landed.seq)))
+                .then(HeldShipping::default);
                 {
                     let session = &mut inner.sessions.borrow_mut()[index];
+                    let holding = held.is_some();
+                    let (committed, touched) = match held.as_mut() {
+                        Some(held) => (&mut held.committed, &mut held.touched),
+                        None => (&mut Vec::new(), &mut Vec::new()),
+                    };
                     if result.is_ok() {
-                        session
-                            .committed
-                            .extend(rows.iter().map(|(table, row, key)| {
-                                (
-                                    table.clone(),
-                                    *row,
-                                    key.clone(),
-                                    versioned(landed, node, tx),
-                                )
-                            }));
+                        committed.extend(rows.iter().map(|(table, row, key)| {
+                            (
+                                table.clone(),
+                                *row,
+                                key.clone(),
+                                versioned(landed, node, tx),
+                            )
+                        }));
                     }
                     // An accepted commit's rows reconcile as any written row
                     // (and its write-only rows as written); a refused one's
                     // only refresh what the client may read.
                     if result.is_ok() {
-                        session.touched.extend(rows.iter().cloned());
+                        touched.extend(rows.iter().cloned());
                     } else {
                         session.refused.extend(rows.iter().cloned());
+                    }
+                    if !holding {
+                        session.committed.append(committed);
+                        session.touched.extend(touched.drain(..));
                     }
                 }
                 // A relay's accepted commit is final once its upstream
@@ -18301,9 +18448,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     // A replica's last word ships its versions instead.
                     if result.is_ok() && global {
                         let session = &mut inner.sessions.borrow_mut()[index];
+                        let echoes = match held.as_mut() {
+                            Some(held) => &mut held.echoes,
+                            None => &mut session.echoes,
+                        };
                         for Echoable { row: row_key, op } in echoable {
                             let (table, row, key) = row_key;
-                            session.echoes.push(Echo {
+                            echoes.push(Echo {
                                 id,
                                 op,
                                 table,
@@ -18329,7 +18480,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     // it goes at once, even ahead of held acceptances: a
                     // session settles each commit by its own fate, and a
                     // refusal must reach it while persisting keeps failing.
-                    if accepted && !global {
+                    if let Some(held) = held {
+                        inner
+                            .client_mut()
+                            .expect("a relay holds fates")
+                            .held_fates
+                            .push(HeldFate {
+                                at: landed.seq,
+                                session: index,
+                                fate,
+                                touched: held.touched,
+                                committed: held.committed,
+                                echoes: held.echoes,
+                            });
+                    } else if accepted && !global {
                         inner.push_durability_ack(index, fate);
                     } else {
                         inner.sessions.borrow_mut()[index].outbox.push(fate);
@@ -19325,6 +19489,187 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let echoable = echoable(&ops, &by_row, &rows, &on, &previous, &merged);
         self.notify().await;
         Ok((rows, echoable))
+    }
+
+    /// A relay still holding sessions' fates (see [`HeldFate`]) after its
+    /// tick asks its upstream for its position: an empty one-shot read of a
+    /// held commit's table (else of another table), whose settle the
+    /// upstream follows with the connection's position
+    /// (`ConnectionSettled`). A link that delivers nothing sends none by
+    /// itself, so a fate held across a reconnect, or for a resend after a
+    /// restart, would otherwise wait for unrelated reads.
+    ///
+    /// Asked at once on each link. Answered with fates still held (the
+    /// upstream's position lags where they landed: a sharded gateway, a
+    /// cross-shard hold), asked again after a wait doubling from
+    /// [`POSITION_PROBE_FIRST_MS`] to [`POSITION_PROBE_LAST_MS`], and to
+    /// [`POSITION_PROBE_SLOW_MS`] once held for
+    /// [`POSITION_PROBE_SLOW_AFTER_MS`], when it is also logged once.
+    /// Refused (the link cannot read that table, as with schema skew),
+    /// another table is asked at once; once every table was refused on a
+    /// link, it asks nothing more there.
+    async fn ask_position_for_held_fates(&self) -> Result<(), Error> {
+        let inner = self.inner.without_overlay();
+        let now = inner.hlc_clock_ms();
+        let table = {
+            let Some(mut client) = inner.client_mut() else {
+                return Ok(());
+            };
+            let client = &mut *client;
+            if client.held_fates.is_empty() {
+                if let Some((_, read, _)) =
+                    client.position_probe.take().and_then(|probe| probe.asking)
+                {
+                    client.answers.remove(&read);
+                }
+                return Ok(());
+            }
+            if client.hint.get().detached {
+                return Ok(());
+            }
+            let connection = client.connection;
+            let held = client.held_fates.len();
+            let probe = client.position_probe.get_or_insert(PositionProbe {
+                since: now,
+                logged: false,
+                asking: None,
+                refused: (connection, BTreeSet::new()),
+                wait: POSITION_PROBE_FIRST_MS,
+                next: Some(now),
+            });
+            if !probe.logged && now.saturating_sub(probe.since) >= POSITION_PROBE_SLOW_AFTER_MS {
+                probe.logged = true;
+                tracing::warn!(
+                    target: "jazz::sync",
+                    held,
+                    held_ms = now.saturating_sub(probe.since),
+                    "a relay holds its sessions' Global fates: its upstream's position does \
+                     not cover where their commits landed",
+                );
+            }
+            // A new link: what an older one refused or was asked no longer
+            // counts, and it is asked at once.
+            if probe.refused.0 != connection {
+                probe.refused = (connection, BTreeSet::new());
+                if let Some((_, read, _)) = probe.asking.take() {
+                    client.answers.remove(&read);
+                }
+                probe.wait = POSITION_PROBE_FIRST_MS;
+                probe.next = Some(now);
+            }
+            if let Some((_, read, table)) = probe.asking.take() {
+                match client.answers.get(&read) {
+                    // Still asking.
+                    Some(None) => {
+                        probe.asking = Some((connection, read, table));
+                        return Ok(());
+                    }
+                    // Answered below the held fates: ask again after the wait.
+                    Some(Some(Ok(_))) => {
+                        probe.next = Some(now + probe.wait);
+                        let cap = if now.saturating_sub(probe.since) >= POSITION_PROBE_SLOW_AFTER_MS
+                        {
+                            POSITION_PROBE_SLOW_MS
+                        } else {
+                            POSITION_PROBE_LAST_MS
+                        };
+                        probe.wait = (probe.wait * 2).min(cap);
+                    }
+                    // Refused: another table, at once.
+                    Some(Some(Err(_))) => {
+                        probe.refused.1.insert(table);
+                        probe.next = Some(now);
+                    }
+                    // Its answer slot went with its link.
+                    None => probe.next = Some(now),
+                }
+                client.answers.remove(&read);
+            }
+            match probe.next {
+                None => return Ok(()),
+                Some(at) if now < at => {
+                    // Never further off than a wait: a clock stepped back
+                    // (a device's time changed) would otherwise put the
+                    // ask off by the step.
+                    let at = at.min(now + probe.wait);
+                    probe.next = Some(at);
+                    inner
+                        .wakes
+                        .wake_at(Instant::now() + std::time::Duration::from_millis(at - now));
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+            // A held commit's table first, then the others by name; none
+            // the link refused.
+            let tables = &inner.owner().tables;
+            let held_tables = client.held_fates.iter().filter_map(|held| {
+                let (stored, ..) = held.touched.first()?;
+                tables
+                    .values()
+                    .find(|table| &table.stored == stored)
+                    .map(|table| table.name.clone())
+            });
+            let mut others: Vec<String> = tables.values().map(|table| table.name.clone()).collect();
+            others.sort();
+            let Some(table) = held_tables
+                .chain(others)
+                .find(|table| !probe.refused.1.contains(table))
+            else {
+                // Every table refused on this link: nothing to ask it.
+                probe.next = None;
+                tracing::warn!(
+                    target: "jazz::sync",
+                    held,
+                    "a relay holding its sessions' Global fates cannot ask its upstream \
+                     for its position: the link refused every table",
+                );
+                return Ok(());
+            };
+            probe.next = None;
+            table
+        };
+        let query = Query::from(table.as_str()).limit(0);
+        let binding = BTreeMap::new();
+        let id = {
+            let client = &mut *inner.client_mut().expect("client");
+            let id = client.next_id;
+            client.next_id += 1;
+            client.answers.insert(id, None);
+            let connection = client.connection;
+            if let Some(probe) = client.position_probe.as_mut() {
+                probe.asking = Some((connection, id, table));
+            }
+            id
+        };
+        let since = inner
+            .register_once_read(
+                id,
+                &query,
+                &binding,
+                false,
+                &ReadViewSourceSpec::Current,
+                None,
+            )
+            .await;
+        let client = &mut *inner.client_mut().expect("client");
+        client
+            .port
+            .queues
+            .outbox
+            .borrow_mut()
+            .push(SyncMessage::Read {
+                id,
+                query: Box::new(query),
+                binding,
+                include_deleted: false,
+                tier: ReadTier::Remote,
+                wait: None,
+                view: Box::new(ReadViewSourceSpec::Current),
+                since,
+                span: ReadSpan::Once { at: None },
+            });
+        Ok(())
     }
 
     /// One tick for both roles.
