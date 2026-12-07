@@ -19,7 +19,7 @@ either order. It can be optional.
 </include>
 
 - Everyone who may update a row may save a merge of it, so give the table an `update` rule. A
-  member who may only read sees merged values but never saves them.
+  member who may only read sees merged values, but the server refuses the merges they save.
 - An encrypted text column can't have `equality: true`, so you can't filter by it.
 - The strategy is part of how the column is encrypted. To change it later, add a new column and
   copy the text over.
@@ -44,6 +44,7 @@ Then one device that may update the row saves the merged value, encrypted, so th
 need to merge it again:
 
 - Usually it's the device whose edit was merged, right after its write reaches the server.
+- A device that writes the row again saves the row's unsaved merges first.
 - Otherwise, a device that has the row open in a live query saves it after a few seconds.
 - A one-off read never saves a merge.
 
@@ -80,39 +81,46 @@ Swift and Kotlin, `db.Encryption().Reports(ctx)` in Go, `take_reports()` in Rust
 
 - `merge-fallback`: a merge would take too long, so the later write was kept whole, as a plain
   text column does. The other edit stays in the row's history.
-- `merge-resolution-refused`: the server refused a merge this device saved. Other devices keep
-  showing the merge, and one of them saves it.
+- `merge-resolution-refused`: the server refused a merge this device saved, and this device won't
+  try that merge again. Devices keep showing the merge, computing it themselves, until one that may
+  update the row saves it.
 - `merge-mismatch`: a saved merge differs from the one this device computes. Jazz shows the saved
   one. This check is off in apps and on in Jazz's own tests.
 - `merge-resolution-unreadable`: a merge another device saved doesn't decrypt on this device, so
   this device computes it from the earlier versions instead.
 
 `db.encryption.mergeResolutionMetrics()` counts the merges this device has seen and saved, and how
-long the oldest unsaved one has been waiting, for your dashboards.
+long the oldest unsaved one has been waiting, for your dashboards. It's `mergeResolutionMetrics()`
+in Swift and Kotlin, `MergeResolutionMetrics(ctx)` in Go and `merge_resolution_metrics()` in Rust.
 
 ## Sizes and limits
 
 An encrypted text column is stored and synced as one value: each edit sends the whole encrypted
-text, and each device that merges reads the whole text. That suits notes and short documents:
+text, and each device that merges reads the whole text. That suits notes and short documents. As a
+rough guide, estimated from our benchmarks of 1 KB to 875 KB notes with two or more writers:
 
 - With many people editing the same text at once, keep it to about 4 KB (about a page of prose).
-- With one or two people editing it, about 30 KB works well.
+- With one or two people editing it, up to about 30 KB works well.
 - Longer documents, or documents many people edit live, aren't a good fit yet: they need
   encrypted edits synced on their own, which Jazz doesn't do yet. Split a long document into
   several rows, such as one per section, or keep it in a plain text column.
 
 Also:
 
-- Text splices, reading a range of the text and streaming a large document in pages aren't
-  supported on encrypted text columns yet.
-- Every device that reads a merge it hasn't seen saved computes it, once.
+- Writing text splices, reading a range of the text and streaming a large document in pages aren't
+  supported on encrypted text columns yet. Live queries still get splices of the changes.
+- Every device that reads a merge no device has saved yet computes it. It keeps recent results in
+  memory, so it doesn't compute the same merge again on every read.
 - Store [anchors and ranges](/docs/writing/text#anchors-and-ranges) for an encrypted text column in
   an encrypted column too, such as an encrypted JSON column. They contain words of the text around
   them, so a plain column would show those words to the server.
-- Roll it out in order. Every client, relay and server of your app must run a Jazz version that
-  supports encrypted text before you deploy the column: upgrade your servers and relays first,
-  then release your app's clients, and deploy the column last. Once the column is deployed, a
-  client on an older Jazz can't open the app at all, and the server refuses to sync it with one.
+- Roll it out in order:
+  1. Upgrade your servers and relays first: a client of an app with an encrypted text column
+     refuses to connect to a server or relay that doesn't support encrypted text.
+  2. Release your app's clients on a Jazz version that supports it.
+  3. Deploy the column once clients on an older Jazz are gone. Mobile users may not update for a
+     while. From then on, an older client can't open the app at all, because it can't read the
+     schema. This can't be undone, even by dropping the column.
 
 ## What the server sees
 
@@ -120,7 +128,8 @@ The server still never sees the text and holds no key. For an encrypted text col
 
 - that a write needed a merge, and when;
 - when the merge was saved, and by which user, which tells it that user was online with the row
-  open;
+  open. A member who may only read the row tries to save a merge once, and the server refuses it,
+  which tells it the same about them;
 - how long each merged value is, which it would learn at the next write anyway, since an encrypted
   value is as long as its text.
 
