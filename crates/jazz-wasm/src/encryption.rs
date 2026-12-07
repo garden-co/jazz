@@ -135,15 +135,18 @@ fn error(message: impl AsRef<str>) -> JsValue {
 }
 
 /// A self-signed proof as JavaScript passes it: `{ token, claimedAuthor,
-/// appId?, founding? }`. `appId` is the audience the token is signed for,
-/// when it is not the app the open is for (a browser signs for its endpoint
-/// and encrypts under its app's id); `founding` the namespace its device
-/// account was founded in, when that is not the audience.
+/// appId?, founding?, publishedKey? }`. `appId` is the audience the token is
+/// signed for, when it is not the app the open is for (a browser signs for its
+/// endpoint and encrypts under its app's id); `founding` the namespace its
+/// device account was founded in, when that is not the audience;
+/// `publishedKey` the account's published composite key, for a composite
+/// token (as NAPI's encrypted open takes it).
 pub(crate) struct SessionProof {
     token: Option<String>,
     author: Option<String>,
     app_id: Option<String>,
     founding: Option<String>,
+    published_key: Option<Vec<u8>>,
 }
 
 impl SessionProof {
@@ -153,11 +156,16 @@ impl SessionProof {
                 .ok()
                 .and_then(|value| value.as_string())
         };
+        let published_key = js_sys::Reflect::get(proof, &JsValue::from_str("publishedKey"))
+            .ok()
+            .filter(|value| value.is_instance_of::<js_sys::Uint8Array>())
+            .map(|value| js_sys::Uint8Array::from(value).to_vec());
         Self {
             token: field("token"),
             author: field("claimedAuthor"),
             app_id: field("appId"),
             founding: field("founding"),
+            published_key,
         }
     }
 
@@ -170,7 +178,7 @@ impl SessionProof {
                 app_id: self.app_id.as_deref().unwrap_or(app_id),
                 founding: self.founding.as_deref(),
                 claimed_author,
-                published_key: None,
+                published_key: self.published_key.as_deref(),
             },
             _ => OpenAs::Untrusted,
         }

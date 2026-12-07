@@ -175,6 +175,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
         app_id.to_owned(),
         claimed_author.clone(),
         None,
+        None,
     )
     .expect("open with a verified device-account proof");
 
