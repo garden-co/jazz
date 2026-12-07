@@ -4944,6 +4944,132 @@ mod tests {
         core.shutdown().await;
     }
 
+    /// The native socket applies the stage to a relayed device-account
+    /// guest's own proof. Under `accept` its Ed25519-only proof is admitted;
+    /// after the stage is raised to `refuse` on the running core, the same
+    /// guest is refused as `PostQuantumRequired` (tag 6), and its composite
+    /// proof, checked against its published key, is admitted.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn a_native_socket_stages_a_device_account_guest() {
+        use crate::server::testing::JazzServer;
+        use jazz::tools::identity::{
+            DEVICE_ACCOUNT_ISSUER, derive_user_id, mint_jazz_composite_token_at,
+            mint_jazz_self_signed_token, sign_device_account_key_publish,
+        };
+        let schema = SchemaBuilder::new()
+            .table(
+                PublicTableSchema::builder("todos")
+                    .column("title", ColumnType::Text)
+                    .policies(public_table_policies()),
+            )
+            .build();
+        let core = JazzServer::start_with_schema(schema)
+            .await
+            .expect("start test server");
+        let seed = [0x6b; 32];
+        let app = core.app_id().to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let subject = derive_user_id(&seed).to_string();
+        let identity = AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+            .unwrap()
+            .with_account(jazz::account_registry::device_account_id(
+                *core.app_id().uuid(),
+                &subject,
+            ));
+        let client = crate::http_client();
+        let admin = |operation: &str, body: serde_json::Value| {
+            client
+                .post(format!(
+                    "{}/apps/{}/admin/accounts/{operation}",
+                    core.base_url(),
+                    core.app_id()
+                ))
+                .header("x-jazz-admin-secret", JazzServer::ADMIN_SECRET)
+                .json(&body)
+                .send()
+        };
+        let published = admin(
+            "publish-device-account-key",
+            serde_json::to_value(sign_device_account_key_publish(&seed, &app, now).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(published.status(), reqwest::StatusCode::OK);
+
+        let first_frames = |token: String| {
+            let prelude = serde_json::json!({
+                "peer_identity": identity.canonical(),
+                "bundle": core.latest_bundle(),
+                "auth": { "jwt_token": token, "backend_secret": JazzServer::BACKEND_SECRET },
+            });
+            let url = format!("ws://127.0.0.1:{}/apps/{}/ws", core.port(), core.app_id());
+            async move {
+                let (mut ws, _) = connect_async(url).await.expect("connect");
+                ws.send(WsMessage::Binary(prelude.to_string().into_bytes().into()))
+                    .await
+                    .expect("send prelude");
+                ws.send(WsMessage::Binary(
+                    ws_client_hello_batch_with_features(
+                        current_wire_features() | jazz::wire::FEATURE_TYPED_ERROR_REASON,
+                    )
+                    .into(),
+                ))
+                .await
+                .expect("send hello");
+                match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                    // As a client that offered typed reasons reads them.
+                    Ok(Some(Ok(WsMessage::Binary(bytes)))) => {
+                        postcard::from_bytes::<Vec<Vec<u8>>>(&bytes)
+                            .expect("frame batch")
+                            .iter()
+                            .map(|frame| {
+                                jazz::wire::decode_frame_with_error_reason(frame).expect("frame")
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+        };
+        let admitted = |frames: &[WireFrame]| matches!(frames, [WireFrame::Hello(_), ..]);
+        let ed25519 =
+            || mint_jazz_self_signed_token(&seed, DEVICE_ACCOUNT_ISSUER, &app, 3600).unwrap();
+
+        let before = first_frames(ed25519()).await;
+        assert!(admitted(&before), "accept admits Ed25519: {before:?}");
+
+        let raised = admin(
+            "device-account-settings",
+            serde_json::json!({ "classicalKeys": "refuse" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raised.status(), reqwest::StatusCode::OK);
+
+        let refused = first_frames(ed25519()).await;
+        let reason = refused.iter().find_map(|frame| match frame {
+            WireFrame::Error(error) => Some(error.reason),
+            _ => None,
+        });
+        assert_eq!(
+            reason,
+            Some(Some(jazz::wire::WireErrorReason::PostQuantumRequired)),
+            "{refused:?}"
+        );
+        let composite =
+            first_frames(mint_jazz_composite_token_at(&seed, &app, 3600, now).unwrap()).await;
+        assert!(
+            admitted(&composite),
+            "refuse admits the composite: {composite:?}"
+        );
+        core.shutdown().await;
+    }
+
     /// A browser guest founded under its endpoint (any bundle before the
     /// app-id founding) keeps that account: its client keeps stating no
     /// founding, and is admitted as the same account every time. Stating the

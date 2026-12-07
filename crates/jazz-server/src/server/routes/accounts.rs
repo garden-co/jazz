@@ -243,13 +243,15 @@ pub(super) async fn login_or_register_for_admin(
     Json(request): Json<IdentityRequest>,
 ) -> Result<Json<AccountResponse>, Failure> {
     validate_vouching_backend(&headers, &state)?;
-    accounts::require_external_identity(&request.identity).map_err(fail)?;
+    // The stage before the identity's kind, as the portable route orders
+    // them: an Ed25519-only device account the stage refuses is told 426.
     require_stage(
         &state,
         &request.identity,
         request.proof_mechanism.as_deref(),
     )
     .await?;
+    accounts::require_external_identity(&request.identity).map_err(fail)?;
     let assignment = owner(&state)?
         .login_or_register(request.identity.clone())
         .await
@@ -1175,6 +1177,117 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(composite.status(), StatusCode::OK);
+        core.shutdown().await;
+    }
+
+    /// The native routes stage a forwarded device-account proof as the
+    /// portable ones do: under `refuse`, an Ed25519-only `login-or-register`,
+    /// `link` (its `from`) and `found-local-first` are 426, and a composite
+    /// one gets past the stage. A publish for another app, or whose key
+    /// splices another ML-DSA-65 half beside the account's Ed25519 half, is
+    /// 400 and stores nothing.
+    #[tokio::test]
+    async fn native_routes_stage_device_account_proofs_and_check_publishes() {
+        use base64::Engine as _;
+        use jazz::tools::identity::{
+            DEVICE_ACCOUNT_ISSUER, derive_composite_public_key, derive_user_id,
+            sign_device_account_key_publish,
+        };
+        let core = JazzServer::start().await.expect("start test server");
+        let client = crate::http_client();
+        let admin = format!("{}/apps/{}/admin/accounts", core.base_url(), core.app_id());
+        let post = |operation: &str, body: serde_json::Value| {
+            client
+                .post(format!("{admin}/{operation}"))
+                .header("x-jazz-admin-secret", JazzServer::ADMIN_SECRET)
+                .json(&body)
+                .send()
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let seed = [23u8; 32];
+        let honest =
+            sign_device_account_key_publish(&seed, &core.app_id().to_string(), now).unwrap();
+
+        // Another app's publish, and a spliced key under the honest signature.
+        let foreign =
+            sign_device_account_key_publish(&seed, "0b9a5c1e-3f0e-4e6c-8a37-2d1f5b7c9e01", now)
+                .unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut spliced = derive_composite_public_key(&[24u8; 32]);
+        let own = b64.decode(&honest.public_key).unwrap();
+        let ed_half = own.len() - 32;
+        spliced[ed_half..].copy_from_slice(&own[ed_half..]);
+        let mut spliced_body = serde_json::to_value(&honest).unwrap();
+        spliced_body["publicKey"] = serde_json::json!(b64.encode(&spliced));
+        for (name, body) in [
+            ("another app", serde_json::to_value(&foreign).unwrap()),
+            ("spliced key", spliced_body),
+        ] {
+            let refused = post("publish-device-account-key", body).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(
+                refused.json::<serde_json::Value>().await.unwrap(),
+                serde_json::json!({ "error": "invalid_device_account_key_publish" }),
+                "{name}"
+            );
+        }
+        let subject = derive_user_id(&seed).to_string();
+        let lookup = post(
+            "device-account-key",
+            serde_json::json!({ "subject": subject }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lookup.status(), StatusCode::NOT_FOUND, "nothing was stored");
+
+        let published = post(
+            "publish-device-account-key",
+            serde_json::to_value(&honest).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(published.status(), StatusCode::OK);
+        let set = post(
+            "device-account-settings",
+            serde_json::json!({ "classicalKeys": "refuse" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set.status(), StatusCode::OK);
+
+        let device = serde_json::json!({ "issuer": DEVICE_ACCOUNT_ISSUER, "subject": subject });
+        let user = serde_json::json!({ "issuer": "https://idp.example", "subject": "alice" });
+        for (route, mut body, past_stage) in [
+            (
+                "login-or-register",
+                serde_json::json!({ "identity": device }),
+                400,
+            ),
+            (
+                "link",
+                serde_json::json!({ "from": device, "to": user }),
+                200,
+            ),
+            (
+                "found-local-first",
+                serde_json::json!({ "identity": device }),
+                200,
+            ),
+        ] {
+            let ed25519 = post(route, body.clone()).await.unwrap();
+            assert_eq!(ed25519.status().as_u16(), 426, "{route} Ed25519");
+            assert_eq!(
+                ed25519.json::<serde_json::Value>().await.unwrap(),
+                serde_json::json!({ "error": "post_quantum_required" }),
+                "{route}"
+            );
+            body["proofMechanism"] = serde_json::json!("jazz.sign.mldsa65-ed25519/1");
+            let staged = post(route, body).await.unwrap();
+            assert_eq!(staged.status().as_u16(), past_stage, "{route} composite");
+        }
         core.shutdown().await;
     }
 }
