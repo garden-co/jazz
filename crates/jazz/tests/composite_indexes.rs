@@ -833,6 +833,21 @@ fn cursor_pages_match_the_full_order_across_nulls_and_ties() {
         .unwrap();
     }
     use OrderDirection::{Asc, Desc};
+    // On an unbranched table ID settles ties, even when a nullable key
+    // appears again after ID in the opposite direction.
+    let repeated = Query::from("tasks")
+        .order_by("rank", Asc)
+        .order_by("id", Asc)
+        .order_by("rank", Desc)
+        .limit(1);
+    let read_first = |query: &Query| {
+        block_on(db.all(&db.prepare_query(query).unwrap(), ReadOpts::default())).unwrap()
+    };
+    let first = read_first(&repeated);
+    assert_eq!(first[0].row_uuid(), row(1));
+    let next = read_first(&repeated.after(cursor_fields(&first[0])));
+    assert_eq!(next[0].row_uuid(), row(4));
+
     for (rank, name, bucket) in [
         (Asc, Asc, Asc),
         (Desc, Desc, Desc),

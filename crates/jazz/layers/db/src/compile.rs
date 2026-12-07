@@ -1015,6 +1015,13 @@ impl<'a> Ctx<'a> {
         }
         let mut terms = row_order_terms(table, alias, &query.order_by, RowSource::Current)?;
         if let Some(cursor) = &query.after {
+            if table.branch_by.is_empty()
+                && let Some(id) = terms
+                    .iter()
+                    .position(|term| matches!(term.key, OrderKey::Column("id")))
+            {
+                terms.truncate(id + 1);
+            }
             let columns: BTreeSet<_> = query.cursor_columns(&table.branch_by).collect();
             terms.retain(|term| match term.key {
                 OrderKey::Column(name) => columns.contains(name),
