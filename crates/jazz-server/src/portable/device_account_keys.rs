@@ -200,14 +200,19 @@ async fn stored_classical_keys(
         .optional()
 }
 
-/// Inside the caller's transaction, when an app's core opens: with no stage
-/// stored, store `configured` (the stage the app's backend opened its
-/// in-process core with), or else decide one, as a backend's setting is
-/// stored, so it never changes unless a backend sets another. A registry
-/// that holds no device-account identity yet is a new app, which starts at
-/// [`ClassicalKeys::Refuse`]; one that holds any is an existing app, which
-/// keeps [`ClassicalKeys::Accept`] and so refuses no one it admitted
-/// before. The stage stored now, or `None` when one was stored already.
+/// The stage a new app starts at: stored by its first device-account
+/// founding ([`store_new_app_stage`]) when no stage is stored by then.
+pub const NEW_APP_STAGE: ClassicalKeys = ClassicalKeys::Accept;
+
+/// Inside the caller's transaction, when an app's core opens, with no stage
+/// stored: store `configured` (the stage the app's backend opened its
+/// in-process core with); else, for a registry that already holds a
+/// device-account identity (an existing app, upgraded), store
+/// [`ClassicalKeys::Accept`], so it refuses no one it admitted before; else
+/// store nothing. A new app's stage is decided at its first device-account
+/// founding instead ([`store_new_app_stage`]), so a backend's setting sent
+/// before any sign-in wins, and an open by a preview, a CLI deploy or a
+/// restart locks nothing in. The stage stored now, or `None`.
 pub(crate) async fn decide(
     storage: &Storage<impl SqlConnection + Send>,
     configured: Option<ClassicalKeys>,
@@ -244,13 +249,32 @@ pub(crate) async fn decide(
     }
     .await
     .map_err(storage_error)?;
-    let stage = if holds_device_accounts {
-        ClassicalKeys::Accept
-    } else {
-        ClassicalKeys::Refuse
-    };
-    store_classical_keys(storage, stage, false).await?;
-    Ok(Some(stage))
+    if !holds_device_accounts {
+        return Ok(None);
+    }
+    store_classical_keys(storage, ClassicalKeys::Accept, false).await?;
+    Ok(Some(ClassicalKeys::Accept))
+}
+
+/// Inside the transaction that founds a device-account identity: store
+/// [`NEW_APP_STAGE`] unless a stage is stored already, in one statement, so
+/// a backend's setting stored first wins and two first foundings store it
+/// once. (Every founding runs it; only the first can store anything, since
+/// a registry holding a device account always holds a stage: this one, or
+/// the one its core stored at open.)
+pub(crate) async fn store_new_app_stage(
+    storage: &Storage<impl SqlConnection>,
+) -> Result<(), jazz::storage::SqlError> {
+    storage.execute_batch(CREATE).await?;
+    let mut statement = storage.prepare(
+        "INSERT INTO _jazz_host_device_account_settings (name, value) VALUES (?1, ?2) \
+         ON CONFLICT (name) DO NOTHING",
+        true,
+    )?;
+    statement
+        .execute([CLASSICAL_KEYS_SETTING, NEW_APP_STAGE.as_str()])
+        .await
+        .map(|_| ())
 }
 
 /// Store `stage`. Unless `allow_lowering`, a stage less strict than the one
@@ -959,6 +983,55 @@ mod tests {
         }
         check("native", native());
         check("durable object emulation", emulated());
+    }
+
+    /// `apply_publish` itself, raced: another publish stores a different key
+    /// for the identity after this one read "no key" and before it inserts
+    /// (a trigger plays the other writer). The publish answers a conflict,
+    /// never success, and the other key stays.
+    #[test]
+    fn a_publish_raced_by_another_key_answers_a_conflict() {
+        let storage = native();
+        let alice = [29u8; 32];
+        let mine = publish_body(&alice);
+        let theirs = sign_device_account_key_publish_with_ml_dsa_seed(
+            &alice,
+            &[30u8; 32],
+            &app().to_string(),
+            NOW,
+        )
+        .unwrap();
+        let hex = |key: &str| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(key)
+                .unwrap()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        jazz::db::block_on(storage.execute_batch(&format!(
+            "CREATE TEMP TRIGGER race BEFORE INSERT ON _jazz_host_device_account_keys \
+             WHEN NEW.public_key = X'{mine}' BEGIN \
+             INSERT OR IGNORE INTO _jazz_host_device_account_keys \
+             (subject, mechanism, version, public_key) \
+             VALUES (NEW.subject, NEW.mechanism, NEW.version, X'{theirs}'); END;",
+            mine = hex(&mine.public_key),
+            theirs = hex(&theirs.public_key),
+        )))
+        .unwrap();
+        let verified =
+            identity::verify_device_account_key_publish_at(&mine, *app().uuid(), NOW).unwrap();
+        let outcome = jazz::db::block_on(super::publish(&storage, &verified)).unwrap();
+        assert!(matches!(outcome, PublishOutcome::Conflict), "{outcome:?}");
+        let stored = jazz::db::block_on(published_key(&storage, &verified.subject))
+            .unwrap()
+            .and_then(|key| key.bytes());
+        assert_ne!(
+            stored,
+            Some(verified.public_key.clone()),
+            "the other key stays"
+        );
     }
 
     /// The publish route refuses a publish for another app, and a key that
