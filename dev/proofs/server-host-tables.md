@@ -76,18 +76,18 @@ unaccepted.
 
 Device accounts' post-quantum keys and the app's `classicalKeys` setting
 live in two more typed tables, created with the registry
-(`crates/jazz-server/src/portable/local_first_keys.rs` `CREATE`). A Durable
+(`crates/jazz-server/src/portable/device_account_keys.rs` `CREATE`). A Durable
 Object core creates the same tables in its own SQLite storage.
 
 ```sql
-CREATE TABLE _jazz_host_local_first_keys (
+CREATE TABLE _jazz_host_device_account_keys (
     subject TEXT NOT NULL,            -- the device account's subject (a UUID string)
     mechanism TEXT NOT NULL,          -- "jazz.sign.mldsa65-ed25519"
     version INTEGER NOT NULL,         -- 1
     public_key BLOB NOT NULL,         -- 1,984 bytes: ML-DSA-65 key, then Ed25519 key
     PRIMARY KEY (subject, mechanism)
 ) WITHOUT ROWID;
-CREATE TABLE _jazz_host_local_first_settings (
+CREATE TABLE _jazz_host_device_account_settings (
     name TEXT PRIMARY KEY,            -- "classical-keys"
     value TEXT NOT NULL               -- "accept" | "unpublished-only" | "refuse"
 ) WITHOUT ROWID;
@@ -100,6 +100,9 @@ and the mechanism's name and version are those of
 `crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json`. No
 settings row means `"accept"`; a value the core does not know makes every
 staged sign-in fail unavailable rather than fall back to a weaker setting.
+A `device-account-settings` write only raises the stored value (`accept` <
+`unpublished-only` < `refuse`, an unknown value counting as strictest), in
+one upsert, unless the request says `allowLowering`.
 
 The deploy catalogue is not a host table. Schemas, lenses and every
 permissions revision are the store's own catalogue tables (`_jazz_schemas`,
@@ -129,10 +132,10 @@ or command fail unavailable.
   Alice's pinned account and both rows, then writes a deployment, an account
   and a row, and reopens again. `dev/gates/storage-compat.sh` runs it by
   exact name.
-- `crates/jazz-server/fixtures/server-local-first-tables-v1/` (README
+- `crates/jazz-server/fixtures/server-device-account-tables-v1/` (README
   there): a server's `jazz.sqlite` after one device account published its
   key and the setting was `"unpublished-only"`.
-  `server::local_first_corpus::pinned_local_first_tables_read_back_and_accept_current_writes`
+  `server::device_account_corpus::pinned_device_account_tables_read_back_and_accept_current_writes`
   reads back the key, the counts and the setting, publishes the same key
   again (same account), sets `"refuse"`, and reopens. `dev/gates/storage-compat.sh`
   runs it by exact name.

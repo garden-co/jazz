@@ -1,4 +1,4 @@
-// `localFirst.classicalKeys` on a Durable Object core: createJazz sends it
+// `deviceAccounts.classicalKeys` on a Durable Object core: createJazz sends it
 // when it starts, the object applies it (an Ed25519-only device-account
 // sign-in is refused under "refuse") and keeps it in its own storage, past a
 // workerd restart.
@@ -23,13 +23,13 @@ const app = testApp({ tables: { notes: { columns: { title: "string" } } } });
 const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
 
 describe.skipIf(!hostBuilt && !process.env.CI)(
-  "localFirst.classicalKeys on a Durable Object",
+  "deviceAccounts.classicalKeys on a Durable Object",
   () => {
     let script: string;
     let persist: string;
     const open: Array<{ core: DurableObjectCore; jazz: Jazz }> = [];
 
-    async function start(localFirst?: CreateJazzOptions["localFirst"]) {
+    async function start(deviceAccounts?: CreateJazzOptions["deviceAccounts"]) {
       const core = await startDurableObjectCore({ script, persist });
       const appId = await core.appId();
       const jazz = await createJazz({
@@ -37,7 +37,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)(
         permissions,
         store: remote({ url: core.url, appId, secret: core.secret }),
         authenticate: (request) => acceptDeviceAccounts(request),
-        ...(localFirst ? { localFirst } : {}),
+        ...(deviceAccounts ? { deviceAccounts } : {}),
       }).ready();
       open.push({ core, jazz });
       return { appId, jazz };
@@ -80,7 +80,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)(
       // A restart, and a backend that leaves the option unset: the object
       // still has "refuse".
       const again = await start();
-      await expect(again.jazz.localFirst.keyCounts()).resolves.toMatchObject({
+      await expect(again.jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
         classicalKeys: "refuse",
       });
       await expect(ed25519(again.jazz, again.appId)).rejects.toMatchObject({

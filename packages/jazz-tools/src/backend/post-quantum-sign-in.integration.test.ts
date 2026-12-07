@@ -16,7 +16,7 @@ import {
   signCompositeToken,
   signKeyPublication,
   tokenMechanism,
-  type LocalFirstKeyPublication,
+  type DeviceAccountKeyPublication,
 } from "../local-first-auth/composite.js";
 import { forgetPublishedMarks } from "../runtime/local-first-sign-in.js";
 import { testApp, testPermissions } from "../testing/index.js";
@@ -33,10 +33,10 @@ import {
 
 // Post-quantum sign-in for device accounts, end to end through createJazz
 // and its in-process core: an updated client publishes its composite key
-// before it signs in, then signs in with it; `localFirst.classicalKeys`
+// before it signs in, then signs in with it; `deviceAccounts.classicalKeys`
 // decides what an Ed25519-only sign-in still gets.
 //
-//   device ──publish──► createJazz ──publish-local-first-key──► core (key table)
+//   device ──publish──► createJazz ──publish-device-account-key──► core (key table)
 //   device ──composite token──► createJazz ──verify vs published key──► core (stage)
 
 const opt = { deviceAccounts: true } as const;
@@ -98,9 +98,9 @@ async function publish(
   origin: string,
   appId: string,
   secret: string,
-  body: LocalFirstKeyPublication = signKeyPublication(secret, { audience: appId }),
+  body: DeviceAccountKeyPublication = signKeyPublication(secret, { audience: appId }),
 ): Promise<number> {
-  const response = await fetch(`${origin}/jazz/apps/${appId}/accounts/local-first-key`, {
+  const response = await fetch(`${origin}/jazz/apps/${appId}/accounts/device-account-key`, {
     method: "POST",
     headers: { "content-type": "text/plain" },
     body: JSON.stringify(body),
@@ -112,7 +112,7 @@ async function publish(
  * A valid publish of another composite key for `secret`'s identity: a
  * foreign ML-DSA-65 half with the identity's own Ed25519 half, signed by both.
  */
-function otherKeyPublication(secret: string, audience: string): LocalFirstKeyPublication {
+function otherKeyPublication(secret: string, audience: string): DeviceAccountKeyPublication {
   const cat = (...parts: Uint8Array[]) => Uint8Array.from(parts.flatMap((part) => [...part]));
   const ml = ml_dsa65.keygen(randomBytes(32));
   const edSecret = ed25519KeyOf(secret);
@@ -166,7 +166,7 @@ describe("post-quantum sign-in", () => {
       .wait({ tier: "global" });
     const db = await jazz.forReqUser(route(origin, proof));
     expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
-    await expect(jazz.localFirst.keyCounts()).resolves.toMatchObject({
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       published: 1,
       unpublished: 0,
     });
@@ -185,7 +185,39 @@ describe("post-quantum sign-in", () => {
       })
       .toEqual([row.id]);
     // The second device's own first account published too; alice's key again was a no-op.
-    await expect(jazz.localFirst.keyCounts()).resolves.toMatchObject({ total: 2, published: 2 });
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      total: 2,
+      published: 2,
+    });
+  }, 60_000);
+
+  it("under refuse, a device that published syncs and calls the backend: its Ed25519 author copy never signs in", async () => {
+    // The client keeps an Ed25519 copy of each composite token for its own
+    // runtime's author proof. Under "refuse" any Ed25519 sign-in is 426, so a
+    // copy reaching the socket or a backend route would fail this.
+    const jazz = await createJazz({
+      app,
+      permissions,
+      store: memory(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "refuse" },
+    }).ready();
+    cleanups.push(() => jazz.close());
+    const origin = await serve(jazz);
+
+    const alice = await device(origin);
+    const row = await alice.client.db
+      .insert(app.todos, { title: "under refuse", owner: alice.account })
+      .wait({ tier: "global" });
+    const proof = alice.client.db.getDeviceAccountProof()!;
+    expect(tokenMechanism(proof)).toBe(COMPOSITE_PROOF_MECHANISM);
+    const db = await jazz.forReqUser(route(origin, proof));
+    expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      published: 1,
+      unpublished: 0,
+      classicalKeys: "refuse",
+    });
   }, 60_000);
 
   it("publishing the same key again succeeds; another key for the same identity is refused and changes nothing", async () => {
@@ -208,7 +240,10 @@ describe("post-quantum sign-in", () => {
       signature: signKeyPublication(alice, { audience: appId }).signature,
     };
     expect(await publish(origin, appId, alice, forged)).toBe(400);
-    await expect(jazz.localFirst.keyCounts()).resolves.toMatchObject({ total: 1, published: 1 });
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      total: 1,
+      published: 1,
+    });
   }, 60_000);
 
   it("the founding lookup reads a composite proof past the Ed25519 cap", async () => {
@@ -240,7 +275,7 @@ describe("post-quantum sign-in", () => {
       const token = signToken(secret, { audience: appId });
       await expect(jazz.accountFor(route(origin, token), opt)).resolves.toEqual(expect.any(String));
     }
-    await expect(jazz.localFirst.keyCounts()).resolves.toMatchObject({
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       total: 2,
       published: 1,
       unpublished: 1,
@@ -275,7 +310,7 @@ describe("post-quantum sign-in", () => {
         permissions,
         store: store(),
         authenticate,
-        localFirst: { classicalKeys },
+        deviceAccounts: { classicalKeys },
       }).ready();
       cleanups.push(() => jazz.close());
       const appId = jazz.appId;
@@ -295,12 +330,12 @@ describe("post-quantum sign-in", () => {
       await expect(
         jazz.accountFor(route("http://app", signCompositeToken(alice, { audience: appId })), opt),
       ).resolves.toEqual(expect.any(String));
-      await expect(jazz.localFirst.keyCounts()).resolves.toMatchObject({ classicalKeys });
+      await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({ classicalKeys });
     },
     60_000,
   );
 
-  it("sets localFirst.classicalKeys on a remote core, which applies and keeps it", async () => {
+  it("sets deviceAccounts.classicalKeys on a remote core, which applies and keeps it; a backend only raises it unless it lowers it explicitly", async () => {
     const appId = crypto.randomUUID();
     const core = await startLocalJazzServer({ appId, inMemory: true });
     cleanups.push(() => core.stop());
@@ -310,7 +345,7 @@ describe("post-quantum sign-in", () => {
       permissions,
       store: store(),
       authenticate,
-      localFirst: { classicalKeys: "refuse" },
+      deviceAccounts: { classicalKeys: "refuse" },
     }).ready();
     cleanups.push(() => jazz.close());
     await expect(
@@ -323,24 +358,55 @@ describe("post-quantum sign-in", () => {
     cleanups.push(async () => warn.mockRestore());
     const other = await createJazz({ app, permissions, store: store(), authenticate }).ready();
     cleanups.push(() => other.close());
-    await expect(other.localFirst.keyCounts()).resolves.toMatchObject({ classicalKeys: "refuse" });
+    await expect(other.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("classicalKeys"));
 
-    // A third backend sets another value: the first, which set "refuse",
-    // warns when it next reads the core's.
+    // A third backend starts with a less strict value (a stale deploy): the
+    // core keeps "refuse", and the third warns that only an explicit call
+    // lowers it.
     const third = await createJazz({
       app,
       permissions,
       store: store(),
       authenticate,
-      localFirst: { classicalKeys: "unpublished-only" },
+      deviceAccounts: { classicalKeys: "unpublished-only" },
     }).ready();
     cleanups.push(() => third.close());
-    await expect(jazz.localFirst.keyCounts()).resolves.toMatchObject({
+    await expect(third.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('keeps its stricter deviceAccounts.classicalKeys "refuse"'),
+    );
+    await expect(
+      jazz.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+    ).rejects.toMatchObject({ code: "post_quantum_required" });
+
+    // Lowering it is explicit. The first, which set "refuse", warns when it
+    // next reads the core's.
+    await expect(third.deviceAccounts.setClassicalKeys("unpublished-only")).resolves.toBe(
+      "unpublished-only",
+    );
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       classicalKeys: "unpublished-only",
     });
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining('classicalKeys is "unpublished-only"'),
     );
+
+    // A stricter value from a starting backend still raises it.
+    const fourth = await createJazz({
+      app,
+      permissions,
+      store: store(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "refuse" },
+    }).ready();
+    cleanups.push(() => fourth.close());
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
   }, 60_000);
 });

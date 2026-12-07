@@ -6,7 +6,7 @@ import { accountRegistryUrl } from "../accounts/context.js";
 import { formatAuthSecret } from "../runtime/auth-secret-codec.js";
 import { identityOf } from "../local-first-auth/identity.js";
 import {
-  LocalFirstUpdateRequiredError,
+  DeviceAccountUpdateRequiredError,
   authorTokenFor,
   forgetPublishedMarks,
 } from "../runtime/local-first-sign-in.js";
@@ -61,7 +61,7 @@ describe("React Native post-quantum sign-in", () => {
     const token = await accountToken(manager.createLocalFirst(), registry);
 
     expect(fetch).toHaveBeenCalledOnce();
-    expect(fetch.mock.calls[0]![0]).toBe(`${registry}/local-first-key`);
+    expect(fetch.mock.calls[0]![0]).toBe(`${registry}/device-account-key`);
     expect(token.endsWith(".composite")).toBe(true);
     expect(native.mintLocalFirstToken).toHaveBeenCalledWith(
       expect.any(Uint8Array),
@@ -82,7 +82,7 @@ describe("React Native post-quantum sign-in", () => {
     );
     const manager = await createAccountManager(config, { publishesKeys: true });
     await expect(accountToken(manager.createLocalFirst(), registry)).rejects.toBeInstanceOf(
-      LocalFirstUpdateRequiredError,
+      DeviceAccountUpdateRequiredError,
     );
   });
 });

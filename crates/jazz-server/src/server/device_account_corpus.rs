@@ -1,10 +1,10 @@
-//! The pinned local-first host tables: a `jazz.sqlite` a server wrote after
+//! The pinned device-account host tables: a `jazz.sqlite` a server wrote after
 //! one device account published its composite key and the app's backend set
-//! `classicalKeys`, holding `_jazz_host_local_first_keys` and
-//! `_jazz_host_local_first_settings` (see `dev/proofs/server-host-tables.md`).
+//! `classicalKeys`, holding `_jazz_host_device_account_keys` and
+//! `_jazz_host_device_account_settings` (see `dev/proofs/server-host-tables.md`).
 //!
-//! `fixtures/server-local-first-tables-v1/` was written once by
-//! `produce_server_local_first_tables_v1` and is never regenerated once it
+//! `fixtures/server-device-account-tables-v1/` was written once by
+//! `produce_server_device_account_tables_v1` and is never regenerated once it
 //! ships: current code must read its key and setting as they were, and keep
 //! writing beside them.
 //!
@@ -17,7 +17,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use jazz::tools::AppId;
-use jazz::tools::identity::{derive_user_id, sign_local_first_key_publish};
+use jazz::tools::identity::{derive_user_id, sign_device_account_key_publish};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -28,10 +28,10 @@ use crate::middleware::AuthConfig;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/fixtures/server-local-first-tables-v1/jazz.sqlite.gz.base64"
+    "/fixtures/server-device-account-tables-v1/jazz.sqlite.gz.base64"
 );
 /// SHA-256 of the decoded file.
-const SHA256: &str = "b48b7ee723d9bf7770f9495eb13525fc4bc370c251042ba76a7938857c324f20";
+const SHA256: &str = "4f7d05b4acacffecd3e7cfd7c119db4e25251d45f0c6b6fa9a74b0edd638e9e8";
 const ADMIN_SECRET: &str = "corpus-admin";
 /// The seed of the account that published.
 const SEED: [u8; 32] = [7; 32];
@@ -91,8 +91,10 @@ async fn ok(server: &BuiltServer, operation: &str, body: Json) -> Json {
 }
 
 fn publish() -> Json {
-    serde_json::to_value(sign_local_first_key_publish(&SEED, &app_id().to_string(), now()).unwrap())
-        .unwrap()
+    serde_json::to_value(
+        sign_device_account_key_publish(&SEED, &app_id().to_string(), now()).unwrap(),
+    )
+    .unwrap()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -116,24 +118,24 @@ fn install(dir: &Path) -> PathBuf {
     path
 }
 
-/// Writes the corpus when `JAZZ_WRITE_SERVER_LOCAL_FIRST_TABLES=1`. Once it
+/// Writes the corpus when `JAZZ_WRITE_SERVER_DEVICE_ACCOUNT_TABLES=1`. Once it
 /// has shipped its committed file is never regenerated, only added beside.
 #[tokio::test]
 #[ignore = "manual corpus producer; run once per new host-table layout"]
-async fn produce_server_local_first_tables_v1() {
+async fn produce_server_device_account_tables_v1() {
     assert_eq!(
-        std::env::var("JAZZ_WRITE_SERVER_LOCAL_FIRST_TABLES").as_deref(),
+        std::env::var("JAZZ_WRITE_SERVER_DEVICE_ACCOUNT_TABLES").as_deref(),
         Ok("1"),
-        "set JAZZ_WRITE_SERVER_LOCAL_FIRST_TABLES=1 to overwrite the pinned corpus"
+        "set JAZZ_WRITE_SERVER_DEVICE_ACCOUNT_TABLES=1 to overwrite the pinned corpus"
     );
     let dir = tempfile::tempdir().unwrap();
     {
         let server = open(dir.path()).await;
-        let published = ok(&server, "publish-local-first-key", publish()).await;
+        let published = ok(&server, "publish-device-account-key", publish()).await;
         println!("ACCOUNT: {}", published["account"]);
         ok(
             &server,
-            "local-first-settings",
+            "device-account-settings",
             json!({ "classicalKeys": "unpublished-only" }),
         )
         .await;
@@ -155,7 +157,7 @@ async fn produce_server_local_first_tables_v1() {
 /// the same key published again answers the same account; a new setting is
 /// kept; and all of it reads back after a reopen.
 #[tokio::test]
-async fn pinned_local_first_tables_read_back_and_accept_current_writes() {
+async fn pinned_device_account_tables_read_back_and_accept_current_writes() {
     let dir = tempfile::tempdir().unwrap();
     install(dir.path());
     let key = publish()["publicKey"].clone();
@@ -169,32 +171,32 @@ async fn pinned_local_first_tables_read_back_and_accept_current_writes() {
         let server = open(dir.path()).await;
         let subject = json!({ "subject": subject() });
         assert_eq!(
-            ok(&server, "local-first-key", subject.clone()).await,
+            ok(&server, "device-account-key", subject.clone()).await,
             pinned
         );
         assert_eq!(
-            ok(&server, "local-first-keys", json!({})).await,
+            ok(&server, "device-account-keys", json!({})).await,
             json!({
                 "total": 1, "published": 1, "unpublished": 0,
                 "classicalKeys": "unpublished-only",
             })
         );
         assert_eq!(
-            ok(&server, "publish-local-first-key", publish()).await,
+            ok(&server, "publish-device-account-key", publish()).await,
             json!({ "account": account.0.to_string(), "published": true })
         );
         ok(
             &server,
-            "local-first-settings",
+            "device-account-settings",
             json!({ "classicalKeys": "refuse" }),
         )
         .await;
         server.shutdown().await;
 
         let server = open(dir.path()).await;
-        assert_eq!(ok(&server, "local-first-key", subject).await, pinned);
+        assert_eq!(ok(&server, "device-account-key", subject).await, pinned);
         assert_eq!(
-            ok(&server, "local-first-settings", json!({})).await,
+            ok(&server, "device-account-settings", json!({})).await,
             json!({ "classicalKeys": "refuse" })
         );
         server.shutdown().await;

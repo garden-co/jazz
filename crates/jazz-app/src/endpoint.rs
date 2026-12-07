@@ -107,7 +107,7 @@ const FOUNDING_NO_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_FOUNDING_PROOF_BYTES: usize = 4096;
 /// The longest composite proof it reads (one is about 4.8 KB).
 const MAX_COMPOSITE_FOUNDING_PROOF_BYTES: usize = 12 * 1024;
-/// Published local-first keys kept (they never change once written).
+/// Published device-account keys kept (they never change once written).
 const PUBLISHED_KEY_CACHE_LIMIT: usize = 10_000;
 /// The fields of a key publish the core reads (as TS `PUBLISH_FIELDS`).
 const PUBLISH_FIELDS: [&str; 6] = [
@@ -413,7 +413,7 @@ struct Inner {
     /// Users' accounts, which never change once assigned, kept for a
     /// while so the core isn't asked on every request.
     accounts: Mutex<HashMap<String, (AccountId, Instant)>>,
-    /// Local-first identities' published composite keys, by subject: a key
+    /// Device-account identities' published composite keys, by subject: a key
     /// never changes once the core stored it.
     published_keys: Mutex<HashMap<String, Vec<u8>>>,
     /// The endpoint URLs browsers name this backend by ([`Endpoint::public_url`]).
@@ -651,7 +651,7 @@ impl Endpoint {
             Route::User => self.post(&request, Self::backend_user).await,
             Route::LinkChallenge => self.post(&request, Self::backend_link_challenge).await,
             Route::Link => self.post(&request, Self::backend_link).await,
-            Route::PublishKey => self.post(&request, Self::publish_local_first_key).await,
+            Route::PublishKey => self.post(&request, Self::publish_device_account_key).await,
             Route::Founding => return self.founding_route(&request).await,
             Route::Socket => return Response::text(426, "upgrade to a WebSocket"),
             Route::Public(path) => return self.public(&request, &path).await,
@@ -698,7 +698,7 @@ impl Endpoint {
             "accounts/backend-link" => Route::Link,
             "accounts/backend-link/challenge" => Route::LinkChallenge,
             "accounts/founding" => Route::Founding,
-            "accounts/local-first-key" => Route::PublishKey,
+            "accounts/device-account-key" => Route::PublishKey,
             "backend/admit" | "backend/user-session" => {
                 Route::NotYet("trusted backend clients (backendClients)")
             }
@@ -1448,12 +1448,12 @@ impl Endpoint {
             return Some(key.clone());
         }
         let body = self
-            .admin("local-first-key", json!({ "subject": subject }))
+            .admin("device-account-key", json!({ "subject": subject }))
             .await
             .ok()?;
         let answer: Value = serde_json::from_str(&body).ok()?;
-        if answer["mechanism"] != jazz::tools::identity::LOCAL_FIRST_KEY_MECHANISM
-            || answer["version"] != jazz::tools::identity::LOCAL_FIRST_KEY_VERSION
+        if answer["mechanism"] != jazz::tools::identity::DEVICE_ACCOUNT_KEY_MECHANISM
+            || answer["version"] != jazz::tools::identity::DEVICE_ACCOUNT_KEY_VERSION
         {
             return None;
         }
@@ -1475,13 +1475,13 @@ impl Endpoint {
     }
 
     /// A device account publishes its composite key
-    /// (`POST <base>/apps/<id>/accounts/local-first-key`, TS
-    /// `publishLocalFirstKey`): forwarded to the core, which checks the proof,
+    /// (`POST <base>/apps/<id>/accounts/device-account-key`, TS
+    /// `publishDeviceAccountKey`): forwarded to the core, which checks the proof,
     /// applies the stage and stores the first key. Its answer goes back as it
     /// is: 200 (also for the same key again), 409 for another key, 426 when
     /// Ed25519 attestations are refused, 400 for a bad proof, 404 from an
     /// older core.
-    async fn publish_local_first_key(&self, request: &Request) -> Result<Response> {
+    async fn publish_device_account_key(&self, request: &Request) -> Result<Response> {
         let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&request.body) else {
             return Ok(Response::json_status(
                 400,
@@ -1493,7 +1493,7 @@ impl Endpoint {
             .filter(|(name, _)| PUBLISH_FIELDS.contains(&name.as_str()))
             .collect();
         match self
-            .admin_answer("publish-local-first-key", Value::Object(forwarded))
+            .admin_answer("publish-device-account-key", Value::Object(forwarded))
             .await
         {
             Ok((status @ (200 | 400 | 404 | 409 | 426), body)) => Ok(Response {

@@ -20,9 +20,11 @@ use jazz::account_registry::{
     LinkIntent, Principal,
 };
 use jazz::storage::{OptionalExtension, SqlConnection, SqlError, Storage, ToSql};
-use jazz::tools::identity::{LocalFirstKeyPublish, SignInMechanism, VerifiedLocalFirstKeyPublish};
+use jazz::tools::identity::{
+    DeviceAccountKeyPublish, SignInMechanism, VerifiedDeviceAccountKeyPublish,
+};
 
-use crate::portable::local_first_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
+use crate::portable::device_account_keys::{self, ClassicalKeys, PublishOutcome, PublishedKey};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -102,7 +104,7 @@ pub(crate) async fn create_tables(
 ) -> Result<(), jazz::db::Error> {
     storage.execute_batch(CREATE).await.map_err(storage_error)?;
     storage
-        .execute_batch(super::local_first_keys::CREATE)
+        .execute_batch(super::device_account_keys::CREATE)
         .await
         .map_err(storage_error)
 }
@@ -502,14 +504,14 @@ pub enum AccountRoute {
     Revoke,
     /// `revoke-sessions`: [`RevokeSessionsRequest`] → [`RevokeSessionsResponse`].
     RevokeSessions,
-    /// `publish-local-first-key`: [`LocalFirstKeyPublish`] → [`PublishLocalFirstKeyResponse`].
-    PublishLocalFirstKey,
-    /// `local-first-key`: [`LocalFirstKeyRequest`] → [`PublishedKey`], or 404.
-    LocalFirstKey,
-    /// `local-first-keys`: `{}` → [`local_first_keys::KeyCounts`].
-    LocalFirstKeys,
-    /// `local-first-settings`: [`LocalFirstSettingsRequest`] → [`LocalFirstSettings`].
-    LocalFirstSettings,
+    /// `publish-device-account-key`: [`DeviceAccountKeyPublish`] → [`PublishDeviceAccountKeyResponse`].
+    PublishDeviceAccountKey,
+    /// `device-account-key`: [`DeviceAccountKeyRequest`] → [`PublishedKey`], or 404.
+    DeviceAccountKey,
+    /// `device-account-keys`: `{}` → [`device_account_keys::KeyCounts`].
+    DeviceAccountKeys,
+    /// `device-account-settings`: [`DeviceAccountSettingsRequest`] → [`DeviceAccountSettings`].
+    DeviceAccountSettings,
 }
 
 /// Who may call a route.
@@ -535,10 +537,10 @@ impl AccountRoute {
             "found-local-first" => Self::FoundDeviceAccount,
             "revoke" => Self::Revoke,
             "revoke-sessions" => Self::RevokeSessions,
-            "publish-local-first-key" => Self::PublishLocalFirstKey,
-            "local-first-key" => Self::LocalFirstKey,
-            "local-first-keys" => Self::LocalFirstKeys,
-            "local-first-settings" => Self::LocalFirstSettings,
+            "publish-device-account-key" => Self::PublishDeviceAccountKey,
+            "device-account-key" => Self::DeviceAccountKey,
+            "device-account-keys" => Self::DeviceAccountKeys,
+            "device-account-settings" => Self::DeviceAccountSettings,
             _ => return None,
         })
     }
@@ -552,10 +554,10 @@ impl AccountRoute {
             Self::FoundDeviceAccount => "found-local-first",
             Self::Revoke => "revoke",
             Self::RevokeSessions => "revoke-sessions",
-            Self::PublishLocalFirstKey => "publish-local-first-key",
-            Self::LocalFirstKey => "local-first-key",
-            Self::LocalFirstKeys => "local-first-keys",
-            Self::LocalFirstSettings => "local-first-settings",
+            Self::PublishDeviceAccountKey => "publish-device-account-key",
+            Self::DeviceAccountKey => "device-account-key",
+            Self::DeviceAccountKeys => "device-account-keys",
+            Self::DeviceAccountSettings => "device-account-settings",
         }
     }
 
@@ -565,10 +567,10 @@ impl AccountRoute {
             Self::Resolve
             | Self::LoginOrRegister
             | Self::FoundDeviceAccount
-            | Self::PublishLocalFirstKey
-            | Self::LocalFirstKey
-            | Self::LocalFirstKeys => RouteAuthority::VouchingBackend,
-            Self::Link | Self::Revoke | Self::RevokeSessions | Self::LocalFirstSettings => {
+            | Self::PublishDeviceAccountKey
+            | Self::DeviceAccountKey
+            | Self::DeviceAccountKeys => RouteAuthority::VouchingBackend,
+            Self::Link | Self::Revoke | Self::RevokeSessions | Self::DeviceAccountSettings => {
                 RouteAuthority::Admin
             }
         }
@@ -592,7 +594,7 @@ const fn refuse(status: u16, body: &'static str) -> RouteFailure {
     }
 }
 
-/// A refusal answered as `{"error": body}`: those of local-first keys and
+/// A refusal answered as `{"error": body}`: those of device-account keys and
 /// the stage.
 pub const fn refuse_json(status: u16, body: &'static str) -> RouteFailure {
     RouteFailure {
@@ -605,7 +607,7 @@ pub const fn refuse_json(status: u16, body: &'static str) -> RouteFailure {
 /// The stage refused an Ed25519-only proof: 426.
 pub const POST_QUANTUM_REFUSAL: RouteFailure = refuse_json(
     426,
-    crate::portable::local_first_keys::POST_QUANTUM_REQUIRED,
+    crate::portable::device_account_keys::POST_QUANTUM_REQUIRED,
 );
 
 impl RouteFailure {
@@ -639,7 +641,7 @@ pub fn registry_failure(error: RegistryError) -> RouteFailure {
 #[serde(deny_unknown_fields)]
 pub struct IdentityRequest {
     pub identity: Principal,
-    /// What signed the proof the backend checked for a local-first
+    /// What signed the proof the backend checked for a device-account
     /// identity: `"ed25519"` or `"jazz.sign.mldsa65-ed25519/1"`. Absent (an
     /// older backend) means Ed25519, so the stage still applies.
     #[serde(default, rename = "proofMechanism")]
@@ -728,38 +730,42 @@ pub struct RevokeSessionsResponse {
     pub revoked_before: u64,
 }
 
-/// `local-first-key`.
+/// `device-account-key`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LocalFirstKeyRequest {
+pub struct DeviceAccountKeyRequest {
     pub subject: String,
 }
 
-/// `local-first-keys`.
+/// `device-account-keys`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LocalFirstKeysRequest {}
+pub struct DeviceAccountKeysRequest {}
 
-/// `local-first-settings`: sets what it names; `{}` only reads.
+/// `device-account-settings`: sets what it names; `{}` only reads.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LocalFirstSettingsRequest {
+pub struct DeviceAccountSettingsRequest {
     #[serde(default, rename = "classicalKeys")]
     pub classical_keys: Option<ClassicalKeys>,
+    /// Without it, a `classicalKeys` less strict than the stored one is
+    /// ignored: the answer names the stage still in force.
+    #[serde(default, rename = "allowLowering")]
+    pub allow_lowering: bool,
 }
 
-/// The core's local-first settings, as `local-first-settings` answers them.
+/// The core's device-account settings, as `device-account-settings` answers them.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LocalFirstSettings {
+pub struct DeviceAccountSettings {
     #[serde(rename = "classicalKeys")]
     pub classical_keys: ClassicalKeys,
 }
 
-/// What `publish-local-first-key` answers.
+/// What `publish-device-account-key` answers.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublishLocalFirstKeyResponse {
+pub struct PublishDeviceAccountKeyResponse {
     pub account: Uuid,
     pub published: bool,
 }
@@ -776,64 +782,64 @@ pub fn proof_mechanism(named: Option<&str>) -> Result<SignInMechanism, RouteFail
 
 pub fn publish_answer(
     outcome: Result<PublishOutcome, RegistryError>,
-) -> Result<PublishLocalFirstKeyResponse, RouteFailure> {
+) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
     match outcome.map_err(registry_failure)? {
-        PublishOutcome::Published(account) => Ok(PublishLocalFirstKeyResponse {
+        PublishOutcome::Published(account) => Ok(PublishDeviceAccountKeyResponse {
             account: account.0,
             published: true,
         }),
-        PublishOutcome::Conflict => Err(refuse_json(409, "local_first_key_conflict")),
+        PublishOutcome::Conflict => Err(refuse_json(409, "device_account_key_conflict")),
         PublishOutcome::Refused => Err(POST_QUANTUM_REFUSAL),
     }
 }
 
 /// 400 on a bad proof.
 pub fn verify_publish(
-    publish: &LocalFirstKeyPublish,
+    publish: &DeviceAccountKeyPublish,
     app_id: Uuid,
     now_seconds: u64,
-) -> Result<VerifiedLocalFirstKeyPublish, RouteFailure> {
-    jazz::tools::identity::verify_local_first_key_publish_at(publish, app_id, now_seconds)
-        .map_err(|_| refuse_json(400, "invalid_local_first_key_publish"))
+) -> Result<VerifiedDeviceAccountKeyPublish, RouteFailure> {
+    jazz::tools::identity::verify_device_account_key_publish_at(publish, app_id, now_seconds)
+        .map_err(|_| refuse_json(400, "invalid_device_account_key_publish"))
 }
 
-/// `publish-local-first-key`: the core verifies the publish itself.
-pub async fn publish_local_first_key_route(
+/// `publish-device-account-key`: the core verifies the publish itself.
+pub async fn publish_device_account_key_route(
     storage: &Storage<impl SqlConnection + Send>,
-    publish: LocalFirstKeyPublish,
+    publish: DeviceAccountKeyPublish,
     app_id: Uuid,
     now_seconds: u64,
-) -> Result<PublishLocalFirstKeyResponse, RouteFailure> {
+) -> Result<PublishDeviceAccountKeyResponse, RouteFailure> {
     let verified = verify_publish(&publish, app_id, now_seconds)?;
-    publish_answer(local_first_keys::publish(storage, &verified, app_id).await)
+    publish_answer(device_account_keys::publish(storage, &verified, app_id).await)
 }
 
-/// `local-first-settings`: store what the request sets, then answer the
+/// `device-account-settings`: store what the request sets, then answer the
 /// settings in force.
-pub async fn local_first_settings_route(
+pub async fn device_account_settings_route(
     storage: &Storage<impl SqlConnection + Send>,
-    request: LocalFirstSettingsRequest,
-) -> Result<LocalFirstSettings, RouteFailure> {
+    request: DeviceAccountSettingsRequest,
+) -> Result<DeviceAccountSettings, RouteFailure> {
     if let Some(stage) = request.classical_keys {
-        local_first_keys::set_classical_keys(storage, stage)
+        device_account_keys::set_classical_keys(storage, stage, request.allow_lowering)
             .await
             .map_err(registry_failure)?;
     }
-    Ok(LocalFirstSettings {
-        classical_keys: local_first_keys::classical_keys(storage)
+    Ok(DeviceAccountSettings {
+        classical_keys: device_account_keys::classical_keys(storage)
             .await
             .map_err(registry_failure)?,
     })
 }
 
-pub async fn local_first_key_route(
+pub async fn device_account_key_route(
     storage: &Storage<impl SqlConnection + Send>,
-    request: LocalFirstKeyRequest,
+    request: DeviceAccountKeyRequest,
 ) -> Result<PublishedKey, RouteFailure> {
-    local_first_keys::published_key(storage, &request.subject)
+    device_account_keys::published_key(storage, &request.subject)
         .await
         .map_err(registry_failure)?
-        .ok_or(refuse_json(404, "local_first_key_not_found"))
+        .ok_or(refuse_json(404, "device_account_key_not_found"))
 }
 
 /// How long a backend-vouched link stays open between its request and its
@@ -1185,8 +1191,8 @@ pub async fn serve(
                 });
                 json(result)
             }
-            AccountRoute::PublishLocalFirstKey => {
-                let result = publish_local_first_key_route(
+            AccountRoute::PublishDeviceAccountKey => {
+                let result = publish_device_account_key_route(
                     storage,
                     parse(body)?,
                     context.app_id,
@@ -1197,17 +1203,19 @@ pub async fn serve(
                 effects.assignments_changed = changed(&result);
                 json(result)
             }
-            AccountRoute::LocalFirstKey => json(local_first_key_route(storage, parse(body)?).await),
-            AccountRoute::LocalFirstKeys => {
-                let LocalFirstKeysRequest {} = parse(body)?;
+            AccountRoute::DeviceAccountKey => {
+                json(device_account_key_route(storage, parse(body)?).await)
+            }
+            AccountRoute::DeviceAccountKeys => {
+                let DeviceAccountKeysRequest {} = parse(body)?;
                 json(
-                    local_first_keys::counts(storage)
+                    device_account_keys::counts(storage)
                         .await
                         .map_err(registry_failure),
                 )
             }
-            AccountRoute::LocalFirstSettings => {
-                json(local_first_settings_route(storage, parse(body)?).await)
+            AccountRoute::DeviceAccountSettings => {
+                json(device_account_settings_route(storage, parse(body)?).await)
             }
         })
     }
@@ -1267,14 +1275,14 @@ fn failed(failure: RouteFailure) -> RouteReply {
 }
 
 /// The stage, applied to a forwarded proof of `principal`
-/// ([`local_first_keys::admits`]).
+/// ([`device_account_keys::admits`]).
 async fn staged(
     storage: &Storage<impl SqlConnection + Send>,
     principal: &Principal,
     named: &Option<String>,
 ) -> Result<(), RouteReply> {
     let mechanism = proof_mechanism(named.as_deref()).map_err(failed)?;
-    match local_first_keys::stage_admits(storage, principal, mechanism).await {
+    match device_account_keys::stage_admits(storage, principal, mechanism).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(failed(POST_QUANTUM_REFUSAL)),
         Err(error) => Err(failed(registry_failure(error))),

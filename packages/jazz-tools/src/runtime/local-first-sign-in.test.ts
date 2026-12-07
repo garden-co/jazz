@@ -7,12 +7,12 @@ import {
   tokenMechanism,
   verifyCompositeToken,
   verifyKeyPublication,
-  type LocalFirstKeyPublication,
+  type DeviceAccountKeyPublication,
 } from "../local-first-auth/composite.js";
 import {
   authorTokenFor,
   forgetPublishedMarks,
-  LocalFirstUpdateRequiredError,
+  DeviceAccountUpdateRequiredError,
   mintSignInToken,
   publishBeforeSignIn,
 } from "./local-first-sign-in.js";
@@ -26,9 +26,9 @@ const APP = "6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b";
 const REGISTRY = `https://app.example/jazz/apps/${APP}/accounts`;
 
 function backend(status: number) {
-  const posts: { url: string; body: LocalFirstKeyPublication }[] = [];
+  const posts: { url: string; body: DeviceAccountKeyPublication }[] = [];
   const fetch = (async (url: string, init: RequestInit) => {
-    posts.push({ url, body: JSON.parse(init.body as string) as LocalFirstKeyPublication });
+    posts.push({ url, body: JSON.parse(init.body as string) as DeviceAccountKeyPublication });
     return new Response(null, { status });
   }) as unknown as typeof globalThis.fetch;
   return { posts, fetch };
@@ -60,7 +60,7 @@ describe("publish before sign-in", () => {
     });
 
     expect(posts).toHaveLength(1);
-    expect(posts[0]!.url).toBe(`${REGISTRY}/local-first-key`);
+    expect(posts[0]!.url).toBe(`${REGISTRY}/device-account-key`);
     expect(verifyKeyPublication(posts[0]!.body)).toBe(true);
     const token = signIn(alice);
     expect(tokenMechanism(token)).toBe(COMPOSITE_PROOF_MECHANISM);
@@ -114,7 +114,7 @@ describe("publish before sign-in", () => {
     const { fetch } = backend(426);
     await expect(
       publishBeforeSignIn({ secret: dave, audience: APP, registry: REGISTRY, appId: APP, fetch }),
-    ).rejects.toBeInstanceOf(LocalFirstUpdateRequiredError);
+    ).rejects.toBeInstanceOf(DeviceAccountUpdateRequiredError);
     expect(tokenMechanism(signIn(dave))).toBe("ed25519");
   });
 

@@ -419,8 +419,8 @@ export interface CreateJazzOptions {
    *   account from then on, so a leaked guest key opens nothing.
    */
   guestKeyAfterLink?: "keep" | "revoke";
-  /** Device accounts (local-first sign-in). */
-  localFirst?: {
+  /** Device accounts. */
+  deviceAccounts?: {
     /**
      * Which device accounts may still sign in with their Ed25519 key alone.
      * An updated client publishes its account's post-quantum key (ML-DSA-65
@@ -436,13 +436,18 @@ export interface CreateJazzOptions {
      *   through a linked sign-in.
      *
      * A refused sign-in answers HTTP 426 `post_quantum_required`;
-     * updated clients show it as an "update the app" error. `jazz.localFirst.keyCounts()`
+     * updated clients show it as an "update the app" error. `jazz.deviceAccounts.keyCounts()`
      * counts how many accounts have published.
      *
      * createJazz sends it to its core when it starts (and on a reload), on
      * every store: the core keeps it with its data. Left unset, createJazz
      * sends nothing and the core keeps what it has (`"accept"` on a new one);
-     * `jazz.localFirst.keyCounts()` shows it.
+     * `jazz.deviceAccounts.keyCounts()` shows it.
+     *
+     * This only ever raises the core's stage (`"accept"` < `"unpublished-only"`
+     * < `"refuse"`): a backend that starts with a less strict value, such as a
+     * stale deploy or a preview, leaves the stricter one in force and warns.
+     * To lower it, call `jazz.deviceAccounts.setClassicalKeys()`.
      */
     classicalKeys?: ClassicalKeys;
   };
@@ -616,7 +621,7 @@ export interface Jazz {
    * key a link revoked is refused. A proof that doesn't pass throws a
    * {@link RequestAuthenticationError} (`code: "invalid_device_proof"`,
    * `"device_account_revoked"`, or `"post_quantum_required"` when
-   * `localFirst.classicalKeys` refuses an Ed25519 proof); no proof at all is
+   * `deviceAccounts.classicalKeys` refuses an Ed25519 proof); no proof at all is
    * `"signed_out"`. Anyone
    * can make a device account, so a device account's db is only as
    * restricted as your permissions make it, as for its own sync. The db
@@ -670,13 +675,20 @@ export interface Jazz {
    * instance's sessions only, and warns once: upgrade the core.
    */
   revokeUser(userId: string): Promise<number>;
-  /** Device accounts (local-first sign-in). */
-  readonly localFirst: {
+  /** Device accounts. */
+  readonly deviceAccounts: {
     /**
      * How many device accounts have published their post-quantum key, and the
-     * core's current `localFirst.classicalKeys`. Counts only: nothing about who.
+     * core's current `deviceAccounts.classicalKeys`. Counts only: nothing about who.
      */
-    keyCounts(): Promise<LocalFirstKeyCounts>;
+    keyCounts(): Promise<DeviceAccountKeyCounts>;
+    /**
+     * Set the core's `classicalKeys` to exactly `stage`, lowering it if need
+     * be (the option only ever raises it). Resolves with the stage now in
+     * force. Lowering lets Ed25519-only sign-ins back in, so do it on purpose
+     * (an admin route or a script), not on every start.
+     */
+    setClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys>;
   };
   /**
    * The backend's own database (backend permissions), with every write
@@ -1135,12 +1147,12 @@ function signedOut(operation: string): RequestAuthenticationError {
 const CLOSE_SYNC_TIMEOUT_MS = 10_000;
 
 /** What `createJazz` derives from its options, checked when it is called. */
-/** Which device accounts may still sign in with Ed25519 alone (see `localFirst.classicalKeys`). */
+/** Which device accounts may still sign in with Ed25519 alone (see `deviceAccounts.classicalKeys`). */
 export type ClassicalKeys = "accept" | "unpublished-only" | "refuse";
 const CLASSICAL_KEYS_VALUES: readonly unknown[] = ["accept", "unpublished-only", "refuse"];
 
-/** What `jazz.localFirst.keyCounts()` answers. */
-export interface LocalFirstKeyCounts {
+/** What `jazz.deviceAccounts.keyCounts()` answers. */
+export interface DeviceAccountKeyCounts {
   /** Device accounts the core knows. */
   total: number;
   /** Those that published a post-quantum key. */
@@ -1197,10 +1209,10 @@ function jazzSettings(options: CreateJazzOptions): JazzSettings {
       return parsed;
     }),
   );
-  const classicalKeys = options.localFirst?.classicalKeys;
+  const classicalKeys = options.deviceAccounts?.classicalKeys;
   if (classicalKeys !== undefined && !CLASSICAL_KEYS_VALUES.includes(classicalKeys)) {
     throw new Error(
-      `createJazz: localFirst.classicalKeys must be "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(classicalKeys)}`,
+      `createJazz: deviceAccounts.classicalKeys must be "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(classicalKeys)}`,
     );
   }
   if ("appId" in options) {
@@ -1240,7 +1252,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     connect: (transport, options) => attachCore(transport, () => pin, options),
   });
   const appId = core.appId;
-  /** Core values of `localFirst.classicalKeys` already warned about. */
+  /** Core values of `deviceAccounts.classicalKeys` already warned about. */
   const warnedClassicalKeys = new Set<string>();
   // The environment the backend's own session opens the app in; the
   // clients serving thin sessions' transactions build their keyless hooks
@@ -1285,7 +1297,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   let session: SessionCore<JazzClient>;
   let backend: JazzClient;
   try {
-    await sendLocalFirstSettings(options);
+    await sendDeviceAccountSettings(options);
     ({ session, client: backend } = await backendSession(options));
   } catch (error) {
     await core.close();
@@ -1303,8 +1315,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   async function reload(next: CreateJazzOptions): Promise<void> {
     const settings = jazzSettings(next);
     inspectorSettings(next.inspector ?? NO_INSPECTOR_OPTIONS);
-    if (next.localFirst?.classicalKeys !== options.localFirst?.classicalKeys) {
-      await sendLocalFirstSettings(next);
+    if (next.deviceAccounts?.classicalKeys !== options.deviceAccounts?.classicalKeys) {
+      await sendDeviceAccountSettings(next);
     }
     // The same app and permissions (a reload of a module that imports them
     // unchanged, or a hot reload that rebuilt equal ones): the bundle, and
@@ -1506,9 +1518,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
    */
   const publishedKeys = new Map<string, Uint8Array>();
 
-  /** `jazz.localFirst.keyCounts()`: the core's counts and setting. */
-  async function localFirstKeyCounts(): Promise<LocalFirstKeyCounts> {
-    const answer = (await adminAccountsCall("local-first-keys", {})) as LocalFirstKeyCounts;
+  /** `jazz.deviceAccounts.keyCounts()`: the core's counts and setting. */
+  async function deviceAccountKeyCounts(): Promise<DeviceAccountKeyCounts> {
+    const answer = (await adminAccountsCall("device-account-keys", {})) as DeviceAccountKeyCounts;
     checkClassicalKeys(answer.classicalKeys);
     return {
       total: Number(answer.total),
@@ -1519,37 +1531,63 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   }
 
   /**
-   * Send `next`'s `localFirst.classicalKeys` to the core, which stores it.
-   * Unset, nothing is sent or read. A core from before the setting can't take
-   * one: setting it there throws.
+   * Send `next`'s `deviceAccounts.classicalKeys` to the core, which stores it
+   * unless its own stage is stricter. Unset, nothing is sent or read. A core
+   * from before the setting can't take one: setting it there throws.
    */
-  async function sendLocalFirstSettings(next: CreateJazzOptions): Promise<void> {
-    const classicalKeys = next.localFirst?.classicalKeys;
+  async function sendDeviceAccountSettings(next: CreateJazzOptions): Promise<void> {
+    const classicalKeys = next.deviceAccounts?.classicalKeys;
     if (classicalKeys === undefined) return;
-    const answer = await adminAccountsAnswer("local-first-settings", { classicalKeys });
+    checkClassicalKeys(await storeClassicalKeys(classicalKeys, false), classicalKeys);
+  }
+
+  /** `jazz.deviceAccounts.setClassicalKeys()`: set exactly `stage`, lowering it if need be. */
+  async function setClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys> {
+    if (!CLASSICAL_KEYS_VALUES.includes(stage)) {
+      throw new Error(
+        `jazz.deviceAccounts.setClassicalKeys: expected "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(stage)}`,
+      );
+    }
+    return storeClassicalKeys(stage, true);
+  }
+
+  /** Send a stage to the core; answers the one in force after it. */
+  async function storeClassicalKeys(
+    classicalKeys: ClassicalKeys,
+    allowLowering: boolean,
+  ): Promise<ClassicalKeys> {
+    const answer = await adminAccountsAnswer("device-account-settings", {
+      classicalKeys,
+      ...(allowLowering ? { allowLowering } : {}),
+    });
     const text = new TextDecoder().decode(answer.body);
     if (answer.status === 404) {
       throw new Error(
-        "createJazz: this core is too old for localFirst.classicalKeys; update it, or leave the option unset",
+        "createJazz: this core is too old for deviceAccounts.classicalKeys; update it, or leave the option unset",
       );
     }
     if (answer.status !== 200) {
       throw new Error(
-        `createJazz: sending localFirst.classicalKeys to the core failed (${answer.status}): ${text}`,
+        `createJazz: sending deviceAccounts.classicalKeys to the core failed (${answer.status}): ${text}`,
       );
     }
-    checkClassicalKeys(
-      (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys,
-      classicalKeys,
-    );
+    return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
   }
 
-  /** Warn when the core's stage isn't the one this backend set (another backend of the core set it since). */
-  function checkClassicalKeys(core: ClassicalKeys, set = options.localFirst?.classicalKeys): void {
+  /**
+   * Warn when the core's stage isn't the one this backend set: the core kept
+   * a stricter one, or another backend of the core lowered it since.
+   */
+  function checkClassicalKeys(
+    core: ClassicalKeys,
+    set = options.deviceAccounts?.classicalKeys,
+  ): void {
     if (set === undefined || core === set || warnedClassicalKeys.has(core)) return;
     warnedClassicalKeys.add(core);
     console.warn(
-      `createJazz: the core's localFirst.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core set it since.`,
+      CLASSICAL_KEYS_VALUES.indexOf(core) > CLASSICAL_KEYS_VALUES.indexOf(set)
+        ? `createJazz: the core keeps its stricter deviceAccounts.classicalKeys ${JSON.stringify(core)} over this backend's ${JSON.stringify(set)}; the option only raises it. To lower it, call jazz.deviceAccounts.setClassicalKeys(${JSON.stringify(set)}).`
+        : `createJazz: the core's deviceAccounts.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core lowered it since.`,
     );
   }
   async function publishedKeyOf(subject: string): Promise<Uint8Array | null> {
@@ -1557,7 +1595,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     if (known) return known;
     let answer: { mechanism?: unknown; version?: unknown; publicKey?: unknown };
     try {
-      answer = (await adminAccountsCall("local-first-key", { subject })) as typeof answer;
+      answer = (await adminAccountsCall("device-account-key", { subject })) as typeof answer;
     } catch (error) {
       // No published key, or a core from before published keys.
       if ((error as { status?: number }).status === 404) return null;
@@ -1706,13 +1744,13 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
 
   /**
    * A device account publishes its post-quantum key
-   * (`POST <basePath>/apps/<scope>/accounts/local-first-key`): forwarded to
-   * the core, which checks the proof, applies `localFirst.classicalKeys` and
+   * (`POST <basePath>/apps/<scope>/accounts/device-account-key`): forwarded to
+   * the core, which checks the proof, applies `deviceAccounts.classicalKeys` and
    * stores the first key per account. Its answer goes back as it is: 200
    * (also for the same key again), 409 for another key, 426 when Ed25519
    * attestations are refused, 400 for a bad proof, 404 from an older core.
    */
-  async function publishLocalFirstKey(request: Request): Promise<Response> {
+  async function publishDeviceAccountKey(request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response(null, { status: 405 });
     const noStore = { "Cache-Control": "no-store" };
     const declared = Number(request.headers.get("content-length") ?? "0");
@@ -1733,7 +1771,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     );
     let response: { status: number; body: Uint8Array };
     try {
-      response = await adminAccountsAnswer("publish-local-first-key", forwarded);
+      response = await adminAccountsAnswer("publish-device-account-key", forwarded);
     } catch (error) {
       console.error("Jazz: publishing a device account's key failed on the core", error);
       return new Response("account_registry_unavailable", { status: 503, headers: noStore });
@@ -2169,7 +2207,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       // Its reason stays on the backend.
       if (status === 400 || status === 403 || status === 404 || status === 409)
         return new Response("link_refused", { status: 409 });
-      // `localFirst.classicalKeys` refuses the guest's proof: it must update.
+      // `deviceAccounts.classicalKeys` refuses the guest's proof: it must update.
       if (status === 426) return new Response(POST_QUANTUM_REQUIRED, { status: 426 });
       // Anything else (the core down or failing, its credential check
       // refusing this backend mid-rotation, a proxy's 408 or 429) may pass on
@@ -3339,7 +3377,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           code: "device_account_revoked",
         });
       }
-      // `localFirst.classicalKeys` refuses this proof's mechanism.
+      // `deviceAccounts.classicalKeys` refuses this proof's mechanism.
       if (status === 426) {
         throw new RequestAuthenticationError(
           "the app requires post-quantum sign-in for this device account: the client must update",
@@ -3559,8 +3597,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return withFoundingCors(await localFirstFounding(request));
     }
     // Like founding: no cookie, and the body proves itself.
-    if (/^\/apps\/[^/]+\/accounts\/local-first-key$/.test(path)) {
-      return withFoundingCors(await publishLocalFirstKey(request));
+    if (/^\/apps\/[^/]+\/accounts\/device-account-key$/.test(path)) {
+      return withFoundingCors(await publishDeviceAccountKey(request));
     }
     if (request.method !== "GET" && request.method !== "HEAD" && !originAllowed(request)) {
       return new Response("origin not allowed", { status: 403 });
@@ -3769,7 +3807,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     db: () => backend.db,
     dbAs: async (user) => backendDbForSession(backend, await sessionFor(user, "inspect `as`")),
     // A core from before published keys can't count them: shown as unknown.
-    localFirstKeyCounts: () => localFirstKeyCounts().catch(() => null),
+    deviceAccountKeyCounts: () => deviceAccountKeyCounts().catch(() => null),
     sessions: () =>
       [...liveSessions].map(({ session: live, transport, openedAt }): InspectSessionInfo => ({
         userId: live.userId ?? null,
@@ -3847,7 +3885,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         throw new Error("createAccountFor: pass the user's id, as your authenticate names it");
       return accountOf(userId);
     },
-    localFirst: { keyCounts: localFirstKeyCounts },
+    deviceAccounts: { keyCounts: deviceAccountKeyCounts, setClassicalKeys },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
         throw new Error("revokeUser: pass the user's id, as your authenticate names it");
@@ -4611,7 +4649,10 @@ function facade(entry: Entry): Jazz {
     accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
     revokeUser: async (userId) => (await use()).revokeUser(userId),
-    localFirst: { keyCounts: async () => (await use()).localFirst.keyCounts() },
+    deviceAccounts: {
+      keyCounts: async () => (await use()).deviceAccounts.keyCounts(),
+      setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
+    },
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();

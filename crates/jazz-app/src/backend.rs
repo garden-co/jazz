@@ -239,7 +239,7 @@ pub(crate) async fn publish_key(
 ) -> Result<bool> {
     let publish = key.publish(app_id)?;
     let Ok(response) = http()?
-        .post(app_url(endpoint, app_id, "accounts/local-first-key"))
+        .post(app_url(endpoint, app_id, "accounts/device-account-key"))
         .json(&publish)
         .timeout(PUBLISH_TIMEOUT)
         .send()
