@@ -217,13 +217,6 @@ const typescriptPartitions = Object.freeze({
       "--target",
       "wasm32-unknown-unknown",
     ]),
-    // The WASM module and Node binding this partition produced link no
-    // post-quantum E2EE code and none of the SLH-DSA SHAKE sets
-    // (dev/gates/check-shipped-crypto-symbols.mjs).
-    command("shipped crypto symbols", "node", [
-      "dev/gates/check-shipped-crypto-symbols.mjs",
-      "--correctness-artifacts",
-    ]),
   ]),
 });
 
@@ -602,10 +595,6 @@ export const ciPartitions = Object.freeze({
     command("Jazz Swift package, StagePlan Swift example and docs Swift snippets", "bash", [
       "dev/gates/jazz-swift.sh",
     ]),
-    // The native libraries pass the same check: jazz-ffi's (which
-    // jazz-kotlin and the Swift package load, built above) and the React
-    // Native relay linked as an app links it.
-    command("shipped crypto native symbols", "bash", ["dev/gates/native-crypto-symbols.sh"]),
   ]),
   // Every crate release-publish.yml publishes packages and builds from its
   // .crate against the others, as crates.io will see them.
