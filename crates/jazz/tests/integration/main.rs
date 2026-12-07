@@ -132,6 +132,8 @@ mod kept_plans;
 mod large_value_append;
 #[path = "../large_value_chunk_store.rs"]
 mod large_value_chunk_store;
+#[path = "../large_value_keys.rs"]
+mod large_value_keys;
 #[path = "../large_value_read_scaling.rs"]
 mod large_value_read_scaling;
 #[path = "../large_value_streaming_create.rs"]
