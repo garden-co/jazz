@@ -19,7 +19,12 @@ jazz-rivet &
 core=$!
 "$@" &
 backend=$!
-wait -n
+wait -n -p exited
 status=$?
+if [[ "${exited:-}" == "$core" ]]; then name="the Jazz core"; else name="the backend"; fi
+echo "start-jazz: ${name} exited with status ${status}; stopping the other process." >&2
 shutdown
+# Either process exiting on its own stops a long-running service: never
+# report that as success, so restart policies (on-failure) bring it back.
+if (( status == 0 )); then status=1; fi
 exit "$status"
