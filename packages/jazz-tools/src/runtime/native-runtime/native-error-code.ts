@@ -89,7 +89,16 @@ export type NativeCoreErrorReason =
   | "encrypted-text-merge-unsupported"
   // A strict read of an encrypted text cell whose merge inputs this device
   // does not hold yet (E2EE §4.4, §5.7).
-  | "merge-pending";
+  | "merge-pending"
+  // Encrypted text merges (builds with `e2ee-text-merge`): the authority
+  // refused a resolution row (E2EE protocol R20).
+  | "no-such-pending"
+  | "already-resolved"
+  | "stale-inputs"
+  | "malformed"
+  // A text-merge or chunked write built on a version a history truncation
+  // removed (`jazz.truncateHistory`): it has no base to merge over.
+  | "base_truncated";
 
 /** Every reason this build knows; a test checks it against the engine's `Reason::ALL`. */
 export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCoreErrorReason>([
@@ -111,6 +120,11 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "space-pending",
   "encrypted-text-merge-unsupported",
   "merge-pending",
+  "no-such-pending",
+  "already-resolved",
+  "stale-inputs",
+  "malformed",
+  "base_truncated",
 ]);
 
 /** The core `Reason` a thrown value carries, or `undefined` when it has none this build knows. */

@@ -8,8 +8,8 @@ function walk(node: MdastNode, visit: (node: MdastNode) => void) {
 }
 
 /**
- * Replaces `%bundle.thin%`, `%bundle.wasm%` and `%bundle.wasmRaw%` in page text
- * with the measured sizes, so pages, partials and the Markdown export for
+ * Replaces the `%bundle.…%` tokens (see `bundleSizeTokens`) in page text with
+ * the measured sizes, so pages, partials and the Markdown export for
  * agents all show the same rounded numbers.
  */
 export function remarkBundleSizes() {

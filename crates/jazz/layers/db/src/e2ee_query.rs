@@ -2,6 +2,7 @@
 //! equality filters on encrypted columns become token filters before a
 //! query is validated, stored or sent.
 
+use crate::storage::SqlConnection;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -81,7 +82,7 @@ impl PreparedQuery {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Plan `query`, under `schema`, with the encryption hooks: the query
     /// to prepare, and what its execution applies after opening its rows.
     pub(crate) fn plan_query<'a>(

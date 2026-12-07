@@ -1,5 +1,3 @@
-pub use jazz_testkit::publish_allow_all_permissions;
-
 pub fn cargo_binary(name: &str) -> std::path::PathBuf {
     let env_name = format!("CARGO_BIN_EXE_{name}");
     if let Some(path) = std::env::var_os(&env_name) {

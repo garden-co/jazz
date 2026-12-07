@@ -39,6 +39,7 @@ use super::*;
 #[cfg(feature = "e2ee-client")]
 use crate::e2ee::{SpaceAddress, UnreadableCode};
 use crate::schema::history::{history_source_table, is_history_table};
+use crate::storage::SqlConnection;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -433,6 +434,39 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub fn fail_row_images_for_test(on: bool) {
     FAIL_ROW_IMAGES.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static FAIL_SESSION_FANOUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make the next fan-out to session slot `slot` on this thread fail, as a
+/// storage failure while fanning out to it would. For tests that one
+/// session's failure ends that session alone, never the tick.
+#[cfg(any(test, feature = "testing"))]
+pub fn fail_session_fanout_for_test(slot: usize) {
+    FAIL_SESSION_FANOUT.with(|cell| cell.set(Some(slot)));
+}
+
+/// Whether the fan-out to `slot` is to fail now (see
+/// [`fail_session_fanout_for_test`]); once.
+pub(super) fn session_fanout_fails(slot: usize) -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        FAIL_SESSION_FANOUT.with(|cell| {
+            let fails = cell.get() == Some(slot);
+            if fails {
+                cell.set(None);
+            }
+            fails
+        })
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        let _ = slot;
+        false
+    }
 }
 
 fn policy_pins_enabled() -> bool {
@@ -851,6 +885,12 @@ impl Group {
         &self.prepared.query
     }
 
+    /// What it takes to run this group's read again: its prepared query,
+    /// its reader and its read (view, cut).
+    pub(super) fn rerun(&self) -> (PreparedQuery, Option<AuthorSubject>, ReadSpec) {
+        (self.prepared.clone(), self.identity, self.read.clone())
+    }
+
     fn live(&self) -> bool {
         self.members.iter().any(|m| m.queue.strong_count() > 0)
     }
@@ -920,6 +960,19 @@ pub(super) struct Fanout {
 /// creator's account, not the stored code: a reader may have no code when
 /// it subscribes, and an account has one code per login identity.
 const CREATOR_KEY: &str = "$createdBy";
+
+/// A gone row's image as the stored values its cells name, to match it
+/// against correlations and policy evidence; `None` (undecided: every
+/// group the table may change wakes) when a cell is chunked. A chunked
+/// cell names no stored value (jazz#6591), and the cell the row held may
+/// be gone with it; a gone row past the inline limit only re-runs more.
+fn gone_cells(image: &crate::db::sync::Image) -> Option<Vec<(String, Sql)>> {
+    image
+        .cells
+        .iter()
+        .map(|(column, cell)| Some((column.clone(), Sql::try_from(cell).ok()?)))
+        .collect()
+}
 
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
@@ -1130,7 +1183,7 @@ impl Fanout {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The key subscriptions share a group by (see [`GroupKey`]).
     fn group_key(
         &self,
@@ -2031,10 +2084,22 @@ impl Store {
                 if !columns.contains(column) {
                     continue;
                 }
+                // A chunked cell names no stored value, and the cell the
+                // row held may be gone with it: every live query keyed on
+                // the column wakes (a key on it is rare, and waking more
+                // is only a re-run, never a stale result).
+                let Ok(value) = Sql::try_from(cell) else {
+                    for ((t, c, _), groups) in &self.fan.borrow().keys {
+                        if *t == image.table && c == column {
+                            wake(groups, &image.table, row, &image.key);
+                        }
+                    }
+                    continue;
+                };
                 if let Some(groups) = self.fan.borrow().keys.get(&(
                     image.table.clone(),
                     column.to_owned(),
-                    canon(&Sql::from(cell)),
+                    canon(&value),
                 )) {
                     wake(groups, &image.table, row, &image.key);
                 }
@@ -2135,15 +2200,11 @@ impl Store {
         }
         for image in &gone {
             if self.fan.borrow().related.contains_key(&image.table) {
-                let cells: Vec<(String, Sql)> = image
-                    .cells
-                    .iter()
-                    .map(|(column, cell)| (column.clone(), Sql::from(cell)))
-                    .collect();
+                let cells = gone_cells(image);
                 related(
                     &image.table,
                     RowUuid::from_bytes(image.id),
-                    Some(std::slice::from_ref(&cells)),
+                    cells.as_ref().map(std::slice::from_ref),
                 );
             }
         }
@@ -2193,12 +2254,8 @@ impl Store {
         }
         for image in &gone {
             if self.fan.borrow().evidence.contains_key(&image.table) {
-                let cells: Vec<(String, Sql)> = image
-                    .cells
-                    .iter()
-                    .map(|(column, cell)| (column.clone(), Sql::from(cell)))
-                    .collect();
-                evident(&image.table, Some(std::slice::from_ref(&cells)), true);
+                let cells = gone_cells(image);
+                evident(&image.table, cells.as_ref().map(std::slice::from_ref), true);
             }
         }
         self.fan.borrow().stats.borrow_mut().unevidenced += unread;
@@ -2536,7 +2593,7 @@ impl Store {
         let read = async |sql: String,
                           params: &[&dyn crate::storage::ToSql]|
                -> Option<Vec<(i64, Vec<u8>, Vec<(String, Sql)>)>> {
-            let mut statement = self.conn.prepare_cached(&sql).ok()?;
+            let mut statement = self.conn.prepare(&sql, true).ok()?;
             // Names from the first row: a cached `SELECT *` prepared before
             // its table gained a column names the old columns until a step
             // re-prepares it.
@@ -3084,7 +3141,7 @@ impl Store {
         );
         let ids = crate::compile::json_ids(rows.iter().map(|row| row.id.0.as_bytes().as_slice()));
         let read = async || -> crate::storage::SqlResult<HashMap<Vec<u8>, Vec<Sql>>> {
-            let mut statement = self.conn.prepare_cached(&sql)?;
+            let mut statement = self.conn.prepare(&sql, true)?;
             let found = statement
                 .query_map([&ids], |r| {
                     let id: Vec<u8> = r.get(0)?;
@@ -4197,6 +4254,7 @@ fn root_hit(level: &Correlation, root: &CurrentRow, hit: &Hit) -> Option<bool> {
 #[cfg(any(test, feature = "testing"))]
 mod oracle {
     use super::{CurrentRow, Group, RowUuid, Store, SubscriptionEvent, Value};
+    use crate::storage::SqlConnection;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -4286,7 +4344,11 @@ mod oracle {
         );
     }
 
-    pub(super) async fn compare(fanout: &Store, group: &Group, label: &str) {
+    pub(super) async fn compare<Driver: SqlConnection + Send>(
+        fanout: &Store<Driver>,
+        group: &Group,
+        label: &str,
+    ) {
         // A re-nest follows this re-check: the rows are compared after it.
         if !on() || (group.renest_follows && label == "recheck") {
             return;

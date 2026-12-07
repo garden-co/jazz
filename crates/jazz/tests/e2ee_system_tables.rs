@@ -17,8 +17,7 @@
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -2085,7 +2084,8 @@ fn an_account_successor_matches_its_action_and_its_public_half() {
     };
     let good =
         |public: bool| account_successor(alice(), device, "remove-device", Some(second), !public);
-    let bad: [(&str, Box<dyn Fn(bool) -> Cells>); 6] = [
+    type Successor<'a> = Box<dyn Fn(bool) -> Cells + 'a>;
+    let bad: [(&str, Successor); 6] = [
         (
             "another account",
             Box::new(|p| account_successor(bob(), device, "remove-device", Some(second), !p)),

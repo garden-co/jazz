@@ -7,8 +7,27 @@
  */
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
 import { schemaSourceHash } from "./codegen-napi.js";
+
+// Not `import … from "node:path"`: Turbopack reads `join(cwd, root)` below,
+// with `cwd` only known at runtime, as a path into this module's own
+// directory, and so traced all of dist/dev (the Inspector overlay's build,
+// both WASM binaries) into every Next.js route that runs createJazz. It
+// doesn't follow the builtin fetched this way. Node provides it, and so does
+// workerd with nodejs_compat (from compatibility date 2024-09-23; this
+// module's node:fs import needs 2025-09-15 there anyway). Fetched on first
+// use, so importing this module runs nothing (package.json `sideEffects`),
+// and where it's missing, the error says what's needed.
+function nodePath(): typeof import("node:path") {
+  const builtin = globalThis.process?.getBuiltinModule?.("node:path");
+  if (!builtin)
+    throw new Error(
+      "jazz-tools needs Node's built-in modules: Node 22.18 or later, or on Cloudflare Workers the nodejs_compat flag with a compatibility_date of 2025-09-15 or later.",
+    );
+  return builtin;
+}
+const join = (...paths: string[]): string => nodePath().join(...paths);
+const relative = (from: string, to: string): string => nodePath().relative(from, to);
 
 export const APP_FILE = "jazz.app.json";
 export const PERMISSIONS_FILE = "jazz.permissions.json";
@@ -22,7 +41,7 @@ export const APP_FILES_DOCS = "https://jazz.tools/docs/reference/app-files";
 export const APP_FILES_UNSUPPORTED = "JAZZ_APP_FILES_UNSUPPORTED";
 
 /** Where a project keeps its files, as the CLI looks for them: the root, ./src, ./src/lib. */
-export const APP_ROOTS = [".", "src", join("src", "lib")];
+export const APP_ROOTS = [".", "src", "src/lib"];
 
 /** The directory holding `jazz.app.json` in the project at `cwd`, if any. */
 export function findAppDir(cwd: string): string | null {

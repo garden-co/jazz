@@ -1,7 +1,9 @@
 //! The `Db` facade: Jazz's public database API over one SQLite connection.
 
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
-use crate::values::CachedRow;
 use futures::future::LocalBoxFuture;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -41,7 +43,8 @@ pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
     fail_creator_lookups_for_test, fail_rechecks_for_test, fail_row_images_for_test,
-    set_correlation_filter_for_test, set_fanout_oracle_for_test, set_policy_pins_for_test,
+    fail_session_fanout_for_test, set_correlation_filter_for_test, set_fanout_oracle_for_test,
+    set_policy_pins_for_test,
 };
 #[path = "large_ops.rs"]
 mod large_ops;
@@ -55,6 +58,8 @@ pub use large_ops::{
 pub(crate) mod sync;
 #[path = "text_marks.rs"]
 mod text_marks;
+#[path = "text_resolutions.rs"]
+mod text_resolutions;
 pub use sync::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use sync::{
@@ -78,6 +83,8 @@ mod e2ee_write;
 #[path = "waiting_read.rs"]
 mod waiting_read;
 pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
+#[path = "row_history.rs"]
+pub(crate) mod row_history;
 #[path = "shard.rs"]
 pub mod shard;
 pub use crate::names::LensEffects;
@@ -86,9 +93,9 @@ use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
 pub use crate::values::CurrentRow;
 use crate::values::{
     AuthorKey, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, author_key,
-    begin_savepoint, cell_from_sql, column_from_sql, end_savepoint, quote, storage, to_sql,
-    unsupported,
+    cell_from_sql, column_from_sql, quote, storage, to_sql, unsupported,
 };
+pub use row_history::{HistoryTruncation, MAX_TRUNCATED_ROWS};
 pub use sync::{
     ACCEPTED, AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
@@ -511,7 +518,10 @@ enum Position {
 }
 
 impl ReadSpec {
-    async fn of(opts: &ReadOpts, inner: &Store) -> Result<Self, Error> {
+    async fn of<Driver: SqlConnection + Send>(
+        opts: &ReadOpts,
+        inner: &Store<Driver>,
+    ) -> Result<Self, Error> {
         let mut cut = None;
         let view = match &opts.read_view.source {
             ReadViewSourceSpec::Current => None,
@@ -560,7 +570,10 @@ impl ReadSpec {
 }
 
 /// A live subscription. Dropping it ends the subscription.
-pub struct SubscriptionStream {
+pub struct SubscriptionStream<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
     queue: fanout::Queue,
     dropped: Rc<std::cell::Cell<usize>>,
     /// A withheld opening, released as one reset of the current rows.
@@ -575,7 +588,7 @@ pub struct SubscriptionStream {
     refused: Option<Rc<sync::ReadSignal>>,
     /// The remote attachment to release on drop.
     remote: Option<(
-        Rc<Store>,
+        Rc<Store<Driver>>,
         Query,
         BTreeMap<String, Value>,
         bool,
@@ -584,7 +597,7 @@ pub struct SubscriptionStream {
     )>,
 }
 
-impl Drop for SubscriptionStream {
+impl<Driver: SqlConnection + Send> Drop for SubscriptionStream<Driver> {
     fn drop(&mut self) {
         self.dropped.set(self.dropped.get() + 1);
         if let Some((inner, query, binding, include_deleted, view, reach)) = self.remote.take() {
@@ -599,7 +612,7 @@ impl Drop for SubscriptionStream {
     }
 }
 
-impl SubscriptionStream {
+impl<Driver: SqlConnection + Send> SubscriptionStream<Driver> {
     pub fn try_next_event(&mut self) -> Option<SubscriptionEvent> {
         let refused = self.refused.as_ref().and_then(|signal| {
             signal
@@ -742,7 +755,7 @@ pub struct RuntimeStats {
 
 // Data used by both database handles and the SQL execution path.
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     #[track_caller]
     fn client(&self) -> Option<std::cell::Ref<'_, sync::Client>> {
         std::cell::Ref::filter_map(self.client.borrow(), Option::as_ref).ok()
@@ -848,8 +861,11 @@ struct OriginWriteContext {
 }
 
 /// Jazz's `Db` over SQLite.
-pub struct Db {
-    inner: Rc<Store>,
+pub struct Db<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    inner: Rc<Store<Driver>>,
     /// `Some` for a schema-view handle: operations run under this schema.
     view: Option<Rc<Schema>>,
     /// On a host-run chunk store: a read that waits on offloaded nodes
@@ -929,8 +945,6 @@ impl Stamp {
         ]
     }
 }
-
-const STATEMENT_CACHE_CAPACITY: usize = 512;
 
 /// Rows whose parent cells one batched statement reads
 /// ([`Store::relation_parents`]): their ids bind as one JSON array of
@@ -1193,8 +1207,8 @@ pub(crate) fn same_compiled(a: &Compiled, b: &Compiled) -> bool {
 }
 
 impl<'q> RelationRun<'q> {
-    fn new(
-        inner: &Store,
+    fn new<Driver: SqlConnection + Send>(
+        inner: &Store<Driver>,
         prepared: &'q PreparedQuery,
         identity: Option<AuthorSubject>,
         read: &'q ReadSpec,
@@ -1216,7 +1230,7 @@ impl<'q> RelationRun<'q> {
         }
     }
 
-    fn ctx<'a>(&'a self, inner: &'a Store) -> Ctx<'a> {
+    fn ctx<'a, Driver: SqlConnection + Send>(&'a self, inner: &'a Store<Driver>) -> Ctx<'a> {
         let (policy, claims) = &self.sessions;
         inner.read_ctx(
             &self.owner,
@@ -1315,15 +1329,16 @@ pub fn take_vm_steps_for_test() -> u64 {
 }
 
 /// The application tables a store holds, by their stored columns.
-async fn stored_schema(
-    conn: &Storage,
+async fn stored_schema<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     jazz: &JazzSchema,
     names: &BTreeSet<String>,
 ) -> Result<Schema, Error> {
     let mut tables = BTreeMap::new();
     for name in names {
         let columns: Vec<String> = (async {
-            let mut statement = conn.prepare(&format!("PRAGMA table_info({})", quote(name)))?;
+            let mut statement =
+                conn.prepare(&format!("PRAGMA table_info({})", quote(name)), false)?;
             {
                 statement
                     .query_map([], |row| row.get(1))
@@ -1371,9 +1386,12 @@ async fn stored_schema(
 
 /// Each column of stored table `table` that its DDL gives a default, as
 /// the default's SQL text.
-async fn ddl_defaults(conn: &Storage, table: &str) -> Result<BTreeMap<String, String>, Error> {
+async fn ddl_defaults<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+) -> Result<BTreeMap<String, String>, Error> {
     let mut statement = conn
-        .prepare(&format!("PRAGMA table_info({})", quote(table)))
+        .prepare(&format!("PRAGMA table_info({})", quote(table)), false)
         .map_err(storage)?;
     let mut rows = statement
         .query_map([], |row| {
@@ -1392,7 +1410,10 @@ async fn ddl_defaults(conn: &Storage, table: &str) -> Result<BTreeMap<String, St
 
 /// The value of a DDL default's SQL text. It is this store's own DDL, as
 /// `Schema::union` and `Table::ddl` wrote it: a literal.
-async fn ddl_literal(conn: &Storage, literal: &str) -> Result<Sql, Error> {
+async fn ddl_literal<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    literal: &str,
+) -> Result<Sql, Error> {
     conn.query_row(&format!("SELECT {literal}"), [], |row| row.get::<_, Sql>(0))
         .await
         .map_err(storage)
@@ -1437,7 +1458,10 @@ fn default_fits(column: &crate::values::Column, value: &Value) -> bool {
 /// Run a script of statements one at a time. SQLite's statement length
 /// limit applies to the whole text handed to one prepare, and schema DDL
 /// outgrows Durable Object SQLite's 100 KB.
-pub(crate) async fn execute_script(conn: &Storage, script: &str) -> Result<(), Error> {
+pub(crate) async fn execute_script<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    script: &str,
+) -> Result<(), Error> {
     // One transaction for the whole script: outside one, every statement
     // commits (and syncs the file) alone, and a schema of a few hundred
     // tables then paid a durable commit per table, index and trigger when
@@ -1446,27 +1470,7 @@ pub(crate) async fn execute_script(conn: &Storage, script: &str) -> Result<(), E
         if script.contains('\0') {
             return Err(Error::new(ErrorCode::Storage, "NUL in SQL"));
         }
-        #[cfg(feature = "sqlite")]
-        if !conn.is_managed() {
-            let mut start = 0;
-            for (end, _) in script.match_indices(';') {
-                let statement = &script[start..=end];
-                let text = std::ffi::CString::new(statement)
-                    .map_err(|_| Error::new(ErrorCode::Storage, "NUL in SQL"))?;
-                // SAFETY: a NUL-terminated string; `sqlite3_complete` only reads
-                // it. A `;` inside a trigger body or a literal leaves it incomplete.
-                if unsafe { rusqlite::ffi::sqlite3_complete(text.as_ptr()) } != 0 {
-                    conn.execute_batch(statement).await.map_err(storage)?;
-                    start = end + 1;
-                }
-            }
-            let rest = &script[start..];
-            if !rest.trim().is_empty() {
-                conn.execute_batch(rest).await.map_err(storage)?;
-            }
-            return Ok(());
-        }
-        conn.execute_batch(script).await.map_err(storage)
+        conn.execute_schema_script(script).await.map_err(storage)
     })
     .await
 }
@@ -1483,14 +1487,18 @@ fn rejected_for(reason: Reason, message: impl Into<String>) -> Error {
 /// What Jazz's account registry tells of an account: the checks beside the
 /// account tables' policies need its founder (E2EE protocol R5, R6), which
 /// no policy can read.
-pub trait AccountRegistryView {
+pub trait AccountRegistryView<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+>
+{
     /// Whether `account` was founded by a device-account identity; `None`
     /// when the registry holds no identity of it. Read on the store's own
     /// connection inside the write's transaction. A second connection to
     /// a shared in-memory database is locked out while the store writes.
     fn founded_by_device_account<'a>(
         &'a self,
-        store: &'a Storage,
+        store: &'a Storage<Driver>,
         account: jazz_types::account_registry::AccountId,
     ) -> LocalBoxFuture<'a, Result<Option<bool>, String>>;
 
@@ -1502,7 +1510,7 @@ pub trait AccountRegistryView {
     /// Reads on the same connection as [`Self::founded_by_device_account`].
     fn founded_for_another_audience<'a>(
         &'a self,
-        _store: &'a Storage,
+        _store: &'a Storage<Driver>,
         _account: jazz_types::account_registry::AccountId,
     ) -> LocalBoxFuture<'a, Result<bool, String>> {
         Box::pin(async { Ok(false) })
@@ -1850,7 +1858,17 @@ impl Error {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Db {
+    /// Every SQLite store holds complete history; this one is also the
+    /// global authority (see [`Db::set_authority`]).
+    #[cfg(feature = "sqlite")]
+    pub async fn open_history_complete(config: DbConfig) -> Result<Self, Error> {
+        let db = Self::open(config).await?;
+        db.set_authority().await?;
+        Ok(db)
+    }
+
     /// Open an in-memory database on `config`.
     ///
     /// This is the low-level open that servers, relays and tests use, and it
@@ -1869,12 +1887,6 @@ impl Db {
         Self::open_storage(config, conn).await
     }
 
-    /// Open on `storage` (a host's SQL: [`Storage::from_backend`]), with
-    /// no file: chunks live in the store itself.
-    pub async fn open_storage(config: DbConfig, storage: Storage) -> Result<Self, Error> {
-        Self::open_on(config, storage, None).await
-    }
-
     /// A durable store in one SQLite file (WAL unless `options.journal`
     /// says otherwise). Reopening restores rows, history, the commit seq
     /// and, for a replica, its pending uploads and history baselines; they are resent
@@ -1887,17 +1899,23 @@ impl Db {
     ) -> Result<Self, Error> {
         Self::open_file(config, crate::host::StoreFile::open(path, options).await?).await
     }
+}
+impl<Driver: SqlConnection + Send> Db<Driver> {
+    /// Open on `storage` (a host's SQL: [`Storage::from_connection`]), with
+    /// no file: chunks live in the store itself.
+    pub async fn open_storage(config: DbConfig, storage: Storage<Driver>) -> Result<Self, Error> {
+        let chunk_reader = storage.shared_reader();
+        Self::open_on(config, storage, chunk_reader, false).await
+    }
 
     /// Open on a file [`crate::host::StoreFile::open`] admitted, whose host
     /// tables may already have been read or written.
-    pub async fn open_file(config: DbConfig, file: crate::host::StoreFile) -> Result<Self, Error> {
-        let crate::host::StoreFile { conn, path, .. } = file;
-        Self::open_on(
-            config,
-            conn,
-            path.as_ref().map(|(path, vfs)| (path.as_path(), *vfs)),
-        )
-        .await
+    pub async fn open_file(
+        config: DbConfig,
+        file: crate::host::StoreFile<Driver>,
+    ) -> Result<Self, Error> {
+        let chunk_reader = file.chunk_reader()?;
+        Self::open_on(config, file.conn, chunk_reader, file.open_reader.is_some()).await
     }
 
     /// Initialize the real store and publish its first catalogue atomically.
@@ -1905,7 +1923,7 @@ impl Db {
     /// returned database is usable only after the outer scope commits.
     pub async fn open_file_with_catalogue(
         config: DbConfig,
-        file: crate::host::StoreFile,
+        file: crate::host::StoreFile<Driver>,
         change: crate::catalogue::CatalogueChange,
     ) -> Result<Self, Error> {
         Self::open_file_with_catalogue_checked(config, file, change, &[], async |_| Ok(())).await
@@ -1915,21 +1933,17 @@ impl Db {
     /// values, checking the admitted catalogue before committing.
     pub async fn open_file_with_catalogue_checked(
         config: DbConfig,
-        file: crate::host::StoreFile,
+        file: crate::host::StoreFile<Driver>,
         change: crate::catalogue::CatalogueChange,
         kept: &[(crate::host::HostTable, Vec<u8>, Vec<u8>)],
-        check: impl AsyncFnOnce(&Db) -> Result<(), Error>,
+        check: impl AsyncFnOnce(&Db<Driver>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
-        let crate::host::StoreFile { conn, path, .. } = file;
-        let conn = Rc::new(conn);
+        let chunk_reader = file.chunk_reader()?;
+        let reopenable = file.open_reader.is_some();
+        let conn = Rc::new(file.conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            let db = Self::open_initialized(
-                config,
-                conn.clone(),
-                path.as_ref().map(|(path, vfs)| (path.as_path(), *vfs)),
-            )
-            .await?;
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
             db.apply_catalogue_checked(change, kept, check).await?;
             Ok(db)
         })
@@ -1940,7 +1954,7 @@ impl Db {
     /// overlay (see [`crate::host`]).
     pub(crate) async fn with_host_connection<T>(
         &self,
-        f: impl AsyncFnOnce(&crate::storage::Storage) -> Result<T, Error>,
+        f: impl AsyncFnOnce(&crate::storage::Storage<Driver>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let _operation = self.write_operation().await;
         let conn = self.inner.without_overlay().conn.clone();
@@ -1949,21 +1963,23 @@ impl Db {
 
     async fn open_on(
         config: DbConfig,
-        conn: crate::storage::Storage,
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+        conn: crate::storage::Storage<Driver>,
+        chunk_reader: Option<Storage<Driver>>,
+        reopenable: bool,
     ) -> Result<Self, Error> {
         let conn = Rc::new(conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            Self::open_initialized(config, conn.clone(), path).await
+            Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await
         })
         .await
     }
 
     async fn open_initialized(
         mut config: DbConfig,
-        conn: Rc<crate::storage::Storage>,
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+        conn: Rc<crate::storage::Storage<Driver>>,
+        chunk_reader: Option<Storage<Driver>>,
+        reopenable: bool,
     ) -> Result<Self, Error> {
         #[cfg(feature = "e2ee-client")]
         if let Some(hooks) = &config.e2ee {
@@ -1971,7 +1987,7 @@ impl Db {
         }
         // Before the first statement is prepared: the flag is read at
         // prepare time.
-        crate::host::stable_plans(&conn)?;
+        conn.configure_for_db()?;
         // A schema this store has not admitted is reached along the lenses
         // the app ships: from a version it admitted, else from the first
         // version, each admitted as the authority admits it.
@@ -1982,16 +1998,23 @@ impl Db {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
                 return Err(error);
             }
-            return Self::open_named(config, conn, path).await;
+            return Self::open_named(config, conn, chunk_reader, reopenable, false).await;
         };
+        // A store without tables yet creates them once, after the last
+        // version is admitted, rather than altering them version by version.
+        let defer = names.stored_tables().is_empty();
         let target = std::mem::replace(&mut config.schema, first.clone());
-        let db = Self::open_named(config, conn, path).await?;
+        let db = Self::open_named(config, conn, chunk_reader, reopenable, defer).await?;
         // Installing the schema: admitted along the lenses, checked against
         // the one the store opened under, and its declaration order made
         // tag order, all or nothing.
-        begin_savepoint(&db.inner.without_overlay().conn, "jazz_install")?;
+        db.inner
+            .without_overlay()
+            .conn
+            .begin_savepoint("jazz_install")?;
         let installed: Result<_, Error> = (async {
             let _ = db.admit_along_migrations(&target).await?;
+            db.inner.without_overlay().create_deferred_tables().await?;
             {
                 let inner = db.inner.without_overlay();
                 let owner = Rc::new(inner.named(&target));
@@ -2005,11 +2028,10 @@ impl Db {
             }
         })
         .await;
-        end_savepoint(
-            &db.inner.without_overlay().conn,
-            "jazz_install",
-            installed.is_ok(),
-        )?;
+        db.inner
+            .without_overlay()
+            .conn
+            .end_savepoint("jazz_install", installed.is_ok())?;
         let owner = installed?;
         {
             let inner = db.inner.without_overlay();
@@ -2062,20 +2084,16 @@ impl Db {
         Ok(along)
     }
 
+    /// `defer`: a store without tables keeps their DDL (see
+    /// [`crate::values::DeferredDdl`]) for [`Store::create_deferred_tables`]
+    /// to run once the versions after this one are admitted.
     async fn open_named(
         config: DbConfig,
-        conn: Rc<crate::storage::Storage>,
-        path: Option<(&std::path::Path, Option<&'static str>)>,
+        conn: Rc<crate::storage::Storage<Driver>>,
+        chunk_reader: Option<Storage<Driver>>,
+        reopenable: bool,
+        defer: bool,
     ) -> Result<Self, Error> {
-        // Before the first statement, so both see all of them.
-        #[cfg(feature = "durable-object-limits")]
-        if let Some(native) = conn.native_conn() {
-            crate::durable_object_limits::apply(native);
-        }
-        #[cfg(feature = "sql-trace")]
-        if let Some(native) = conn.native_conn() {
-            crate::sql_trace::install(native);
-        }
         // A version this file admitted keeps its names; another one is
         // named against the most recently admitted.
         let mut names = crate::names::Names::load(&conn).await?;
@@ -2109,15 +2127,13 @@ impl Db {
         }
         // Variants are tagged before any DDL: an enum default is its tag.
         names.mint(&conn, &schema).await?;
-        let chunks = crate::large::Chunks::install_reading(
-            path,
-            conn.shared_reader(),
+        let chunks = crate::large::Chunks::new(
+            chunk_reader.map(|c| {
+                Arc::new(futures::lock::Mutex::new(c)) as Arc<dyn crate::large::ChunkReader>
+            }),
             config.chunk_store.clone(),
             config.host_chunk_io,
-        )?;
-        // Statements are keyed per table and verb; the default 16 entries
-        // thrash as soon as a schema has a few tables.
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        );
         conn.execute_batch(crate::large::DDL)
             .await
             .map_err(storage)?;
@@ -2142,8 +2158,8 @@ impl Db {
         let fresh = owned_tables.is_empty();
         // A reopened store keeps every column earlier schemas added; bring
         // it up to this schema without touching what is already there.
+        let mut deferred = None;
         let physical = if fresh {
-            execute_script(&conn, &schema.ddl()).await?;
             let mut physical = Schema {
                 tables: BTreeMap::new(),
                 jazz: config.schema.clone(),
@@ -2152,7 +2168,16 @@ impl Db {
                 bundle: None,
                 stored_names: false,
             };
-            physical.union(&schema)?;
+            if defer {
+                let mut ddl = crate::values::DeferredDdl::default();
+                physical.union_deferred(&schema, &mut ddl)?;
+                #[cfg(any(test, feature = "testing"))]
+                crate::values::note_deferred_tables(conn.key(), Some(&ddl));
+                deferred = Some(ddl);
+            } else {
+                execute_script(&conn, &schema.ddl()).await?;
+                physical.union(&schema)?;
+            }
             physical
         } else {
             // SQLite knows a stored column by name only. Every version the
@@ -2195,9 +2220,10 @@ impl Db {
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
         // row does not cover yet are scanned (`commit_seq`, jazz#6367).
+        // Tables not created yet hold no rows: there is nothing to scan.
         let recovered = crate::commit_seq::recover(
             &conn,
-            physical.tables.keys(),
+            physical.tables.keys().filter(|_| deferred.is_none()),
             crate::commit_seq::Cover::Read,
         )
         .await?;
@@ -2220,6 +2246,10 @@ impl Db {
 
                 #[cfg(any(test, feature = "testing"))]
                 composite_scans: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                mask_queries: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                opening_mask_deferrals: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
@@ -2293,6 +2323,8 @@ impl Db {
                 owner_version: Cell::new(owner.jazz.version_id()),
                 owner: RefCell::new(owner),
                 physical: RefCell::new(Rc::new(physical)),
+                deferred_ddl: RefCell::new(deferred),
+                admitted_types: RefCell::default(),
                 clock: config
                     .clock
                     .unwrap_or_else(|| Box::new(shard::wall_clock_ms)),
@@ -2317,11 +2349,16 @@ impl Db {
                 merge_answers: Cell::new(0),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
+                #[cfg(any(test, feature = "testing"))]
+                views_awaiting_for_test: Cell::new(false),
                 origins_uncached: Cell::new(false),
                 copies: RefCell::default(),
                 authored_in_upload: RefCell::default(),
                 deciding: Cell::new(false),
+                serializable_unit: Cell::new(false),
                 origin_lookups: Cell::new(0),
+                core_merge_write: Cell::new(false),
+                unit_shape: Cell::new((0, false)),
                 possession: RefCell::new(None),
                 own_order: RefCell::new(HashMap::new()),
                 bundles: RefCell::new(HashMap::new()),
@@ -2374,7 +2411,8 @@ impl Db {
                 non_durable: Default::default(),
                 pins_required: Default::default(),
                 pruned_txs: std::cell::Cell::new(None),
-                reopenable: path.is_some(),
+                row_history: std::cell::Cell::new(None),
+                reopenable,
                 seed_floor: Default::default(),
                 slow: Default::default(),
                 system_node: config.system_node.unwrap_or(config.identity.node),
@@ -2447,15 +2485,6 @@ impl Db {
                 .pending_revision_base
                 .set(self.inner.pending_revision_base.get() + floor + 1 - current);
         }
-    }
-
-    /// Every SQLite store holds complete history; this one is also the
-    /// global authority (see [`Db::set_authority`]).
-    #[cfg(feature = "sqlite")]
-    pub async fn open_history_complete(config: DbConfig) -> Result<Self, Error> {
-        let db = Self::open(config).await?;
-        db.set_authority().await?;
-        Ok(db)
     }
 
     /// Keep the uploads the authority refuses, for a host that tells its
@@ -2587,7 +2616,7 @@ impl Db {
     /// account tables' policies (E2EE protocol R5, R6). Without one, a
     /// store has no account links, so a session's own login tells how its
     /// account was founded.
-    pub fn set_account_registry(&self, registry: Rc<dyn AccountRegistryView>) {
+    pub fn set_account_registry(&self, registry: Rc<dyn AccountRegistryView<Driver>>) {
         self.inner.account_registry.replace(Some(registry));
     }
 
@@ -2613,7 +2642,7 @@ impl Db {
         &self,
         key: crate::tx::TxId,
         author: &AuthorSubject,
-        write: impl AsyncFnOnce(&Db) -> Result<WriteHandle, Error>,
+        write: impl AsyncFnOnce(&Db<Driver>) -> Result<WriteHandle, Error>,
     ) -> Result<OriginWrite, Error> {
         let _operation = self.inner.acquire_operation().await;
         let (node, tx) = (sync::origin_node(author, *key.node.as_bytes()), key.time.0);
@@ -3551,7 +3580,7 @@ impl Db {
         )?;
         let mut statement = inner
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", compiled.sql))
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", compiled.sql), false)
             .map_err(storage)?;
         let mut rows = statement
             .query_map(params_from_iter(compiled.params.iter()), |r| {
@@ -3630,7 +3659,7 @@ impl Db {
             columns.concat(),
             ids.join(", "),
         );
-        let mut statement = inner.conn.prepare(&sql).map_err(storage)?;
+        let mut statement = inner.conn.prepare(&sql, false).map_err(storage)?;
         let count = clauses.len();
         let mut found = statement
             .query_map(params_from_iter(params.iter()), |r| {
@@ -3949,7 +3978,7 @@ impl Db {
         &self,
         prepared: &PreparedQuery,
         opts: ReadOpts,
-    ) -> Result<SubscriptionStream, Error> {
+    ) -> Result<SubscriptionStream<Driver>, Error> {
         self.open_subscription(prepared, None, opts, false).await
     }
 
@@ -3958,7 +3987,7 @@ impl Db {
         prepared: &PreparedQuery,
         opts: ReadOpts,
         identity: AuthorSubject,
-    ) -> Result<SubscriptionStream, Error> {
+    ) -> Result<SubscriptionStream<Driver>, Error> {
         self.open_subscription(prepared, Some(identity), opts, false)
             .await
     }
@@ -3969,7 +3998,7 @@ impl Db {
         prepared: &PreparedQuery,
         opts: ReadOpts,
         identity: AuthorSubject,
-    ) -> Result<SubscriptionStream, Error> {
+    ) -> Result<SubscriptionStream<Driver>, Error> {
         self.open_subscription(prepared, Some(identity), opts, true)
             .await
     }
@@ -3985,7 +4014,7 @@ impl Db {
         identity: Option<AuthorSubject>,
         opts: ReadOpts,
         dormant: bool,
-    ) -> Result<SubscriptionStream, Error> {
+    ) -> Result<SubscriptionStream<Driver>, Error> {
         let _operation = self.write_operation().await;
         let read = ReadSpec::of(&opts, self.inner.without_overlay()).await?;
         let client = self.is_client();
@@ -4348,7 +4377,7 @@ impl Db {
         row: Option<RowUuid>,
         ops: &mut Ops,
         apply: impl AsyncFnOnce(
-            &Store,
+            &Store<Driver>,
             u64,
             Option<([u8; 16], u64)>,
             &mut Ops,
@@ -4467,7 +4496,7 @@ impl Db {
         &self,
         ops: &mut Ops,
         apply: impl AsyncFnOnce(
-            &Store,
+            &Store<Driver>,
             u64,
             Option<([u8; 16], u64)>,
             &mut Ops,
@@ -4487,7 +4516,7 @@ impl Db {
             // drops whatever an exit after this one leaves).
             let origin = self.origin.as_ref().and_then(|origin| origin.key.get());
             let prior = inner.own_order.borrow().get(&seq).copied();
-            let restore = |inner: &Store| match prior {
+            let restore = |inner: &Store<Driver>| match prior {
                 Some(order) => {
                     inner.own_order.borrow_mut().insert(seq, order);
                 }
@@ -4597,7 +4626,7 @@ impl Db {
         &self,
         change: crate::catalogue::CatalogueChange,
         kept: &[(crate::host::HostTable, Vec<u8>, Vec<u8>)],
-        check: impl AsyncFnOnce(&Db) -> Result<(), Error>,
+        check: impl AsyncFnOnce(&Db<Driver>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let _operation = self.write_operation().await;
         self.apply_catalogue_now(change, kept, check).await
@@ -4606,7 +4635,7 @@ impl Db {
     /// A handle on this store for a callback that runs while this handle's
     /// operation holds the store: its own calls serialize with each other,
     /// not with the operation that runs it.
-    fn under_operation(&self) -> Db {
+    fn under_operation(&self) -> Db<Driver> {
         Db {
             inner: self.inner.clone(),
             view: self.view.clone(),
@@ -4622,7 +4651,7 @@ impl Db {
         &self,
         change: crate::catalogue::CatalogueChange,
         kept: &[(crate::host::HostTable, Vec<u8>, Vec<u8>)],
-        check: impl AsyncFnOnce(&Db) -> Result<(), Error>,
+        check: impl AsyncFnOnce(&Db<Driver>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let versions_changed = !change.admit.is_empty();
         let saved = {
@@ -4753,9 +4782,10 @@ impl Db {
         // Read the transaction's catalogue: another instance can have
         // admitted this version since the runtime loaded its own names.
         let mut statement = conn
-            .prepare_cached(
+            .prepare(
                 "SELECT tbl, col, stored_tbl, stored_col FROM _jazz_names \
              WHERE n = (SELECT n FROM _jazz_versions WHERE version = ?1)",
+                true,
             )
             .map_err(storage)?;
         let rows: Vec<(String, String, String, String)> = statement
@@ -4800,11 +4830,7 @@ impl Db {
             let base = inner.owner().names();
             let mut target = inner.names().resolve(&schema, lenses, Some(&base))?;
             let cells = inner.lens_cells(&target, lenses)?;
-            let admitted: Vec<Schema> = inner
-                .admitted()
-                .iter()
-                .map(|(_, admitted)| inner.named(admitted))
-                .collect();
+            let earlier_types = inner.admitted_types();
             // Before a lens's defaults fill in: a branch column's default
             // is the schema's own, so a replica that never saw the lens
             // keys rows the same way.
@@ -4814,12 +4840,8 @@ impl Db {
                 let physical_schema = inner.physical();
                 let stored = physical_schema.tables.get(&table.stored);
                 for column in &mut table.columns {
-                    let earlier = admitted.iter().find_map(|admitted| {
-                        admitted
-                            .by_stored(&table.stored)
-                            .and_then(|t| t.columns.iter().find(|c| c.stored == column.stored))
-                    });
-                    if earlier.is_some_and(|earlier| earlier.ty != column.ty) {
+                    let earlier = earlier_types.get(&(table.stored.clone(), column.stored.clone()));
+                    if earlier.is_some_and(|earlier| *earlier != column.ty) {
                         return Err(unsupported(format!(
                             "changing the type of {}.{}",
                             table.name, column.name
@@ -4904,7 +4926,7 @@ pub(crate) fn authority_changed() -> Error {
     )
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Admit an upstream's versions under the names it stores them by
     /// (see `SyncMessage::Catalogue`), so this replica stores rows as it
     /// does. Stored names are derived alike on every store (SPEC 10.7), so
@@ -5142,18 +5164,22 @@ impl Store {
             .iter()
             .map(|d| ((d.table.as_str(), d.column.as_str()), &d.default))
             .collect();
+        // A dropped column's default is a stored value, never chunked: one
+        // that is is malformed, and refused.
         let cells: Vec<LensCell> = cells
             .into_iter()
-            .map(|cell| LensCell {
-                table: cell.table,
-                column: cell.column,
-                since: crate::ids::SchemaVersionId::from_bytes(cell.since),
-                rule: match cell.source {
-                    Some(source) => LensCellRule::Copy(source),
-                    None => LensCellRule::Dropped(Sql::from(&cell.default)),
-                },
+            .map(|cell| {
+                Ok(LensCell {
+                    rule: match cell.source {
+                        Some(source) => LensCellRule::Copy(source),
+                        None => LensCellRule::Dropped(Sql::try_from(&cell.default)?),
+                    },
+                    table: cell.table,
+                    column: cell.column,
+                    since: crate::ids::SchemaVersionId::from_bytes(cell.since),
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         let entries: Vec<(
             crate::ids::SchemaVersionId,
             crate::values::StoredNames,
@@ -5258,6 +5284,69 @@ impl Store {
     /// copies, names, lens cells and enum tags: whole or not at all, in the
     /// file and in memory. A `current` target (the schema made current)
     /// has its enum columns' tags put in its declaration order.
+    /// Each stored column's type in the first admitted version (in
+    /// `admitted` order) that stores it, keyed by stored table and column.
+    /// Admitting a version checks it keeps those types. Kept across
+    /// admissions and extended by the versions admitted since: naming every
+    /// admitted version again for each one admitted grew with the square of
+    /// the app's migrations. Only versions with recorded names are kept,
+    /// since an admitted version's names never change once recorded; the
+    /// cache restarts when `admitted` no longer begins with what it holds.
+    fn admitted_types(&self) -> Rc<HashMap<(String, String), ValueType>> {
+        let admitted = self.admitted();
+        let mut cache = self.admitted_types.borrow_mut();
+        let AdmittedTypes { versions, types } = &mut *cache;
+        if versions.len() > admitted.len()
+            || versions
+                .iter()
+                .zip(admitted.iter())
+                .any(|(kept, (version, _))| kept != version)
+        {
+            *cache = AdmittedTypes::default();
+            drop(cache);
+            return self.admitted_types();
+        }
+        let fold = |types: &mut HashMap<(String, String), ValueType>, schema: &JazzSchema| {
+            for table in self.named(schema).tables.into_values() {
+                for column in table.columns {
+                    types
+                        .entry((table.stored.clone(), column.stored))
+                        .or_insert(column.ty);
+                }
+            }
+        };
+        let mut rest = admitted[versions.len()..].iter();
+        for (version, schema) in rest.by_ref() {
+            if self.names().get(version).is_none() {
+                // Unnamed yet: folded into this answer only.
+                let mut answer = (**types).clone();
+                fold(&mut answer, schema);
+                for (_, schema) in rest {
+                    fold(&mut answer, schema);
+                }
+                return Rc::new(answer);
+            }
+            fold(Rc::make_mut(types), schema);
+            versions.push(*version);
+        }
+        types.clone()
+    }
+
+    /// Create the tables of a store that had none when it opened, every
+    /// admitted version's columns at once (see
+    /// [`crate::values::DeferredDdl`]), and give them the commit seq
+    /// triggers, as admitting each version would have. Nothing when no DDL
+    /// is deferred.
+    async fn create_deferred_tables(&self) -> Result<(), Error> {
+        let Some(deferred) = self.deferred_ddl.borrow_mut().take() else {
+            return Ok(());
+        };
+        #[cfg(any(test, feature = "testing"))]
+        crate::values::note_deferred_tables(self.conn.key(), None);
+        execute_script(&self.conn, &deferred.script()).await?;
+        self.cover_commit_seq_now().await
+    }
+
     async fn write_admission(
         &self,
         target: &Schema,
@@ -5265,6 +5354,7 @@ impl Store {
         current: bool,
     ) -> Result<(), Error> {
         let (physical, names) = (self.physical(), self.names());
+        let deferred = self.deferred_ddl.borrow().clone();
         let tags = self.names().tags().snapshot();
         let conn = self.conn.clone();
         let written = conn
@@ -5274,6 +5364,9 @@ impl Store {
             .await;
         if written.is_err() {
             self.physical.replace(physical);
+            #[cfg(any(test, feature = "testing"))]
+            crate::values::note_deferred_tables(self.conn.key(), deferred.as_ref());
+            self.deferred_ddl.replace(deferred);
             self.names.replace(names);
             self.names().tags().restore(tags);
         }
@@ -5371,7 +5464,7 @@ impl Store {
         let existing: BTreeSet<String> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'", false)
                 .map_err(storage)?;
             statement
                 .query_map([], |row| row.get::<_, String>(0))
@@ -5519,14 +5612,30 @@ impl Store {
         if current {
             self.align_tags(target).await?;
         }
-        let ddl = Rc::make_mut(&mut *self.physical.borrow_mut()).union(target)?;
-        execute_script(&self.conn, &ddl).await?;
-        // New tables join the commit seq row before anything writes to them.
-        self.cover_commit_seq_now().await?;
-        // A new copy holds its source's values, in every row version.
-        for cell in &cells {
-            if let crate::names::LensCellRule::Copy(source) = &cell.rule {
-                self.fill_copy(&cell.table, &cell.column, source).await?;
+        let ddl = {
+            let mut physical = self.physical.borrow_mut();
+            let physical = Rc::make_mut(&mut *physical);
+            match &mut *self.deferred_ddl.borrow_mut() {
+                Some(deferred) => {
+                    physical.union_deferred(target, deferred)?;
+                    #[cfg(any(test, feature = "testing"))]
+                    crate::values::note_deferred_tables(self.conn.key(), Some(deferred));
+                    None
+                }
+                None => Some(physical.union(target)?),
+            }
+        };
+        // Tables whose DDL is deferred hold no rows: no copy to fill.
+        if let Some(ddl) = ddl {
+            execute_script(&self.conn, &ddl).await?;
+            // New tables join the commit seq row before anything writes to
+            // them.
+            self.cover_commit_seq_now().await?;
+            // A new copy holds its source's values, in every row version.
+            for cell in &cells {
+                if let crate::names::LensCellRule::Copy(source) = &cell.rule {
+                    self.fill_copy(&cell.table, &cell.column, source).await?;
+                }
             }
         }
         let mut names = self.names();
@@ -5572,12 +5681,14 @@ impl Store {
                     .names()
                     .align(&self.conn, &table.stored, &column.stored, variants)
                     .await?;
-                // A column not stored yet has no cells.
-                let stored = self
-                    .physical()
-                    .tables
-                    .get(&table.stored)
-                    .is_some_and(|t| t.columns.iter().any(|c| c.stored == column.stored));
+                // A column not stored yet, or whose table is not created
+                // yet, has no cells.
+                let stored = self.deferred_ddl.borrow().is_none()
+                    && self
+                        .physical()
+                        .tables
+                        .get(&table.stored)
+                        .is_some_and(|t| t.columns.iter().any(|c| c.stored == column.stored));
                 if changed.is_empty() || !stored {
                     continue;
                 }
@@ -5708,7 +5819,7 @@ fn in_transaction(own: WriteIdentity, tx: WriteIdentity) -> Result<WriteIdentity
     Ok(tx)
 }
 
-impl Drop for Store {
+impl<Driver: SqlConnection + Send> Drop for Store<Driver> {
     fn drop(&mut self) {
         // An abandoned handle's overlay never reaches the file.
         self.settle_overlay();
@@ -5718,7 +5829,7 @@ impl Drop for Store {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
         if self.mutation_admission_closed.get() {
             return Err(Error::new(
@@ -6058,7 +6169,7 @@ impl Store {
         sql: &str,
         params: P,
     ) -> crate::storage::SqlResult<usize> {
-        self.conn.prepare_cached(sql)?.execute(params).await
+        self.conn.prepare(sql, true)?.execute(params).await
     }
 
     fn session(&self, author: AuthorSubject) -> Session {
@@ -6367,7 +6478,7 @@ impl Store {
     async fn query_plan(&self, sql: &str, params: &[Sql]) -> Result<String, Error> {
         let mut statement = self
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"), false)
             .map_err(storage)?;
         let mut steps = statement
             .query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(3))
@@ -6389,7 +6500,7 @@ impl Store {
         mut keys: Option<&mut Vec<i64>>,
         decode: Decode,
     ) -> Result<Vec<CurrentRow>, Error> {
-        let mut statement = self.conn.prepare_cached(sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(sql, true).map_err(storage)?;
         // Cached statements keep counting across runs: start this one at 0.
         statement.reset_status(crate::storage::StatementStatus::FullscanStep);
         statement.reset_status(crate::storage::StatementStatus::Sort);
@@ -6960,7 +7071,7 @@ impl Store {
             let (cell, _) = run
                 .ctx(self)
                 .compile_cells(table, &array.outer_column, ids)?;
-            let mut statement = self.conn.prepare_cached(&cell.sql).map_err(storage)?;
+            let mut statement = self.conn.prepare(&cell.sql, true).map_err(storage)?;
             let mut cells = statement
                 .query(params_from_iter(cell.params.iter()))
                 .await
@@ -7450,7 +7561,7 @@ impl Store {
             Target::Root if table.branch_by.is_empty() => at(Vec::new(), BTreeMap::new()).await,
             Target::Root => {
                 let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored));
-                let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+                let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
                 let keys: Vec<Vec<u8>> = statement
                     .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
                     .await
@@ -7648,7 +7759,7 @@ impl Store {
             .await?;
         let mut statement = self
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"), false)
             .map_err(storage)?;
         let mut rows = statement
             .query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(3))
@@ -7839,10 +7950,13 @@ impl Store {
     /// Whether stored table `table` holds `row` at branch key `key`.
     async fn row_at(&self, table: &Table, row: RowUuid, key: &[u8]) -> Result<bool, Error> {
         (async {
-            let mut statement = self.conn.prepare_cached(&format!(
-                "SELECT 1 FROM {} WHERE id = ?1 AND _branch = ?2",
-                quote(&table.stored)
-            ))?;
+            let mut statement = self.conn.prepare(
+                &format!(
+                    "SELECT 1 FROM {} WHERE id = ?1 AND _branch = ?2",
+                    quote(&table.stored)
+                ),
+                true,
+            )?;
             {
                 statement
                     .query_row(
@@ -7930,6 +8044,7 @@ impl Store {
     /// Start a unit: write checks wait for [`Store::finish_checks`].
     pub(crate) fn defer_checks(&self) {
         *self.deferred.borrow_mut() = Some(Vec::new());
+        self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
     }
@@ -7968,6 +8083,7 @@ impl Store {
     /// Drop a unit's pending checks (it rolled back).
     pub(crate) fn abandon_checks(&self) {
         *self.deferred.borrow_mut() = None;
+        self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
     }
@@ -7995,6 +8111,8 @@ impl Store {
         grounded: Arc<GroundedRows>,
         inserted: Arc<InsertedRows>,
     ) -> Result<(), Error> {
+        // A resolution is its commit's only write (E2EE R20).
+        self.resolution_alone()?;
         let pending = self.deferred.borrow_mut().take().unwrap_or_default();
         let trusted = std::mem::take(&mut *self.trusted_rows.borrow_mut());
         let mut inserted = inserted;
@@ -8593,7 +8711,7 @@ impl Store {
         }
         let (account, issuer, subject) = key;
         let account = account.as_bytes().to_vec();
-        let find = async |conn: &Storage| {
+        let find = async |conn: &Storage<Driver>| {
             conn.cached_row(
                 "SELECT n FROM _jazz_authors WHERE account = ?1 AND issuer = ?2 AND subject = ?3",
                 crate::storage::params![account, issuer, subject],
@@ -9313,6 +9431,21 @@ impl Store {
                 None => return Ok(None),
             },
         };
+        // A serializable write never reaches the merge (`INV-TX-20`): one
+        // whose row has a version its writer never saw is refused once the
+        // unit is applied (`check_serializable_bases`), and over a current
+        // image the decision would take the fast path. It stands as sent,
+        // with no decision and no mark.
+        if self.serializable_unit.get() {
+            if !text_marks::sealed_text(column) {
+                self.as_sent
+                    .borrow_mut()
+                    .entry(version)
+                    .or_default()
+                    .insert(column.stored.clone(), None);
+            }
+            return Ok(None);
+        }
         // Decide first, from metadata alone, for every text column.
         self.decide_text(table, row, held, (key, seq), &source, column, value)
             .await?;
@@ -9440,6 +9573,10 @@ impl Store {
         column: &crate::values::Column,
         value: &Value,
     ) -> Result<Option<(String, Sql)>, Error> {
+        debug_assert!(
+            !self.serializable_unit.get(),
+            "a serializable write reached the text merge (INV-TX-20)"
+        );
         let Some(held) = held else {
             return Ok(None);
         };
@@ -10000,6 +10137,11 @@ impl Store {
         let table = &write.table;
         let table_name = &write.source.name;
         self.validate_write_cells(write, &cells)?;
+        // `__e2ee_merge_resolutions` takes Core's rows and sessions'
+        // resolutions under R20, never under an application policy.
+        let merge = self
+            .admit_merge_insert(write, &cells, stamp, who, seq)
+            .await?;
         if let Target::Exact(selector) | Target::View { head: selector, .. } = target
             && !table.branch_by.is_empty()
         {
@@ -10152,7 +10294,10 @@ impl Store {
         // The row had no version, the unit's own writes included: a fresh
         // insert.
         self.note_unit_insert(table, row, &key);
-        if let Some(author) = self.checked(who) {
+        if merge == text_resolutions::MergeInsert::Resolution {
+            #[cfg(debug_assertions)]
+            self.assert_one_resolution(&cells).await?;
+        } else if let Some(author) = self.checked(who) {
             self.write_check(
                 &write.policies,
                 &write.source,
@@ -10183,7 +10328,9 @@ impl Store {
             return;
         };
         self.changed.borrow_mut().truncate(overlay.mark);
-        end_savepoint(&self.conn, "overlay", false).expect("rolling back a transaction overlay");
+        self.conn
+            .end_savepoint("overlay", false)
+            .expect("rolling back a transaction overlay");
         self.start_unit_heads();
     }
 
@@ -11001,7 +11148,10 @@ impl Target {
         }
     }
 
-    async fn of(target: &WriteTarget, inner: &Store) -> Result<Self, Error> {
+    async fn of<Driver: SqlConnection + Send>(
+        target: &WriteTarget,
+        inner: &Store<Driver>,
+    ) -> Result<Self, Error> {
         Ok(match target {
             WriteTarget::Root => Self::Root,
             WriteTarget::BranchView { head, base } => {
@@ -11068,8 +11218,12 @@ struct PreparedWrite {
 /// staged in order and applied as one commit; each staged write sees the
 /// earlier ones, as Jazz's transaction overlay does. Dropping the handle
 /// discards its staged writes. Other Db operations never join this transaction.
-pub struct MergeableTxHandle<'a> {
-    tx: TxRef<'a>,
+pub struct MergeableTxHandle<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    tx: TxRef<'a, Driver>,
     identity: WriteIdentity,
 }
 
@@ -11097,8 +11251,8 @@ pub(crate) enum StagedOp {
     Move(String, BranchSelector, BranchSelector, RowUuid),
 }
 
-impl Db {
-    pub async fn mergeable_tx(&self) -> Result<MergeableTxHandle<'_>, Error> {
+impl<Driver: SqlConnection + Send> Db<Driver> {
+    pub async fn mergeable_tx(&self) -> Result<MergeableTxHandle<'_, Driver>, Error> {
         let id = OpenTransactionId::new();
         self.begin_mergeable(id).await?;
         Ok(MergeableTxHandle {
@@ -11111,7 +11265,7 @@ impl Db {
     pub async fn mergeable_tx_for_identity(
         &self,
         author: AuthorSubject,
-    ) -> Result<MergeableTxHandle<'_>, Error> {
+    ) -> Result<MergeableTxHandle<'_, Driver>, Error> {
         let id = OpenTransactionId::new();
         self.begin_mergeable(id).await?;
         Ok(MergeableTxHandle {
@@ -11121,7 +11275,7 @@ impl Db {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// A branch move: a source tombstone plus a destination insert (or a
     /// restore of an earlier destination tombstone), in one commit.
     #[allow(clippy::too_many_arguments)]
@@ -11205,7 +11359,7 @@ impl Store {
     }
 }
 
-impl MergeableTxHandle<'_> {
+impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
     pub async fn insert(
         &self,
         table: &str,
@@ -11319,7 +11473,7 @@ impl MergeableTxHandle<'_> {
         self.tx.db.commit_mergeable_handle(self.tx.id).await
     }
 }
-impl Drop for MergeableTxHandle<'_> {
+impl<Driver: SqlConnection + Send> Drop for MergeableTxHandle<'_, Driver> {
     fn drop(&mut self) {
         // Commit normally takes the batch. Also clean up if admission was
         // closed before it could do so, or if the handle was abandoned.
@@ -11410,12 +11564,12 @@ fn same_tables(
         })
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// A handle that reads and writes as a sync session declaring schema
     /// `version` is served: by that admitted version's names, governed by
     /// the current schema's policies. `None` while `version` is not
     /// admitted.
-    pub fn governed_view(&self, version: crate::ids::SchemaVersionId) -> Option<Db> {
+    pub fn governed_view(&self, version: crate::ids::SchemaVersionId) -> Option<Db<Driver>> {
         let view = self
             .inner
             .published_versions
@@ -11445,7 +11599,7 @@ impl Db {
     /// them and the caller tries again once they land. A server serving
     /// many sessions on one thread uses it, so one session's slow chunk
     /// store read never stalls the others.
-    pub fn deferring_chunk_fetches(mut self) -> Db {
+    pub fn deferring_chunk_fetches(mut self) -> Db<Driver> {
         self.defer_fetches = true;
         self
     }
@@ -11459,7 +11613,7 @@ impl Db {
         &self,
         version: crate::ids::SchemaVersionId,
         bundle: Option<&crate::catalogue::BundleId>,
-    ) -> Result<Option<Db>, Error> {
+    ) -> Result<Option<Db<Driver>>, Error> {
         let _operation = self.write_operation().await;
         let Some(bundle) = bundle else {
             return Ok(self.governed_view(version));
@@ -11504,12 +11658,12 @@ impl Db {
     /// Register a typed schema view. The handle shares this owner's store,
     /// batches, clock and subscriptions; it reads and writes its own columns
     /// of the physical tables, which hold the union of every admitted view.
-    pub async fn register_schema_view(&self, schema: JazzSchema) -> Result<Db, Error> {
+    pub async fn register_schema_view(&self, schema: JazzSchema) -> Result<Db<Driver>, Error> {
         let _operation = self.write_operation().await;
         self.register_view_under_lease(schema).await
     }
 
-    async fn register_view_under_lease(&self, schema: JazzSchema) -> Result<Db, Error> {
+    async fn register_view_under_lease(&self, schema: JazzSchema) -> Result<Db<Driver>, Error> {
         // A version the app's lenses lead to is admitted as the authority
         // admits it, not named against the current one.
         self.admit_along_migrations(&schema).await?;
@@ -11575,7 +11729,7 @@ impl Db {
         })
     }
 
-    pub async fn schema_view(&self, id: SchemaViewId) -> Result<Db, Error> {
+    pub async fn schema_view(&self, id: SchemaViewId) -> Result<Db<Driver>, Error> {
         let _operation = self.write_operation().await;
         let schema = self
             .inner
@@ -11617,7 +11771,10 @@ pub(crate) type GroundedRows = BTreeMap<String, BTreeSet<[u8; 16]>>;
 /// The store behind its one gate: every borrow first undoes a transaction
 /// handle's overlay, so nothing but that handle's next stage or read sees
 /// it.
-struct Store {
+struct Store<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
     wakes: Rc<sync::Wakes>,
     sessions: RefCell<Vec<sync::Session>>,
     /// Set once connected upstream: this store is a replica.
@@ -11642,6 +11799,14 @@ struct Store {
     /// The stored tables: the union of every admitted schema, keyed and
     /// named by stored names.
     physical: RefCell<Rc<Schema>>,
+    /// While a store that had no tables is opened along the app's
+    /// migrations: the DDL of `physical`, none of which has run yet
+    /// ([`Store::create_deferred_tables`] runs it). The tables hold no rows
+    /// until then, so admitting a version writes none either.
+    deferred_ddl: RefCell<Option<crate::values::DeferredDdl>>,
+    /// [`Store::admitted_types`] of the admitted versions listed, a prefix
+    /// of `admitted`.
+    admitted_types: RefCell<AdmittedTypes>,
     clock: Box<dyn Fn() -> u64>,
     resumes_after: Cell<Option<u64>>,
     /// Its clock and holds as a shard ([`shard`]); inert unsharded.
@@ -11700,6 +11865,10 @@ struct Store {
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]
     unnameable_merge_images: Cell<bool>,
+    /// Tests: every branch view of this store's sessions reads as waiting
+    /// for large-value chunks ([`Db::views_awaiting_chunks_for_test`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) views_awaiting_for_test: Cell<bool>,
     /// The authority's own commit is recording copy rows: origins found
     /// meanwhile are not cached.
     origins_uncached: Cell<bool>,
@@ -11711,9 +11880,20 @@ struct Store {
     /// Whether this store is admitting an upload as the authority, which
     /// alone records marks and copies (E2EE §5.7).
     pub(crate) deciding: Cell<bool>,
+    /// Whether the upload being applied is a serializable unit: its writes
+    /// never reach the text merge (SPEC 3 §3.7, `INV-TX-20`), so no merge
+    /// decision, plaintext merge or mark is made for it.
+    pub(crate) serializable_unit: Cell<bool>,
     /// How many mark lookups cell origins have made.
     #[cfg_attr(not(feature = "testing"), allow(dead_code))]
     pub(crate) origin_lookups: Cell<u64>,
+    /// Whether Core is inserting its own mark or copy row, which no other
+    /// writer may (E2EE R20, [`text_resolutions`]).
+    pub(crate) core_merge_write: Cell<bool>,
+    /// The unit being applied, as R20 sees it: how many writes it made
+    /// (Core's own merge rows aside) and whether one was a resolution,
+    /// which must be the unit's only write ([`text_resolutions`]).
+    pub(crate) unit_shape: Cell<(u32, bool)>,
     /// What the session whose commit is being applied holds (SPEC 19.4):
     /// set while a synced commit applies, `None` for local writes.
     pub(crate) possession: RefCell<Option<Rc<crate::large::Possession>>>,
@@ -11843,7 +12023,7 @@ struct Store {
     mutation_admission_closed: Cell<bool>,
     /// Shared so a scope can run while the store is borrowed afresh
     /// inside it ([`crate::storage::Storage::scope`]).
-    conn: Rc<crate::storage::Storage>,
+    conn: Rc<crate::storage::Storage<Driver>>,
     /// Enum variants a write may hold though its schema does not declare
     /// them, by table and column: only an import of rows another store
     /// kept sets any ([`Db::keep_variants_for_import`]).
@@ -11901,6 +12081,9 @@ struct Store {
     /// Whether `_jazz_pruned_txs` exists, as last read (see
     /// `sync::has_pruned_txs`).
     pruned_txs: std::cell::Cell<Option<sync::Known>>,
+    /// Whether `_jazz_row_history` exists, as last read (see
+    /// `row_history::Store::has_row_history`).
+    row_history: std::cell::Cell<Option<sync::Known>>,
     /// Sessions the server ended, with why, until the host takes them
     /// ([`Db::take_closed_subscribers`]). Kept only for a host that does
     /// ([`Db::track_closed_subscribers`]), so that one which never takes
@@ -11936,6 +12119,14 @@ struct Store {
     /// `Db::composite_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
     composite_scans: Cell<usize>,
+    /// Base queries branch-view masks ran (see
+    /// `Db::mask_queries_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    mask_queries: Cell<usize>,
+    /// Head rows a branch view's opening left to judge once their base
+    /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) opening_mask_deferrals: Cell<usize>,
     /// The tables commit seq recovery scanned since the store opened (see
     /// `Db::seq_scans_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -12025,7 +12216,7 @@ struct Store {
     unit_inserts: RefCell<InsertedRows>,
     /// Jazz's account registry, as the account-record checks beside the
     /// system tables' policies read it (see [`Db::set_account_registry`]).
-    account_registry: RefCell<Option<Rc<dyn AccountRegistryView>>>,
+    account_registry: RefCell<Option<Rc<dyn AccountRegistryView<Driver>>>>,
     /// The client's encryption hooks ([`crate::e2ee`]).
     #[cfg(feature = "e2ee-client")]
     e2ee: Option<Rc<dyn crate::e2ee::E2eeHooks>>,
@@ -12061,7 +12252,7 @@ impl GovernedFrom {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     #[inline]
     fn e2ee_hooks(&self) -> Option<&Rc<dyn crate::e2ee::E2eeHooks>> {
         #[cfg(feature = "e2ee-client")]
@@ -12077,7 +12268,11 @@ impl Store {
     /// Delete up to `budget` large-value nodes no cell or branch references.
     /// A pass runs only when one could find work: a row changed since the
     /// last pass that emptied the queue, or an upload was dropped.
-    async fn reclaim_large_values(&self, conn: &Storage, budget: usize) -> Result<usize, Error> {
+    async fn reclaim_large_values(
+        &self,
+        conn: &Storage<Driver>,
+        budget: usize,
+    ) -> Result<usize, Error> {
         if conn
             .total_changes()
             .await
@@ -12603,7 +12798,7 @@ impl StagedOp {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Re-apply a staged write unchecked, keeping its provenance.
     async fn apply(
         &self,
@@ -12761,6 +12956,10 @@ impl Store {
         retention: Option<&BTreeSet<String>>,
     ) -> Result<WriteHandle, Error> {
         let op = &prepared.op;
+        if self.deferred.borrow().is_some() && !self.core_merge_write.get() {
+            let (writes, resolution) = self.unit_shape.get();
+            self.unit_shape.set((writes + 1, resolution));
+        }
         let author = match who {
             Who::Session(author) | Who::Attributed(author) => author,
             Who::Local => self.stamp_author(),
@@ -13045,12 +13244,16 @@ impl Store {
 }
 
 /// Staging and reading handle for one open batch, through one schema view.
-pub struct TxRef<'a> {
-    db: &'a Db,
+pub struct TxRef<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    db: &'a Db<Driver>,
     id: OpenTransactionId,
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     pub async fn begin_mergeable(&self, id: OpenTransactionId) -> Result<(), Error> {
         let _operation = self.write_operation().await;
         self.begin(id, BatchKind::Mergeable)
@@ -13149,7 +13352,7 @@ impl Db {
     }
 
     /// The open transaction `id`, mergeable or serializable.
-    pub fn tx_ref(&self, id: OpenTransactionId) -> TxRef<'_> {
+    pub fn tx_ref(&self, id: OpenTransactionId) -> TxRef<'_, Driver> {
         TxRef { db: self, id }
     }
 
@@ -13475,7 +13678,7 @@ impl Db {
         &self,
         id: OpenTransactionId,
         extra: Option<&mut PreparedWrite>,
-        read: impl AsyncFnOnce(&Store, Option<Cut>) -> Result<R, Error>,
+        read: impl AsyncFnOnce(&Store<Driver>, Option<Cut>) -> Result<R, Error>,
     ) -> Result<R, Error> {
         let inner = self.inner.as_ref();
         let (extra_row, first_checks, staged, staged_rows, staged_inserts, ops, edits, snapshot) = {
@@ -13545,7 +13748,7 @@ impl Db {
         if let Some(ops) = ops {
             inner.settle_overlay();
             inner.start_unit_heads();
-            begin_savepoint(&inner.conn, "overlay")?;
+            inner.conn.begin_savepoint("overlay")?;
             #[cfg(any(test, feature = "testing"))]
             {
                 self.inner
@@ -13556,7 +13759,7 @@ impl Db {
             if let Err(error) = inner.apply_all_checking(&ops, ops.len(), own).await {
                 inner.clear_derived();
                 inner.changed.borrow_mut().truncate(mark);
-                end_savepoint(&inner.conn, "overlay", false)?;
+                inner.conn.end_savepoint("overlay", false)?;
                 return Err(error);
             }
             inner.overlay.replace(Some(Overlay {
@@ -13565,7 +13768,7 @@ impl Db {
                 mark,
             }));
         }
-        if let Err(error) = begin_savepoint(&inner.conn, "overlay_step") {
+        if let Err(error) = inner.conn.begin_savepoint("overlay_step") {
             inner.clear_derived();
             inner.settle_overlay();
             return Err(error);
@@ -13628,7 +13831,7 @@ impl Db {
             inner.changed.borrow_mut().truncate(mark);
             *inner.inherited_heads.borrow_mut() = heads;
         }
-        if let Err(error) = end_savepoint(&inner.conn, "overlay_step", keep) {
+        if let Err(error) = inner.conn.end_savepoint("overlay_step", keep) {
             inner.settle_overlay();
             return Err(error);
         }
@@ -13655,7 +13858,7 @@ impl Db {
         &self,
         id: OpenTransactionId,
         prefix: BatchPrefix,
-        read: impl AsyncFnOnce(&Store, Option<Cut>) -> Result<R, Error>,
+        read: impl AsyncFnOnce(&Store<Driver>, Option<Cut>) -> Result<R, Error>,
     ) -> Result<R, Error> {
         // Peek without the store gate, which would undo the cached overlay.
         let grown = self
@@ -13705,7 +13908,7 @@ impl Db {
             None => None,
         };
         let own = inner.seq.get() + 1;
-        begin_savepoint(&inner.conn, "overlay")?;
+        inner.conn.begin_savepoint("overlay")?;
         #[cfg(any(test, feature = "testing"))]
         {
             self.inner
@@ -13722,7 +13925,7 @@ impl Db {
         })
         .await;
         inner.changed.borrow_mut().truncate(mark);
-        end_savepoint(&inner.conn, "overlay", false)?;
+        inner.conn.end_savepoint("overlay", false)?;
         result
     }
 
@@ -13940,7 +14143,7 @@ impl Db {
                     kind: BatchKind::Serializable { .. },
                     ..
                 },
-            ) => Store::staged_rows(batch, prefix)?,
+            ) => Store::<Driver>::staged_rows(batch, prefix)?,
             _ => return Ok(None),
         };
         if staged.is_empty() {
@@ -14019,7 +14222,7 @@ impl Db {
     }
 }
 
-impl TxRef<'_> {
+impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     /// Stage one write, fetching what an asynchronous chunk store holds for
     /// it first if it needs that.
     async fn stage(&self, op: StagedOp) -> Result<(), Error> {
@@ -14515,6 +14718,9 @@ impl TxRef<'_> {
                             include_deleted,
                             cut,
                             view: through.view.clone(),
+                            // A `LocalOnly` read asks for nothing, not even
+                            // missing merge inputs (E2EE §4.6).
+                            local_only: tier == ReadTier::LocalOnly,
                             ..ReadSpec::default()
                         };
                         // Judged by its answer's listing, it reads
@@ -14590,22 +14796,33 @@ impl TxRef<'_> {
     }
 }
 
+/// See [`Store::admitted_types`].
+#[derive(Default)]
+struct AdmittedTypes {
+    versions: Vec<crate::ids::SchemaVersionId>,
+    types: Rc<HashMap<(String, String), ValueType>>,
+}
+
 /// An owned serializable transaction (`Db::serializable_tx`). Reads and writes
 /// go through the `TxRef` it derefs to; dropping it uncommitted abandons it.
-pub struct SerializableTx<'a> {
-    tx: TxRef<'a>,
+pub struct SerializableTx<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    tx: TxRef<'a, Driver>,
     committed: bool,
 }
 
-impl<'a> std::ops::Deref for SerializableTx<'a> {
-    type Target = TxRef<'a>;
+impl<'a, Driver: SqlConnection + Send> std::ops::Deref for SerializableTx<'a, Driver> {
+    type Target = TxRef<'a, Driver>;
 
-    fn deref(&self) -> &TxRef<'a> {
+    fn deref(&self) -> &TxRef<'a, Driver> {
         &self.tx
     }
 }
 
-impl SerializableTx<'_> {
+impl<Driver: SqlConnection + Send> SerializableTx<'_, Driver> {
     pub async fn commit(mut self) -> Result<TxReceipt, Error> {
         let receipt = self.tx.db.commit_serializable_handle(self.tx.id).await;
         // A failed commit has already taken the batch, so there is nothing
@@ -14615,7 +14832,7 @@ impl SerializableTx<'_> {
     }
 }
 
-impl Drop for SerializableTx<'_> {
+impl<Driver: SqlConnection + Send> Drop for SerializableTx<'_, Driver> {
     fn drop(&mut self) {
         if !self.committed {
             let _ = self.tx.db.abandon_transaction_handle(self.tx.id);
@@ -14623,8 +14840,8 @@ impl Drop for SerializableTx<'_> {
     }
 }
 
-impl Db {
-    pub async fn serializable_tx(&self) -> Result<SerializableTx<'_>, Error> {
+impl<Driver: SqlConnection + Send> Db<Driver> {
+    pub async fn serializable_tx(&self) -> Result<SerializableTx<'_, Driver>, Error> {
         let id = OpenTransactionId::new();
         self.begin_serializable(id).await?;
         Ok(SerializableTx {
@@ -14679,11 +14896,42 @@ fn migration_path(
     target: &JazzSchema,
     admitted: impl Fn(&crate::ids::SchemaVersionId) -> bool,
 ) -> Vec<(JazzSchema, Vec<MigrationLens>)> {
+    use crate::ids::SchemaVersionId;
+    /// The app's migrations by version, built once per walk: the walk
+    /// visits each version and looks up its source, lenses and compatible
+    /// versions, which scanning the lists for would make quadratic.
+    struct Index<'a> {
+        /// The first shipped schema of each version.
+        schemas: BTreeMap<SchemaVersionId, &'a JazzSchema>,
+        /// The lenses into each version, by ascending source.
+        into: BTreeMap<SchemaVersionId, Vec<&'a MigrationLens>>,
+        /// The shipped schemas of each compatibility id, in shipped order,
+        /// built when a version no lens leads into first needs them.
+        compatible: std::cell::OnceCell<BTreeMap<SchemaVersionId, Vec<&'a JazzSchema>>>,
+        shipped: &'a [JazzSchema],
+    }
+    impl<'a> Index<'a> {
+        fn compatible(&self, id: SchemaVersionId) -> &[&'a JazzSchema] {
+            self.compatible
+                .get_or_init(|| {
+                    let mut compatible: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                    for schema in self.shipped {
+                        compatible
+                            .entry(schema.compatibility_id())
+                            .or_default()
+                            .push(schema);
+                    }
+                    compatible
+                })
+                .get(&id)
+                .map_or(&[], Vec::as_slice)
+        }
+    }
     fn walk(
-        migrations: &Migrations,
+        index: &Index<'_>,
         schema: &JazzSchema,
-        admitted: &dyn Fn(&crate::ids::SchemaVersionId) -> bool,
-        visiting: &mut BTreeSet<crate::ids::SchemaVersionId>,
+        admitted: &dyn Fn(&SchemaVersionId) -> bool,
+        visiting: &mut BTreeSet<SchemaVersionId>,
     ) -> Option<Vec<(JazzSchema, Vec<MigrationLens>)>> {
         let version = schema.version_id();
         if admitted(&version) {
@@ -14692,26 +14940,18 @@ fn migration_path(
         if !visiting.insert(version) {
             return None;
         }
-        let path = step(migrations, schema, admitted, visiting);
+        let path = step(index, schema, admitted, visiting);
         visiting.remove(&version);
         path
     }
     fn step(
-        migrations: &Migrations,
+        index: &Index<'_>,
         schema: &JazzSchema,
-        admitted: &dyn Fn(&crate::ids::SchemaVersionId) -> bool,
-        visiting: &mut BTreeSet<crate::ids::SchemaVersionId>,
+        admitted: &dyn Fn(&SchemaVersionId) -> bool,
+        visiting: &mut BTreeSet<SchemaVersionId>,
     ) -> Option<Vec<(JazzSchema, Vec<MigrationLens>)>> {
         let version = schema.version_id();
-        let source_of = |id: crate::ids::SchemaVersionId| {
-            migrations.schemas.iter().find(|s| s.version_id() == id)
-        };
-        let mut into: Vec<&MigrationLens> = migrations
-            .lenses
-            .iter()
-            .filter(|lens| lens.target == version)
-            .collect();
-        into.sort_by_key(|lens| lens.source);
+        let into = index.into.get(&version).map_or(&[][..], Vec::as_slice);
         if !into.is_empty() {
             // Every lens's source is admitted first, as on the authority,
             // so this version is named by the lens from the smallest one
@@ -14719,11 +14959,11 @@ fn migration_path(
             // lens from a version the app's migrations lack leaves no
             // path: without it this version could be named otherwise.
             let mut path: Vec<(JazzSchema, Vec<MigrationLens>)> = Vec::new();
-            for lens in &into {
-                let source = source_of(lens.source)?;
-                for step in walk(migrations, source, admitted, visiting)? {
-                    let version = step.0.version_id();
-                    if !path.iter().any(|(s, _)| s.version_id() == version) {
+            let mut on_path = BTreeSet::new();
+            for lens in into {
+                let source = index.schemas.get(&lens.source)?;
+                for step in walk(index, source, admitted, visiting)? {
+                    if on_path.insert(step.0.version_id()) {
                         path.push(step);
                     }
                 }
@@ -14736,14 +14976,14 @@ fn migration_path(
         }
         // No lens leads here: from the smallest compatible version one
         // leads into (or this store admitted), by an empty lens.
-        let compatibility = schema.compatibility_id();
-        let mut anchors: Vec<&JazzSchema> = migrations
-            .schemas
+        let mut anchors: Vec<&JazzSchema> = index
+            .compatible(schema.compatibility_id())
             .iter()
-            .filter(|s| s.version_id() != version && s.compatibility_id() == compatibility)
+            .copied()
+            .filter(|s| s.version_id() != version)
             .filter(|s| {
                 let id = s.version_id();
-                admitted(&id) || migrations.lenses.iter().any(|lens| lens.target == id)
+                admitted(&id) || index.into.contains_key(&id)
             })
             .collect();
         anchors.sort_by_key(|s| s.version_id());
@@ -14751,7 +14991,7 @@ fn migration_path(
             let Ok(empty) = MigrationLens::new(anchor.version_id(), version, Vec::new()) else {
                 continue;
             };
-            if let Some(mut path) = walk(migrations, anchor, admitted, visiting) {
+            if let Some(mut path) = walk(index, anchor, admitted, visiting) {
                 path.push((schema.clone(), vec![empty]));
                 return Some(path);
             }
@@ -14762,8 +15002,23 @@ fn migration_path(
     if admitted(&target.version_id()) {
         return Vec::new();
     }
+    let mut index = Index {
+        schemas: BTreeMap::new(),
+        into: BTreeMap::new(),
+        compatible: std::cell::OnceCell::new(),
+        shipped: &migrations.schemas,
+    };
+    for schema in &migrations.schemas {
+        index.schemas.entry(schema.version_id()).or_insert(schema);
+    }
+    for lens in &migrations.lenses {
+        index.into.entry(lens.target).or_default().push(lens);
+    }
+    for lenses in index.into.values_mut() {
+        lenses.sort_by_key(|lens| lens.source);
+    }
     let mut visiting = BTreeSet::new();
-    match walk(migrations, target, &admitted, &mut visiting) {
+    match walk(&index, target, &admitted, &mut visiting) {
         Some(path) if path.len() > 1 || !path[0].1.is_empty() => path,
         _ => Vec::new(),
     }
@@ -14934,7 +15189,7 @@ impl CheckPlans {
 }
 
 #[cfg(any(test, feature = "testing"))]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// For each branch key `row` of `table` is stored at: `author`'s
     /// `operation` check as a store runs it (kept plans; `existing`: as for
     /// a row just read), and compiled afresh.
@@ -14953,10 +15208,10 @@ impl Db {
         let keys: Vec<Vec<u8>> = {
             let mut statement = inner
                 .conn
-                .prepare(&format!(
-                    "SELECT _branch FROM {} WHERE id = ?1",
-                    quote(&table.stored)
-                ))
+                .prepare(
+                    &format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored)),
+                    false,
+                )
                 .map_err(storage)?;
             let rows = statement
                 .query_map([row.0.as_bytes().as_slice()], |r| r.get::<_, Vec<u8>>(0))
@@ -15241,7 +15496,7 @@ mod check_plan_tests {
 mod execute_script_tests {
     use super::execute_script;
     use crate::options::block_on;
-    use crate::storage::{Scoped, Storage};
+    use crate::storage::{Scoped, SqlConnection, Storage};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15258,15 +15513,7 @@ mod execute_script_tests {
             .collect()
     }
 
-    /// Native SQLite and an emulated Durable Object store.
-    fn both() -> [(&'static str, Storage); 2] {
-        [
-            ("native", Storage::open_in_memory().unwrap()),
-            ("managed", Storage::managed_emulation_in_memory().unwrap()),
-        ]
-    }
-
-    fn objects(storage: &Storage) -> i64 {
+    fn objects(storage: &Storage<impl SqlConnection>) -> i64 {
         block_on(storage.query_row(
             "SELECT count(*) FROM sqlite_master WHERE name LIKE 't%'",
             [],
@@ -15279,7 +15526,7 @@ mod execute_script_tests {
     /// statements it holds.
     #[test]
     fn a_script_commits_once() {
-        for (owner, storage) in both() {
+        fn check(owner: &str, storage: Storage<impl SqlConnection + Send>) {
             let commits = Arc::new(AtomicUsize::new(0));
             let counted = commits.clone();
             storage
@@ -15292,12 +15539,14 @@ mod execute_script_tests {
             assert_eq!(commits.load(Ordering::SeqCst), 1, "{owner}");
             assert_eq!(objects(&storage), 150, "{owner}");
         }
+        check("native", Storage::open_in_memory().unwrap());
+        check("managed", Storage::managed_emulation_in_memory().unwrap());
     }
 
     /// A failing statement undoes the whole script: no half-created schema.
     #[test]
     fn a_failed_script_leaves_nothing() {
-        for (owner, storage) in both() {
+        fn check(owner: &str, storage: Storage<impl SqlConnection + Send>) {
             let failing = format!("{} CREATE TABLE t0 (again);", script(3));
             assert!(
                 crate::options::block_on(execute_script(&storage, &failing)).is_err(),
@@ -15306,12 +15555,14 @@ mod execute_script_tests {
             assert_eq!(objects(&storage), 0, "{owner}");
             assert!(storage.is_autocommit(), "{owner}");
         }
+        check("native", Storage::open_in_memory().unwrap());
+        check("managed", Storage::managed_emulation_in_memory().unwrap());
     }
 
     /// Inside a caller's scope the script commits, or is undone, with it.
     #[test]
     fn a_script_inside_a_scope_goes_with_it() {
-        for (owner, storage) in both() {
+        fn check(owner: &str, storage: Storage<impl SqlConnection + Send>) {
             block_on(storage.scope_then("caller", async |storage| {
                 execute_script(storage, &script(2)).await.unwrap();
                 assert!(!storage.is_autocommit(), "{owner}");
@@ -15320,6 +15571,8 @@ mod execute_script_tests {
             .unwrap();
             assert_eq!(objects(&storage), 0, "{owner}");
         }
+        check("native", Storage::open_in_memory().unwrap());
+        check("managed", Storage::managed_emulation_in_memory().unwrap());
     }
 }
 

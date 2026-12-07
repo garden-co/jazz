@@ -264,7 +264,7 @@ pub fn bind_account(
 /// ([`accounts::refuse_foreign_founding`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn admit_guest(
-    storage: &Storage,
+    storage: &Storage<impl jazz::storage::SqlConnection + Send>,
     token: &str,
     peer_identity: AuthorSubject,
     stated_audience: Option<&str>,
@@ -300,6 +300,7 @@ mod tests {
     //! owner and the emulated Durable Object SQL.
 
     use super::*;
+    use jazz::storage::SqlConnection;
     use jazz::tools::transport_error::UnauthenticatedCode;
 
     const NOW: u64 = 1_700_000_000;
@@ -309,18 +310,9 @@ mod tests {
         AppId::from_name("guest-admission-test")
     }
 
-    fn stores() -> [(&'static str, Storage); 2] {
-        let stores = [
-            ("native", Storage::open_in_memory().unwrap()),
-            (
-                "durable object emulation",
-                Storage::managed_emulation_in_memory().unwrap(),
-            ),
-        ];
-        for (_, storage) in &stores {
-            jazz::db::block_on(accounts::open(storage)).unwrap();
-        }
-        stores
+    fn open_registry<C: SqlConnection + Send>(storage: Storage<C>) -> Storage<C> {
+        jazz::db::block_on(accounts::open(&storage)).unwrap();
+        storage
     }
 
     fn seed(byte: u8) -> [u8; 32] {
@@ -373,7 +365,7 @@ mod tests {
     /// claims of its own; it is admitted the same way again.
     #[test]
     fn a_valid_proof_is_admitted_and_founds_its_account() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let guest = seed(1);
             let peer = peer(&guest, &app.to_string());
@@ -409,13 +401,18 @@ mod tests {
                 "{name}: the founding is durable"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A guest founded before (by `found-local-first`, or an earlier
     /// admission on another core of the app) is admitted as its account.
     #[test]
     fn a_founder_is_admitted() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let guest = seed(2);
             let peer = peer(&guest, &app.to_string());
@@ -441,13 +438,18 @@ mod tests {
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(session.account_id, peer.account_id(), "{name}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// The audience the app's backend states replaces the app id: the
     /// proof must name it, and it namespaces the founder's account.
     #[test]
     fn a_stated_audience_is_verified_and_namespaces_the_account() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let endpoint = "https://app.example/jazz";
             let guest = seed(3);
             let peer = peer(&guest, endpoint);
@@ -481,6 +483,11 @@ mod tests {
                 "{name}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A browser's proof is for its endpoint, and the backend states the
@@ -490,7 +497,7 @@ mod tests {
     /// A founding naming another app, or an empty one, founds nothing.
     #[test]
     fn a_stated_founding_founds_an_endpoint_proof_under_the_app_id() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let endpoint = "https://app.example/jazz";
             let app_id = app().to_string();
             let guest = seed(9);
@@ -541,13 +548,18 @@ mod tests {
                 "{name}: nothing founded"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A proof whose signature does not verify, or that names no Jazz
     /// self-signed issuer, authenticates nothing; nothing is founded.
     #[test]
     fn a_forged_proof_is_refused() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let guest = seed(4);
             let peer = peer(&guest, &app.to_string());
@@ -603,12 +615,17 @@ mod tests {
                 "{name}: a refused proof founds nothing"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A proof is refused once its `exp` passed, as expired.
     #[test]
     fn an_expired_proof_is_refused() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let guest = seed(6);
             let refused = jazz::db::block_on(admit_guest(
@@ -626,13 +643,18 @@ mod tests {
             assert_eq!(refused.code, UnauthenticatedCode::Expired, "{name}");
             assert_eq!(refused.message, "JWT has expired", "{name}");
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A proof signed for another app, or another audience than the one
     /// the backend states, is refused.
     #[test]
     fn a_wrong_audience_or_app_is_refused() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let guest = seed(7);
             let other = AppId::from_name("another-app").to_string();
@@ -670,6 +692,11 @@ mod tests {
                 "{name}: another stated audience"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A guest is served only as the account the registry assigned it: a
@@ -677,7 +704,7 @@ mod tests {
     /// so is a guest already founded in another namespace.
     #[test]
     fn an_account_mismatch_is_refused() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let audience = app.to_string();
             let guest = seed(8);
@@ -762,13 +789,18 @@ mod tests {
                 "{name}: {refused:?}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// An anonymous proof verifies, but founds no account: it is not
     /// admitted as one.
     #[test]
     fn an_anonymous_proof_is_not_an_account() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let app = app();
             let guest = seed(10);
             let token = identity::mint_jazz_self_signed_token_at(
@@ -803,6 +835,11 @@ mod tests {
                 "{name}: {refused:?}"
             );
         }
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
     }
 
     /// A stated audience counts only on the backend's word, refused in
@@ -844,7 +881,7 @@ mod tests {
     /// admitted.
     #[test]
     fn an_encrypting_app_does_not_found_a_guest_for_another_audience() {
-        for (name, storage) in stores() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
             let endpoint = "https://other.example/jazz";
             let guest = seed(9);
             let peer = peer(&guest, endpoint);
@@ -884,7 +921,12 @@ mod tests {
             ))
             .unwrap_or_else(|error| panic!("{name}: its own namespace: {error}"));
         }
-        let (_, storage) = stores().into_iter().next().unwrap();
+        check("native", open_registry(Storage::open_in_memory().unwrap()));
+        check(
+            "durable object emulation",
+            open_registry(Storage::managed_emulation_in_memory().unwrap()),
+        );
+        let storage = open_registry(Storage::open_in_memory().unwrap());
         let guest = seed(10);
         let endpoint = "https://other.example/jazz";
         jazz::db::block_on(admit_guest(

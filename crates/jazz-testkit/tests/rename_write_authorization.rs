@@ -580,7 +580,7 @@ async fn merged_schema_via_sibling_path_defaults_reintroduced_column_without_era
             let schema = |columns: &[&str]| {
                 let mut table = TableSchemaBuilder::new("notes").column("title", ColumnType::Text);
                 for column in columns {
-                    table = table.column(*column, ColumnType::Text);
+                    table = table.column(column, ColumnType::Text);
                 }
                 SchemaBuilder::new().table(table).build()
             };

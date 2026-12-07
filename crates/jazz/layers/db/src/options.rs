@@ -595,11 +595,32 @@ pub enum Reason {
     /// than the server runs. The merge is refused, never run by another
     /// version (code `WriteRejected`, E2EE §5.7, SPEC 4 `INV-HIST-24`).
     UnsupportedMergeFunction,
+    /// A resolution names no mark at its cell and seq (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "no-such-pending")]
+    NoSuchPending,
+    /// A resolution of a mark that has one already: the first stands (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "already-resolved")]
+    AlreadyResolved,
+    /// A resolution whose inputs digest is not its mark's (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "stale-inputs")]
+    StaleInputs,
+    /// A resolution framed wrong: its `kind` and `value` disagree, or its
+    /// value is no cell record (code `WriteRejected`, E2EE protocol R20,
+    /// §7).
+    #[serde(rename = "malformed")]
+    Malformed,
+    /// A text-merging or chunked write built on a version a history
+    /// truncation removed: it has no base to merge or apply over (code
+    /// `WriteRejected`, SPEC 4 §4.10).
+    BaseTruncated,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 18] = [
+    pub const ALL: [Reason; 23] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -618,6 +639,11 @@ impl Reason {
         Reason::EncryptedTextMergeUnsupported,
         Reason::MergePending,
         Reason::UnsupportedMergeFunction,
+        Reason::NoSuchPending,
+        Reason::AlreadyResolved,
+        Reason::StaleInputs,
+        Reason::Malformed,
+        Reason::BaseTruncated,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -649,6 +675,11 @@ impl Reason {
             Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
             Reason::MergePending => "merge-pending",
             Reason::UnsupportedMergeFunction => "unsupported_merge_function",
+            Reason::NoSuchPending => "no-such-pending",
+            Reason::AlreadyResolved => "already-resolved",
+            Reason::StaleInputs => "stale-inputs",
+            Reason::Malformed => "malformed",
+            Reason::BaseTruncated => "base_truncated",
         }
     }
 

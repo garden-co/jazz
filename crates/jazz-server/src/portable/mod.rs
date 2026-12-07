@@ -11,6 +11,7 @@ pub mod catalogue;
 pub mod deployment;
 pub mod guest;
 pub mod handshake;
+pub mod history;
 pub mod session;
 pub mod websocket_codec;
 

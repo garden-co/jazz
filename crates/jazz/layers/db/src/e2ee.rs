@@ -148,6 +148,31 @@ pub trait E2eeHooks {
         false
     }
 
+    /// Whether the stored `merged` resolution of the mark at (`key`, `at`)
+    /// of `table`'s row `row`, column `column`, did not open under the
+    /// hooks' keys (protocol §5.7): the store then gathers the mark's
+    /// inputs as for a pending mark, and fetches what it lacks, so the
+    /// hooks derive it instead. The default: every resolution opens.
+    fn merge_resolution_unopened(
+        &self,
+        _table: &str,
+        _row: RowUuid,
+        _column: &str,
+        _key: &[u8],
+        _at: u64,
+    ) -> bool {
+        false
+    }
+
+    /// The marks whose stored resolution a read just found does not open
+    /// ([`Self::merge_resolution_unopened`]), each once, as (table, row,
+    /// column, branch key, at): the store fetches their inputs, which a
+    /// resolved mark's gather does not ask for, and re-runs the reads
+    /// waiting on them when they arrive. The default: none.
+    fn take_unopened_merges(&self) -> Vec<(String, RowUuid, String, Vec<u8>, u64)> {
+        Vec::new()
+    }
+
     /// Begin sealing a streamed large value into `target`. Called before
     /// any source byte is read.
     fn seal_stream(&self, target: &StreamTarget<'_>) -> Result<Box<dyn StreamSealer>, SealError>;
@@ -259,6 +284,10 @@ pub struct ReadSite<'a> {
     /// reads before writing (protocol §4.4): any row the hook would leave
     /// out fails the read.
     pub strict: bool,
+    /// A live query's read (a subscription's run or update), as opposed to
+    /// a one-shot read: only a live query's reader resolves pending merges
+    /// it holds (protocol §5.7, "Resolving").
+    pub live: bool,
     /// The table the rows are of.
     pub table: &'a str,
     /// The query read, as executed (after [`E2eeHooks::plan_query`]).
@@ -311,10 +340,33 @@ pub struct MergeMark {
     pub at: u64,
     /// The mark's resolution, once one is stored.
     pub resolution: Option<MergeResolution>,
+    /// A resolution stored after the cut of the read (a serializable
+    /// transaction's snapshot), which the read does not see: the hooks use
+    /// it only when they cannot derive the mark from what the device holds
+    /// (an input not held, which is then not fetched, or one they lack the
+    /// key or format for). A mark at or before the cut has
+    /// one effective value whenever its resolution arrives (E2EE §5.7
+    /// "Branches"), so a reader that could show no value at the cut shows
+    /// it, and one that derives keeps its snapshot's value (SPEC 3
+    /// `INV-TX-14`). Always `None` with `resolution` set.
+    pub after_cut: Option<MergeResolution>,
     /// The mark's inputs. `None` for a resolved mark whose inputs this
     /// store does not hold (a resolution needs none), and for a mark the
     /// hooks said they hold the value of ([`E2eeHooks::merge_derived`]).
     pub inputs: Option<MergeInputs>,
+    /// The mark row's own identity, as a resolution of it names it
+    /// (protocol §1.3, R20): `None` when the store holds a resolution
+    /// without its mark row.
+    pub row: Option<MergeMarkRow>,
+}
+
+/// What a resolution of a mark repeats from its mark row (protocol §1.3):
+/// the target's catalogue identities and the inputs digest it merged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeMarkRow {
+    pub table_id: uuid::Uuid,
+    pub column_id: uuid::Uuid,
+    pub inputs: Vec<u8>,
 }
 
 /// A mark's merge inputs, each as stored (protocol §5.7, "Merge inputs").

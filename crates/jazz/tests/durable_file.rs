@@ -8,8 +8,7 @@
 use jazz_types::legacy_test_future::ResultFutureExt;
 mod common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 /// One step of the nightly older-core round trip (jazz#6367); a no-op
 /// unless `dev/gates/commit-seq-older-core.mjs` runs it.
@@ -163,7 +162,7 @@ fn a_new_file_takes_the_page_size_and_an_existing_one_keeps_its_own() {
     };
     let path = scratch("page-size");
     {
-        let db = block_on(Db::open_at(config(1), &path, large.clone())).unwrap();
+        let db = block_on(Db::open_at(config(1), &path, large)).unwrap();
         block_on(db.insert("items", item(1), Default::default())).unwrap();
     }
     assert_eq!(header_page_size(&path), 65536);

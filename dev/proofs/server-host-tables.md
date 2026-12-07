@@ -13,15 +13,16 @@ server's own state as **host tables**. Citations are `path` plus symbol.
 
 ## Layout
 
-A host table is `_jazz_host_<name>`. A key-value host table is
+A host table is `_jazz_host_<name>`. A key-value host table has this schema.
 
 ```sql
 CREATE TABLE _jazz_host_<name> (k BLOB PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID
 ```
 
-and a host may instead shape a table with columns of its own, written
-through `HostTables::host_sql` (same savepoint and durability) and read
-through `HostReader::sql`.
+A host can also define tables with its own columns. For account writes, the
+server queues a named operation. The store thread runs it through
+`StoreFile::host_write` before the runtime opens and `Db::host_write`
+afterwards. Committed reads use `HostReader::sql`.
 
 - `<name>` is lowercase ASCII letters, digits and `_`
   (`crates/jazz/layers/db/src/host.rs` `HostTable::new`).
@@ -31,7 +32,7 @@ through `HostReader::sql`.
 - Every `_jazz*` table is Jazz's: application-table discovery skips them
   (`crates/jazz/layers/db/src/db.rs` `Db::open_on`), so host tables never
   reach an application schema, a sync peer or a client file.
-- Each write is one top-level `SAVEPOINT host_write`, committed on release,
+- Each write commits on release of its top-level savepoint
   on the store's connection, which the server opens with
   `synchronous = FULL` and WAL (`crates/jazz-server/src/runtime/mod.rs`
   `Source::open`): a returned write is durable.

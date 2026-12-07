@@ -71,6 +71,7 @@ source of truth and names each invariant's tests):
 - `INV-SYNC-53`: The authority MUST NOT name a writer's own row as written (instead of shipping it) unless the commit applied unmerged over the very version the writer built on and that version is still current (§8.3); every other row ships, and a writer whose image differs from the digest asks for the row whole. A pending mark on an encrypted text column (E2EE §5.7) leaves the commit unmerged; its mark rows MUST travel in the same message as the fate.
 - `INV-SYNC-54`: An authority MUST mint its namespace when it is opened as the authority and keep it in its store. A replica that keeps another namespace than its upstream's MUST refuse that link with `AuthorityChanged`, upload nothing to it, fail its remote reads and its `Global` waits on writes still pending with that error, and keep its local rows and pending writes; only a new link tries again (§8.10).
 - `INV-SYNC-55`: A store whose file writes complete after its commits return MUST NOT tell a session a commit is in the store (`Stored`, or its own acceptance) until a persist covering that commit succeeded.
+- `INV-SYNC-56`: A relay MUST NOT pass a session an accepted `Global` fate until the position it knows its upstream through (`known`) covers where the commit landed, so a session's `Global` means a read through its relay sees the write; it passes held fates on once no later position can come (no server, stranded, another authority), and asks a link that sends none for its position, again while it lags them.
 - `INV-TX-2`, `INV-TX-11`, `INV-TX-23`: commit, seq and relay rules (ch. 3).
 - `INV-WIRE-1`, `INV-WIRE-2`: exact postcard frames and Hello version negotiation (§8.1.1).
 
@@ -683,7 +684,8 @@ current connection's `Settled`. A node with no upstream settles locally
   ships with a cell whose origin has a mark or a copy, the server ships the
   origin's mark and resolution rows of `__e2ee_merge_resolutions` in the
   same message, installed atomically with the row (§8.4.2), each as far as
-  the reader may read it (R19), and the cell's own newest mark or copy row
+  the reader may read it (R19; an inherited origin's through the head
+  image, E2EE R19), and the cell's own newest mark or copy row
   on the image's key always (admitted with the image, E2EE R19). The message is a `MergeRows`: the images,
   and per such cell a transient annotation (§8.4.1), the derived origin. It
   is sync metadata only: never stored as history, never part of the version
@@ -708,6 +710,17 @@ current connection's `Settled`. A node with no upstream settles locally
   the row's read policy as of that version: a read of history the replica
   could already ask for, scoped to what the merge needs. A resolved mark
   needs nothing more, and a session that may read none of it gets nothing.
+  The one exception is the mark asked for: when it is resolved, its own
+  inputs ship as well (with the recursion still only through unresolved
+  marks). A replica asks for a resolved mark only when its resolution does
+  not open there, and it derives the mark instead (E2EE §5.7, "The stored
+  resolution wins"), or when a chunked resolution's chunks have not
+  arrived yet (the row is then `merge-pending` until they or the inputs
+  do).
+  A mark whose cell a copy of the row on another branch key inherits, which
+  the session may read (or the base row it reads through a branch view),
+  is answered with its mark and resolution rows (E2EE R19, read through
+  the head), never with the base's versions.
 - History is never changed, so no image is ever replaced at the same seq,
   and no same-seq replacement path is needed.
 
@@ -1191,7 +1204,22 @@ it answers the session's reads. A baseline under the session's own pending
 writes stays until they settle. A session names a
 relay's unsettled version it built on by the commit that wrote it
 (`BuiltOn::Commit { node, tx }`). A relay stores a session's commit as its own pending
-commit, answers `Stored`, and relays the authority's `Fate` (§8.3). A relay
+commit, answers `Stored`, and relays the authority's `Fate` (§8.3). It relays
+an accepted `Global` fate only once its `known` covers the position the commit
+landed at (`INV-SYNC-56`): its sessions read through it, and it answers them at
+that position, so a session told `Global` earlier could read at a cut without
+its own write. The fate waits, with the rows that ship with it, for the
+`ConnectionSettled` that follows (normally in the same batch), and so does the
+answer to a resend of a commit it settled before a restart. Held fates outlive
+a detach. A link that delivers nothing sends no position, so a relay still
+holding fates after its tick asks the link for one, with an empty one-shot
+read, and asks again after a wait (doubling from 100 ms to 5 s, and to a
+minute once it has held them a minute, when it also logs it once) while the
+answer still lags the fates it holds (a sharded gateway's position, a
+cross-shard hold). An ask the link refuses (it cannot read that table, as with
+schema skew) carries no position: the relay asks with another table at once,
+and once the link refused every table it asks that link nothing more. A relay whose host says it has no server, that is stranded or
+whose upstream serves another authority history passes held fates on. A relay
 whose host says it has no server never numbers accepted positions: its
 sessions' commits stay pending (it answers `Stored`, and the `Fate` comes
 once a server is added and decides them), a serializable commit waits for

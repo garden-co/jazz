@@ -588,8 +588,8 @@ impl Net {
             .expect("a mark")
     }
 
-    /// Store a resolution of `mark`, as Core accepts one (step 6's rule
-    /// aside): `merged` with `value`, or `unreadable`.
+    /// A session that may update the doc stores a resolution of `mark`
+    /// under R20: `merged` with `value`, or `unreadable`.
     fn resolve(&self, mark: &jazz::db::CurrentRow, value: Option<Vec<u8>>) {
         let mut cells: BTreeMap<String, Value> =
             ["tableId", "branch", "rowId", "columnId", "at", "inputs"]
@@ -608,10 +608,16 @@ impl Net {
                 cells.insert("value".to_owned(), Value::Nullable(None));
             }
         }
-        block_on(
-            self.server
-                .insert(MERGE_RESOLUTIONS, cells, Default::default()),
-        )
+        block_on(self.server.insert(
+            MERGE_RESOLUTIONS,
+            cells,
+            jazz::db::InsertOptions {
+                identity: jazz::db::WriteIdentity::Session(
+                    jazz::ids::AuthorSubject::for_test_bytes([0x5e; 16]),
+                ),
+                ..Default::default()
+            },
+        ))
         .unwrap();
     }
 
@@ -718,13 +724,14 @@ fn a_stored_resolution_wins_and_a_wrong_one_is_reported() {
         told.borrow()
     );
 
-    // A second merge, resolved with bytes that do not decrypt.
+    // A second merge, resolved with a value that does not decrypt: framed
+    // as a cell record (Core checks framing only, R20), its ciphertext
+    // corrupted.
     net.concurrent(row, Some("x something else"), Some("something else y"));
     let mark = net.newest_mark();
-    net.resolve(
-        &mark,
-        Some(b"not a cell record at all, but long enough to look like one maybe".to_vec()),
-    );
+    let mut corrupt = net.seal(row, "anything");
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    net.resolve(&mark, Some(corrupt));
     net.sync_all();
     let expected = jazz_text::merge3(
         net.format(),
@@ -836,6 +843,72 @@ fn local_and_strict_reads_of_a_cell_whose_inputs_are_not_held() {
         .find(|r| r.row_uuid() == row)
         .expect("derived once fetched");
     assert_eq!(found.cell("body"), Some(text(&expected)));
+}
+
+/// Contract: a read in a serializable transaction is strict (protocol
+/// §4.4, §5.7 "Serializable transactions"). On a device that holds the
+/// merged row and its mark but not the mark's inputs, and fetches nothing
+/// (a `LocalOnly` read, as offline), the transaction's read fails
+/// `merge-pending`: it never returns the cell's value as sent and never
+/// skips the row, where an ordinary read leaves the row out.
+///
+/// ```text
+/// alice-0, alice-1 ──concurrent edits──► authority: mark
+/// new device ◄── row + mark (no inputs) ── authority
+/// new device: begin serializable ── read (LocalOnly) ──✗ merge-pending
+/// ```
+#[test]
+fn a_serializable_read_of_a_cell_whose_inputs_are_not_held_fails_merge_pending() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("one two three"));
+    net.sync_all();
+    net.concurrent(row, Some("one 2 three"), Some("one two 3"));
+
+    // A new device: it receives the row and its mark, not the inputs.
+    let (client, db) = net.device(Rc::new(MemoryStore::new()), None, 7);
+    let _upstream = link(&net.server, &db);
+    for _ in 0..12 {
+        block_on(db.tick()).unwrap();
+        block_on(net.server.tick()).unwrap();
+    }
+    block_on(db.tick()).unwrap();
+    assert!(block_on(client.prepare(&db)).unwrap());
+    let held = net.key.clone().unwrap();
+    client.record_fixture_rotation_check(held.address());
+    block_on(client.keep(held)).unwrap();
+    let query = db.prepare_query(&Query::from("docs")).unwrap();
+    let _docs = block_on(db.subscribe(&query, Default::default())).unwrap();
+    // Rows and marks in, nothing fetched yet; from here on it is offline.
+    block_on(db.tick()).unwrap();
+    block_on(net.server.tick()).unwrap();
+    block_on(db.tick()).unwrap();
+    let rows = block_on(db.all(&query, ReadOpts::for_read_tier(ReadTier::LocalOnly))).unwrap();
+    assert!(
+        rows.iter().all(|r| r.row_uuid() != row),
+        "an ordinary read leaves the row out"
+    );
+
+    let open = jazz::tools::OpenTransactionId::new();
+    block_on(db.begin_serializable(open)).unwrap();
+    let read = block_on(
+        db.tx_ref(open)
+            .all_prepared_at(&query, false, None, ReadTier::LocalOnly),
+    );
+    let error = match read {
+        Ok(rows) => panic!(
+            "a strict read never skips the row nor shows it as sent: {:?}",
+            rows.iter()
+                .find(|r| r.row_uuid() == row)
+                .map(|r| r.cell("body"))
+        ),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error:?}"
+    );
+    db.abandon_transaction_handle(open).unwrap();
 }
 
 /// Contract: a live read asking for `body`'s splices gets, for a merged

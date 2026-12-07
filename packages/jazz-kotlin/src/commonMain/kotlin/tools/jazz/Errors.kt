@@ -1,5 +1,7 @@
 package tools.jazz
 
+import kotlin.jvm.JvmOverloads
+
 /** Why a Jazz call failed. */
 public sealed class JazzException(message: String, public val encryptionCode: String? = null) : Exception(message) {
     /** Refused: invalid input, a permission denied, or not supported yet. */

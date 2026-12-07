@@ -45,16 +45,18 @@ import {
   getTrustedReservedSession,
   setTrustedReservedSession,
 } from "../runtime/db-internal-session.js";
-import { selfSignedClientProofFromConfig } from "../runtime/default-runtime-source.js";
+import { selfSignedClientProofFromConfig } from "../runtime/self-signed-client-proof.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
 import { attachSubscriptionStore, getSubscriptionStore } from "../subscription-store-internal.js";
 import { createJazzSessionOwner, type SessionCore } from "../session/state.js";
 import { createStartedJazzSession, type JazzSession } from "../session/jazz-session.js";
+// From registered-jazz-client, not create-jazz-client: that one also opens
+// the browser db, whose runtime would bring the wasm builds into the trace.
 import {
   createJazzClientFromDb,
   type JazzClient as SharedJazzClient,
-} from "../web/create-jazz-client.js";
+} from "../web/registered-jazz-client.js";
 import {
   JazzContext,
   type BackendContextConfig,

@@ -24,7 +24,8 @@
 use super::*;
 use crate::db::text_marks::{CellOrigin, sealed_text};
 use crate::e2ee::{
-    MergeCell, MergeCells, MergeDerivation, MergeInput, MergeInputs, MergeMark, MergeResolution,
+    MergeCell, MergeCells, MergeDerivation, MergeInput, MergeInputs, MergeMark, MergeMarkRow,
+    MergeResolution,
 };
 
 /// How many marks one cell's derivation gathers at most before the store
@@ -48,7 +49,9 @@ enum Found<T> {
 }
 
 /// The cell a derivation is for: table (its name and stored name), row,
-/// branch key and column.
+/// branch key and column; and the cut of the read it is for, if the read
+/// has one (a serializable transaction's snapshot, or a replica's read
+/// held at its upstream position).
 #[derive(Clone, Copy)]
 struct Cell<'a> {
     table: &'a str,
@@ -56,6 +59,7 @@ struct Cell<'a> {
     row: RowUuid,
     key: &'a [u8],
     column: &'a crate::values::Column,
+    cut: Option<&'a crate::compile::Cut>,
 }
 
 /// An input as found: a stored cell, or the mark it is pending at.
@@ -68,7 +72,13 @@ enum Ref {
 /// A mark as gathered.
 struct Loaded {
     resolution: Option<MergeResolution>,
+    /// A resolution stored after the read's cut ([`MergeMark::after_cut`]).
+    after_cut: Option<MergeResolution>,
+    /// The hooks could not open its resolution: it is gathered as a
+    /// pending mark is, inputs and the marks below them.
+    unopened: bool,
     inputs: Option<([Ref; 3], Vec<Vec<u8>>)>,
+    row: Option<MergeMarkRow>,
 }
 
 /// The image a row read stands for, as far as its encrypted text cell goes.
@@ -143,7 +153,7 @@ struct Fetches {
     rows: BTreeSet<(String, [u8; 16], Vec<u8>)>,
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Whether `prepared` reads a table with encrypted text columns.
     pub(crate) fn reads_sealed_text(&self, prepared: &PreparedQuery) -> bool {
         let owner = self.owner();
@@ -154,8 +164,13 @@ impl Store {
     }
 
     /// The effective-value inputs of the encrypted text cells of `rows`,
-    /// which `prepared` read, for the hooks that open them (H12); with
-    /// `fetch`, what is missing is asked for upstream. Empty
+    /// which `prepared` read at `cut` (none: the store's current state),
+    /// for the hooks that open them (H12); with `fetch`, what is missing
+    /// is asked for upstream. A resolution the cut does not see goes to the
+    /// hooks as [`MergeMark::after_cut`]: they derive the mark as the cut
+    /// shows it (E2EE §5.7 "Serializable transactions", SPEC 3
+    /// `INV-TX-14`), and take that resolution only where they cannot,
+    /// rather than leave the cell `merge-pending`. Empty
     /// without the `e2ee-text-merge` gate, for a table with no encrypted
     /// text column, and for an aggregate.
     pub(crate) async fn merge_cells(
@@ -163,6 +178,7 @@ impl Store {
         prepared: &PreparedQuery,
         rows: &[CurrentRow],
         view: Option<&crate::compile::View>,
+        cut: Option<&crate::compile::Cut>,
         fetch: bool,
     ) -> Result<MergeCells, Error> {
         let mut out = MergeCells::new();
@@ -209,6 +225,7 @@ impl Store {
                     row: row.id,
                     key: &key,
                     column,
+                    cut,
                 };
                 match self.cell_derivation(cell, image, &mut fetches).await? {
                     Found::Held(None) => {}
@@ -249,7 +266,7 @@ impl Store {
             current = quote(&table.stored),
             history = quote(&format!("{}__h", table.stored)),
         );
-        let mut statement = self.conn.prepare_cached(&sql).map_err(storage)?;
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let found: Vec<(Vec<u8>, Sql)> = statement
             .query_map(
                 crate::storage::params![row.id.0.as_bytes().to_vec(), row.seq.t()],
@@ -450,7 +467,7 @@ impl Store {
              EXISTS (SELECT 1 FROM _jazz_pending_cells AS c WHERE c.tx = o.tx AND c.n = o.n AND c.col = ?3) \
              OR EXISTS (SELECT 1 FROM _jazz_pending_deltas AS d WHERE d.tx = o.tx AND d.n = o.n AND d.col = ?3), \
              o.bases, o.target FROM _jazz_pending_ops AS o WHERE o.tbl = ?1 AND o.id = ?2 ORDER BY o.tx, o.n";
-        let Ok(mut statement) = self.conn.prepare_cached(sql) else {
+        let Ok(mut statement) = self.conn.prepare(sql, true) else {
             // A store without pending tables (an authority) has none.
             return Ok(Pending::None);
         };
@@ -567,18 +584,24 @@ impl Store {
         fetches: &mut Fetches,
     ) -> Result<Found<MergeDerivation>, Error> {
         let mut loaded: HashMap<(Vec<u8>, u64), Loaded> = HashMap::new();
+        // Marks not held, with what loading them would have fetched.
+        let mut missing: HashMap<(Vec<u8>, u64), Fetches> = HashMap::new();
         let mut queue = vec![top.clone()];
         while let Some(mark) = queue.pop() {
-            if loaded.contains_key(&mark) {
+            if loaded.contains_key(&mark) || missing.contains_key(&mark) {
                 continue;
             }
             if loaded.len() >= MAX_MERGE_MARKS {
                 return Ok(Found::Missing);
             }
-            let found = self.load_mark(cell, &mark, fetches).await?;
+            let mut own = Fetches::default();
+            let found = self.load_mark(cell, &mark, &mut own).await?;
             let Found::Held(found) = found else {
-                return Ok(Found::Missing);
+                missing.insert(mark, own);
+                continue;
             };
+            fetches.marks.extend(own.marks);
+            fetches.rows.extend(own.rows);
             if let Some((refs, _)) = &found.inputs {
                 for input in refs {
                     if let Ref::Mark(below) = input
@@ -589,6 +612,69 @@ impl Store {
                 }
             }
             loaded.insert(mark, found);
+        }
+        // The marks the value needs: the top, and below each pending one
+        // the marks its inputs name. A resolved mark's value is its
+        // resolution's, so a mark below only resolved ones may be missing:
+        // those resolved marks are then taken without their inputs, exactly
+        // as a resolved mark whose own inputs are not held is (`load_mark`).
+        // They go unchecked (`merge-mismatch` needs the inputs), and a
+        // `merged` value that does not decrypt reads `invalid-ciphertext`
+        // rather than being derived from them. A mark resolved after the
+        // read's cut counts as resolved here too: when a mark below it is
+        // missing this device cannot derive it, and the hooks take that
+        // resolution (`MergeMark::after_cut`); when none is, it is derived
+        // as the cut shows it.
+        let mut needed = vec![top.clone()];
+        let mut seen: HashSet<(Vec<u8>, u64)> = HashSet::new();
+        while let Some(mark) = needed.pop() {
+            if !seen.insert(mark.clone()) {
+                continue;
+            }
+            if let Some(own) = missing.remove(&mark) {
+                fetches.marks.extend(own.marks);
+                fetches.rows.extend(own.rows);
+                return Ok(Found::Missing);
+            }
+            let found = &loaded[&mark];
+            if ((found.resolution.is_none() && found.after_cut.is_none()) || found.unopened)
+                && let Some((refs, _)) = &found.inputs
+            {
+                for input in refs {
+                    if let Ref::Mark(below) = input {
+                        needed.push(below.clone());
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            for found in loaded.values_mut() {
+                let names_missing = found.inputs.as_ref().is_some_and(|(refs, _)| {
+                    refs.iter().any(
+                        |input| matches!(input, Ref::Mark(below) if missing.contains_key(below)),
+                    )
+                });
+                if names_missing {
+                    found.inputs = None;
+                }
+            }
+            // Dropping inputs can leave loaded marks nothing names: keep
+            // only those the top still reaches.
+            let mut reached = HashSet::new();
+            let mut stack = vec![top.clone()];
+            while let Some(mark) = stack.pop() {
+                if !reached.insert(mark.clone()) {
+                    continue;
+                }
+                if let Some((refs, _)) = &loaded[&mark].inputs {
+                    for input in refs {
+                        if let Ref::Mark(below) = input {
+                            stack.push(below.clone());
+                        }
+                    }
+                }
+            }
+            loaded.retain(|mark, _| reached.contains(mark));
         }
         // Each mark after the marks it names: a depth-first post-order
         // from the top, with an explicit stack.
@@ -627,12 +713,14 @@ impl Store {
                     key: mark.0.clone(),
                     at: mark.1,
                     resolution: found.resolution.clone(),
+                    after_cut: found.after_cut.clone(),
                     inputs: found.inputs.as_ref().map(|(refs, chain)| MergeInputs {
                         base: input(&refs[0]),
                         held: input(&refs[1]),
                         sent: input(&refs[2]),
                         chain: chain.clone(),
                     }),
+                    row: found.row.clone(),
                 }
             })
             .collect();
@@ -659,24 +747,10 @@ impl Store {
             .await?;
         let mut mark = None;
         let mut resolution = None;
-        for image in &images {
-            match self.merge_text(&merges, image, "role").await?.as_deref() {
-                Some("mark") => mark = Some(image),
-                Some("resolution") => {
-                    resolution = Some(
-                        match self.merge_text(&merges, image, "kind").await?.as_deref() {
-                            Some("merged") => MergeResolution::Merged(
-                                self.merge_bytes(&merges, image, "value")
-                                    .await?
-                                    .unwrap_or_default(),
-                            ),
-                            _ => MergeResolution::Unreadable,
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
+        // A resolution accepted after the read's cut: the mark is resolved,
+        // but not at the cut. The hooks derive it as the cut shows it, and
+        // take this resolution only where they cannot.
+        let mut after_cut = None;
         let fetch = (
             stored.to_owned(),
             *row.0.as_bytes(),
@@ -684,6 +758,51 @@ impl Store {
             column.stored.clone(),
             *at,
         );
+        for image in &images {
+            match self.merge_text(&merges, image, "role").await?.as_deref() {
+                Some("mark") => mark = Some(image),
+                Some("resolution") => {
+                    let seen = cell.cut.is_none_or(|cut| cut.sees((image.at, None)));
+                    *(if seen {
+                        &mut resolution
+                    } else {
+                        &mut after_cut
+                    }) = Some(
+                        match self.merge_text(&merges, image, "kind").await?.as_deref() {
+                            Some("merged") => match self.merge_bytes(&merges, image, "value").await
+                            {
+                                Ok(value) => MergeResolution::Merged(value.unwrap_or_default()),
+                                // A chunked value whose chunks are not here
+                                // yet is not held: never read as empty bytes
+                                // (they do not decrypt, so the mark would
+                                // count as unreadable). Asked for with the
+                                // mark; the answer re-runs the read.
+                                Err(error) if crate::large::is_missing(&error) => {
+                                    fetches.marks.insert(fetch);
+                                    return Ok(Found::Missing);
+                                }
+                                Err(error) => return Err(error),
+                            },
+                            _ => MergeResolution::Unreadable,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        // At most one resolution per mark (the first is final, R20).
+        debug_assert!(
+            resolution.is_none() || after_cut.is_none(),
+            "a mark with two resolutions"
+        );
+        // What a resolution of it repeats: only a pending mark needs it
+        // (one resolved after the cut is not offered for resolving again).
+        let mark_row = match mark {
+            Some(image) if resolution.is_none() && after_cut.is_none() => {
+                self.mark_row(&merges, image).await?
+            }
+            _ => None,
+        };
         // The hooks hold its value already: nothing below it is needed.
         if self
             .e2ee_hooks()
@@ -691,23 +810,40 @@ impl Store {
         {
             return Ok(Found::Held(Loaded {
                 resolution,
+                after_cut,
+                unopened: false,
                 inputs: None,
+                row: mark_row,
             }));
         }
+        // A `merged` resolution the hooks could not open is never taken as
+        // the value (E2EE §5.7): the mark is derived from its inputs, which
+        // are gathered and fetched as a pending mark's are.
+        let unopened = matches!(
+            resolution.as_ref().or(after_cut.as_ref()),
+            Some(MergeResolution::Merged(_))
+        ) && self.e2ee_hooks().is_some_and(|hooks| {
+            hooks.merge_resolution_unopened(cell.table, row, &column.name, key, *at)
+        });
         let Some(mark) = mark else {
-            // A resolution stands without its mark; a mark this store does
-            // not hold yet is fetched with its inputs.
-            if resolution.is_some() {
+            // A resolution stands without its mark, one after the cut
+            // included (nothing could derive it here), unless it does not
+            // open; a mark this store does not hold yet is fetched with its
+            // inputs.
+            if (resolution.is_some() || after_cut.is_some()) && !unopened {
                 return Ok(Found::Held(Loaded {
                     resolution,
+                    after_cut,
+                    unopened,
                     inputs: None,
+                    row: None,
                 }));
             }
             fetches.marks.insert(fetch);
             return Ok(Found::Missing);
         };
         // A resolved mark's inputs serve only to check it: they are not
-        // fetched for it.
+        // fetched for it, unless its resolution does not open.
         let mut own = Fetches::default();
         let inputs = self.mark_refs(cell, &merges, mark, &mut own).await?;
         Ok(match (inputs, resolution) {
@@ -716,19 +852,61 @@ impl Store {
                 fetches.rows.extend(own.rows);
                 Found::Held(Loaded {
                     resolution,
+                    after_cut,
+                    unopened,
                     inputs: Some(inputs),
+                    row: mark_row,
                 })
             }
-            (Found::Missing, Some(resolution)) => Found::Held(Loaded {
+            (Found::Missing, Some(resolution)) if !unopened => Found::Held(Loaded {
                 resolution: Some(resolution),
+                after_cut,
+                unopened,
                 inputs: None,
+                row: mark_row,
             }),
-            (Found::Missing, None) => {
+            // Inputs not held: this device cannot derive it at the cut, so
+            // the resolution stored since gives its value, without fetching
+            // the inputs first. "Cannot derive" means from what the device
+            // holds now, not what it could fetch: a mark at or before the
+            // cut has one effective value whenever its resolution arrives
+            // (E2EE §5.7 "Branches"), so fetching would only re-derive it,
+            // and could differ only for a wrong resolution
+            // (`merge-mismatch`).
+            (Found::Missing, None) if after_cut.is_some() && !unopened => Found::Held(Loaded {
+                resolution: None,
+                after_cut,
+                unopened,
+                inputs: None,
+                row: None,
+            }),
+            (Found::Missing, _) => {
                 fetches.marks.extend(own.marks);
                 fetches.rows.extend(own.rows);
                 fetches.marks.insert(fetch);
                 Found::Missing
             }
+        })
+    }
+
+    /// What a resolution of the mark row `mark` names from it: the target's
+    /// identities and the inputs digest. `None` for a row without them
+    /// (never one Core wrote).
+    async fn mark_row(&self, merges: &Table, mark: &Image) -> Result<Option<MergeMarkRow>, Error> {
+        let uuid = |value: Option<Value>| match value {
+            Some(Value::Uuid(id)) => Some(id),
+            _ => None,
+        };
+        let table_id = uuid(self.merge_value(merges, mark, "tableId").await?);
+        let column_id = uuid(self.merge_value(merges, mark, "columnId").await?);
+        let inputs = self.merge_bytes(merges, mark, "inputs").await?;
+        Ok(match (table_id, column_id, inputs) {
+            (Some(table_id), Some(column_id), Some(inputs)) => Some(MergeMarkRow {
+                table_id,
+                column_id,
+                inputs,
+            }),
+            _ => None,
         })
     }
 
@@ -890,8 +1068,57 @@ impl Store {
         else {
             return Ok(None);
         };
-        let sql = Sql::from(cell);
+        // A chunked cell (a `merged` value or a chain past the inline
+        // limit) comes in an image as its descriptor, which is no stored
+        // cell: read its bytes through it, or the value would read as null.
+        if let super::sync::Cell::Large(descriptor) = cell {
+            let value =
+                jazz_types::large_values::decode_large_value_ref(descriptor).map_err(|e| {
+                    Error::new(
+                        ErrorCode::Storage,
+                        format!("a chunked cell of `__e2ee_merge_resolutions`: {e}"),
+                    )
+                })?;
+            let bytes = Value::Bytes(self.chunks.value_bytes(&value).await?);
+            return Ok(Some(match column.ty {
+                ValueType::Nullable(_) => Value::Nullable(Some(Box::new(bytes))),
+                _ => bytes,
+            }));
+        }
+        let sql = Sql::try_from(cell)?;
         column_from_sql(column, sql.as_ref(), &self.chunks).await
+    }
+
+    /// Fetch the inputs of marks whose stored resolution the hooks could
+    /// not open (`E2eeHooks::take_unopened_merges`), named by `prepared`'s
+    /// table and column names. A resolved mark's gather fetches nothing,
+    /// so the read that finds a resolution does not open asks here; the
+    /// answer re-runs the reads of the table, whose gather then takes the
+    /// mark's inputs ([`E2eeHooks::merge_resolution_unopened`]).
+    pub(crate) async fn fetch_unopened_merge_inputs(
+        &self,
+        prepared: &PreparedQuery,
+        marks: Vec<(String, RowUuid, String, Vec<u8>, u64)>,
+    ) -> Result<(), Error> {
+        let owner = self.owner();
+        let schema = prepared.source_schema(&owner);
+        let mut fetches = Fetches::default();
+        for (table, row, column, key, at) in marks {
+            let Ok(table) = schema.table(&table) else {
+                continue;
+            };
+            let Some(column) = table.column(&column) else {
+                continue;
+            };
+            fetches.marks.insert((
+                table.stored.clone(),
+                *row.0.as_bytes(),
+                key,
+                column.stored.clone(),
+                at,
+            ));
+        }
+        self.send_merge_fetches(fetches).await
     }
 
     /// Send a read's fetches upstream, each at most once per
@@ -962,7 +1189,7 @@ impl Store {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether reads asked the upstream for merge inputs or annotated rows
     /// that no answer has arrived for yet (E2EE §4.6: a read that waits
     /// waits for them, within its own bound).
@@ -983,7 +1210,7 @@ impl Db {
 }
 
 #[cfg(feature = "testing")]
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// How many merge-input and row fetches this store sent that no answer
     /// has arrived for yet.
     pub fn merge_fetches_in_flight_for_test(&self) -> usize {
@@ -1006,7 +1233,7 @@ impl Db {
     }
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Give this replica back the merge annotations its runtime kept in
     /// private local state ([`crate::e2ee::E2eeHooks::merge_annotations_received`]),
     /// as after a restart: it then knows which of its cells are pending

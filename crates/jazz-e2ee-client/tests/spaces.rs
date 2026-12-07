@@ -7342,6 +7342,239 @@ fn a_member_nobody_can_evaluate_does_not_fail_a_rotation_batch() {
     );
 }
 
+/// Alice's rotation v1 leaves Bob for its rest. Its batch to Bob commits
+/// on the authority, but before Alice sees that, she rotates again: v2's
+/// rest is Bob too. When v1's batch then finishes, it is not v2's: Bob
+/// stays in v2's rest, and the loop delivers v2 to him.
+///
+/// ```text
+/// alice ──rotate v1──► authority                  rest: [bob] (v1)
+/// alice ──v1 batch: bob──► authority      (alice has not seen it commit)
+/// alice ──rotate v2──► authority                  rest: [bob] (v2)
+/// v1 batch done: v2's rest kept ──v2 batch: bob──► authority
+/// ```
+#[test]
+fn an_older_rotations_batch_does_not_drain_a_newer_rest() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &bob.id());
+    let address = space_address(&alice, space);
+    let epochs = || -> Vec<Value> {
+        all(&server, Query::from("__e2ee_space_successors"))
+            .unwrap()
+            .iter()
+            .map(|row| row.cell("epochId").unwrap())
+            .collect()
+    };
+    let delivered = |epoch: &Value| {
+        all(
+            &server,
+            Query::from("__e2ee_space_deliveries")
+                .filter(eq(col("keyEpochId"), lit(epoch.clone())))
+                .filter(eq(
+                    col("recipientAccountId"),
+                    lit(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap())),
+                )),
+        )
+        .unwrap()
+        .len()
+    };
+
+    // Every member is left for the rest.
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    let [v1] = <[Value; 1]>::try_from(epochs()).unwrap();
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+
+    // v1's batch runs until the authority holds its delivery to Bob, and is
+    // not polled again: Alice has not seen it commit.
+    let mut v1_rest = std::pin::pin!(alice.client.finish_rotation_for_test(&alice.db, &address));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut turns = 0;
+    while delivered(&v1) == 0 {
+        assert!(
+            v1_rest.as_mut().poll(&mut cx).is_pending(),
+            "v1's rest finished before its batch committed"
+        );
+        block_on(alice.db.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+        turns += 1;
+        assert!(turns < 2_000, "v1's batch never reached the authority");
+    }
+
+    let before = epochs();
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    let mut after = epochs();
+    after.retain(|epoch| !before.contains(epoch));
+    let [v2] = <[Value; 1]>::try_from(after).unwrap();
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+    assert_eq!(delivered(&v2), 0);
+
+    // v1's batch finishes, then v2's rest is delivered.
+    let written = drive(&server, &[&alice.db], v1_rest).unwrap();
+    assert_eq!(delivered(&v2), 1, "Bob has no delivery of v2");
+    assert_eq!(written, 2);
+    assert_eq!(
+        alice.client.pending_rotation_for_test(&address).unwrap(),
+        None
+    );
+    assert_eq!(
+        bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+        SpaceKeyState::Held
+    );
+}
+
+/// Alice's rotation v1 leaves Bob for its rest. Its batch to Bob starts,
+/// Alice rotates again (v2's rest is Bob too), and then v1's batch fails.
+/// The failure is v1's: v2's rest counts no failure and waits for no
+/// retry, and its batch then delivers v2 to Bob.
+///
+/// ```text
+/// alice ──rotate v1──► authority                  rest: [bob] (v1)
+/// alice ──v1 batch: bob, reading…
+/// alice ──rotate v2──► authority                  rest: [bob] (v2)
+/// v1 batch ✗  ──► v2's rest: 0 failures, no wait ──v2 batch: bob──► authority
+/// ```
+#[test]
+fn an_older_rotations_failed_batch_does_not_count_against_a_newer_rest() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &bob.id());
+    let address = space_address(&alice, space);
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+
+    // v1's batch starts its read, and is not polled again until v2 is in.
+    alice.client.fail_rotation_batches_for_test(1);
+    let mut v1_rest = std::pin::pin!(alice.client.finish_rotation_for_test(&alice.db, &address));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(v1_rest.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+
+    assert!(drive(&server, &[&alice.db], v1_rest).is_err());
+    assert_eq!(
+        alice.client.pending_rotation_for_test(&address).unwrap(),
+        Some((0, None)),
+        "v1's failure was counted against v2's rest"
+    );
+    assert_eq!(
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.finish_rotation_for_test(&alice.db, &address)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+        SpaceKeyState::Held
+    );
+}
+
+/// Alice's rotation v1 commits, but before it stores its rest (Carol),
+/// Bob joins and Alice's rotation v2 commits and stores its own: Bob and
+/// Carol. v1's rest, stored last, does not replace v2's, and v2's rest
+/// delivers v2 to Bob.
+///
+/// ```text
+/// alice ──rotate v1──► authority   (v1 has not seen its commit)
+/// bob joins; alice ──rotate v2──► authority       rest: [bob, carol] (v2)
+/// v1 done: rest [carol] (v1) dropped ──v2 batch: bob, carol──► authority
+/// ```
+#[test]
+fn an_older_rotations_rest_does_not_replace_a_newer_one() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let carol = device(&server, account(0xc0), MemoryStore::new(), 0xc0);
+    carol.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &carol.id());
+    let address = space_address(&alice, space);
+    let successors = || all(&server, Query::from("__e2ee_space_successors")).unwrap();
+    alice.client.limit_rotation_first_batch_for_test(0);
+
+    // v1 runs until the authority holds its successor, and is not polled
+    // again: it has not stored its rest.
+    let mut v1 = std::pin::pin!(alice.client.rotate(&alice.db, &address));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut turns = 0;
+    while successors().is_empty() {
+        assert!(
+            v1.as_mut().poll(&mut cx).is_pending(),
+            "v1 finished before its commit reached the authority"
+        );
+        block_on(alice.db.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+        turns += 1;
+        assert!(turns < 2_000, "v1 never reached the authority");
+    }
+    assert!(
+        alice
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+    );
+
+    add_member(&server, &alice, space, &bob.id());
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    let v2: BTreeSet<String> = [bob.id(), carol.id()].into();
+    let rest = |alice: &Device| -> BTreeSet<String> {
+        alice
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(rest(&alice), v2);
+
+    assert_eq!(drive(&server, &[&alice.db], v1).unwrap(), 0);
+    assert_eq!(rest(&alice), v2, "v1's rest replaced v2's");
+    assert_eq!(
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.finish_rotation_for_test(&alice.db, &address)
+        )
+        .unwrap(),
+        2
+    );
+    for member in [&bob, &carol] {
+        assert_eq!(
+            member
+                .acquire(&server, &space_address(member, space))
+                .unwrap(),
+            SpaceKeyState::Held
+        );
+    }
+}
+
 /// Alice rotates for 101 other members, so the rest of her rotation, one
 /// member, is due. Her next sync fails before it serves anything (here, a
 /// failed read of her local store); it still delivers that rest, since
@@ -7692,5 +7925,446 @@ fn a_capped_pass_with_no_net_progress_backs_off() {
             "given up after six failures"
         );
         assert_eq!(count(&server, "__e2ee_space_deliveries"), 0);
+    });
+}
+
+/// Contract: two finishers of one rotation's rest that overlap send each
+/// of its members one delivery. Alice rotates a space with Bob, leaving Bob
+/// to the rest, and two finishers of the rest run at once: the first sends
+/// Bob's batch, and the second, finding that batch in flight, leaves the
+/// rest to it.
+///
+/// ```text
+/// alice ──successor v2, no deliveries──► server     (rest: bob)
+/// finisher 1 ──v2→bob──► server
+/// finisher 2 ── batch in flight: nothing sent
+/// ```
+#[test]
+fn two_finishers_of_one_rest_deliver_once() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    let address = space_address(&alice, space);
+    write_note(&server, &alice, space, SECRET).unwrap();
+    server_member(&server, &alice, space, &bob.id());
+    pump(&server, &alice.db);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 1);
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+    let deliveries = || {
+        all(&server, Query::from("__e2ee_space_deliveries"))
+            .unwrap()
+            .len()
+    };
+    let before = deliveries();
+    let (first, second) = drive(&server, &[&alice.db], async {
+        futures::join!(
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+        )
+    });
+    assert_eq!((first.unwrap(), second.unwrap()), (1, 0));
+    assert_eq!(
+        deliveries() - before,
+        1,
+        "bob got two deliveries of the new version"
+    );
+    assert!(
+        alice
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Alice's rotation v1 leaves Bob for its rest. Its batch to Bob starts,
+/// Alice rotates again (v2's rest is Bob too), and then v1's batch finds it
+/// can no longer serve its rest. That outcome is v1's: v2's rest stays
+/// queued, and the loop delivers v2 to Bob.
+///
+/// ```text
+/// alice ──rotate v1──► authority                  rest: [bob] (v1)
+/// alice ──v1 batch: bob, reading…
+/// alice ──rotate v2──► authority                  rest: [bob] (v2)
+/// v1 batch: cannot serve ──► v2's rest kept ──v2 batch: bob──► authority
+/// ```
+#[test]
+fn an_older_rotations_batch_that_cannot_serve_does_not_end_a_newer_rest() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &bob.id());
+    let address = space_address(&alice, space);
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+
+    // v1's batch starts its read, and is not polled again until v2 is in.
+    alice.client.leave_rotation_batches_for_test(1);
+    let mut v1_rest = std::pin::pin!(alice.client.finish_rotation_for_test(&alice.db, &address));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(v1_rest.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+
+    assert_eq!(
+        drive(&server, &[&alice.db], v1_rest).unwrap(),
+        1,
+        "v1's batch ended v2's rest"
+    );
+    assert_eq!(
+        alice.client.pending_rotation_for_test(&address).unwrap(),
+        None
+    );
+    assert_eq!(
+        bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+        SpaceKeyState::Held
+    );
+}
+
+/// Alice's rotation v1 delivers to every member itself, so it has no rest,
+/// but before it records that, Bob joins and Alice's rotation v2 commits
+/// and stores its rest: Bob and Carol. v1's empty rest, recorded last, does
+/// not end v2's, and v2's rest delivers v2 to both.
+///
+/// ```text
+/// alice ──rotate v1, v1→carol──► authority   (v1 has not seen its commit)
+/// bob joins; alice ──rotate v2──► authority       rest: [bob, carol] (v2)
+/// v1 done: no rest of its own, v2's kept ──v2 batch: bob, carol──► authority
+/// ```
+#[test]
+fn an_older_rotation_with_no_rest_does_not_end_a_newer_one() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let carol = device(&server, account(0xc0), MemoryStore::new(), 0xc0);
+    carol.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &carol.id());
+    let address = space_address(&alice, space);
+    let successors = || all(&server, Query::from("__e2ee_space_successors")).unwrap();
+
+    // v1 runs until the authority holds its successor, and is not polled
+    // again: it has not recorded its rest.
+    let mut v1 = std::pin::pin!(alice.client.rotate(&alice.db, &address));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut turns = 0;
+    while successors().is_empty() {
+        assert!(
+            v1.as_mut().poll(&mut cx).is_pending(),
+            "v1 finished before its commit reached the authority"
+        );
+        block_on(alice.db.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+        turns += 1;
+        assert!(turns < 2_000, "v1 never reached the authority");
+    }
+
+    add_member(&server, &alice, space, &bob.id());
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    let v2: BTreeSet<String> = [bob.id(), carol.id()].into();
+    let rest = |alice: &Device| -> BTreeSet<String> {
+        alice
+            .client
+            .rotation_rest_for_test(&address)
+            .unwrap()
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(rest(&alice), v2);
+
+    assert_eq!(drive(&server, &[&alice.db], v1).unwrap(), 1);
+    assert_eq!(rest(&alice), v2, "v1's empty rest ended v2's");
+    assert_eq!(
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.finish_rotation_for_test(&alice.db, &address)
+        )
+        .unwrap(),
+        2
+    );
+    for member in [&bob, &carol] {
+        assert_eq!(
+            member
+                .acquire(&server, &space_address(member, space))
+                .unwrap(),
+            SpaceKeyState::Held
+        );
+    }
+}
+
+/// Alice's rotation v1 commits, delivering v1 to Bob, but before it has
+/// acquired v1, Bob is removed and Alice's pass marks the space: Bob holds
+/// v1. v1, finishing after that pass, does not clear the mark, so Alice's
+/// next write rotates again and is sealed under a version Bob never gets.
+///
+/// ```text
+/// alice ──rotate v1, v1→bob──► authority   (v1 has not acquired v1)
+/// bob removed; alice pass: bob holds v1 ──► needs rotation
+/// v1 done: mark kept ──write──► rotate v2 ──► note under v2
+/// ```
+#[test]
+fn an_older_rotation_keeps_a_mark_set_while_it_ran() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let address = space_address(&alice, space);
+        let successors = || count(&server, "__e2ee_space_successors");
+
+        // v1 runs until the authority holds its successor, and is not
+        // polled again: it has not acquired v1.
+        let mut v1 = std::pin::pin!(alice.client.rotate(&alice.db, &address));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut turns = 0;
+        while successors() == 0 {
+            assert!(
+                v1.as_mut().poll(&mut cx).is_pending(),
+                "v1 finished before its commit reached the authority"
+            );
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            turns += 1;
+            assert!(turns < 2_000, "v1 never reached the authority");
+        }
+
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+
+        assert_eq!(drive(&server, &[&alice.db], v1).unwrap(), 1);
+        assert!(
+            alice.client.needs_rotation(&address).unwrap(),
+            "v1 cleared the mark set after Bob's removal"
+        );
+        write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(
+            successors(),
+            2,
+            "the write was sealed under v1, which Bob holds"
+        );
+    });
+}
+
+/// Contract: a finisher of a rotation's rest that is dropped while its
+/// batch is in flight gives up its claim on the rest, so a later finisher
+/// serves the rest's members. Alice rotates a space with Bob, leaving Bob
+/// to the rest; a finisher starts Bob's batch and is dropped (cancelled)
+/// before it commits, and the next finisher delivers to Bob.
+///
+/// ```text
+/// alice ──successor v2, no deliveries──► server     (rest: bob)
+/// finisher 1 ──v2→bob, in flight── dropped
+/// finisher 2 ──v2→bob──► server
+/// ```
+#[test]
+fn a_dropped_finisher_leaves_the_rest_to_the_next() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = device(&server, account(0xa1), MemoryStore::new(), 0xa1);
+    alice.activate(&server);
+    let bob = device(&server, account(0xb0), MemoryStore::new(), 0xb0);
+    bob.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    let address = space_address(&alice, space);
+    write_note(&server, &alice, space, SECRET).unwrap();
+    add_member(&server, &alice, space, &bob.id());
+    alice.client.limit_rotation_first_batch_for_test(0);
+    assert_eq!(alice.rotate(&server, &address).unwrap(), 0);
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+    let deliveries = || {
+        all(&server, Query::from("__e2ee_space_deliveries"))
+            .unwrap()
+            .len()
+    };
+    let before = deliveries();
+
+    // Finisher 1 starts Bob's batch and is dropped before it commits.
+    {
+        let mut first = std::pin::pin!(alice.client.finish_rotation_for_test(&alice.db, &address));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+    }
+    pump(&server, &alice.db);
+    assert_eq!(deliveries(), before, "the dropped batch committed");
+    assert_eq!(
+        alice.client.rotation_rest_for_test(&address).unwrap(),
+        [bob.id()]
+    );
+
+    assert_eq!(
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.finish_rotation_for_test(&alice.db, &address)
+        )
+        .unwrap(),
+        1,
+        "the dropped finisher still holds the rest"
+    );
+    assert_eq!(deliveries() - before, 1);
+    assert_eq!(
+        bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+        SpaceKeyState::Held
+    );
+}
+
+/// The key records of every held-key document in `store`, by depth.
+fn held_records(
+    store: &MemoryStore,
+) -> Vec<(u64, jazz_e2ee::protocol::content::store::HeldKeyRecord)> {
+    let mut records = Vec::new();
+    for scope in store.scopes() {
+        for name in block_on(store.list(&scope)).unwrap() {
+            if !name.starts_with("held-") {
+                continue;
+            }
+            let stored = block_on(store.load(&scope, &name)).unwrap().unwrap();
+            let document =
+                jazz_e2ee::protocol::content::store::decode_document(&stored.bytes).unwrap();
+            records.extend(document.keys.into_iter().map(|record| {
+                let record = record.unwrap();
+                (record.depth, record)
+            }));
+        }
+    }
+    records
+}
+
+/// The depths of the keys this device holds of `space`.
+fn held_depths(client: &E2eeClient, db: &Db, space: uuid::Uuid) -> Vec<usize> {
+    let address = address(db, space);
+    client.with_held(|held| {
+        held.roots_of(&address)
+            .into_iter()
+            .flat_map(|root| root.held().map(|(depth, _)| depth))
+            .collect()
+    })
+}
+
+/// Contract (§6.2): a key that no `history` link reaches keeps its stored
+/// record. Bob's recovery rotation skips K1, so alice's device stores K1's
+/// record beside the newest key's. Her later rotations keep that record
+/// byte for byte (sealing is randomised, so a resealed record would
+/// differ), and after a restart her device holds every key again from the
+/// store alone, then keeps the record through its next save.
+///
+/// ```text
+/// K0 ── K1 (alice; bob removed) ── K2 (bob's recovery, history K0: K1 skipped) ── K3 (alice)
+/// alice's store: [1, 2] ──rotate──► [1, 3]   (restart: holds 0..=3) ──rotate──► [1, 4]
+/// ```
+#[test]
+fn a_skipped_versions_record_survives_saves_and_a_restart() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        bob.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        pump(&server, &bob.db);
+        deliver(&server, &alice, &[&bob], space);
+        pump(&server, &bob.db);
+        bob.acquire(&server, &space_address(&bob, space)).unwrap();
+        let bobs_member_row = all(&server, Query::from(MEMBERS))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("accountId")
+                    == Some(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap()))
+            })
+            .unwrap()
+            .row_uuid();
+
+        // K1: made while bob is not a member, so he never gets it.
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, bobs_member_row, Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        alice
+            .rotate(&server, &space_address(&alice, space))
+            .unwrap();
+        add_member(&server, &alice, space, &bob.id());
+
+        // K2: bob, who holds K0 only, recovers; its history wraps K0.
+        pump(&server, &bob.db);
+        drive(
+            &server,
+            &[&bob.db, &alice.db],
+            bob.client
+                .recover_rotation(&bob.db, &space_address(&bob, space)),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        alice
+            .acquire(&server, &space_address(&alice, space))
+            .unwrap();
+        assert_eq!(held_depths(&alice.client, &alice.db, space), [0, 1, 2]);
+        let first = held_records(&store);
+        assert_eq!(
+            first.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [1, 2],
+            "K0 is derived from K2's history; nothing reaches K1"
+        );
+        let skipped = first[0].1.clone();
+
+        // K3: the rewrite keeps K1's record as it was.
+        alice
+            .rotate(&server, &space_address(&alice, space))
+            .unwrap();
+        let second = held_records(&store);
+        assert_eq!(
+            second.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(second[0].1, skipped, "K1's record was sealed again");
+        let address = space_address(&alice, space);
+        drop(alice);
+
+        // A restart: the store alone gives back every key, K1 included.
+        let alice = device(&server, account(0xa1), store.clone(), 3);
+        assert_eq!(held_depths(&alice.client, &alice.db, space), [0, 1, 2, 3]);
+        alice.activate(&server);
+        alice.rotate(&server, &address).unwrap();
+        let third = held_records(&store);
+        assert_eq!(
+            third.iter().map(|(depth, _)| *depth).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert_eq!(third[0].1, skipped, "K1's record was sealed again");
     });
 }

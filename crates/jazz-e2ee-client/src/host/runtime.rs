@@ -1153,6 +1153,12 @@ impl Encryption {
                 .collect();
             return Ok(json!({ "active": active, "queued": queued }));
         }
+        if op == "mergeResolutionMetrics" {
+            // Memory only: never waits for the loop's turn.
+            return Ok(merge_resolution_metrics_json(
+                &self.client.merge_resolution_metrics(),
+            ));
+        }
         // The delivery pass belongs to the loop, which takes its turn itself.
         // A space's row is a local catalogue lookup: it never waits for the
         // loop's work.
@@ -1817,6 +1823,15 @@ async fn main_loop(this: Rc<Encryption>) {
         if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
+        // Encrypted text merges this client saves (protocol §5.7,
+        // "Resolving"): fates of resolutions sent, rows it wrote, marks
+        // due. Each resolution is a commit of its own, never an app's.
+        if this.status.get() == Some(AccountStatus::Active)
+            && client.resolving()
+            && let Err(error) = Box::pin(client.resolve_merges(&db)).await
+        {
+            *this.last_error.borrow_mut() = Some(describe(error));
+        }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
                 match Box::pin(client.watch_spaces(&db)).await {
@@ -2213,6 +2228,7 @@ fn pending_deadline(
         .chain(client.next_rotation_retry())
         .chain(client.next_member_pass_retry())
         .chain(client.next_settle_retry())
+        .chain(client.next_merge_resolution().filter(|at| *at > now))
         .chain(background.and_then(|queue| queue.next_retry(now)))
         .chain(
             session_retries
@@ -2723,6 +2739,19 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::MergeMismatch { table, id, column } => json!({
             "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
         }),
+        Report::MergeResolutionUnreadable { table, id, column } => json!({
+            "type": "merge-resolution-unreadable", "table": table, "id": id.0.to_string(),
+            "column": column,
+        }),
+        Report::MergeResolutionRefused {
+            table,
+            id,
+            column,
+            reason,
+        } => json!({
+            "type": "merge-resolution-refused", "table": table, "id": id.0.to_string(),
+            "column": column, "reason": reason,
+        }),
         Report::UndeliverableMember {
             space: at,
             account,
@@ -2741,6 +2770,25 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
             "column": column, "code": code.as_str(), "space": space(at),
         }),
     }
+}
+
+/// Resolving's metrics (protocol §5.7) as every binding's
+/// `mergeResolutionMetrics` answers them: counts, and the oldest unresolved
+/// mark's age in milliseconds (`null` when there is none).
+fn merge_resolution_metrics_json(metrics: &crate::MergeResolutionMetrics) -> Value {
+    json!({
+        "unresolved": metrics.unresolved,
+        "oldestUnresolvedMs": metrics
+            .oldest_unresolved
+            .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+        "inFlight": metrics.in_flight,
+        "resolvedByWriter": metrics.resolved_by_writer,
+        "resolvedByWrite": metrics.resolved_by_write,
+        "resolvedByFallback": metrics.resolved_by_fallback,
+        "adopted": metrics.adopted,
+        "retried": metrics.retried,
+        "refused": metrics.refused,
+    })
 }
 
 /// A future that settles as a JSON text, for a JS promise.
@@ -3685,6 +3733,35 @@ mod tests {
                 "type": "unsupported-account-key", "recordId": "record",
                 "signerId": "signer", "capability": "signing-version"
             })
+        );
+    }
+
+    /// Contract: every binding reads resolving's metrics with these names,
+    /// the oldest unresolved mark's age in whole milliseconds.
+    #[test]
+    fn merge_resolution_metrics_are_json_with_stable_names() {
+        let metrics = crate::MergeResolutionMetrics {
+            unresolved: 2,
+            oldest_unresolved: Some(std::time::Duration::from_micros(1_500_900)),
+            in_flight: 1,
+            resolved_by_writer: 3,
+            resolved_by_write: 4,
+            resolved_by_fallback: 5,
+            adopted: 6,
+            retried: 7,
+            refused: 8,
+        };
+        assert_eq!(
+            merge_resolution_metrics_json(&metrics),
+            json!({
+                "unresolved": 2, "oldestUnresolvedMs": 1500, "inFlight": 1,
+                "resolvedByWriter": 3, "resolvedByWrite": 4, "resolvedByFallback": 5,
+                "adopted": 6, "retried": 7, "refused": 8,
+            })
+        );
+        assert_eq!(
+            merge_resolution_metrics_json(&crate::MergeResolutionMetrics::default())["oldestUnresolvedMs"],
+            Value::Null
         );
     }
 

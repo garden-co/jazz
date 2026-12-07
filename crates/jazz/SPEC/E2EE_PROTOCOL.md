@@ -484,7 +484,9 @@ holds two kinds of row:
   and at most one copy row per copied head cell. Schemas declare no unique
   constraints, so the key holds by construction: only Core inserts a mark
   or a copy row, once per merged write or copy in its commit scope, and
-  R20 refuses a second resolution in the scope it inserts in. An index on
+  R20 refuses a second resolution of a mark (`already-resolved` from a
+  later commit; `malformed` from the same one, which holds only one
+  resolution). An index on
   `(tableId, rowId, columnId, at)` finds a cell's newest mark in one lookup,
   filtering `branch` among one cell's rows: a `bytes` column cannot order
   a composite index. A later version of the table may add an ordered digest
@@ -838,15 +840,28 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
   the session already holds, and without it the replica could take the
   value as sent as the effective one (`INV-E2EE-MERGE-7`). Resolutions,
   other marks and every merge row asked for on its own stay under R19.
+  A head cell's inherited origin (§5.7, "Inherited cells") is read
+  through the head: the origin's mark and resolution, on the base
+  branch's key, are also readable by a session that may read a copy of
+  the target row on another branch key whose cell inherits that mark, or
+  that reads the base row itself through a branch view where no head row
+  masks it (SPEC 11, the read policy over the effective view). They ship
+  with that image, a resolution that arrives later reaches the session's
+  live reads of the row, and `FetchMergeInputs` returns them. They leave
+  with the row. The base's versions, the mark's inputs, stay under the
+  base row's read policy.
 - R20. **Insert.** A mark row only by Core, in the commit scope of the write
   it belongs to (§5.7, "Core at accept time"). A resolution row only under
   `INV-E2EE-MERGE-4`, checked by the authority in this order, refusing with
   the first that fails:
   1. the session passes the target table's update policy for the target
      row's current committed image on `branch`, as a no-op update that
-     authors the target column: `USING` over the committed image, and
-     `WITH CHECK` over the same image with the column authored
-     ([authorization](7_authorization.md)) (`authorization-denied`). A
+     authors the target column: the read policy and `USING` over the
+     committed image, and `WITH CHECK` (or `USING` without one) over the
+     same image as that update would leave it, with the column authored
+     and `$updatedBy` and `$updatedAt` stamped by the resolving session at
+     the authority's time ([authorization](7_authorization.md))
+     (`authorization-denied`). A
      target row that is deleted, or that the session may not read, is
      refused `authorization-denied` in the same way as a row that does not
      exist, so a resolution cannot probe whether a row exists. This check
@@ -854,14 +869,23 @@ a space row ([core hooks](E2EE_CORE_HOOKS.md) H7, H12), on the row's
      whether a mark or a resolution exists, just as a serializable write
      fails as denied rather than as a conflict (SPEC 3 §3.7) and a base
      cannot probe for another identity's commits (SPEC 4 `INV-HIST-20`);
-  2. the mark row `(tableId, branch, rowId, columnId, at)` exists
+  2. the resolution is its commit's only write: no other resolution and no
+     other write of any table (`malformed`). So a refusal concerns exactly
+     this mark, and a write bundled with it cannot sway check 1. This is
+     the commit's shape alone, so a replica refuses such a commit when it
+     is staged, before it uploads;
+  3. the mark row `(tableId, branch, rowId, columnId, at)` exists
      (`no-such-pending`);
-  3. no resolution of it exists yet (`already-resolved`);
-  4. `inputs` equals the mark's (`stale-inputs`);
-  5. `value` is present exactly when `kind` is `merged`, and is a framed cell
-     record (length and envelope framing only, §4.1; `malformed`).
+  4. no resolution of it exists yet (`already-resolved`);
+  5. `inputs` equals the mark's (`stale-inputs`);
+  6. `value` is present exactly when `kind` is `merged`, and is a framed cell
+     record (length and envelope framing only, §4.1), and the row names no
+     `base`, `held`, `sent` or `chain` (`malformed`).
 
-  The backend holds no keys and never inserts resolutions (§1.4).
+  The backend holds no keys and never inserts resolutions (§1.4), and nor
+  does any other writer but a session: an authority with no upstream that
+  hosts its own app refuses its own API's resolutions too. Its sessions
+  resolve its marks, and until one does, its readers derive them (§5.7).
 
 ### 1.5 App-file declarations
 
@@ -2674,11 +2698,17 @@ the root (§3.3): the device reads every successor and checks its signature
 and author activity. The held-key document holds the whole lineage, and a
 reopen checks it and derives the earlier keys from the stored ones (§6.2),
 so a document stores one key record for a chain of ordinary rotations.
-Measured natively in a release build, at 1,000 versions: a first
-acquisition about 130 ms, each later acquisition about 75 ms, a reopen 70
-to 100 ms, and a held-key document of about 2 MB. Each grows linearly, by
-about 0.13 ms, 0.075 ms, 0.1 ms and 2 kB per version. A browser takes
-about three times as long.
+Measured locally by the author in a native release build, at 1,000
+versions (machine and date not recorded): a first acquisition about
+130 ms, each later acquisition about 75 ms, a reopen 70 to 100 ms, and a
+held-key document of about 2 MB. Each grows linearly, by about 0.13 ms,
+0.075 ms, 0.1 ms and 2 kB per version. A browser takes about three times
+as long. A second local run of the store layer alone (`held_document_timing`
+in `content/store.rs`; 2-vCPU Intel Xeon at 2.5 GHz, Linux, native release
+build, 2026-12-03), at 1,000 ordinary rotations, two runs: a reopen 77 to 82 ms
+(median of 7) against 256 to 258 ms when every record is stored, a save
+66 to 69 ms against 556 to 586 ms, and a document of 1.3 MB against
+2.5 MB. These are local runs, not CodSpeed figures.
 
 ## 4. Reads
 
@@ -3169,7 +3199,8 @@ Inputs that do not decrypt follow "Unreadable inputs" below.
   `merge-pending`.
 - `INV-E2EE-MERGE-4`: Core MUST accept a resolution only as the authority,
   only from a session that passes the target row's update policy for an
-  update authoring that column, only when the pending mark exists and has
+  update authoring that column, only as the only write of its commit,
+  only when the pending mark exists and has
   no resolution, its inputs digest matches, and its `value` is present
   exactly when `kind` is `merged` and is a framed cell record. Each mark
   resolves on its own, whatever the state of the cell's other marks. Core
@@ -3236,13 +3267,20 @@ it received, and ships a cell it has none for as `Unknown` (SPEC 8 §8.13),
 which a reader treats as a missing input (`merge-pending`) until the row
 arrives annotated.
 
-Known limit (plan step 9): an inherited cell's origin is on the base
-branch, and R19 checks the base row on the base branch's key. A reader who
-may read the head row through a branch view but not the base row itself
-receives the origin without its mark or inputs, so the cell stays
-`merge-pending` where a plaintext app shows the merge. Step 9 makes R19 for
-a head cell's inherited origin check the head row through the view (SPEC
-11, the read policy over the effective branch view).
+**A reader of the head who may not read the base.** An inherited cell's
+origin is on the base branch. Its mark and resolution are read through
+the head (R19), but its inputs are versions of the base row, which stay
+under the base row's read policy: deriving the merge would need base
+history the reader may not see, and encryption adds no read access. So a
+reader who may read the head copy but not the base row reads the base's
+resolution; until one exists the cell is `merge-pending`, as with
+`key-pending`, and a strict read fails with `merge-pending`. The same
+holds for a head mark whose inputs name base versions (a first copy built
+on the base): such a reader reads its resolution. The mark rows it receives do
+name base versions (their refs and seqs), so such a reader learns that
+the base row has versions at those seqs and that a merge happened there,
+never their contents: the shape of the base row's history behind the
+cell it reads, which a plaintext reader of the head does not learn.
 
 **Readers holding keys.** For each cell whose origin is pending, in seq
 order per `(tableId, branch, rowId, columnId)`, a replica establishes `base`, `held` and
@@ -3288,8 +3326,10 @@ effective value anyway, and a mark nobody resolves costs each reader one
 merge. Core never refuses or delays other writes because of it, and pushes
 no request to merge.
 
-A client resolves by inserting one resolution row per mark, in a commit of
-its own. Each mark resolves on its own: to compute its value the resolver
+A client resolves by inserting one resolution row per mark, each in a
+commit of its own that holds nothing else (R20): a refusal then concerns
+exactly that mark, so `already-resolved` never hides another mark's
+resolution. Each mark resolves on its own: to compute its value the resolver
 derives any earlier pending inputs locally, but it need not wait for them to
 be resolved. A mark whose inputs nobody can derive (a key nobody holds)
 stays pending, its cell reported `key-pending` or `key-unavailable` like any
@@ -3352,9 +3392,15 @@ has write access to the row, and it can be audited afterwards. The value as
 sent stays in history and the inputs stay in the mark row, so any key
 holder can recompute the merge and report `merge-mismatch`. That check is
 optional in apps (off by default) and always on in tests and the
-simulator. A `merged` value that does not
-decrypt is reported `invalid-ciphertext`, and the reader derives from the
-inputs instead.
+simulator. A `merged` value that does not decrypt under a key the reader
+holds is reported `merge-resolution-unreadable`, and the reader derives
+the mark from its inputs instead, fetching them when it does not hold
+them (`FetchMergeInputs` ships a resolved mark's own inputs when asked,
+SPEC 8 §8.4); until they arrive the cell is `merge-pending`. It never
+counts as an unreadable input: "Unreadable inputs" above concerns stored
+cells (`base`, `held`, `sent`, a chain value) as their writers sent them,
+never a resolution, and only an unreadable `sent` makes a mark resolve
+`unreadable`.
 
 **Writers.**
 
@@ -3406,6 +3452,9 @@ inputs instead.
 - Derivation inside a transaction uses the marks, resolutions and inputs
   visible at its snapshot. A resolution arriving later does not change the
   derived plaintext, so snapshot reads stay stable (SPEC 3 `INV-TX-14`).
+  A read that cannot derive a mark takes its stored resolution, wherever
+  its cut lies: the stored resolution wins, and such a read had shown no
+  other value for the cell.
 
 **Branches.**
 
@@ -3439,10 +3488,16 @@ marks and decides resolution inserts, as only the authority merges today.
 Relays forward resolutions upstream and fan out the authority's mark and
 resolution rows like any rows, and a relay's own replica shows pending cells
 as any replica does. A replica with no upstream is the authority for its
-sessions and applies these rules. Mark and resolution rows are sharded on
-the **target** row's key, not their own, so they live with the target row
-and its shard's authority decides them; when the target row's ownership key
-changes, its marks and resolutions move with it (SPEC 15 `INV-SHARD-7`). A
+sessions and applies these rules. Mark, copy and resolution rows are
+placed by the **target** row's key, not their own: the engine names a
+merge row's placement as the target row (`(tableId, rowId)`, by its stored
+table; `ShardRole::placement`), so a cross-shard part that inserts one
+holds the target row and waits behind a part holding it, and a gateway
+routes it to the shard owning the target row, whose authority decides it.
+Placement and moving with the ownership key follow from that key: when the
+target row's ownership key changes, its marks, copies and resolutions move
+with it (SPEC 15 `INV-SHARD-7`). The move itself belongs to the gateway,
+outside this repository (SPEC 15 §15.3). A
 branch mark whose refs name the base branch may need inputs held by another
 shard, which `FetchMergeInputs` reaches as other cross-shard evidence is
 reached (SPEC 15 `INV-SHARD-13`).
@@ -3611,17 +3666,22 @@ downwards. From each held key, deepest first, the `history` of the
 successor at that depth unwraps the key of its `historyEpochId` (§3.3),
 which is held as published if that version's marker is valid for it; the
 walk continues from the key it reaches. A key held from a record is kept,
-never replaced by a derived one. A link that does not unwrap, a marker that
-fails, or a mechanism this client lacks ends that walk only, and is not
-reported as a rejection. When the device writes the document, it leaves
-out the record of a key only if the same walk, from the records it writes
-that its own load holds, reproduces that exact key and the key is
+never replaced by a derived one. A depth whose record was skipped as
+unsupported never holds a derived key, since that record may mark the key
+refused; the walk continues below it with the derived key. A link that
+does not unwrap, a marker that fails, or a mechanism this client lacks
+ends that walk only, and is not reported as a rejection. When the device
+writes the document, it leaves out the record of a key only if the same
+walk, from the records it writes that its own load holds, reproduces that exact key and the key is
 published. So a version no link reaches (skipped by a recovery rotation,
 §3.5), the keys below a link that does not open, the keys below a record
 whose marker is of a mechanism this client lacks, unpublished and refused
 keys, and the depth of a carried record keep their records. A runtime that does not derive holds the keys
 that have records, and obtains the others at its next acquisition: until
 it has been online, it cannot open cells under the versions left out.
+A runtime that lacks a key-wrap mechanism the saving runtime had is in the
+same position for the keys below a link of that mechanism: its walk ends
+there, so until it has been online it cannot open cells under them.
 
 The optional `verification` field records the inclusive depth through
 which the device checked a consecutive run of published keys, stored or
@@ -3764,8 +3824,9 @@ flattened into a bare `refused`. The data-error codes are exactly
 `key-unavailable`, `key-pending`, `space-pending`, `unsupported-format`,
 `invalid-ciphertext`, `empty-cell`, `stale-space`, `merge-pending` and
 `encryption-failed`. `merge-fallback` (a text merge exceeded its budget, so
-the value stands as sent) and `merge-mismatch` (a stored resolution differs
-from the local recomputation) are diagnostics of text merges (§5.7), not
+the value stands as sent), `merge-mismatch` (a stored resolution differs
+from the local recomputation) and `merge-resolution-unreadable` (a stored
+resolution does not decrypt, so the mark is derived from its inputs) are diagnostics of text merges (§5.7), not
 data errors. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
 `conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with

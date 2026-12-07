@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertNoBackendExports,
+  assertNoEncryptionExports,
   assertNoOmittedSqliteExtensions,
   functionNames,
   stripSymbolHashes,
@@ -162,6 +163,30 @@ test("rejects a browser module exporting what only the backend build has", () =>
     assert.throws(
       () => assertNoBackendExports(moduleExporting(["wasmdb_open", name])),
       /exports the backend's/,
+      name,
+    );
+  }
+});
+
+test("accepts a plain browser module without the encryption runtime's exports", () => {
+  const module = moduleExporting(["wasmdb_open", "wasmdb_waitForWrite", "wasmdb_tick"]);
+  assert.doesNotThrow(() => assertNoEncryptionExports(module));
+});
+
+test("rejects a plain browser module exporting the encryption runtime", () => {
+  for (const name of [
+    "__wbg_encryptionruntime_free",
+    "encryptionruntime_fromBindings",
+    "wasmdb_openMemoryEncrypted",
+    "wasmdb_openMemoryKeyless",
+    "wasmdb_openMemoryAsBackendKeyless",
+    "wasmdb_encryptionCall",
+    "wasmdb_takeEncryptionReports",
+    "wasmdb_encryptionState",
+  ]) {
+    assert.throws(
+      () => assertNoEncryptionExports(moduleExporting(["wasmdb_open", name])),
+      /plain browser WASM exports the encryption runtime's/,
       name,
     );
   }

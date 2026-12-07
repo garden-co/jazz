@@ -586,7 +586,11 @@ type NativeDb = {
     descriptors: unknown,
     options?: LargeValueUpdateOptions,
   ): void;
-  connectUpstream(): Transport | Promise<Transport>;
+  /**
+   * `features`: the wire features the carrier negotiated, for a link with no
+   * session context to pass (a server `Hello` without an authority).
+   */
+  connectUpstream(features?: number): Transport | Promise<Transport>;
   connectUpstreamWithSession?(
     protocolVersion: number,
     features: number,
@@ -3817,7 +3821,11 @@ export class NativeRuntimeAdapter implements Runtime {
   private async connectNegotiatedUpstream(negotiation: WebSocketNegotiation): Promise<Transport> {
     const authority = negotiation.authority;
     const connectWithSession = this.db.connectUpstreamWithSession;
-    if (!authority || !connectWithSession) return await this.db.connectUpstream();
+    // Without session context the link still takes what was negotiated: an
+    // app with an encrypted text column refuses a link without
+    // FEATURE_ENCRYPTED_TEXT_MERGE (SPEC 8 §8.1.1).
+    if (!authority || !connectWithSession)
+      return await this.db.connectUpstream(negotiation.features);
     const localEpoch = runtimeConnectionIncarnation();
     return await connectWithSession.call(
       this.db,
@@ -6743,6 +6751,15 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A strict read that cannot establish an encrypted text cell's effective
   // value yet, never a write's fate.
   "merge-pending": "write_rejected",
+  // A resolution's fate (E2EE protocol R20): only the runtime's own
+  // resolution commits carry them.
+  "no-such-pending": "write_rejected",
+  "already-resolved": "write_rejected",
+  "stale-inputs": "write_rejected",
+  malformed: "write_rejected",
+  // A text-merge or chunked write over a version a history truncation
+  // removed: refused by the authority, a write's fate.
+  base_truncated: "write_rejected",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */
