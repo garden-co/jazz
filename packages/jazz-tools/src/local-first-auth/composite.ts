@@ -321,7 +321,7 @@ export function verifyCompositeToken(
 }
 
 /** The body a client posts to publish its composite key. */
-export interface LocalFirstKeyPublication {
+export interface DeviceAccountKeyPublication {
   mechanism: typeof COMPOSITE_MECHANISM;
   version: typeof COMPOSITE_MECHANISM_VERSION;
   /** base64url, 1,984 bytes. */
@@ -357,7 +357,7 @@ function publicationStatement(fields: {
 export function signKeyPublication(
   secret: string,
   options: { audience: string; now?: number },
-): LocalFirstKeyPublication {
+): DeviceAccountKeyPublication {
   const issuedAt = options.now ?? Math.floor(Date.now() / 1000);
   const key = keyPairOf(secret);
   const publicKey = base64urlEncode(key.publicKey);
@@ -381,7 +381,7 @@ export function signKeyPublication(
  * Whether a publish body's signature is valid. The core is the authority
  * that checks publishes; this exists for tests and tools.
  */
-export function verifyKeyPublication(body: LocalFirstKeyPublication): boolean {
+export function verifyKeyPublication(body: DeviceAccountKeyPublication): boolean {
   try {
     const publicKey = base64urlDecode(body.publicKey);
     const statement = publicationStatement({

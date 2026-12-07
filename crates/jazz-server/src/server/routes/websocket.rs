@@ -683,7 +683,7 @@ async fn ws_admission(
 
     // A composite proof is checked against the key its subject published.
     let published_key = match crate::middleware::auth::bearer_composite_subject(&headers) {
-        Some(subject) => super::accounts::published_local_first_key(state, subject).await?,
+        Some(subject) => super::accounts::published_device_account_key(state, subject).await?,
         None => None,
     };
     let session = crate::middleware::auth::extract_session_with_key(

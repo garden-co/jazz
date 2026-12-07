@@ -575,20 +575,20 @@ pub fn verify_device_account_challenge(proof: &str, challenge: &str) -> Result<U
 }
 
 // Composite (ML-DSA-65 + Ed25519, RFC 10073 `COMPSIG-MLDSA65-Ed25519-SHA512`)
-// local-first keys, version 1 of `jazz.sign.mldsa65-ed25519`. Keys and
+// device-account keys, version 1 of `jazz.sign.mldsa65-ed25519`. Keys and
 // signatures are ML-DSA-65 ‖ Ed25519 with no envelope; the Ed25519 half is the
 // account's existing key. `tests/fixtures/local-first-composite-v1.json` pins
 // every encoding.
 
-pub const LOCAL_FIRST_KEY_MECHANISM: &str = "jazz.sign.mldsa65-ed25519";
-pub const LOCAL_FIRST_KEY_VERSION: u32 = 1;
+pub const DEVICE_ACCOUNT_KEY_MECHANISM: &str = "jazz.sign.mldsa65-ed25519";
+pub const DEVICE_ACCOUNT_KEY_VERSION: u32 = 1;
 pub const COMPOSITE_PUBLIC_KEY_BYTES: usize = ML_DSA_PUBLIC_KEY_BYTES + 32;
 pub const COMPOSITE_SIGNATURE_BYTES: usize = ML_DSA_SIGNATURE_BYTES + 64;
 pub const COMPOSITE_TOKEN_CONTEXT: &[u8] = b"jazz-local-first-token-v1";
-pub const LOCAL_FIRST_PUBLISH_CONTEXT: &[u8] = b"jazz-local-first-publish-v1";
+pub const DEVICE_ACCOUNT_PUBLISH_CONTEXT: &[u8] = b"jazz-local-first-publish-v1";
 pub const COMPOSITE_TOKEN_ALG: &str = "ML-DSA-65-Ed25519";
 /// How long a publish's `issuedAt` stays acceptable, either way from now.
-pub const LOCAL_FIRST_PUBLISH_WINDOW_SECONDS: u64 = 600;
+pub const DEVICE_ACCOUNT_PUBLISH_WINDOW_SECONDS: u64 = 600;
 
 const PQ_SIGN_DOMAIN: &str = "jazz-auth-pq-sign-v1";
 const ML_DSA_PUBLIC_KEY_BYTES: usize = 1952;
@@ -793,8 +793,8 @@ pub fn mint_jazz_composite_token_at(
     let header = serde_json::to_string(&CompositeJwtHeader {
         alg: COMPOSITE_TOKEN_ALG.to_owned(),
         typ: "JWT".to_owned(),
-        jazz_mech: LOCAL_FIRST_KEY_MECHANISM.to_owned(),
-        jazz_mech_v: LOCAL_FIRST_KEY_VERSION,
+        jazz_mech: DEVICE_ACCOUNT_KEY_MECHANISM.to_owned(),
+        jazz_mech_v: DEVICE_ACCOUNT_KEY_VERSION,
     })
     .map_err(|e| e.to_string())?;
     let audience = normalize_audience(audience);
@@ -858,7 +858,7 @@ pub fn verify_self_signed_proof_with_key_at(
             token,
             check
                 .published_key
-                .ok_or("unknown key: this account published no local-first key")?,
+                .ok_or("unknown key: this account published no device-account key")?,
             check,
         ),
         SignInMechanism::Ed25519 => verify_jazz_self_signed_proof_with_max_ttl_at(
@@ -911,8 +911,8 @@ fn verify_composite_token(
         serde_json::from_slice(&header).map_err(|e| format!("header parse: {e}"))?;
     if header.alg != COMPOSITE_TOKEN_ALG
         || header.typ != "JWT"
-        || header.jazz_mech != LOCAL_FIRST_KEY_MECHANISM
-        || header.jazz_mech_v != LOCAL_FIRST_KEY_VERSION
+        || header.jazz_mech != DEVICE_ACCOUNT_KEY_MECHANISM
+        || header.jazz_mech_v != DEVICE_ACCOUNT_KEY_VERSION
     {
         return Err(format!(
             "unsupported composite token: {} {} v{}",
@@ -1035,10 +1035,10 @@ pub fn verify_device_account_challenge_any(
 }
 
 /// The body of a key publish. `signature` signs
-/// [`local_first_publish_signing_input`] with the published key itself.
+/// [`device_account_publish_signing_input`] with the published key itself.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LocalFirstKeyPublish {
+pub struct DeviceAccountKeyPublish {
     pub mechanism: String,
     pub version: u32,
     /// base64url, unpadded.
@@ -1053,7 +1053,7 @@ pub struct LocalFirstKeyPublish {
 
 /// Canonical JSON (sorted keys, no spaces); `subject` is the one the key's
 /// Ed25519 half derives.
-pub fn local_first_publish_signing_input(
+pub fn device_account_publish_signing_input(
     audience: &str,
     issued_at: u64,
     mechanism: &str,
@@ -1083,27 +1083,27 @@ pub fn local_first_publish_signing_input(
 }
 
 /// `audience` is the app's UUID.
-pub fn sign_local_first_key_publish(
+pub fn sign_device_account_key_publish(
     seed: &[u8; 32],
     audience: &str,
     issued_at: u64,
-) -> Result<LocalFirstKeyPublish, String> {
+) -> Result<DeviceAccountKeyPublish, String> {
     Uuid::parse_str(audience).map_err(|_| "publish audience must be an app UUID")?;
     let key = CompositeSigningKey::derive(seed);
     let subject = user_id_from_public_key(key.ed.verifying_key().as_bytes()).to_string();
     let public_key = URL_SAFE_NO_PAD.encode(key.public_key());
-    let input = local_first_publish_signing_input(
+    let input = device_account_publish_signing_input(
         audience,
         issued_at,
-        LOCAL_FIRST_KEY_MECHANISM,
+        DEVICE_ACCOUNT_KEY_MECHANISM,
         &public_key,
         &subject,
-        LOCAL_FIRST_KEY_VERSION,
+        DEVICE_ACCOUNT_KEY_VERSION,
     );
-    let signature = key.sign(LOCAL_FIRST_PUBLISH_CONTEXT, input.as_bytes())?;
-    Ok(LocalFirstKeyPublish {
-        mechanism: LOCAL_FIRST_KEY_MECHANISM.to_owned(),
-        version: LOCAL_FIRST_KEY_VERSION,
+    let signature = key.sign(DEVICE_ACCOUNT_PUBLISH_CONTEXT, input.as_bytes())?;
+    Ok(DeviceAccountKeyPublish {
+        mechanism: DEVICE_ACCOUNT_KEY_MECHANISM.to_owned(),
+        version: DEVICE_ACCOUNT_KEY_VERSION,
         public_key,
         audience: audience.to_owned(),
         issued_at,
@@ -1113,30 +1113,30 @@ pub fn sign_local_first_key_publish(
 
 /// Tests: a valid publish of a second key for the secret's identity.
 #[cfg(any(test, feature = "testing"))]
-pub fn sign_local_first_key_publish_with_ml_dsa_seed(
+pub fn sign_device_account_key_publish_with_ml_dsa_seed(
     seed: &[u8; 32],
     ml_dsa_seed: &[u8; 32],
     audience: &str,
     issued_at: u64,
-) -> Result<LocalFirstKeyPublish, String> {
+) -> Result<DeviceAccountKeyPublish, String> {
     let key = CompositeSigningKey {
         ml: ml_dsa::SigningKey::from_seed(&(*ml_dsa_seed).into()),
         ed: derive_signing_key(seed, SIGN_DOMAIN),
     };
     let subject = user_id_from_public_key(key.ed.verifying_key().as_bytes()).to_string();
     let public_key = URL_SAFE_NO_PAD.encode(key.public_key());
-    let input = local_first_publish_signing_input(
+    let input = device_account_publish_signing_input(
         audience,
         issued_at,
-        LOCAL_FIRST_KEY_MECHANISM,
+        DEVICE_ACCOUNT_KEY_MECHANISM,
         &public_key,
         &subject,
-        LOCAL_FIRST_KEY_VERSION,
+        DEVICE_ACCOUNT_KEY_VERSION,
     );
-    let signature = key.sign(LOCAL_FIRST_PUBLISH_CONTEXT, input.as_bytes())?;
-    Ok(LocalFirstKeyPublish {
-        mechanism: LOCAL_FIRST_KEY_MECHANISM.to_owned(),
-        version: LOCAL_FIRST_KEY_VERSION,
+    let signature = key.sign(DEVICE_ACCOUNT_PUBLISH_CONTEXT, input.as_bytes())?;
+    Ok(DeviceAccountKeyPublish {
+        mechanism: DEVICE_ACCOUNT_KEY_MECHANISM.to_owned(),
+        version: DEVICE_ACCOUNT_KEY_VERSION,
         public_key,
         audience: audience.to_owned(),
         issued_at,
@@ -1145,54 +1145,54 @@ pub fn sign_local_first_key_publish_with_ml_dsa_seed(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedLocalFirstKeyPublish {
+pub struct VerifiedDeviceAccountKeyPublish {
     pub subject: String,
     pub public_key: Vec<u8>,
 }
 
 /// Every variant is the caller's fault (HTTP 400).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum LocalFirstKeyPublishError {
-    #[error("unsupported local-first key mechanism {0:?}")]
+pub enum DeviceAccountKeyPublishError {
+    #[error("unsupported device-account key mechanism {0:?}")]
     UnsupportedMechanism(String),
     #[error("publish audience is not this app")]
     WrongAudience,
     #[error("publish issuedAt is more than ten minutes from now")]
     Stale,
-    #[error("invalid local-first public key")]
+    #[error("invalid device-account public key")]
     InvalidKey,
-    #[error("invalid local-first key publish signature")]
+    #[error("invalid device-account key publish signature")]
     InvalidSignature,
 }
 
 /// Verify a publish for `app` at `now_seconds`.
-pub fn verify_local_first_key_publish_at(
-    publish: &LocalFirstKeyPublish,
+pub fn verify_device_account_key_publish_at(
+    publish: &DeviceAccountKeyPublish,
     app: Uuid,
     now_seconds: u64,
-) -> Result<VerifiedLocalFirstKeyPublish, LocalFirstKeyPublishError> {
-    if publish.mechanism != LOCAL_FIRST_KEY_MECHANISM || publish.version != LOCAL_FIRST_KEY_VERSION
+) -> Result<VerifiedDeviceAccountKeyPublish, DeviceAccountKeyPublishError> {
+    if publish.mechanism != DEVICE_ACCOUNT_KEY_MECHANISM || publish.version != DEVICE_ACCOUNT_KEY_VERSION
     {
-        return Err(LocalFirstKeyPublishError::UnsupportedMechanism(format!(
+        return Err(DeviceAccountKeyPublishError::UnsupportedMechanism(format!(
             "{}/{}",
             publish.mechanism, publish.version
         )));
     }
     if Uuid::parse_str(&publish.audience).ok() != Some(app) {
-        return Err(LocalFirstKeyPublishError::WrongAudience);
+        return Err(DeviceAccountKeyPublishError::WrongAudience);
     }
-    if publish.issued_at.abs_diff(now_seconds) > LOCAL_FIRST_PUBLISH_WINDOW_SECONDS {
-        return Err(LocalFirstKeyPublishError::Stale);
+    if publish.issued_at.abs_diff(now_seconds) > DEVICE_ACCOUNT_PUBLISH_WINDOW_SECONDS {
+        return Err(DeviceAccountKeyPublishError::Stale);
     }
     let public_key = URL_SAFE_NO_PAD
         .decode(&publish.public_key)
-        .map_err(|_| LocalFirstKeyPublishError::InvalidKey)?;
+        .map_err(|_| DeviceAccountKeyPublishError::InvalidKey)?;
     let subject =
-        composite_key_subject(&public_key).ok_or(LocalFirstKeyPublishError::InvalidKey)?;
+        composite_key_subject(&public_key).ok_or(DeviceAccountKeyPublishError::InvalidKey)?;
     let signature = URL_SAFE_NO_PAD
         .decode(&publish.signature)
-        .map_err(|_| LocalFirstKeyPublishError::InvalidSignature)?;
-    let input = local_first_publish_signing_input(
+        .map_err(|_| DeviceAccountKeyPublishError::InvalidSignature)?;
+    let input = device_account_publish_signing_input(
         &publish.audience,
         publish.issued_at,
         &publish.mechanism,
@@ -1202,13 +1202,13 @@ pub fn verify_local_first_key_publish_at(
     );
     if !verify_composite_signature(
         &public_key,
-        LOCAL_FIRST_PUBLISH_CONTEXT,
+        DEVICE_ACCOUNT_PUBLISH_CONTEXT,
         input.as_bytes(),
         &signature,
     ) {
-        return Err(LocalFirstKeyPublishError::InvalidSignature);
+        return Err(DeviceAccountKeyPublishError::InvalidSignature);
     }
-    Ok(VerifiedLocalFirstKeyPublish {
+    Ok(VerifiedDeviceAccountKeyPublish {
         subject,
         public_key,
     })
