@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# No lattice or SHA-3 code in the native libraries (see
-# dev/gates/check-no-lattice-sha3-symbols.mjs):
+# No post-quantum E2EE code and none of the SLH-DSA SHAKE sets in the native
+# libraries (see dev/gates/check-shipped-crypto-symbols.mjs):
 # - libjazz_ffi.so, the library jazz-kotlin (JVM) and the Swift package load;
 # - the React Native relay (jazz-native-relay's staticlib), linked the way an
 #   app links it: into an executable with --gc-sections, since a staticlib
@@ -23,6 +23,6 @@ cc \
   -Wl,--gc-sections -ldl -lm -lpthread \
   -o "$output_dir/jazz-native-relay"
 
-node "$root/dev/gates/check-no-lattice-sha3-symbols.mjs" \
+node "$root/dev/gates/check-shipped-crypto-symbols.mjs" \
   "$root/target/debug/libjazz_ffi.so" \
   "$output_dir/jazz-native-relay"
