@@ -1,5 +1,5 @@
 import { appendsEnumVariants } from "../encryption/sealed-enum.js";
-import { hasSystemTables } from "../encryption/table-names.js";
+import { hasSystemTables, SYSTEM_PREFIX } from "../encryption/table-names.js";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { structuralBigInt } from "../runtime/structural-values.js";
@@ -291,10 +291,22 @@ async function migrationDiff(fromSchema: WasmSchema, toSchema: WasmSchema): Prom
   const napi = await jazzNapi();
   return JSON.parse(
     napi.migrationDiff(
-      JSON.stringify({ tables: fromSchema }),
-      JSON.stringify({ tables: toSchema }),
+      JSON.stringify({ tables: authoredTables(fromSchema) }),
+      JSON.stringify({ tables: authoredTables(toSchema) }),
     ),
   ) as MigrationDiff;
+}
+
+/**
+ * `schema` without Jazz's system tables, as the Rust writer's
+ * `migrations create` leaves them out: the loader adds them with the
+ * encryption declarations (`__e2ee_merge_resolutions` with the first
+ * encrypted text column, say), and a migration may not change them.
+ */
+function authoredTables(schema: WasmSchema): WasmSchema {
+  return Object.fromEntries(
+    Object.entries(schema).filter(([table]) => !table.startsWith(SYSTEM_PREFIX)),
+  );
 }
 
 /** A table's steps as stub lines: `// TODO:` where only the author can decide. */

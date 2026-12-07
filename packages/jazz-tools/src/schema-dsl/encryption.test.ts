@@ -314,6 +314,46 @@ describe("later versions of an encrypted app", () => {
     ).toEqual([TEXT_ENTRY]);
   });
 
+  // The migration's witnesses spell an encrypted text column as it is
+  // stored, `s.bytes().merge("markdown")`: loading them must not refuse it.
+  it("generates a second version that adds a table with an encrypted text column", async () => {
+    if (!(await textMergeGate())) return;
+    const root = await firstVersion();
+    const files = await secondVersion(
+      root,
+      chat()
+        .replace(
+          "});\n\nconst { definePermissions",
+          `  pages: s.table(
+    { roomId: s.uuid(), body: s.string().merge("markdown").encrypted() },
+    { room: s.rel("rooms", "roomId") },
+    { space: "room" },
+  ),
+});
+
+const { definePermissions`,
+        )
+        .replace(
+          '  messages: { read: (message) => isMember("rooms", message.roomId) },',
+          `  messages: { read: (message) => isMember("rooms", message.roomId) },
+  pages: { read: (page) => isMember("rooms", page.roomId) },`,
+        ),
+    );
+    const [stub] = (await readdir(join(root, "migrations"))).filter((file) => file.endsWith(".ts"));
+    expect(await readFile(join(root, "migrations", stub!), "utf8")).toContain(
+      '"body": s.bytes().merge("markdown"),',
+    );
+    const app = JSON.parse(files.app) as {
+      tables: Record<string, { columns: Record<string, unknown>; encryption?: unknown }>;
+    };
+    expect(app.tables.pages!.columns.body).toEqual({ type: "bytes", merge: "markdown" });
+    expect(app.tables.pages!.encryption).toEqual({
+      space: "roomId",
+      scope: "rooms",
+      columns: { body: "string" },
+    });
+  });
+
   it("fills a new encrypted column with a declared default without asking", async () => {
     const root = await firstVersion();
     const files = await secondVersion(
@@ -670,11 +710,18 @@ messages: s.table(
         );
         continue;
       }
+      // A space table's read rule must come from its members table.
       const root = await project(`
 import { schema as s } from "jazz-tools";
 
 export const schema = s.defineSchema({
 ${tables}
+});
+
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  rooms: { read: (room) => isMember("rooms", room.id) },
+  messages: { read: (message) => isMember("rooms", message.roomId) },
 });
 `);
       const app = JSON.parse((await generated(root)).app) as {
