@@ -8491,5 +8491,240 @@ mod resumed_replay_tests {
         assert_eq!(one[0], two[0], "the same first edit");
         assert_eq!(two[0], other[0]);
         assert_ne!(two[1], other[1], "different second edits");
+
+        // Every field of an edit is in the digest: altering any one of them
+        // (lengths kept consistent or not) changes it.
+        let alter: [fn(&mut ReplaceEdit); 7] = [
+            |edit| edit.offset += 1,
+            |edit| edit.delete_length += 1,
+            |edit| edit.insert_bytes.push(b'q'),
+            |edit| edit.utf16_offset += 1,
+            |edit| edit.delete_utf16_length += 1,
+            |edit| edit.insert_utf16_length += 1,
+            |edit| edit.insert_bytes[0] = b'w',
+        ];
+        let genuine = edit(&tree.0.value_ref, 10, "x");
+        let at_one = |value: &LargeValueRef| edit_tail_digests(value, |_, _| true).unwrap().1[0].1;
+        for (index, alter) in alter.iter().enumerate() {
+            let mut altered = genuine.clone();
+            alter(&mut altered.edit_tail[0]);
+            // Keep the tail base where it was, as a cancelling lie would.
+            let (base, base_utf16) = tail_base_lengths(&genuine).unwrap();
+            let (moved, moved_utf16) = tail_base_lengths(&altered).unwrap();
+            altered.byte_length = altered.byte_length + base - moved;
+            altered.utf16_length = altered
+                .utf16_length
+                .zip(base_utf16.zip(moved_utf16))
+                .map(|(units, (base, moved))| units + base - moved);
+            assert_eq!(
+                edit_tail_digests(&altered, |_, _| false).unwrap().0,
+                edit_tail_digests(&genuine, |_, _| false).unwrap().0,
+                "field {index}: the base is kept"
+            );
+            assert_ne!(at_one(&altered), at_one(&genuine), "field {index}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_tail_resume_equivalence {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    fn run<T>(
+        prepared: &PreparedLargeValue,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        let mut inputs = ChunkInputs::default();
+        for c in &prepared.staged_chunks {
+            inputs.install_chunk(
+                ChunkRequest {
+                    object_hash: c.node_ref.object_hash.0,
+                },
+                c.encoded.clone().into(),
+            );
+        }
+        loop {
+            match attempt(&mut inputs) {
+                Ok(value) => return Ok(value),
+                Err(AttemptError::Blocked) => {
+                    let missing = inputs.take_missing_chunks();
+                    if missing.is_empty() {
+                        panic!("blocked with nothing missing");
+                    }
+                    for request in missing {
+                        let chunk = prepared
+                            .staged_chunks
+                            .iter()
+                            .find(|c| c.node_ref.object_hash.0 == request.object_hash)
+                            .expect("node");
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Emulates `Chunks::{note_validated_tail, validated_prefix}`.
+    #[derive(Default)]
+    struct Noted(HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>);
+    impl Noted {
+        fn note(&mut self, value: &LargeValueRef) {
+            let n = value.edit_tail.len();
+            if n == 0 {
+                return;
+            }
+            let (base, p) = edit_tail_digests(value, |_, at| at == n).unwrap();
+            self.0
+                .entry(base)
+                .or_default()
+                .entry(n)
+                .or_default()
+                .insert(p.last().unwrap().1);
+        }
+        fn prefix(&self, value: &LargeValueRef) -> usize {
+            let Ok((base, p)) = edit_tail_digests(value, |_, _| true) else {
+                return 0;
+            };
+            let Some(lengths) = self.0.get(&base) else {
+                return 0;
+            };
+            p.iter()
+                .rev()
+                .find(|(k, d)| lengths.get(k).is_some_and(|s| s.contains(d)))
+                .map_or(0, |(k, _)| *k)
+        }
+    }
+
+    fn boundaries(s: &str) -> Vec<u64> {
+        let mut b: Vec<u64> = s.char_indices().map(|(i, _)| i as u64).collect();
+        b.push(s.len() as u64);
+        b
+    }
+
+    #[test]
+    fn resumed_validation_matches_full_validation() {
+        let alphabet = ["a", "b", "é", "😀", "z", "\n"];
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut checked = 0usize;
+        let mut resumed = 0usize;
+        let mut refused = 0usize;
+        for round in 0..12 {
+            let mut text = String::new();
+            for _ in 0..(LEAF_MAX_BYTES * 3 + round * 101) / 2 {
+                text.push_str(alphabet[rng.below(alphabet.len() as u64) as usize]);
+            }
+            let prepared = prepare(LargeValueKind::String, text.as_bytes()).unwrap();
+            let mut noted = Noted::default();
+            let mut value = prepared.value_ref.clone();
+            let mut chain = vec![value.clone()];
+            for _ in 0..30 {
+                let b = boundaries(&text);
+                let at = b[rng.below(b.len() as u64) as usize];
+                let ends: Vec<u64> = b
+                    .iter()
+                    .copied()
+                    .filter(|e| *e >= at && *e <= at + 12)
+                    .collect();
+                let end = ends[rng.below(ends.len() as u64) as usize];
+                let ins: String = (0..rng.below(4))
+                    .map(|_| alphabet[rng.below(6) as usize])
+                    .collect();
+                let TailEditOutcome::Updated(next) = run(&prepared, |i| {
+                    replace_tail_attempt(&value, at, end - at, ins.as_bytes().to_vec(), i)
+                })
+                .unwrap() else {
+                    break;
+                };
+                text.replace_range(at as usize..end as usize, &ins);
+                value = next;
+                // Note some (not all) chain values, as admits/derivations would.
+                if rng.below(3) != 0 {
+                    noted.note(&value);
+                }
+                chain.push(value.clone());
+            }
+            for target in &chain {
+                for variant in 0..14 {
+                    let mut w = target.clone();
+                    let n = w.edit_tail.len();
+                    if n > 0 && variant > 0 {
+                        let j = rng.below(n as u64) as usize;
+                        let cancel = variant % 2 == 0;
+                        let e = &mut w.edit_tail[j];
+                        let (db, du): (i64, i64) = match variant / 2 {
+                            0 => {
+                                e.offset = e.offset.wrapping_add(1);
+                                (0, 0)
+                            }
+                            1 => {
+                                e.utf16_offset = e.utf16_offset.wrapping_add(1);
+                                (0, 0)
+                            }
+                            2 => {
+                                e.delete_utf16_length = e.delete_utf16_length.wrapping_add(1);
+                                (0, -1)
+                            }
+                            3 => {
+                                e.insert_utf16_length = e.insert_utf16_length.wrapping_add(1);
+                                (0, 1)
+                            }
+                            4 => {
+                                e.insert_bytes.push(b'q');
+                                e.insert_utf16_length += 1;
+                                (1, 1)
+                            }
+                            5 => {
+                                e.delete_length = e.delete_length.wrapping_add(1);
+                                (-1, 0)
+                            }
+                            _ => {
+                                e.offset = e.offset.saturating_sub(1);
+                                (0, 0)
+                            }
+                        };
+                        if !cancel {
+                            // leave final lengths alone: base shifts
+                        } else {
+                            w.byte_length = (w.byte_length as i64 + db) as u64;
+                            if let Some(u) = &mut w.utf16_length {
+                                *u = (*u as i64 + du) as u64;
+                            }
+                        }
+                    }
+                    let full = run(&prepared, |i| validate_edit_tail_attempt(&w, i));
+                    let from = noted.prefix(&w);
+                    let part = run(&prepared, |i| validate_edit_tail_from_attempt(&w, from, i));
+                    assert_eq!(
+                        full.is_ok(),
+                        part.is_ok(),
+                        "round {round} variant {variant} from {from}: {full:?} vs {part:?}"
+                    );
+                    checked += 1;
+                    if from > 0 {
+                        resumed += 1;
+                    }
+                    if full.is_err() {
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("checked {checked}, resumed {resumed}, refused {refused}");
+        assert!(resumed > 100 && refused > 100);
     }
 }

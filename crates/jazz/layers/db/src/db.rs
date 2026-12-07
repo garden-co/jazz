@@ -9032,9 +9032,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else if self.client().is_some() {
             // A replica's tree may be only partly fetched: the authority
             // checks the value when it admits the write. Only replicas skip
-            // `admit` here: the authority's cache of checked tails
-            // (`Chunks::validated_prefix`) relies on every other stored
-            // large cell having been checked, so it vouches for no other.
+            // `admit` here. Should another path ever skip it, the
+            // authority's cache of checked tails still notes no extension of
+            // such a cell (`Chunks::note_derived_tail`).
             complete = false;
         } else {
             // An authority admits a descriptor only over a complete, honest

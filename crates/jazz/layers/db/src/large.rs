@@ -26,7 +26,7 @@
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::storage::Cell as ValueRef;
@@ -695,7 +695,7 @@ struct State {
     /// base and tail ([`lv::edit_tail_digests`]). A later descriptor that
     /// extends one replays only its own further edits
     /// ([`Chunks::validated_prefix`]).
-    validated_tails: HashMap<[u8; 32], HashMap<usize, Vec<[u8; 32]>>>,
+    validated_tails: HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>,
     /// How many digests `validated_tails` holds.
     validated_count: usize,
     /// Counts fetches answered (installed or failed) and failures
@@ -781,33 +781,36 @@ impl Chunks {
     /// How many leading edits of `value`'s tail need no replay: the longest
     /// prefix that, with `value`'s tail base, was the whole tail of a
     /// descriptor noted valid here ([`Self::note_validated_tail`]). 0 when
-    /// there is none.
+    /// there is none. Digests are computed outside the cache's lock.
     pub(crate) fn validated_prefix(&self, value: &LargeValueRef) -> usize {
-        let state = self.state.lock().expect("chunk cache");
-        if state.validated_tails.is_empty() {
-            return 0;
-        }
-        let mut known = None;
-        let Ok((_, prefixes)) = lv::edit_tail_digests(value, |base, length| {
-            known
-                .get_or_insert_with(|| state.validated_tails.get(base))
-                .is_some_and(|lengths| lengths.contains_key(&length))
-        }) else {
+        let Ok((base, _)) = lv::edit_tail_digests(value, |_, _| false) else {
             return 0;
         };
-        let Some(Some(lengths)) = known else {
+        let lengths: BTreeSet<usize> = {
+            let state = self.state.lock().expect("chunk cache");
+            match state.validated_tails.get(&base) {
+                Some(lengths) => lengths.keys().copied().collect(),
+                None => return 0,
+            }
+        };
+        let Ok((_, prefixes)) = lv::edit_tail_digests(value, |_, length| lengths.contains(&length))
+        else {
+            return 0;
+        };
+        let state = self.state.lock().expect("chunk cache");
+        let Some(known) = state.validated_tails.get(&base) else {
             return 0;
         };
         prefixes
             .iter()
             .rev()
-            .find(|(length, digest)| lengths[length].contains(digest))
+            .find(|(length, digest)| known.get(length).is_some_and(|set| set.contains(digest)))
             .map_or(0, |(length, _)| *length)
     }
 
     /// Note that `value` is valid: its tail replayed here over its
-    /// authenticated tree, or it is an admitted value with one more edit
-    /// replayed. Only the authority asks [`Self::validated_prefix`].
+    /// authenticated tree. Only the authority asks
+    /// [`Self::validated_prefix`].
     pub(crate) fn note_validated_tail(&self, value: &LargeValueRef) {
         let length = value.edit_tail.len();
         if length == 0 {
@@ -824,15 +827,25 @@ impl Chunks {
             state.validated_tails.clear();
             state.validated_count = 0;
         }
-        let known = state
+        let new = state
             .validated_tails
             .entry(base)
             .or_default()
             .entry(length)
-            .or_default();
-        if !known.contains(&digest) {
-            known.push(digest);
+            .or_default()
+            .insert(digest);
+        if new {
             state.validated_count += 1;
+        }
+    }
+
+    /// Note `next`, made by replaying one edit over `held`, as valid only
+    /// when `held` itself was proven here: its tail is empty (its tree is
+    /// checked wherever it is stored) or was replayed here. A cell stored
+    /// without a replay so never vouches for an extension of it.
+    pub(crate) fn note_derived_tail(&self, held: &LargeValueRef, next: &LargeValueRef) {
+        if self.validated_prefix(held) == held.edit_tail.len() {
+            self.note_validated_tail(next);
         }
     }
 
@@ -2832,6 +2845,55 @@ mod tests {
         let chunks = Chunks::new(None, None, false);
         crate::options::block_on(conn.execute_batch(DDL)).unwrap();
         (conn, chunks)
+    }
+
+    /// Unit test, not black box: on an authority every stored large cell
+    /// passes `admit` or is derived from one, so no public path stores a
+    /// tail that was never replayed. The guard that keeps such a cell from
+    /// vouching for its extension is checked here directly.
+    ///
+    /// ```text
+    /// held (tail never replayed) ── one edit ──► next: not noted
+    /// held (tail replayed)       ── one edit ──► next: noted, extensions resume after it
+    /// ```
+    #[test]
+    fn a_derived_tail_is_noted_only_over_a_proven_one() {
+        let (_conn, cache) = chunks();
+        let text = text(7, 4096);
+        let prepared = lv::prepare(LargeValueKind::String, &text).unwrap();
+        let edit = |value: &LargeValueRef, at: u64| {
+            let mut inputs = ChunkInputs::default();
+            for chunk in &prepared.staged_chunks {
+                inputs.install_chunk(
+                    ChunkRequest {
+                        object_hash: chunk.node_ref.object_hash.0,
+                    },
+                    chunk.encoded.clone().into(),
+                );
+            }
+            match lv::replace_tail_attempt(value, at, 0, b"x".to_vec(), &mut inputs).unwrap() {
+                lv::TailOutcome::Updated(next) => next,
+                lv::TailOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+            }
+        };
+        let held = edit(&prepared.value_ref, 10);
+        let next = edit(&held, 20);
+        let extended = edit(&next, 30);
+
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 0, "held was never proven");
+        assert_eq!(cache.validated_prefix(&extended), 0);
+
+        cache.note_validated_tail(&held);
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 2);
+        assert_eq!(cache.validated_prefix(&extended), 2, "resumes after next");
+
+        // An empty tail is a checked tree.
+        let (_conn, fresh) = chunks();
+        let first = edit(&prepared.value_ref, 10);
+        fresh.note_derived_tail(&prepared.value_ref, &first);
+        assert_eq!(fresh.validated_prefix(&first), 1);
     }
 
     /// A reopened store learns its large-capable columns from the

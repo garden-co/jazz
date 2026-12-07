@@ -883,10 +883,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 // the held value's own tail was proven here (replayed, or
                 // empty): a cell stored without a replay never vouches for
                 // an extension of it.
-                if self.client().is_none()
-                    && self.chunks.validated_prefix(&value) == value.edit_tail.len()
-                {
-                    self.chunks.note_validated_tail(&next);
+                if self.client().is_none() {
+                    self.chunks.note_derived_tail(&value, &next);
                 }
                 next
             }

@@ -1346,7 +1346,7 @@ fn write_body(db: &Db, n: u8, value: &jazz::large_values::LargeValueRef) -> Resu
 /// alice ──write(body + e1)──► db ✓ (checked: base, e1)
 /// mallory ──write(body + e1 + e2')──► db ✗ (e2' lies about its UTF-16 offset)
 /// mallory ──write(body + e1' + e2)──► db ✗ (e1' lies; e2 genuine after it)
-/// mallory ──write(body + e1 + e2'')──► db ✗ (e2'' and the value's length
+/// mallory ──write(body + e1'' + e2)──► db ✗ (e1'' and the value's length
 ///                                          lie so the base still matches)
 /// alice ──write(body + e1 + e2)──► db ✓
 /// ```
@@ -1382,12 +1382,13 @@ fn a_tail_extending_a_checked_one_is_still_checked_past_it() {
     );
     assert_eq!(body(&db, 1), expected, "unchanged");
 
-    // Lies that cancel out: the second edit claims to delete one more
-    // UTF-16 unit than it does and the value one fewer, so undoing the
-    // tail by the claimed numbers gives the checked base all the same. The
-    // replay of that edit computes what it really deletes.
+    // Lies that cancel out, in the edit a checked prefix would cover: the
+    // first edit claims to delete one more UTF-16 unit than it does and the
+    // value one fewer, so undoing the tail by the claimed numbers gives the
+    // checked base all the same. Only a digest that covers every field of
+    // the edit keeps it from matching the checked first edit.
     let mut cancelling = e2.clone();
-    cancelling.edit_tail[1].delete_utf16_length += 1;
+    cancelling.edit_tail[0].delete_utf16_length += 1;
     cancelling.utf16_length = cancelling.utf16_length.map(|units| units - 1);
     assert!(
         write_body(&db, 1, &cancelling).is_err(),
