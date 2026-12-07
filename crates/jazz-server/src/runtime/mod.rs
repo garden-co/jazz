@@ -1427,7 +1427,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         if app.is_some() {
             block_on(
                 db.host_write("jazz_device_account_settings_decide", async |conn| {
-                    crate::portable::device_account_keys::decide(conn).await
+                    crate::portable::device_account_keys::decide(conn, None).await
                 }),
             )?;
         }

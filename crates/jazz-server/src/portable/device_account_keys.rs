@@ -199,14 +199,16 @@ async fn stored_classical_keys(
 }
 
 /// Inside the caller's transaction, when an app's core opens: with no stage
-/// stored, decide one and store it as a backend's setting is stored, so it
-/// never changes unless a backend sets another. A registry that holds no
-/// device-account identity yet is a new app, which starts at
+/// stored, store `configured` (the stage the app's backend opened its
+/// in-process core with), or else decide one, as a backend's setting is
+/// stored, so it never changes unless a backend sets another. A registry
+/// that holds no device-account identity yet is a new app, which starts at
 /// [`ClassicalKeys::Refuse`]; one that holds any is an existing app, which
 /// keeps [`ClassicalKeys::Accept`] and so refuses no one it admitted
-/// before. The stage decided now, or `None` when one was stored already.
+/// before. The stage stored now, or `None` when one was stored already.
 pub(crate) async fn decide(
     storage: &Storage<impl SqlConnection + Send>,
+    configured: Option<ClassicalKeys>,
 ) -> Result<Option<ClassicalKeys>, jazz::db::Error> {
     storage.execute_batch(CREATE).await.map_err(storage_error)?;
     if stored_classical_keys(storage)
@@ -215,6 +217,10 @@ pub(crate) async fn decide(
         .is_some()
     {
         return Ok(None);
+    }
+    if let Some(stage) = configured {
+        store_classical_keys(storage, stage, false).await?;
+        return Ok(Some(stage));
     }
     let holds_device_accounts = async {
         // A store whose registry was never opened holds no one.
@@ -499,6 +505,34 @@ mod tests {
 
     fn publish_body(seed: &[u8; 32]) -> DeviceAccountKeyPublish {
         sign_device_account_key_publish(seed, &app().to_string(), NOW).unwrap()
+    }
+
+    /// A configured stage is stored only while none is: a stored stage,
+    /// set or decided, stays.
+    #[test]
+    fn a_configured_stage_never_replaces_a_stored_one() {
+        fn check(name: &str, storage: &Storage<impl SqlConnection + Send>) {
+            let decide = |configured| {
+                jazz::db::block_on(
+                    storage.scope("test_decide", async |conn| decide(conn, configured).await),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                decide(Some(ClassicalKeys::UnpublishedOnly)),
+                Some(ClassicalKeys::UnpublishedOnly),
+                "{name}"
+            );
+            assert_eq!(decide(Some(ClassicalKeys::Accept)), None, "{name}");
+            assert_eq!(decide(None), None, "{name}");
+            assert_eq!(
+                jazz::db::block_on(classical_keys(storage)).unwrap(),
+                ClassicalKeys::UnpublishedOnly,
+                "{name}"
+            );
+        }
+        check("native", &native());
+        check("durable object emulation", &emulated());
     }
 
     fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
