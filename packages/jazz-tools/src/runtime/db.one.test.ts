@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { testApp } from "../testing/test-app.js";
-import { Db, getDbSubscriptionSource, type DbConfig } from "./db.js";
+import { Db, getDbSubscriptionSource, limitQueryToOne, type DbConfig } from "./db.js";
 import { isInspectorLocalQueryOptions } from "../internal/inspector-query.js";
 import type { JazzClient, Row } from "./client.js";
 import { RuntimeSource, type RuntimeClientContext } from "./runtime-source.js";
@@ -209,5 +209,28 @@ describe("Db.one", () => {
     connectionHost.clearAuthenticatedInspectorLocalReads();
     await source.all!(app.todos.where({ done: false }));
     expect(query.mock.calls.at(-1)?.[1]).toEqual({});
+  });
+
+  it("limitQueryToOne uses builder.limit(1) without JSON round-trip and falls back for minimal mocks", () => {
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      const limited = limitQueryToOne(app.todos.where({ done: false }));
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(stringifySpy).not.toHaveBeenCalled();
+      parseSpy.mockRestore();
+      stringifySpy.mockRestore();
+      expect(JSON.parse(limited._build()).limit).toBe(1);
+    } finally {
+      parseSpy.mockRestore();
+      stringifySpy.mockRestore();
+    }
+
+    const minimal = limitQueryToOne({
+      _table: "todos",
+      _schema: app.wasmSchema,
+      _build: () => JSON.stringify({ table: "todos", limit: 9 }),
+    } as never);
+    expect(JSON.parse(minimal._build()).limit).toBe(1);
   });
 });

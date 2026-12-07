@@ -815,11 +815,10 @@ function applyRelationWindow(input: RelExpr, relation: BuiltRelation, scope: str
  * - gather => Gather with step Join + Project
  */
 function translateBuilderToRelationIr(
-  builderJson: string,
+  builder: ReturnType<typeof normalizeBuiltQuery>,
+  relations: Map<string, Relation[]>,
   schema: WasmSchema,
 ): { relation: RelExpr; outputTable: string } {
-  const builder = normalizeBuiltQuery(JSON.parse(builderJson));
-  const relations = analyzeRelations(schema);
   const hops = builder.hops;
 
   if (builder.gather && Object.keys(builder.includes).length > 0) {
@@ -939,13 +938,18 @@ export function translateQuery(
   builderJson: string,
   stored: WasmSchema,
   prepared?: ReturnType<typeof normalizeBuiltQuery>,
+  rawBuilder?: ReturnType<typeof normalizeBuiltQuery>,
 ): string {
   // An encrypted column is compared by the plaintext type its code uses.
   const schema = plainSchema(stored);
   const builder = prepared ?? normalizeBuiltQuery(JSON.parse(builderJson));
   const relations = analyzeRelations(schema);
   const translated = usesNativeRelationFeatures(builder)
-    ? translateBuilderToRelationIr(builderJson, schema)
+    ? translateBuilderToRelationIr(
+        rawBuilder ?? (prepared ? normalizeBuiltQuery(JSON.parse(builderJson)) : builder),
+        relations,
+        schema,
+      )
     : undefined;
   const outputTable = translated?.outputTable ?? builder.table;
   const selectColumns =
