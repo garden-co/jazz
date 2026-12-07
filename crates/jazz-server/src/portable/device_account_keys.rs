@@ -271,7 +271,7 @@ pub async fn counts(
     })
 }
 
-/// Store a verified publish in its own scope (see [`apply_publish`]).
+/// Store a verified publish in its own scope (see `apply_publish`).
 pub async fn publish(
     storage: &Storage<impl SqlConnection + Send>,
     verified: &VerifiedDeviceAccountKeyPublish,
