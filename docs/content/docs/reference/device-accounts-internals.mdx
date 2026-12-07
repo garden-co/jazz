@@ -47,8 +47,9 @@ a mark, per server registry URL, audience and subject, and signs in with the com
 restore (`restoreDeviceAccount`) publishes before its founding lookup, so the lookup's proof is
 composite. A composite sign-in or lookup the server refuses as invalid drops the subject's marks and
 publishes again (the server may have lost the key). An Ed25519 sign-in refused with
-`post_quantum_required` (its publish failed or timed out) publishes once more and retries; a second
-such refusal is final.
+`post_quantum_required` (its publish failed or timed out) publishes again and retries, after each
+such refusal, with the auth renewal backoff (1 second doubling, at most 5 minutes); writes waiting
+for the server stay pending meanwhile.
 
 A composite sign-in token is a JWT with header `alg: "ML-DSA-65-Ed25519"`, `jazz_mech` and
 `jazz_mech_v`, the usual claims and no embedded key (context `jazz-local-first-token-v1`). Verifiers
@@ -63,6 +64,12 @@ The core stores the setting as `device-account-settings` sends it. Without `allo
 raises the stored value (`accept` < `unpublished-only` < `refuse`, a value it doesn't know counting as
 strictest) in one conditional write, and answers the value in force; `createJazz` sends the option
 that way at start, and `jazz.deviceAccounts.setClassicalKeys()` sends `allowLowering`.
+
+With no value stored, an app's core decides once, when it opens, in the same transaction that reads
+its registry: `refuse` if the registry holds no device-account identity, `accept` if it holds one.
+It stores that like any other value, so later starts keep it. An in-process core (`sqlite()`,
+`memory()`) opened with the option stores that instead of deciding. A store with no value yet reads
+as `accept`.
 
 A published key can't be changed or removed. So whoever holds an account's Ed25519 key can publish
 their own post-quantum key for it while the account has none, and can found an identity Jazz has
