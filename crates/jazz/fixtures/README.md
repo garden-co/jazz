@@ -13,6 +13,19 @@ code that defines its format.
   a rule table: the thin client cannot call Rust, so it is held to this.
 - `native_query_codec.json`, `native_row_codec.json`: the TypeScript native
   query and row codecs.
+- `cursor_query_v1.json` pins the shared `jazz.query.v1` encoding for bindings,
+  thin clients, and replica sync. Its prefix is `02 ff 51 01`: a Postcard
+  byte string containing `ff 51`, followed by version 1. The v0 fields follow,
+  including the ordinary optional limit, then a length-prefixed extension block.
+  Each extension is a Postcard unsigned 32-bit tag and a length-prefixed byte
+  string, in strictly increasing positive tag order. Readers reject unknown tags.
+  Tag 1 carries the cursor position as a Postcard map of column names to typed
+  values, including the ID and any branch columns. It may appear once.
+  The position is part of the query shape identity, like the offset.
+  Ordinary queries still use the v0 bytes. New readers accept both layouts,
+  including inside other messages. Old readers reject the v1 marker as an
+  invalid UTF-8 table name. Upgrade serving replicas before using cursors.
+  Query shape identity is independent of this framing.
 - `relation_query_postcard.json`: relation IR postcard bytes
   (`jazz-model` `relation_codec.rs`, `ir.test.ts`).
 - `relation_shape_id_preimage.json`: canonical shape-identity preimages

@@ -55,6 +55,7 @@ export interface NormalizedIncludeSpec {
 }
 
 export interface NormalizedBuiltQuery {
+  after?: Record<string, unknown>;
   table: string;
   conditions: BuiltCondition[];
   includes: NormalizedIncludeSpec;
@@ -250,6 +251,8 @@ function normalizeIncludeEntry(raw: unknown): NormalizedIncludeEntry | null {
 
   if (isBuiltQueryShape(raw)) {
     const normalized = normalizeBuiltQuery(raw);
+    if (normalized.after)
+      throw new TypeError("Reading after a cursor inside an include is not supported yet.");
     return {
       table: normalized.table || undefined,
       conditions: normalized.conditions,
@@ -315,8 +318,11 @@ export function normalizeBuiltQuery(raw: unknown): NormalizedBuiltQuery {
   }
 
   const partialSelect = normalizePartialSelect(value.partialSelect ?? value.select);
+  const after = value.after;
+  if (after !== undefined && !isRecord(after)) throw new Error("Invalid after(row) boundary.");
   return {
     table: value.table,
+    ...(after && { after }),
     conditions: normalizeConditions(value.conditions),
     includes: normalizeIncludeEntries(value.includes),
     requireIncludes: value[INTERNAL_REQUIRE_INCLUDES_KEY] === true,
