@@ -86,7 +86,13 @@ post-quantum keys, and new space keys reach the account through it. Under `"acce
 the next time the account removes a device or retires a recovery key. Under the stricter settings
 it happens once every active device has published (`"refuse"`: at once).
 
-Your backend decides how long classical-only keys stay allowed:
+New apps are post-quantum from the start. The first time an app's core runs with its encrypted
+tables and finds no encrypted data in them, it settles on `"refuse"` and keeps it. An app that
+already holds encrypted data when its core updates settles on `"accept"`, so it upgrades silently:
+its users see no change, and you can tighten it later. The core decides once, and only when no
+setting was sent.
+
+Your backend can set how long classical-only keys stay allowed, overriding the core's choice:
 
 ```ts
 export const jazz = createJazz({
@@ -95,14 +101,14 @@ export const jazz = createJazz({
 });
 ```
 
-- `"accept"`, the default: keys go to every device, and devices keep signing with Ed25519, so
-  clients on older releases keep working. The account's key stays as strong as X25519 until its
+- `"accept"`, where an existing app starts: keys go to every device, and devices keep signing with
+  Ed25519, so clients on older releases keep working. The account's key stays as strong as X25519 until its
   next device removal.
 - `"unpublished-only"`: a device that published receives post-quantum deliveries only and must
   sign with its post-quantum key. A device that hasn't published is still served classically.
   Clients on releases older than post-quantum support are refused and asked to update.
-- `"refuse"`: post-quantum only, from the moment the core takes the setting, and older clients are
-  refused as under `"unpublished-only"`. Signatures made
+- `"refuse"`, where a new app starts: post-quantum only, from the moment the core takes the setting,
+  and older clients are refused as under `"unpublished-only"`. Signatures made
   before then stay valid. A device that never published gets no new keys, and its new
   Ed25519-only signatures are refused, so it can't approve devices or write to spaces. A recovery
   key that never published can't approve a device either.

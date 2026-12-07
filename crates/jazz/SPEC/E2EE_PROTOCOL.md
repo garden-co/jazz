@@ -2052,6 +2052,17 @@ a stage it cannot read is `refuse` with cuts at infinity (nothing new is
 classical, no verdict on a record changes). Records accepted at or before a
 cut keep the rules they were written under.
 
+- **Default stage.** A core with no stored stage decides one once, when
+  it opens with a version that has the system tables or first admits one,
+  and stores it as if the backend had set it: `refuse`, with both cuts at
+  its accepted position, while the system tables hold no rows, so a new
+  app is post-quantum from its first record; `accept` once any holds one
+  (or one an admitted version has cannot be read), so an existing app
+  upgrades without refusing anyone. Tables a running core has just
+  admitted for the first time hold no rows and are not read. A stored
+  stage is never decided again, and a stage the backend sets moves it
+  under the rules above. An app without the system tables gets no stage
+  stored, and serves as `accept`.
 - **Older clients.** Under `unpublished-only` and `refuse`, the core
   refuses sync from a client whose link did not negotiate the stage
   (`FEATURE_ENCRYPTION_STAGE`, `8_sync_protocol.md`), with the update
@@ -2134,7 +2145,11 @@ publishes an X-Wing and a classical sealing key record, and a reader
 allowing only classical mechanisms follows it and selects the classical
 one; the core refuses a link without the stage under `unpublished-only`
 and `refuse`, serves it under `accept`, and ends one already open when the
-stage tightens; under `refuse` nothing is sealed
+stage tightens; with no stage stored, the core decides `refuse` for an app
+whose system tables hold no rows (at open, and when a running core first
+admits them) and `accept` for one whose tables hold rows, keeps the
+decision across a restart, decides nothing for an app without the
+tables, and a stage the backend set first wins; under `refuse` nothing is sealed
 to a classical key; an Ed25519 approval by a published signer is refused
 from the `unpublished-only` cut and counts before it, and every Ed25519
 approval from the `refuse` cut; a composite signature with either half
