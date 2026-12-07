@@ -10,9 +10,8 @@ profiling = ["dep:pprof"]
 # Attribute a cold settle's wall time to each node's ticks and to the
 # transport codec (src/phase_attribution.rs). Off in every ordinary build.
 cold-settle-attribution = []
-# The encrypted text merge equivalence fuzz (tests/e2ee_text_merge_equivalence.rs),
-# until the gate goes: off in the workspace build, so gate-off tests keep running.
-e2ee-text-merge = ["jazz/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [dependencies]
 hdrhistogram = "7.5.4"

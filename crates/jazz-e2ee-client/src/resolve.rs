@@ -659,9 +659,6 @@ impl E2eeClient {
     /// handles and at [`Self::next_merge_resolution`]; a test or the
     /// simulator calls it directly. A client that never calls it never
     /// resolves, and its reads still derive every mark.
-    ///
-    /// Without the `e2ee-text-merge` gate there are no marks, and it does
-    /// nothing.
     pub async fn resolve_merges(&self, db: &Db) -> Result<(), ClientError> {
         self.ensure_open()?;
         let mut reread: BTreeSet<(String, RowUuid)> = BTreeSet::new();

@@ -84,7 +84,7 @@ jobs:
         env:
           JAZZ_E2EE_MERGE_FUZZ_SEEDS: "200"
           JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
-        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_equivalence -- --nocapture
+        run: cargo test --release -p jazz-sim --test e2ee_text_merge_equivalence -- --nocapture
 
   browser-soak:
     name: Worker-bridge browser soak

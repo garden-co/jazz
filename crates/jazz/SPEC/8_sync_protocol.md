@@ -255,20 +255,20 @@ sides advertise it, and only a link that negotiated it carries them: rows of
 `__e2ee_merge_resolutions`, `FetchMergeInputs` (tag 22) and `MergeRows`
 (tag 23). Every other message keeps its bytes: `Rows` and `Image` are
 unchanged on every link, the annotations travel in `MergeRows` beside the
-images they describe, and a link without the feature sees no new tag. A
-build without encrypted text merges (the gate off, as every build before
-them) never admits a schema version with an encrypted text column: its
-loaders refuse the app, and a catalogue holding such a version fails to
-decode. So an old client cannot open such an app and never reads those
-columns as sent. Every link kind of a gated build negotiates the feature
-over the network (servers, native transports, the Durable Object host); a
-native relay serves its foregrounds, and a browser worker its tabs, in
-process with this build's own features. The bindings' other host links
-(a tab's link to its worker, a NAPI upstream) carry the feature once the
-bindings build with the gate (plan step 10). A
-client whose app declares an encrypted text column refuses to open on a link
-without it, rather than silently reading or writing that column as
-last-writer-wins. The authority enforces the same from its side: it refuses
+images they describe, and a link without the feature sees no new tag. Every
+build advertises the feature. An older build, without encrypted text merges,
+never admits a schema version with an encrypted text column: its loaders
+refuse the app, and a catalogue holding such a version fails to decode. So
+an old client cannot open such an app and never reads those columns as
+sent. Every link kind negotiates the feature over the network (servers,
+native transports, the Durable Object host); a native relay serves its
+foregrounds, and a browser worker its tabs, in process with this build's own
+features, and the bindings' other host links (a tab's link to its worker, a
+NAPI upstream) carry the features their carrier negotiated. A peer that does
+not advertise the feature (an older build) is refused for an app with an
+encrypted text column: a client whose app declares an encrypted text column
+refuses to open on a link without it, rather than silently reading or
+writing that column as last-writer-wins. The authority enforces the same from its side: it refuses
 a commit that writes an encrypted text column (authors it) from a link that
 did not negotiate the feature, with a typed rejection (`Rejected`, reason
 `encrypted-text-merge-unsupported`), since such a writer would build on

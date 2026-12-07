@@ -90,8 +90,8 @@ export type NativeCoreErrorReason =
   // A strict read of an encrypted text cell whose merge inputs this device
   // does not hold yet (E2EE §4.4, §5.7).
   | "merge-pending"
-  // Encrypted text merges (builds with `e2ee-text-merge`): the authority
-  // refused a resolution row (E2EE protocol R20).
+  // Encrypted text merges: the authority refused a resolution row (E2EE
+  // protocol R20).
   | "no-such-pending"
   | "already-resolved"
   | "stale-inputs"

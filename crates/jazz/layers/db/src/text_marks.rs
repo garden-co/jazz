@@ -157,12 +157,8 @@ pub(crate) type PendingCopy = (String, RowUuid, Vec<u8>, Vec<u8>, u64, Vec<Strin
 
 /// An encrypted text column: its stored `bytes` with a text strategy
 /// (SPEC 4 `INV-HIST-24`). Core never reads its values.
-/// Without the `e2ee-text-merge` gate there is none: such a column then
-/// takes no merge at all, as on `main`.
 pub(crate) fn sealed_text(column: &crate::values::Column) -> bool {
-    cfg!(feature = "e2ee-text-merge")
-        && matches!(column.ty, ValueType::Bytes)
-        && column.merge.text_format().is_some()
+    matches!(column.ty, ValueType::Bytes) && column.merge.text_format().is_some()
 }
 
 /// The prefix of the inputs digest: `JE2M`, version 1.
@@ -243,9 +239,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// link that negotiated `FEATURE_ENCRYPTED_TEXT_MERGE` (SPEC 8 §8.1.1).
     pub(crate) fn authored_sealed_text(&self, ops: &[super::sync::WireOp]) -> Option<String> {
         use super::sync::WireWrite;
-        if !cfg!(feature = "e2ee-text-merge") {
-            return None;
-        }
         let view = self.stored_view();
         ops.iter().find_map(|op| {
             let table = view.table(op.table()).ok()?;

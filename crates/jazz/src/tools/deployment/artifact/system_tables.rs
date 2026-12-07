@@ -496,24 +496,19 @@ pub const MERGE_RESOLUTIONS_KEY: [&str; 6] =
 // fragment's.
 static MERGE_TABLES: LazyLock<Vec<TableSchema>> = LazyLock::new(|| vec![merge_resolutions_table()]);
 
-/// Whether this build knows encrypted text columns and their system table:
-/// the `e2ee-text-merge` gate, until they ship.
-const TEXT_MERGES: bool = super::encryption::TEXT_MERGES_ON_ENCRYPTED_COLUMNS;
-
 /// Whether an app schema declares an encrypted text column: a stored
 /// `bytes` column with a text strategy (the loaders and deploy check that
 /// it is one of an entry's encrypted columns). Such a version carries
 /// `__e2ee_merge_resolutions`, and so does every version after it.
 pub fn declares_text_merges(schema: &Schema) -> bool {
-    TEXT_MERGES
-        && schema.iter().any(|(name, table)| {
-            !is_system_table(name.as_str())
-                && table
-                    .columns
-                    .columns
-                    .iter()
-                    .any(ColumnDescriptor::is_sealed_text)
-        })
+    schema.iter().any(|(name, table)| {
+        !is_system_table(name.as_str())
+            && table
+                .columns
+                .columns
+                .iter()
+                .any(ColumnDescriptor::is_sealed_text)
+    })
 }
 
 /// Whether `schema` holds `__e2ee_merge_resolutions`.
@@ -580,7 +575,7 @@ impl FragmentVersion {
     /// `merges` and the fragment has none yet; a version it has stays.
     pub(super) fn with_merges(self, merges: bool) -> Self {
         Self {
-            merges: match (TEXT_MERGES && merges, self.merges) {
+            merges: match (merges, self.merges) {
                 (false, _) => 0,
                 (true, 0) => 1,
                 (true, version) => version,
@@ -671,11 +666,11 @@ pub(in crate::tools::deployment) fn fragment_version(
             (*name, table)
         })
         .collect();
-    // `__e2ee_merge_resolutions` rides on any fragment, in a build that
-    // knows it; a build without the gate refuses it as an unknown table.
+    // `__e2ee_merge_resolutions` rides on any fragment; an older build
+    // that doesn't know it refuses it as an unknown table.
     let mut system = system;
     let mut merges = 0;
-    if TEXT_MERGES && let Some(table) = system.remove(&TableName::from(MERGE_RESOLUTIONS)) {
+    if let Some(table) = system.remove(&TableName::from(MERGE_RESOLUTIONS)) {
         merges = 1 + MERGE_TABLES
             .iter()
             .position(|known| *known == table)

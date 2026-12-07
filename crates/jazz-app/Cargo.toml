@@ -15,10 +15,8 @@ include = ["src/**", "build.rs", "README.md"]
 # over a private store the app supplies) and keyless backends. Off, an app
 # that declares encryption is refused.
 e2ee-client = ["dep:jazz-e2ee-client", "jazz/e2ee-client"]
-# Encrypted text merges, until they ship (see jazz-core's `e2ee-text-merge`):
-# `Jazz::open` takes an app with a text strategy on an encrypted string
-# column, and its links advertise `FEATURE_ENCRYPTED_TEXT_MERGE`.
-e2ee-text-merge = ["jazz/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 # Unstable, not part of a release yet: the app's Jazz endpoint (`endpoint`),
 # a native main server for an app's users. Run main backends with TS
 # `createJazz`.

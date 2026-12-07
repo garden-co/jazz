@@ -438,7 +438,7 @@ fn a_client_refuses_to_open_an_encrypted_text_app_on_a_link_without_the_feature(
     assert_ne!(
         all & FEATURE_ENCRYPTED_TEXT_MERGE,
         0,
-        "the gate advertises it"
+        "every build advertises it"
     );
     for (sealed, expect_open) in [(true, false), (false, true)] {
         let core = open_core(sealed);

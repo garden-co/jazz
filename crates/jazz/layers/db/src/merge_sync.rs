@@ -216,11 +216,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         true
     }
 
-    /// Whether this build and session `index`'s link take part in
-    /// encrypted text merges.
+    /// Whether session `index`'s link takes part in encrypted text merges.
     pub(crate) fn merges_on_link(&self, features: crate::wire::WireFeatures) -> bool {
-        cfg!(feature = "e2ee-text-merge")
-            && features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0
+        features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE != 0
             && self.owner().tables.contains_key(MERGE_RESOLUTIONS_TABLE)
     }
 
@@ -429,7 +427,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// this store holds an image of: it may not be dropped while the
     /// target stays (`INV-E2EE-MERGE-7`). A resolution row may.
     pub(crate) async fn merge_target_held(&self, table: &str, row: RowUuid) -> Result<bool, Error> {
-        if !cfg!(feature = "e2ee-text-merge") || self.authority.get() {
+        if self.authority.get() {
             return Ok(false);
         }
         let Ok(merges) = self.merge_table() else {
@@ -483,7 +481,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         key: &[u8],
     ) -> Result<Vec<RowUuid>, Error> {
-        if !cfg!(feature = "e2ee-text-merge") || self.sealed_columns(stored).is_empty() {
+        if self.sealed_columns(stored).is_empty() {
             return Ok(Vec::new());
         }
         let merges = self.merge_table()?;
@@ -945,9 +943,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// resumed from `since` (SPEC 8 §8.4, §8.11). Nothing without the
     /// table.
     pub(crate) async fn merged_since(&self, since: u64) -> Result<Vec<(String, RowUuid)>, Error> {
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(Vec::new());
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(Vec::new());
         };
@@ -985,9 +980,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// `__e2ee_merge_resolutions`: the target's id watch, which every read
     /// holding the target row holds (SPEC 8 §8.4).
     pub(crate) async fn merge_row_target(&self, image: &Image) -> Result<Option<u64>, Error> {
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(None);
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(None);
         };
@@ -1030,9 +1022,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         views: &[ViewBase],
         reader: Reader<'_>,
     ) -> Result<bool, Error> {
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(false);
-        }
         let Some(MergeRowOf {
             table,
             column,

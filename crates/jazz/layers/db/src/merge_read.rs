@@ -157,9 +157,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// The effective-value inputs of the encrypted text cells of `rows`,
     /// which `prepared` read, for the hooks that open them (H12); with
-    /// `fetch`, what is missing is asked for upstream. Empty
-    /// without the `e2ee-text-merge` gate, for a table with no encrypted
-    /// text column, and for an aggregate.
+    /// `fetch`, what is missing is asked for upstream. Empty for a table
+    /// with no encrypted text column and for an aggregate.
     pub(crate) async fn merge_cells(
         &self,
         prepared: &PreparedQuery,
@@ -168,11 +167,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         fetch: bool,
     ) -> Result<MergeCells, Error> {
         let mut out = MergeCells::new();
-        if !cfg!(feature = "e2ee-text-merge")
-            || rows.is_empty()
-            || prepared.query.aggregate.is_some()
-            || self.merge_table().is_err()
-        {
+        if rows.is_empty() || prepared.query.aggregate.is_some() || self.merge_table().is_err() {
             return Ok(out);
         }
         let owner = self.owner();

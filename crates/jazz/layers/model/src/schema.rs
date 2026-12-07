@@ -542,8 +542,7 @@ impl RuntimeSchema {
                     MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html => {
                         assert!(
                             is_text_column_type(&column.column_type)
-                                || cfg!(feature = "e2ee-text-merge")
-                                    && matches!(column.column_type, StorageColumnType::Bytes),
+                                || matches!(column.column_type, StorageColumnType::Bytes),
                             "text merge strategies require a string column: {}.{}",
                             table.name,
                             column.name
