@@ -306,7 +306,7 @@ describe("post-quantum sign-in", () => {
     60_000,
   );
 
-  it("sets deviceAccounts.classicalKeys on a remote core, which applies and keeps it", async () => {
+  it("sets deviceAccounts.classicalKeys on a remote core, which applies and keeps it; a backend only raises it unless it lowers it explicitly", async () => {
     const appId = crypto.randomUUID();
     const core = await startLocalJazzServer({ appId, inMemory: true });
     cleanups.push(() => core.stop());
@@ -334,8 +334,9 @@ describe("post-quantum sign-in", () => {
     });
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("classicalKeys"));
 
-    // A third backend sets another value: the first, which set "refuse",
-    // warns when it next reads the core's.
+    // A third backend starts with a less strict value (a stale deploy): the
+    // core keeps "refuse", and the third warns that only an explicit call
+    // lowers it.
     const third = await createJazz({
       app,
       permissions,
@@ -344,11 +345,39 @@ describe("post-quantum sign-in", () => {
       deviceAccounts: { classicalKeys: "unpublished-only" },
     }).ready();
     cleanups.push(() => third.close());
+    await expect(third.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('keeps its stricter deviceAccounts.classicalKeys "refuse"'),
+    );
+    await expect(
+      jazz.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+    ).rejects.toMatchObject({ code: "post_quantum_required" });
+
+    // Lowering it is explicit. The first, which set "refuse", warns when it
+    // next reads the core's.
+    await expect(third.deviceAccounts.setClassicalKeys("unpublished-only")).resolves.toBe(
+      "unpublished-only",
+    );
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       classicalKeys: "unpublished-only",
     });
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining('classicalKeys is "unpublished-only"'),
     );
+
+    // A stricter value from a starting backend still raises it.
+    const fourth = await createJazz({
+      app,
+      permissions,
+      store: store(),
+      authenticate,
+      deviceAccounts: { classicalKeys: "refuse" },
+    }).ready();
+    cleanups.push(() => fourth.close());
+    await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
+      classicalKeys: "refuse",
+    });
   }, 60_000);
 });

@@ -443,6 +443,11 @@ export interface CreateJazzOptions {
      * every store: the core keeps it with its data. Left unset, createJazz
      * sends nothing and the core keeps what it has (`"accept"` on a new one);
      * `jazz.deviceAccounts.keyCounts()` shows it.
+     *
+     * This only ever raises the core's stage (`"accept"` < `"unpublished-only"`
+     * < `"refuse"`): a backend that starts with a less strict value, such as a
+     * stale deploy or a preview, leaves the stricter one in force and warns.
+     * To lower it, call `jazz.deviceAccounts.setClassicalKeys()`.
      */
     classicalKeys?: ClassicalKeys;
   };
@@ -677,6 +682,13 @@ export interface Jazz {
      * core's current `deviceAccounts.classicalKeys`. Counts only: nothing about who.
      */
     keyCounts(): Promise<DeviceAccountKeyCounts>;
+    /**
+     * Set the core's `classicalKeys` to exactly `stage`, lowering it if need
+     * be (the option only ever raises it). Resolves with the stage now in
+     * force. Lowering lets Ed25519-only sign-ins back in, so do it on purpose
+     * (an admin route or a script), not on every start.
+     */
+    setClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys>;
   };
   /**
    * The backend's own database (backend permissions), with every write
@@ -1519,14 +1531,35 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   }
 
   /**
-   * Send `next`'s `deviceAccounts.classicalKeys` to the core, which stores it.
-   * Unset, nothing is sent or read. A core from before the setting can't take
-   * one: setting it there throws.
+   * Send `next`'s `deviceAccounts.classicalKeys` to the core, which stores it
+   * unless its own stage is stricter. Unset, nothing is sent or read. A core
+   * from before the setting can't take one: setting it there throws.
    */
   async function sendDeviceAccountSettings(next: CreateJazzOptions): Promise<void> {
     const classicalKeys = next.deviceAccounts?.classicalKeys;
     if (classicalKeys === undefined) return;
-    const answer = await adminAccountsAnswer("device-account-settings", { classicalKeys });
+    checkClassicalKeys(await storeClassicalKeys(classicalKeys, false), classicalKeys);
+  }
+
+  /** `jazz.deviceAccounts.setClassicalKeys()`: set exactly `stage`, lowering it if need be. */
+  async function setClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys> {
+    if (!CLASSICAL_KEYS_VALUES.includes(stage)) {
+      throw new Error(
+        `jazz.deviceAccounts.setClassicalKeys: expected "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(stage)}`,
+      );
+    }
+    return storeClassicalKeys(stage, true);
+  }
+
+  /** Send a stage to the core; answers the one in force after it. */
+  async function storeClassicalKeys(
+    classicalKeys: ClassicalKeys,
+    allowLowering: boolean,
+  ): Promise<ClassicalKeys> {
+    const answer = await adminAccountsAnswer("device-account-settings", {
+      classicalKeys,
+      ...(allowLowering ? { allowLowering } : {}),
+    });
     const text = new TextDecoder().decode(answer.body);
     if (answer.status === 404) {
       throw new Error(
@@ -1538,13 +1571,13 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         `createJazz: sending deviceAccounts.classicalKeys to the core failed (${answer.status}): ${text}`,
       );
     }
-    checkClassicalKeys(
-      (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys,
-      classicalKeys,
-    );
+    return (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys;
   }
 
-  /** Warn when the core's stage isn't the one this backend set (another backend of the core set it since). */
+  /**
+   * Warn when the core's stage isn't the one this backend set: the core kept
+   * a stricter one, or another backend of the core lowered it since.
+   */
   function checkClassicalKeys(
     core: ClassicalKeys,
     set = options.deviceAccounts?.classicalKeys,
@@ -1552,7 +1585,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     if (set === undefined || core === set || warnedClassicalKeys.has(core)) return;
     warnedClassicalKeys.add(core);
     console.warn(
-      `createJazz: the core's deviceAccounts.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core set it since.`,
+      CLASSICAL_KEYS_VALUES.indexOf(core) > CLASSICAL_KEYS_VALUES.indexOf(set)
+        ? `createJazz: the core keeps its stricter deviceAccounts.classicalKeys ${JSON.stringify(core)} over this backend's ${JSON.stringify(set)}; the option only raises it. To lower it, call jazz.deviceAccounts.setClassicalKeys(${JSON.stringify(set)}).`
+        : `createJazz: the core's deviceAccounts.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core lowered it since.`,
     );
   }
   async function publishedKeyOf(subject: string): Promise<Uint8Array | null> {
@@ -3850,7 +3885,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         throw new Error("createAccountFor: pass the user's id, as your authenticate names it");
       return accountOf(userId);
     },
-    deviceAccounts: { keyCounts: deviceAccountKeyCounts },
+    deviceAccounts: { keyCounts: deviceAccountKeyCounts, setClassicalKeys },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
         throw new Error("revokeUser: pass the user's id, as your authenticate names it");
@@ -4614,7 +4649,10 @@ function facade(entry: Entry): Jazz {
     accountFor: async (request, options) => (await use()).accountFor(request, options),
     createAccountFor: async (userId) => (await use()).createAccountFor(userId),
     revokeUser: async (userId) => (await use()).revokeUser(userId),
-    deviceAccounts: { keyCounts: async () => (await use()).deviceAccounts.keyCounts() },
+    deviceAccounts: {
+      keyCounts: async () => (await use()).deviceAccounts.keyCounts(),
+      setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
+    },
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();
