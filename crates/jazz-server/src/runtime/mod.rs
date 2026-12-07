@@ -1214,13 +1214,40 @@ impl Catalogue {
     }
 }
 
-fn config(schema: JazzSchema) -> DbConfig {
-    DbConfig::new(
+fn config(schema: JazzSchema) -> Result<DbConfig, String> {
+    Ok(DbConfig::new(
         schema,
         DbIdentity {
             node: NodeUuid::from_bytes([0x5e; 16]),
             author: AuthorSubject::SYSTEM,
         },
+    )
+    .with_purge_horizon_ms(purge_horizon_ms()?))
+}
+
+/// How long the server keeps a deleted row of a table whose deleted rows
+/// it purges, such as superseded space-key deliveries: `JAZZ_PURGE_HORIZON_MS`,
+/// else [`jazz::db::DEFAULT_PURGE_HORIZON_MS`] (30 days). A device offline
+/// for longer rereads those rows in full when it returns. A value that is
+/// not a whole number of milliseconds is refused: the server does not
+/// start rather than keep deleted rows for another time than was asked.
+pub(crate) fn purge_horizon_ms() -> Result<u64, String> {
+    match std::env::var("JAZZ_PURGE_HORIZON_MS") {
+        Err(std::env::VarError::NotPresent) => Ok(jazz::db::DEFAULT_PURGE_HORIZON_MS),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            Err(purge_horizon_refusal(&format!("{value:?}")))
+        }
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| purge_horizon_refusal(&format!("{value:?}"))),
+    }
+}
+
+fn purge_horizon_refusal(value: &str) -> String {
+    format!(
+        "JAZZ_PURGE_HORIZON_MS must be a whole number of milliseconds (30 days is {}), not {value}",
+        jazz::db::DEFAULT_PURGE_HORIZON_MS
     )
 }
 
@@ -1401,7 +1428,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             (None, Some(genesis)) => compile(&genesis.hash)?,
             (None, None) => schema,
         };
-        let config = configure(config(current));
+        let config = configure(config(current)?);
         let db = match initial {
             Some((change, kept)) => block_on(Db::open_file_with_catalogue_checked(
                 config,

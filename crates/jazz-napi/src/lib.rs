@@ -279,6 +279,31 @@ pub fn schemas_are_compatible(left_json: String, right_json: String) -> js::Resu
     .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
 }
 
+/// The newest version of the policies Jazz derives for its system tables
+/// (`encryption.systemPolicies`): what `migrations create` moves an
+/// encrypted app to.
+#[napi(js_name = "latestSystemPolicies")]
+pub fn latest_system_policies() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_policies()
+}
+
+/// The newest system tables version (`systemTablesVersion`): what
+/// `migrations create` moves an encrypted app to.
+#[napi(js_name = "latestSystemTablesVersion")]
+pub fn latest_system_tables_version() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_tables_version() as u32
+}
+
+/// The system tables version a schema in the engine's JSON form
+/// (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+/// that match no version this Jazz knows.
+#[napi(js_name = "systemTablesVersion")]
+pub fn system_tables_version(engine_schema_json: String) -> js::Result<Option<u32>> {
+    jazz::tools::deployment::artifact::system_tables_version_json(engine_schema_json.as_bytes())
+        .map(|version| version.map(|version| version as u32))
+        .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
+}
+
 /// What the migration between two schemas in the engine's JSON form
 /// (`{ "tables": … }`) does, as `migrations create` decides it, as JSON:
 /// `{ createTables, dropTables, renameTables: [{ from, to }], migrate:
@@ -305,12 +330,14 @@ pub fn version_tables(engine_schema_json: String) -> js::Result<String> {
 pub struct CreatedMigration {
     /// The new `jazz.app.json` text.
     pub app: String,
-    /// Whether a version and migration were added.
+    /// Whether a version and migration were added. Without one, `app` may
+    /// still differ: an encrypted app moved to newer system policies.
     pub changed: bool,
     /// JSON paths of the `"TODO: …"` strings left for the author.
     pub todos: Vec<String>,
     /// Why nothing was written, when it isn't simply that nothing changed
-    /// (an index-only edit).
+    /// (an index-only edit); or that the app moved to newer system tables
+    /// or system policies.
     pub note: Option<String>,
 }
 
@@ -444,7 +471,7 @@ pub fn generate_for_dir(dir: String, options: Option<DirOptions>) -> js::Result<
     let check = options.as_ref().and_then(|o| o.check).unwrap_or(false);
     jazz_codegen::project::generate(dir, &langs, check)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
 }
 
 /// `jazz-tools migrations create --name <name>` in `dir`, as the
@@ -459,7 +486,19 @@ pub fn migrations_create_for_dir(
     let langs = dir_languages(dir, &options)?;
     jazz_codegen::project::migrations_create(dir, &langs, &name)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
+}
+
+/// A refusal of `generate` or `migrations create` on a directory, with its
+/// `error.code` when it has one.
+fn project_error(error: jazz_codegen::project::ProjectError) -> BindingError {
+    match error.code() {
+        Some(code) => BindingError(napi::Error::new(
+            JsErrorCode(code.to_owned()),
+            error.to_string(),
+        )),
+        None => napi::Error::from_reason(error.to_string()).into(),
+    }
 }
 
 /// A codegen refusal, coded as [`artifact_error`] codes the loaders'.
@@ -470,6 +509,11 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
             error.message().to_owned(),
         ))
+    } else if error.is_unsupported_system_policies() {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
+            error.message().to_owned(),
+        ))
     } else {
         napi::Error::from_reason(error.message().to_owned()).into()
     }
@@ -478,12 +522,19 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
 /// An app-file refusal: what the files can't express (yet) throws with
 /// `error.code` [`UNSUPPORTED_CODE`](jazz::tools::deployment::artifact::UNSUPPORTED_CODE)
 /// (`"JAZZ_APP_FILES_UNSUPPORTED"`); every other refusal keeps the default
-/// `GenericFailure`.
+/// `GenericFailure`, except system policies newer than this Jazz derives,
+/// which throw with `error.code`
+/// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](jazz::tools::deployment::artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
 fn artifact_error(error: jazz::tools::deployment::artifact::ArtifactError) -> BindingError {
     use jazz::tools::deployment::artifact;
     if error.is_unsupported() {
         BindingError(napi::Error::new(
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
+            error.to_string(),
+        ))
+    } else if error.kind() == artifact::ArtifactErrorKind::UnsupportedSystemPolicies {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
             error.to_string(),
         ))
     } else {

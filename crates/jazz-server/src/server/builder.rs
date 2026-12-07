@@ -186,6 +186,7 @@ impl ServerBuilder {
     /// A managed host can now durably pin its choice before the first chunk moves.
     pub async fn prepare_storage(self) -> Result<PreparedServer, String> {
         validate_server_config(&self.auth_config)?;
+        crate::runtime::purge_horizon_ms()?;
         if self.max_websocket_connections == 0 {
             return Err("max websocket connections must be at least 1".to_owned());
         }

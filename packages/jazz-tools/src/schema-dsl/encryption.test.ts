@@ -61,6 +61,35 @@ function withoutMarker(text: string): unknown {
   return rest;
 }
 
+/** `jazz.app.json` without its `encryption.systemPolicies`. */
+function withoutPolicies(text: string): unknown {
+  const app = JSON.parse(text) as { encryption?: Record<string, unknown> };
+  const { systemPolicies: _policies, ...encryption } = app.encryption ?? {};
+  return {
+    ...app,
+    encryption: Object.keys(encryption).length > 0 ? encryption : undefined,
+  };
+}
+
+/**
+ * `migrations create` then `generate` on a JSON app's directory accept the
+ * app. When `migrations create` changes the file, it only moves
+ * `encryption.systemPolicies` (every `migrations create` moves an encrypted
+ * app to the newest system policies), writing no history version or
+ * migration, and regenerates the bindings itself.
+ */
+async function acceptedByMigrationsCreate(dir: string, name: string): Promise<void> {
+  const path = join(dir, "jazz.app.json");
+  const before = await readFile(path, "utf8");
+  const created = await migrationsCreateForDir(dir, name);
+  const after = await readFile(path, "utf8");
+  expect(created.todos).toEqual([]);
+  if (created.changed) expect(withoutPolicies(after)).toEqual(withoutPolicies(before));
+  else expect(after).toBe(before);
+  const generated = await generateForDir(dir);
+  expect(created.changed ? generated.current : generated.written).toEqual(["jazz.generated.ts"]);
+}
+
 describe("declaring encryption in schema.ts", () => {
   it("generates the hand-written encrypted fixture app", async () => {
     const root = await project(`
@@ -107,6 +136,27 @@ export const permissions = schema.definePermissions({
     expect(JSON.parse(files.app).encryption).toEqual({ allowAccountReset: true });
     await printTs({ dir: root, force: true });
     expect((await generated(root)).app).toBe(files.app);
+  });
+
+  it("leaves a new app's system policies to migrations create, so generate writes the same files twice", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    const files = await generated(root);
+    expect(JSON.parse(files.app).encryption).toBeUndefined();
+    await generateApp({ cwd: root, check: true });
+    expect(await generated(root)).toEqual(files);
+
+    const moved = await createAppMigration({ cwd: root, name: "newest-policies" });
+    expect(moved.note).toMatch(/system policies version/);
+    const policies = JSON.parse((await generated(root)).app).encryption?.systemPolicies;
+    expect(policies).toBeGreaterThan(1);
   });
 
   it("stores every type the example app encrypts as bytes, its plaintext type in the entry", async () => {
@@ -908,8 +958,7 @@ describe("encrypted declarations across an index edit", () => {
       const first = await publish();
 
       await writeFile(path, notes(detail("a", "b", "c"), ["title"]));
-      expect((await migrationsCreateForDir(root, "index-title")).changed).toBe(false);
-      expect((await generateForDir(root)).written).toEqual(["jazz.generated.ts"]);
+      await acceptedByMigrationsCreate(root, "index-title");
       await generateForDir(root, { check: true });
       const next = await publish();
       expect(next.schema.status).toBe("published");
@@ -978,8 +1027,7 @@ describe("encrypted declarations across sibling versions", () => {
         expect(await readFile(bindings)).toEqual(original);
       },
       async accepted() {
-        expect((await migrationsCreateForDir(dir, "edit")).changed).toBe(false);
-        expect((await generateForDir(dir)).written).toEqual(["jazz.generated.ts"]);
+        await acceptedByMigrationsCreate(dir, "edit");
         await generateForDir(dir, { check: true });
       },
       publish: async (server: Awaited<ReturnType<typeof startLocalJazzServer>>) =>
@@ -1022,9 +1070,14 @@ describe("encrypted declarations across sibling versions", () => {
       await project.accepted();
       expect((await project.publish(server)).schema.status).toBe("published");
 
-      // A third diverges from both shipped branches: both refuse it.
+      // A third diverges from both shipped branches: both refuse it. It
+      // keeps the system policies `migrations create` moved the app to.
+      const { encryption } = JSON.parse(
+        await readFile(join(project.dir, "jazz.app.json"), "utf8"),
+      ) as { encryption?: unknown };
       await project.write(
         app(tables("detail", sealed("a", "c"), ["title", "rank"]), {
+          encryption,
           history: {
             root: { tables: root },
             shipped: { tables: shipped },

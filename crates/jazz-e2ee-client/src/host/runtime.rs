@@ -1157,9 +1157,12 @@ impl Encryption {
         // A space's row is a local catalogue lookup: it never waits for the
         // loop's work.
         let _turn = match op {
-            "keysDeliver" | "retryWrite" | "prepareSpace" | "retryWithCurrentKey" | "spaceRow" => {
-                None
-            }
+            "keysDeliver"
+            | "keysCompact"
+            | "retryWrite"
+            | "prepareSpace"
+            | "retryWithCurrentKey"
+            | "spaceRow" => None,
             _ => Some(self.gate.enter().await),
         };
         let (client, db) = (&self.client, &*self.db);
@@ -1405,6 +1408,31 @@ impl Encryption {
                 })?;
                 json!({ "delivered": delivered })
             }
+            "keysCompact" => {
+                let space = self.space_address(&text("table")?, &text("id")?).await?;
+                let done = client
+                    .compact_in_turns(db, &space, async |batch| {
+                        if batch > 0 {
+                            // The previous transaction has ended. Let queued reads,
+                            // deliveries and rotations take the gate on this drive.
+                            (self.wake)();
+                            yield_now().await;
+                        }
+                        self.gate.enter().await
+                    })
+                    .await
+                    .map_err(describe)?;
+                let skipped: Vec<_> = done
+                    .skipped
+                    .into_iter()
+                    .map(|recipient| {
+                        json!({
+                            "accountId": recipient.account_id, "reason": recipient.reason,
+                        })
+                    })
+                    .collect();
+                json!({ "deleted": done.deleted, "complete": done.complete, "skipped": skipped })
+            }
             other => return Err(format!("unknown encryption operation `{other}`")),
         })
     }
@@ -1492,6 +1520,10 @@ async fn main_loop(this: Rc<Encryption>) {
     let mut recheck_at: Option<web_time::Instant> = None;
     let mut recheck_backoff = APPROVAL_RECHECK_FIRST;
     loop {
+        // Whether this turn's sync succeeded: an author's step it leaves
+        // due then wakes the next turn, and a sync that keeps failing does
+        // not spin.
+        let mut synced_ok = false;
         this.stage.set("waiting for its turn");
         let turn = this.gate.enter().await;
         this.stage.set("watching the account");
@@ -1868,6 +1900,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 }
                 let synced = Box::pin(client.sync_spaces(&db, watch)).await;
                 let covered = synced.is_ok();
+                synced_ok = covered;
                 if let Err(error) = synced {
                     *this.last_error.borrow_mut() = Some(describe(error));
                     let failures = sync_retry.map_or(1, |(failures, _)| failures + 1);
@@ -2197,6 +2230,7 @@ async fn main_loop(this: Rc<Encryption>) {
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
                 && (!this.uses.borrow().is_empty() || client.background_work_untaken()))
+            || (synced_ok && client.author_step_due())
         {
             (this.wake)();
         }
@@ -2726,6 +2760,12 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         }
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
+        }
+        Report::CompactionSkipped { space: at, reason } => {
+            json!({ "type": "compaction-skipped", "space": space(at), "reason": reason })
+        }
+        Report::CompactionFailed { space: at, reason } => {
+            json!({ "type": "compaction-failed", "space": space(at), "reason": reason })
         }
         Report::MergeFallback { table, id, column } => json!({
             "type": "merge-fallback", "table": table, "id": id.0.to_string(), "column": column,
@@ -3703,6 +3743,27 @@ mod tests {
             json!({
                 "type": "unsupported-account-key", "recordId": "record",
                 "signerId": "signer", "capability": "signing-version"
+            })
+        );
+    }
+
+    /// Alice's background compaction refusal reaches the JS report listener
+    /// with its reason and space. This checks the host's JSON binding.
+    #[test]
+    fn compaction_failure_reports_the_space_and_reason_to_js() {
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::new_v4().to_string(),
+            identifier: uuid::Uuid::new_v4().to_string(),
+        };
+        let report = Report::CompactionFailed {
+            space: space.clone(),
+            reason: "delete refused".into(),
+        };
+        assert_eq!(
+            report_json(&report, |_| Some("projects".into())),
+            json!({
+                "type": "compaction-failed", "reason": "delete refused",
+                "space": { "id": space.identifier, "scopeId": space.scope_id, "table": "projects" }
             })
         );
     }

@@ -101,6 +101,11 @@
         "mechanisms": {
           "description": "The mechanism selection and allow-list. The client runtime requires an object when this setting is present. See configure in crates/jazz-e2ee-client/src/mechanisms.rs."
         },
+        "systemPolicies": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The version of the policies Jazz derives for its system tables. 1, the first release's, when omitted. `migrations create` moves it to the newest version; a released version never changes."
+        },
         "$comment": {
           "type": "string"
         }

@@ -699,6 +699,7 @@ fn unusable_mechanism_settings_are_refused_at_open() {
             declarations_with(EncryptionSettings {
                 allow_account_reset: false,
                 mechanisms: Some(mechanisms),
+                ..Default::default()
             }),
         )
     };

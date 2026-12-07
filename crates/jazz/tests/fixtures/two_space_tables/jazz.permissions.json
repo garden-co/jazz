@@ -1,0 +1,29 @@
+{
+  "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+  "tables": {
+    "rooms": {
+      "read": "exists __e2ee_members(scopeId = table_id('rooms'), identifier = this.id, accountId = session.user)",
+      "insert": "true",
+      "update": "$createdBy.account = session.user",
+      "delete": "$createdBy.account = session.user"
+    },
+    "folders": {
+      "read": "exists __e2ee_members(scopeId = table_id('folders'), identifier = this.id, accountId = session.user)",
+      "insert": "true",
+      "update": "$createdBy.account = session.user",
+      "delete": "$createdBy.account = session.user"
+    },
+    "messages": {
+      "read": "exists __e2ee_members(scopeId = table_id('rooms'), identifier = this.roomId, accountId = session.user)",
+      "insert": "exists __e2ee_members(scopeId = table_id('rooms'), identifier = this.roomId, accountId = session.user)",
+      "update": "false",
+      "delete": "$createdBy.account = session.user"
+    },
+    "notes": {
+      "read": "exists __e2ee_members(scopeId = table_id('folders'), identifier = this.folderId, accountId = session.user)",
+      "insert": "exists __e2ee_members(scopeId = table_id('folders'), identifier = this.folderId, accountId = session.user)",
+      "update": "false",
+      "delete": "$createdBy.account = session.user"
+    }
+  }
+}
