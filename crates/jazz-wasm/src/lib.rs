@@ -1422,7 +1422,8 @@ impl WasmDb {
 
     /// Open with a verified Jazz self-signed client identity. This deliberately
     /// stays separate from `openMemory`: untrusted open config bytes can never
-    /// select a Jazz-reserved identity.
+    /// select a Jazz-reserved identity. A composite token is checked against
+    /// `published_key`, the account's published key (as NAPI's open does).
     #[wasm_bindgen(js_name = openMemoryWithSelfSignedProof)]
     pub fn open_memory_with_self_signed_proof(
         schema: Vec<u8>,
@@ -1431,6 +1432,7 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         founding: Option<String>,
+        published_key: Option<Vec<u8>>,
     ) -> Result<WasmDb, JsValue> {
         Self::open_memory_as(
             &schema,
@@ -1440,7 +1442,7 @@ impl WasmDb {
                 app_id: &app_id,
                 founding: founding.as_deref(),
                 claimed_author: &claimed_author,
-                published_key: None,
+                published_key: published_key.as_deref(),
             },
         )
     }
@@ -1507,6 +1509,8 @@ impl WasmDb {
         database: String,
         founding: Option<String>,
     ) -> Result<WasmDb, JsValue> {
+        // A browser opens with its token's Ed25519 author copy: no published
+        // key to check.
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
