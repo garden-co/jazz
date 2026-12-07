@@ -121,7 +121,7 @@ fn install(dir: &Path) -> PathBuf {
 /// Writes the corpus when `JAZZ_WRITE_SERVER_DEVICE_ACCOUNT_TABLES=1`. Once it
 /// has shipped its committed file is never regenerated, only added beside.
 #[tokio::test]
-#[ignore = "manual corpus producer; run once per new host-table layout"]
+#[ignore = "#1787: manual corpus producer; run once per new host-table layout"]
 async fn produce_server_device_account_tables_v1() {
     assert_eq!(
         std::env::var("JAZZ_WRITE_SERVER_DEVICE_ACCOUNT_TABLES").as_deref(),
