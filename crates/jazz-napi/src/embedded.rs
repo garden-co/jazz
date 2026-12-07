@@ -348,6 +348,13 @@ fn pairs(headers: &[Vec<String>]) -> Vec<(String, String)> {
 /// a copy of a store (a staging copy of a backup) opened next to the
 /// original. It keeps the app id: the copy serves the same app.
 #[napi(js_name = "detachStore")]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "a JS export: napi registers it only outside test builds"
+    )
+)]
 pub fn detach_store(data_dir: String) -> napi::Result<()> {
     let path = std::path::Path::new(&data_dir);
     if !path.join("jazz.sqlite").exists() {
@@ -363,6 +370,13 @@ pub fn detach_store(data_dir: String) -> napi::Result<()> {
 /// store refuses any app but the one it was first opened for; this is the
 /// way to change it (a wrong first `--app-id`, or a renamed app).
 #[napi(js_name = "setStoreAppId")]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "a JS export: napi registers it only outside test builds"
+    )
+)]
 pub fn set_store_app_id(data_dir: String, app_id: String) -> napi::Result<()> {
     let path = std::path::Path::new(&data_dir);
     if !path.join("jazz.sqlite").exists() {

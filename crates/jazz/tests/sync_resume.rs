@@ -124,7 +124,10 @@ impl Transport for Pipe {
     }
 }
 
-fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<usize>>) {
+/// Client side, server side, and the count of messages shipped.
+type PipeEnds = (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<usize>>);
+
+fn pipe() -> PipeEnds {
     let (client, server, shipped, _) = watched_pipe();
     (client, server, shipped)
 }
@@ -132,14 +135,17 @@ fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<usize>>) {
 /// Whether each read a client sent resumed, in order.
 type Resumes = Rc<RefCell<Vec<bool>>>;
 
-/// A pipe that also records, for each read the client sends, whether it
-/// resumes.
-fn watched_pipe() -> (
+/// [`PipeEnds`], and the resumes its client sent.
+type WatchedPipe = (
     Box<dyn Transport>,
     Box<dyn Transport>,
     Rc<RefCell<usize>>,
     Resumes,
-) {
+);
+
+/// A pipe that also records, for each read the client sends, whether it
+/// resumes.
+fn watched_pipe() -> WatchedPipe {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let shipped = Rc::new(RefCell::new(0));
@@ -2174,8 +2180,8 @@ fn reconnect_shipped(server: &Db, client: &Db, upstream: &jazz::db::Upstream) ->
     let _upstream = block_on(client.connect_upstream(client_side));
     server.accept_subscriber(server_side, alice()).unwrap();
     pump(server, client);
-    let shipped = *shipped.borrow();
-    shipped
+
+    *shipped.borrow()
 }
 
 /// Losing access to rows one open subscription holds forgets that

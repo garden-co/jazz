@@ -1,5 +1,6 @@
 package tools.jazz
 
+import kotlin.jvm.JvmStatic
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonElement
@@ -94,9 +95,51 @@ public data class Device(
 @Serializable
 public data class SpaceMember(val id: String, val scopeId: String, val identifier: String, val accountId: String)
 
-/** The deliveries written and the spaces whose delivery failed in one pass. */
+/** A space a delivery pass failed over: its scope (table identity) and row. */
 @Serializable
-public data class KeyDeliveryResult(val delivered: Long, val failed: Long)
+public data class DeliverySpace(val scopeId: String, val id: String)
+
+/** A space whose delivery pass failed, and why: `"<code>: <message>"`. */
+@Serializable
+public data class DeliveryFailure(val space: DeliverySpace, val reason: String)
+
+/**
+ * The deliveries written and the spaces whose delivery failed in one pass, each
+ * failed space in [failures] with its reason.
+ */
+@Serializable
+public data class KeyDeliveryResult(
+    val delivered: Long,
+    val failed: Long,
+    val failures: List<DeliveryFailure> = emptyList(),
+)
+
+/**
+ * How saving merged values of encrypted text columns is going on a device
+ * ([Encryption.mergeResolutionMetrics]). Every device that reads an encrypted text cell edited on
+ * two devices at once computes the merge; one device that may update the row saves it.
+ */
+@Serializable
+public data class MergeResolutionMetrics(
+    /** Merges this device computed that no device has saved yet, as far as it knows. */
+    val unresolved: Long,
+    /** How long ago this device first saw the oldest of them, in milliseconds; `null` when none. */
+    val oldestUnresolvedMs: Long? = null,
+    /** Merged values this device sent whose outcome it doesn't know yet. */
+    val inFlight: Long,
+    /** Merges of this device's own edits that it saved right after writing. */
+    val resolvedByWriter: Long,
+    /** Merges this device saved because it wrote the row again. */
+    val resolvedByWrite: Long,
+    /** Merges this device saved for another device, after a live query had them unsaved for a while. */
+    val resolvedByFallback: Long,
+    /** Merges another device saved first, which this device took instead. */
+    val adopted: Long,
+    /** Merges retried after the server found their inputs stale. */
+    val retried: Long,
+    /** Merges the server refused for another reason; not tried again. */
+    val refused: Long,
+)
 
 /**
  * The app's end-to-end encryption ([Jazz.encryption]): this device's account, its
@@ -130,8 +173,18 @@ public class Encryption internal constructor(
     /** What the runtime's loop is doing now, as JSON (`status`, `error`, `stage`). */
     public suspend fun state(): JsonObject = call("state").jsonObject
 
-    /** The reports waiting (`type`: `unreadable`, `missing-key`, `challenged`, `ready-failed`, ...). */
+    /**
+     * The reports waiting (`type`: `unreadable`, `missing-key`, `challenged`, `ready-failed`,
+     * `merge-fallback`, `merge-mismatch`, `merge-resolution-refused`, ...).
+     */
     public suspend fun reports(): List<JsonObject> = call("reports").jsonArray.map { it.jsonObject }
+
+    /**
+     * How saving merged values of encrypted text columns is going on this device since it
+     * opened. Memory only: it never waits for the runtime.
+     */
+    public suspend fun mergeResolutionMetrics(): MergeResolutionMetrics =
+        jazzJson.decodeFromJsonElement(MergeResolutionMetrics.serializer(), call("mergeResolutionMetrics"))
 
     private suspend fun text(op: String, args: JsonObject = JsonObject(emptyMap())): String? =
         (call(op, args) as? JsonPrimitive)?.contentOrNull
@@ -185,7 +238,8 @@ public class Encryption internal constructor(
 
     /**
      * Runs a delivery pass for new members, newly approved devices and rotated spaces.
-     * Check the result's [KeyDeliveryResult.failed] count for failures within the pass.
+     * Check the result's [KeyDeliveryResult.failed] count for failures within the pass,
+     * and [KeyDeliveryResult.failures] for each failed space and its reason.
      */
     public suspend fun keysDeliver(): KeyDeliveryResult =
         jazzJson.decodeFromJsonElement(KeyDeliveryResult.serializer(), call("keysDeliver"))

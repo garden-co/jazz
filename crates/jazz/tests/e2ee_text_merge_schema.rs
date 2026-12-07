@@ -15,8 +15,8 @@
 //! With the gate off, a text strategy on an encrypted column is refused as
 //! on `main`, and the merge table is an unknown system table.
 
-use jazz::tools::deployment::artifact::system_tables::{MEMBERS, MERGE_RESOLUTIONS};
-use jazz::tools::deployment::artifact::{ArtifactError, load, load_app, rewrite};
+use jazz::tools::deployment::artifact::system_tables::MERGE_RESOLUTIONS;
+use jazz::tools::deployment::artifact::{ArtifactError, load_app};
 use jazz::tools::public_schema::TableName;
 
 /// A notes app whose rows are their own spaces, with `body` as the stored
@@ -37,18 +37,8 @@ fn text_app(strategy: &str) -> String {
     )
 }
 
-const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
-    "tables": { "notes": {
-        "read": "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)",
-        "insert": "$createdBy.account = session.user",
-        "update": "$createdBy.account = session.user" } } }"#;
-
 fn refusal(result: Result<impl std::fmt::Debug, ArtifactError>) -> String {
     result.expect_err("refused").to_string()
-}
-
-fn has_merge_table(schema: &jazz::tools::Schema) -> bool {
-    schema.contains_key(&TableName::from(MERGE_RESOLUTIONS))
 }
 
 /// With the gate off, Jazz behaves as before encrypted text columns: a text
@@ -86,17 +76,16 @@ mod gate_off {
 mod gate_on {
     use std::collections::BTreeMap;
 
-    use jazz::db::{
-        Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, UpdateOptions,
-        WriteIdentity, block_on,
-    };
-    use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+    use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, WriteIdentity, block_on};
+    use jazz::ids::{AuthorSubject, NodeUuid};
     use jazz::query::Query;
     use jazz::records::Value;
     use jazz::tools::deployment::artifact::load_backend;
+    use jazz::tools::deployment::artifact::system_tables::MEMBERS;
     use jazz::tools::deployment::artifact::system_tables::{
         derive_e2ee_policies, merge_resolutions_table,
     };
+    use jazz::tools::deployment::artifact::{load, rewrite};
     use jazz::tools::deployment::{
         DeploymentCatalogue, DeploymentError, DeploymentRequest, prepare_encrypted_deployment,
     };
@@ -106,6 +95,16 @@ mod gate_on {
     use jazz::tools::{Lens, LensOp, LensTransform, Schema, SchemaHash};
 
     use super::*;
+
+    const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+        "tables": { "notes": {
+            "read": "exists __e2ee_members(scopeId = table_id('notes'), identifier = this.id, accountId = session.user)",
+            "insert": "$createdBy.account = session.user",
+            "update": "$createdBy.account = session.user" } } }"#;
+
+    fn has_merge_table(schema: &jazz::tools::Schema) -> bool {
+        schema.contains_key(&TableName::from(MERGE_RESOLUTIONS))
+    }
 
     /// An encrypted `string` column takes each text strategy, optional or
     /// not. The version gains the merge table, and the entry the client
@@ -189,13 +188,11 @@ mod gate_on {
             "{error}"
         );
 
-        let indexed = format!(
-            r#"{{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
-            "tables": {{ "notes": {{
-                "columns": {{ "body": {{ "type": "bytes", "merge": "text" }}, "__e2ee_eq_body": "bytes" }},
-                "encryption": {{ "space": "id", "scope": "notes",
-                    "columns": {{ "body": "string" }}, "equality": ["body"] }} }} }} }}"#
-        );
+        let indexed = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+            "tables": { "notes": {
+                "columns": { "body": { "type": "bytes", "merge": "text" }, "__e2ee_eq_body": "bytes" },
+                "encryption": { "space": "id", "scope": "notes",
+                    "columns": { "body": "string" }, "equality": ["body"] } } } }"#;
         let error = refusal(load_app(indexed.as_bytes()));
         assert!(
             error.contains("an encrypted text column takes no equality index"),
@@ -400,11 +397,12 @@ mod gate_on {
         }
     }
 
-    /// Jazz derives the table's policies closed: until the read rule (R19)
-    /// is built, no session reads a row, inserts one, updates or deletes
-    /// one.
+    /// Jazz derives the table's policies: a session reads a row iff it may
+    /// read the target row on the row's branch (R19), through every
+    /// encrypted table, and inserts, updates or deletes none through a
+    /// policy (marks are Core's, resolutions R20's).
     #[test]
-    fn the_merge_table_is_closed_to_sessions() {
+    fn the_merge_table_reads_as_its_target_row_and_is_closed_to_writes() {
         let app = text_app("text");
         let loaded = load(app.as_bytes(), PERMISSIONS.as_bytes()).unwrap();
         let entries = loaded
@@ -417,11 +415,17 @@ mod gate_on {
             &loaded.encryption().settings,
         )
         .unwrap();
-        let closed = &policies[&TableName::from(MERGE_RESOLUTIONS)];
+        let derived = &policies[&TableName::from(MERGE_RESOLUTIONS)];
         assert_eq!(
-            *closed,
+            *derived,
             TablePolicies {
-                select: OperationPolicy::using(PolicyExpr::False),
+                select: OperationPolicy::using(PolicyExpr::InheritsFrom {
+                    operation: jazz::tools::Operation::Select,
+                    table_column: "tableId".to_owned(),
+                    id_column: "rowId".to_owned(),
+                    tables: entries.keys().cloned().collect(),
+                    branch_column: Some("branch".to_owned()),
+                }),
                 insert: OperationPolicy::with_check(PolicyExpr::False),
                 update: OperationPolicy::using_and_check(PolicyExpr::False, PolicyExpr::False),
                 delete: OperationPolicy::using(PolicyExpr::False),
@@ -658,11 +662,10 @@ mod gate_on {
         );
     }
 
-    /// The write guard (H7) covers the merge table: no writer updates or
-    /// deletes a row, not even the system, which policies don't bind; and
-    /// no session inserts or reads one under the closed policies.
+    /// Only Core inserts a mark (R20), and no session reads one under the
+    /// closed read policy.
     #[test]
-    fn merge_rows_are_insert_only_for_every_writer() {
+    fn only_core_inserts_a_mark() {
         let (with, declared) = versions(&text_app("text"));
         let (hash, structural) = with[0].clone();
         let entries = declared.entries(&hash.to_string()).unwrap();
@@ -704,59 +707,30 @@ mod gate_on {
             ("kind".to_owned(), Value::Nullable(None)),
             ("value".to_owned(), Value::Nullable(None)),
         ]);
-        let row = RowUuid(uuid::Uuid::from_bytes([9; 16]));
-        // Core's own (system) insert stands: marks are system writes.
-        block_on(server.insert(
-            MERGE_RESOLUTIONS,
-            mark.clone(),
-            InsertOptions {
-                row_id: Some(row),
-                ..Default::default()
-            },
-        ))
-        .unwrap_or_else(|e| panic!("{e:?}"));
-
+        // Marks are Core's own system writes, made when it decides a merge:
+        // nobody else inserts one, not even the system through its API
+        // (R20). Updates and deletes, refused for every writer, are covered
+        // with real rows by the resolution tests.
         let session = || WriteIdentity::Session(AuthorSubject::for_test_bytes([0xa1; 16]));
-        let changed = BTreeMap::from([("at".to_owned(), Value::I64(8))]);
         for identity in [WriteIdentity::default(), session()] {
-            let update = block_on(server.update(
+            let error = block_on(server.insert(
                 MERGE_RESOLUTIONS,
-                row,
-                changed.clone(),
-                UpdateOptions {
-                    identity: identity.clone(),
-                    ..Default::default()
-                },
-            ))
-            .expect_err("no writer updates a merge row");
-            assert!(update.message.contains("never updated"), "{update:?}");
-            let delete = block_on(server.delete(
-                MERGE_RESOLUTIONS,
-                row,
-                DeleteOptions {
+                mark.clone(),
+                InsertOptions {
                     identity,
                     ..Default::default()
                 },
             ))
-            .expect_err("no writer deletes a merge row");
-            assert!(delete.message.contains("never deleted"), "{delete:?}");
+            .expect_err("only Core inserts a mark");
+            assert!(error.is_authorization_denied(), "{error:?}");
         }
-        block_on(server.insert(
-            MERGE_RESOLUTIONS,
-            mark,
-            InsertOptions {
-                identity: session(),
-                ..Default::default()
-            },
-        ))
-        .expect_err("no session inserts a merge row while the table is closed");
 
-        // The system reads its row; the closed read policy leaves sessions none.
+        // The system reads none; the closed read policy leaves sessions none.
         let prepared = server
             .prepare_query(&Query::from(MERGE_RESOLUTIONS))
             .unwrap();
         let rows = block_on(server.all(&prepared, ReadOpts::default())).unwrap();
-        assert_eq!(rows.len(), 1);
+        assert!(rows.is_empty());
         let rows = block_on(server.all_for_identity(
             &prepared,
             ReadOpts::default(),

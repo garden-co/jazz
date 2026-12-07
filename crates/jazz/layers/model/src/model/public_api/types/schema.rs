@@ -170,16 +170,18 @@ pub fn normalized_merge_fn(version: Option<u32>) -> Option<u32> {
 }
 
 /// Refuse a column pinned to a merge-function version this build does not
-/// merge with. Until Core merges each column with its own version it
-/// merges with version 1 only, so a pin it would ignore is refused rather
-/// than accepted. The app-file reader and the deploy call it; the schema
-/// conversion does not, so Core's own tests can build pinned schemas.
+/// implement (`jazz_text::supports_merge_fn`): Core merges each column with
+/// its own version and never another, so a deploy may not pin one it can't
+/// run. The app-file reader and the deploy call it; the schema conversion
+/// does not, so Core's own tests can build pinned schemas, and an older
+/// Core that meets one refuses the merge (`unsupported_merge_function`).
 pub fn check_supported_merge_fn(column: &ColumnDescriptor) -> Result<(), String> {
     match normalized_merge_fn(column.merge_fn) {
-        Some(version) if version > DEFAULT_MERGE_FN => Err(format!(
+        Some(version) if !jazz_text::supports_merge_fn(version) => Err(format!(
             "{}: merge-function version {version} is not supported by this version of Jazz \
-             (it merges with version {DEFAULT_MERGE_FN})",
-            column.name_str()
+             (it implements {:?})",
+            column.name_str(),
+            jazz_text::SUPPORTED_MERGE_FNS
         )),
         _ => Ok(()),
     }

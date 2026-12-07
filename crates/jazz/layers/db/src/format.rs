@@ -22,7 +22,7 @@
 //! not read bumps [`STORAGE_FORMAT`] and adds its corpus.
 
 use crate::storage::OptionalExtension;
-use crate::storage::Storage;
+use crate::storage::{SqlConnection, Storage};
 use std::path::Path;
 
 use crate::options::{Error, ErrorCode};
@@ -45,7 +45,7 @@ pub(crate) fn unsupported(detail: impl std::fmt::Display) -> Error {
 }
 
 /// Stamp a new store inside its caller's initialization/write transaction.
-pub(crate) async fn admit(conn: &Storage) -> Result<(), Error> {
+pub(crate) async fn admit(conn: &Storage<impl SqlConnection>) -> Result<(), Error> {
     if !check(conn).await? {
         conn.scope("jazz_format", async |conn| {
             conn.execute_batch(&format!(
@@ -57,7 +57,7 @@ pub(crate) async fn admit(conn: &Storage) -> Result<(), Error> {
 }
 
 /// Validate without writing. Whether the store already has a valid stamp.
-pub(crate) async fn check(conn: &Storage) -> Result<bool, Error> {
+pub(crate) async fn check(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
     // Only Jazz owns this namespace; other tables may share the file.
     let stamp: Option<String> = conn
         .query_row(
@@ -90,7 +90,7 @@ pub(crate) async fn check(conn: &Storage) -> Result<bool, Error> {
         return Err(unsupported("Jazz format stamp is not a table"));
     }
     let versions: Vec<crate::storage::Value> = (async {
-        let mut statement = conn.prepare(&format!("SELECT version FROM {STAMP_TABLE}"))?;
+        let mut statement = conn.prepare(&format!("SELECT version FROM {STAMP_TABLE}"), false)?;
         {
             statement
                 .query_map([], |row| row.get(0))
@@ -114,7 +114,7 @@ pub(crate) async fn check(conn: &Storage) -> Result<bool, Error> {
 }
 
 /// Recognize the legacy format by indexed metadata, not by the spelling of DDL.
-async fn is_groove_sqlite(conn: &Storage) -> Result<bool, Error> {
+async fn is_groove_sqlite(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' COLLATE NOCASE)",
         [], |row| row.get(0),
@@ -123,7 +123,7 @@ async fn is_groove_sqlite(conn: &Storage) -> Result<bool, Error> {
         return Ok(false);
     }
     let columns: Vec<(String, i64)> = (async {
-        let mut statement = conn.prepare("PRAGMA table_info('meta')")?;
+        let mut statement = conn.prepare("PRAGMA table_info('meta')", false)?;
         {
             statement
                 .query_map([], |row| Ok((row.get(1)?, row.get(5)?)))

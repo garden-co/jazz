@@ -252,8 +252,7 @@ fn type_into(len: usize, keys: usize, whole: bool) -> (f64, f64, Vec<u64>) {
     insert(&writer.db, &expected);
     settle(&server, &mut [&mut writer, &mut observer]);
     let (up, down) = (*writer.up.0.borrow(), *observer.down.0.borrow());
-    let mut cursor = len / 2;
-    for key in 0..keys {
+    for (cursor, key) in (len / 2..).zip(0..keys) {
         let typed = if key % 6 == 5 { " " } else { "k" };
         expected.insert_str(cursor, typed);
         if whole {
@@ -261,7 +260,6 @@ fn type_into(len: usize, keys: usize, whole: bool) -> (f64, f64, Vec<u64>) {
         } else {
             splice(&writer.db, cursor, typed);
         }
-        cursor += 1;
         settle(&server, &mut [&mut writer, &mut observer]);
     }
     assert_eq!(body(&observer.db), expected);

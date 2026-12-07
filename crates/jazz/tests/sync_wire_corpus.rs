@@ -60,7 +60,10 @@ fn replace_holds_v1_bytes() {
         rows: vec![("notes".into(), [1; 16])],
     };
     let bytes = [b"\x15\x07\x01\x05notes".as_slice(), &[1; 16]].concat();
-    assert_eq!(encode_frames(message).unwrap(), [bytes.clone()]);
+    assert_eq!(
+        encode_frames(message).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
     assert!(matches!(
         jazz::db::decode_message(&bytes),
         Ok(SyncMessage::ReplaceHolds { id: 7, .. })
@@ -392,7 +395,7 @@ impl Transport for Recording {
 /// `AccessLost` (a branch view's row whose head version the reader may not
 /// read), and serializable `Commit`s with a snapshot the authority served
 /// and one a worker with no server numbered.
-const SHAPES: [&str; 15] = [
+const SHAPES: [&str; 17] = [
     "Read/once",
     "Rows/tx_ids",
     "Catalogue/versions",
@@ -408,6 +411,8 @@ const SHAPES: [&str; 15] = [
     "Read/once-historical",
     "Read/live-resumed-pinned",
     "Welcome/pinned",
+    "FetchMergeInputs",
+    "MergeRows/fate",
 ];
 
 fn shape(message: &SyncMessage) -> Option<&'static str> {
@@ -478,6 +483,8 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
             _ => None,
         },
         SyncMessage::AccessLost { hidden: true, .. } => Some(SHAPES[8]),
+        SyncMessage::FetchMergeInputs { .. } => Some(SHAPES[15]),
+        SyncMessage::MergeRows { fates, .. } if !fates.is_empty() => Some(SHAPES[16]),
         SyncMessage::Commit {
             kind: WireKind::Serializable { .. },
             ..
@@ -1048,7 +1055,108 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
         )
         .unwrap();
     }
-    recorded.borrow().clone()
+    let mut recorded = recorded.borrow().clone();
+    // Encrypted text merges (tags 22 and 23) travel only over a link that
+    // negotiated them, which a build without the gate never does: pinned
+    // as the production encoder writes them.
+    for message in merge_messages() {
+        let name = shape(&message).expect("a pinned shape");
+        let [frame] = <[Vec<u8>; 1]>::try_from(encode_frames(message).unwrap()).unwrap();
+        let reader = if name == SHAPES[15] {
+            "server"
+        } else {
+            "client"
+        };
+        recorded.insert(name.to_owned(), (reader.to_owned(), frame));
+    }
+    recorded
+}
+
+/// A `FetchMergeInputs`, and a `MergeRows` carrying a mark row, the
+/// marked version's annotation and the writer's fate (SPEC 8 §8.3, §8.4).
+fn merge_messages() -> [SyncMessage; 2] {
+    use jazz::db::{CellOrigin, Image, MergeAnnotation, Pos, SyncCell};
+    let id = [0xd0; 16];
+    [
+        SyncMessage::FetchMergeInputs {
+            table: "docs".to_owned(),
+            branch: Vec::new(),
+            row: id,
+            column: "body".to_owned(),
+            at: 7,
+        },
+        SyncMessage::MergeRows {
+            images: vec![Image {
+                table: "__e2ee_merge_resolutions".to_owned(),
+                id: [0xe0; 16],
+                key: Vec::new(),
+                at: Pos::at(7),
+                deleted: false,
+                content: true,
+                cells: vec![
+                    ("role".to_owned(), SyncCell::Text(b"mark".to_vec())),
+                    ("at".to_owned(), SyncCell::Int(7)),
+                ],
+                written: None,
+            }],
+            // Every origin a replica is told, one cell each.
+            merges: [
+                ("body", CellOrigin::Pending(Vec::new(), 7)),
+                ("notes", CellOrigin::Resolved(vec![0x2a], 5)),
+                ("summary", CellOrigin::Stored(Vec::new(), 7)),
+                ("draft", CellOrigin::Unknown),
+            ]
+            .into_iter()
+            .map(|(column, origin)| MergeAnnotation {
+                table: "docs".to_owned(),
+                id,
+                key: Vec::new(),
+                at: 7,
+                column: column.to_owned(),
+                origin,
+            })
+            .collect(),
+            tx_ids: Vec::new(),
+            fates: vec![(
+                jazz::tx::TxId::new(jazz::time::TxTime(3), NodeUuid::from_bytes([0x51; 16])),
+                Outcome::Accepted {
+                    at: 7,
+                    accepted_at: Some(CORPUS_NOW_MS),
+                    as_written: Vec::new(),
+                },
+                true,
+            )],
+        },
+    ]
+}
+
+/// Pin the encrypted-text-merge messages' tags: `FetchMergeInputs` is
+/// postcard variant 22, `MergeRows` 23 (SPEC 8 §8.1.1), after
+/// `ReplaceHolds` (21).
+#[test]
+fn merge_message_tags_follow_replace_holds() {
+    let [fetch, rows] = merge_messages();
+    let fetch = encode_frames(fetch).unwrap().remove(0);
+    assert_eq!(
+        fetch,
+        [b"\x16\x04docs\x00".as_slice(), &[0xd0; 16], b"\x04body\x07"].concat()
+    );
+    assert_eq!(encode_frames(rows).unwrap().remove(0)[0], 0x17);
+    // The origins' tags (`CellOrigin`, append-only).
+    use jazz::db::CellOrigin;
+    for (origin, bytes) in [
+        (CellOrigin::Unmarked, vec![0]),
+        (CellOrigin::Stored(vec![9], 7), vec![1, 1, 9, 7]),
+        (CellOrigin::Pending(Vec::new(), 7), vec![2, 0, 7]),
+        (CellOrigin::Resolved(Vec::new(), 7), vec![3, 0, 7]),
+        (CellOrigin::Unknown, vec![4]),
+    ] {
+        assert_eq!(postcard::to_allocvec(&origin).unwrap(), bytes, "{origin:?}");
+    }
+    assert!(matches!(
+        jazz::db::decode_message(&fetch),
+        Ok(SyncMessage::FetchMergeInputs { at: 7, .. })
+    ));
 }
 
 /// AccessLost (hidden): a draft's row over a base row alice reads, whose
@@ -1210,104 +1318,103 @@ fn produce_sqlite_sync_wire_corpus_v1() {
         reader: reader.to_owned(),
         batch_hex,
     };
-    let corpus = Corpus {
-        format: FORMAT.to_owned(),
-        messages,
-        fates,
-        frames: vec![
-            entry(
-                "client hello",
-                "server-opening",
-                batch(&[hello(WirePeerRole::Client)]),
-            ),
-            entry("core hello", "client", batch(&[hello(WirePeerRole::Core)])),
-            entry(
-                "relay hello",
-                "server-opening",
-                batch(&[hello(WirePeerRole::Relay)]),
-            ),
-            entry(
-                "two messages in one batch",
-                "server",
-                batch(&[subscribe.clone(), unsubscribe]),
-            ),
-            entry("structured error", "client", batch(&[error])),
-            entry(
-                "a split message in one batch",
-                "client",
-                batch(&split(&rows)),
-            ),
-            entry(
-                "a split commit in one batch",
-                "server",
-                batch(&split(&whole_commit)),
-            ),
-        ]
-        .into_iter()
-        .chain(
-            shapes
-                .iter()
-                .map(|(name, reader, frame)| entry(name, reader, batch(&[frame.clone()]))),
-        )
-        .collect(),
-        rejections: vec![
-            entry(
-                "unknown sync message discriminant",
-                "server",
-                batch(&[vec![0x7f]]),
-            ),
-            entry(
-                "unknown sync message discriminant",
-                "client",
-                batch(&[vec![0x7f]]),
-            ),
-            entry("truncated commit", "server", batch(&[commit])),
-            entry(
-                "a sync message with bytes after it",
-                "server",
-                batch(&[[subscribe.as_slice(), &[0]].concat()]),
-            ),
-            entry(
-                "a client hello followed by a message in the opening batch",
-                "server-opening",
-                batch(&[hello(WirePeerRole::Client), subscribe.clone()]),
-            ),
-            entry(
-                "a sync message as the opening batch",
-                "server-opening",
-                batch(&[subscribe.clone()]),
-            ),
-            entry(
-                "unsupported Groove-era v5 hello",
-                "server-opening",
-                batch(&[unhex(&v5_hello)]),
-            ),
-            entry(
-                "a client-bound frame with tag 0 that is not a hello",
-                "client",
-                batch(&[subscribe]),
-            ),
-            entry(
-                "a client-bound frame with tag 1 that is not an error",
-                "client",
-                batch(&[vec![1, 0xff]]),
-            ),
-            entry("not a websocket frame batch", "server", hex(&[0xff, 0xff])),
-            entry(
-                "a split message's last part with no part before it",
-                "client",
-                batch(&[split(&rows)[1].clone()]),
-            ),
-            entry(
-                "a whole message between a split message's parts",
-                "client",
-                batch(&{
-                    let [head, tail] = split(&rows);
-                    [head, rows.clone(), tail]
-                }),
-            ),
-        ],
-    };
+    let corpus =
+        Corpus {
+            format: FORMAT.to_owned(),
+            messages,
+            fates,
+            frames: vec![
+                entry(
+                    "client hello",
+                    "server-opening",
+                    batch(&[hello(WirePeerRole::Client)]),
+                ),
+                entry("core hello", "client", batch(&[hello(WirePeerRole::Core)])),
+                entry(
+                    "relay hello",
+                    "server-opening",
+                    batch(&[hello(WirePeerRole::Relay)]),
+                ),
+                entry(
+                    "two messages in one batch",
+                    "server",
+                    batch(&[subscribe.clone(), unsubscribe]),
+                ),
+                entry("structured error", "client", batch(&[error])),
+                entry(
+                    "a split message in one batch",
+                    "client",
+                    batch(&split(&rows)),
+                ),
+                entry(
+                    "a split commit in one batch",
+                    "server",
+                    batch(&split(&whole_commit)),
+                ),
+            ]
+            .into_iter()
+            .chain(shapes.iter().map(|(name, reader, frame)| {
+                entry(name, reader, batch(std::slice::from_ref(frame)))
+            }))
+            .collect(),
+            rejections: vec![
+                entry(
+                    "unknown sync message discriminant",
+                    "server",
+                    batch(&[vec![0x7f]]),
+                ),
+                entry(
+                    "unknown sync message discriminant",
+                    "client",
+                    batch(&[vec![0x7f]]),
+                ),
+                entry("truncated commit", "server", batch(&[commit])),
+                entry(
+                    "a sync message with bytes after it",
+                    "server",
+                    batch(&[[subscribe.as_slice(), &[0]].concat()]),
+                ),
+                entry(
+                    "a client hello followed by a message in the opening batch",
+                    "server-opening",
+                    batch(&[hello(WirePeerRole::Client), subscribe.clone()]),
+                ),
+                entry(
+                    "a sync message as the opening batch",
+                    "server-opening",
+                    batch(std::slice::from_ref(&subscribe)),
+                ),
+                entry(
+                    "unsupported Groove-era v5 hello",
+                    "server-opening",
+                    batch(&[unhex(&v5_hello)]),
+                ),
+                entry(
+                    "a client-bound frame with tag 0 that is not a hello",
+                    "client",
+                    batch(&[subscribe]),
+                ),
+                entry(
+                    "a client-bound frame with tag 1 that is not an error",
+                    "client",
+                    batch(&[vec![1, 0xff]]),
+                ),
+                entry("not a websocket frame batch", "server", hex(&[0xff, 0xff])),
+                entry(
+                    "a split message's last part with no part before it",
+                    "client",
+                    batch(&[split(&rows)[1].clone()]),
+                ),
+                entry(
+                    "a whole message between a split message's parts",
+                    "client",
+                    batch(&{
+                        let [head, tail] = split(&rows);
+                        [head, rows.clone(), tail]
+                    }),
+                ),
+            ],
+        };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join(CORPUS);

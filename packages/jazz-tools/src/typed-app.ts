@@ -894,6 +894,7 @@ export class TypedTableQueryBuilder<
   private _select?: string[] | Record<string, LargeValuePage>;
   private _partialSelect?: Record<string, LargeValuePage>;
   private _orderBys: Array<[string, "asc" | "desc"]> = [];
+  private _after?: Record<string, unknown>;
   private _limitVal?: number;
   private _offsetVal?: number;
   private _includeDeleted = false;
@@ -979,7 +980,34 @@ export class TypedTableQueryBuilder<
         `Computed field "${String(column)}" cannot be ordered in a stored query.`,
       );
     const clone = this._clone<TInclude, TSelection, TRequired, TDeleted>();
+    if (this._after) throw new TypeError("Call orderBy() before after(row).");
     clone._orderBys.push([column as string, direction]);
+    return clone;
+  }
+
+  /** Resume strictly after a row from this ordering. */
+  after(row: { id: string }): MetaQueryHandle<TMeta, TInclude, TSelection, TRequired, TDeleted> {
+    if (this._unionVal || this._gatherVal || this._hops.length)
+      throw new TypeError(
+        "Reading after a cursor is unsupported on union, gather, or hop queries.",
+      );
+    const clone = this._clone<TInclude, TSelection, TRequired, TDeleted>();
+    const branchColumns = this._schema[this._table]?.branchBy ?? [];
+    const keys = new Set(["id", ...this._orderBys.map(([key]) => key), ...branchColumns]);
+    clone._after = Object.fromEntries(
+      Array.from(keys, (key) => {
+        if (this._columnTransforms?.[key])
+          throw new TypeError(
+            `Reading after a cursor on transformed column "${key}" is not supported yet.`,
+          );
+        if (!Object.hasOwn(row, key))
+          throw new TypeError(
+            `after(row) requires the selected ${branchColumns.includes(key) ? "branch" : "order"} column "${key}".`,
+          );
+        const value = (row as Record<string, unknown>)[key];
+        return [key, value instanceof Date ? value.getTime() : (value ?? null)];
+      }),
+    );
     return clone;
   }
 
@@ -1015,6 +1043,8 @@ export class TypedTableQueryBuilder<
       throw new Error("union(...) currently only supports gather(...) in MVP.");
     }
     const clone = this._clone<TInclude, TSelection, TRequired, TDeleted>();
+    if (this._after)
+      throw new TypeError("Reading after a cursor with relation traversal is not supported yet.");
     clone._hops.push(relation as string);
     // The type now represents the destination table while `_table` at runtime
     // is still the source — the destination is encoded in `_hops` and resolved
@@ -1036,6 +1066,8 @@ export class TypedTableQueryBuilder<
     /** Maximum recursive hops. Zero evaluates the seed only. */
     maxDepth?: number;
   }): MetaQueryHandle<TMeta, TInclude, TSelection, TRequired, TDeleted> {
+    if (this._after)
+      throw new TypeError("Reading after a cursor with relation traversal is not supported yet.");
     if (typeof options.step !== "function") {
       throw new Error("gather(...) requires step callback.");
     }
@@ -1139,6 +1171,7 @@ export class TypedTableQueryBuilder<
         select: this._select,
         ...(this._partialSelect ? { partialSelect: this._partialSelect } : {}),
         orderBy: this._orderBys,
+        after: this._after,
         limit: this._limitVal,
         offset: this._offsetVal,
         includeDeleted: this._includeDeleted || undefined,
@@ -1175,6 +1208,7 @@ export class TypedTableQueryBuilder<
       : this._select
         ? { ...this._select }
         : undefined;
+    clone._after = this._after;
     clone._orderBys = [...this._orderBys];
     clone._partialSelect = this._partialSelect ? { ...this._partialSelect } : undefined;
     clone._limitVal = this._limitVal;
@@ -1240,6 +1274,8 @@ export class TypedTableQueryBuilder<
   }
 
   _serializeRelation(): BuiltRelation {
+    if (this._after)
+      throw new TypeError("Reading after a cursor inside a relation is not supported yet.");
     const output = {
       ...(this._orderBys.length
         ? {
@@ -1310,6 +1346,7 @@ export interface Query<
     column: TableOrderableFromMeta<SchemaMeta<TTable, TSchema>> | DeletedColumn<TDeleted>,
     direction?: "asc" | "desc",
   ): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
+  after(row: { id: string }): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
   limit(n: number): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
   offset(n: number): Query<TTable, TInclude, TSelection, TSchema, TRequired, TDeleted>;
   includeDeleted(): Query<TTable, TInclude, TSelection, TSchema, TRequired, true>;

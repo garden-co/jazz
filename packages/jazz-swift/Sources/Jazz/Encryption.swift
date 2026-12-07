@@ -149,10 +149,62 @@ public struct SpaceMember: Decodable, Sendable {
     public let accountId: ID
 }
 
-/// The deliveries written and the spaces whose delivery failed in one pass.
+/// A space a delivery pass failed over: its scope (table identity) and row.
+public struct DeliverySpace: Decodable, Sendable, Equatable {
+    public let scopeId: String
+    public let id: String
+}
+
+/// A space whose delivery pass failed, and why: `"<code>: <message>"`.
+public struct DeliveryFailure: Decodable, Sendable, Equatable {
+    public let space: DeliverySpace
+    public let reason: String
+}
+
+/// The deliveries written and the spaces whose delivery failed in one pass,
+/// each failed space in `failures` with its reason.
 public struct KeyDeliveryResult: Decodable, Sendable {
     public let delivered: UInt64
     public let failed: UInt64
+    public let failures: [DeliveryFailure]
+
+    private enum CodingKeys: String, CodingKey {
+        case delivered, failed, failures
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        delivered = try container.decode(UInt64.self, forKey: .delivered)
+        failed = try container.decode(UInt64.self, forKey: .failed)
+        failures = try container.decodeIfPresent([DeliveryFailure].self, forKey: .failures) ?? []
+    }
+}
+
+/// How saving merged values of encrypted text columns is going on a device
+/// (`Encryption.mergeResolutionMetrics()`). Every device that reads an
+/// encrypted text cell edited on two devices at once computes the merge; one
+/// device that may update the row saves it.
+public struct MergeResolutionMetrics: Decodable, Sendable, Equatable {
+    /// Merges this device computed that no device has saved yet, as far as it knows.
+    public let unresolved: UInt64
+    /// How long ago this device first saw the oldest of them, in
+    /// milliseconds; `nil` when there is none.
+    public let oldestUnresolvedMs: UInt64?
+    /// Merged values this device sent whose outcome it doesn't know yet.
+    public let inFlight: UInt64
+    /// Merges of this device's own edits that it saved right after writing.
+    public let resolvedByWriter: UInt64
+    /// Merges this device saved because it wrote the row again.
+    public let resolvedByWrite: UInt64
+    /// Merges this device saved for another device, after a live query had
+    /// them unsaved for a while.
+    public let resolvedByFallback: UInt64
+    /// Merges another device saved first, which this device took instead.
+    public let adopted: UInt64
+    /// Merges retried after the server found their inputs stale.
+    public let retried: UInt64
+    /// Merges the server refused for another reason; not tried again.
+    public let refused: UInt64
 }
 
 /// The app's end-to-end encryption: this device's account, its other devices,
@@ -208,9 +260,16 @@ public struct Encryption: Sendable {
     }
 
     /// The reports waiting (`type`: `unreadable`, `missing-key`, `challenged`,
-    /// `ready-failed`, ...).
+    /// `ready-failed`, `merge-fallback`, `merge-mismatch`,
+    /// `merge-resolution-refused`, ...).
     public func reports() async throws -> [JSONValue] {
         try await call("reports", as: [JSONValue].self)
+    }
+
+    /// How saving merged values of encrypted text columns is going on this
+    /// device since it opened. Memory only: it never waits for the runtime.
+    public func mergeResolutionMetrics() async throws -> MergeResolutionMetrics {
+        try await call("mergeResolutionMetrics", as: MergeResolutionMetrics.self)
     }
 
     /// This installation's device ID.
@@ -280,7 +339,8 @@ public struct Encryption: Sendable {
     }
 
     /// Runs a delivery pass for new members, newly approved devices and
-    /// rotated spaces. Check the result's `failed` count for failures within the pass.
+    /// rotated spaces. Check the result's `failed` count for failures within
+    /// the pass, and `failures` for each failed space and its reason.
     @discardableResult
     public func keysDeliver() async throws -> KeyDeliveryResult {
         try await call("keysDeliver", as: KeyDeliveryResult.self)

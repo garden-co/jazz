@@ -1,4 +1,4 @@
-import { Utf8Decoder } from "../utf8.js";
+import { compareUtf8, Utf8Decoder } from "../utf8.js";
 import { parseUuidBytes } from "../hex.js";
 import {
   type NativeRowBatch,
@@ -239,6 +239,7 @@ export type QueryPartialSelect =
   | { column: string; kind: "json_pointer"; at: string };
 
 export type QueryOptions = {
+  after?: Record<string, QueryLiteral>;
   limit?: number;
   offset?: number;
   orderBy?: QueryOrder[];
@@ -268,6 +269,10 @@ export function queryWithPredicates(
   if (limit != null) validateQueryBound("query limit", limit);
   validateQueryBound("query offset", offset);
   const writer = new PostcardWriter();
+  if (queryOptions.after) {
+    writer.bytes(Uint8Array.of(0xff, 0x51));
+    writer.u64(1); // jazz.query.v1
+  }
   writer.string(table);
   writer.vec((filter, index) => {
     const predicate = predicates[index]!;
@@ -312,6 +317,19 @@ export function queryWithPredicates(
       relationWriter.bytes(encodeRelationQueryPostcard(relation as RelExpr), false),
     );
   writePartialSelects(writer, partial);
+  if (queryOptions.after) {
+    const cursor = new PostcardWriter();
+    const entries = Object.entries(queryOptions.after).sort(compareUtf8);
+    cursor.vec((entry, i) => {
+      const [column, value] = entries[i]!;
+      entry.string(column);
+      writeRecordValue(entry, value);
+    }, entries.length);
+    const extensions = new PostcardWriter();
+    extensions.u64(1); // after
+    extensions.bytes(cursor.finish());
+    writer.bytes(extensions.finish());
+  }
   return writer.finish();
 }
 

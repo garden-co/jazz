@@ -140,9 +140,23 @@ pub enum Report {
     /// The runtime could not deliver keys to members of the space: the
     /// rest of a rotation (once per attempt), a pass after the space's
     /// members or keys changed, or the startup or reconnect pass over held
-    /// spaces. At most once per space per round of these.
+    /// spaces, or the app's explicit pass (`keysDeliver`). At most once per
+    /// space per round of these. `reason` is `"<code>: <message>"`, as an
+    /// explicit pass answers it (see `ClientError::describe`).
     DeliveryFailed {
         space: DbSpaceAddress,
+        reason: String,
+    },
+    /// A member of `space` the runtime skipped when delivering the space's
+    /// key, for `reason`: its sealing key can never be sealed to (protocol
+    /// §2.12), or its account history needs a capability this client lacks
+    /// or contradicts itself (§3.4, "A member this client cannot
+    /// evaluate"). The others are served; the member gets the key from a
+    /// later delivery once that changes, or from a holder that can read it.
+    /// Once per space, account and reason.
+    UndeliverableMember {
+        space: DbSpaceAddress,
+        account: String,
         reason: String,
     },
     /// A rotation the runtime tried before a write to `space`, which failed
@@ -151,6 +165,45 @@ pub enum Report {
     /// removed member or device may hold. Told once per failed attempt.
     RotationFailed {
         space: DbSpaceAddress,
+        reason: String,
+    },
+    /// An encrypted text cell's merge went past the merge budget: the
+    /// write stands as sent and its concurrent edits stay only in history,
+    /// as plaintext Core's host is told (protocol §5.7). Once per mark.
+    MergeFallback {
+        table: String,
+        id: RowUuid,
+        column: String,
+    },
+    /// A stored resolution whose plaintext differs from what this device
+    /// derives from the mark's inputs (protocol §5.7, "The stored
+    /// resolution wins"): the resolution is shown. Only with the mismatch
+    /// check on. Once per mark.
+    MergeMismatch {
+        table: String,
+        id: RowUuid,
+        column: String,
+    },
+    /// A stored `merged` resolution that does not open under the keys this
+    /// device holds for its cell (protocol §5.7, "The stored resolution
+    /// wins"): it is never an unreadable input, so the device derives the
+    /// mark from its inputs instead, and the row is `merge-pending` until
+    /// it holds them. Once per mark, as far as this client remembers (a
+    /// bounded set: past it, a mark may be told again).
+    MergeResolutionUnreadable {
+        table: String,
+        id: RowUuid,
+        column: String,
+    },
+    /// The authority refused a resolution this client sent for a reason it
+    /// does not retry (`no-such-pending`, `malformed`, or one Jazz does not
+    /// name; protocol §5.7, "Resolving"). Nothing was stored: readers keep
+    /// deriving the mark. `authorization-denied`, `already-resolved` and
+    /// `stale-inputs` are handled, not reported.
+    MergeResolutionRefused {
+        table: String,
+        id: RowUuid,
+        column: String,
         reason: String,
     },
     /// A report ([`Report::Unreadable`], per space or per row) that no
@@ -492,8 +545,12 @@ pub(crate) struct KeyState {
     /// runs (protocol §3.2).
     pub(crate) creation_refused: BTreeSet<SpaceAddress>,
     /// Spaces the last pass found to need rotation (protocol §3.5): the
-    /// next encrypted write rotates them first.
-    pub(crate) rotation_pending: BTreeSet<SpaceAddress>,
+    /// next encrypted write rotates them first. Each with the number of its
+    /// mark (see [`KeyState::mark_pending`]), by which a rotation tells a
+    /// mark set while it ran from the one it serves.
+    pub(crate) rotation_pending: BTreeMap<SpaceAddress, u64>,
+    /// The number of the last needs-rotation mark set.
+    pub(crate) rotation_marks: u64,
     /// Spaces a pass of this runtime has evaluated the mark of since it
     /// opened and since this account's current epoch last changed. The mark
     /// lives only in memory: a removal another runtime made, on this device
@@ -536,10 +593,19 @@ impl KeyState {
             self.space_removals.insert(address.clone(), removals);
         }
         if marked {
-            self.rotation_pending.insert(address.clone());
+            self.mark_pending(address);
         } else {
             self.rotation_pending.remove(address);
         }
+    }
+
+    /// Marks `address` as needing rotation, under a mark of its own: a
+    /// rotation that began before it clears only the mark it began with,
+    /// as this one may be about the version that rotation made.
+    pub(crate) fn mark_pending(&mut self, address: &SpaceAddress) {
+        self.rotation_marks += 1;
+        self.rotation_pending
+            .insert(address.clone(), self.rotation_marks);
     }
 
     pub(crate) fn missing_key_code(&self, space: &SpaceAddress) -> UnreadableCode {
@@ -756,8 +822,30 @@ pub(crate) struct MemberWatch {
     /// Spaces whose members this client changed, kept until a pass over
     /// the space succeeds with its root accepted (protocol §3.4): a pass
     /// that ran before the authority accepted the root, or that failed, is
-    /// tried again after [`crate::spaces::retry_delay`].
+    /// tried again after [`crate::spaces::retry_delay`]; one that wrote its
+    /// most batches with members left is tried again at once.
     pub member_passes: BTreeMap<SpaceAddress, PendingPass>,
+    /// The last [`PendingPass::queued`] given out.
+    pub member_pass_seq: u64,
+    /// The last [`PendingRotation::sending`] claim given out.
+    pub rest_claims: u64,
+    /// Spaces whose members a failed attempt left unserved, for the
+    /// runtime's background pass, which retries each with a back-off and
+    /// never gives up (protocol §3.4): the rest of a rotation of this
+    /// device that gave up, a pass a sync ran that failed, a failed pass
+    /// after a member removal this client wrote, and the passes over a
+    /// space whose members this client changed that gave up. The runtime
+    /// takes them at each turn.
+    pub background_requests: BTreeSet<SpaceAddress>,
+    /// Spaces whose last pass outside the watch (a reconnect pass, a
+    /// background step or a pass the app called), or watch-driven pass over
+    /// a space whose members this client did not change, wrote its most
+    /// batches with members left, with how many it found lacking when it
+    /// began. The
+    /// runtime keeps each in its background pass, due again at once while
+    /// each such pass finds fewer lacking than the one before (protocol
+    /// §3.4). Taken by the runtime.
+    pub capped_passes: BTreeMap<SpaceAddress, usize>,
     /// Spaces told `delivery-failed` in the current round: one sync and the
     /// startup or reconnect sweep that follows it.
     pub delivery_failures_told: BTreeSet<SpaceAddress>,
@@ -783,9 +871,68 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Tests: a delivery pass waits after its last read, before it settles
+    /// the queue, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_passes_after_read: bool,
+    /// Tests: a pass is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub pass_held: bool,
+    /// Tests: the held clock moves on by this right after the next failed
+    /// pass over a space whose members this client changed, or failed
+    /// attempt at the rest of a rotation, as when the rest of its turn
+    /// outlasts the retry's wait.
+    #[cfg(any(test, feature = "testing"))]
+    pub outlast_retry_wait: Option<std::time::Duration>,
+    /// Tests: the most batches one delivery pass writes, and the most
+    /// deliveries in each, in place of the release's bounds.
+    #[cfg(any(test, feature = "testing"))]
+    pub pass_limits: Option<(usize, usize)>,
+    /// Tests: how many of the next completions of another device's removal
+    /// request are refused before they read, and how many were attempted.
+    #[cfg(any(test, feature = "testing"))]
+    pub refuse_removal_completions: (u32, u32),
+    /// Tests: the devices whose removal requests completions were
+    /// attempted for, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub removal_completion_devices: Vec<String>,
+    /// Tests: a call completing removal requests fails its next account
+    /// read, once, when it has this many outcomes.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_removal_read_after: Option<usize>,
+    /// Tests: the bound of the member-change queue, in place of
+    /// [`MAX_REPORTS`].
+    #[cfg(any(test, feature = "testing"))]
+    pub member_queue_bound: Option<usize>,
+    /// Tests: the most recipients a rotation's own batch delivers to; the
+    /// others are left to its rest, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_first_batch: Option<usize>,
+    /// Tests: the next rotation is past its deadline once it has staged
+    /// its rows, before it publishes them.
+    #[cfg(any(test, feature = "testing"))]
+    pub expire_next_rotation: bool,
+    /// Tests: a pass's deliveries are dropped instead of published, as a
+    /// server that hides them would make them look.
+    #[cfg(any(test, feature = "testing"))]
+    pub hide_pass_writes: bool,
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: how many of the next batches of a rotation's rest fail, after
+    /// their read.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_rotation_batches: u32,
+    /// Tests: how many of the next batches of a rotation's rest find, after
+    /// their read, that this device can no longer serve it.
+    #[cfg(any(test, feature = "testing"))]
+    pub leave_rotation_batches: u32,
+    /// Tests: batches of a rotation's rest wait after their transaction.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_rotation_batches: bool,
+    /// Tests: a batch of a rotation's rest is waiting.
+    #[cfg(any(test, feature = "testing"))]
+    pub rotation_batch_held: bool,
     /// Tests: the full acquisitions and passes run, in order, each with
     /// its space.
     #[cfg(any(test, feature = "testing"))]
@@ -796,24 +943,46 @@ pub(crate) struct MemberWatch {
 /// The rest of a rotation this device made: the members it still delivers
 /// the new version to, each whether or not a delivery to it exists, since
 /// another member's delivery may not open (protocol §3.5).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct PendingRotation {
+    /// The epoch of the version this rest delivers: which rotation it
+    /// belongs to, so that a batch of an older rotation, finishing after a
+    /// newer one replaced its rest, does not drain the newer one.
+    pub epoch_id: String,
+    /// The depth of that version in the space's chain (root = 0): a rest is
+    /// never replaced by an older rotation's, stored after a newer one's.
+    pub depth: usize,
     /// Members not yet delivered to, in the rotation's order.
     pub accounts: Vec<String>,
     /// Failed attempts in a row, offline attempts not counted.
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+    /// The claim of the finisher whose batch of this rest is in flight
+    /// (see [`MemberWatch::rest_claims`]): no other finisher sends a batch
+    /// of it meanwhile, since that batch's members are taken off the rest
+    /// only once it has committed.
+    pub sending: Option<u64>,
 }
 
 /// A space whose members this client changed, waiting for a pass over it
 /// that succeeds with its root accepted (protocol §3.4).
 #[derive(Debug, Default)]
 pub(crate) struct PendingPass {
+    /// When the change was queued, in the order of
+    /// [`MemberWatch::member_pass_seq`]: only a pass that began after it
+    /// can serve it.
+    pub queued: u64,
     /// Failed or premature passes in a row, offline attempts not counted.
     pub failures: u32,
     /// No attempt before this, after a failed or premature pass.
     pub retry_at: Option<web_time::Instant>,
+    /// The last pass served part of the space: the runtime owes it a turn
+    /// now. Taken by the runtime at the end of the turn that asks for it.
+    pub wake: bool,
+    /// How many members the last pass that served part of the space found
+    /// lacking when it began: the next must find fewer to go on at once.
+    pub lacking: Option<usize>,
 }
 
 impl MemberWatch {
@@ -880,6 +1049,10 @@ pub(crate) struct Shared {
     /// Versions reads needed and did not hold, since the runtime last
     /// looked.
     pub(crate) missing: RefCell<VecDeque<Missing>>,
+    /// The entries settles in flight took off `missing` (one per settle
+    /// that holds it), until each settle ends: a waiting read whose rows
+    /// they are waits for them rather than fetch again.
+    pub(crate) settling: RefCell<Vec<Missing>>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -909,6 +1082,10 @@ pub(crate) struct Shared {
     /// retain their own interest independently. On the first write after
     /// expiry the runtime checks the authority before reusing a held key.
     pub(crate) written: RefCell<BTreeMap<SpaceAddress, web_time::Instant>>,
+    /// Encrypted text merges (protocol §5.7): derived plaintexts, the
+    /// merge budget, the mismatch check, and received annotations not yet
+    /// kept in the private store.
+    pub(crate) merges: RefCell<crate::merges::MergeState>,
 }
 
 impl Shared {
@@ -942,15 +1119,27 @@ impl Shared {
             published: Default::default(),
             creations: Default::default(),
             missing: Default::default(),
+            settling: Default::default(),
             settle_backoff: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),
+            merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),
             member_watch: Default::default(),
             written: Default::default(),
         }
+    }
+
+    /// The most entries the member-change queue keeps: [`MAX_REPORTS`], or
+    /// fewer in a test. The queue of member removals has no bound.
+    pub(crate) fn member_queue_bound(&self) -> usize {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(bound) = self.member_watch.borrow().member_queue_bound {
+            return bound;
+        }
+        MAX_REPORTS
     }
 
     pub(crate) fn recent_writes(&self) -> BTreeSet<SpaceAddress> {
@@ -1088,6 +1277,8 @@ impl Shared {
         keys.closed = true;
         keys.held = Default::default();
         self.device.borrow_mut().take();
+        // Derived plaintexts are private local state too.
+        self.merges.borrow_mut().clear();
     }
 
     pub(crate) fn report(&self, report: Report) {
@@ -1140,6 +1331,17 @@ impl Shared {
 
     pub(crate) fn now(&self) -> web_time::Instant {
         self.held_clock.get().unwrap_or_else(web_time::Instant::now)
+    }
+
+    /// The random part of a live read's resolution delay: 0–2 s, in
+    /// milliseconds (protocol §5.7), so readers do not stampede.
+    pub(crate) fn resolution_jitter(&self) -> std::time::Duration {
+        let mut bytes = [0u8; 2];
+        if self.random.borrow_mut().fill(&mut bytes).is_err() {
+            return crate::resolve::RESOLUTION_JITTER;
+        }
+        let span = crate::resolve::RESOLUTION_JITTER.as_millis() as u64 + 1;
+        std::time::Duration::from_millis(u64::from(u16::from_be_bytes(bytes)) % span)
     }
 
     pub(crate) fn missing(&self, missing: Missing) {

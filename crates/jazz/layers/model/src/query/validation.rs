@@ -221,6 +221,9 @@ pub fn binding_id_for_values(values: &BTreeMap<String, Value>) -> Result<Binding
 /// Query validation error.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum QueryError {
+    /// A cursor does not match the requested row order.
+    #[error("invalid cursor: {0}")]
+    InvalidCursor(String),
     /// Aggregate aliases cannot occupy compiler-owned output names.
     #[error("aggregate alias {0} uses a reserved compiler namespace")]
     ReservedAggregateAlias(String),
@@ -1142,6 +1145,7 @@ fn validate_query_canonical_parts_as(
     schema: &RuntimeSchema,
     role: RelationProjectionRole,
 ) -> Result<ValidatedQueryCanonicalParts, QueryError> {
+    query.validate_cursor_shape()?;
     if query.uses_history() && query.filters.iter().any(supplied_transaction_id) {
         return Err(QueryError::UnsupportedRelationQuery(
             "Reading user-provided $transactionId predicates is not supported in history queries yet".into()));
@@ -1273,6 +1277,21 @@ fn validate_query_canonical_parts_as(
     } else {
         None
     };
+    if let Some(cursor) = &query.after {
+        for name in query.cursor_columns(&root.branch_by) {
+            let value = cursor.get(name)
+                .ok_or_else(|| QueryError::InvalidCursor(format!("missing column `{name}`")))?;
+            let ty = planner_column_type(root, name)?;
+            // Clients send present sort values in their scalar representation.
+            let ty = match (ty, value) {
+                (ColumnType::Nullable(inner), value) if !matches!(value, Value::Nullable(_)) => inner,
+                _ => ty,
+            };
+            if !value_matches_type(value, ty) {
+                return Err(QueryError::InvalidCursor(format!("wrong type for `{name}`")));
+            }
+        }
+    }
     let params = prepare_parameter_domain(
         &mut resolved_query,
         schema,

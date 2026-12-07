@@ -578,11 +578,49 @@ pub enum Reason {
     /// §7). [`Error::space`] names the space.
     #[serde(rename = "space-pending")]
     SpacePending,
+    /// A commit that authors an encrypted text column, from a link that did
+    /// not negotiate `FEATURE_ENCRYPTED_TEXT_MERGE` (code `WriteRejected`,
+    /// SPEC 8 §8.1.1, E2EE protocol §5.7): its writer would build on values
+    /// as sent and drop other writers' edits.
+    #[serde(rename = "encrypted-text-merge-unsupported")]
+    EncryptedTextMergeUnsupported,
+    /// A strict read of a cell of an encrypted text column whose effective
+    /// value this device cannot establish yet: its merge inputs are not
+    /// held (code `NotObserved`, E2EE protocol §4.4, §5.7). A strict read
+    /// never returns the value as sent and never skips the row.
+    #[serde(rename = "merge-pending")]
+    MergePending,
+    /// The write needs a text merge by a merge-function version (`MERGE_FN`)
+    /// this build does not implement: its column is pinned to a newer one
+    /// than the server runs. The merge is refused, never run by another
+    /// version (code `WriteRejected`, E2EE §5.7, SPEC 4 `INV-HIST-24`).
+    UnsupportedMergeFunction,
+    /// A resolution names no mark at its cell and seq (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "no-such-pending")]
+    NoSuchPending,
+    /// A resolution of a mark that has one already: the first stands (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "already-resolved")]
+    AlreadyResolved,
+    /// A resolution whose inputs digest is not its mark's (code
+    /// `WriteRejected`, E2EE protocol R20, §7).
+    #[serde(rename = "stale-inputs")]
+    StaleInputs,
+    /// A resolution framed wrong: its `kind` and `value` disagree, or its
+    /// value is no cell record (code `WriteRejected`, E2EE protocol R20,
+    /// §7).
+    #[serde(rename = "malformed")]
+    Malformed,
+    /// A text-merging or chunked write built on a version a history
+    /// truncation removed: it has no base to merge or apply over (code
+    /// `WriteRejected`, SPEC 4 §4.10).
+    BaseTruncated,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 15] = [
+    pub const ALL: [Reason; 23] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -598,11 +636,20 @@ impl Reason {
         Reason::SchemaVersionUnsupported,
         Reason::KeyPending,
         Reason::SpacePending,
+        Reason::EncryptedTextMergeUnsupported,
+        Reason::MergePending,
+        Reason::UnsupportedMergeFunction,
+        Reason::NoSuchPending,
+        Reason::AlreadyResolved,
+        Reason::StaleInputs,
+        Reason::Malformed,
+        Reason::BaseTruncated,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
     /// reasons, which keep the protocol's kebab-case names (`key-pending`,
-    /// `space-pending`).
+    /// `space-pending`, `encrypted-text-merge-unsupported`,
+    /// `merge-pending`).
     ///
     /// Like [`ErrorCode::as_str`], a durable contract: bindings expose it to
     /// JavaScript as `error.reason`, and the sync wire carries it by this
@@ -625,6 +672,14 @@ impl Reason {
             Reason::SchemaVersionUnsupported => "schema_version_unsupported",
             Reason::KeyPending => "key-pending",
             Reason::SpacePending => "space-pending",
+            Reason::EncryptedTextMergeUnsupported => "encrypted-text-merge-unsupported",
+            Reason::MergePending => "merge-pending",
+            Reason::UnsupportedMergeFunction => "unsupported_merge_function",
+            Reason::NoSuchPending => "no-such-pending",
+            Reason::AlreadyResolved => "already-resolved",
+            Reason::StaleInputs => "stale-inputs",
+            Reason::Malformed => "malformed",
+            Reason::BaseTruncated => "base_truncated",
         }
     }
 

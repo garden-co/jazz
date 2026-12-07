@@ -1,6 +1,6 @@
 import { createOpenTransactionId, type TxId } from "../runtime/client.js";
 import type { WasmDb } from "jazz-wasm";
-import { loadWasmModule, type WasmModule } from "../runtime/wasm-loader.js";
+import { loadWasmModule, type WasmModule, type WasmVariant } from "../runtime/wasm-loader.js";
 import { IndexedDbPageStore } from "../runtime/indexeddb-page-store.js";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
@@ -245,6 +245,8 @@ const physicalDatabaseOwnerAdmissions = new Map<string, Promise<PhysicalDatabase
 const inspectorControlPorts = new Set<MessagePort>();
 let wasmModulePromise: Promise<WasmModule> | null = null;
 let wasmModuleSource: string | null = null;
+/** The build this realm loaded: one for its whole life, as its name says. */
+let wasmModuleVariant: WasmVariant | null = null;
 let contextInitializationTail: Promise<void> = Promise.resolve();
 let nextResetId = 1;
 // A port has joined this worker but has not yet completed its first durable
@@ -1405,24 +1407,40 @@ function prefetchWorkerWasmModule(
 async function loadWorkerWasmModule(
   runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
 ): Promise<WasmModule> {
+  const variant = workerWasmVariant(runtimeSources);
+  if (wasmModulePromise && wasmModuleVariant !== variant) {
+    throw new Error(
+      `this SharedWorker runs the ${wasmModuleVariant} WASM build, not the ${variant} one; start a worker scoped to the ${variant} build`,
+    );
+  }
   const source = workerWasmSource(runtimeSources);
   if (wasmModulePromise && (!source || wasmModuleSource !== source)) {
     throw new Error(
       "incompatible WASM asset source for this SharedWorker; start a worker scoped to the new asset URL",
     );
   }
+  // The sources name the build (`wasmVariant`).
   const load = wasmModulePromise ?? loadWasmModule(runtimeSources);
   wasmModulePromise = load;
   wasmModuleSource = source;
+  wasmModuleVariant = variant;
   try {
     return await load;
   } catch (error) {
     if (wasmModulePromise === load) {
       wasmModulePromise = null;
       wasmModuleSource = null;
+      wasmModuleVariant = null;
     }
     throw error;
   }
+}
+
+/** The build a page asked this worker for: plain (no end-to-end encryption) or full. */
+function workerWasmVariant(
+  runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
+): WasmVariant {
+  return runtimeSources?.wasmVariant === "plain" ? "plain" : "full";
 }
 
 function workerWasmSource(

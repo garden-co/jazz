@@ -216,6 +216,10 @@ async fn host(listener: TcpListener, endpoint: Endpoint, admitted: Arc<Mutex<Vec
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite's handshake callback fixes its error type to an HTTP response"
+)]
 async fn serve(stream: TcpStream, endpoint: Endpoint, admitted: Arc<Mutex<Vec<Admitted>>>) {
     let mut head = vec![0; 16384];
     let n = loop {

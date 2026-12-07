@@ -25,7 +25,11 @@ export { JazzProvider, type JazzProviderProps } from "./provider.js";
 export { useDb, useJazzClient } from "../react-native/provider.js";
 export { NativeRelayVersionMismatchError } from "../react-native/errors.js";
 export { useAll, useAllSuspense } from "../react-native/use-all.js";
-export { unreadableRows, type UnreadableRow } from "../encryption/unreadable.js";
+export {
+  unreadableRows,
+  type UnreadableCode,
+  type UnreadableRow,
+} from "../encryption/unreadable.js";
 export { useOne, useOneSuspense } from "../react-native/use-one.js";
 export { useSyncStatus } from "../react-core/use-sync-status.js";
 export type { LinkStatus, SyncStatus } from "../runtime/sync-status.js";
@@ -39,8 +43,10 @@ export {
   EncryptionStoreRequiredError,
 } from "../encryption/index.js";
 export type {
+  DeliveryOutcome,
   Encryption,
   EncryptionReport,
+  MergeResolutionMetrics,
   PrivateStore,
   StoredDocument,
 } from "../encryption/index.js";

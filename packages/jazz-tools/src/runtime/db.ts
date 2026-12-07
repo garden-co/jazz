@@ -3064,8 +3064,13 @@ export class Db {
    */
   async prefetchRuntimeQueries(schema: WasmSchema, queryJsons: readonly string[]): Promise<void> {
     const client = this.getClient(schema);
-    await this.ensureReady("server");
-    await Promise.all(queryJsons.map((queryJson) => client.query(queryJson, { tier: "remote" })));
+    const reading = client.readingFromServer();
+    try {
+      await this.ensureReady("server");
+      await Promise.all(queryJsons.map((queryJson) => client.query(queryJson, { tier: "remote" })));
+    } finally {
+      reading();
+    }
   }
 
   protected async ensureReady(
@@ -4718,18 +4723,25 @@ export class Db {
         clearTimeout(timer);
       }
     }
-    await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
-    const rows =
-      context || usesRelationTraversal
-        ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
-        : await client.queryInternal(wasmQuery, queryOptions);
-    return finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
-      client.queryInternal(
-        translateQuery(builderJson, planningSchema, physical),
-        queryOptions,
-        context?.readSession,
-      ),
-    );
+    // Counted from before it waits for the connection, so a link that went
+    // idle (see `JazzClient.needsServer`) reconnects for it.
+    const reading = effectiveTier === "remote" ? client.readingFromServer() : undefined;
+    try {
+      await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
+      const rows =
+        context || usesRelationTraversal
+          ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
+          : await client.queryInternal(wasmQuery, queryOptions);
+      return await finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
+        client.queryInternal(
+          translateQuery(builderJson, planningSchema, physical),
+          queryOptions,
+          context?.readSession,
+        ),
+      );
+    } finally {
+      reading?.();
+    }
   }
 
   /**

@@ -32,6 +32,7 @@ fn an_app_policy_may_not_hold_a_system_only_node() {
                 table_column: "scopeId".to_owned(),
                 id_column: "projectId".to_owned(),
                 tables: vec!["projects".to_owned()],
+                branch_column: None,
             },
         ])),
         "`InheritsFrom` is for Jazz's system tables only",

@@ -12,9 +12,9 @@ use std::rc::Rc;
 
 use jazz::db::{CurrentRow, Error, ErrorCode, WireOp, WireWrite};
 use jazz::e2ee::{
-    E2eeDeclarations, E2eeHooks, E2eeRefusal, EpochSetId, OpenOutcome, QueryPlan, ReadSite,
-    Residual, ResidualPred, SealError, StreamSealer, StreamTarget, Unreadable, UnreadableCode,
-    WriteCells, WriteKind,
+    E2eeDeclarations, E2eeHooks, E2eeRefusal, EpochSetId, MergeCell, OpenOutcome, QueryPlan,
+    ReadSite, Residual, ResidualPred, SealError, StreamSealer, StreamTarget, Unreadable,
+    UnreadableCode, WriteCells, WriteKind,
 };
 use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query};
@@ -34,6 +34,7 @@ use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::records::{EqualityValue, RecordKind, read_stored_record};
 
 use crate::account::rows::{Row, SPACE_ROOTS, unwrap_optional};
+use crate::merges::{Deriver, Effective, Notice};
 use crate::state::{
     Catalogue, KeyState, Missing, Report, Shared, TablePlan, db_address, not_observed,
     push_bounded, unchecked_address,
@@ -112,7 +113,7 @@ pub(crate) fn code(error: DataError) -> UnreadableCode {
     }
 }
 
-fn column<'a>(
+pub(crate) fn column<'a>(
     catalogue: &'a Catalogue,
     table: &str,
     name: &str,
@@ -127,6 +128,99 @@ fn column<'a>(
 }
 
 impl Hooks {
+    /// Tell the app what deriving a cell found (protocol §5.7): an input
+    /// treated as absent because it did not decrypt, a merge past the
+    /// budget, a resolution that differs from the derivation.
+    fn merge_notices(
+        &self,
+        table: &str,
+        id: RowUuid,
+        column: &str,
+        space: &SpaceAddress,
+        notices: Vec<Notice>,
+    ) {
+        for notice in notices {
+            let report = match notice {
+                Notice::UnreadableInput => Report::Unreadable(Unreadable {
+                    table: table.to_owned(),
+                    id: Some(id),
+                    column: Some(column.to_owned()),
+                    code: UnreadableCode::InvalidCiphertext,
+                    space: Some(db_address(space)),
+                }),
+                Notice::Fallback(mark) => {
+                    if !self.shared.merges.borrow_mut().first_report(&mark, false) {
+                        continue;
+                    }
+                    Report::MergeFallback {
+                        table: table.to_owned(),
+                        id,
+                        column: column.to_owned(),
+                    }
+                }
+                Notice::Mismatch(mark) => {
+                    if !self.shared.merges.borrow_mut().first_report(&mark, true) {
+                        continue;
+                    }
+                    Report::MergeMismatch {
+                        table: table.to_owned(),
+                        id,
+                        column: column.to_owned(),
+                    }
+                }
+                // Noted once per mark by the deriver.
+                Notice::ResolutionUnreadable => Report::MergeResolutionUnreadable {
+                    table: table.to_owned(),
+                    id,
+                    column: column.to_owned(),
+                },
+            };
+            self.shared.report(report);
+        }
+    }
+
+    /// What a derivation found for the resolver ([`crate::resolve`]): the
+    /// marks it may save, made due by a live read after the delay, and the
+    /// marks found resolved.
+    fn note_marks(
+        &self,
+        live: bool,
+        space: &SpaceAddress,
+        unresolved: Vec<(
+            crate::merges::MarkKey,
+            jazz::e2ee::MergeMarkRow,
+            crate::resolve::Outcome,
+        )>,
+        resolved: Vec<crate::merges::MarkKey>,
+    ) {
+        if unresolved.is_empty() && resolved.is_empty() {
+            return;
+        }
+        let now = self.shared.now();
+        let mut merges = self.shared.merges.borrow_mut();
+        for key in &resolved {
+            merges.resolver.resolved(key);
+        }
+        for (key, row, outcome) in unresolved {
+            let jitter = if live {
+                self.shared.resolution_jitter()
+            } else {
+                Default::default()
+            };
+            merges.resolver.observe(
+                crate::resolve::Seen {
+                    key,
+                    row,
+                    space: space.clone(),
+                    outcome,
+                },
+                live,
+                now,
+                jitter,
+            );
+        }
+    }
+
     fn stage_write_root(
         &self,
         address: &SpaceAddress,
@@ -198,7 +292,7 @@ impl Hooks {
             };
         if keys.online
             && !tried
-            && (keys.rotation_pending.contains(address) || removal || unevaluated)
+            && (keys.rotation_pending.contains_key(address) || removal || unevaluated)
         {
             return Err(SealError::Pending(E2eeRefusal::NeedsKey {
                 space: db_address(address),
@@ -317,6 +411,7 @@ impl E2eeHooks for Hooks {
             && let (Some(Value::Uuid(scope)), Some(Value::Uuid(id))) =
                 (write.cells.get("scopeId"), write.cells.get("identifier"))
         {
+            let bound = self.shared.member_queue_bound();
             let mut changes = self.shared.member_changes.borrow_mut();
             push_bounded(
                 &mut changes,
@@ -328,27 +423,41 @@ impl E2eeHooks for Hooks {
                     },
                     self.shared.now(),
                 ),
-                crate::state::MAX_REPORTS,
+                bound,
             );
         }
         // A member row this client deletes, a removal: the space is served
         // before the next encrypted write, so the pass sets the
         // needs-rotation mark and that write rotates first (protocol §3.4,
         // §3.5). A delete names no cells: the runtime finds the space from
-        // the deleted row.
+        // the deleted row. The queue has no cap: a removal dropped from it
+        // would lose its space's rotation, and each entry is served (and
+        // leaves the queue) before the next encrypted write.
         if write.table == crate::account::rows::SPACE_MEMBERS
             && matches!(write.kind, WriteKind::Delete)
         {
-            let mut removals = self.shared.member_removals.borrow_mut();
-            push_bounded(
-                &mut removals,
-                (write.row, self.shared.now()),
-                crate::state::MAX_REPORTS,
-            );
+            self.shared
+                .member_removals
+                .borrow_mut()
+                .push_back((write.row, self.shared.now()));
         }
         let Some(plan) = self.plan(write.table) else {
             return Ok(());
         };
+        // An explicit write of a row with encrypted text columns: the
+        // row's unresolved marks are resolved at once, in a commit of their
+        // own, and so are the marks this write gets (protocol §5.7,
+        // "Resolving"). An insert has none yet.
+        if matches!(write.kind, WriteKind::Update | WriteKind::Upsert)
+            && plan.columns.values().any(|codec| codec.merge.is_some())
+        {
+            let now = self.shared.now();
+            self.shared
+                .merges
+                .borrow_mut()
+                .resolver
+                .note_write(write.table, write.row, now);
+        }
         let refused = |message: &str| SealError::Refused(rejected(message));
         if self.shared.keys.borrow().closed {
             return Err(SealError::Refused(closed()));
@@ -620,16 +729,90 @@ impl E2eeHooks for Hooks {
                     Some(_) => Err(()),
                 };
                 let column = column(catalogue, site.table, name, codec)?;
-                let opened = match stored {
-                    Err(()) => Opened::Unreadable(DataError::InvalidCiphertext),
-                    Ok(None) => Opened::Empty,
+                // An encrypted text cell whose origin is a mark: its
+                // effective value, never its value as sent (protocol §5.7,
+                // `INV-E2EE-MERGE-3`).
+                let derived = match site.merge_cell(&row, name) {
+                    _ if codec.merge_unsupported => None,
+                    None => None,
+                    Some(MergeCell::Pending) => {
+                        report(
+                            &mut outcome,
+                            Unreadable {
+                                table: site.table.to_owned(),
+                                id: Some(row_uuid),
+                                column: Some(name.clone()),
+                                code: UnreadableCode::MergePending,
+                                space: Some(db_address(&address)),
+                            },
+                        );
+                        readable = false;
+                        continue;
+                    }
+                    Some(MergeCell::Derive(derivation)) => {
+                        let mut deriver = Deriver {
+                            registry: &self.shared.registry,
+                            held: &keys.held,
+                            target: &target,
+                            column: &column,
+                            codec,
+                            table: site.table,
+                            row: row_uuid,
+                            name,
+                            state: &self.shared.merges,
+                            notices: Vec::new(),
+                            done: Vec::new(),
+                            unresolved: Vec::new(),
+                            resolved: Vec::new(),
+                        };
+                        let effective = deriver.effective(derivation).map_err(failed)?;
+                        let notices = std::mem::take(&mut deriver.notices);
+                        let unresolved = std::mem::take(&mut deriver.unresolved);
+                        let resolved = std::mem::take(&mut deriver.resolved);
+                        self.merge_notices(site.table, row_uuid, name, &address, notices);
+                        self.note_marks(site.live, &address, unresolved, resolved);
+                        Some(match effective {
+                            Effective::Value(value) => {
+                                let value = match value {
+                                    Some(text) => Value::String(text),
+                                    None => Value::Nullable(None),
+                                };
+                                match codec.encode(&value) {
+                                    Some(plaintext) => Opened::Value(Zeroizing::new(plaintext)),
+                                    // Null on a required column: no value
+                                    // of the column's type.
+                                    None => Opened::Unreadable(DataError::InvalidCiphertext),
+                                }
+                            }
+                            Effective::Unopened(opened) => opened,
+                            Effective::Pending => {
+                                report(
+                                    &mut outcome,
+                                    Unreadable {
+                                        table: site.table.to_owned(),
+                                        id: Some(row_uuid),
+                                        column: Some(name.clone()),
+                                        code: UnreadableCode::MergePending,
+                                        space: Some(db_address(&address)),
+                                    },
+                                );
+                                readable = false;
+                                continue;
+                            }
+                        })
+                    }
+                };
+                let opened = match (derived, stored) {
+                    (Some(opened), _) => opened,
+                    (None, Err(())) => Opened::Unreadable(DataError::InvalidCiphertext),
+                    (None, Ok(None)) => Opened::Empty,
                     // A merge-function version this client does not
                     // implement: it can neither derive nor trust the
                     // column's values (protocol §1.5).
-                    Ok(Some(_)) if codec.merge_unsupported => {
+                    (None, Ok(Some(_))) if codec.merge_unsupported => {
                         Opened::Unreadable(DataError::UnsupportedFormat)
                     }
-                    Ok(Some(stored)) => {
+                    (None, Ok(Some(stored))) => {
                         open_cell(&self.shared.registry, &keys.held, &target, &column, stored)
                             .map_err(failed)?
                     }
@@ -900,6 +1083,41 @@ impl E2eeHooks for Hooks {
             epochs: EpochSetId(sha256(&digest)),
             incomplete: incomplete.then(|| db_address(&address)),
         })
+    }
+
+    fn merge_annotations_received(&self, merges: &[jazz::db::MergeAnnotation]) {
+        self.shared.merges.borrow_mut().note_received(merges);
+    }
+
+    fn merge_resolution_unopened(
+        &self,
+        table: &str,
+        row: RowUuid,
+        column: &str,
+        key: &[u8],
+        at: u64,
+    ) -> bool {
+        self.shared.merges.borrow().unopened(&(
+            table.to_owned(),
+            row,
+            column.to_owned(),
+            key.to_vec(),
+            at,
+        ))
+    }
+
+    fn take_unopened_merges(&self) -> Vec<(String, RowUuid, String, Vec<u8>, u64)> {
+        std::mem::take(&mut self.shared.merges.borrow_mut().newly_unopened)
+    }
+
+    fn merge_derived(&self, table: &str, row: RowUuid, column: &str, key: &[u8], at: u64) -> bool {
+        self.shared.merges.borrow().holds(&(
+            table.to_owned(),
+            row,
+            column.to_owned(),
+            key.to_vec(),
+            at,
+        ))
     }
 
     fn report_incomplete_query(&self, table: &str, space: &jazz::e2ee::SpaceAddress) {
