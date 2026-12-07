@@ -263,7 +263,7 @@ write one. Text-merge
 columns (`merge: "text"`) take plain string writes.
 
 - **Query:** `{ "table", "where": [{ "column", "op", "value"? }], "orderBy":
-  [{ "column", "direction" }], "limit", "offset" }`. The `where` entries are
+  [{ "column", "direction" }], "limit", "offset", "cursor"? }`. The `where` entries are
   ANDed. Ops: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` (string or
   array column), `in`, `notIn`, `isNull` (`"value": false` means "is not
   null"), `isNotNull`; `eq`/`ne` with `null` test for null. They mean what

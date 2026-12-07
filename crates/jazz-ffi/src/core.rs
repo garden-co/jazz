@@ -64,7 +64,7 @@ const BACKEND_ISSUER: &str = "jazz:backend";
 pub(crate) struct Core {
     jazz: Jazz,
     schema: Arc<Schema>,
-    relations: convert::Relations,
+    relations: convert::QueryMetadata,
     /// What a job needs of this handle on the client's thread.
     open: Open,
     /// A session's handle: whether its user has changed since it was
@@ -372,7 +372,7 @@ impl Core {
         let has_server = config.server_url.is_some();
         // Before opening, so an app whose relations don't resolve opens
         // nothing.
-        let relations = convert::Relations::read(&app_text)?;
+        let relations = convert::QueryMetadata::read(&app_text)?;
         let jazz = block_on(Jazz::open(files, config))?;
         let schema = block_on(jazz.with_client(|client| async move { Ok(client.schema()?) }))?;
         // A device's schema as the app sees it: encrypted columns have their
@@ -395,7 +395,7 @@ impl Core {
     pub(crate) fn for_session(
         jazz: Jazz,
         schema: Arc<Schema>,
-        relations: convert::Relations,
+        relations: convert::QueryMetadata,
         contract: u64,
         closed: Closed,
         next_tx: Arc<AtomicU64>,
@@ -416,7 +416,7 @@ impl Core {
     fn with(
         jazz: Jazz,
         schema: Arc<Schema>,
-        relations: convert::Relations,
+        relations: convert::QueryMetadata,
         has_server: bool,
         contract: u64,
         parent: Option<(Closed, Arc<AtomicU64>)>,
@@ -2744,7 +2744,7 @@ mod tests {
             let handle = Core::for_session(
                 jazz,
                 Arc::new(schema),
-                convert::Relations::read(ONE_TABLE).unwrap(),
+                convert::QueryMetadata::read(ONE_TABLE).unwrap(),
                 2,
                 Closed::new(),
                 Arc::new(AtomicU64::new(1)),

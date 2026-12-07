@@ -170,6 +170,7 @@ func checkSelect[P any](table string, selected []string) error {
 
 // queryJSON is the jazz-ffi query form.
 type queryJSON struct {
+	Cursor  any           `json:"cursor,omitempty"`
 	Table   string        `json:"table,omitempty"`
 	Where   []condJSON    `json:"where,omitempty"`
 	OrderBy []orderJSON   `json:"orderBy,omitempty"`
