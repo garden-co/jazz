@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS _jazz_host_device_account_settings (
 ";
 
 /// The row of `_jazz_host_device_account_settings` that holds the stage, as
-/// [`ClassicalKeys::as_str`]; no row is the default.
+/// [`ClassicalKeys::as_str`]. An app's core writes it at open ([`decide`]);
+/// a store with no row (no app's core opened it yet) reads as `Accept`.
 const CLASSICAL_KEYS_SETTING: &str = "classical-keys";
 
 /// The refusal of an Ed25519-only sign-in, publish or link the stage does
@@ -55,7 +56,8 @@ pub const POST_QUANTUM_REQUIRED: &str = "post_quantum_required";
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ClassicalKeys {
-    /// Ed25519 or the composite key (the default).
+    /// Ed25519 or the composite key. What a store reads as before its core
+    /// writes a stage, and what an app that already has device accounts gets.
     #[default]
     Accept,
     /// Ed25519 only for identities that never published a composite key.
@@ -174,7 +176,7 @@ async fn stored_key(
 }
 
 /// The stage the app's backend last set ([`set_classical_keys`]), or the
-/// one its core decided ([`decide`]).
+/// one its core decided (`decide`).
 pub async fn classical_keys(
     storage: &Storage<impl SqlConnection + Send>,
 ) -> Result<ClassicalKeys, RegistryError> {
@@ -1134,7 +1136,7 @@ mod tests {
             assert_eq!(
                 read.body,
                 RouteBody::Json(r#"{"classicalKeys":"accept"}"#.to_owned()),
-                "{name}: the default"
+                "{name}: a store with no stage reads as accept"
             );
             let set = serve(
                 &storage,
