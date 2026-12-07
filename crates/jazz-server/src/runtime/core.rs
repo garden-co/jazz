@@ -164,6 +164,18 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.owner.install_registry()
     }
 
+    /// Serve the core's clients under `settings` from now on (see
+    /// [`super::Owner::set_encryption_settings`]): the next tick sends the
+    /// stage to each session that negotiated it and ends the sessions it no
+    /// longer admits.
+    pub fn set_encryption_settings(
+        &mut self,
+        settings: crate::portable::encryption_settings::EncryptionSettings,
+    ) {
+        self.owner.set_encryption_settings(settings);
+        self.tick_wanted = true;
+    }
+
     /// Whether the app's schema has Jazz's E2EE system tables; an error
     /// when the schema cannot be read.
     pub fn encrypts(&self) -> Result<bool, String> {
@@ -262,6 +274,16 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
             .owner
             .open_session(session, served_as, claims, bundle, output, egress);
         self.settle(session, opened)
+    }
+
+    /// Refuses a sync link that negotiated `features` when the app's
+    /// encryption settings refuse older clients. A session open when they
+    /// start to, or restored after, ends at the next tick.
+    pub fn admit_encryption_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), SessionOpenError> {
+        self.owner.admit_encryption_features(features)
     }
 
     /// The wire features `session`'s link negotiated, before its first

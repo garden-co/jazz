@@ -201,6 +201,41 @@ pub enum SyncMessage {
     },
 }
 
+/// What the app's core accepts of classical (non-post-quantum) device keys
+/// in encrypted apps, with the positions from which each stricter stage
+/// holds (`8_sync_protocol.md`, Encryption stage). A client never told one
+/// reads its core as [`EncryptionStage::Accept`].
+///
+/// Each position is the authority's accepted position (the seq ledger reads
+/// give rows) when the stage took effect: the newest position accepted
+/// before the switch. A row accepted at or before it is history the stage
+/// does not judge; a row accepted after it is. [`u64::MAX`] judges no
+/// history (a core that cannot tell when the stage began).
+///
+/// Encoding `encryption-stage-v1`: postcard enum tags in declaration order
+/// (`Accept` 0, `UnpublishedOnly` 1, `Refuse` 2), each position a postcard
+/// varint, carried as the sync message's payload. Append-only: never
+/// reorder or change a variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+pub enum EncryptionStage {
+    /// Classical device keys are accepted (the default).
+    Accept,
+    /// Classical keys only for devices that never published post-quantum
+    /// keys, for rows accepted after `from`.
+    UnpublishedOnly {
+        /// Where the unpublished-only rule began.
+        from: u64,
+    },
+    /// No classical keys for rows accepted after `from`; between
+    /// `unpublished_from` and `from` the unpublished-only rule held.
+    Refuse {
+        /// Where the unpublished-only rule began (at most `from`).
+        unpublished_from: u64,
+        /// Where refusal began.
+        from: u64,
+    },
+}
+
 /// Maximum known rows in one current-availability request.
 pub const MAX_CURRENT_ROWS: usize = 64;
 

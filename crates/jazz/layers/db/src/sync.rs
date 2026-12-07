@@ -1819,6 +1819,10 @@ pub enum SyncMessage {
         tx_ids: Vec<TxName>,
         fates: Vec<(TxId, Outcome, bool)>,
     },
+    /// Server → client (tag 24), only with
+    /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`]: the authority's encryption
+    /// stage (`8_sync_protocol.md`, Encryption stage).
+    EncryptionStage(crate::protocol::EncryptionStage),
 }
 
 /// The transient merge annotation of one encrypted text cell of an image
@@ -2039,6 +2043,7 @@ impl SyncMessage {
             Self::ConnectionSettled { .. } => "ConnectionSettled",
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::MergeRows { .. } => "MergeRows",
+            Self::EncryptionStage(_) => "EncryptionStage",
         }
     }
 }
@@ -2104,6 +2109,7 @@ fn log_message(hop: &'static str, message: &SyncMessage) {
         SyncMessage::Fate { id, global, .. } => format!("tx={id:?} global={global}"),
         SyncMessage::Commit { id, ops, .. } => format!("tx={id:?} ops={}", ops.len()),
         SyncMessage::ConnectionSettled { through } => format!("through={through}"),
+        SyncMessage::EncryptionStage(stage) => format!("stage={stage:?}"),
         _ => String::new(),
     };
     tracing::debug!(target: "jazz::sync", hop, kind = message.kind(), bytes, "{detail}");
@@ -3551,6 +3557,8 @@ pub(crate) struct Session {
     /// settled: as far as its upstream read's own settle, which may pass
     /// what the relay knows of the connection.
     settles: BTreeMap<u64, RelayedSettle>,
+    /// The encryption stage the client was last sent.
+    stage_told: Option<crate::protocol::EncryptionStage>,
 }
 
 /// A relayed subscription's settle, forwarded from its upstream read.
@@ -3626,6 +3634,7 @@ impl Session {
             merge_awaited: BTreeSet::new(),
             merge_rechecks: BTreeSet::new(),
             merge_fetches: Vec::new(),
+            stage_told: None,
         }
     }
 
@@ -9290,6 +9299,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 })
     }
 
+    /// Hold `stage` as the encryption stage this store knows and tells its
+    /// sessions; counts a change.
+    pub(crate) fn hold_encryption_stage(&self, stage: crate::protocol::EncryptionStage) {
+        if self.encryption_stage.get() != Some(stage) {
+            self.encryption_stage.set(Some(stage));
+            self.encryption_stage_version
+                .set(self.encryption_stage_version.get().wrapping_add(1));
+        }
+    }
+
     /// The seq this store tells its sessions it is complete through. A
     /// relay tells them the authority's seq it knows, with a server or
     /// without one (it numbers no accepted positions: its own writes and
@@ -12276,8 +12295,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     other => queue.push_back(other),
                 }
             }
-            // What the upstream sent about rows reaches this store's own
-            // subscribers on the serving pass that follows.
+            // What the upstream sent about rows, and its encryption stage,
+            // reach this store's own subscribers on the serving pass that
+            // follows.
             if queue.iter().any(|message| {
                 matches!(
                     message,
@@ -12286,6 +12306,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         | SyncMessage::AccessLost { .. }
                         | SyncMessage::Settled { .. }
                         | SyncMessage::ConnectionSettled { .. }
+                        | SyncMessage::EncryptionStage(_)
                 )
             }) && !inner.sessions.borrow().is_empty()
             {
@@ -13006,6 +13027,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             }
                         }
                         client.prune_closed_holds();
+                    }
+                    // Kept, and passed on to this store's own sessions
+                    // that negotiated it (a relay's).
+                    SyncMessage::EncryptionStage(stage) => {
+                        inner.hold_encryption_stage(stage);
                     }
                     SyncMessage::ConnectionSettled { through } => {
                         inner.learn_known(through);
@@ -14907,6 +14933,33 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .map_or(0, |queue| queue.borrow().settled_upstream)
     }
 
+    /// The latest encryption stage this store knows: its upstream's, or on
+    /// an authority the one its host set. `None` (never told one, kept only
+    /// in memory) reads as `Accept`. See `8_sync_protocol.md`, Encryption
+    /// stage.
+    pub fn encryption_stage(&self) -> Option<crate::protocol::EncryptionStage> {
+        self.inner.without_overlay().encryption_stage.get()
+    }
+
+    /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
+    /// notices one by comparing without subscribing.
+    pub fn encryption_stage_version(&self) -> u64 {
+        self.inner.without_overlay().encryption_stage_version.get()
+    }
+
+    /// Set the encryption stage this store, an authority, tells its
+    /// sessions that negotiated it; an upstream's replaces it.
+    pub fn set_encryption_stage(&self, stage: crate::protocol::EncryptionStage) {
+        self.inner.without_overlay().hold_encryption_stage(stage);
+    }
+
+    /// The authority position this store has accepted everything through
+    /// (on a replica, as far as it knows): the cut an encryption stage
+    /// records.
+    pub fn accepted_through(&self) -> u64 {
+        self.inner.without_overlay().served_through()
+    }
+
     /// Sessions currently served (for tests and metrics).
     pub fn open_subscribers(&self) -> usize {
         self.inner.transports.borrow().len()
@@ -15549,6 +15602,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     && masking.is_empty()
                     && inner.sessions.borrow()[index].idle()
                     && !inner.sessions.borrow()[index].catalogue_owed
+                    && self.stage_owed(index).is_none()
                     && !(relaying && inner.owes_positions(index, through))
                     && !written_keys.iter().any(|(_, keys)| {
                         keys.iter()
@@ -16434,6 +16488,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         SyncMessage::Catalogue(catalogue)
                     });
                 }
+                // The encryption stage follows the `Welcome`, and again
+                // each time it changes.
+                if let Some(stage) = self.stage_owed(index) {
+                    inner.sessions.borrow_mut()[index].stage_told = Some(stage);
+                    out.push(SyncMessage::EncryptionStage(stage));
+                }
                 // Encrypted text merges (SPEC 8 §8.3, §8.4): annotations and
                 // merge rows with the rows, and with each accepted fate its
                 // commit's marks and eager inputs. A relay ships a cell it
@@ -17107,6 +17167,27 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .merge_fetches
             .extend(still);
         Ok(())
+    }
+
+    /// The encryption stage session `index` is owed: the store's, once the
+    /// session was welcomed over a link that negotiated
+    /// [`crate::wire::FEATURE_ENCRYPTION_STAGE`], unless it was sent it
+    /// already. A store that holds none sends none.
+    fn stage_owed(&self, index: usize) -> Option<crate::protocol::EncryptionStage> {
+        let inner = self.inner.without_overlay();
+        let stage = inner.encryption_stage.get()?;
+        {
+            let sessions = inner.sessions.borrow();
+            let session = &sessions[index];
+            if !session.open
+                || session.welcome_owed
+                || session.known_catalogue.is_none()
+                || session.stage_told == Some(stage)
+            {
+                return None;
+            }
+        }
+        (self.session_features(index) & crate::wire::FEATURE_ENCRYPTION_STAGE != 0).then_some(stage)
     }
 
     /// The optional wire features session `index`'s link negotiated.

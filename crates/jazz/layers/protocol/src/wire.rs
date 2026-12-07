@@ -96,6 +96,11 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 /// `e2ee-text-merge` gate, until the feature ships.
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
+/// The peer reads the encryption stage message (tag 24,
+/// [`crate::protocol::EncryptionStage`]); a peer without it cannot decode
+/// one, so it is sent only over links that negotiated this.
+pub const FEATURE_ENCRYPTION_STAGE: WireFeatures = 1 << 18;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -996,6 +1001,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_SERIALIZABLE_BRANCH_READS
         | FEATURE_TEXT_AFFIX_PREDICATES
         | FEATURE_REPLACE_HOLDS
+        | FEATURE_ENCRYPTION_STAGE
         | encrypted_text_merge_feature()
         | runtime_transport_compression_features()
 }

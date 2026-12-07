@@ -1,0 +1,284 @@
+//! The encryption stage (`SyncMessage::EncryptionStage`, encoding
+//! `encryption-stage-v1`; `8_sync_protocol.md`, Encryption stage).
+
+use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use jazz::db::{
+    Db, DbConfig, DbIdentity, SyncMessage, Transport, TransportError, Upstream, block_on,
+};
+use jazz::ids::{AuthorSubject, NodeUuid};
+use jazz::protocol::EncryptionStage;
+use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::wire::{FEATURE_ENCRYPTION_STAGE, WireFeatures, current_wire_features};
+
+use common::{allow_all_policies, compile_schema};
+
+/// Pin `encryption-stage-v1` inside its sync message (tag 24): each
+/// variant's postcard bytes, and that they decode back.
+#[test]
+fn encryption_stage_v1_bytes() {
+    let cases: [(EncryptionStage, &[u8]); 3] = [
+        (EncryptionStage::Accept, &[0x18, 0x00]),
+        (
+            EncryptionStage::UnpublishedOnly { from: 300 },
+            &[0x18, 0x01, 0xac, 0x02],
+        ),
+        (
+            EncryptionStage::Refuse {
+                unpublished_from: 7,
+                from: u64::MAX,
+            },
+            &[
+                0x18, 0x02, 0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+            ],
+        ),
+    ];
+    for (stage, bytes) in cases {
+        let message = SyncMessage::EncryptionStage(stage);
+        assert_eq!(
+            jazz::db::encode_frames(message).unwrap(),
+            [bytes.to_vec()],
+            "{stage:?}"
+        );
+        assert!(
+            matches!(
+                jazz::db::decode_message(bytes),
+                Ok(SyncMessage::EncryptionStage(decoded)) if decoded == stage
+            ),
+            "{stage:?}"
+        );
+    }
+}
+
+fn config(node: u8, author: AuthorSubject) -> DbConfig {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    );
+    DbConfig::new(
+        schema,
+        DbIdentity {
+            node: NodeUuid::from_bytes([node; 16]),
+            author,
+        },
+    )
+}
+
+fn open(node: u8, author: AuthorSubject) -> Db {
+    block_on(Db::open(config(node, author))).unwrap()
+}
+
+fn alice() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xa1; 16])
+}
+
+/// One side of an in-process link that negotiated `features`; the server
+/// side logs what it sends down.
+struct Pipe {
+    out: Rc<RefCell<VecDeque<SyncMessage>>>,
+    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
+    log: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+    features: WireFeatures,
+}
+
+impl Transport for Pipe {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if let Some(log) = &self.log {
+            log.borrow_mut().push(message.clone());
+        }
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inbound.borrow_mut().pop_front()
+    }
+
+    fn features(&self) -> WireFeatures {
+        self.features
+    }
+}
+
+/// `client` connected to `server` over a link that negotiated `features`;
+/// what the server sent down it.
+struct Link {
+    _upstream: Upstream,
+    sent: Rc<RefCell<Vec<SyncMessage>>>,
+}
+
+impl Link {
+    /// The message kinds the server sent, in order.
+    fn kinds(&self) -> Vec<&'static str> {
+        self.sent.borrow().iter().map(SyncMessage::kind).collect()
+    }
+
+    /// The stages the server sent, in order.
+    fn stages(&self) -> Vec<EncryptionStage> {
+        self.sent
+            .borrow()
+            .iter()
+            .filter_map(|message| match message {
+                SyncMessage::EncryptionStage(stage) => Some(*stage),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn connect(server: &Db, client: &Db, features: WireFeatures) -> Link {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let upstream = block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        log: None,
+        features,
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+                log: Some(sent.clone()),
+                features,
+            }),
+            alice(),
+        )
+        .unwrap();
+    Link {
+        _upstream: upstream,
+        sent,
+    }
+}
+
+fn pump(dbs: &[&Db]) {
+    for _ in 0..8 {
+        for db in dbs.iter().rev() {
+            block_on(db.tick()).unwrap();
+        }
+    }
+}
+
+fn authority() -> Db {
+    let server = open(0x01, AuthorSubject::SYSTEM);
+    block_on(server.set_authority()).unwrap();
+    server
+}
+
+/// Alice's link negotiated the stage: the authority's stage reaches her
+/// right after her `Welcome`, and each change reaches her once; the same
+/// stage set again sends nothing.
+///
+/// ```text
+/// host ──set(unpublished-only@5)──► authority ──Welcome, Stage──► alice
+/// host ──set(refuse@5,9)─────────► authority ──Stage───────────► alice
+/// host ──set(refuse@5,9) again───► authority   (nothing)
+/// ```
+#[test]
+fn a_negotiated_link_is_told_the_stage_after_its_welcome_and_on_each_change() {
+    let server = authority();
+    let first = EncryptionStage::UnpublishedOnly { from: 5 };
+    server.set_encryption_stage(first);
+    let alice_db = open(0x02, alice());
+    assert_eq!(alice_db.encryption_stage(), None, "nothing received yet");
+    let version = alice_db.encryption_stage_version();
+    let link = connect(&server, &alice_db, current_wire_features());
+    pump(&[&server, &alice_db]);
+
+    let kinds = link.kinds();
+    let welcome = kinds.iter().position(|kind| *kind == "Welcome").unwrap();
+    assert_eq!(
+        kinds.get(welcome + 1),
+        Some(&"EncryptionStage"),
+        "{kinds:?}"
+    );
+    assert_eq!(alice_db.encryption_stage(), Some(first));
+    assert_ne!(alice_db.encryption_stage_version(), version);
+
+    let version = alice_db.encryption_stage_version();
+    let refused = EncryptionStage::Refuse {
+        unpublished_from: 5,
+        from: 9,
+    };
+    server.set_encryption_stage(refused);
+    pump(&[&server, &alice_db]);
+    assert_eq!(alice_db.encryption_stage(), Some(refused));
+    assert_ne!(alice_db.encryption_stage_version(), version);
+
+    let version = alice_db.encryption_stage_version();
+    server.set_encryption_stage(refused);
+    pump(&[&server, &alice_db]);
+    assert_eq!(link.stages(), [first, refused], "each change once");
+    assert_eq!(alice_db.encryption_stage_version(), version);
+}
+
+/// Alice's link did not negotiate the stage (her build, or her server's,
+/// predates it): the authority never sends one, however it changes, and
+/// her store reads none.
+#[test]
+fn a_link_without_the_feature_is_never_told_the_stage() {
+    let server = authority();
+    server.set_encryption_stage(EncryptionStage::UnpublishedOnly { from: 3 });
+    let alice_db = open(0x02, alice());
+    let link = connect(
+        &server,
+        &alice_db,
+        current_wire_features() & !FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&[&server, &alice_db]);
+    assert!(link.kinds().contains(&"Welcome"), "{:?}", link.kinds());
+    server.set_encryption_stage(EncryptionStage::Refuse {
+        unpublished_from: 3,
+        from: 4,
+    });
+    pump(&[&server, &alice_db]);
+    assert_eq!(link.stages(), []);
+    assert_eq!(alice_db.encryption_stage(), None);
+    assert_eq!(alice_db.encryption_stage_version(), 0);
+}
+
+/// A relay (a browser's shared worker, an edge) passes its upstream's
+/// stage on to its own sessions that negotiated it, and each change after,
+/// in the tick the change arrives.
+///
+/// ```text
+/// authority ──Stage──► relay ──Stage──► alice's tab
+/// ```
+#[test]
+fn a_relay_passes_the_stage_on() {
+    let server = authority();
+    let first = EncryptionStage::UnpublishedOnly { from: 2 };
+    server.set_encryption_stage(first);
+    let relay = open(0x03, alice());
+    let tab = open(0x04, alice());
+    block_on(tab.set_non_durable_client());
+    let _upstream = connect(&server, &relay, current_wire_features());
+    let tab_link = connect(&relay, &tab, current_wire_features());
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(relay.encryption_stage(), Some(first));
+    assert_eq!(tab.encryption_stage(), Some(first));
+
+    let next = EncryptionStage::Accept;
+    server.set_encryption_stage(next);
+    block_on(server.tick()).unwrap();
+    block_on(relay.tick()).unwrap();
+    assert_eq!(
+        tab_link.stages(),
+        [first, next],
+        "the relay passes a change on in the tick it arrives"
+    );
+    pump(&[&server, &relay, &tab]);
+    assert_eq!(tab.encryption_stage(), Some(next));
+    assert_eq!(tab_link.stages(), [first, next]);
+}

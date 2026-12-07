@@ -1797,6 +1797,14 @@ mod core_host {
             } else {
                 None
             };
+            if !link.thin {
+                if let Err(error) = core.admit_encryption_features(hello.features) {
+                    return refused(error_frame(
+                        &error.durable_object_refusal(),
+                        client_features,
+                    ));
+                }
+            }
             let open = if link.thin {
                 ServerCore::open_thin_session
             } else {
@@ -2679,6 +2687,32 @@ mod core_host {
         }
     }
 
+    /// The object's core, as the encryption account routes read it: no core
+    /// is a store with no schema, so no rows (position 0, no devices).
+    struct EncryptionCoreView<'a> {
+        core: Option<&'a ServerCore>,
+        /// The settings the route set, told to the core once it answered.
+        told:
+            std::cell::Cell<Option<jazz_server::portable::encryption_settings::EncryptionSettings>>,
+    }
+
+    impl accounts::EncryptionCore for EncryptionCoreView<'_> {
+        fn accepted_through(&self) -> Result<u64, accounts::RegistryError> {
+            Ok(self.core.map_or(0, |core| core.db().accepted_through()))
+        }
+
+        fn device_key_counts(&self) -> Result<(u64, u64), accounts::RegistryError> {
+            self.core.map_or(Ok((0, 0)), |core| {
+                jazz_server::portable::encryption_settings::device_key_counts(core.db())
+                    .map_err(|error| accounts::RegistryError::Unavailable(error.to_string()))
+            })
+        }
+
+        fn tell(&self, settings: jazz_server::portable::encryption_settings::EncryptionSettings) {
+            self.told.set(Some(settings));
+        }
+    }
+
     impl DurableObjectCore {
         /// The route `path` names, if it exists and the request's secrets
         /// grant it.
@@ -2922,7 +2956,11 @@ mod core_host {
                 return refusal(500, ErrorResponse::internal("the app id is not a UUID"));
             };
             let encrypts = self.encrypts();
-            let (reply, effects) = jazz::db::block_on(accounts::serve(
+            let core = EncryptionCoreView {
+                core: self.core.as_ref(),
+                told: std::cell::Cell::new(None),
+            };
+            let (reply, effects) = jazz::db::block_on(accounts::serve_with_core(
                 &storage,
                 route,
                 body,
@@ -2932,7 +2970,13 @@ mod core_host {
                     fresh_id: &mut uuid::Uuid::new_v4,
                     encrypts: &|| encrypts,
                 },
+                &core,
             ));
+            // A stage the backend set reaches the core's clients on its
+            // next tick.
+            if let (Some(settings), Some(core)) = (core.told.get(), self.core.as_mut()) {
+                core.set_encryption_settings(settings);
+            }
             if effects.assignments_changed {
                 self.recheck_guests(&storage);
             }

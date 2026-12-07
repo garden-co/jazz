@@ -206,6 +206,43 @@ pub(super) async fn device_account_settings_for_admin(
     }))
 }
 
+/// `encryption-settings`: admin secret only. A set that moves the stage
+/// wakes the runtime, so its clients are told on its next tick.
+pub(super) async fn encryption_settings_for_admin(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<accounts::EncryptionSettingsRequest>,
+) -> Result<Json<accounts::EncryptionSettingsAnswer>, Failure> {
+    crate::middleware::auth::validate_admin_secret(
+        super::http::admin_secret_header(&headers),
+        &state.auth_config,
+    )?;
+    let settings = owner(&state)?
+        .encryption_settings(request.classical_keys)
+        .await
+        .map_err(failure)?;
+    if let (Some(_), Some(runtime)) = (request.classical_keys, state.runtime()) {
+        let _ = runtime.queue_tick();
+    }
+    Ok(Json(accounts::EncryptionSettingsAnswer {
+        classical_keys: settings.classical_keys,
+    }))
+}
+
+/// `encryption-key-counts`.
+pub(super) async fn encryption_key_counts_for_admin(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(accounts::EncryptionKeyCountsRequest {}): Json<accounts::EncryptionKeyCountsRequest>,
+) -> Result<Json<crate::portable::encryption_settings::EncryptionKeyCounts>, Failure> {
+    validate_vouching_backend(&headers, &state)?;
+    owner(&state)?
+        .encryption_key_counts()
+        .await
+        .map(Json)
+        .map_err(failure)
+}
+
 fn failure(error: RegistryError) -> Failure {
     fail(registry_failure(error))
 }
@@ -1298,6 +1335,226 @@ mod tests {
             let staged = post(route, body).await.unwrap();
             assert_eq!(staged.status().as_u16(), past_stage, "{route} composite");
         }
+        core.shutdown().await;
+    }
+
+    /// An account command to `core`, with `secret` as the given header.
+    async fn command(
+        core: &JazzServer,
+        operation: &str,
+        (header, secret): (&str, &str),
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let answer = crate::http_client()
+            .post(format!(
+                "{}/apps/{}/admin/accounts/{operation}",
+                core.base_url(),
+                core.app_id()
+            ))
+            .header(header, secret)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status();
+        (
+            status,
+            answer.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    const ADMIN: (&str, &str) = ("x-jazz-admin-secret", JazzServer::ADMIN_SECRET);
+    const BACKEND: (&str, &str) = ("x-jazz-backend-secret", JazzServer::BACKEND_SECRET);
+
+    /// The app's backend sets `encryption.classicalKeys` with its admin
+    /// secret (never the backend secret) through `encryption-settings`;
+    /// `{}` reads it back without its cuts, a body naming anything else is
+    /// refused, and it is kept apart from the device-account setting. A core
+    /// with no schema counts no devices.
+    #[tokio::test]
+    async fn encryption_settings_round_trip_on_a_native_core() {
+        let core = JazzServer::start().await.expect("start test server");
+        let accept = serde_json::json!({ "classicalKeys": "accept" });
+        let unpublished = serde_json::json!({ "classicalKeys": "unpublished-only" });
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, serde_json::json!({})).await,
+            (StatusCode::OK, accept.clone())
+        );
+        let (status, _) = command(&core, "encryption-settings", BACKEND, unpublished.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for refused in [
+            serde_json::json!({ "classicalKeys": "refuse", "unpublishedFrom": 0 }),
+            serde_json::json!({ "classicalKeys": "sometimes" }),
+        ] {
+            let (status, _) = command(&core, "encryption-settings", ADMIN, refused).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, unpublished.clone()).await,
+            (StatusCode::OK, unpublished.clone())
+        );
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, serde_json::json!({})).await,
+            (StatusCode::OK, unpublished.clone())
+        );
+        assert_eq!(
+            command(
+                &core,
+                "device-account-settings",
+                ADMIN,
+                serde_json::json!({})
+            )
+            .await,
+            (StatusCode::OK, accept)
+        );
+        assert_eq!(
+            command(
+                &core,
+                "encryption-key-counts",
+                BACKEND,
+                serde_json::json!({})
+            )
+            .await,
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "total": 0, "published": 0, "unpublished": 0,
+                    "classicalKeys": "unpublished-only",
+                })
+            )
+        );
+        let (status, _) = command(
+            &core,
+            "encryption-key-counts",
+            BACKEND,
+            serde_json::json!({ "devices": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        core.shutdown().await;
+    }
+
+    /// An app that declares encryption: `encryption-key-counts` counts the
+    /// devices with a key row, and of those the ones that committed to both
+    /// post-quantum mechanisms as devices. Rows written by the core itself
+    /// here, as the counts read rows and never verify them.
+    ///
+    /// ```text
+    /// alice's device: key row ───────────────────────────► unpublished
+    /// bob's device:   key row + wrap + sign commitments ──► published
+    /// carol's device: key row + sign commitment only ─────► unpublished
+    /// ```
+    #[tokio::test]
+    async fn encryption_key_counts_count_published_devices() {
+        use jazz::records::Value;
+        use jazz::tools::deployment::artifact::system_tables::{COMMITMENTS, DEVICE_KEYS};
+        use std::collections::BTreeMap;
+
+        const APP: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+            "tables": {
+                "projects": { "columns": { "name": "string", "ownerId": "uuid" } },
+                "tasks": {
+                    "columns": { "projectId": "uuid", "title": "bytes" },
+                    "relations": { "project": { "rel": "projects", "column": "projectId" } },
+                    "encryption": { "space": "projectId", "scope": "projects",
+                        "columns": { "title": "string" } }
+                }
+            } }"#;
+        const PERMISSIONS: &str = r#"{ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+            "tables": {
+                "projects": {
+                    "read": "exists __e2ee_members(scopeId = table_id('projects'), identifier = this.id, accountId = session.user)",
+                    "insert": "$createdBy.account = session.user",
+                    "update": "ownerId = session.user"
+                },
+                "tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }
+            } }"#;
+        let app = jazz::tools::deployment::artifact::load(APP.as_bytes(), PERMISSIONS.as_bytes())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let mut source = app.current_schema().clone();
+        for (table, policies) in app.permissions() {
+            source.get_mut(table).unwrap().policies = policies.clone();
+        }
+        let core = JazzServer::builder()
+            .with_schema(source)
+            .with_encryption(app.encryption().clone())
+            .start()
+            .await
+            .expect("start an encrypted app");
+        let counts = async || {
+            command(
+                &core,
+                "encryption-key-counts",
+                BACKEND,
+                serde_json::json!({}),
+            )
+            .await
+        };
+        let answer = |total: u64, published: u64| {
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "total": total, "published": published,
+                    "unpublished": total - published, "classicalKeys": "accept",
+                }),
+            )
+        };
+        assert_eq!(counts().await, answer(0, 0));
+
+        let runtime = core.server_state().runtime().unwrap();
+        let insert = async |table: &'static str, cells: Vec<(&'static str, Value)>| {
+            runtime
+                .with_db_for_test(move |db| {
+                    let cells: BTreeMap<String, Value> = cells
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), value))
+                        .collect();
+                    jazz::db::block_on(db.insert(table, cells, Default::default()))
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap();
+        };
+        let key = |device: uuid::Uuid| {
+            vec![
+                ("deviceId", Value::Uuid(device)),
+                ("publicKey", Value::Bytes(vec![1; 32])),
+                ("mechanism", Value::String("jazz.wrap.x25519".to_owned())),
+                ("version", Value::I64(1)),
+                ("signingPublicKey", Value::Bytes(vec![2; 32])),
+                (
+                    "signingMechanism",
+                    Value::String("jazz.sign.ed25519".to_owned()),
+                ),
+                ("signingVersion", Value::I64(1)),
+            ]
+        };
+        let commitment = |device: uuid::Uuid, mechanism: &str| {
+            vec![
+                ("accountId", Value::Uuid(uuid::Uuid::new_v4())),
+                ("subjectKind", Value::String("device".to_owned())),
+                ("subjectId", Value::Uuid(device)),
+                ("mechanism", Value::String(mechanism.to_owned())),
+                ("version", Value::I64(1)),
+                ("commitment", Value::Bytes(vec![3; 32])),
+                ("signature", Value::Bytes(vec![4; 64])),
+            ]
+        };
+        let (alice, bob, carol) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        insert(DEVICE_KEYS, key(alice)).await;
+        assert_eq!(counts().await, answer(1, 0), "a device with keys only");
+
+        insert(DEVICE_KEYS, key(bob)).await;
+        insert(COMMITMENTS, commitment(bob, "jazz.wrap.hpke-xwing")).await;
+        insert(COMMITMENTS, commitment(bob, "jazz.sign.mldsa65-ed25519")).await;
+        insert(DEVICE_KEYS, key(carol)).await;
+        insert(COMMITMENTS, commitment(carol, "jazz.sign.mldsa65-ed25519")).await;
+        assert_eq!(counts().await, answer(3, 1), "bob committed to both");
         core.shutdown().await;
     }
 }

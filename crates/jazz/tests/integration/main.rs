@@ -83,6 +83,8 @@ mod e2ee_text_merge_schema;
 #[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
+#[path = "../encryption_stage.rs"]
+mod encryption_stage;
 #[path = "../enum_tags.rs"]
 mod enum_tags;
 #[path = "../error_code_strings.rs"]
