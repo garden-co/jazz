@@ -16,6 +16,9 @@ use uuid::Uuid;
 use crate::kv::HostSql;
 use crate::portable::accounts::{self as registry, unavailable};
 pub(crate) use crate::portable::accounts::{LoginOrRegisterResult, RegistryError};
+use crate::portable::encryption_settings::{
+    ClassicalKeys, EncryptionKeyCounts, EncryptionSettings,
+};
 use crate::runtime::HostJob;
 
 pub(crate) struct StoredAccountRegistry {
@@ -142,6 +145,35 @@ impl StoredAccountRegistry {
         self.storage
             .request(|reply| HostJob::SetClassicalKeys(stage, allow_lowering, reply))
             .map_err(unavailable)
+    }
+
+    /// The encryption settings in force, once the stage is set to `next`
+    /// if given (see [`HostJob::SetEncryptionSettings`]).
+    pub(crate) fn encryption_settings(
+        &mut self,
+        next: Option<ClassicalKeys>,
+    ) -> Result<EncryptionSettings, RegistryError> {
+        match next {
+            None => self
+                .storage
+                .read(|reader| reader.encryption_settings())
+                .map_err(unavailable)?,
+            Some(next) => self
+                .storage
+                .request(|reply| HostJob::SetEncryptionSettings(next, reply))
+                .map_err(unavailable),
+        }
+    }
+
+    /// The core's device counts (see [`HostJob::EncryptionKeyCounts`]) and
+    /// the setting.
+    pub(crate) fn encryption_key_counts(&mut self) -> Result<EncryptionKeyCounts, RegistryError> {
+        let (total, published) = self
+            .storage
+            .request(HostJob::EncryptionKeyCounts)
+            .map_err(unavailable)?;
+        let classical_keys = self.encryption_settings(None)?.classical_keys;
+        Ok(EncryptionKeyCounts::new(total, published, classical_keys))
     }
 
     /// The latest session revocation mark recorded for `principal`.

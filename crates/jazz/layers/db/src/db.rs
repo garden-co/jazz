@@ -91,6 +91,9 @@ pub(crate) mod row_history;
 pub mod shard;
 pub use crate::names::LensEffects;
 pub use crate::options::REMOTE_LINK_ATTEMPT_WINDOW;
+/// The encryption stage a [`SyncMessage::EncryptionStage`] carries (see
+/// [`Db::encryption_stage`]).
+pub use crate::protocol::EncryptionStage;
 use crate::result_tree::{ResultNode, ResultRelation, ResultTree};
 pub use crate::values::CurrentRow;
 use crate::values::{
@@ -2273,6 +2276,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 failing_ticks: Default::default(),
                 replayed_commits: Cell::default(),
                 echo_probes: Cell::default(),
+                encryption_stage: Cell::default(),
+                encryption_stage_version: Cell::default(),
                 next_advice: Cell::new(sync::fresh_advice_base()),
                 upstream: RefCell::default(),
                 transports: RefCell::default(),
@@ -12230,6 +12235,10 @@ struct Store<
     /// Echoes a serving pass examined to match its images (see
     /// `Db::echo_probes`).
     echo_probes: Cell<u64>,
+    /// See `Db::encryption_stage`.
+    encryption_stage: Cell<Option<crate::protocol::EncryptionStage>>,
+    /// See `Db::encryption_stage_version`.
+    encryption_stage_version: Cell<u64>,
     released_reads: RefCell<Vec<sync::ReadCleanup>>,
     /// Schema available to synchronous callers while execution is suspended.
     published_schema: RefCell<Rc<Schema>>,
