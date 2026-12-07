@@ -180,8 +180,9 @@ fn metrics(handle: &JazzHandle) -> Value {
 }
 
 /// Sets task `id`'s body to `text`, as an edit of `edited_from`. A partial
-/// edit doesn't wait for a key (it fails `key-pending` at once), so this
-/// tries again, as an app would after `keysDeliver`.
+/// edit doesn't wait for a key: it fails at once, reported as "no such row"
+/// (as for a row this device can't see), so this tries again, as an app
+/// would after `keysDeliver`.
 fn edit_text(handle: &JazzHandle, id: &str, edited_from: &str, text: &str) {
     let end = std::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -194,7 +195,8 @@ fn edit_text(handle: &JazzHandle, id: &str, edited_from: &str, text: &str) {
         ) {
             Ok(()) => return,
             Err(error)
-                if error.to_string().contains("key-pending") && std::time::Instant::now() < end =>
+                if error.to_string().contains("no tasks row")
+                    && std::time::Instant::now() < end =>
             {
                 eprintln!("edit {text:?}: {error}; trying again");
                 std::thread::sleep(Duration::from_millis(100));

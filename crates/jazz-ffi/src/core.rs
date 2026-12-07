@@ -921,8 +921,7 @@ impl Core {
                 .update_with_edits(&name, id, cells, edits)
                 .map_err(|error| match error.into_original() {
                     // As jazz-app-support reports an edit of a row this client
-                    // cannot see; `key-pending` and `merge-pending` keep
-                    // their reason.
+                    // cannot see; `merge-pending` keeps its reason.
                     jazz_app_support::jazz::tools::JazzError::Write(message)
                         if jazz_app_support::row_not_observed(&message) =>
                     {
