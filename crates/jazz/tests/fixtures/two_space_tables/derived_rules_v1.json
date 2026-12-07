@@ -1,0 +1,4631 @@
+{
+  "allowAccountReset": {
+    "__e2ee_account_identities": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "ledgerVersion",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "type": "Literal",
+                "value": {
+                  "type": "BigInt",
+                  "value": "1"
+                }
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "exprs": [
+                    {
+                      "column": "generation",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "BigInt",
+                          "value": "0"
+                        }
+                      }
+                    },
+                    {
+                      "column": "id",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "path": ["user"],
+                        "type": "SessionRef"
+                      }
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "generation",
+                      "op": "Gt",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "BigInt",
+                          "value": "0"
+                        }
+                      }
+                    },
+                    {
+                      "op": "Ne",
+                      "path": ["authMode"],
+                      "type": "SessionCmp",
+                      "value": {
+                        "type": "Text",
+                        "value": "device-account"
+                      }
+                    }
+                  ],
+                  "type": "And"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_account_keys": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_account_roots": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "deviceId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "epochId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "epochId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "generation",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "generation"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "ledgerVersion",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "ledgerVersion"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "type": "InsertedByThisTransaction"
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_account_identities",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_account_successors": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "remove-device"
+                        }
+                      }
+                    },
+                    {
+                      "condition": {
+                        "exprs": [
+                          {
+                            "column": "id",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["__jazz_outer_row", "removedDeviceId"],
+                              "type": "SessionRef"
+                            }
+                          },
+                          {
+                            "column": "$createdBy.account",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["user"],
+                              "type": "SessionRef"
+                            }
+                          }
+                        ],
+                        "type": "And"
+                      },
+                      "table": "__e2ee_device_requests",
+                      "type": "Exists"
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "retire-recovery-root"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_commitments": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "exprs": [
+                {
+                  "condition": {
+                    "exprs": [
+                      {
+                        "column": "id",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["__jazz_outer_row", "subjectId"],
+                          "type": "SessionRef"
+                        }
+                      },
+                      {
+                        "column": "$createdBy.account",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["user"],
+                          "type": "SessionRef"
+                        }
+                      }
+                    ],
+                    "type": "And"
+                  },
+                  "table": "__e2ee_device_requests",
+                  "type": "Exists"
+                },
+                {
+                  "condition": {
+                    "exprs": [
+                      {
+                        "column": "id",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["__jazz_outer_row", "subjectId"],
+                          "type": "SessionRef"
+                        }
+                      },
+                      {
+                        "column": "accountId",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["user"],
+                          "type": "SessionRef"
+                        }
+                      }
+                    ],
+                    "type": "And"
+                  },
+                  "table": "__e2ee_recovery_roots",
+                  "type": "Exists"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_approvals": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "challengeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_challenges",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_challenges": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_deliveries": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "challengeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_challenges",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_keys": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "publicKey",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "publicKey"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "mechanism",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "mechanism"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "version",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "version"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "signingPublicKey",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signingPublicKey"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "signingMechanism",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signingMechanism"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "signingVersion",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signingVersion"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_proofs": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "challengeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_challenges",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_removal_requests": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_requests": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_members": {
+      "delete": {
+        "using": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "exprs": [
+                {
+                  "id_column": "identifier",
+                  "operation": "Select",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                },
+                {
+                  "id_column": "identifier",
+                  "operation": "Update",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                }
+              ],
+              "type": "And"
+            }
+          ],
+          "type": "Or"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "exprs": [
+                {
+                  "id_column": "identifier",
+                  "operation": "Select",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                },
+                {
+                  "id_column": "identifier",
+                  "operation": "Update",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                }
+              ],
+              "type": "And"
+            },
+            {
+              "exprs": [
+                {
+                  "column": "accountId",
+                  "op": "Eq",
+                  "type": "Cmp",
+                  "value": {
+                    "path": ["user"],
+                    "type": "SessionRef"
+                  }
+                },
+                {
+                  "exprs": [
+                    {
+                      "exprs": [
+                        {
+                          "column": "scopeId",
+                          "op": "Eq",
+                          "type": "Cmp",
+                          "value": {
+                            "table": "folders",
+                            "type": "TableIdentity"
+                          }
+                        },
+                        {
+                          "condition": {
+                            "exprs": [
+                              {
+                                "column": "id",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["__jazz_outer_row", "identifier"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "column": "$createdBy.account",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["user"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "type": "InsertedByThisTransaction"
+                              }
+                            ],
+                            "type": "And"
+                          },
+                          "table": "folders",
+                          "type": "Exists"
+                        }
+                      ],
+                      "type": "And"
+                    },
+                    {
+                      "exprs": [
+                        {
+                          "column": "scopeId",
+                          "op": "Eq",
+                          "type": "Cmp",
+                          "value": {
+                            "table": "rooms",
+                            "type": "TableIdentity"
+                          }
+                        },
+                        {
+                          "condition": {
+                            "exprs": [
+                              {
+                                "column": "id",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["__jazz_outer_row", "identifier"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "column": "$createdBy.account",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["user"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "type": "InsertedByThisTransaction"
+                              }
+                            ],
+                            "type": "And"
+                          },
+                          "table": "rooms",
+                          "type": "Exists"
+                        }
+                      ],
+                      "type": "And"
+                    }
+                  ],
+                  "type": "Or"
+                }
+              ],
+              "type": "And"
+            }
+          ],
+          "type": "Or"
+        }
+      },
+      "select": {
+        "using": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            }
+          ],
+          "type": "Or"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_public_account_successors": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "remove-device"
+                        }
+                      }
+                    },
+                    {
+                      "condition": {
+                        "exprs": [
+                          {
+                            "column": "id",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["__jazz_outer_row", "removedDeviceId"],
+                              "type": "SessionRef"
+                            }
+                          },
+                          {
+                            "column": "$createdBy.account",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["user"],
+                              "type": "SessionRef"
+                            }
+                          }
+                        ],
+                        "type": "And"
+                      },
+                      "table": "__e2ee_device_requests",
+                      "type": "Exists"
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "retire-recovery-root"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
+                }
+              ],
+              "type": "Or"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "id"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "type": "InsertedByThisTransaction"
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_account_successors",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_public_device_approvals": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "id"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "type": "InsertedByThisTransaction"
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_approvals",
+              "type": "Exists"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "column": "recoveryRootId",
+                  "type": "IsNull"
+                },
+                {
+                  "condition": {
+                    "exprs": [
+                      {
+                        "column": "id",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["__jazz_outer_row", "recoveryRootId"],
+                          "type": "SessionRef"
+                        }
+                      },
+                      {
+                        "column": "accountId",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["user"],
+                          "type": "SessionRef"
+                        }
+                      }
+                    ],
+                    "type": "And"
+                  },
+                  "table": "__e2ee_recovery_roots",
+                  "type": "Exists"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_recovery_deliveries": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "rootId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_recovery_roots",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_recovery_roots": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_space_deliveries": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "recipientAccountId"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "column": "senderAccountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "condition": {
+            "exprs": [
+              {
+                "column": "scopeId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "scopeId"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "identifier",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "identifier"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "accountId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["user"],
+                  "type": "SessionRef"
+                }
+              }
+            ],
+            "type": "And"
+          },
+          "table": "__e2ee_members",
+          "type": "Exists"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_space_successors": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Select",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Update",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "column": "authorAccountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "condition": {
+            "exprs": [
+              {
+                "column": "scopeId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "scopeId"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "identifier",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "identifier"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "accountId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["user"],
+                  "type": "SessionRef"
+                }
+              }
+            ],
+            "type": "And"
+          },
+          "table": "__e2ee_members",
+          "type": "Exists"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_spaces": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Select",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Update",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "column": "creatorAccountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "condition": {
+            "exprs": [
+              {
+                "column": "scopeId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "scopeId"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "identifier",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "identifier"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "accountId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["user"],
+                  "type": "SessionRef"
+                }
+              }
+            ],
+            "type": "And"
+          },
+          "table": "__e2ee_members",
+          "type": "Exists"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    }
+  },
+  "default": {
+    "__e2ee_account_identities": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "ledgerVersion",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "type": "Literal",
+                "value": {
+                  "type": "BigInt",
+                  "value": "1"
+                }
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "column": "generation",
+                  "op": "Eq",
+                  "type": "Cmp",
+                  "value": {
+                    "type": "Literal",
+                    "value": {
+                      "type": "BigInt",
+                      "value": "0"
+                    }
+                  }
+                },
+                {
+                  "column": "id",
+                  "op": "Eq",
+                  "type": "Cmp",
+                  "value": {
+                    "path": ["user"],
+                    "type": "SessionRef"
+                  }
+                }
+              ],
+              "type": "And"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_account_keys": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_account_roots": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "deviceId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "epochId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "epochId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "generation",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "generation"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "ledgerVersion",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "ledgerVersion"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "type": "InsertedByThisTransaction"
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_account_identities",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_account_successors": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "remove-device"
+                        }
+                      }
+                    },
+                    {
+                      "condition": {
+                        "exprs": [
+                          {
+                            "column": "id",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["__jazz_outer_row", "removedDeviceId"],
+                              "type": "SessionRef"
+                            }
+                          },
+                          {
+                            "column": "$createdBy.account",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["user"],
+                              "type": "SessionRef"
+                            }
+                          }
+                        ],
+                        "type": "And"
+                      },
+                      "table": "__e2ee_device_requests",
+                      "type": "Exists"
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "retire-recovery-root"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_commitments": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "exprs": [
+                {
+                  "condition": {
+                    "exprs": [
+                      {
+                        "column": "id",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["__jazz_outer_row", "subjectId"],
+                          "type": "SessionRef"
+                        }
+                      },
+                      {
+                        "column": "$createdBy.account",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["user"],
+                          "type": "SessionRef"
+                        }
+                      }
+                    ],
+                    "type": "And"
+                  },
+                  "table": "__e2ee_device_requests",
+                  "type": "Exists"
+                },
+                {
+                  "condition": {
+                    "exprs": [
+                      {
+                        "column": "id",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["__jazz_outer_row", "subjectId"],
+                          "type": "SessionRef"
+                        }
+                      },
+                      {
+                        "column": "accountId",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["user"],
+                          "type": "SessionRef"
+                        }
+                      }
+                    ],
+                    "type": "And"
+                  },
+                  "table": "__e2ee_recovery_roots",
+                  "type": "Exists"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_approvals": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "challengeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_challenges",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_challenges": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_deliveries": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "challengeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_challenges",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_keys": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "publicKey",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "publicKey"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "mechanism",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "mechanism"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "version",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "version"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "signingPublicKey",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signingPublicKey"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "signingMechanism",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signingMechanism"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "signingVersion",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signingVersion"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_proofs": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "challengeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_challenges",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_removal_requests": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_device_requests": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_members": {
+      "delete": {
+        "using": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "exprs": [
+                {
+                  "id_column": "identifier",
+                  "operation": "Select",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                },
+                {
+                  "id_column": "identifier",
+                  "operation": "Update",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                }
+              ],
+              "type": "And"
+            }
+          ],
+          "type": "Or"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "exprs": [
+                {
+                  "id_column": "identifier",
+                  "operation": "Select",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                },
+                {
+                  "id_column": "identifier",
+                  "operation": "Update",
+                  "table_column": "scopeId",
+                  "tables": ["folders", "rooms"],
+                  "type": "InheritsFrom"
+                }
+              ],
+              "type": "And"
+            },
+            {
+              "exprs": [
+                {
+                  "column": "accountId",
+                  "op": "Eq",
+                  "type": "Cmp",
+                  "value": {
+                    "path": ["user"],
+                    "type": "SessionRef"
+                  }
+                },
+                {
+                  "exprs": [
+                    {
+                      "exprs": [
+                        {
+                          "column": "scopeId",
+                          "op": "Eq",
+                          "type": "Cmp",
+                          "value": {
+                            "table": "folders",
+                            "type": "TableIdentity"
+                          }
+                        },
+                        {
+                          "condition": {
+                            "exprs": [
+                              {
+                                "column": "id",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["__jazz_outer_row", "identifier"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "column": "$createdBy.account",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["user"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "type": "InsertedByThisTransaction"
+                              }
+                            ],
+                            "type": "And"
+                          },
+                          "table": "folders",
+                          "type": "Exists"
+                        }
+                      ],
+                      "type": "And"
+                    },
+                    {
+                      "exprs": [
+                        {
+                          "column": "scopeId",
+                          "op": "Eq",
+                          "type": "Cmp",
+                          "value": {
+                            "table": "rooms",
+                            "type": "TableIdentity"
+                          }
+                        },
+                        {
+                          "condition": {
+                            "exprs": [
+                              {
+                                "column": "id",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["__jazz_outer_row", "identifier"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "column": "$createdBy.account",
+                                "op": "Eq",
+                                "type": "Cmp",
+                                "value": {
+                                  "path": ["user"],
+                                  "type": "SessionRef"
+                                }
+                              },
+                              {
+                                "type": "InsertedByThisTransaction"
+                              }
+                            ],
+                            "type": "And"
+                          },
+                          "table": "rooms",
+                          "type": "Exists"
+                        }
+                      ],
+                      "type": "And"
+                    }
+                  ],
+                  "type": "Or"
+                }
+              ],
+              "type": "And"
+            }
+          ],
+          "type": "Or"
+        }
+      },
+      "select": {
+        "using": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            }
+          ],
+          "type": "Or"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_public_account_successors": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "remove-device"
+                        }
+                      }
+                    },
+                    {
+                      "condition": {
+                        "exprs": [
+                          {
+                            "column": "id",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["__jazz_outer_row", "removedDeviceId"],
+                              "type": "SessionRef"
+                            }
+                          },
+                          {
+                            "column": "$createdBy.account",
+                            "op": "Eq",
+                            "type": "Cmp",
+                            "value": {
+                              "path": ["user"],
+                              "type": "SessionRef"
+                            }
+                          }
+                        ],
+                        "type": "And"
+                      },
+                      "table": "__e2ee_device_requests",
+                      "type": "Exists"
+                    }
+                  ],
+                  "type": "And"
+                },
+                {
+                  "exprs": [
+                    {
+                      "column": "action",
+                      "op": "Eq",
+                      "type": "Cmp",
+                      "value": {
+                        "type": "Literal",
+                        "value": {
+                          "type": "Text",
+                          "value": "retire-recovery-root"
+                        }
+                      }
+                    },
+                    {
+                      "column": "removedDeviceId",
+                      "type": "IsNull"
+                    }
+                  ],
+                  "type": "And"
+                }
+              ],
+              "type": "Or"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "id"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "type": "InsertedByThisTransaction"
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_account_successors",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_public_device_approvals": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "id"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "type": "InsertedByThisTransaction"
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_approvals",
+              "type": "Exists"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "deviceId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            },
+            {
+              "exprs": [
+                {
+                  "column": "recoveryRootId",
+                  "type": "IsNull"
+                },
+                {
+                  "condition": {
+                    "exprs": [
+                      {
+                        "column": "id",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["__jazz_outer_row", "recoveryRootId"],
+                          "type": "SessionRef"
+                        }
+                      },
+                      {
+                        "column": "accountId",
+                        "op": "Eq",
+                        "type": "Cmp",
+                        "value": {
+                          "path": ["user"],
+                          "type": "SessionRef"
+                        }
+                      }
+                    ],
+                    "type": "And"
+                  },
+                  "table": "__e2ee_recovery_roots",
+                  "type": "Exists"
+                }
+              ],
+              "type": "Or"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_recovery_deliveries": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "rootId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_recovery_roots",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "column": "$createdBy.account",
+          "op": "Eq",
+          "type": "Cmp",
+          "value": {
+            "path": ["user"],
+            "type": "SessionRef"
+          }
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_recovery_roots": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "column": "accountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "id",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "signerId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "$createdBy.account",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_device_requests",
+              "type": "Exists"
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "path": ["authMode"],
+          "type": "SessionInList",
+          "values": [
+            {
+              "type": "Text",
+              "value": "device-account"
+            },
+            {
+              "type": "Text",
+              "value": "external"
+            }
+          ]
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_space_deliveries": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "recipientAccountId"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "column": "senderAccountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "condition": {
+            "exprs": [
+              {
+                "column": "scopeId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "scopeId"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "identifier",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "identifier"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "accountId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["user"],
+                  "type": "SessionRef"
+                }
+              }
+            ],
+            "type": "And"
+          },
+          "table": "__e2ee_members",
+          "type": "Exists"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_space_successors": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Select",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Update",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "column": "authorAccountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "condition": {
+            "exprs": [
+              {
+                "column": "scopeId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "scopeId"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "identifier",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "identifier"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "accountId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["user"],
+                  "type": "SessionRef"
+                }
+              }
+            ],
+            "type": "And"
+          },
+          "table": "__e2ee_members",
+          "type": "Exists"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    },
+    "__e2ee_spaces": {
+      "delete": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": null
+      },
+      "insert": {
+        "using": null,
+        "with_check": {
+          "exprs": [
+            {
+              "condition": {
+                "exprs": [
+                  {
+                    "column": "scopeId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "scopeId"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "identifier",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["__jazz_outer_row", "identifier"],
+                      "type": "SessionRef"
+                    }
+                  },
+                  {
+                    "column": "accountId",
+                    "op": "Eq",
+                    "type": "Cmp",
+                    "value": {
+                      "path": ["user"],
+                      "type": "SessionRef"
+                    }
+                  }
+                ],
+                "type": "And"
+              },
+              "table": "__e2ee_members",
+              "type": "Exists"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Select",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "id_column": "identifier",
+              "operation": "Update",
+              "table_column": "scopeId",
+              "tables": ["folders", "rooms"],
+              "type": "InheritsFrom"
+            },
+            {
+              "column": "creatorAccountId",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            },
+            {
+              "column": "$createdBy.account",
+              "op": "Eq",
+              "type": "Cmp",
+              "value": {
+                "path": ["user"],
+                "type": "SessionRef"
+              }
+            }
+          ],
+          "type": "And"
+        }
+      },
+      "select": {
+        "using": {
+          "condition": {
+            "exprs": [
+              {
+                "column": "scopeId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "scopeId"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "identifier",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["__jazz_outer_row", "identifier"],
+                  "type": "SessionRef"
+                }
+              },
+              {
+                "column": "accountId",
+                "op": "Eq",
+                "type": "Cmp",
+                "value": {
+                  "path": ["user"],
+                  "type": "SessionRef"
+                }
+              }
+            ],
+            "type": "And"
+          },
+          "table": "__e2ee_members",
+          "type": "Exists"
+        },
+        "with_check": null
+      },
+      "update": {
+        "using": {
+          "type": "False"
+        },
+        "with_check": {
+          "type": "False"
+        }
+      }
+    }
+  }
+}

@@ -187,3 +187,43 @@ with a persistent driver, the `"global"` durability tier,
 older servers) and
 the `deploy-fixture.mjs` catalogue deploy. A release that renames any of these needs
 matching edits to `mixed-version.mjs` and `mixed-version-client.mjs`.
+
+## E2EE delivery compaction across releases
+
+`e2ee-compaction-mixed.mjs` checks that clients of a released version keep
+working in an encrypted app whose backend moved to system policies 2, where
+newer clients delete superseded key deliveries. It installs the released
+`jazz-tools` from npm (`--old`, default `2.0.0-beta.6`) and uses this
+checkout's `packages/jazz-tools` as the candidate, so build it first:
+
+```sh
+pnpm install && pnpm --filter jazz-tools build:runtime
+node dev/release-acceptance/e2ee-compaction-mixed.mjs
+```
+
+The released CLI writes the app. The candidate's `migrations create` moves it
+to system policies 2, and the released CLI then refuses the moved app at every
+command that reads its files (naming `migrations/system-policies.ts`, or
+`jazz.app.json`'s `systemPolicies` for `schema compile`) without writing
+anything.
+Then the script runs both directions:
+
+- The candidate's backend serves first the released files, then the moved
+  ones on the same store. The released client makes and rotates a room, and a
+  fresh device and a new member of that release read it all, while the
+  candidate's client rotates and compacts.
+- The released backend refuses the moved files, so the app stays on system
+  policies 1. On the released files the candidate's clients share a room with
+  the released one both ways, their `compact` is refused, and their rotations
+  delete nothing.
+
+`--direction candidate-server` or `released-server` runs one of them. The
+steps are in the script's header. Each prints `PASS` or `FAIL`. The first failure stops the run with exit
+code 1. `--old-project` and `--new-project` take projects that already install
+each version, such as one made from a release candidate's packed tarballs with
+npm `overrides`. `--work` keeps the app, the stores and the projects in a
+directory of your choice.
+
+CI can run it in the adopter gate beside `bed.sh`, with `--new-project`
+pointing at the RC tarballs `fetch-rc.sh` installs, or in a job after
+`build:runtime` on the merge group. It needs npm access to the registry.

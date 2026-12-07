@@ -1105,7 +1105,10 @@ The responder opens a resumed read one of three ways:
   a flat join, an aggregate, a relation or a history read, the
   session has its own claims (policies read them, and they are not part of
   what the client resumes from), `since` is past what the store serves (a
-  reset store), or `since` is at or before the current schema's activation.
+  reset store), `since` is at or before the current schema's activation, or
+  `since` is below the newest delete the store purged of a table the read
+  depends on (ch. 4 §4.9, `INV-HIST-31`): no version after `since` records
+  that delete, so a resume would leave the replica's copy of the row live.
   The opening ships the whole result (`INV-SYNC-24`).
 - **Since**, when no membership input moved: no table the read, its supporting
   rows or their policies read has a version after `since`. The opening ships

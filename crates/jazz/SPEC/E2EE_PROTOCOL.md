@@ -435,7 +435,7 @@ policy may only test the members table with `exists` (R13). Every row carries th
 | `__e2ee_members`          | `scopeId`, `identifier`, `accountId`                                                                                                                                                 | random | `accountId` is a member of the space. Inserted by an updater, or by the space creator for itself; deleted by an updater or by `accountId` itself (R12). |
 | `__e2ee_spaces`           | `scopeId`, `identifier`, `creatorAccountId`, `deviceId`, `accountEpochId`, `epochId`, `mechanism`, `version`, `verification`, `accountEnvelope`, `signature`                         | random | A space root candidate: the first key version. Written by an updater (§3.2).                                                                            |
 | `__e2ee_space_successors` | `scopeId`, `identifier`, `predecessor`, `historyEpochId`, `epochId`, `authorAccountId`, `authorDeviceId`, `authorEpochId`, `verification`, `history`, `accountEnvelope`, `signature` | random | A rotation: the next key version, linked to the previous one. Written by an updater (§3.5).                                                             |
-| `__e2ee_space_deliveries` | `scopeId`, `identifier`, `keyEpochId`, `senderAccountId`, `recipientAccountId`, `recipientAccountEpochId`, `envelope`                                                                | random | A key version sealed to a member's account. Written by a member that holds it, to a member (§3.4).                                                      |
+| `__e2ee_space_deliveries` | `scopeId`, `identifier`, `keyEpochId`, `senderAccountId`, `recipientAccountId`, `recipientAccountEpochId`, `envelope`                                                                | random | A key version sealed to a member's account. Written by a member that holds it, to a member (§3.4); deleted once superseded (R19, §3.5).                 |
 
 **The members table** is the one internal table the application uses
 directly. It appears in generated client code; the application reads it (for
@@ -584,7 +584,8 @@ the internal tables.
 
 All E2EE tables:
 
-- R1. No update by any writer, and no delete except of member rows (R12).
+- R1. No update by any writer, and no delete except of member rows (R12)
+  and of superseded deliveries (R19).
   Policies alone cannot say "ever": system and trusted-backend writes bypass
   policies, so core refuses these updates and deletes for every writer, as a
   system-table rule outside the policies ([core hooks](E2EE_CORE_HOOKS.md)
@@ -814,6 +815,51 @@ read policy).
   session that is not a member never holds a space key it wrote itself.
 - R17. **Deliver.** Insert into `__e2ee_space_deliveries` iff
   member(session account) and member(`recipientAccountId`).
+- R19. **Delete a delivery** (system policies version 2 and later; under
+  version 1 core refuses every delivery delete before any policy). A
+  successor of the delivery's address is
+  **ordinary after** version `k` when its `predecessor` and `historyEpochId`
+  are both `k`. A session may delete a delivery of version `k` to account `R`
+  iff all of these hold in the state before the transaction's own writes
+  (as for a member row, R12):
+  1. member(session account);
+  2. the address has a successor that is ordinary after `k`; and
+  3. `R` has no member row for the address, or `R` holds a later version that
+     a run of ordinary successors reaches from `k`: following successors
+     ordinary after `k`, then ordinary after each version reached, one of
+     them was written by `R` (`authorAccountId`), or a live delivery of the
+     version it creates names `R`.
+
+  Conditions 1 and 2 are the derived delete policy; core checks condition 3
+  beside it ([core hooks](E2EE_CORE_HOOKS.md) H7). Condition 3 is why **no
+  session can delete a recipient's current delivery** while the chain is
+  honest: not another member, not an updater, and not the recipient itself.
+  Without it, any member could take away the one envelope another member's
+  new device needs, including that of a member still waiting for the next
+  version. A client's own rule is not enough, since a member can send any
+  delete. The current version has no successor, so its deliveries stay,
+  a removed member's included. A recovery successor is not ordinary after
+  any version it skips or follows, so it ends the run: a later version
+  reached only across it does not count, and a version it follows keeps its
+  deliveries. §8 says what the server cannot check.
+
+  The check costs two indexed lookups per version walked (the successors
+  after it, then `R`'s delivery of the version each creates), so it grows
+  with the versions walked, not with the rows stored. Because the run may be
+  any length, deleting `R`'s delivery of `k + 1` first does not stop a later
+  delete of `k` while `R` holds a still later version. System and
+  trusted-backend writes bypass conditions 1–3, as they bypass the member
+  rows' delete policy.
+
+  Required tests: a delete of a current delivery is refused for another
+  member and for its recipient, also while the recipient lags a rotation;
+  so is one whose recipient's later delivery is reached only across a
+  recovery rotation, a delete by a non-member, and a delete in the same
+  transaction as the successor or delivery that would allow it; a
+  superseded delivery is deleted in mergeable, serializable and handle
+  transactions; updates and restores stay refused; and the check's work does
+  not grow with rows it does not walk.
+
 - R18. Application tables keep their own read and write policies.
   Membership (R12, through `M(T)` in R13) is the cryptographic entitlement
   to everything in the space: every member receives the keys. Further
@@ -1044,8 +1090,9 @@ added by an updater.
 
 Application-wide encryption settings live in an optional top-level
 `encryption` object of `jazz.app.json`, beside `tables`: `allowAccountReset`
-(boolean, default `false`, §2.11) and `mechanisms` (selection and
-allow-list, §0). Like the per-table entries, it is client and deploy
+(boolean, default `false`, §2.11), `mechanisms` (selection and
+allow-list, §0) and `systemPolicies` (the version of the derived
+policies R1–R17, default 1; E2EE_SCHEMA_CHANGES.md §2). Like the per-table entries, it is client and deploy
 metadata, outside the schema hash, carried in the deploy request:
 
 ```json
@@ -2568,6 +2615,132 @@ lost: members report its cells `key-pending` indefinitely. A recovery
 rotation needs at least one held version; with none, the remedy is a new
 space (§8).
 
+**Compaction.** Rotations leave one delivery per member per version.
+**Compaction** deletes those that no device needs any more, so that a space's
+live deliveries grow with its members, not with members × rotations. It
+deletes delivery rows only; roots and successors, the chain, are never
+deleted. A client deletes a delivery of version `k` to account `R` only when,
+at one cut:
+
+1. **A later version opens `k`.** `R` has an envelope of a later version `j`
+   such that every successor from `j` down to `k + 1` is ordinary after its
+   predecessor (R19), and the compactor holds the key of each of those
+   versions, so it has unwrapped every `history` link from `j` down to `k`
+   and verified each marker (§3.3). The envelope is the `accountEnvelope` of
+   `j`'s successor when `R` wrote it, or a delivery of `j` to `R` after the
+   root's position, and it names an account epoch of `R`'s current
+   generation (the test of "who lacks a key", §3.4).
+2. **Or `R` is gone:** it has no member row. Condition 1's run must still
+   exist and be held up to at least `k + 1`. A client that cannot decode one
+   of the space's member rows does not use this clause, since an account
+   that seems to have no member row may have one.
+3. **`k` is not a skipped version** (§3.3).
+
+So a client keeps:
+
+- every delivery of the **current version**. The needs-rotation mark, key
+  holders and "who lacks a key" read these, so compaction changes none of
+  them and never causes a delivery. A removed member's current delivery is
+  the mark's evidence; after the next rotation it is superseded like any
+  other;
+- every delivery of a **version a recovery rotation follows**, removed
+  members' included: no `history` link opens it;
+- every delivery of a **version a recovery rotation skipped**, including
+  versions further inside the skipped range that a kept delivery would open:
+  holders deliver a skipped version to any member without an envelope of that
+  exact version (§3.4), so a holder that learns of the delete would send it
+  again (§8);
+- the deliveries below a **link the compactor has not verified**, such as a
+  broken history (§3.4): devices there may depend on older deliveries;
+- the deliveries of a member that holds nothing newer in the run, and of a
+  member whose account history the client cannot evaluate or finds
+  contradictory (§3.4).
+
+Whatever is deleted, `R`'s newest envelope in the ordinary run is kept, so a
+device of `R` with no local state still reaches every version it reached
+before. Like every rule over envelope metadata, this cannot tell whether that
+envelope opens (§3.4, §8). The server's rule (R19) is looser than this one: it
+does not check envelopes or generations and does not know which versions were
+skipped, so keeping skipped versions' deliveries is the client's rule alone.
+Past a successor the client cannot evaluate (§3.3, "Unresolved history") the
+space is left as it is.
+
+Only an app on system policies version 2 or later (`encryption.systemPolicies`,
+R19) compacts. On version 1 neither moment below does anything or reports
+anything, and an explicit call fails as unsupported without reading or
+writing.
+
+Compaction is online only, and nothing is queued. Each transaction is
+serializable, deletes at most 100 deliveries, and reads at one cut the chain,
+the space's member rows, the deliveries the rule looks at and the members'
+public account histories, so a rotation, a membership change or an account
+reset after that cut refuses it and the client reads again; of two compactors
+racing, the second re-reads and finds nothing. A delete never shares the
+transaction of the delivery or successor that allows it (R19). It runs at two
+moments:
+
+- **after a delivery pass** (§3.4) over the space ends with nothing left to
+  deliver, on a device of the account that wrote the current version's
+  successor, when that is an ordinary rotation. It compacts the version that
+  successor replaced and any older version with deliveries left; once
+  nothing is left, this adds to reading the chain and member rows one
+  row-ID probe per 100 older versions and one indexed read of the replaced
+  version's deliveries. Authorship comes from the chain, so an author that
+  went offline finishes on a later pass. Only one account acts, so members
+  do not race. Once the step has run to completion for a version, later
+  passes in the same run usually skip it until the next rotation, to save
+  reads. Skipping is not a promise: any later step or pass of the author,
+  including one for a version whose step already ran or one racing it,
+  may delete what the rule allows at its own cut. So an older delivery
+  that reaches the server again after the step may be deleted by any such
+  step once its recipient holds a newer version of the same ordinary run;
+  otherwise it waits for the author's next rotation, its next start or an
+  explicit `compact`. A member still waiting for the new version keeps
+  its older delivery: every transaction decides what it deletes from its
+  own read, never from an earlier step's;
+- **`db.encryption.keys.compact(space)`**, by any member, for the versions
+  its keys let it check. It takes superseded versions oldest first, at most
+  100 transactions per call, and returns `{deleted, complete}`; `complete` is
+  false when it stopped at that bound. It covers spaces that existed before
+  compaction and what an author that never returned left behind. A
+  non-member gets `not-a-member`. A transaction reads the deliveries of the
+  version it compacts and, when that version has any left, those of the next
+  version. A member the next version leaves waiting (one removed and added
+  back, or not yet served) is read further alone, in one indexed read of that
+  member's deliveries of the space. So a transaction reads two versions'
+  deliveries and those members' own, however many versions lie above.
+
+**After a refusal.** When the authority rejects a compaction transaction for
+any reason but a conflict (a policy denial, or an older server's refusal of
+every delivery delete, which gives no reason), the step after a pass stops
+compacting that space while the client runs; an explicit `compact` always
+attempts and returns the refusal. As for rotation, this is kept only in
+memory. A failure of the step after a pass leaves the pass's outcome,
+deliveries and keys as they are and is reported as a `compaction-failed`
+encryption event `{space, reason}`.
+
+**Reclaiming storage.** A delete alone frees nothing: Jazz keeps a deleted
+row's tombstone and its history image. For this table only, the authority
+removes both once the delete is older than a horizon
+(`JAZZ_PURGE_HORIZON_MS`, 30 days by default) and after it has sent the
+deleted image to the sessions watching the row. A replica resumes its reads
+as usual unless a delete was purged after the position it resumes from; then
+it reads the affected results afresh, in full.
+Replicas and relays purge nothing. The rules for reads around a purge,
+including the refusal of history reads of this table on the authority, are in
+[history](4_history_merging.md) §4.9, "Purged deletions", and
+[sync](8_sync_protocol.md) §8.11.
+
+Required behavioural tests: after a rotation and its deliveries, the author's
+pass deletes the replaced version's deliveries and a new device of a
+recipient reads content under both versions; an author that goes offline
+partway finishes on its next start; two compactors race safely; `compact`
+clears a long run oldest first without stranding an older delivery; current
+deliveries, those of a lagging member, and those of skipped and
+recovery-followed versions stay; later passes write no delivery because of
+compaction; and a refusal, with or without a reason, is not retried
+automatically and stops no rotation or delivery.
+
 **Removal.** To remove a member, an updater deletes the member's rows
 (R12). Jazz then stops sending that account the space's rows (the space
 row's read rule comes from members, R13), no delivery to it is accepted
@@ -2673,10 +2846,19 @@ is made or abandoned.
 - Adding a member costs one delivery, by one holder; each holder
   device re-evaluates at a cost proportional to the members. Holders
   racing to deliver write one delivery: the first to commit wins (§3.4).
-- Deliveries are never deleted (R1): the server stores one per member per
-  version (1,000 rotations of a 1,000-member space leave a million rows),
-  but a device syncs only those of the current version and of skipped
-  versions it holds, plus every delivery addressed to its own account.
+- Superseded deliveries are deleted (§3.5, compaction). Without compaction
+  the server would hold one per member per version (1,000 rotations of a
+  1,000-member space leave a million rows). With it, the live rows are about
+  one per member for each version that must be kept (the current one, and
+  any skipped or recovery-followed ones), plus the older rows of members
+  still waiting for a newer version. Stored rows also include those deleted
+  within the purge horizon (§3.5), so storage grows with members × the
+  rotations of that horizon, not of the space's life. A rotation of 1,000
+  members adds about 999 deletes, in ten transactions, each of which also
+  reads the member rows and the members' public account histories. A device
+  syncs only the deliveries of the current version and of skipped versions
+  it holds, plus every delivery addressed to its own account. These are
+  design figures too.
 - A device removal marks every space whose current version the removed
   device could open; each is rotated by the next encrypted write of an
   updater (§2.8), at the cost above.
@@ -4103,6 +4285,50 @@ Limits:
   delivery to itself. The
   mark is conservative evidence, not proof of key possession. The
   application's remedy is removing that member.
+- **A member can delete other members' older deliveries early.** Any member
+  may delete a delivery R19 allows, and R19 cannot tell whether the
+  recipient's later envelope opens, names its current generation or comes
+  from a valid rotation, and it does not know skipped versions. Any member
+  can also insert a junk delivery of a later version to a recipient (R17) and
+  then delete that recipient's older one. A recipient with a working later
+  envelope loses nothing. One still waiting for a version that was never
+  delivered to it receives it from a holder's pass, and devices keep the keys
+  they hold. One whose only later envelope is junk loses the older delivery
+  its new devices could have used: they stay `key-pending`, for older content
+  too, until the next rotation. A deleted skipped-version delivery returns
+  only when a holder delivers it again (below, "When a deleted delivery is
+  sent again"), and the member can repeat the delete: a cost limit, like bad
+  deliveries (§3.4). The remedy is removing the member. Nothing here reveals
+  a key.
+- **An updater can make current deliveries look superseded.** The server
+  counts any successor row, valid or not. A member that may rotate can insert
+  a junk successor naming the current version as `predecessor` and
+  `historyEpochId`. After that, any member can delete a removed member's
+  current delivery, or a current member's once it has added a junk delivery
+  of the junk version to that member. Backend writes, which no policy or
+  delete rule checks, can delete any delivery directly.
+  - No delete gives anyone a key: a delivery is sealed to its recipient. For
+    a current member this is an availability limit only. A device of theirs
+    that does not hold the key stays `key-pending` until a member that holds
+    it delivers it again.
+  - A removed member's delivery is not restored, and with it can go the
+    needs-rotation mark it was evidence for (§3.5). We accept this. A member
+    that may rotate can already undermine rotation after a removal: by adding
+    the removed member again (whoever may rotate may write member rows), or
+    by publishing a rotation whose key it delivers to nobody else, so that
+    other devices do not hold the current version, do not check the mark and
+    keep writing under the version they hold. Compaction does not change who
+    can start this: it takes a member that may rotate, or a backend write.
+    Once the junk successor exists, any member can make the delete.
+- **When a deleted delivery is sent again.** A holder delivers it again only
+  once its client has learned of the delete, and today that is not automatic:
+  a read after the first in a serializable transaction does not drop rows
+  deleted on the server from the client's replica
+  ([#6399](https://github.com/garden-co/jazz/issues/6399)), so a delivery
+  pass can still count the recipient as holding the version. A client that
+  was watching the space when the delivery was deleted learns of it, as does
+  one that subscribes to the space's deliveries afterwards or starts with an
+  empty replica. Restarting with a replica stored on disk is not enough.
 - **Supported size.** The first release supports up to 1,000 members per
   space. Nothing enforces it (§3.8); beyond it, costs grow past what the
   first release is designed for, and members' apps are told
@@ -4241,9 +4467,9 @@ Limits:
   the same origin can read them.
 - Integrity of encrypted cells is not checked by the server: Jazz stores any
   bytes a permitted writer submits; readers detect and leave out bad cells.
-- **Internal records are never deleted** (R1), except member rows.
-  Deliveries grow with members and rotations (one per member per version on
-  the server; devices sync those of the current version and held skipped
-  versions, and those addressed to their own account, §3.8), and a deleted
-  space row or account leaves its records (§1.3). This is accepted for the
-  first release; the cost is to be measured with key-version growth.
+- **Internal records are never deleted** (R1), except member rows and
+  superseded deliveries (R19). Roots and successors grow with rotations, and
+  a deleted space row or account leaves its records (§1.3). This is accepted
+  for the first release; the cost is to be measured with key-version growth.
+  Compaction removes nothing a device already has: client stores are not
+  purged.

@@ -29,9 +29,9 @@ pub const MEMBERS: &str = crate::schema::MEMBERS_TABLE;
 /// A space root candidate: a space's first key version.
 pub const SPACES: &str = "__e2ee_spaces";
 /// A space rotation: the next key version.
-pub const SPACE_SUCCESSORS: &str = "__e2ee_space_successors";
+pub const SPACE_SUCCESSORS: &str = crate::schema::SPACE_SUCCESSORS_TABLE;
 /// A key version sealed to a member's account.
-pub const SPACE_DELIVERIES: &str = "__e2ee_space_deliveries";
+pub const SPACE_DELIVERIES: &str = crate::schema::SPACE_DELIVERIES_TABLE;
 
 pub const DEVICE_REQUESTS: &str = "__e2ee_device_requests";
 pub const DEVICE_KEYS: &str = "__e2ee_device_keys";
@@ -417,35 +417,78 @@ pub fn e2ee_system_tables_v1() -> Schema {
         .collect()
 }
 
+/// The test fixture version's added table.
 #[cfg(feature = "testing")]
-const TEST_EVENTS: &str = "__e2ee_test_events";
+pub const TEST_EVENTS: &str = "__e2ee_test_events";
 
-// Entries are append-only. Each successor adds tables or optional columns
-// to its predecessor. Position + 1 is the version in jazz.app.json.
+// The released versions, oldest first. Entries are append-only: each
+// successor adds tables or optional columns to its predecessor, and a
+// released entry never changes. Position + 1 is the version in
+// jazz.app.json.
+fn released_fragments() -> Vec<Schema> {
+    vec![e2ee_system_tables_v1()]
+}
+
+// The released versions, then (with the `testing` feature) the test
+// fixture, built on the newest release. The fixture is always last, so the
+// released list is a prefix of this one and a new release never takes the
+// fixture's number from a stored file.
 static FRAGMENTS: LazyLock<Vec<Schema>> = LazyLock::new(|| {
-    vec![
-        e2ee_system_tables_v1(),
-        #[cfg(feature = "testing")]
+    #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
+    let mut fragments = released_fragments();
+    #[cfg(feature = "testing")]
+    {
+        let mut schema = fragments.last().expect("one release").clone();
+        for (_, table, column) in crate::schema::system_table_column_additions()
+            .filter(|(added, _, _)| *added == crate::schema::SystemTablesAddition::TestFixture)
         {
-            let mut schema = e2ee_system_tables_v1();
-            for (_, table, column) in crate::schema::system_table_column_additions()
-                .filter(|(version, _, _)| *version == 2)
-            {
-                schema
-                    .get_mut(&TableName::from(table))
-                    .unwrap()
-                    .columns
-                    .columns
-                    .push(column);
-            }
-            schema.insert(
-                TableName::from(TEST_EVENTS),
-                table(&[req("event", Text)], &[], &[]),
-            );
             schema
-        },
-    ]
+                .get_mut(&TableName::from(table))
+                .unwrap()
+                .columns
+                .columns
+                .push(column);
+        }
+        schema.insert(
+            TableName::from(TEST_EVENTS),
+            table(&[req("event", Text)], &[], &[]),
+        );
+        fragments.push(schema);
+    }
+    fragments
 });
+
+/// The system tables version `schema` carries, as `jazz.app.json` numbers
+/// it: `None` when it has no system tables. Refuses tables that match no
+/// version this build knows.
+pub fn system_tables_version(schema: &Schema) -> Result<Option<usize>, String> {
+    fragment_version(schema).map(|version| version.map(FragmentVersion::number))
+}
+
+/// The newest system tables version this build knows: the test fixture's
+/// with the `testing` feature.
+pub fn latest_system_tables_version() -> usize {
+    FragmentVersion::latest().number()
+}
+
+/// The newest system tables version Jazz released.
+pub fn latest_released_system_tables_version() -> usize {
+    FRAGMENTS.len() - usize::from(cfg!(feature = "testing"))
+}
+
+/// The test-only system tables version: one past the newest release. It
+/// adds the optional `label` column to the members table and the
+/// `__e2ee_test_events(event)` table.
+#[cfg(feature = "testing")]
+pub fn test_fixture_system_tables_version() -> usize {
+    FRAGMENTS.len()
+}
+
+/// `schema` with the system tables of `version`, or an error naming a
+/// version this build does not know.
+pub fn with_system_tables_version(schema: &Schema, version: usize) -> Result<Schema, String> {
+    FragmentVersion::known(version).map(|version| version.add_to(schema))
+}
 
 /// `__e2ee_merge_resolutions` (protocol §1.3). `at` is a seq, which the
 /// protocol keeps unsigned and Jazz stores as a signed 64-bit integer like
@@ -932,6 +975,100 @@ pub fn space_tables(
     Ok(tables.into_iter().map(str::to_owned).collect())
 }
 
+// ---------------------------------------------------------------------------
+// System policies versions
+// ---------------------------------------------------------------------------
+
+/// The newest system policies version Jazz released (the app file's
+/// `encryption.systemPolicies`). A released version's derived policies never
+/// change: a change to what they allow is the next version, which an app
+/// opts into, and it may differ only from that version on.
+pub const LATEST_RELEASED_SYSTEM_POLICIES: u32 = 2;
+
+/// The first system policies version that lets a member delete a space key
+/// delivery its recipient has superseded (delivery compaction). Version 1,
+/// the first release's, keeps every delivery.
+pub const COMPACTION_SYSTEM_POLICIES: u32 = 2;
+
+/// The system policies version whose rules `permissions` carry for Jazz's
+/// system tables, read from the rules themselves: a bundle stores no
+/// version beside them. `None` when it has no system tables.
+pub fn bundled_system_policies(permissions: &Permissions) -> Option<u32> {
+    // Versions 1 and 2 differ only in a key delivery's DELETE rule, which
+    // version 1 derives as `false`. A later version must be told apart here.
+    const _: () = assert!(LATEST_RELEASED_SYSTEM_POLICIES == 2);
+    let deliveries = permissions.get(&TableName::from(SPACE_DELIVERIES))?;
+    Some(
+        if deliveries.delete == OperationPolicy::using(PolicyExpr::False) {
+            1
+        } else {
+            COMPACTION_SYSTEM_POLICIES
+        },
+    )
+}
+
+/// The newest system policies version this build derives.
+pub fn latest_system_policies() -> u32 {
+    LATEST_RELEASED_SYSTEM_POLICIES
+}
+
+/// The code of an [`UnsupportedSystemPolicies`] refusal: the deploy's
+/// HTTP `code`. The loaders' JavaScript `error.code` is
+/// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`].
+pub const UNSUPPORTED_SYSTEM_POLICIES_CODE: &str = "unsupported_system_policies";
+
+/// The JavaScript `error.code` of an [`UnsupportedSystemPolicies`] refusal
+/// by the loaders.
+pub const UNSUPPORTED_SYSTEM_POLICIES_JS_CODE: &str = "JAZZ_UNSUPPORTED_SYSTEM_POLICIES";
+
+/// A system policies version newer than this build derives. The app is not
+/// wrong: this Jazz is older than it, and refuses it rather than derive
+/// another version's rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedSystemPolicies {
+    /// The version asked for.
+    pub version: u32,
+    /// The newest version this build derives.
+    pub newest: u32,
+}
+
+impl UnsupportedSystemPolicies {
+    /// The refusal, saying to upgrade `component` (the loader, the server).
+    pub fn message(&self, component: &str) -> String {
+        format!(
+            "system policies version {} is newer than this {component} supports (up to {}): \
+             upgrade the {component}",
+            self.version, self.newest
+        )
+    }
+}
+
+/// Whether this build derives system policies `version`: `Err` when it is
+/// newer than the newest one. Zero is no version at all; callers refuse it
+/// as invalid before asking.
+pub fn supports_system_policies(version: u32) -> Result<(), UnsupportedSystemPolicies> {
+    let newest = latest_system_policies();
+    if version > newest {
+        return Err(UnsupportedSystemPolicies { version, newest });
+    }
+    Ok(())
+}
+
+/// Refuses a system policies version this build does not derive. Every
+/// side derives through it, so it names no component: the loaders and the
+/// deploy refuse such a version first, each saying what to upgrade.
+pub fn check_system_policies(version: u32) -> Result<(), String> {
+    if version == 0 {
+        return Err("system policies version 0 is not a version".to_owned());
+    }
+    supports_system_policies(version).map_err(|unsupported| {
+        format!(
+            "system policies version {} is newer than this Jazz derives (up to {}): upgrade Jazz",
+            unsupported.version, unsupported.newest
+        )
+    })
+}
+
 /// The policies of every system table, derived from the app's encryption
 /// declarations for `schema` (one schema version): protocol R1–R17, with
 /// `InheritsFrom` reaching the space tables `entries` name as `scope`.
@@ -942,12 +1079,14 @@ pub fn space_tables(
 /// generation above 0 (`allowAccountReset`, protocol §2.11). What R5 and
 /// R6 read of Jazz's account registry (an account's founder, a root's
 /// kind) and an identity's predecessor generation is checked by core
-/// beside these policies.
+/// beside these policies. `systemPolicies` picks the version of these
+/// rules; an unknown one is refused, never derived as another.
 pub fn derive_e2ee_policies(
     schema: &Schema,
     entries: &BTreeMap<String, EncryptionEntry>,
     settings: &EncryptionSettings,
 ) -> Result<Permissions, String> {
+    check_system_policies(settings.system_policies)?;
     if !check_e2ee_fragment(schema)? {
         return Err("encryption is declared but the schema lacks Jazz's system tables".to_owned());
     }
@@ -994,18 +1133,36 @@ pub fn derive_e2ee_policies(
         SPACE_SUCCESSORS,
         immutable(me_member.clone(), create_or_rotate("authorAccountId")),
     );
-    put(
-        SPACE_DELIVERIES,
-        immutable(
+    let mut deliveries = immutable(
+        me_member.clone(),
+        PolicyExpr::And(vec![
             me_member.clone(),
-            PolicyExpr::And(vec![
-                me_member.clone(),
-                member(this("recipientAccountId")),
-                eq("senderAccountId", me()),
-                created_by_me(),
-            ]),
-        ),
+            member(this("recipientAccountId")),
+            eq("senderAccountId", me()),
+            created_by_me(),
+        ]),
     );
+    // From version 2, a delivery is deleted once superseded: by a member,
+    // when an ordinary rotation (one whose `history` wraps this very
+    // version) follows its version. Core checks the recipient beside this
+    // policy: it holds a later version that a run of such rotations
+    // reaches, or is no longer a member (protocol R1). Version 1 keeps
+    // every delivery.
+    if settings.system_policies >= COMPACTION_SYSTEM_POLICIES {
+        deliveries.delete = OperationPolicy::using(PolicyExpr::And(vec![
+            me_member.clone(),
+            exists(
+                SPACE_SUCCESSORS,
+                vec![
+                    same("scopeId"),
+                    same("identifier"),
+                    eq("predecessor", this("keyEpochId")),
+                    eq("historyEpochId", this("keyEpochId")),
+                ],
+            ),
+        ]));
+    }
+    put(SPACE_DELIVERIES, deliveries);
 
     // Account and device tables (R2–R11). They check access only; clients
     // authenticate every record on replay.

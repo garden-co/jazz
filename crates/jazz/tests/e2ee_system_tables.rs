@@ -190,8 +190,12 @@ fn first_version_public() -> Schema {
 
 /// The server's or a client's config for the app whose encryption came
 /// with a later version: it ships both versions and the lens between them.
-fn late_config(node: NodeUuid, author: AuthorSubject) -> DbConfig {
-    let (first, second) = (first_version(), schema_with(&late_settings()));
+fn late_config(
+    node: NodeUuid,
+    author: AuthorSubject,
+    settings: &jazz::tools::public_schema::EncryptionSettings,
+) -> DbConfig {
+    let (first, second) = (first_version(), schema_with(settings));
     let lens = jazz::protocol::MigrationLens::new(first.version_id(), second.version_id(), vec![])
         .unwrap();
     DbConfig::new(second, DbIdentity { node, author }).with_migrations(vec![first], vec![lens])
@@ -201,6 +205,24 @@ fn late_settings() -> jazz::tools::public_schema::EncryptionSettings {
     jazz::tools::public_schema::EncryptionSettings {
         allow_account_reset: true,
         ..Default::default()
+    }
+}
+
+/// The settings of an app on system policies version 2, the first that
+/// lets members delete a superseded key delivery: what every compaction
+/// test here runs on.
+fn compacting() -> jazz::tools::public_schema::EncryptionSettings {
+    jazz::tools::public_schema::EncryptionSettings {
+        system_policies: system_tables::COMPACTION_SYSTEM_POLICIES,
+        ..Default::default()
+    }
+}
+
+/// [`late_settings`] on system policies version 2.
+fn late_compacting() -> jazz::tools::public_schema::EncryptionSettings {
+    jazz::tools::public_schema::EncryptionSettings {
+        system_policies: system_tables::COMPACTION_SYSTEM_POLICIES,
+        ..late_settings()
     }
 }
 
@@ -286,9 +308,15 @@ impl World {
     /// holds the version without the fragment and the lens into the one
     /// with it, so the system tables are stored under `name~hash`.
     fn late_fragment() -> Self {
+        Self::late_fragment_with(&late_settings())
+    }
+
+    /// [`World::late_fragment`] under the app-wide encryption `settings`.
+    fn late_fragment_with(settings: &jazz::tools::public_schema::EncryptionSettings) -> Self {
         let server = block_on(Db::open_history_complete(late_config(
             NodeUuid::from_bytes([0xee; 16]),
             AuthorSubject::SYSTEM,
+            settings,
         )))
         .unwrap();
         let world = Self::around(server, true);
@@ -307,6 +335,14 @@ impl World {
     /// pinned to, and the server's first schema stays its owner. Every
     /// write is then an upload from a replica.
     fn late_fragment_deployed() -> Self {
+        Self::late_fragment_deployed_with(&late_settings())
+    }
+
+    /// [`World::late_fragment_deployed`] under the app-wide encryption
+    /// `settings`.
+    fn late_fragment_deployed_with(
+        settings: &jazz::tools::public_schema::EncryptionSettings,
+    ) -> Self {
         use jazz::catalogue::CataloguePut;
         use jazz::tools::deployment::{DeploymentRequest, prepare_catalogue_change};
         use jazz::tools::public_schema::{SchemaHash, TablePolicies};
@@ -317,7 +353,7 @@ impl World {
             }
             schema
         };
-        let (first, second) = (first_version_public(), public_schema_with(&late_settings()));
+        let (first, second) = (first_version_public(), public_schema_with(settings));
         let (first_hash, second_hash) = (
             SchemaHash::compute(&structural(&first)),
             SchemaHash::compute(&structural(&second)),
@@ -336,7 +372,7 @@ impl World {
             .map(|(name, table)| (*name, table.policies.clone()))
             .collect();
         let declared = DeclaredEncryption {
-            settings: late_settings(),
+            settings: settings.clone(),
             versions: BTreeMap::from([(second_hash.to_string(), entries())]),
         };
         let (prepared, _) = prepare_encrypted_deployment(
@@ -560,7 +596,7 @@ impl World {
         self.next_node.set(node);
         let db = std::rc::Rc::new(
             block_on(Db::open(if self.late_fragment {
-                late_config(NodeUuid::from_bytes([node; 16]), who)
+                late_config(NodeUuid::from_bytes([node; 16]), who, &late_settings())
             } else {
                 DbConfig::new(
                     schema(),
@@ -3131,4 +3167,563 @@ fn a_lens_the_deploy_brings_does_not_exempt_a_new_version_without_the_system_tab
             "{error}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Superseded deliveries (protocol R1): who may delete a space key delivery
+// ---------------------------------------------------------------------------
+
+fn dave() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0xd0; 16])
+}
+
+fn mallory() -> AuthorSubject {
+    AuthorSubject::for_test_bytes([0x3a; 16])
+}
+
+/// How a delete reaches the authority.
+#[derive(Clone, Copy, Debug)]
+enum Unit {
+    /// A write alone, outside any transaction.
+    Alone,
+    /// A mergeable transaction handle.
+    Mergeable,
+    /// A serializable transaction handle.
+    Serializable,
+}
+
+/// A space's key versions as tests build them: each version's epoch, by
+/// version number.
+struct Versions {
+    project: RowUuid,
+    epochs: Vec<Value>,
+    /// Each member's member row.
+    members: HashMap<AuthorSubject, RowUuid>,
+}
+
+impl Versions {
+    fn epoch(&self, version: usize) -> Value {
+        self.epochs[version].clone()
+    }
+}
+
+impl World {
+    /// A project `alice` owns and its space at version 0, with `members`
+    /// (alice first) as members.
+    fn space(&self, members: &[AuthorSubject]) -> Versions {
+        let project = new_row();
+        let root = self.root(project, alice());
+        let epoch = root["epochId"].clone();
+        let rows: HashMap<_, _> = members.iter().map(|who| (*who, new_row())).collect();
+        self.commit(
+            alice(),
+            &[
+                ("projects", project, self::project(alice())),
+                (MEMBERS, rows[&alice()], self.member(project, alice())),
+                (SPACES, new_row(), root),
+            ],
+        )
+        .expect("alice opens the space");
+        for who in &members[1..] {
+            self.commit(alice(), &[(MEMBERS, rows[who], self.member(project, *who))])
+                .expect("alice adds a member");
+        }
+        Versions {
+            project,
+            epochs: vec![epoch],
+            members: rows,
+        }
+    }
+
+    /// Alice rotates past the last version; the rotation's `history`
+    /// wraps version `history` (the last version for an ordinary rotation,
+    /// an older one for a recovery rotation).
+    fn rotate(&self, space: &mut Versions, history: usize) -> RowUuid {
+        let mut cells = self.successor(space.project, alice());
+        let epoch = cells["epochId"].clone();
+        cells.insert(
+            "predecessor".to_owned(),
+            space.epochs.last().unwrap().clone(),
+        );
+        cells.insert("historyEpochId".to_owned(), space.epoch(history));
+        let row = self
+            .insert(alice(), SPACE_SUCCESSORS, cells)
+            .expect("alice rotates");
+        space.epochs.push(epoch);
+        row
+    }
+
+    /// `from` delivers `version` to `to`.
+    fn deliver(
+        &self,
+        space: &Versions,
+        version: usize,
+        from: AuthorSubject,
+        to: AuthorSubject,
+    ) -> RowUuid {
+        self.insert(
+            from,
+            SPACE_DELIVERIES,
+            self.delivery_of(space, version, from, to),
+        )
+        .expect("a member delivers to a member")
+    }
+
+    fn delivery_of(
+        &self,
+        space: &Versions,
+        version: usize,
+        from: AuthorSubject,
+        to: AuthorSubject,
+    ) -> Cells {
+        let mut cells = self.delivery(space.project, from, to);
+        cells.insert("keyEpochId".to_owned(), space.epoch(version));
+        cells
+    }
+
+    /// Delete `row` of `table` as `who`'s session, in `unit`. An upload
+    /// world deletes on `who`'s replica, which first reads the space's
+    /// deliveries.
+    fn delete_in(
+        &self,
+        unit: Unit,
+        who: AuthorSubject,
+        table: &str,
+        row: RowUuid,
+    ) -> Result<(), String> {
+        if self.uploading.get() {
+            let replica = self.replica(who);
+            let prepared = replica.prepare_query(&Query::from(table)).unwrap();
+            let stream = block_on(replica.subscribe(&prepared, ReadOpts::default())).unwrap();
+            self.streams.borrow_mut().push(stream);
+            return self.delete(who, table, row);
+        }
+        let opts = DeleteOptions {
+            identity: WriteIdentity::Session(who),
+            ..Default::default()
+        };
+        let id = OpenTransactionId::new();
+        let committed = match unit {
+            Unit::Alone => {
+                return block_on(self.server.delete(table, row, opts))
+                    .map(drop)
+                    .map_err(|error| error.message);
+            }
+            Unit::Mergeable => {
+                block_on(self.server.begin_mergeable(id)).unwrap();
+                block_on(self.server.tx_ref(id).delete(table, row, opts))
+                    .map(drop)
+                    .and_then(|()| block_on(self.server.commit_mergeable_handle(id)).map(drop))
+            }
+            Unit::Serializable => {
+                block_on(self.server.begin_serializable(id)).unwrap();
+                block_on(self.server.tx_ref(id).delete(table, row, opts))
+                    .map(drop)
+                    .and_then(|()| block_on(self.server.commit_serializable_handle(id)).map(drop))
+            }
+        };
+        committed.map_err(|error| {
+            let _ = self.server.abandon_transaction_handle(id);
+            error.message
+        })
+    }
+}
+
+/// Nobody deletes a recipient's current delivery: not another member, not
+/// the space's updater, not the recipient itself, and not while the
+/// recipient lags behind a rotation. Once the recipient holds the next
+/// version, any member deletes the older delivery, and a non-member still
+/// can't. A delivery is never updated or restored.
+///
+/// ```text
+/// v0 ──ordinary──► v1
+/// bob: v0, then v1          alice: wrote v1        carol: v0 only (lagging)
+/// mallory ──delete bob's v0──► ✗ (not a member)
+/// carol   ──delete bob's v0──► ✓ (bob holds v1)
+/// bob     ──delete carol's v0► ✗ (carol holds nothing later)
+/// ```
+fn only_superseded_deliveries_are_deleted(world: World, unit: Unit) {
+    let mut space = world.space(&[alice(), bob(), carol()]);
+    let [alices, bobs, carols] =
+        [alice(), bob(), carol()].map(|who| world.deliver(&space, 0, alice(), who));
+    for (who, row, what) in [
+        (carol(), bobs, "another member's current delivery"),
+        (
+            alice(),
+            bobs,
+            "a member's current delivery, by the space's updater",
+        ),
+        (bob(), bobs, "the recipient's own current delivery"),
+        (bob(), alices, "the updater's current delivery"),
+    ] {
+        world
+            .delete_in(unit, who, SPACE_DELIVERIES, row)
+            .expect_err(what);
+    }
+
+    world.rotate(&mut space, 0);
+    world
+        .delete_in(unit, alice(), SPACE_DELIVERIES, bobs)
+        .expect_err("bob lags: he holds only version 0 until version 1 is delivered");
+    let bobs_next = world.deliver(&space, 1, alice(), bob());
+    world
+        .delete_in(unit, mallory(), SPACE_DELIVERIES, bobs)
+        .expect_err("a non-member deletes nothing");
+    world
+        .delete_in(unit, carol(), SPACE_DELIVERIES, bobs)
+        .expect("bob holds version 1, which the ordinary rotation's history opens to version 0");
+    world
+        .delete_in(unit, bob(), SPACE_DELIVERIES, alices)
+        .expect("alice wrote version 1: her envelope is in the rotation");
+    world
+        .delete_in(unit, bob(), SPACE_DELIVERIES, carols)
+        .expect_err("carol holds no later version");
+    world
+        .delete_in(unit, carol(), SPACE_DELIVERIES, bobs_next)
+        .expect_err("bob's version 1 delivery is current");
+    assert!(world.holds(SPACE_DELIVERIES, carols) && !world.holds(SPACE_DELIVERIES, bobs));
+
+    // The deployed world's server names the table only in its bundle.
+    if world.bundle.is_some() {
+        return;
+    }
+    let update = block_on(world.server.update(
+        SPACE_DELIVERIES,
+        bobs_next,
+        BTreeMap::from([("envelope".to_owned(), bytes("x"))]),
+        UpdateOptions {
+            identity: WriteIdentity::Session(alice()),
+            ..Default::default()
+        },
+    ))
+    .expect_err("a delivery is never updated");
+    assert!(update.message.contains("never updated"), "{update:?}");
+    let restore = block_on(world.server.restore(
+        SPACE_DELIVERIES,
+        bobs,
+        None,
+        RestoreOptions::default(),
+    ))
+    .expect_err("a deleted delivery stays deleted");
+    assert!(restore.message.contains("never restored"), "{restore:?}");
+}
+
+/// Under system policies version 1, the first release's, nobody deletes a
+/// delivery, even one its recipient has superseded: the derived DELETE
+/// rule is `false` and core refuses before any policy. Bob holds version 1,
+/// so version 2 would let carol delete his version 0 delivery.
+///
+/// ```text
+/// v0 ──ordinary──► v1        bob: v0, v1
+/// carol ──delete bob's v0──► ✗ never deleted (policies 1)
+/// ```
+///
+/// The same through a deployed bundle is in the client's mixed-version
+/// test, where a first-release session's delete is refused.
+#[test]
+fn superseded_deliveries_are_kept_under_the_first_policies() {
+    let world = World::new();
+    let mut space = world.space(&[alice(), bob(), carol()]);
+    let bobs = world.deliver(&space, 0, alice(), bob());
+    world.rotate(&mut space, 0);
+    world.deliver(&space, 1, alice(), bob());
+    for who in [carol(), alice(), bob()] {
+        let error = world
+            .delete_in(Unit::Alone, who, SPACE_DELIVERIES, bobs)
+            .expect_err("policies 1 keep every delivery");
+        assert!(error.contains("never deleted"), "{error}");
+    }
+    world.pump();
+    assert!(world.holds(SPACE_DELIVERIES, bobs));
+}
+
+/// A recipient who left the space has only a deleted member row: its
+/// older delivery goes once a later version exists, though nobody
+/// delivered that version to it. Core's check reads live rows only, so a
+/// deleted member row is no membership.
+///
+/// ```text
+/// v0: bob, carol; bob removed; v0 ──ordinary──► v1 (not delivered to bob)
+/// carol ──delete bob's v0──► ✓ (bob is no member)
+/// ```
+#[test]
+fn a_former_members_older_delivery_is_deleted() {
+    let world = World::with_settings(&compacting());
+    let mut space = world.space(&[alice(), bob(), carol()]);
+    let bobs = world.deliver(&space, 0, alice(), bob());
+    world
+        .delete_in(Unit::Alone, alice(), MEMBERS, space.members[&bob()])
+        .expect("alice removes bob");
+    world.rotate(&mut space, 0);
+    world
+        .delete_in(Unit::Alone, carol(), SPACE_DELIVERIES, bobs)
+        .expect("bob left: his version 0 delivery is superseded");
+    assert!(!world.holds(SPACE_DELIVERIES, bobs));
+}
+
+#[test]
+fn only_superseded_deliveries_are_deleted_alone() {
+    only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Alone);
+}
+
+#[test]
+fn only_superseded_deliveries_are_deleted_in_a_mergeable_transaction() {
+    only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Mergeable);
+}
+
+#[test]
+fn only_superseded_deliveries_are_deleted_in_a_serializable_transaction() {
+    only_superseded_deliveries_are_deleted(World::with_settings(&compacting()), Unit::Serializable);
+}
+
+#[test]
+fn only_superseded_deliveries_are_deleted_over_sync_from_a_later_fragment() {
+    let world = World::late_fragment_with(&late_compacting());
+    world.uploading.set(true);
+    only_superseded_deliveries_are_deleted(world, Unit::Alone);
+}
+
+#[test]
+fn only_superseded_deliveries_are_deleted_over_sync_after_a_deployed_fragment() {
+    only_superseded_deliveries_are_deleted(
+        World::late_fragment_deployed_with(&late_compacting()),
+        Unit::Alone,
+    );
+}
+
+/// A later version counts only through ordinary rotations: a recovery
+/// rotation's `history` wraps an older version, so it ends the run. The
+/// version a recovery rotation follows keeps its deliveries, a removed
+/// member's included, and a removed member's current delivery stays; a
+/// removed member's older delivery goes. Another space's rotations and
+/// deliveries count for nothing.
+///
+/// ```text
+/// v0 ──ordinary──► v1 ──recovery (history: v0)──► v2
+/// bob:   v0, v2       → v0 kept (v2 is reached only across the recovery)
+/// alice: v1, v2       → v1 kept (a recovery rotation follows it)
+/// dave (removed): v0, v1 → v0 goes, v1 kept
+/// carol (removed): v2 → kept (current)
+/// ```
+#[test]
+fn a_later_version_counts_only_through_ordinary_rotations() {
+    let world = World::with_settings(&compacting());
+    let mut space = world.space(&[alice(), bob(), carol(), dave()]);
+    let bobs = world.deliver(&space, 0, alice(), bob());
+    let daves = world.deliver(&space, 0, alice(), dave());
+    world.rotate(&mut space, 0);
+    let alices_v1 = world.deliver(&space, 1, alice(), alice());
+    let daves_v1 = world.deliver(&space, 1, alice(), dave());
+    world.rotate(&mut space, 0);
+    world.deliver(&space, 2, alice(), bob());
+    world.deliver(&space, 2, alice(), alice());
+    let carols = world.deliver(&space, 2, alice(), carol());
+
+    // Another space whose rotation names this space's version 0, and a
+    // delivery to bob of its version.
+    let mut other = world.space(&[alice(), bob()]);
+    other.epochs[0] = space.epoch(0);
+    world.rotate(&mut other, 0);
+    world.deliver(&other, 1, alice(), bob());
+
+    world
+        .delete(carol(), SPACE_DELIVERIES, bobs)
+        .expect_err("bob's version 2 reaches version 0 only across a recovery rotation");
+    world
+        .delete(bob(), SPACE_DELIVERIES, alices_v1)
+        .expect_err("a recovery rotation follows version 1");
+
+    for who in [dave(), carol()] {
+        world
+            .delete(alice(), MEMBERS, space.members[&who])
+            .expect("alice removes a member");
+    }
+    world
+        .delete(bob(), SPACE_DELIVERIES, carols)
+        .expect_err("a removed member's current delivery stays");
+    world
+        .delete(bob(), SPACE_DELIVERIES, daves_v1)
+        .expect_err("a removed member's delivery of a version a recovery rotation follows stays");
+    world
+        .delete(bob(), SPACE_DELIVERIES, daves)
+        .expect("a removed member's delivery of an ordinarily superseded version goes");
+}
+
+/// The delivery that shows a recipient holds a later version, and the
+/// rotation that supersedes a version, count only once committed: a
+/// delete in the same transaction as either is refused.
+///
+/// ```text
+/// alice ──{rotate to v1, deliver v1 to bob, delete bob's v0}──► ✗
+/// alice ──{deliver v1 to bob, delete bob's v0}────────────────► ✗
+/// alice ──{delete bob's v0}───────────────────────────────────► ✓
+/// ```
+#[test]
+fn a_delete_counts_only_what_was_committed_before_it() {
+    let world = World::with_settings(&compacting());
+    let mut space = world.space(&[alice(), bob()]);
+    let bobs = world.deliver(&space, 0, alice(), bob());
+    let in_one_unit = |inserts: &[(&str, RowUuid, Cells)]| -> Result<(), String> {
+        let id = OpenTransactionId::new();
+        block_on(world.server.begin_mergeable(id)).unwrap();
+        let tx = world.server.tx_ref(id);
+        let staged = inserts
+            .iter()
+            .try_for_each(|(table, row, cells)| {
+                block_on(tx.insert(
+                    table,
+                    cells.clone(),
+                    InsertOptions {
+                        row_id: Some(*row),
+                        identity: WriteIdentity::Session(alice()),
+                        ..Default::default()
+                    },
+                ))
+                .map(drop)
+            })
+            .and_then(|()| {
+                block_on(tx.delete(
+                    SPACE_DELIVERIES,
+                    bobs,
+                    DeleteOptions {
+                        identity: WriteIdentity::Session(alice()),
+                        ..Default::default()
+                    },
+                ))
+                .map(drop)
+            })
+            .and_then(|()| block_on(world.server.commit_mergeable_handle(id)).map(drop));
+        staged.map_err(|error| {
+            let _ = world.server.abandon_transaction_handle(id);
+            error.message
+        })
+    };
+
+    let mut rotation = world.successor(space.project, alice());
+    rotation.insert("predecessor".to_owned(), space.epoch(0));
+    rotation.insert("historyEpochId".to_owned(), space.epoch(0));
+    let next = rotation["epochId"].clone();
+    let mut delivery = world.delivery(space.project, alice(), bob());
+    delivery.insert("keyEpochId".to_owned(), next.clone());
+    in_one_unit(&[
+        (SPACE_SUCCESSORS, new_row(), rotation.clone()),
+        (SPACE_DELIVERIES, new_row(), delivery.clone()),
+    ])
+    .expect_err("the rotation is in the delete's own transaction");
+    assert!(world.holds(SPACE_DELIVERIES, bobs));
+
+    world
+        .insert(alice(), SPACE_SUCCESSORS, rotation)
+        .expect("alice rotates");
+    space.epochs.push(next);
+    in_one_unit(&[(SPACE_DELIVERIES, new_row(), delivery)])
+        .expect_err("bob's version 1 delivery is in the delete's own transaction");
+    assert!(world.holds(SPACE_DELIVERIES, bobs));
+
+    world.deliver(&space, 1, alice(), bob());
+    world
+        .delete(alice(), SPACE_DELIVERIES, bobs)
+        .expect("once committed, bob's version 1 supersedes his version 0");
+}
+
+/// Versions are never stranded: when a newer delivery of a recipient goes
+/// first, its older ones still go, through the run of ordinary rotations
+/// to the version the recipient holds.
+///
+/// ```text
+/// v0 ──► v1 ──► … ──► v6        bob: v0 … v6
+/// delete bob's v5 ✓ (v6), then v0 … v4 ✓ (each reaches v6), v6 ✗ (current)
+/// ```
+#[test]
+fn older_deliveries_go_after_newer_ones() {
+    let world = World::with_settings(&compacting());
+    let mut space = world.space(&[alice(), bob()]);
+    let mut bobs = vec![world.deliver(&space, 0, alice(), bob())];
+    for version in 1..=6 {
+        world.rotate(&mut space, version - 1);
+        bobs.push(world.deliver(&space, version, alice(), bob()));
+    }
+    for version in [5, 0, 1, 2, 3, 4] {
+        world
+            .delete(alice(), SPACE_DELIVERIES, bobs[version])
+            .unwrap_or_else(|error| panic!("bob's version {version}: {error}"));
+    }
+    world
+        .delete(alice(), SPACE_DELIVERIES, bobs[6])
+        .expect_err("bob's version 6 is current");
+}
+
+/// The recipient check costs what it walks: the policy-check work of a
+/// delete is the same in a small space as in one with 1,000 versions and
+/// 100,000 deliveries, and grows with the versions between the deleted
+/// delivery and the recipient's next one, not with the rows stored.
+///
+/// White-box: it counts SQLite steps of the check statements, as only a
+/// store's own counters show whether a check reads by index.
+#[test]
+fn the_recipient_check_costs_the_versions_it_walks() {
+    use jazz::db::take_check_vm_steps_for_test as steps;
+    const VERSIONS: usize = 1_000;
+    const RECIPIENTS: usize = 100;
+    let world = World::with_settings(&compacting());
+    // A version-by-version space of bob's, built by the system (which no
+    // policy binds) to keep the test fast.
+    let build = |versions: usize, recipients: usize| -> (Versions, Vec<RowUuid>) {
+        let mut space = world.space(&[alice(), bob()]);
+        let mut writes: Vec<(&str, RowUuid, Cells)> = Vec::new();
+        let mut bobs = Vec::new();
+        for version in 0..versions {
+            if version > 0 {
+                let mut cells = world.successor(space.project, alice());
+                cells.insert("predecessor".to_owned(), space.epoch(version - 1));
+                cells.insert("historyEpochId".to_owned(), space.epoch(version - 1));
+                space.epochs.push(cells["epochId"].clone());
+                writes.push((SPACE_SUCCESSORS, new_row(), cells));
+            }
+            let row = new_row();
+            bobs.push(row);
+            writes.push((
+                SPACE_DELIVERIES,
+                row,
+                world.delivery_of(&space, version, alice(), bob()),
+            ));
+            for _ in 1..recipients {
+                let other = AuthorSubject::for_test_bytes(*uuid::Uuid::new_v4().as_bytes());
+                writes.push((
+                    SPACE_DELIVERIES,
+                    new_row(),
+                    world.delivery_of(&space, version, alice(), other),
+                ));
+            }
+        }
+        for chunk in writes.chunks(5_000) {
+            commit_on(&world.server, WriteIdentity::Database, chunk).unwrap();
+        }
+        (space, bobs)
+    };
+    let cost = |row: RowUuid| {
+        steps();
+        world.delete(alice(), SPACE_DELIVERIES, row).unwrap();
+        steps()
+    };
+
+    let (_, small) = build(2, 1);
+    let alone = cost(small[0]);
+    let (_, large) = build(VERSIONS, RECIPIENTS);
+    let next = cost(large[0]);
+    assert!(
+        next <= alone * 2,
+        "the next version: {next} steps among {VERSIONS} versions, {alone} alone"
+    );
+
+    // Bob's deliveries of versions 2 to 10 go, then 101 to 199: deleting
+    // his version 1 delivery walks 10 versions, his version 100 one 100.
+    for row in large[2..=10].iter().chain(&large[101..=199]) {
+        world.delete(alice(), SPACE_DELIVERIES, *row).unwrap();
+    }
+    let (ten, hundred) = (cost(large[1]), cost(large[100]));
+    assert!(
+        ten < hundred && hundred < ten * 20,
+        "walking 10 versions takes {ten} steps, 100 takes {hundred}"
+    );
 }

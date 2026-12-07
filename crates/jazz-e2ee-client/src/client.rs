@@ -9,6 +9,9 @@ use std::rc::Rc;
 use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
+use jazz::tools::deployment::artifact::system_tables::{
+    LATEST_RELEASED_SYSTEM_POLICIES, UnsupportedSystemPolicies,
+};
 use jazz_e2ee::RandomSource;
 use jazz_e2ee::agility::SecretKey;
 use jazz_e2ee::protocol::ProtocolError;
@@ -50,6 +53,59 @@ struct DeviceLoad<'a> {
     domain: &'a AppDomain,
     account_id: &'a str,
     scope: &'a str,
+}
+
+/// The rules the server applies to the app's system tables, as this
+/// runtime reads them from the app's encryption settings
+/// (`systemPolicies`). Each version this runtime knows is named here, and
+/// what it does under each is decided here; it opens on no other version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemPolicies {
+    /// Version 1, the first release's: every key delivery is kept, so this
+    /// runtime never deletes one.
+    KeepDeliveries,
+    /// Version 2: a member may delete a key delivery its recipient has
+    /// superseded, so this runtime compacts.
+    Compaction,
+}
+
+// A new version must be named above before this runtime can open an app on it.
+const _: () = assert!(LATEST_RELEASED_SYSTEM_POLICIES == 2);
+
+impl SystemPolicies {
+    /// The version the settings name: an error for 0, which is no version,
+    /// and an unsupported error for one newer than this runtime knows,
+    /// whose rules it cannot follow.
+    fn of(version: u32) -> Result<Self, ClientError> {
+        match version {
+            1 => Ok(Self::KeepDeliveries),
+            2 => Ok(Self::Compaction),
+            0 => Err(ClientError::Settings(
+                "systemPolicies must be a positive integer".to_owned(),
+            )),
+            newer => Err(ClientError::Unsupported(format!(
+                "encryption.systemPolicies: {}",
+                UnsupportedSystemPolicies {
+                    version: newer,
+                    newest: LATEST_RELEASED_SYSTEM_POLICIES,
+                }
+                .message("client")
+            ))),
+        }
+    }
+
+    /// The version's number, as the settings write it.
+    pub(crate) fn number(self) -> u32 {
+        match self {
+            Self::KeepDeliveries => 1,
+            Self::Compaction => 2,
+        }
+    }
+
+    /// Whether members may delete a superseded key delivery.
+    pub(crate) fn compacts(self) -> bool {
+        matches!(self, Self::Compaction)
+    }
 }
 
 /// What a runtime opens with.
@@ -102,6 +158,8 @@ pub struct E2eeClient {
     hooks: Rc<Hooks>,
     store: Rc<dyn PrivateStore>,
     scope: String,
+    /// The app's system policies version, checked at open.
+    system_policies: SystemPolicies,
     /// The scope's incarnation this runtime writes into: a save after the
     /// scope was wiped elsewhere fails, and closes the runtime. Re-enrolment
     /// moves it to a new incarnation.
@@ -189,7 +247,9 @@ fn check_device(
 }
 
 impl E2eeClient {
-    /// Opens the runtime: checks the declarations and settings, loads the
+    /// Opens the runtime: checks the declarations and settings (a system
+    /// policies version newer than this runtime knows is
+    /// [`ClientError::Unsupported`]), loads the
     /// device (generating and storing one on first use, §2.1), the held
     /// keys and the floors of the account's scope. A record that fails its
     /// checks is skipped and reported ([`E2eeClient::on_report`]); a
@@ -205,6 +265,7 @@ impl E2eeClient {
             random,
             device_account,
         } = config;
+        let system_policies = SystemPolicies::of(declarations.settings.system_policies)?;
         let plans = plans(&declarations)?;
         let (registry, selected) =
             mechanisms::configure(&host, declarations.settings.mechanisms.as_ref())?;
@@ -290,6 +351,7 @@ impl E2eeClient {
             shared,
             store,
             scope,
+            system_policies,
             incarnation: Cell::new(incarnation),
             device_account: identity.into(),
             account_secret_root_id,
@@ -590,6 +652,18 @@ impl E2eeClient {
         self.hooks.declarations.settings.allow_account_reset
     }
 
+    /// The app's system policies version (its encryption settings'
+    /// `systemPolicies`), as checked at open.
+    pub(crate) fn system_policies(&self) -> SystemPolicies {
+        self.system_policies
+    }
+
+    /// Whether the app's system policies let members delete a superseded
+    /// key delivery, so this client compacts.
+    pub(crate) fn compaction_allowed(&self) -> bool {
+        self.system_policies.compacts()
+    }
+
     /// The hooks to open the account's database with
     /// (`DbConfig::with_e2ee`).
     pub fn hooks(&self) -> Rc<dyn E2eeHooks> {
@@ -601,6 +675,17 @@ impl E2eeClient {
     /// until then encrypted tables can be neither read nor written, so a
     /// client that has never synced cannot encrypt or decrypt.
     pub async fn prepare(&self, db: &Db) -> Result<bool, ClientError> {
+        // No feature this Jazz ships needs system tables after the first
+        // release's; only the test fixture's later table reads which ones
+        // the app's schema has.
+        #[cfg(any(test, feature = "testing"))]
+        self.shared.system_tables.set(
+            jazz::tools::deployment::artifact::system_tables::system_tables_version(
+                db.current_schema().public_schema(),
+            )
+            .ok()
+            .flatten(),
+        );
         // A refused creation is found among the refusals the store keeps.
         db.track_upstream_rejections();
         let catalogue = Catalogue::resolve(db, &self.shared.plans).await?;
@@ -609,6 +694,44 @@ impl E2eeClient {
             self.shared.keys.borrow_mut().catalogue = catalogue;
         }
         Ok(known)
+    }
+
+    /// The system tables version of the app's schema, as
+    /// [`E2eeClient::prepare`] last read it: `None` before then, or when the
+    /// schema has no system tables of a version this Jazz knows.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn system_tables_version(&self) -> Option<usize> {
+        self.shared.system_tables.get()
+    }
+
+    /// How many rows the test fixture's system table holds: a stand-in for
+    /// a feature that needs a later system tables version than the first.
+    /// It reads only a table the app's schema has: on an earlier version it
+    /// reports [`ClientError::Unsupported`] and touches nothing. System
+    /// tables that match no version this Jazz knows count as none.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub async fn test_events(&self, db: &Db) -> Result<usize, ClientError> {
+        use jazz::tools::deployment::artifact::system_tables::{
+            TEST_EVENTS, test_fixture_system_tables_version,
+        };
+        let version = test_fixture_system_tables_version();
+        match self.system_tables_version() {
+            Some(have) if have >= version => {}
+            have => {
+                return Err(ClientError::Unsupported(format!(
+                    "reading test events needs Jazz's system tables version {version}, but this \
+                     app's schema has {}: move the app to a newer version with `migrations create`",
+                    have.map_or("none this Jazz knows".to_owned(), |have| format!(
+                        "version {have}"
+                    ))
+                )));
+            }
+        }
+        let query = db.prepare_query(&jazz::query::Query::from(TEST_EVENTS))?;
+        let read = jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly);
+        Ok(db.all(&query, read).await?.len())
     }
 
     /// Whether the client is online: offline, equality queries compute no
@@ -725,6 +848,7 @@ impl E2eeClient {
                     depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
+                    version: None,
                     sending: None,
                     retry_at: Some(
                         now.checked_sub(std::time::Duration::from_secs(1))
@@ -815,6 +939,7 @@ impl E2eeClient {
                     depth: 0,
                     accounts: vec![uuid::Uuid::new_v4().to_string()],
                     failures: 1,
+                    version: None,
                     sending: None,
                     retry_at: Some(now + after),
                 },
@@ -947,7 +1072,8 @@ impl E2eeClient {
 
     /// The rest of this device's last rotation of `space`, if any is
     /// pending: its failed attempts in a row, and how long until its next
-    /// attempt may run (`None`: no wait).
+    /// attempt may run (`None`: no wait). A rotation with every delivery
+    /// sent and only its author's step queued has no rest.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn pending_rotation_for_test(
@@ -962,6 +1088,7 @@ impl E2eeClient {
             .borrow()
             .pending_deliveries
             .get(&space)
+            .filter(|pending| !pending.accounts.is_empty())
             .map(|pending| {
                 (
                     pending.failures,
@@ -987,6 +1114,67 @@ impl E2eeClient {
             .get(&space)
             .map(|pending| pending.accounts.clone())
             .unwrap_or_default())
+    }
+
+    /// The version of this device's last rotation of `space` still queued
+    /// (its rest or its author's step): the root record's ID and the
+    /// epochs from the root through it.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queued_rotation_version_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<Option<(String, Vec<String>)>, ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        Ok(self
+            .shared
+            .member_watch
+            .borrow()
+            .pending_deliveries
+            .get(&space)
+            .and_then(|pending| pending.version.clone())
+            .map(|version| (version.root, version.epochs)))
+    }
+
+    /// Records that an author's step of `space` completed at the version
+    /// whose root record is `root` and whose epochs from the root are
+    /// `epochs`, as a step that read that chain would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn record_author_step_for_test(
+        &self,
+        space: &jazz::e2ee::SpaceAddress,
+        root: String,
+        epochs: Vec<String>,
+    ) -> Result<(), ClientError> {
+        let space = crate::spaces::protocol_address(space)?;
+        self.shared
+            .keys
+            .borrow_mut()
+            .compacted_at
+            .insert(space, crate::state::ChainVersion { root, epochs });
+        Ok(())
+    }
+
+    /// One step of the runtime's background pass over `space`, which this
+    /// device holds keys of: its pass, then the rest of its last rotation
+    /// of it. Whether the step is done with the space.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn background_step_for_test(
+        &self,
+        db: &jazz::db::Db,
+        space: &jazz::e2ee::SpaceAddress,
+    ) -> Result<bool, ClientError> {
+        self.background_step(
+            db,
+            &crate::spaces::BackgroundSpace {
+                space: crate::spaces::protocol_address(space)?,
+                held: true,
+                newer: false,
+            },
+        )
+        .await
     }
 
     /// When the runtime is next woken to retry the rest of a rotation:
@@ -1032,6 +1220,43 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn hold_passes_after_read_for_test(&self, hold: bool) {
         self.shared.member_watch.borrow_mut().hold_passes_after_read = hold;
+    }
+
+    /// Makes the author's step of a delivery pass wait once the pass has
+    /// decided to run it, before the step's first transaction, until called
+    /// again with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_pass_author_steps_for_test(&self, hold: bool) {
+        self.shared.member_watch.borrow_mut().hold_pass_author_steps = hold;
+    }
+
+    /// Whether a delivery pass's author's step is waiting (see
+    /// [`E2eeClient::hold_pass_author_steps_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pass_author_step_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().author_step_held
+    }
+
+    /// Makes the author's step a sync runs for a rotation with every
+    /// delivery sent wait before its first transaction, until called again
+    /// with `false`.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_queued_author_steps_for_test(&self, hold: bool) {
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .hold_queued_author_steps = hold;
+    }
+
+    /// Whether a queued rotation's author's step is waiting (see
+    /// [`E2eeClient::hold_queued_author_steps_for_test`]).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn queued_author_step_held_for_test(&self) -> bool {
+        self.shared.member_watch.borrow().queued_author_step_held
     }
 
     /// Whether a delivery pass is waiting after its last read (see
