@@ -693,7 +693,17 @@ struct State {
     /// Counts fetches answered (installed or failed) and failures
     /// forgotten: a read that waited on offloaded nodes may answer now.
     answered: u64,
+    /// Nodes' logical hashes as reads computed them, by object hash, with
+    /// the format version and kind each was decoded as. A node's logical
+    /// hash is a function of its bytes, so each later read is handed it
+    /// ([`ChunkInputs::install_logical_hash`]) and still checks it against
+    /// what the node's parent expects, without hashing the node again.
+    logical: HashMap<[u8; 32], Vec<(u8, LargeValueKind, lv::ContentHash)>>,
 }
+
+/// The most nodes [`State::logical`] keeps logical hashes for (about 100
+/// bytes each); past it they are all dropped, and reads hash nodes again.
+const LOGICAL_HASHES_MAX: usize = 1 << 16;
 
 /// Where a node's verified bytes are.
 enum Local {
@@ -757,10 +767,42 @@ impl Chunks {
                 failed: BTreeMap::new(),
                 batch: None,
                 answered: 0,
+                logical: HashMap::new(),
             }),
             store,
             host_io,
         })
+    }
+
+    /// Hand a read the logical hashes earlier reads computed for the node
+    /// it is about to install.
+    fn hand_in_logical_hashes(&self, request: &ChunkRequest, inputs: &mut ChunkInputs) {
+        let state = self.state.lock().expect("chunk cache");
+        for &(format, kind, hash) in state
+            .logical
+            .get(&request.object_hash)
+            .into_iter()
+            .flatten()
+        {
+            inputs.install_logical_hash((request.clone(), format, kind), hash);
+        }
+    }
+
+    /// Keep the logical hashes a read computed, for later reads.
+    fn keep_logical_hashes(&self, fresh: Vec<(lv::LogicalKey, lv::ContentHash)>) {
+        if fresh.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        for ((request, format, kind), hash) in fresh {
+            if state.logical.len() >= LOGICAL_HASHES_MAX {
+                state.logical.clear();
+            }
+            let known = state.logical.entry(request.object_hash).or_default();
+            if !known.iter().any(|&(f, k, _)| f == format && k == kind) {
+                known.push((format, kind, hash));
+            }
+        }
     }
 
     /// Cache a node the open transaction wrote.
@@ -1277,7 +1319,10 @@ impl Chunks {
         let mut inputs = ChunkInputs::default();
         loop {
             match attempt(&mut inputs) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.keep_logical_hashes(inputs.take_fresh_logical_hashes());
+                    return Ok(value);
+                }
                 Err(AttemptError::LargeValue(error)) => return Err(corrupt(error)),
                 Err(AttemptError::Blocked) => {
                     let mut absent = Vec::new();
@@ -1287,6 +1332,7 @@ impl Chunks {
                         match self.get(&request).await? {
                             Local::Found(bytes) => {
                                 read(bytes.len());
+                                self.hand_in_logical_hashes(&request, &mut inputs);
                                 inputs.install_verified_chunk(request, bytes)
                             }
                             Local::Absent if self.is_refused(&request) => any_refused = true,

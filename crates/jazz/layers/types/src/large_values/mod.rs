@@ -16,7 +16,7 @@ mod delta;
 pub mod epoch;
 pub use delta::delta_attempt;
 mod inputs;
-pub use inputs::{AttemptError, ChunkInputs, LoadedChunk};
+pub use inputs::{AttemptError, ChunkInputs, LoadedChunk, LogicalKey};
 
 use crate::records::{EnumCase, EnumSchema, EnumValue, RecordDescriptor, Value, ValueType};
 use chunks::ChunkRequest;
@@ -3215,13 +3215,24 @@ fn load_authenticated_node_attempt(
     let request = ChunkRequest {
         object_hash: node_ref.object_hash.0,
     };
-    let chunk = inputs.loaded_chunk(request)?;
+    let chunk = inputs.loaded_chunk(request.clone())?;
     let node = if chunk.verifies_object_hash(&node_ref.object_hash.0) {
         decode_object_verified_node_for_format(format_version, kind, chunk.bytes())?
     } else {
         decode_node_for_format(format_version, kind, node_ref.object_hash, chunk.bytes())?
     };
-    if node_logical_hash(&node) != expected_logical_hash {
+    // The decoded node's logical hash is a function of its bytes (which
+    // the object hash fixes), format and kind: hashed once per node.
+    let key = (request, format_version, kind);
+    let logical = match inputs.logical_hash(&key) {
+        Some(logical) => logical,
+        None => {
+            let logical = node_logical_hash(&node);
+            inputs.note_logical_hash(key, logical);
+            logical
+        }
+    };
+    if logical != expected_logical_hash {
         return Err(Error::DescriptorMismatch.into());
     }
     Ok(node)
@@ -8253,5 +8264,278 @@ mod tests {
                 assert_eq!(mapped, logical[range]);
             }
         }
+    }
+}
+
+/// Unit tests, not black-box ones: which nodes an operation hashes is not
+/// visible through any public API, only its cost is.
+#[cfg(test)]
+mod logical_hash_tests {
+    use super::*;
+
+    fn text(len: usize) -> String {
+        (0..len)
+            .map(|at| char::from(b'a' + (at.wrapping_mul(7919) % 26) as u8))
+            .collect()
+    }
+
+    /// Run `attempt` to completion over `prepared`'s nodes.
+    fn run<T>(
+        prepared: &PreparedLargeValue,
+        inputs: &mut ChunkInputs,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        loop {
+            match attempt(inputs) {
+                Ok(value) => return Ok(value),
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        let chunk = prepared
+                            .staged_chunks
+                            .iter()
+                            .find(|chunk| chunk.node_ref.object_hash.0 == request.object_hash)
+                            .expect("a node of the value");
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// A tail replay loads the path to each edit's leaf for every edit:
+    /// each node is hashed once all the same.
+    ///
+    /// ```text
+    /// value ── 40 splices ──► tail of 40 ── validate ──► each node hashed once
+    /// ```
+    #[test]
+    fn a_tail_replay_hashes_each_node_once() {
+        let prepared =
+            prepare(LargeValueKind::String, text(LEAF_MAX_BYTES * 6).as_bytes()).unwrap();
+        let mut value = prepared.value_ref.clone();
+        for at in 0..40_u64 {
+            let mut inputs = ChunkInputs::default();
+            let outcome = run(&prepared, &mut inputs, |inputs| {
+                replace_tail_attempt(&value, at * 97, 1, b"xy".to_vec(), inputs)
+            })
+            .unwrap();
+            let TailEditOutcome::Updated(next) = outcome else {
+                panic!("the tail has room");
+            };
+            value = next;
+        }
+        let mut inputs = ChunkInputs::default();
+        run(&prepared, &mut inputs, |inputs| {
+            validate_edit_tail_attempt(&value, inputs)
+        })
+        .unwrap();
+        let hashed = inputs.take_fresh_logical_hashes();
+        let distinct: std::collections::BTreeSet<_> = hashed
+            .iter()
+            .map(|((request, ..), _)| request.clone())
+            .collect();
+        assert_eq!(hashed.len(), distinct.len(), "a node hashed twice");
+    }
+
+    /// A logical hash handed in from an earlier read stands for hashing the
+    /// node: it is still compared with what the descriptor expects, so a
+    /// descriptor naming the wrong logical hash for a known node is refused.
+    ///
+    /// ```text
+    /// read #1: materialize(value) ──► hashes kept
+    /// read #2: hashes handed in ──► materialize(value) ✓
+    ///                           └─► materialize(value, logical hash forged) ✗
+    /// ```
+    #[test]
+    fn a_handed_in_logical_hash_is_still_checked() {
+        let logical = text(LEAF_MAX_BYTES * 3);
+        let prepared = prepare(LargeValueKind::String, logical.as_bytes()).unwrap();
+        let mut first = ChunkInputs::default();
+        run(&prepared, &mut first, |inputs| {
+            materialize_attempt(&prepared.value_ref, inputs)
+        })
+        .unwrap();
+        let known = first.take_fresh_logical_hashes();
+        assert!(!known.is_empty());
+        let handed_in = || {
+            let mut inputs = ChunkInputs::default();
+            for (key, hash) in &known {
+                inputs.install_logical_hash(key.clone(), *hash);
+            }
+            inputs
+        };
+
+        let mut second = handed_in();
+        let again = run(&prepared, &mut second, |inputs| {
+            materialize_attempt(&prepared.value_ref, inputs)
+        })
+        .unwrap();
+        assert_eq!(again, logical.as_bytes());
+        assert!(
+            second.take_fresh_logical_hashes().is_empty(),
+            "no node hashed again"
+        );
+
+        let mut forged = prepared.value_ref.clone();
+        forged.logical_hash = ContentHash([0x5a; 32]);
+        let mut third = handed_in();
+        assert_eq!(
+            run(&prepared, &mut third, |inputs| materialize_attempt(
+                &forged, inputs
+            )),
+            Err(Error::DescriptorMismatch)
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_logical_cache_equivalence {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    /// Emulates `Chunks`' kept hashes: handed in on install, kept on success.
+    fn run<T>(
+        stores: &[&PreparedLargeValue],
+        cache: Option<&mut HashMap<LogicalKey, ContentHash>>,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        let mut inputs = ChunkInputs::default();
+        let mut cache = cache;
+        loop {
+            match attempt(&mut inputs) {
+                Ok(v) => {
+                    let fresh = inputs.take_fresh_logical_hashes();
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.extend(fresh);
+                    }
+                    return Ok(v);
+                }
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        let chunk = stores
+                            .iter()
+                            .flat_map(|p| p.staged_chunks.iter())
+                            .find(|c| c.node_ref.object_hash.0 == request.object_hash)
+                            .expect("node");
+                        if let Some(c) = cache.as_deref() {
+                            for (key, hash) in c.iter().filter(|(k, _)| k.0 == request) {
+                                inputs.install_logical_hash(key.clone(), *hash);
+                            }
+                        }
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(e)) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn cached_logical_hashes_give_the_same_answers() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut cache = HashMap::new();
+        let mut compared = 0;
+        let mut refused = 0;
+        let alphabet = ["a", "é", "😀", "q", " "];
+        let docs: Vec<PreparedLargeValue> = (0..4)
+            .map(|d| {
+                let t: String = (0..LEAF_MAX_BYTES * (2 + d))
+                    .map(|_| alphabet[rng.below(5) as usize])
+                    .collect();
+                prepare(
+                    if d == 3 {
+                        LargeValueKind::Bytes
+                    } else {
+                        LargeValueKind::String
+                    },
+                    t.as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let all: Vec<&PreparedLargeValue> = docs.iter().collect();
+        for round in 0..60 {
+            let p = &docs[rng.below(docs.len() as u64) as usize];
+            let mut v = p.value_ref.clone();
+            for _ in 0..rng.below(6) {
+                let at = rng.below(v.byte_length / 4) * 4; // ascii-ish; may hit a boundary error
+                if let Ok(TailEditOutcome::Updated(n)) = run(&all, None, |i| {
+                    replace_tail_attempt(&v, at, 0, b"xy".to_vec(), i)
+                }) {
+                    v = n;
+                }
+            }
+            // Forgeries: wrong root logical hash, root swapped to another doc's root,
+            // root swapped to a child node, kind swapped.
+            let other = &docs[rng.below(docs.len() as u64) as usize];
+            let child = p
+                .staged_chunks
+                .iter()
+                .find(|c| c.node_ref != p.value_ref.root)
+                .map(|c| c.node_ref.clone());
+            let mut variants = vec![v.clone()];
+            let mut f = v.clone();
+            f.logical_hash = ContentHash([round as u8; 32]);
+            variants.push(f);
+            let mut f = v.clone();
+            f.root = other.value_ref.root.clone();
+            variants.push(f);
+            if let Some(c) = child {
+                let mut f = v.clone();
+                f.root = c;
+                variants.push(f);
+            }
+            let mut f = v.clone();
+            f.kind = if f.kind == LargeValueKind::Bytes {
+                LargeValueKind::String
+            } else {
+                LargeValueKind::Bytes
+            };
+            f.utf16_length = if f.kind == LargeValueKind::Bytes {
+                None
+            } else {
+                Some(f.byte_length)
+            };
+            if f.kind == LargeValueKind::Bytes {
+                for e in &mut f.edit_tail {
+                    e.utf16_offset = 0;
+                    e.delete_utf16_length = 0;
+                    e.insert_utf16_length = 0;
+                }
+            }
+            variants.push(f);
+            for w in &variants {
+                let a = run(&all, None, |i| materialize_attempt(w, i));
+                let b = run(&all, Some(&mut cache), |i| materialize_attempt(w, i));
+                assert_eq!(a, b, "materialize round {round}");
+                let a = run(&all, None, |i| validate_edit_tail_attempt(w, i));
+                let b = run(&all, Some(&mut cache), |i| validate_edit_tail_attempt(w, i));
+                assert_eq!(a, b, "validate round {round}");
+                let end = rng.below(w.byte_length.max(1));
+                let a = run(&all, None, |i| byte_range_attempt(w, 0..end, i));
+                let b = run(&all, Some(&mut cache), |i| byte_range_attempt(w, 0..end, i));
+                assert_eq!(a, b, "range round {round}");
+                compared += 3;
+                if a.is_err() {
+                    refused += 1;
+                }
+            }
+        }
+        eprintln!(
+            "compared {compared}, refused ranges {refused}, cached {}",
+            cache.len()
+        );
+        assert!(refused > 20 && !cache.is_empty());
     }
 }
