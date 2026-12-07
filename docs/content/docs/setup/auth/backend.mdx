@@ -440,8 +440,9 @@ linking. Users then need their normal sign-in, which may prevent them from reope
 while offline.
 
 `deviceAccounts.classicalKeys` on `createJazz` decides which device accounts may still sign in with
-their Ed25519 key alone once updated clients sign in with a post-quantum key: `"accept"` (the
-default), `"unpublished-only"` or `"refuse"`. See
+their Ed25519 key alone once updated clients sign in with a post-quantum key: `"accept"`,
+`"unpublished-only"` or `"refuse"`. Left unset, a new app starts at `"refuse"` and an app that
+already has device accounts at `"accept"`. See
 [Post-quantum sign-in](/docs/setup/auth/device-accounts#post-quantum-sign-in) for what each does and
 `jazz.deviceAccounts.keyCounts()` for how many accounts have switched.
 
