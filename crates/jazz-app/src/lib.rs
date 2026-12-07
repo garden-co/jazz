@@ -100,12 +100,14 @@ pub use backend_client::{BackendClientKind, CLOSE_TIMEOUT};
 pub use branch::{Branch, BranchView, OnBranch, Snapshot};
 pub use config::{Backend, Config, Storage};
 pub use control::{CallControl, Interruption};
+#[doc(hidden)]
+pub use edit::row_not_observed;
 pub use edit::{Edits, TextColumn};
-pub use encryption::Encryption;
 #[cfg(feature = "e2ee-client")]
 pub use encryption::EncryptionConfig;
 #[doc(hidden)]
 pub use encryption::with_key_wait;
+pub use encryption::{Encryption, MergeResolutionMetrics};
 #[cfg(feature = "unstable-endpoint")]
 pub use endpoint::Endpoint;
 pub use error::{Error, Result};
