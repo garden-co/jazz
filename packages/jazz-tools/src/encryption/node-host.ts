@@ -125,6 +125,7 @@ export function keylessEncryption(
     recovery,
     deviceId: reject,
     resetAccount: reject,
+    mergeResolutionMetrics: reject,
     ready: reject,
     readable: reject,
     start: refuse,
