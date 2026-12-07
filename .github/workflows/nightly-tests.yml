@@ -158,12 +158,12 @@ jobs:
         # every config runs, and the step fails at the end if any did.
         run: |
           set -uo pipefail
-          cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load --no-run
+          cargo bench -p jazz-sim --bench e2ee_text_merge_load --no-run
           failed=0
           while read -r writers kb secs seed; do
             echo "::group::${writers} writers, ${kb} KB, ${secs} s, seed ${seed}"
             if ! JAZZ_TM_WRITERS="$writers" JAZZ_TM_DOC_KB="$kb" JAZZ_TM_SECS="$secs" JAZZ_SEED="$seed" \
-              cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load </dev/null; then
+              cargo bench -p jazz-sim --bench e2ee_text_merge_load </dev/null; then
               echo "::error::not exact: ${writers} writers, ${kb} KB, seed ${seed}"
               failed=1
             fi

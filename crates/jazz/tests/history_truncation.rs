@@ -721,7 +721,6 @@ fn a_serializable_transaction_across_a_truncation() {
 
 /// An encrypted text-merge column's current cells may derive from merge
 /// inputs kept in history (E2EE protocol §5.7): its table is refused.
-#[cfg(feature = "e2ee-text-merge")]
 #[test]
 fn a_table_with_an_encrypted_text_column_is_refused() {
     let dir = tempfile::tempdir().unwrap();
