@@ -167,13 +167,13 @@ pub(crate) enum HostJob {
         reply: WriteReply<u64>,
     },
     BackendSigningKey(WriteReply<signing::Key>),
-    PublishLocalFirstKey {
-        verified: jazz::tools::identity::VerifiedLocalFirstKeyPublish,
+    PublishDeviceAccountKey {
+        verified: jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
         app: uuid::Uuid,
-        reply: WriteReply<Result<crate::portable::local_first_keys::PublishOutcome, RegistryError>>,
+        reply: WriteReply<Result<crate::portable::device_account_keys::PublishOutcome, RegistryError>>,
     },
     SetClassicalKeys(
-        crate::portable::local_first_keys::ClassicalKeys,
+        crate::portable::device_account_keys::ClassicalKeys,
         WriteReply<()>,
     ),
 }
@@ -204,21 +204,21 @@ impl HostJob {
                 async |conn| registry::record_revocation(conn, &principal, before_ms, now_ms).await,
                 reply,
             ),
-            Self::PublishLocalFirstKey {
+            Self::PublishDeviceAccountKey {
                 verified,
                 app,
                 reply,
             } => state.write(
-                "jazz_local_first_key_publish",
+                "jazz_device_account_key_publish",
                 async |conn| {
-                    crate::portable::local_first_keys::apply_publish(conn, &verified, app).await
+                    crate::portable::device_account_keys::apply_publish(conn, &verified, app).await
                 },
                 reply,
             ),
             Self::SetClassicalKeys(stage, reply) => state.write(
-                "jazz_local_first_settings",
+                "jazz_device_account_settings",
                 async |conn| {
-                    crate::portable::local_first_keys::store_classical_keys(conn, stage).await
+                    crate::portable::device_account_keys::store_classical_keys(conn, stage).await
                 },
                 reply,
             ),

@@ -94,14 +94,14 @@ impl StoredAccountRegistry {
     }
 
     /// Store a verified publish in one savepoint (see
-    /// [`crate::portable::local_first_keys::apply_publish`]).
-    pub(crate) fn publish_local_first_key(
+    /// [`crate::portable::device_account_keys::apply_publish`]).
+    pub(crate) fn publish_device_account_key(
         &mut self,
-        verified: &jazz::tools::identity::VerifiedLocalFirstKeyPublish,
+        verified: &jazz::tools::identity::VerifiedDeviceAccountKeyPublish,
         app: Uuid,
-    ) -> Result<crate::portable::local_first_keys::PublishOutcome, RegistryError> {
+    ) -> Result<crate::portable::device_account_keys::PublishOutcome, RegistryError> {
         self.storage
-            .request(|reply| HostJob::PublishLocalFirstKey {
+            .request(|reply| HostJob::PublishDeviceAccountKey {
                 verified: verified.clone(),
                 app,
                 reply,
@@ -110,27 +110,27 @@ impl StoredAccountRegistry {
     }
 
     /// The composite key `subject` published, if any.
-    pub(crate) fn local_first_key(
+    pub(crate) fn device_account_key(
         &mut self,
         subject: &str,
-    ) -> Result<Option<crate::portable::local_first_keys::PublishedKey>, RegistryError> {
+    ) -> Result<Option<crate::portable::device_account_keys::PublishedKey>, RegistryError> {
         self.storage
-            .read(|reader| reader.local_first_key(subject))
+            .read(|reader| reader.device_account_key(subject))
             .map_err(unavailable)?
     }
 
-    /// Counts over local-first identities.
-    pub(crate) fn local_first_key_counts(
+    /// Counts over device-account identities.
+    pub(crate) fn device_account_key_counts(
         &mut self,
-    ) -> Result<crate::portable::local_first_keys::KeyCounts, RegistryError> {
+    ) -> Result<crate::portable::device_account_keys::KeyCounts, RegistryError> {
         self.storage
-            .read(|reader| reader.local_first_key_counts())
+            .read(|reader| reader.device_account_key_counts())
             .map_err(unavailable)?
     }
 
     pub(crate) fn classical_keys(
         &mut self,
-    ) -> Result<crate::portable::local_first_keys::ClassicalKeys, RegistryError> {
+    ) -> Result<crate::portable::device_account_keys::ClassicalKeys, RegistryError> {
         self.storage
             .read(|reader| reader.classical_keys())
             .map_err(unavailable)?
@@ -138,7 +138,7 @@ impl StoredAccountRegistry {
 
     pub(crate) fn set_classical_keys(
         &mut self,
-        stage: crate::portable::local_first_keys::ClassicalKeys,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
     ) -> Result<(), RegistryError> {
         self.storage
             .request(|reply| HostJob::SetClassicalKeys(stage, reply))

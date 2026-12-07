@@ -4,7 +4,7 @@ use crate::portable::accounts::{
     self, AccountResponse, FoundDeviceAccountRequest, IdentityRequest, LinkRequest, RegistryError,
     RevokeRequest, RevokeSessionsRequest, RevokeSessionsResponse, RouteFailure, registry_failure,
 };
-use crate::portable::local_first_keys;
+use crate::portable::device_account_keys;
 use crate::server::ServerState;
 use axum::{
     Json,
@@ -12,13 +12,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use jazz::account_registry::{AccountCommand, AccountId, Assignment, Principal};
-use jazz::tools::identity::{LocalFirstKeyPublish, SignInMechanism};
+use jazz::tools::identity::{DeviceAccountKeyPublish, SignInMechanism};
 use jazz::tools::transport_error::{UnauthenticatedCode, UnauthenticatedResponse};
 use std::sync::Arc;
 use uuid::Uuid;
 
 /// A refused request: a `text/plain` code, or `{"error": code}` for the
-/// refusals of local-first keys and the stage.
+/// refusals of device-account keys and the stage.
 #[derive(Debug)]
 pub(super) struct Failure {
     status: StatusCode,
@@ -118,7 +118,7 @@ fn fail(failure: RouteFailure) -> Failure {
     }
 }
 
-/// The stage ([`crate::portable::local_first_keys::admits`]) for a forwarded proof.
+/// The stage ([`crate::portable::device_account_keys::admits`]) for a forwarded proof.
 async fn require_stage(
     state: &ServerState,
     principal: &Principal,
@@ -127,69 +127,69 @@ async fn require_stage(
     let mechanism = accounts::proof_mechanism(named).map_err(fail)?;
     let stage = async || owner(state)?.classical_keys().await.map_err(failure);
     let published = async || {
-        let key = owner(state)?.local_first_key(principal.subject.clone());
+        let key = owner(state)?.device_account_key(principal.subject.clone());
         Ok::<_, Failure>(key.await.map_err(failure)?.is_some())
     };
-    if local_first_keys::admits(principal, mechanism, stage, published).await? {
+    if device_account_keys::admits(principal, mechanism, stage, published).await? {
         Ok(())
     } else {
         Err(fail(accounts::POST_QUANTUM_REFUSAL))
     }
 }
 
-/// `publish-local-first-key`: the core verifies the publish itself.
-pub(super) async fn publish_local_first_key_for_admin(
+/// `publish-device-account-key`: the core verifies the publish itself.
+pub(super) async fn publish_device_account_key_for_admin(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(publish): Json<LocalFirstKeyPublish>,
-) -> Result<Json<accounts::PublishLocalFirstKeyResponse>, Failure> {
+    Json(publish): Json<DeviceAccountKeyPublish>,
+) -> Result<Json<accounts::PublishDeviceAccountKeyResponse>, Failure> {
     validate_vouching_backend(&headers, &state)?;
     let app = *state.app_id.uuid();
     let verified = accounts::verify_publish(&publish, app, state.auth_config.clock.now_seconds())
         .map_err(fail)?;
-    let outcome = owner(&state)?.publish_local_first_key(verified, app).await;
+    let outcome = owner(&state)?.publish_device_account_key(verified, app).await;
     accounts::publish_answer(outcome).map(Json).map_err(fail)
 }
 
-/// `local-first-key`: never changes once written, so a backend may cache it.
-pub(super) async fn local_first_key_for_admin(
+/// `device-account-key`: never changes once written, so a backend may cache it.
+pub(super) async fn device_account_key_for_admin(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<accounts::LocalFirstKeyRequest>,
-) -> Result<Json<local_first_keys::PublishedKey>, Failure> {
+    Json(request): Json<accounts::DeviceAccountKeyRequest>,
+) -> Result<Json<device_account_keys::PublishedKey>, Failure> {
     validate_vouching_backend(&headers, &state)?;
     owner(&state)?
-        .local_first_key(request.subject)
+        .device_account_key(request.subject)
         .await
         .map_err(failure)?
         .map(Json)
         .ok_or(Failure {
             status: StatusCode::NOT_FOUND,
-            body: "local_first_key_not_found",
+            body: "device_account_key_not_found",
             json: true,
         })
 }
 
-/// `local-first-keys`.
-pub(super) async fn local_first_keys_for_admin(
+/// `device-account-keys`.
+pub(super) async fn device_account_keys_for_admin(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(accounts::LocalFirstKeysRequest {}): Json<accounts::LocalFirstKeysRequest>,
-) -> Result<Json<local_first_keys::KeyCounts>, Failure> {
+    Json(accounts::DeviceAccountKeysRequest {}): Json<accounts::DeviceAccountKeysRequest>,
+) -> Result<Json<device_account_keys::KeyCounts>, Failure> {
     validate_vouching_backend(&headers, &state)?;
     owner(&state)?
-        .local_first_key_counts()
+        .device_account_key_counts()
         .await
         .map(Json)
         .map_err(failure)
 }
 
-/// `local-first-settings`: admin secret only.
-pub(super) async fn local_first_settings_for_admin(
+/// `device-account-settings`: admin secret only.
+pub(super) async fn device_account_settings_for_admin(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(request): Json<accounts::LocalFirstSettingsRequest>,
-) -> Result<Json<accounts::LocalFirstSettings>, Failure> {
+    Json(request): Json<accounts::DeviceAccountSettingsRequest>,
+) -> Result<Json<accounts::DeviceAccountSettings>, Failure> {
     crate::middleware::auth::validate_admin_secret(
         super::http::admin_secret_header(&headers),
         &state.auth_config,
@@ -198,7 +198,7 @@ pub(super) async fn local_first_settings_for_admin(
     if let Some(stage) = request.classical_keys {
         owner.set_classical_keys(stage).await.map_err(failure)?;
     }
-    Ok(Json(accounts::LocalFirstSettings {
+    Ok(Json(accounts::DeviceAccountSettings {
         classical_keys: owner.classical_keys().await.map_err(failure)?,
     }))
 }
@@ -409,7 +409,7 @@ pub(super) async fn backend_signing_key_for_admin(
     ))
 }
 
-pub(super) async fn published_local_first_key(
+pub(super) async fn published_device_account_key(
     state: &ServerState,
     subject: String,
 ) -> Result<Option<Vec<u8>>, AdmissionError> {
@@ -417,13 +417,13 @@ pub(super) async fn published_local_first_key(
         return Err(AdmissionError::Unavailable);
     };
     Ok(registry
-        .local_first_key(subject)
+        .device_account_key(subject)
         .await
         .map_err(AdmissionError::from)?
         .and_then(|key| key.bytes()))
 }
 
-/// The stage, for a local-first guest's own proof.
+/// The stage, for a device-account guest's own proof.
 pub(super) async fn admit_stage(
     state: &ServerState,
     principal: &Principal,
@@ -439,10 +439,10 @@ pub(super) async fn admit_stage(
         None => Err(AdmissionError::Unavailable),
     };
     let published = async || {
-        let key = published_local_first_key(state, principal.subject.clone());
+        let key = published_device_account_key(state, principal.subject.clone());
         Ok::<_, AdmissionError>(key.await?.is_some())
     };
-    if local_first_keys::admits(principal, mechanism, stage, published).await? {
+    if device_account_keys::admits(principal, mechanism, stage, published).await? {
         Ok(())
     } else {
         Err(AdmissionError::refused(
@@ -1065,7 +1065,7 @@ mod tests {
     /// no `proofMechanism` is Ed25519, so under "unpublished-only" a published
     /// identity's is refused with 426.
     #[tokio::test]
-    async fn local_first_key_commands_and_the_stage_on_a_native_core() {
+    async fn device_account_key_commands_and_the_stage_on_a_native_core() {
         use jazz::tools::identity::{DEVICE_ACCOUNT_ISSUER, derive_user_id};
         let core = JazzServer::start().await.expect("start test server");
         let client = crate::http_client();
@@ -1078,10 +1078,10 @@ mod tests {
                 .send()
         };
         let stage = serde_json::json!({ "classicalKeys": "unpublished-only" });
-        let by_backend = post("local-first-settings", stage.clone()).await.unwrap();
+        let by_backend = post("device-account-settings", stage.clone()).await.unwrap();
         assert_eq!(by_backend.status(), StatusCode::UNAUTHORIZED);
         let by_admin = client
-            .post(format!("{admin}/local-first-settings"))
+            .post(format!("{admin}/device-account-settings"))
             .header("x-jazz-admin-secret", JazzServer::ADMIN_SECRET)
             .json(&stage)
             .send()
@@ -1096,7 +1096,7 @@ mod tests {
             .unwrap()
             .as_secs();
         let body = serde_json::to_value(
-            jazz::tools::identity::sign_local_first_key_publish(
+            jazz::tools::identity::sign_device_account_key_publish(
                 &seed,
                 &core.app_id().to_string(),
                 now,
@@ -1104,11 +1104,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let first = post("publish-local-first-key", body.clone()).await.unwrap();
+        let first = post("publish-device-account-key", body.clone()).await.unwrap();
         assert_eq!(first.status(), StatusCode::OK);
         let first: serde_json::Value = first.json().await.unwrap();
         assert_eq!(first["published"], true);
-        let again: serde_json::Value = post("publish-local-first-key", body.clone())
+        let again: serde_json::Value = post("publish-device-account-key", body.clone())
             .await
             .unwrap()
             .json()
@@ -1117,7 +1117,7 @@ mod tests {
         assert_eq!(again["account"], first["account"]);
 
         let key: serde_json::Value =
-            post("local-first-key", serde_json::json!({ "subject": subject }))
+            post("device-account-key", serde_json::json!({ "subject": subject }))
                 .await
                 .unwrap()
                 .json()
@@ -1125,13 +1125,13 @@ mod tests {
                 .unwrap();
         assert_eq!(key["publicKey"], body["publicKey"]);
         let missing = post(
-            "local-first-key",
+            "device-account-key",
             serde_json::json!({ "subject": "nobody" }),
         )
         .await
         .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-        let counts: serde_json::Value = post("local-first-keys", serde_json::json!({}))
+        let counts: serde_json::Value = post("device-account-keys", serde_json::json!({}))
             .await
             .unwrap()
             .json()

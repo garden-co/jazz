@@ -15,7 +15,7 @@ mod data_dir_corpus;
 mod embedded;
 mod identity;
 #[cfg(test)]
-mod local_first_corpus;
+mod device_account_corpus;
 pub use crate::runtime::{ServerRuntimeActivity, ServerRuntimeFrameStream, ServerRuntimeHandle};
 pub(crate) mod deployment;
 pub mod routes;

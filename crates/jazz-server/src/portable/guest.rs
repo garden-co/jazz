@@ -30,7 +30,7 @@ use jazz::tools::transport_error::UnauthenticatedResponse;
 use jazz::tools::{AppId, AuthMode, Session};
 
 use crate::portable::accounts::{self, RegistryError};
-use crate::portable::local_first_keys;
+use crate::portable::device_account_keys;
 
 /// Why a guest was not admitted.
 #[derive(Debug)]
@@ -307,7 +307,7 @@ pub async fn admit_guest(
     let audience = guest_audience(stated_audience, app_id, || Ok(()))?;
     let founding = guest_founding(stated_founding, &audience, app_id, || Ok(()))?;
     let published_key = match composite_subject(token) {
-        Some(subject) => local_first_keys::published_key(storage, &subject)
+        Some(subject) => device_account_keys::published_key(storage, &subject)
             .await?
             .and_then(|key| key.bytes()),
         None => None,
@@ -321,7 +321,7 @@ pub async fn admit_guest(
     )?;
     let account = enrolled_account(peer_identity)?;
     let principal = principal_of(&session);
-    if !local_first_keys::stage_admits(
+    if !device_account_keys::stage_admits(
         storage,
         &principal,
         identity::self_signed_token_mechanism(token),

@@ -31,7 +31,7 @@ pub struct JazzServerBuilder {
     backend_secret: Option<String>,
     auth_clock: Option<crate::middleware::auth::AuthClock>,
     trusted_workload: Option<crate::middleware::workload::TrustedWorkload>,
-    classical_keys: Option<crate::portable::local_first_keys::ClassicalKeys>,
+    classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
 }
 
 impl std::fmt::Debug for JazzServerBuilder {
@@ -111,11 +111,11 @@ impl JazzServerBuilder {
         self
     }
 
-    /// What an Ed25519-only local-first sign-in still gets, set once the
-    /// server starts as an app's backend sets it (`local-first-settings`).
+    /// What an Ed25519-only device-account sign-in still gets, set once the
+    /// server starts as an app's backend sets it (`device-account-settings`).
     pub fn with_classical_keys(
         mut self,
-        stage: crate::portable::local_first_keys::ClassicalKeys,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
     ) -> Self {
         self.classical_keys = Some(stage);
         self

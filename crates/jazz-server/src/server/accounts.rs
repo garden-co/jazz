@@ -1,9 +1,9 @@
 //! Dedicated owner for the Rust account registry and its durable adapter.
 use super::account_store::{RegistryError, StoredAccountRegistry};
 use crate::kv::HostSql;
-use crate::portable::local_first_keys::{ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey};
+use crate::portable::device_account_keys::{ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
-use jazz::tools::identity::VerifiedLocalFirstKeyPublish;
+use jazz::tools::identity::VerifiedDeviceAccountKeyPublish;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -34,16 +34,16 @@ enum Request {
     BackendSigningKey(
         oneshot::Sender<Result<crate::portable::backend_signing_key::Key, RegistryError>>,
     ),
-    PublishLocalFirstKey(
-        Box<VerifiedLocalFirstKeyPublish>,
+    PublishDeviceAccountKey(
+        Box<VerifiedDeviceAccountKeyPublish>,
         uuid::Uuid,
         oneshot::Sender<Result<PublishOutcome, RegistryError>>,
     ),
-    LocalFirstKey(
+    DeviceAccountKey(
         String,
         oneshot::Sender<Result<Option<PublishedKey>, RegistryError>>,
     ),
-    LocalFirstKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
+    DeviceAccountKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
     ClassicalKeys(oneshot::Sender<Result<ClassicalKeys, RegistryError>>),
     SetClassicalKeys(ClassicalKeys, oneshot::Sender<Result<(), RegistryError>>),
     Close(mpsc::Sender<Result<(), String>>),
@@ -161,8 +161,8 @@ impl AccountRegistryOwner {
                             // requests keep one key between them.
                             let _ = response.send(registry.backend_signing_key());
                         }
-                        Request::PublishLocalFirstKey(verified, app, response) => {
-                            let result = registry.publish_local_first_key(&verified, app);
+                        Request::PublishDeviceAccountKey(verified, app, response) => {
+                            let result = registry.publish_device_account_key(&verified, app);
                             // A first publish may found the identity's account.
                             if !matches!(
                                 result,
@@ -172,11 +172,11 @@ impl AccountRegistryOwner {
                             }
                             let _ = response.send(result);
                         }
-                        Request::LocalFirstKey(subject, response) => {
-                            let _ = response.send(registry.local_first_key(&subject));
+                        Request::DeviceAccountKey(subject, response) => {
+                            let _ = response.send(registry.device_account_key(&subject));
                         }
-                        Request::LocalFirstKeyCounts(response) => {
-                            let _ = response.send(registry.local_first_key_counts());
+                        Request::DeviceAccountKeyCounts(response) => {
+                            let _ = response.send(registry.device_account_key_counts());
                         }
                         Request::ClassicalKeys(response) => {
                             let _ = response.send(registry.classical_keys());
@@ -322,25 +322,25 @@ impl AccountRegistryOwner {
         response.await.map_err(|_| unavailable())?
     }
 
-    pub(crate) async fn publish_local_first_key(
+    pub(crate) async fn publish_device_account_key(
         &self,
-        verified: VerifiedLocalFirstKeyPublish,
+        verified: VerifiedDeviceAccountKeyPublish,
         app: uuid::Uuid,
     ) -> Result<PublishOutcome, RegistryError> {
-        self.ask(|reply| Request::PublishLocalFirstKey(Box::new(verified), app, reply))
+        self.ask(|reply| Request::PublishDeviceAccountKey(Box::new(verified), app, reply))
             .await
     }
 
-    pub(crate) async fn local_first_key(
+    pub(crate) async fn device_account_key(
         &self,
         subject: String,
     ) -> Result<Option<PublishedKey>, RegistryError> {
-        self.ask(|reply| Request::LocalFirstKey(subject, reply))
+        self.ask(|reply| Request::DeviceAccountKey(subject, reply))
             .await
     }
 
-    pub(crate) async fn local_first_key_counts(&self) -> Result<KeyCounts, RegistryError> {
-        self.ask(Request::LocalFirstKeyCounts).await
+    pub(crate) async fn device_account_key_counts(&self) -> Result<KeyCounts, RegistryError> {
+        self.ask(Request::DeviceAccountKeyCounts).await
     }
 
     pub(crate) async fn classical_keys(&self) -> Result<ClassicalKeys, RegistryError> {

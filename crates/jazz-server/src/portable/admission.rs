@@ -383,7 +383,7 @@ pub fn admit_by_core_secret(
         )
         .map_err(|message| {
             let reason =
-                if message.starts_with(crate::portable::local_first_keys::POST_QUANTUM_REQUIRED) {
+                if message.starts_with(crate::portable::device_account_keys::POST_QUANTUM_REQUIRED) {
                     WireErrorReason::PostQuantumRequired
                 } else {
                     WireErrorReason::Invalid

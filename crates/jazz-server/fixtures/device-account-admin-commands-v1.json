@@ -1,12 +1,12 @@
 {
   "description": "The account commands an app's backend sends a core about device accounts' post-quantum keys (POST <core>/apps/<app>/admin/accounts/<command>), in order against one fresh store of app 6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b at Unix time 1800000000, with the exact status and body each answers. The publish is case 0 of crates/jazz/layers/types/tests/fixtures/local-first-composite-v1.json. contentType json is application/json; text is text/plain. A null body is not pinned (a 422 names the parse error in words). The 426 body is the refusal createJazz and jazz-app read as post_quantum_required. Append-only: never change a case.",
-  "encoding": "local-first-admin-commands-v1",
+  "encoding": "device-account-admin-commands-v1",
   "app": "6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b",
   "now": 1800000000,
   "cases": [
     {
       "name": "read the setting (none stored)",
-      "command": "local-first-settings",
+      "command": "device-account-settings",
       "request": {},
       "status": 200,
       "contentType": "json",
@@ -14,7 +14,7 @@
     },
     {
       "name": "publish a key",
-      "command": "publish-local-first-key",
+      "command": "publish-device-account-key",
       "request": {
         "audience": "6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b",
         "issuedAt": 1800000000,
@@ -29,7 +29,7 @@
     },
     {
       "name": "publish the same key again",
-      "command": "publish-local-first-key",
+      "command": "publish-device-account-key",
       "request": {
         "audience": "6b0c3f8e-2d9a-4f61-9a57-1c2e3d4f5a6b",
         "issuedAt": 1800000000,
@@ -44,7 +44,7 @@
     },
     {
       "name": "look up a published key",
-      "command": "local-first-key",
+      "command": "device-account-key",
       "request": {
         "subject": "fa65957a-8b63-53c8-8187-fb1568365fa1"
       },
@@ -54,17 +54,17 @@
     },
     {
       "name": "look up a subject with none",
-      "command": "local-first-key",
+      "command": "device-account-key",
       "request": {
         "subject": "116c83a5-068d-554e-94bc-8cba6733c0d3"
       },
       "status": 404,
       "contentType": "json",
-      "body": "{\"error\":\"local_first_key_not_found\"}"
+      "body": "{\"error\":\"device_account_key_not_found\"}"
     },
     {
       "name": "set the setting",
-      "command": "local-first-settings",
+      "command": "device-account-settings",
       "request": {
         "classicalKeys": "unpublished-only"
       },
@@ -74,7 +74,7 @@
     },
     {
       "name": "count",
-      "command": "local-first-keys",
+      "command": "device-account-keys",
       "request": {},
       "status": 200,
       "contentType": "json",
@@ -109,7 +109,7 @@
     },
     {
       "name": "an unknown setting",
-      "command": "local-first-settings",
+      "command": "device-account-settings",
       "request": {
         "classicalKeys": "sometimes"
       },

@@ -1,14 +1,14 @@
-//! Post-quantum keys of local-first identities, and the stage that decides
+//! Post-quantum keys of device-account identities, and the stage that decides
 //! what an Ed25519-only sign-in still gets.
 //!
-//! A local-first identity publishes its composite (ML-DSA-65 + Ed25519) key
-//! once ([`jazz::tools::identity::LocalFirstKeyPublish`]); every device of the
+//! A device-account identity publishes its composite (ML-DSA-65 + Ed25519) key
+//! once ([`jazz::tools::identity::DeviceAccountKeyPublish`]); every device of the
 //! account derives the same key, so a second publish of it is a no-op and a
 //! different key is refused. The key is kept per (subject, mechanism) in
-//! `_jazz_host_local_first_keys`: the mechanism's id and version beside the
+//! `_jazz_host_device_account_keys`: the mechanism's id and version beside the
 //! raw public key bytes. Both host tables are described in
 //! `dev/proofs/server-host-tables.md` and pinned by
-//! `fixtures/server-local-first-tables-v1/`.
+//! `fixtures/server-device-account-tables-v1/`.
 //!
 //! The stage ([`ClassicalKeys`]) is applied where the registry is reached:
 //! socket admission and the account routes a backend forwards. Only
@@ -17,8 +17,8 @@
 use jazz::account_registry::{AccountCommand, AccountId, Principal};
 use jazz::storage::{OptionalExtension, SqlConnection, Storage, ToSql};
 use jazz::tools::identity::{
-    DEVICE_ACCOUNT_ISSUER, LOCAL_FIRST_KEY_MECHANISM, LOCAL_FIRST_KEY_VERSION, SignInMechanism,
-    VerifiedLocalFirstKeyPublish,
+    DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM, DEVICE_ACCOUNT_KEY_VERSION, SignInMechanism,
+    VerifiedDeviceAccountKeyPublish,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,20 +26,20 @@ use uuid::Uuid;
 use super::accounts::{RegistryError, apply_command, storage_error, unavailable};
 
 pub(crate) const CREATE: &str = "
-CREATE TABLE IF NOT EXISTS _jazz_host_local_first_keys (
+CREATE TABLE IF NOT EXISTS _jazz_host_device_account_keys (
     subject TEXT NOT NULL,
     mechanism TEXT NOT NULL,
     version INTEGER NOT NULL,
     public_key BLOB NOT NULL,
     PRIMARY KEY (subject, mechanism)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS _jazz_host_local_first_settings (
+CREATE TABLE IF NOT EXISTS _jazz_host_device_account_settings (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) WITHOUT ROWID;
 ";
 
-/// The row of `_jazz_host_local_first_settings` that holds the stage, as
+/// The row of `_jazz_host_device_account_settings` that holds the stage, as
 /// [`ClassicalKeys::as_str`]; no row is the default.
 const CLASSICAL_KEYS_SETTING: &str = "classical-keys";
 
@@ -47,7 +47,7 @@ const CLASSICAL_KEYS_SETTING: &str = "classical-keys";
 /// not accept: HTTP 426 with this code, or this reason on a socket.
 pub const POST_QUANTUM_REQUIRED: &str = "post_quantum_required";
 
-/// What an Ed25519-only sign-in of a local-first identity still gets.
+/// What an Ed25519-only sign-in of a device-account identity still gets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClassicalKeys {
@@ -95,7 +95,7 @@ impl std::str::FromStr for ClassicalKeys {
     }
 }
 
-/// A published key, as `local-first-key` answers it.
+/// A published key, as `device-account-key` answers it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublishedKey {
@@ -114,7 +114,7 @@ impl PublishedKey {
     }
 }
 
-/// `local-first-keys`.
+/// `device-account-keys`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeyCounts {
@@ -149,12 +149,12 @@ async fn stored_key(
     use base64::Engine as _;
     let row = async {
         let mut statement = storage.prepare(
-            "SELECT version, public_key FROM _jazz_host_local_first_keys \
+            "SELECT version, public_key FROM _jazz_host_device_account_keys \
              WHERE subject = ?1 AND mechanism = ?2",
             true,
         )?;
         statement
-            .query_row([subject, LOCAL_FIRST_KEY_MECHANISM], |row| {
+            .query_row([subject, DEVICE_ACCOUNT_KEY_MECHANISM], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
             })
             .await
@@ -162,7 +162,7 @@ async fn stored_key(
     }
     .await?;
     Ok(row.map(|(version, key)| PublishedKey {
-        mechanism: LOCAL_FIRST_KEY_MECHANISM.to_owned(),
+        mechanism: DEVICE_ACCOUNT_KEY_MECHANISM.to_owned(),
         version: u32::try_from(version).unwrap_or(u32::MAX),
         public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key),
     }))
@@ -174,7 +174,7 @@ pub async fn classical_keys(
 ) -> Result<ClassicalKeys, RegistryError> {
     let value = async {
         let mut statement = storage.prepare(
-            "SELECT value FROM _jazz_host_local_first_settings WHERE name = ?1",
+            "SELECT value FROM _jazz_host_device_account_settings WHERE name = ?1",
             true,
         )?;
         statement
@@ -195,7 +195,7 @@ pub async fn set_classical_keys(
     stage: ClassicalKeys,
 ) -> Result<(), RegistryError> {
     storage
-        .scope("jazz_local_first_settings", async |storage| {
+        .scope("jazz_device_account_settings", async |storage| {
             store_classical_keys(storage, stage).await
         })
         .await
@@ -208,7 +208,7 @@ pub(crate) async fn store_classical_keys(
 ) -> Result<(), jazz::db::Error> {
     async {
         let mut statement = storage.prepare(
-            "INSERT INTO _jazz_host_local_first_settings (name, value) VALUES (?1, ?2) \
+            "INSERT INTO _jazz_host_device_account_settings (name, value) VALUES (?1, ?2) \
              ON CONFLICT (name) DO UPDATE SET value = excluded.value",
             true,
         )?;
@@ -238,7 +238,7 @@ pub async fn counts(
         Some(DEVICE_ACCOUNT_ISSUER),
     )
     .await?;
-    let published = count("SELECT count(*) FROM _jazz_host_local_first_keys", None).await?;
+    let published = count("SELECT count(*) FROM _jazz_host_device_account_keys", None).await?;
     Ok(KeyCounts {
         total,
         published,
@@ -253,11 +253,11 @@ pub async fn counts(
 /// before, the stage decides.
 pub async fn publish(
     storage: &Storage<impl SqlConnection + Send>,
-    verified: &VerifiedLocalFirstKeyPublish,
+    verified: &VerifiedDeviceAccountKeyPublish,
     app: Uuid,
 ) -> Result<PublishOutcome, RegistryError> {
     storage
-        .scope("jazz_local_first_key_publish", async |storage| {
+        .scope("jazz_device_account_key_publish", async |storage| {
             apply_publish(storage, verified, app).await
         })
         .await
@@ -272,7 +272,7 @@ pub async fn publish(
 /// attestation still counts ([`ClassicalKeys::Refuse`] refuses it).
 pub(crate) async fn apply_publish(
     storage: &Storage<impl SqlConnection + Send>,
-    verified: &VerifiedLocalFirstKeyPublish,
+    verified: &VerifiedDeviceAccountKeyPublish,
     app: Uuid,
 ) -> Result<Result<PublishOutcome, RegistryError>, jazz::db::Error> {
     let principal = Principal {
@@ -315,15 +315,15 @@ pub(crate) async fn apply_publish(
     };
     async {
         let mut statement = storage.prepare(
-            "INSERT INTO _jazz_host_local_first_keys (subject, mechanism, version, public_key) \
+            "INSERT INTO _jazz_host_device_account_keys (subject, mechanism, version, public_key) \
              VALUES (?1, ?2, ?3, ?4)",
             true,
         )?;
         statement
             .execute([
                 &verified.subject as &dyn ToSql,
-                &LOCAL_FIRST_KEY_MECHANISM,
-                &i64::from(LOCAL_FIRST_KEY_VERSION),
+                &DEVICE_ACCOUNT_KEY_MECHANISM,
+                &i64::from(DEVICE_ACCOUNT_KEY_VERSION),
                 &verified.public_key,
             ])
             .await
@@ -378,8 +378,8 @@ mod tests {
     use jazz::ids::AuthorSubject;
     use jazz::tools::AppId;
     use jazz::tools::identity::{
-        self, LocalFirstKeyPublish, mint_jazz_composite_token_at, mint_jazz_self_signed_token_at,
-        sign_local_first_key_publish, sign_local_first_key_publish_with_ml_dsa_seed,
+        self, DeviceAccountKeyPublish, mint_jazz_composite_token_at, mint_jazz_self_signed_token_at,
+        sign_device_account_key_publish, sign_device_account_key_publish_with_ml_dsa_seed,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -419,8 +419,8 @@ mod tests {
             ))
     }
 
-    fn publish_body(seed: &[u8; 32]) -> LocalFirstKeyPublish {
-        sign_local_first_key_publish(seed, &app().to_string(), NOW).unwrap()
+    fn publish_body(seed: &[u8; 32]) -> DeviceAccountKeyPublish {
+        sign_device_account_key_publish(seed, &app().to_string(), NOW).unwrap()
     }
 
     fn set(storage: &Storage<impl SqlConnection + Send>, stage: ClassicalKeys) {
@@ -430,11 +430,11 @@ mod tests {
     /// A publish once the app's backend set `stage`.
     fn publish(
         storage: &Storage<impl SqlConnection + Send>,
-        body: &LocalFirstKeyPublish,
+        body: &DeviceAccountKeyPublish,
         stage: ClassicalKeys,
-    ) -> Result<accounts::PublishLocalFirstKeyResponse, accounts::RouteFailure> {
+    ) -> Result<accounts::PublishDeviceAccountKeyResponse, accounts::RouteFailure> {
         set(storage, stage);
-        jazz::db::block_on(accounts::publish_local_first_key_route(
+        jazz::db::block_on(accounts::publish_device_account_key_route(
             storage,
             body.clone(),
             *app().uuid(),
@@ -482,7 +482,7 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
             let again = publish(&storage, &publish_body(&alice), ClassicalKeys::Accept).unwrap();
             assert_eq!(again.account, first.account, "{name}");
-            let other = sign_local_first_key_publish_with_ml_dsa_seed(
+            let other = sign_device_account_key_publish_with_ml_dsa_seed(
                 &alice,
                 &[9u8; 32],
                 &app().to_string(),
@@ -492,7 +492,7 @@ mod tests {
             let refused = publish(&storage, &other, ClassicalKeys::Accept).unwrap_err();
             assert_eq!(
                 (refused.status, refused.body_text()),
-                (409, r#"{"error":"local_first_key_conflict"}"#.to_owned()),
+                (409, r#"{"error":"device_account_key_conflict"}"#.to_owned()),
                 "{name}"
             );
             let kept = jazz::db::block_on(published_key(&storage, &subject(&alice)))
@@ -642,7 +642,7 @@ mod tests {
             jazz::db::block_on(async {
                 storage
                     .prepare(
-                        "UPDATE _jazz_host_local_first_settings SET value = 'sometimes' \
+                        "UPDATE _jazz_host_device_account_settings SET value = 'sometimes' \
                          WHERE name = 'classical-keys'",
                         true,
                     )?
@@ -715,14 +715,14 @@ mod tests {
         .0
     }
 
-    /// The account commands an app's backend sends about local-first keys,
+    /// The account commands an app's backend sends about device-account keys,
     /// and the 426 refusal, answer byte for byte as
-    /// `fixtures/local-first-admin-commands-v1.json` pins them, on a native
+    /// `fixtures/device-account-admin-commands-v1.json` pins them, on a native
     /// core and a Durable Object's.
     #[test]
     fn admin_command_bodies_match_the_pinned_file() {
         let pinned: serde_json::Value = serde_json::from_str(include_str!(
-            "../../fixtures/local-first-admin-commands-v1.json"
+            "../../fixtures/device-account-admin-commands-v1.json"
         ))
         .unwrap();
         fn check(
@@ -752,13 +752,13 @@ mod tests {
         check("durable object emulation", emulated(), cases);
     }
 
-    /// The app's backend sets the stage through `local-first-settings`; the
+    /// The app's backend sets the stage through `device-account-settings`; the
     /// core keeps it with its data, and `{}` reads it back. Only the admin
     /// secret may set it.
     #[test]
     fn the_settings_route_stores_the_stage() {
         fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
-            let settings = AccountRoute::LocalFirstSettings;
+            let settings = AccountRoute::DeviceAccountSettings;
             assert_eq!(settings.authority(), accounts::RouteAuthority::Admin);
             let read = serve(&storage, settings, serde_json::json!({}));
             assert_eq!(
@@ -774,7 +774,7 @@ mod tests {
             assert_eq!(set.status, 200, "{name}: {set:?}");
             let counts = serve(
                 &storage,
-                AccountRoute::LocalFirstKeys,
+                AccountRoute::DeviceAccountKeys,
                 serde_json::json!({}),
             );
             assert_eq!(
