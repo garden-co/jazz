@@ -21,23 +21,28 @@ use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::OpenTransactionId;
 use jazz::tx::DurabilityTier;
+use jazz_e2ee::agility::KeyPair;
+use jazz_e2ee::envelope::Mechanism;
 use jazz_e2ee::protocol::account::build::{
-    ResetPolicy, RootAuthority, RootRecords, RotationRecords, account_root, check_bootstrap,
-    check_reset,
+    ResetPolicy, RootAuthority, RootRecords, RotationRecords, RotationTarget, account_root,
+    check_bootstrap_under, check_reset, missing_post_quantum_keys, post_quantum_key_rows, rotate,
 };
+use jazz_e2ee::protocol::account::published::SubjectKeys;
 use jazz_e2ee::protocol::account::{
     AccountEpochKeys, AccountKey, AccountKeyEvidence, AccountReplay, AccountState,
     PrivateAccountLedger, PublicAccountLedger, verify_private,
 };
+use jazz_e2ee::protocol::post_quantum::{self, ClassicalKeys, PostQuantumKeys};
 use jazz_e2ee::protocol::records::account::{
     AccountRoot, AccountSealingKey, DeviceRemovalRequest, DeviceRequest, PublicAccountSuccessor,
     PublicDeviceApproval, RecoveryRoot,
 };
+use jazz_e2ee::protocol::records::roster::{Commitment, SubjectKind};
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 
 pub use devices::{ApprovedBy, DeviceInfo, DeviceStatus, PendingApproval};
 
-use crate::client::E2eeClient;
+use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
 use crate::state::Report;
 use rows::{Row, account_id_cell, uuid_cell};
@@ -46,14 +51,40 @@ use rows::{Row, account_id_cell, uuid_cell};
 /// after this many attempts.
 const ATTEMPTS: usize = 5;
 
-const PUBLIC_ACCOUNT_TABLES: [&str; 6] = [
+const PUBLIC_ACCOUNT_TABLES: [&str; 7] = [
     AccountRoot::TABLE,
     PublicDeviceApproval::TABLE,
     PublicAccountSuccessor::TABLE,
     RecoveryRoot::TABLE,
     AccountSealingKey::TABLE,
     DeviceRemovalRequest::TABLE,
+    Commitment::TABLE,
 ];
+
+/// A subject publishing post-quantum keys: its kind, ID and classical
+/// signing pair.
+pub(crate) type Subject<'a> = (SubjectKind, &'a str, &'a KeyPair);
+
+/// The keys `subject` still has to publish under `stage` (§2.13), less
+/// those it already wrote a row of: a row that does not count is not
+/// written again.
+pub(crate) fn unwritten_keys(
+    public: &PublicAccountLedger,
+    (kind, id, _): Subject<'_>,
+    published: &SubjectKeys,
+    stage: &ClassicalKeys,
+) -> Vec<Mechanism<'static>> {
+    let mut missing = missing_post_quantum_keys(published, stage);
+    missing.retain(|mechanism| {
+        !public.commitments.iter().any(|row| {
+            row.row.subject_kind == kind
+                && row.row.subject_id == id
+                && row.row.mechanism == mechanism.id
+                && row.row.version == mechanism.version
+        })
+    });
+    missing
+}
 
 trait PublicAccountRow: Sized {
     fn account_id(&self) -> &str;
@@ -110,6 +141,13 @@ public_account_row!(
     account_id,
     |_: &AccountSealingKey| Vec::new()
 );
+public_account_row!(Commitment, commitments, account_id, |row: &Commitment| {
+    if row.subject_kind == SubjectKind::Device {
+        vec![row.subject_id.clone()]
+    } else {
+        Vec::new()
+    }
+});
 public_account_row!(
     DeviceRemovalRequest,
     removal_requests,
@@ -305,6 +343,7 @@ impl E2eeClient {
             (recovery_roots, _),
             (account_keys, _),
             (removal_requests, _),
+            (commitments, _),
         ) = futures::try_join!(
             self.read_rows::<AccountRoot>(db, tx, skipped, of(AccountRoot::TABLE)),
             self.read_rows::<PublicDeviceApproval>(
@@ -327,6 +366,7 @@ impl E2eeClient {
                 skipped,
                 of(DeviceRemovalRequest::TABLE)
             ),
+            self.read_rows::<Commitment>(db, tx, skipped, of(Commitment::TABLE)),
         )?;
         let mut accounts: PublicAccounts = account_ids
             .iter()
@@ -346,6 +386,7 @@ impl E2eeClient {
         group_public_rows(recovery_roots, &mut accounts);
         group_public_rows(account_keys, &mut accounts);
         group_public_rows(removal_requests, &mut accounts);
+        group_public_rows(commitments, &mut accounts);
         Ok(accounts)
     }
 
@@ -509,6 +550,9 @@ impl E2eeClient {
         for delivery in &records.recovery_deliveries {
             self.stage(db, tx, delivery).await?;
         }
+        if let Some(classical) = &records.classical_account_key {
+            self.stage(db, tx, classical).await?;
+        }
         self.stage(db, tx, &records.account_key).await
     }
 
@@ -550,6 +594,7 @@ impl E2eeClient {
         let mut reenrolled = false;
         for _ in 0..ATTEMPTS {
             self.ensure_open()?;
+            self.observe_stage(db);
             let tx = OpenTransactionId::new();
             db.begin_serializable(tx).await?;
             let outcome = Box::pin(self.step(db, tx)).await;
@@ -597,11 +642,28 @@ impl E2eeClient {
             self.stage(db, tx, &device.request()).await?;
             let keys = device.keys_row(&mut **self.shared.random.borrow_mut())?;
             self.stage(db, tx, &keys).await?;
+            // Its post-quantum keys go with its request (§2.13).
+            if let Some(post_quantum) = device.post_quantum.as_ref() {
+                let replay = self.account_replay(&read.public)?;
+                let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
+                let both = [post_quantum::SEALING, post_quantum::SIGNING];
+                self.stage_key_rows(db, tx, &replay, subject, post_quantum, &both)
+                    .await?;
+            }
             self.publish(db, tx).await?;
             return Ok(Step::Again);
         }
+        if self.publish_device_keys(db, tx, &read, &device).await? {
+            return Ok(Step::Again);
+        }
         if read.public.is_empty() && !read.private.has_history() && read.skipped == 0 {
-            let permit = check_bootstrap(&writer, &device, &read.public, &read.private)?;
+            let permit = check_bootstrap_under(
+                &writer,
+                self.classical_keys(),
+                &device,
+                &read.public,
+                &read.private,
+            )?;
             let records = account_root(
                 &writer,
                 &device,
@@ -617,7 +679,7 @@ impl E2eeClient {
             return Ok(Step::Again);
         }
 
-        let replay = AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+        let replay = self.account_replay(&read.public)?;
         let Some(state) = replay.current()? else {
             // Evidence without a counting root: nothing this device can
             // verify or bootstrap over.
@@ -635,8 +697,14 @@ impl E2eeClient {
         let evidence = verify_private(&replay, &state, &read.private)?;
         let keys = AccountKeyEvidence::new(&replay, &state, &evidence)?;
         let (key, epoch_keys) =
-            keys.acquire_with_epoch_keys(&device.id, std::slice::from_ref(&device.sealing))?;
+            keys.acquire_with_epoch_keys(&device.id, &device.sealing_pairs())?;
         self.advance_floor(&self.shared.account_id, &floor).await?;
+        if self
+            .rotate_to_post_quantum(db, tx, &replay, &state, &device, &key)
+            .await?
+        {
+            return Ok(Step::Again);
+        }
         {
             // A new account epoch (a device removed, wherever that was
             // done) may supersede the epoch a space's current version was
@@ -676,6 +744,177 @@ impl E2eeClient {
             );
         }
         Ok(Step::Done(AccountStatus::Active))
+    }
+
+    /// The `encryption.classicalKeys` stage this client replays and writes
+    /// under (§2.13): as the core last sent it, `accept` until it has.
+    pub(crate) fn classical_keys(&self) -> ClassicalKeys {
+        self.shared.classical_keys.get().unwrap_or_default()
+    }
+
+    /// Takes the stage `db`'s core last sent (§2.13). The core's cut is the
+    /// newest position it had accepted when the stage began, and the rule
+    /// holds for rows accepted after it: a record at `cut + 1` on.
+    pub(crate) fn observe_stage(&self, db: &Db) {
+        use jazz::db::EncryptionStage;
+        let after = |cut: u64| Position(cut.saturating_add(1));
+        let stage = db.encryption_stage().map(|stage| match stage {
+            EncryptionStage::Accept => ClassicalKeys::Accept,
+            EncryptionStage::UnpublishedOnly { from } => {
+                ClassicalKeys::UnpublishedOnly { from: after(from) }
+            }
+            EncryptionStage::Refuse {
+                unpublished_from,
+                from,
+            } => ClassicalKeys::Refuse {
+                unpublished_from: after(unpublished_from),
+                from: after(from),
+            },
+        });
+        self.shared.classical_keys.set(stage);
+    }
+
+    /// Whether the core sent the stage: a core that predates it refuses
+    /// the `rotate-keys` successor, so none is written.
+    fn core_knows_classical_keys(&self) -> bool {
+        self.shared.classical_keys.get().is_some()
+    }
+
+    /// The replay of `public` under the client's stage.
+    pub(crate) fn account_replay<'a>(
+        &'a self,
+        public: &'a PublicAccountLedger,
+    ) -> Result<AccountReplay<'a>, ClientError> {
+        Ok(
+            AccountReplay::new(public, &self.shared.domain, &self.shared.registry)?
+                .with_stage(self.classical_keys()),
+        )
+    }
+
+    /// Publishes this device's missing post-quantum keys (§2.13) in a
+    /// transaction of their own, once its key row is accepted. Returns
+    /// whether it published or was refused.
+    async fn publish_device_keys(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        read: &AccountRead,
+        device: &jazz_e2ee::protocol::account::build::LocalDevice,
+    ) -> Result<bool, ClientError> {
+        let Some(keys) = device.post_quantum.as_ref() else {
+            return Ok(false);
+        };
+        if self.post_quantum_refused.get() {
+            return Ok(false);
+        }
+        let replay = self.account_replay(&read.public)?;
+        let published = replay.device_keys(&device.id)?;
+        if published.classical_position.is_none() {
+            return Ok(false);
+        }
+        let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
+        let missing = unwritten_keys(&read.public, subject, &published, &self.classical_keys());
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        self.stage_key_rows(db, tx, &replay, subject, keys, &missing)
+            .await?;
+        self.publish_post_quantum(db, tx).await
+    }
+
+    /// Stages the rows that publish `subject`'s post-quantum keys of
+    /// `mechanisms` (§2.13), signed by its classical key over the
+    /// account's generation as of the rows.
+    pub(crate) async fn stage_key_rows(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        replay: &AccountReplay<'_>,
+        (kind, id, classical): Subject<'_>,
+        keys: &PostQuantumKeys,
+        mechanisms: &[Mechanism<'_>],
+    ) -> Result<(), ClientError> {
+        let through = replay.ledger().through;
+        let generation = replay.generation_before(Position(through.0.saturating_add(1)))?;
+        let rows = post_quantum_key_rows(
+            &self.writer()?,
+            generation,
+            kind,
+            id,
+            classical,
+            keys,
+            mechanisms,
+            &mut SharedRandom(&self.shared.random),
+        )?;
+        for row in &rows {
+            self.stage(db, tx, row).await?;
+        }
+        Ok(())
+    }
+
+    /// Publishes post-quantum key rows or the rotation to them. A refusal
+    /// other than a conflict is reported once and stops this client trying
+    /// again in this run; the account carries on with classical keys.
+    /// Returns whether anything was published or refused.
+    async fn publish_post_quantum(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+    ) -> Result<bool, ClientError> {
+        match self.publish(db, tx).await {
+            Ok(()) => Ok(true),
+            Err(error) if error.is_conflict() => Err(error.into()),
+            Err(error) => {
+                self.post_quantum_refused_by(&error);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Notes that the core refused post-quantum keys, and reports it.
+    pub(crate) fn post_quantum_refused_by(&self, error: &dyn std::fmt::Display) {
+        self.post_quantum_refused.set(true);
+        self.shared.event(
+            "post-quantum-keys-refused".to_owned(),
+            Report::PostQuantumKeysRefused {
+                reason: error.to_string(),
+            },
+        );
+    }
+
+    /// Starts a `rotate-keys` epoch when the account's key should move to
+    /// post-quantum keys (§2.13), if the core knows the stage. Returns
+    /// whether it published. A rotation some device cannot be sealed to yet
+    /// is left for a later read.
+    async fn rotate_to_post_quantum(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        replay: &AccountReplay<'_>,
+        state: &AccountState,
+        device: &jazz_e2ee::protocol::account::build::LocalDevice,
+        key: &AccountKey,
+    ) -> Result<bool, ClientError> {
+        if !self.core_knows_classical_keys()
+            || self.post_quantum_refused.get()
+            || !replay.needs_key_rotation(state)?
+        {
+            return Ok(false);
+        }
+        let records = match rotate(
+            &self.writer()?,
+            state,
+            device,
+            key,
+            &RotationTarget::RotateKeys,
+            &mut **self.shared.random.borrow_mut(),
+        ) {
+            Ok(records) => records,
+            Err(ProtocolError::Refused(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        self.stage_rotation(db, tx, &records).await?;
+        self.publish_post_quantum(db, tx).await
     }
 
     /// Resets the account on this device (§2.11): a new generation whose
@@ -748,7 +987,7 @@ impl E2eeClient {
         let Some(floor) = self.floor(&self.shared.account_id).await else {
             return Ok(FloorCheck::NoFloor);
         };
-        let replay = AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+        let replay = self.account_replay(&read.public)?;
         let Some(state) = replay.current()? else {
             return Err(ProtocolError::StaleState.into());
         };

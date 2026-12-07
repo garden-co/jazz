@@ -2,6 +2,7 @@
 //! device, the held keys, the catalogue identities the cell contexts name,
 //! and the reports reads leave for the runtime.
 
+use jazz_e2ee::protocol::post_quantum::ClassicalKeys;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
@@ -96,6 +97,10 @@ pub enum Report {
         signer_id: String,
         epoch_id: String,
     },
+    /// The core refused this device's post-quantum keys or the account
+    /// rotation that moves its key to them (protocol §2.13): the account
+    /// carries on with classical keys, and this runtime does not try again.
+    PostQuantumKeysRefused { reason: String },
     /// A sealing key record whose signature this device cannot verify.
     UnsupportedAccountKey {
         record_id: String,
@@ -1060,6 +1065,10 @@ pub(crate) struct Shared {
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// The app's `encryption.classicalKeys` stage as the core last sent
+    /// it (protocol §2.13); `None` until it has: a core that predates the
+    /// setting, which means `accept`.
+    pub(crate) classical_keys: std::cell::Cell<Option<ClassicalKeys>>,
     /// The collectors of the repair reads in flight, each registered for the
     /// duration of its read (protocol §3.2).
     pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
@@ -1113,6 +1122,7 @@ impl Shared {
             member_changes: Default::default(),
             member_removals: Default::default(),
             held_clock: Default::default(),
+            classical_keys: Default::default(),
             merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),

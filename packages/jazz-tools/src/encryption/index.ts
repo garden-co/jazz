@@ -808,8 +808,11 @@ export class Recovery {
     return this.call("recoveryRestore", { secret: await this.phraseSecret(phrase) });
   }
 
-  /** The recovery credentials registered for this account. */
-  list(): Promise<{ id: string; device: string }[]> {
+  /**
+   * The recovery credentials registered for this account. `postQuantum` says
+   * whether the credential has published its post-quantum keys.
+   */
+  list(): Promise<{ id: string; device: string; postQuantum: boolean }[]> {
     return this.call("recoveryList");
   }
 

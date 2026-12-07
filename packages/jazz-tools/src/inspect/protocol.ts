@@ -255,6 +255,14 @@ export interface InspectDeviceAccountKeyCounts {
   classicalKeys: "accept" | "unpublished-only" | "refuse";
 }
 
+/** Encrypted accounts' active devices and their post-quantum keys, app-wide: counts only. */
+export interface InspectEncryptionKeyCounts {
+  total: number;
+  published: number;
+  unpublished: number;
+  classicalKeys: "accept" | "unpublished-only" | "refuse";
+}
+
 /** The error codes an answer can carry, with the HTTP status it comes with. */
 export const INSPECT_ERRORS = {
   bad_request: 400,

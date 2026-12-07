@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::registry::Registry;
 
@@ -17,13 +18,15 @@ use super::super::error::{
 };
 use super::super::json;
 use super::super::position::{Accepted, Position, by_position_then_id, sort_by_position_then_id};
+use super::super::post_quantum::ClassicalKeys;
 use super::super::records::KeyColumns;
 use super::super::records::account::{
     AccountAction, AccountKind, AccountRoot, DeviceKeysRow, LEDGER_VERSION, PublicAccountSuccessor,
     PublicDeviceApproval, RecoveryRoot,
 };
-use super::super::signing;
+use super::super::records::roster::SubjectKind;
 use super::ledger::PublicAccountLedger;
+use super::published::SubjectKeys;
 
 /// One epoch of the account's current chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,11 @@ pub struct AccountState {
     /// Active devices with a pending removal request (§2.8): another active
     /// device completes each with a `remove-device` rotation.
     pub removal_requested: BTreeSet<String>,
+    /// The stage the state was replayed under (§2.13).
+    pub stage: ClassicalKeys,
+    /// The counting post-quantum keys, as of the cut, of every device in
+    /// `keys` and every recovery root in `recovery_roots` (§2.13).
+    pub published: BTreeMap<(SubjectKind, String), SubjectKeys>,
 }
 
 impl AccountState {
@@ -117,6 +125,60 @@ impl AccountState {
 
     pub fn is_removed(&self, device_id: &str) -> bool {
         self.removed.contains(device_id)
+    }
+
+    /// A device's counting post-quantum keys.
+    pub fn device_keys(&self, device_id: &str) -> Option<&SubjectKeys> {
+        self.published
+            .get(&(SubjectKind::Device, device_id.to_owned()))
+    }
+
+    /// A recovery root's counting post-quantum keys.
+    pub fn root_keys(&self, root_id: &str) -> Option<&SubjectKeys> {
+        self.published
+            .get(&(SubjectKind::RecoveryRoot, root_id.to_owned()))
+    }
+
+    /// Whether `device_id` is frozen under the stage (§2.13): it gets
+    /// nothing new, and a rotation leaves it out.
+    pub fn is_frozen(&self, device_id: &str) -> bool {
+        self.device_keys(device_id)
+            .is_some_and(|keys| keys.is_frozen(&self.stage))
+    }
+
+    /// Whether every active device published both post-quantum keys.
+    pub fn all_active_published(&self) -> bool {
+        self.active.iter().all(|device| {
+            self.device_keys(device)
+                .is_some_and(SubjectKeys::is_published)
+        })
+    }
+
+    /// Whether `signature` by device `device_id` over `bytes` is valid
+    /// under the stage for a record accepted after this state (§2.13).
+    pub fn verify_device(
+        &self,
+        registry: &Registry,
+        device_id: &str,
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> ProtocolResult<bool> {
+        let classical = self
+            .keys
+            .get(device_id)
+            .ok_or(ProtocolError::Intrinsic(
+                IntrinsicContradiction::MissingSignerKey,
+            ))?
+            .signing_key();
+        super::published::verify_under(
+            registry,
+            &self.stage,
+            self.device_keys(device_id),
+            &classical,
+            Position(u64::MAX),
+            bytes,
+            signature,
+        )
     }
 
     pub fn recovery_root(&self, root_id: &str) -> Option<&Accepted<RecoveryRoot>> {
@@ -247,6 +309,8 @@ pub struct AccountReplay<'a> {
     root_checks: RefCell<BTreeMap<String, Option<RootRejection>>>,
     device_account_key: RefCell<Option<Option<Vec<u8>>>>,
     states: RefCell<BTreeMap<Position, Option<AccountState>>>,
+    stage: ClassicalKeys,
+    pub(super) published: RefCell<BTreeMap<(SubjectKind, String), Rc<SubjectKeys>>>,
 }
 
 /// A successor that passed every check but the same-transaction rule.
@@ -280,7 +344,29 @@ impl<'a> AccountReplay<'a> {
             root_checks: RefCell::new(BTreeMap::new()),
             device_account_key: RefCell::new(None),
             states: RefCell::new(BTreeMap::new()),
+            stage: ClassicalKeys::Accept,
+            published: RefCell::new(BTreeMap::new()),
         })
+    }
+
+    /// The replay under `stage` (§2.13), which decides which classical
+    /// signatures and post-quantum key rows count. [`Self::new`] replays
+    /// under `accept`.
+    pub fn with_stage(mut self, stage: ClassicalKeys) -> Self {
+        self.stage = stage;
+        self
+    }
+
+    pub(crate) fn set_stage(&mut self, stage: ClassicalKeys) {
+        self.stage = stage;
+        self.published.borrow_mut().clear();
+        self.states.borrow_mut().clear();
+        self.recovery_validity.borrow_mut().clear();
+    }
+
+    /// The stage this replay applies.
+    pub fn stage(&self) -> &ClassicalKeys {
+        &self.stage
     }
 
     /// The account domain the replayed records are signed in.
@@ -576,8 +662,25 @@ impl<'a> AccountReplay<'a> {
                     return Ok(None);
                 }
             }
+            AccountAction::RotateKeys => {}
         }
-        if !run.verify_device(&successor.columns.signer_id, &bytes, &successor.signature)? {
+        // Under `refuse`, a rotation at or after the cut leaves out the
+        // frozen devices (§2.13).
+        let mut frozen = Vec::new();
+        for device in &expected {
+            if self.frozen_at(device, position)? {
+                frozen.push(device.clone());
+            }
+        }
+        for device in frozen {
+            expected.remove(&device);
+        }
+        if !run.verify_device(
+            &successor.columns.signer_id,
+            position,
+            &bytes,
+            &successor.signature,
+        )? {
             return Ok(None);
         }
         if membership.len() != expected.len()
@@ -688,6 +791,7 @@ impl<'a> AccountReplay<'a> {
                 AccountAction::RetireRecoveryRoot => {
                     run.retired.insert(target, position);
                 }
+                AccountAction::RotateKeys => {}
             }
             used_epochs.insert(candidate.row.columns.epoch_id.clone());
             epochs.push(AccountEpoch {
@@ -712,6 +816,14 @@ impl<'a> AccountReplay<'a> {
         }
 
         let removal_requested = self.pending_removals(view, &epochs, &current.active)?;
+        let cut = Position(view.through.0.saturating_add(1));
+        let subjects = (keys.keys().map(|id| (SubjectKind::Device, id)))
+            .chain((recovery_roots.iter()).map(|root| (SubjectKind::RecoveryRoot, &root.row.id)));
+        let mut published = BTreeMap::new();
+        for (kind, id) in subjects {
+            let found = self.subject_keys(kind, id)?.before(cut);
+            published.insert((kind, id.clone()), found);
+        }
         Ok(Some(AccountState {
             account_id: view.account_id.clone(),
             generation: root.row.generation,
@@ -726,7 +838,25 @@ impl<'a> AccountReplay<'a> {
             retired_recovery_roots: run.retired,
             keys,
             removal_requested,
+            stage: self.stage,
+            published,
         }))
+    }
+
+    /// Whether `device` is frozen for a record at `position` (§2.13): under
+    /// `refuse`, at or after the cut, its classical keys predate the cut
+    /// and it had not published both post-quantum keys before `position`.
+    pub(super) fn frozen_at(&self, device: &str, position: Position) -> ProtocolResult<bool> {
+        let Some(cut) = self.stage.refuse_cut() else {
+            return Ok(false);
+        };
+        if position < cut {
+            return Ok(false);
+        }
+        Ok(self
+            .device_keys(device)?
+            .before(position)
+            .is_frozen(&self.stage))
     }
 
     /// The devices of `active` with a valid removal request in `view`
@@ -766,7 +896,13 @@ impl<'a> AccountReplay<'a> {
             let Some(key) = state.keys.get(&row.device_id) else {
                 continue;
             };
-            match signing::verify(self.registry, &key.signing_key(), &bytes, &row.signature) {
+            match self.verify_device_signature(
+                &row.device_id,
+                &key.signing_key(),
+                request.position,
+                &bytes,
+                &row.signature,
+            ) {
                 Ok(true) => {
                     pending.insert(row.device_id.clone());
                 }
@@ -780,7 +916,7 @@ impl<'a> AccountReplay<'a> {
     /// Validity of a recovery root by itself (§2.9): its signer was active
     /// with account epoch `epochId` at its position, with a supported signing
     /// mechanism, and its signature verifies. Memoised by root ID.
-    fn recovery_valid_at_registration(
+    pub(super) fn recovery_valid_at_registration(
         &self,
         root: &Accepted<RecoveryRoot>,
     ) -> ProtocolResult<bool> {
@@ -816,9 +952,10 @@ impl<'a> AccountReplay<'a> {
             .ok_or(ProtocolError::Intrinsic(
                 IntrinsicContradiction::MissingSignerKey,
             ))?;
-        signing::verify(
-            self.registry,
+        self.verify_device_signature(
+            &root.row.signer_id,
             &key.signing_key(),
+            root.position,
             &bytes,
             &root.row.signature,
         )
@@ -900,17 +1037,25 @@ impl Run<'_, '_> {
         self.replay.recovery_valid_at_registration(root)
     }
 
-    /// Verifies a device signature with the device's published signing key.
+    /// Verifies a device's signature on a record accepted at `position`
+    /// with its published keys, under the replay's stage (§2.13).
     fn verify_device(
         &self,
         device_id: &str,
+        position: Position,
         bytes: &[u8],
         signature: &[u8],
     ) -> ProtocolResult<bool> {
         let key = self.keys.get(device_id).ok_or(ProtocolError::Intrinsic(
             IntrinsicContradiction::MissingSignerKey,
         ))?;
-        signing::verify(self.replay.registry, &key.signing_key(), bytes, signature)
+        self.replay.verify_device_signature(
+            device_id,
+            &key.signing_key(),
+            position,
+            bytes,
+            signature,
+        )
     }
 
     /// The active set of `epoch` before `cut` (or at the cut): its members
@@ -988,9 +1133,11 @@ impl Run<'_, '_> {
                     return Ok(false);
                 }
                 let recovery_key = root.row.keys.signing_key();
-                if !signing::verify(
-                    self.replay.registry,
+                if !self.replay.verify_subject(
+                    SubjectKind::RecoveryRoot,
+                    root_id,
                     &recovery_key,
+                    candidate.position,
                     &bytes,
                     recovery_signature,
                 )? {
@@ -1003,7 +1150,12 @@ impl Run<'_, '_> {
                 }
             }
         }
-        self.verify_device(&approval.signer_id, &bytes, &approval.signature)
+        self.verify_device(
+            &approval.signer_id,
+            candidate.position,
+            &bytes,
+            &approval.signature,
+        )
     }
 }
 

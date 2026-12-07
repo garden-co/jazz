@@ -457,6 +457,39 @@ export interface CreateJazzOptions {
     classicalKeys?: ClassicalKeys;
   };
   /**
+   * End-to-end encryption, for apps that declare it. It protects data from a
+   * server that is read (a leaked backup, a curious operator), not from one
+   * an attacker controls while devices use it.
+   */
+  encryption?: {
+    /**
+     * Which devices may still receive keys sealed only with X25519 and sign
+     * with Ed25519 alone. An updated client publishes its device's
+     * post-quantum keys (X-Wing for sealing, ML-DSA-65 together with Ed25519
+     * for signing) once it is approved. When every active device of an
+     * account has published, the account moves to a new key that only
+     * post-quantum keys receive.
+     * - `"accept"` (the default): keys go to both, and signatures stay
+     *   Ed25519, so older clients keep working.
+     * - `"unpublished-only"`: a device that published gets post-quantum
+     *   deliveries only and must sign with its post-quantum key; a device that
+     *   didn't is still served classically. An older client of a published
+     *   device can't open what it is sent.
+     * - `"refuse"`: post-quantum only, from the moment the core takes the
+     *   setting (history before it stays valid). A device that never published
+     *   gets no new keys and its new Ed25519-only signatures are refused.
+     *
+     * Keys and data delivered before an upgrade stay as strong as X25519, and
+     * a space's current key stays so until the space rotates.
+     * `jazz.encryption.keyCounts()` counts how many devices have published.
+     *
+     * createJazz sends it to its core when it starts (and on a reload), on
+     * every store: the core keeps it with its data. Left unset, createJazz
+     * sends nothing and the core keeps what it has (`"accept"` on a new one).
+     */
+    classicalKeys?: ClassicalKeys;
+  };
+  /**
    * Browser origins, besides the backend's own, that may open sync sessions
    * and call sign-in (e.g. `["https://app.example.com"]` when the page is
    * served from another host than the backend). A request from any other
@@ -694,6 +727,14 @@ export interface Jazz {
      * (an admin route or a script), not on every start.
      */
     setClassicalKeys(stage: ClassicalKeys): Promise<ClassicalKeys>;
+  };
+  /** End-to-end encryption's devices and their post-quantum keys. */
+  readonly encryption: {
+    /**
+     * How many active devices have published their post-quantum keys, and the
+     * core's current `encryption.classicalKeys`. Counts only: nothing about who.
+     */
+    keyCounts(): Promise<EncryptionKeyCounts>;
   };
   /**
    * The backend's own database (backend permissions), with every write
@@ -1152,7 +1193,11 @@ function signedOut(operation: string): RequestAuthenticationError {
 const CLOSE_SYNC_TIMEOUT_MS = 10_000;
 
 /** What `createJazz` derives from its options, checked when it is called. */
-/** Which device accounts may still sign in with Ed25519 alone (see `deviceAccounts.classicalKeys`). */
+/**
+ * Which keys may still be classical-only: device accounts signing in with
+ * Ed25519 alone (`deviceAccounts.classicalKeys`), or encrypted devices receiving
+ * X25519 deliveries and signing with Ed25519 alone (`encryption.classicalKeys`).
+ */
 export type ClassicalKeys = "accept" | "unpublished-only" | "refuse";
 const CLASSICAL_KEYS_VALUES: readonly unknown[] = ["accept", "unpublished-only", "refuse"];
 
@@ -1165,6 +1210,18 @@ export interface DeviceAccountKeyCounts {
   /** Those that didn't. */
   unpublished: number;
   /** The core's setting. */
+  classicalKeys: ClassicalKeys;
+}
+
+/** What `jazz.encryption.keyCounts()` answers. */
+export interface EncryptionKeyCounts {
+  /** Active devices of encrypted accounts. */
+  total: number;
+  /** Those that published both post-quantum keys. */
+  published: number;
+  /** Those that didn't. */
+  unpublished: number;
+  /** The core's `encryption.classicalKeys`. */
   classicalKeys: ClassicalKeys;
 }
 
@@ -1220,6 +1277,12 @@ function jazzSettings(options: CreateJazzOptions): JazzSettings {
       `createJazz: deviceAccounts.classicalKeys must be "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(classicalKeys)}`,
     );
   }
+  const encryptionKeys = options.encryption?.classicalKeys;
+  if (encryptionKeys !== undefined && !CLASSICAL_KEYS_VALUES.includes(encryptionKeys)) {
+    throw new Error(
+      `createJazz: encryption.classicalKeys must be "accept", "unpublished-only" or "refuse"; got ${JSON.stringify(encryptionKeys)}`,
+    );
+  }
   if ("appId" in options) {
     throw new Error(
       "createJazz(): appId moved to the store: remote({ url, appId, secret }) names the app it serves, and sqlite(), memory() and vercel() keep their own id.",
@@ -1261,6 +1324,8 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   const appId = core.appId;
   /** Core values of `deviceAccounts.classicalKeys` already warned about. */
   const warnedClassicalKeys = new Set<string>();
+  /** Core values of `encryption.classicalKeys` already warned about. */
+  const warnedEncryptionKeys = new Set<string>();
   // The environment the backend's own session opens the app in; the
   // clients serving thin sessions' transactions build their keyless hooks
   // for the same one.
@@ -1305,6 +1370,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
   let backend: JazzClient;
   try {
     await sendDeviceAccountSettings(options);
+    await sendEncryptionSettings(options);
     ({ session, client: backend } = await backendSession(options));
   } catch (error) {
     await core.close();
@@ -1324,6 +1390,9 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     inspectorSettings(next.inspector ?? NO_INSPECTOR_OPTIONS);
     if (next.deviceAccounts?.classicalKeys !== options.deviceAccounts?.classicalKeys) {
       await sendDeviceAccountSettings(next);
+    }
+    if (next.encryption?.classicalKeys !== options.encryption?.classicalKeys) {
+      await sendEncryptionSettings(next);
     }
     // The same app and permissions (a reload of a module that imports them
     // unchanged, or a hot reload that rebuilt equal ones): the bundle, and
@@ -1599,6 +1668,54 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         : `createJazz: the core's deviceAccounts.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core lowered it since.`,
     );
   }
+
+  /** `jazz.encryption.keyCounts()`: the core's counts and setting. */
+  async function encryptionKeyCounts(): Promise<EncryptionKeyCounts> {
+    const answer = (await adminAccountsCall("encryption-key-counts", {})) as EncryptionKeyCounts;
+    checkEncryptionKeys(answer.classicalKeys);
+    return {
+      total: Number(answer.total),
+      published: Number(answer.published),
+      unpublished: Number(answer.unpublished),
+      classicalKeys: answer.classicalKeys,
+    };
+  }
+
+  /**
+   * Send `next`'s `encryption.classicalKeys` to the core, which stores it.
+   * Unset, nothing is sent or read. A core from before the setting can't take
+   * one: setting it there throws.
+   */
+  async function sendEncryptionSettings(next: CreateJazzOptions): Promise<void> {
+    const classicalKeys = next.encryption?.classicalKeys;
+    if (classicalKeys === undefined) return;
+    const answer = await adminAccountsAnswer("encryption-settings", { classicalKeys });
+    const text = new TextDecoder().decode(answer.body);
+    if (answer.status === 404) {
+      throw new Error(
+        "createJazz: this core is too old for encryption.classicalKeys; update it, or leave the option unset",
+      );
+    }
+    if (answer.status !== 200) {
+      throw new Error(
+        `createJazz: sending encryption.classicalKeys to the core failed (${answer.status}): ${text}`,
+      );
+    }
+    checkEncryptionKeys(
+      (JSON.parse(text) as { classicalKeys: ClassicalKeys }).classicalKeys,
+      classicalKeys,
+    );
+  }
+
+  /** Warn when the core's stage isn't the one this backend set (another backend of the core set it since). */
+  function checkEncryptionKeys(core: ClassicalKeys, set = options.encryption?.classicalKeys): void {
+    if (set === undefined || core === set || warnedEncryptionKeys.has(core)) return;
+    warnedEncryptionKeys.add(core);
+    console.warn(
+      `createJazz: the core's encryption.classicalKeys is ${JSON.stringify(core)}, this backend's ${JSON.stringify(set)}: another backend of this core set it since.`,
+    );
+  }
+
   async function publishedKeyOf(subject: string): Promise<Uint8Array | null> {
     const known = publishedKeys.get(subject);
     if (known) return known;
@@ -3817,6 +3934,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     dbAs: async (user) => backendDbForSession(backend, await sessionFor(user, "inspect `as`")),
     // A core from before published keys can't count them: shown as unknown.
     deviceAccountKeyCounts: () => deviceAccountKeyCounts().catch(() => null),
+    encryptionKeyCounts: () => encryptionKeyCounts().catch(() => null),
     sessions: () =>
       [...liveSessions].map(({ session: live, transport, openedAt }): InspectSessionInfo => ({
         userId: live.userId ?? null,
@@ -3895,6 +4013,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       return accountOf(userId);
     },
     deviceAccounts: { keyCounts: deviceAccountKeyCounts, setClassicalKeys },
+    encryption: { keyCounts: encryptionKeyCounts },
     async revokeUser(userId) {
       if (typeof userId !== "string" || userId === "")
         throw new Error("revokeUser: pass the user's id, as your authenticate names it");
@@ -4671,6 +4790,7 @@ function facade(entry: Entry): Jazz {
       keyCounts: async () => (await use()).deviceAccounts.keyCounts(),
       setClassicalKeys: async (stage) => (await use()).deviceAccounts.setClassicalKeys(stage),
     },
+    encryption: { keyCounts: async () => (await use()).encryption.keyCounts() },
     linkIdentity: async (link) => (await use()).linkIdentity(link),
     async ready() {
       await use();

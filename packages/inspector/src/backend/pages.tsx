@@ -11,6 +11,7 @@ import {
   type InspectRowsAnswer,
   type InspectSessionInfo,
   type InspectDeviceAccountKeyCounts,
+  type InspectEncryptionKeyCounts,
 } from "jazz-tools/inspect";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
@@ -142,6 +143,7 @@ interface SessionsAnswer {
   scope: string;
   sessions: InspectSessionInfo[];
   deviceAccountKeyCounts?: InspectDeviceAccountKeyCounts | null;
+  encryptionKeyCounts?: InspectEncryptionKeyCounts | null;
 }
 
 export function BackendSessions() {
@@ -182,6 +184,14 @@ export function BackendSessions() {
           {answer.deviceAccountKeyCounts.published} published a post-quantum key and{" "}
           {answer.deviceAccountKeyCounts.unpublished} didn't. Ed25519-only sign-in:{" "}
           {answer.deviceAccountKeyCounts.classicalKeys}.
+        </p>
+      ) : null}
+      {answer?.encryptionKeyCounts ? (
+        <p className={styles.note}>
+          Encrypted devices: {answer.encryptionKeyCounts.total}, of which{" "}
+          {answer.encryptionKeyCounts.published} published post-quantum keys and{" "}
+          {answer.encryptionKeyCounts.unpublished} didn't. Classical-only keys:{" "}
+          {answer.encryptionKeyCounts.classicalKeys}.
         </p>
       ) : null}
       {answer && answer.sessions.length === 0 ? <p className={styles.note}>None open.</p> : null}

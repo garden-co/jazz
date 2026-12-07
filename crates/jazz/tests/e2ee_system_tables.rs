@@ -2149,6 +2149,46 @@ fn an_account_successor_matches_its_action_and_its_public_half() {
         .expect_err("its public half in a later transaction");
 }
 
+/// R8: a `rotate-keys` successor names no device, and is otherwise held to
+/// the rules of the other actions.
+#[test]
+fn a_rotate_keys_successor_names_no_device() {
+    use system_tables::{ACCOUNT_SUCCESSORS, PUBLIC_ACCOUNT_SUCCESSORS};
+    let world = World::new();
+    let device = world.device(alice());
+    let second = world.device(alice());
+    let bobs_device = world.device(bob());
+    let both = |private: Cells, public: Cells| {
+        let row = new_row();
+        world.commit(
+            alice(),
+            &[
+                (ACCOUNT_SUCCESSORS, row, private),
+                (PUBLIC_ACCOUNT_SUCCESSORS, row, public),
+            ],
+        )
+    };
+    let successor = |who, signer, removed, public: bool| {
+        account_successor(who, signer, "rotate-keys", removed, !public)
+    };
+    both(
+        successor(alice(), device, None, false),
+        successor(alice(), device, None, true),
+    )
+    .expect("a key rotation");
+    for (refused, who, signer, removed) in [
+        ("naming a device", alice(), device, Some(second)),
+        ("for another account", bob(), device, None),
+        ("by another account's signer", alice(), bobs_device, None),
+    ] {
+        both(
+            successor(who, signer, removed, false),
+            successor(who, signer, removed, true),
+        )
+        .expect_err(refused);
+    }
+}
+
 /// R8, R9, R11: removal requests, recovery roots and account keys name the
 /// session's account and its own device or signer; a recovery delivery
 /// names its own recovery root.

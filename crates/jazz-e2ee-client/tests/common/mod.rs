@@ -266,6 +266,8 @@ struct Recorded {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     wire: Rc<RefCell<Vec<u8>>>,
     refusals: Option<ReadRefusals>,
+    /// The wire features both ends negotiated: none, unless a test asks.
+    features: jazz::wire::WireFeatures,
 }
 
 type ReadRefusals = Rc<RefCell<BTreeMap<String, &'static str>>>;
@@ -293,6 +295,10 @@ impl Transport for Recorded {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.features
+    }
 }
 
 /// `client` connected to `server`; every frame either sends is recorded.
@@ -311,6 +317,17 @@ pub fn link_as_refusing_reads(
     who: AuthorSubject,
     refusals: Option<ReadRefusals>,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    link_with_features(client, server, who, refusals, jazz::wire::FEATURE_NONE)
+}
+
+/// [`link_as_refusing_reads`] over a link that negotiated `features`.
+pub fn link_with_features(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    refusals: Option<ReadRefusals>,
+    features: jazz::wire::WireFeatures,
+) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -319,6 +336,7 @@ pub fn link_as_refusing_reads(
         inbound: down.clone(),
         wire: wire.clone(),
         refusals,
+        features,
     })));
     jazz::db::block_on(server.accept_subscriber(
         Box::new(Recorded {
@@ -326,6 +344,7 @@ pub fn link_as_refusing_reads(
             inbound: up,
             wire: wire.clone(),
             refusals: None,
+            features,
         }),
         who,
     ))
@@ -754,6 +773,27 @@ pub fn recorded_session(
     node: u8,
     path: Option<&Path>,
 ) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
+    session_with_features(
+        client,
+        server,
+        who,
+        settings,
+        node,
+        path,
+        jazz::wire::FEATURE_NONE,
+    )
+}
+
+/// [`recorded_session`] over a link that negotiated `features`.
+pub fn session_with_features(
+    client: &E2eeClient,
+    server: &Db,
+    who: AuthorSubject,
+    settings: &EncryptionSettings,
+    node: u8,
+    path: Option<&Path>,
+    features: jazz::wire::WireFeatures,
+) -> (Db, Upstream, Rc<RefCell<Vec<u8>>>) {
     let config = DbConfig::new(
         secure_schema_with(settings),
         DbIdentity {
@@ -766,7 +806,7 @@ pub fn recorded_session(
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
     };
-    let (link, wire) = link_as(&db, server, who);
+    let (link, wire) = link_with_features(&db, server, who, None, features);
     pump(server, &db);
     assert!(
         jazz::db::block_on(client.prepare(&db)).unwrap(),

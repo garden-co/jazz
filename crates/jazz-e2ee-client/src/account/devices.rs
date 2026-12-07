@@ -37,7 +37,7 @@ use jazz::tools::OpenTransactionId;
 use jazz_e2ee::protocol::account::build::{
     AccountWriter, Challenge, LocalDevice, RecoveryApprovalRecords, RecoveryCommitmentKey,
     RotationTarget, approve, challenge, recovery_approve, recovery_commitment, recovery_delivery,
-    recovery_root, removal_request, respond, rotate,
+    recovery_delivery_publishing, recovery_root, removal_request, respond, rotate,
 };
 use jazz_e2ee::protocol::account::{
     AccountKey, AccountKeyEvidence, AccountReplay, AccountState, verify_private,
@@ -47,9 +47,10 @@ use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
 use jazz_e2ee::protocol::error::{RecoveryFailure, RefusalCode, UnsupportedCapability};
 use jazz_e2ee::protocol::position::Position;
 use jazz_e2ee::protocol::records::account::{DeviceProof, DeviceRequest, approval_code};
+use jazz_e2ee::protocol::records::roster::SubjectKind;
 use jazz_e2ee::protocol::{Accepted, ProtocolError};
 
-use super::{ATTEMPTS, AccountRead, AccountStatus, FloorCheck, rows};
+use super::{ATTEMPTS, AccountRead, AccountStatus, FloorCheck, rows, unwritten_keys};
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
 use crate::state::WatchedRows;
@@ -142,6 +143,7 @@ impl E2eeClient {
         db: &Db,
         mut step: impl AsyncFnMut(OpenTransactionId) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
+        self.observe_stage(db);
         super::serializable(db, ATTEMPTS, async |tx| {
             self.ensure_open()?;
             step(tx).await
@@ -161,7 +163,7 @@ impl E2eeClient {
         if self.check_floor_first(read, &device.id).await? == FloorCheck::NoLongerActive {
             return Err(ProtocolError::DeviceNoLongerActive.into());
         }
-        let replay = AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+        let replay = self.account_replay(&read.public)?;
         let state = replay
             .current()?
             .ok_or(ProtocolError::InconsistentEvidence)?;
@@ -175,7 +177,7 @@ impl E2eeClient {
         }
         let evidence = verify_private(&replay, &state, &read.private)?;
         let keys = AccountKeyEvidence::new(&replay, &state, &evidence)?;
-        let key = keys.acquire(&device.id, std::slice::from_ref(&device.sealing))?;
+        let key = keys.acquire(&device.id, &device.sealing_pairs())?;
         Ok(View { state, key, device })
     }
 
@@ -508,8 +510,7 @@ impl E2eeClient {
         self.serializable(db, async |tx| {
             let read = self.read_account(db, tx).await?;
             let device = self.shared.device()?.clone();
-            let replay =
-                AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+            let replay = self.account_replay(&read.public)?;
             let state = replay
                 .current()?
                 .ok_or(ProtocolError::InconsistentEvidence)?;
@@ -763,7 +764,8 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<(), ClientError> {
-        self.register(db, secret, false).await
+        self.register(db, secret, false).await?;
+        self.publish_root_keys(db, secret).await.map(drop)
     }
 
     /// Starts a device account on this device (protocol §2.9, "Register"):
@@ -830,7 +832,8 @@ impl E2eeClient {
         db: &Db,
         secret: &RecoverySecret,
     ) -> Result<(), ClientError> {
-        self.register(db, secret, true).await
+        self.register(db, secret, true).await?;
+        self.publish_root_keys(db, secret).await.map(drop)
     }
 
     async fn register(
@@ -869,8 +872,7 @@ impl E2eeClient {
             // open for this client is written again; a provider failure, or
             // any other error, stops the registration and writes nothing.
             if view.state.recovery_root(&keys.root_id).is_some() {
-                let replay =
-                    AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+                let replay = self.account_replay(&read.public)?;
                 let evidence = verify_private(&replay, &view.state, &read.private)?;
                 match AccountKeyEvidence::new(&replay, &view.state, &evidence)?
                     .acquire_with_recovery(&keys, &read.private.recovery_deliveries)
@@ -910,13 +912,52 @@ impl E2eeClient {
                     root
                 }
             };
-            let delivery = recovery_delivery(
-                &writer,
-                &view.state,
-                &root,
-                &view.key,
-                &mut SharedRandom(&self.shared.random),
-            )?;
+            // The root's post-quantum keys go in this transaction, and the
+            // delivery is sealed to its X-Wing key (§2.13): under `refuse` a
+            // new root has no other way to get one. A frozen root gets
+            // nothing: a start goes on without it.
+            let replay = self.account_replay(&read.public)?;
+            let published = replay.root_keys(&keys.root_id)?;
+            if published.is_frozen(&view.state.stage) {
+                return if at_start {
+                    Ok(())
+                } else {
+                    Err(ProtocolError::Refused(RefusalCode::PostQuantumKeyRequired).into())
+                };
+            }
+            let publishing = view
+                .device
+                .post_quantum
+                .is_some()
+                .then_some(&keys.post_quantum);
+            let delivery = match publishing {
+                Some(post_quantum) => {
+                    let subject = (
+                        SubjectKind::RecoveryRoot,
+                        keys.root_id.as_str(),
+                        &keys.signing,
+                    );
+                    let missing =
+                        unwritten_keys(&read.public, subject, &published, &view.state.stage);
+                    self.stage_key_rows(db, tx, &replay, subject, post_quantum, &missing)
+                        .await?;
+                    recovery_delivery_publishing(
+                        &writer,
+                        &view.state,
+                        &root,
+                        post_quantum,
+                        &view.key,
+                        &mut SharedRandom(&self.shared.random),
+                    )?
+                }
+                None => recovery_delivery(
+                    &writer,
+                    &view.state,
+                    &root,
+                    &view.key,
+                    &mut SharedRandom(&self.shared.random),
+                )?,
+            };
             self.stage(db, tx, &delivery).await?;
             self.publish(db, tx).await?;
             Ok(())
@@ -1052,7 +1093,61 @@ impl E2eeClient {
                 self.publish_recovery(db, &records).await?;
             }
         }
-        self.ensure_account(db).await.map(Some)
+        let status = self.ensure_account(db).await?;
+        if status == AccountStatus::Active && self.publish_root_keys(db, secret).await? {
+            return self.ensure_account(db).await.map(Some);
+        }
+        Ok(Some(status))
+    }
+
+    /// Publishes the missing post-quantum keys of the recovery root `secret`
+    /// derives for the current generation (protocol §2.13), if it is a root
+    /// of the account. Needs an active device; a refusal is reported, not
+    /// an error. Returns whether it published; the account is not verified
+    /// again.
+    pub(crate) async fn publish_root_keys(
+        &self,
+        db: &Db,
+        secret: &RecoverySecret,
+    ) -> Result<bool, ClientError> {
+        // A runtime whose allow-list leaves the post-quantum mechanisms out
+        // publishes none (§2.13).
+        if self.post_quantum_refused.get() || self.shared.device()?.post_quantum.is_none() {
+            return Ok(false);
+        }
+        let domain = self.shared.domain.account(&self.shared.account_id)?;
+        let outcome = self
+            .serializable(db, async |tx| {
+                let read = self.read_account(db, tx).await?;
+                let (replay, state, _) = self.account_state_and_device(&read).await?;
+                let keys = RecoveryKeys::derive(secret, &domain, state.generation)?;
+                if state.recovery_root(&keys.root_id).is_none() {
+                    return Ok(false);
+                }
+                let published = replay.root_keys(&keys.root_id)?;
+                let subject = (
+                    SubjectKind::RecoveryRoot,
+                    keys.root_id.as_str(),
+                    &keys.signing,
+                );
+                let missing = unwritten_keys(&read.public, subject, &published, &state.stage);
+                if missing.is_empty() {
+                    return Ok(false);
+                }
+                self.stage_key_rows(db, tx, &replay, subject, &keys.post_quantum, &missing)
+                    .await?;
+                self.publish(db, tx).await?;
+                Ok(true)
+            })
+            .await;
+        match outcome {
+            Ok(published) => Ok(published),
+            Err(ClientError::Database(error)) if !error.is_conflict() => {
+                self.post_quantum_refused_by(&error);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Publishes the records of a recovery in one transaction.

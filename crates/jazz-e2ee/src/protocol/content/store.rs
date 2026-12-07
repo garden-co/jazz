@@ -243,7 +243,13 @@ impl StoreOwner<'_> {
             .registry
             .key_sealer(sealing.public.mechanism.as_mechanism())?;
         let envelope = sealer.seal(&sealing.public, &body, &entry.key, rng)?;
-        key_crypto::check_sealed(self.registry, sealing, &body, &envelope, &entry.key)?;
+        key_crypto::check_sealed(
+            self.registry,
+            core::slice::from_ref(sealing),
+            &body,
+            &envelope,
+            &entry.key,
+        )?;
         record.envelope = envelope;
         record.signature = self.sign(&record.signed_bytes()?)?;
         Ok(record)
@@ -625,7 +631,7 @@ impl StoreOwner<'_> {
         #[cfg(test)]
         KEY_ENVELOPES_OPENED.set(KEY_ENVELOPES_OPENED.get() + 1);
         let key = match self.registry.open_sealed(
-            core::slice::from_ref(&self.device.sealing),
+            &self.device.sealing_pairs(),
             &record.body_bytes()?,
             &record.envelope,
         ) {

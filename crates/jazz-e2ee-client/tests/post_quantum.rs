@@ -1,0 +1,498 @@
+//! Post-quantum keys through the client (`E2EE_PROTOCOL.md` §2.13): devices
+//! publish their keys, recovery roots publish theirs after registration and
+//! restore, and the host's recovery list says which roots did.
+
+mod common;
+
+use std::rc::Rc;
+
+use common::*;
+use jazz::db::Db;
+use jazz::e2ee::EncryptionSettings;
+use jazz::ids::AuthorSubject;
+use jazz::query::{Query, col, eq, lit};
+use jazz_e2ee::mechanisms::{key_seal, signature, xwing};
+use jazz_e2ee::protocol::derive::RecoverySecret;
+use jazz_e2ee::registry::Registry;
+use jazz_e2ee_client::host::bridge::JsStore;
+use jazz_e2ee_client::host::runtime;
+use jazz_e2ee_client::{AccountStatus, E2eeClient, MemoryStore, PrivateStore};
+use serde_json::json;
+
+struct Device {
+    client: Rc<E2eeClient>,
+    db: Rc<Db>,
+    _link: jazz::db::Upstream,
+}
+
+impl Device {
+    fn open(
+        server: &Db,
+        who: AuthorSubject,
+        store: Rc<dyn PrivateStore>,
+        node: u8,
+        settings: EncryptionSettings,
+    ) -> Self {
+        let client = jazz::db::block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+            store,
+            declarations: declarations_with(settings.clone()),
+            account_id: account_id(who),
+            registry: Registry::builtin(),
+            random: Box::new(jazz_e2ee::OsRandom),
+            device_account: None,
+        }))
+        .unwrap();
+        // The link negotiates the stage, as a current build's does.
+        let (db, link, _) = session_with_features(
+            &client,
+            server,
+            who,
+            &settings,
+            node,
+            None,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        Self {
+            client: Rc::new(client),
+            db: Rc::new(db),
+            _link: link,
+        }
+    }
+
+    fn id(&self) -> String {
+        self.client.device().unwrap().id.clone()
+    }
+
+    fn status(&self, server: &Db, others: &[&Device]) -> AccountStatus {
+        let mut dbs: Vec<&Db> = vec![&self.db];
+        dbs.extend(others.iter().map(|device| &*device.db));
+        drive(server, &dbs, self.client.ensure_account(&self.db)).unwrap()
+    }
+
+    /// The host's `recoveryList` answer.
+    fn recovery_list(&self, server: &Db) -> serde_json::Value {
+        let runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: json!({}),
+                client: Rc::clone(&self.client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            Rc::clone(&self.db),
+        );
+        drive(
+            server,
+            &[&self.db],
+            runtime.call("recoveryList".to_owned(), json!({})),
+        )
+        .unwrap()
+    }
+
+    fn published(&self, device: &str) -> bool {
+        self.client
+            .with_account(|account| {
+                account
+                    .state
+                    .device_keys(device)
+                    .is_some_and(|keys| keys.is_published())
+            })
+            .unwrap()
+    }
+}
+
+/// Settings whose allow-list has only the classical sealing and signing
+/// mechanisms, as an app with an explicit allow-list from before this
+/// version.
+fn classical_only() -> EncryptionSettings {
+    let mechanism =
+        |m: jazz_e2ee::envelope::Mechanism<'_>| json!({ "id": m.id, "version": m.version });
+    EncryptionSettings {
+        allow_account_reset: false,
+        mechanisms: Some(json!({
+            "allowed": {
+                "keySeal": [mechanism(key_seal::MECHANISM)],
+                "signature": [mechanism(signature::MECHANISM)],
+            }
+        })),
+    }
+}
+
+/// Post-quantum key rows on the server for subjects of `kind`.
+fn key_rows(server: &Db, kind: &str) -> usize {
+    all(
+        server,
+        Query::from("__e2ee_commitments").filter(eq(col("subjectKind"), lit(text(kind)))),
+    )
+    .unwrap()
+    .into_iter()
+    .filter(|row| {
+        [
+            xwing::MECHANISM.id,
+            jazz_e2ee::mechanisms::composite_signature::MECHANISM.id,
+        ]
+        .iter()
+        .any(|mechanism| row.cell("mechanism") == Some(text(mechanism)))
+    })
+    .count()
+}
+
+/// Contract: a new device publishes both post-quantum keys with its request,
+/// and they count; the authority accepts them. A runtime whose allow-list
+/// leaves the mechanisms out publishes none and works as before.
+///
+/// ```text
+/// alice's laptop ──request + key rows──► server ──bootstrap──► active, published
+/// bob's laptop (classical allow-list) ──request──► server: no key rows
+/// ```
+#[test]
+fn a_new_device_publishes_its_keys_with_its_request() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xb1);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(key_rows(&server, "device"), 2);
+    assert!(laptop.published(&laptop.id()));
+
+    let bob = account(0xb2);
+    let old = Device::open(
+        &server,
+        bob,
+        Rc::new(MemoryStore::new()),
+        2,
+        classical_only(),
+    );
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(key_rows(&server, "device"), 2, "bob's device wrote none");
+    assert!(!old.published(&old.id()));
+}
+
+/// Contract: a device that predates this version publishes its keys at its
+/// next account read; a recovery root registered without keys gets them when
+/// a device restores with it, and the host's recovery list says so.
+///
+/// ```text
+/// laptop (classical) ──register root──► root, no key rows   list: postQuantum false
+/// laptop (upgraded)  ──read──► its key rows
+/// phone ──recover (secret)──► active; root key rows        list: postQuantum true
+/// ```
+#[test]
+fn an_older_device_and_its_recovery_root_publish_their_keys_after_upgrade() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xb3);
+    let store = MemoryStore::new();
+    let secret = RecoverySecret::from_bytes([0x33; 32]);
+    let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
+    assert_eq!(old.status(&server, &[]), AccountStatus::Active);
+    drive(
+        &server,
+        &[&old.db],
+        old.client.register_recovery(&old.db, &secret),
+    )
+    .unwrap();
+    old.status(&server, &[]);
+    assert_eq!(key_rows(&server, "recovery-root"), 0);
+    let listed = old.recovery_list(&server);
+    assert_eq!(listed[0]["postQuantum"], json!(false), "{listed}");
+    let id = old.id();
+    drop(old);
+
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(store),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.id(), id);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(key_rows(&server, "device"), 2);
+    assert!(laptop.published(&id));
+
+    let phone = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        3,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(
+        phone.status(&server, &[&laptop]),
+        AccountStatus::AwaitingApproval
+    );
+    let status = drive(
+        &server,
+        &[&phone.db, &laptop.db],
+        phone.client.recover_device(&phone.db, &secret),
+    )
+    .unwrap();
+    assert_eq!(status, AccountStatus::Active);
+    assert_eq!(key_rows(&server, "recovery-root"), 2);
+    let listed = phone.recovery_list(&server);
+    assert_eq!(listed[0]["postQuantum"], json!(true), "{listed}");
+}
+
+/// Contract: a device account's start registers its recovery root and
+/// publishes the root's keys; starting again writes nothing more.
+#[test]
+fn a_device_account_start_publishes_its_root_keys() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let (lena, identity) = device_account(0x5c);
+    let secret = RecoverySecret::from_bytes([0x5c; 32]);
+    let client = open_account(
+        Rc::new(MemoryStore::new()),
+        lena,
+        EncryptionSettings::default(),
+        Some(identity),
+    );
+    let (db, _link) = session(
+        &client,
+        &server,
+        lena,
+        &EncryptionSettings::default(),
+        1,
+        None,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            drive(&server, &[&db], client.start_device_account(&db, &secret)).unwrap(),
+            AccountStatus::Active
+        );
+        assert_eq!(key_rows(&server, "recovery-root"), 2);
+    }
+    let root = client
+        .with_account(|account| account.state.recovery_roots[0].row.id.clone())
+        .unwrap();
+    assert!(
+        client
+            .with_account(|account| account
+                .state
+                .root_keys(&root)
+                .is_some_and(|keys| keys.is_published()))
+            .unwrap()
+    );
+}
+
+impl Device {
+    /// The mechanism of the account's current epoch sealing key record.
+    fn account_key_mechanism(&self) -> String {
+        self.client
+            .with_account(|account| {
+                let epoch = account.state.epoch_id();
+                account
+                    .public
+                    .account_keys
+                    .iter()
+                    .find(|key| key.row.epoch_id == epoch)
+                    .map(|key| key.row.mechanism.clone())
+                    .unwrap()
+            })
+            .unwrap()
+    }
+}
+
+/// Contract: no `rotate-keys` successor under `accept` (members on older
+/// releases do not follow it) nor from a core that never sent the stage
+/// (its policy may predate the action); once the core tells
+/// `unpublished-only`, a published account moves its key to X-Wing in a new
+/// epoch.
+///
+/// ```text
+/// laptop ──bootstrap──► root epoch, X25519 account key, no successor
+/// core ──stage: accept──► laptop: no successor
+/// core ──stage: unpublished-only──► laptop ──rotate-keys──► epoch 2, X-Wing account key
+/// ```
+#[test]
+fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xb4);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    pump(&server, &laptop.db);
+    assert_eq!(
+        laptop.db.encryption_stage(),
+        Some(jazz::db::EncryptionStage::Accept)
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly { from: cut });
+    pump(&server, &laptop.db);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+    assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+}
+
+/// Contract: under `accept`, removing a device after both published moves
+/// the account's key to X-Wing, and the new epoch publishes an X25519
+/// sealing key record beside the X-Wing one, for members on older releases.
+///
+/// ```text
+/// laptop, phone (published) ──► laptop removes phone
+/// epoch 2: X-Wing record + X25519 record
+/// ```
+#[test]
+fn an_accept_removal_publishes_both_account_keys() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xb6);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    pump(&server, &laptop.db);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        2,
+        EncryptionSettings::default(),
+    );
+    pump(&server, &phone.db);
+    assert_eq!(
+        phone.status(&server, &[&laptop]),
+        AccountStatus::AwaitingApproval
+    );
+    let both = [&*laptop.db, &*phone.db];
+    let pending = drive(
+        &server,
+        &both,
+        laptop.client.challenge_device(&laptop.db, &phone.id()),
+    )
+    .unwrap();
+    let shown = drive(&server, &both, phone.client.answer_challenge(&phone.db)).unwrap();
+    drive(
+        &server,
+        &both,
+        laptop.client.approve_device(&laptop.db, &pending, &shown),
+    )
+    .unwrap();
+    assert_eq!(phone.status(&server, &[&laptop]), AccountStatus::Active);
+    laptop.status(&server, &[&phone]);
+    assert!(laptop.published(&phone.id()));
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.remove_device(&laptop.db, &phone.id()),
+    )
+    .unwrap();
+    laptop.status(&server, &[]);
+    let mut mechanisms = laptop
+        .client
+        .with_account(|account| {
+            let epoch = account.state.epoch_id();
+            account
+                .public
+                .account_keys
+                .iter()
+                .filter(|key| key.row.epoch_id == epoch)
+                .map(|key| key.row.mechanism.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    mechanisms.sort();
+    let mut expected = vec![
+        key_seal::MECHANISM.id.to_owned(),
+        xwing::MECHANISM.id.to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(mechanisms, expected);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+}
+
+/// Contract: under `refuse`, a new account's first epoch already has an
+/// X-Wing account key, and no rotation follows.
+#[test]
+fn under_refuse_a_new_account_starts_with_an_x_wing_key() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+    let alice = account(0xb5);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    pump(&server, &laptop.db);
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+}
+
+/// Contract: under `refuse`, a new device account starts: its first device
+/// seals the account key to its own X-Wing key, and its recovery root
+/// publishes its keys in its registration, whose delivery is X-Wing.
+///
+/// ```text
+/// core ──stage: refuse──► lena's first device
+/// lena ──start (secret)──► root epoch (X-Wing key) + root, root keys, X-Wing delivery
+/// ```
+#[test]
+fn under_refuse_a_new_device_account_starts() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+    let (lena, identity) = device_account(0x5d);
+    let secret = RecoverySecret::from_bytes([0x5d; 32]);
+    let client = open_account(
+        Rc::new(MemoryStore::new()),
+        lena,
+        EncryptionSettings::default(),
+        Some(identity),
+    );
+    let (db, _link, _) = session_with_features(
+        &client,
+        &server,
+        lena,
+        &EncryptionSettings::default(),
+        1,
+        None,
+        jazz::wire::FEATURE_ENCRYPTION_STAGE,
+    );
+    pump(&server, &db);
+    assert_eq!(
+        drive(&server, &[&db], client.start_device_account(&db, &secret)).unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(key_rows(&server, "recovery-root"), 2);
+    let deliveries = all(&server, Query::from("__e2ee_recovery_deliveries")).unwrap();
+    assert_eq!(deliveries.len(), 1);
+    let Some(jazz::records::Value::Bytes(envelope)) = deliveries[0].cell("envelope") else {
+        panic!("a delivery envelope");
+    };
+    assert!(jazz_e2ee::envelope::decode(xwing::MECHANISM, &envelope).is_ok());
+}
