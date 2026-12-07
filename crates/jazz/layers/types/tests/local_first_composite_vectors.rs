@@ -1,4 +1,4 @@
-//! Pins version 1 of the composite (ML-DSA-65 + Ed25519) local-first key:
+//! Pins version 1 of the composite (ML-DSA-65 + Ed25519) device-account key:
 //! the key each secret derives, a sign-in token and a key publish. The
 //! TypeScript package (`src/local-first-auth` in jazz-tools) reads the same
 //! file, so neither side can drift on its own. Both halves sign
@@ -11,13 +11,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jazz_types::identity::{
     COMPOSITE_PUBLIC_KEY_BYTES, COMPOSITE_SIGNATURE_BYTES, COMPOSITE_TOKEN_CONTEXT,
-    CompositeSigningKey, DEVICE_ACCOUNT_ISSUER, LOCAL_FIRST_KEY_MECHANISM, LOCAL_FIRST_KEY_VERSION,
-    LOCAL_FIRST_PUBLISH_CONTEXT, LocalFirstKeyPublish, SelfSignedCheck, SignInMechanism,
+    CompositeSigningKey, DEVICE_ACCOUNT_ISSUER, DEVICE_ACCOUNT_KEY_MECHANISM, DEVICE_ACCOUNT_KEY_VERSION,
+    DEVICE_ACCOUNT_PUBLISH_CONTEXT, DeviceAccountKeyPublish, SelfSignedCheck, SignInMechanism,
     VerifiedSelfSigned, derive_ml_dsa_seed, derive_user_id, derive_verifying_key,
-    local_first_publish_signing_input, mint_jazz_composite_token_at, self_signed_token_mechanism,
-    sign_device_account_challenge_composite, sign_local_first_key_publish,
+    device_account_publish_signing_input, mint_jazz_composite_token_at, self_signed_token_mechanism,
+    sign_device_account_challenge_composite, sign_device_account_key_publish,
     verify_composite_signature, verify_device_account_challenge_any,
-    verify_local_first_key_publish_at, verify_self_signed_proof_with_key_at,
+    verify_device_account_key_publish_at, verify_self_signed_proof_with_key_at,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -45,14 +45,14 @@ fn generate() -> Value {
             let key = CompositeSigningKey::derive(seed);
             let public_key = key.public_key();
             let subject = derive_user_id(seed).to_string();
-            let publish = sign_local_first_key_publish(seed, APP, NOW).unwrap();
-            let publish_input = local_first_publish_signing_input(
+            let publish = sign_device_account_key_publish(seed, APP, NOW).unwrap();
+            let publish_input = device_account_publish_signing_input(
                 APP,
                 NOW,
-                LOCAL_FIRST_KEY_MECHANISM,
+                DEVICE_ACCOUNT_KEY_MECHANISM,
                 &publish.public_key,
                 &subject,
-                LOCAL_FIRST_KEY_VERSION,
+                DEVICE_ACCOUNT_KEY_VERSION,
             );
             json!({
                 "secret": format!("jazz-auth-v1:{}", URL_SAFE_NO_PAD.encode(seed)),
@@ -69,11 +69,11 @@ fn generate() -> Value {
         })
         .collect();
     json!({
-        "mechanism": LOCAL_FIRST_KEY_MECHANISM,
-        "version": LOCAL_FIRST_KEY_VERSION,
+        "mechanism": DEVICE_ACCOUNT_KEY_MECHANISM,
+        "version": DEVICE_ACCOUNT_KEY_VERSION,
         "proofMechanism": SignInMechanism::COMPOSITE,
         "tokenContext": std::str::from_utf8(COMPOSITE_TOKEN_CONTEXT).unwrap(),
-        "publishContext": std::str::from_utf8(LOCAL_FIRST_PUBLISH_CONTEXT).unwrap(),
+        "publishContext": std::str::from_utf8(DEVICE_ACCOUNT_PUBLISH_CONTEXT).unwrap(),
         "challengeContext": "jazz-local-first-challenge-v1",
         "challenge": CHALLENGE,
         "app": APP,
@@ -115,10 +115,10 @@ fn pinned_tokens_and_publishes_verify() {
         let verified = verify_composite(token, &key).unwrap();
         assert_eq!(verified.user_id, case["subject"].as_str().unwrap());
         assert_eq!(verified.issuer, DEVICE_ACCOUNT_ISSUER);
-        let publish: LocalFirstKeyPublish =
+        let publish: DeviceAccountKeyPublish =
             serde_json::from_value(case["publish"].clone()).unwrap();
         let verified =
-            verify_local_first_key_publish_at(&publish, Uuid::parse_str(APP).unwrap(), NOW)
+            verify_device_account_key_publish_at(&publish, Uuid::parse_str(APP).unwrap(), NOW)
                 .unwrap();
         assert_eq!(verified.subject, case["subject"].as_str().unwrap());
         assert_eq!(verified.public_key, key);
@@ -178,7 +178,7 @@ fn either_half_broken_is_refused() {
         );
     }
     assert!(
-        !verify_composite_signature(&public, LOCAL_FIRST_PUBLISH_CONTEXT, b"first", &first),
+        !verify_composite_signature(&public, DEVICE_ACCOUNT_PUBLISH_CONTEXT, b"first", &first),
         "another context"
     );
 

@@ -13,7 +13,7 @@ import {
   verifyCompositeChallenge,
   verifyCompositeToken,
   verifyKeyPublication,
-  type LocalFirstKeyPublication,
+  type DeviceAccountKeyPublication,
 } from "./composite.js";
 import { base64urlDecode, base64urlEncode } from "./encoding.js";
 import { identityOf, LocalFirstTokenError, signToken, verifyToken } from "./identity.js";
@@ -27,7 +27,7 @@ interface VectorCase {
   subject: string;
   token: string;
   publishSigningInput: string;
-  publish: LocalFirstKeyPublication;
+  publish: DeviceAccountKeyPublication;
   challengeProof: string;
 }
 
@@ -53,7 +53,7 @@ const vectors = JSON.parse(
 
 const { app, challenge, now, ttl } = vectors;
 
-describe("composite local-first key (shared vectors)", () => {
+describe("composite device-account key (shared vectors)", () => {
   it("names the same mechanism", () => {
     expect(vectors.mechanism).toBe(COMPOSITE_MECHANISM);
     expect(vectors.version).toBe(COMPOSITE_MECHANISM_VERSION);
