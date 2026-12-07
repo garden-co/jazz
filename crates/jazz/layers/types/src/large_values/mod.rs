@@ -8330,3 +8330,166 @@ mod tests {
         }
     }
 }
+
+/// Unit tests, not black-box ones: resuming a replay is only reachable
+/// through an authority's cache of checked tails, whose hits no public API
+/// shows, so the equivalence is checked on the replay itself.
+#[cfg(test)]
+mod resumed_replay_tests {
+    use super::*;
+
+    struct Tree(PreparedLargeValue);
+
+    impl Tree {
+        fn run<T>(
+            &self,
+            mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+        ) -> Result<T, Error> {
+            let mut inputs = ChunkInputs::default();
+            loop {
+                match attempt(&mut inputs) {
+                    Ok(value) => return Ok(value),
+                    Err(AttemptError::Blocked) => {
+                        for request in inputs.take_missing_chunks() {
+                            let chunk = self
+                                .0
+                                .staged_chunks
+                                .iter()
+                                .find(|chunk| chunk.node_ref.object_hash.0 == request.object_hash)
+                                .expect("a node of the value");
+                            inputs.install_chunk(request, chunk.encoded.clone().into());
+                        }
+                    }
+                    Err(AttemptError::LargeValue(error)) => return Err(error),
+                }
+            }
+        }
+    }
+
+    /// A xorshift generator: deterministic cases without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound.max(1)
+        }
+    }
+
+    /// Resuming a replay after any prefix that replays (as a cached check
+    /// would) gives the full replay's verdict, for valid tails and for tails
+    /// with one field of one edit, or the value's lengths, altered.
+    ///
+    /// ```text
+    /// valid tail ── alter one field at edit i ──► verdict(from 0) == verdict(from k), k ≤ i
+    /// ```
+    #[test]
+    fn a_resumed_replay_matches_the_full_replay() {
+        let text: String = "zero 😀 one é two ".repeat(4_000);
+        let tree = Tree(prepare(LargeValueKind::String, text.as_bytes()).unwrap());
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..24 {
+            // A valid tail of 2 to 9 edits, at character boundaries.
+            let mut value = tree.0.value_ref.clone();
+            for _ in 0..(2 + rng.below(8)) {
+                let mut at = rng.below(value.byte_length);
+                let current = tree
+                    .run(|inputs| materialize_attempt(&value, inputs))
+                    .unwrap();
+                let current = String::from_utf8(current).unwrap();
+                while !current.is_char_boundary(at as usize) {
+                    at -= 1;
+                }
+                let mut end = (at + rng.below(6)).min(value.byte_length);
+                while !current.is_char_boundary(end as usize) {
+                    end += 1;
+                }
+                let insert = ["", "x", "é", "😀", "ab"][rng.below(5) as usize];
+                let outcome = tree
+                    .run(|inputs| {
+                        replace_tail_attempt(
+                            &value,
+                            at,
+                            end - at,
+                            insert.as_bytes().to_vec(),
+                            inputs,
+                        )
+                    })
+                    .unwrap();
+                let (TailEditOutcome::Updated(next) | TailEditOutcome::ConsolidationRequired(next)) =
+                    outcome;
+                value = next;
+            }
+            let n = value.edit_tail.len();
+            // Unaltered, then one alteration at a random edit.
+            let mut altered = value.clone();
+            let at = rng.below(n as u64) as usize;
+            let edit = &mut altered.edit_tail[at];
+            match case % 6 {
+                0 => edit.offset += 1,
+                1 => edit.utf16_offset += 1,
+                2 => {
+                    edit.delete_utf16_length += 1;
+                    altered.utf16_length = altered.utf16_length.map(|units| units - 1);
+                }
+                3 => edit.insert_utf16_length += 1,
+                4 => edit.delete_length += 1,
+                _ => altered.byte_length += 1,
+            }
+            // A cached check matches only with the same tail base: an
+            // alteration that moves the base (undoing the tail by its
+            // claimed lengths) leaves no checked prefix at all.
+            let same_base =
+                tail_base_descriptor(&altered).ok() == tail_base_descriptor(&value).ok();
+            let checked = if same_base { at } else { 0 };
+            for (candidate, valid_prefix) in [(&value, n), (&altered, checked)] {
+                let full = tree.run(|inputs| validate_edit_tail_attempt(candidate, inputs));
+                for from in 0..=valid_prefix {
+                    let resumed =
+                        tree.run(|inputs| validate_edit_tail_from_attempt(candidate, from, inputs));
+                    assert_eq!(
+                        resumed.is_ok(),
+                        full.is_ok(),
+                        "case {case}, from {from}: {resumed:?} vs {full:?}"
+                    );
+                }
+            }
+            assert!(
+                tree.run(|inputs| validate_edit_tail_attempt(&value, inputs))
+                    .is_ok()
+            );
+        }
+    }
+
+    /// Two descriptors share a digest at `k` exactly when they share the
+    /// tail base and the first `k` edits.
+    #[test]
+    fn tail_digests_name_the_base_and_the_edits() {
+        let tree = Tree(prepare(LargeValueKind::String, "abc ".repeat(30_000).as_bytes()).unwrap());
+        let edit = |value: &LargeValueRef, at: u64, insert: &str| match tree
+            .run(|inputs| replace_tail_attempt(value, at, 0, insert.as_bytes().to_vec(), inputs))
+            .unwrap()
+        {
+            TailEditOutcome::Updated(next) => next,
+            TailEditOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+        };
+        let one = edit(&tree.0.value_ref, 10, "x");
+        let two = edit(&one, 20, "y");
+        let other = edit(&one, 20, "z");
+        let digests = |value: &LargeValueRef| edit_tail_digests(value, |_, _| true).unwrap();
+        let (base_one, one) = digests(&one);
+        let (base_two, two) = digests(&two);
+        let (base_other, other) = digests(&other);
+        assert_eq!(base_one, base_two);
+        assert_eq!(base_two, base_other);
+        assert_eq!(one[0], two[0], "the same first edit");
+        assert_eq!(two[0], other[0]);
+        assert_ne!(two[1], other[1], "different second edits");
+    }
+}

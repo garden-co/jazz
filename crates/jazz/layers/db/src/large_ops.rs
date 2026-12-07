@@ -877,11 +877,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let next = match outcome {
             lv::TailOutcome::Updated(next) => {
                 self.derived.borrow_mut().push(next.clone());
-                // One edit replayed over a value this authority holds, so
-                // admitted: a write its writer builds on `next` (a merge's
-                // splice, which every other writer then edits) replays
-                // only what it adds.
-                if self.client().is_none() {
+                // One edit replayed over the held value: a write its writer
+                // builds on `next` (a merge's splice, which every other
+                // writer then edits) replays only what it adds. Only when
+                // the held value's own tail was proven here (replayed, or
+                // empty): a cell stored without a replay never vouches for
+                // an extension of it.
+                if self.client().is_none()
+                    && self.chunks.validated_prefix(&value) == value.edit_tail.len()
+                {
                     self.chunks.note_validated_tail(&next);
                 }
                 next
