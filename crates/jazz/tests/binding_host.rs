@@ -507,6 +507,115 @@ fn two_bindings_sync_over_frames_the_host_carries() {
     assert!(!upstream.close());
 }
 
+/// Whether a task's waker was woken.
+#[derive(Default)]
+struct Woken(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A host keeps a parked wait until it settles (Node's promise queue,
+/// the browser's executor). Closing the runtime settles every wait still
+/// parked: it fails "database is closed", its task is woken to see that,
+/// and it lets go of the database. So the closed database is dropped
+/// with its last handle, not with the host's queue at thread exit.
+///
+/// ```
+/// alice ──insert──► wait global ──► parked (no upstream)
+/// alice ──close──► wait woken, fails "database is closed" ──► database dropped
+/// ```
+///
+/// The last check is white-box (a `Weak` on the database): that a closed
+/// database is released is not visible through the binding, and it is
+/// what keeps a host's queue from dropping it at thread exit (jazz#6598).
+#[test]
+fn closing_a_runtime_rejects_its_parked_waits_and_lets_go_of_the_database() {
+    let alice = open(0xa1);
+    let write = alice.insert("notes", &title("offline"), &none()).unwrap();
+    let mut parked = alice.wait_for(write.seq, "global").unwrap();
+    let woken = std::sync::Arc::new(Woken::default());
+    let waker = Waker::from(woken.clone());
+    let mut context = Context::from_waker(&waker);
+    assert!(parked.as_mut().poll(&mut context).is_pending());
+
+    let db = Rc::downgrade(&alice.db);
+    block_on(alice.close()).unwrap();
+    assert!(
+        woken.0.load(std::sync::atomic::Ordering::SeqCst),
+        "close wakes the parked wait"
+    );
+    match parked.as_mut().poll(&mut context) {
+        Poll::Ready(Err(HostError::Engine(error))) => {
+            assert!(error.to_string().contains("database is closed"), "{error}");
+        }
+        other => panic!("expected the closed database's error, got {other:?}"),
+    }
+    // A wait asked for after the close fails at its first poll.
+    let mut late = alice.wait_for(write.seq, "global").unwrap();
+    assert!(matches!(
+        late.as_mut().poll(&mut context),
+        Poll::Ready(Err(HostError::Engine(_)))
+    ));
+    drop(late);
+
+    // The host still holds the settled wait; the database goes anyway.
+    drop(alice);
+    assert!(
+        db.upgrade().is_none(),
+        "a settled wait keeps the closed database alive"
+    );
+    drop(parked);
+}
+
+/// A binding's database dropped by a thread-local destructor at thread
+/// exit, after the thread's other thread-locals are gone (a host's promise
+/// queue initialized before the database first used them is torn down
+/// after them). Dropping it touches no destroyed thread-local: the
+/// process exits normally instead of aborting. Run in a child process,
+/// since a panic in a thread-local destructor aborts. White-box (a
+/// thread-local holding alice's binding stands in for the host's queue):
+/// the destructor order a host's queue meets at exit has no public API.
+#[test]
+fn a_database_dropped_at_thread_exit_after_other_thread_locals_does_not_abort() {
+    const CHILD: &str = "JAZZ_TEST_DROP_AT_THREAD_EXIT";
+    if std::env::var_os(CHILD).is_some() {
+        thread_local! {
+            static HOST_QUEUE: std::cell::RefCell<Vec<Binding>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        std::thread::spawn(|| {
+            // First on this thread: its destructor runs last.
+            HOST_QUEUE.with(|queue| queue.borrow_mut().clear());
+            let alice = open(0xa1);
+            alice.insert("notes", &title("x"), &none()).unwrap();
+            assert_eq!(titles(&alice), ["x"]);
+            HOST_QUEUE.with(|queue| queue.borrow_mut().push(alice));
+        })
+        .join()
+        .unwrap();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "binding_host::a_database_dropped_at_thread_exit_after_other_thread_locals_does_not_abort",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the child aborted: {stderr}");
+    assert!(!stderr.contains("Thread Local Storage"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the child ran the test"
+    );
+}
+
 #[test]
 fn a_write_made_before_the_upstream_connects_uploads_once_it_does() {
     let server = authority();
