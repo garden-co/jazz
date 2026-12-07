@@ -2052,9 +2052,17 @@ a stage it cannot read is `refuse` with cuts at infinity (nothing new is
 classical, no verdict on a record changes). Records accepted at or before a
 cut keep the rules they were written under.
 
-- **Default stage.** A core with no stored stage decides one once, when
-  it opens with a version that has the system tables or first admits one,
-  and stores it as if the backend had set it: `refuse`, with both cuts at
+- **Setting it.** The backend sets the stage through the core's
+  `encryption-settings` command. Without `allowLowering` the command only
+  raises the stored stage (`accept` < `unpublished-only` < `refuse`, a
+  stored stage the core cannot read counting as strictest) and answers the
+  stage in force; with it, it stores the stage given. A stage stored
+  either way records and keeps its cuts as this section describes.
+- **Default stage.** A core with no stored stage, opened in its backend's
+  own process with a configured stage, stores that one when it opens, with
+  cuts as if the backend had set it then. Otherwise it decides one once,
+  when it opens with a version that has the system tables or first admits
+  one, and stores it as if the backend had set it: `refuse`, with both cuts at
   its accepted position, while the system tables hold no rows, so a new
   app is post-quantum from its first record; `accept` once any holds one
   (or one an admitted version has cannot be read), so an existing app
