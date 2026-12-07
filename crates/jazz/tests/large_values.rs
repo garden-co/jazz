@@ -1293,3 +1293,94 @@ fn utf8_offsets_follow_earlier_splices_and_end_is_a_boundary() {
         "{error:?}"
     );
 }
+
+/// `value` with one more edit, replayed as Core replays it, over the nodes
+/// `prepared` staged.
+fn with_edit(
+    prepared: &jazz::large_values::PreparedLargeValue,
+    value: &jazz::large_values::LargeValueRef,
+    at: u64,
+    delete: u64,
+    insert: &str,
+) -> jazz::large_values::LargeValueRef {
+    use jazz::large_values::{AttemptError, ChunkInputs, TailOutcome, replace_tail_attempt};
+    let mut inputs = ChunkInputs::default();
+    loop {
+        match replace_tail_attempt(value, at, delete, insert.as_bytes().to_vec(), &mut inputs) {
+            Ok(TailOutcome::Updated(next)) => return next,
+            Ok(TailOutcome::ConsolidationRequired(_)) => panic!("the tail has room"),
+            Err(AttemptError::Blocked) => {
+                for request in inputs.take_missing_chunks() {
+                    let chunk = prepared
+                        .staged_chunks
+                        .iter()
+                        .find(|chunk| chunk.node_ref.object_hash.0 == request.object_hash)
+                        .expect("a node of the value");
+                    inputs.install_chunk(request, chunk.encoded.clone().into());
+                }
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+fn write_body(db: &Db, n: u8, value: &jazz::large_values::LargeValueRef) -> Result<(), String> {
+    block_on(db.update(
+        "docs",
+        row(n),
+        BTreeMap::from([("body".to_owned(), Value::Large(Box::new(value.clone())))]),
+        Default::default(),
+    ))
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// Contract: a value written by reference is admitted only if every edit of
+/// its tail replays over its tree, also when its tail extends a value this
+/// store already checked (which it then does not replay again): an edit
+/// forged after that point is refused, and a value whose first edit differs
+/// from the checked one is replayed from its base. Genuine edits apply.
+///
+/// ```text
+/// alice ──insert(300 KiB)──► db
+/// alice ──write(body + e1)──► db ✓ (checked: base, e1)
+/// mallory ──write(body + e1 + e2')──► db ✗ (e2' lies about its UTF-16 offset)
+/// mallory ──write(body + e1' + e2)──► db ✗ (e1' lies; e2 genuine after it)
+/// alice ──write(body + e1 + e2)──► db ✓
+/// ```
+#[test]
+fn a_tail_extending_a_checked_one_is_still_checked_past_it() {
+    let db = db();
+    let original = text(41, LARGE);
+    insert(&db, 1, &original, b"");
+    let prepared = jazz::large_values::prepare(
+        jazz::large_values::LargeValueKind::String,
+        original.as_bytes(),
+    )
+    .unwrap();
+    let base = prepared.value_ref.clone();
+
+    let e1 = with_edit(&prepared, &base, 1000, 3, "one");
+    write_body(&db, 1, &e1).expect("a genuine edit applies");
+    let mut expected = original.clone();
+    expected.replace_range(1000..1003, "one");
+    assert_eq!(body(&db, 1), expected);
+
+    let e2 = with_edit(&prepared, &e1, 200_000, 0, "two");
+    let mut forged = e2.clone();
+    forged.edit_tail[1].utf16_offset += 1;
+    assert!(write_body(&db, 1, &forged).is_err(), "a forged second edit");
+    assert_eq!(body(&db, 1), expected, "unchanged");
+
+    let mut forged_first = e2.clone();
+    forged_first.edit_tail[0].utf16_offset += 1;
+    assert!(
+        write_body(&db, 1, &forged_first).is_err(),
+        "a forged first edit"
+    );
+    assert_eq!(body(&db, 1), expected, "unchanged");
+
+    write_body(&db, 1, &e2).expect("the genuine second edit applies");
+    expected.insert_str(200_000, "two");
+    assert_eq!(body(&db, 1), expected);
+}

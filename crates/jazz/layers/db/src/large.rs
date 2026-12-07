@@ -690,10 +690,23 @@ struct State {
     /// The batch of chunk-store work that is out, if one is: one at a
     /// time, so a delete never overtakes the put it undoes.
     batch: Option<u64>,
+    /// Descriptors whose edit tail replayed here in full, so are valid:
+    /// by the digest of their tail base, then tail length, the digests of
+    /// base and tail ([`lv::edit_tail_digests`]). A later descriptor that
+    /// extends one replays only its own further edits
+    /// ([`Chunks::validated_prefix`]).
+    validated_tails: HashMap<[u8; 32], HashMap<usize, Vec<[u8; 32]>>>,
+    /// How many digests `validated_tails` holds.
+    validated_count: usize,
     /// Counts fetches answered (installed or failed) and failures
     /// forgotten: a read that waited on offloaded nodes may answer now.
     answered: u64,
 }
+
+/// The most tail digests [`State::validated_tails`] keeps (32 bytes
+/// each); past it they are all dropped, and validations replay from their
+/// tail bases again until they refill.
+const VALIDATED_TAILS_MAX: usize = 1 << 16;
 
 /// Where a node's verified bytes are.
 enum Local {
@@ -757,10 +770,70 @@ impl Chunks {
                 failed: BTreeMap::new(),
                 batch: None,
                 answered: 0,
+                validated_tails: HashMap::new(),
+                validated_count: 0,
             }),
             store,
             host_io,
         })
+    }
+
+    /// How many leading edits of `value`'s tail need no replay: the longest
+    /// prefix that, with `value`'s tail base, was the whole tail of a
+    /// descriptor noted valid here ([`Self::note_validated_tail`]). 0 when
+    /// there is none.
+    pub(crate) fn validated_prefix(&self, value: &LargeValueRef) -> usize {
+        let state = self.state.lock().expect("chunk cache");
+        if state.validated_tails.is_empty() {
+            return 0;
+        }
+        let mut known = None;
+        let Ok((_, prefixes)) = lv::edit_tail_digests(value, |base, length| {
+            known
+                .get_or_insert_with(|| state.validated_tails.get(base))
+                .is_some_and(|lengths| lengths.contains_key(&length))
+        }) else {
+            return 0;
+        };
+        let Some(Some(lengths)) = known else {
+            return 0;
+        };
+        prefixes
+            .iter()
+            .rev()
+            .find(|(length, digest)| lengths[length].contains(digest))
+            .map_or(0, |(length, _)| *length)
+    }
+
+    /// Note that `value` is valid: its tail replayed here over its
+    /// authenticated tree, or it is an admitted value with one more edit
+    /// replayed. Only the authority asks [`Self::validated_prefix`].
+    pub(crate) fn note_validated_tail(&self, value: &LargeValueRef) {
+        let length = value.edit_tail.len();
+        if length == 0 {
+            return;
+        }
+        let Ok((base, prefixes)) = lv::edit_tail_digests(value, |_, at| at == length) else {
+            return;
+        };
+        let Some(&(_, digest)) = prefixes.last() else {
+            return;
+        };
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.validated_count >= VALIDATED_TAILS_MAX {
+            state.validated_tails.clear();
+            state.validated_count = 0;
+        }
+        let known = state
+            .validated_tails
+            .entry(base)
+            .or_default()
+            .entry(length)
+            .or_default();
+        if !known.contains(&digest) {
+            known.push(digest);
+            state.validated_count += 1;
+        }
     }
 
     /// Cache a node the open transaction wrote.
@@ -2169,12 +2242,17 @@ pub(crate) async fn admit<Driver: SqlConnection + Send>(
         }
     }
     if !value.edit_tail.is_empty() {
+        // A tail extending one already replayed here replays only its
+        // further edits: an editor's write adds one edit to the value it
+        // read, which this store admitted or derived.
+        let from = chunks.validated_prefix(value);
         chunks
             .run_reading(
-                |inputs| lv::validate_edit_tail_attempt(value, inputs),
+                |inputs| lv::validate_edit_tail_from_attempt(value, from, inputs),
                 lv::record_finalize_validation_bytes,
             )
             .await?;
+        chunks.note_validated_tail(value);
     }
     Ok(())
 }

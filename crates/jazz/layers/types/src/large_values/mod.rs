@@ -3078,6 +3078,43 @@ pub fn tail_base_descriptor(value: &LargeValueRef) -> Result<LargeValueRef, Erro
     Ok(replay)
 }
 
+/// The digest of `value`'s tail base (the descriptor with its tail undone)
+/// and, for each `k` that `want` asks for, the digest of that base with
+/// the first `k` edits of the tail: two descriptors whose digests at `k`
+/// match have the same base and the same first `k` edits. `want` is asked
+/// for each `k` from 1 to the tail's length, with the base digest.
+pub fn edit_tail_digests(
+    value: &LargeValueRef,
+    mut want: impl FnMut(&[u8; 32], usize) -> bool,
+) -> Result<([u8; 32], Vec<(usize, [u8; 32])>), Error> {
+    const DOMAIN: &[u8] = b"jazz-large-value-edit-tail-prefix-v1";
+    let base = encode_large_value_ref(&tail_base_descriptor(value)?)?;
+    let mut hasher = crate::sha256::Hasher::new();
+    hasher.update(&(DOMAIN.len() as u64).to_le_bytes());
+    hasher.update(DOMAIN);
+    hasher.update(&(base.len() as u64).to_le_bytes());
+    hasher.update(&base);
+    let base = *hasher.finalize().as_bytes();
+    let mut prefixes = Vec::new();
+    for (index, edit) in value.edit_tail.iter().enumerate() {
+        for field in [
+            edit.offset,
+            edit.delete_length,
+            edit.utf16_offset,
+            edit.delete_utf16_length,
+            edit.insert_utf16_length,
+            edit.insert_bytes.len() as u64,
+        ] {
+            hasher.update(&field.to_le_bytes());
+        }
+        hasher.update(&edit.insert_bytes);
+        if want(&base, index + 1) {
+            prefixes.push((index + 1, *hasher.finalize().as_bytes()));
+        }
+    }
+    Ok((base, prefixes))
+}
+
 /// Reconstruct and replay an untrusted descriptor's tail against its immutable
 /// base tree. Shape validation alone cannot prove that text UTF-16 coordinates
 /// describe the same byte splice, or that a JSON edit is a whole-value replace.
@@ -3085,9 +3122,47 @@ pub fn validate_edit_tail_attempt(
     value: &LargeValueRef,
     inputs: &mut ChunkInputs,
 ) -> Result<(), AttemptError> {
-    let mut replay = tail_base_descriptor(value)?;
+    validate_edit_tail_from_attempt(value, 0, inputs)
+}
 
-    for expected in &value.edit_tail {
+/// [`validate_edit_tail_attempt`] for a descriptor whose tail base and
+/// first `from` tail edits are those of a descriptor whose tail already
+/// replayed (matched by [`edit_tail_digests`]): the replay starts after
+/// them, from the state the full replay reaches there. Each replay step is
+/// a function of the descriptor it extends and the authenticated tree
+/// alone, so the outcome is the full replay's.
+pub fn validate_edit_tail_from_attempt(
+    value: &LargeValueRef,
+    from: usize,
+    inputs: &mut ChunkInputs,
+) -> Result<(), AttemptError> {
+    let mut replay = tail_base_descriptor(value)?;
+    let from = from.min(value.edit_tail.len());
+    // The full replay's state after the first `from` edits: the base with
+    // those edits pushed and the lengths they make, as
+    // `replace_tail_with_bounds_attempt` computes them.
+    for edit in &value.edit_tail[..from] {
+        let inserted = u64::try_from(edit.insert_bytes.len()).map_err(|_| Error::MetricOverflow)?;
+        replay.byte_length = replay
+            .byte_length
+            .checked_sub(edit.delete_length)
+            .and_then(|length| length.checked_add(inserted))
+            .ok_or(Error::MetricOverflow)?;
+        replay.utf16_length = match replay.kind {
+            LargeValueKind::Bytes => None,
+            LargeValueKind::String | LargeValueKind::Json => Some(
+                replay
+                    .utf16_length
+                    .ok_or(Error::MalformedScalar)?
+                    .checked_sub(edit.delete_utf16_length)
+                    .and_then(|length| length.checked_add(edit.insert_utf16_length))
+                    .ok_or(Error::MetricOverflow)?,
+            ),
+        };
+        replay.edit_tail.push(edit.clone());
+    }
+
+    for expected in &value.edit_tail[from..] {
         let outcome = replace_tail_with_bounds_attempt(
             &replay,
             expected.offset,

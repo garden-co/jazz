@@ -877,6 +877,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let next = match outcome {
             lv::TailOutcome::Updated(next) => {
                 self.derived.borrow_mut().push(next.clone());
+                // One edit replayed over a value this authority holds, so
+                // admitted: a write its writer builds on `next` (a merge's
+                // splice, which every other writer then edits) replays
+                // only what it adds.
+                if self.client().is_none() {
+                    self.chunks.note_validated_tail(&next);
+                }
                 next
             }
             lv::TailOutcome::ConsolidationRequired(transient) => {
