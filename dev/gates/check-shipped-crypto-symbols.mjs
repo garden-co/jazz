@@ -1,12 +1,17 @@
 #!/usr/bin/env node
-// Check that no lattice or SHA-3 code is linked into a shipped build: the
-// function names of a WASM module and the defined symbols of an unstripped
-// native library or executable. jazz-e2ee depends on `slh-dsa`, which carries
-// SHAKE (SHA-3) parameter sets no build may use; only dead-code elimination
-// keeps them out, so this checks the linked result.
+// Check the post-quantum code linked into a shipped build: the function names
+// of a WASM module and the defined symbols of an unstripped native library or
+// executable. Two things must not ship by accident:
+// - post-quantum end-to-end encryption (ML-KEM, X-Wing), until it ships on
+//   purpose;
+// - SLH-DSA's SHAKE parameter sets. jazz-e2ee depends on `slh-dsa` (and
+//   `fips205`), which carry SHAKE sets no build may use; only dead-code
+//   elimination keeps them out, so this checks the linked result.
+// ML-DSA is allowed, with the SHAKE and Keccak code it links: device accounts
+// sign in with an ML-DSA-65 + Ed25519 composite key.
 //
-//   check-no-lattice-sha3-symbols.mjs [--list] FILE...
-//   check-no-lattice-sha3-symbols.mjs [--list] --correctness-artifacts
+//   check-shipped-crypto-symbols.mjs [--list] FILE...
+//   check-shipped-crypto-symbols.mjs [--list] --correctness-artifacts
 //
 // Each FILE is a WASM module (by its magic number) or a native library or
 // executable (read with nm). The package build checks the published modules
@@ -24,11 +29,19 @@ import { parseArgs } from "node:util";
 import { functionNames } from "../artifacts/wasm-names.mjs";
 import { verifyCorrectnessArtifactProducer } from "../artifacts/correctness-artifact-producer.mjs";
 
-// TLS handshakes and SHA384 occur in the Node binding.
-const prohibited = /keccak|sha[-_]?3(?!84)|(?<!hand)shake|ml[-_]?dsa|ml[-_]?kem|x[-_]?wing/i;
+// Post-quantum key exchange (ML-KEM, its Kyber name, X-Wing), and SLH-DSA's
+// SHAKE parameter sets: `slh_dsa::hashes::shake::Shake128f` and the like,
+// fips205's `slh_dsa_shake_128s` modules, or the bare set names. TLS
+// handshakes mention "shake" too, and are not SLH-DSA.
+const prohibited = [
+  /ml[-_]?kem|kyber/i,
+  /x[-_]?wing/i,
+  /slh[-_]?dsa.*(?<!hand)shake|(?<!hand)shake.*slh[-_]?dsa/i,
+  /\bShake(?:128|192|256)[sf]\b/,
+];
 
 export function isProhibitedSymbol(symbol) {
-  return prohibited.test(symbol);
+  return prohibited.some((pattern) => pattern.test(symbol));
 }
 
 /** The WASM modules and Node binding of the verified sealed correctness artifacts. */
@@ -77,7 +90,7 @@ async function main(argv) {
     allowPositionals: true,
   });
   const usage =
-    "Usage: check-no-lattice-sha3-symbols.mjs [--list] (FILE... | --correctness-artifacts)";
+    "Usage: check-shipped-crypto-symbols.mjs [--list] (FILE... | --correctness-artifacts)";
   if (values["correctness-artifacts"] ? positionals.length !== 0 : positionals.length < 1)
     throw new Error(usage);
   const files = values["correctness-artifacts"]
