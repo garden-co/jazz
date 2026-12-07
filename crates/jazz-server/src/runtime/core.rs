@@ -164,10 +164,10 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.owner.install_registry()
     }
 
-    /// Serve the core's clients under `settings` from now on (see
-    /// [`super::Owner::set_encryption_settings`]): the next tick sends the
-    /// stage to each session that negotiated it and ends the sessions it no
-    /// longer admits.
+    /// Serve the core's clients under `settings` from now on: the stage it
+    /// tells, and whether clients that cannot read the stage are refused.
+    /// The next tick sends the stage to each session that negotiated it and
+    /// ends the sessions it no longer admits.
     pub fn set_encryption_settings(
         &mut self,
         settings: crate::portable::encryption_settings::EncryptionSettings,
