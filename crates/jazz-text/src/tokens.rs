@@ -69,12 +69,14 @@ struct Kept {
 }
 
 impl Drop for Kept {
-    /// Wipe the value's bytes before they are freed, as a client wipes the
-    /// plaintext it derives (`Zeroizing`). Best effort: `black_box` keeps
-    /// the wipe from being dropped as a dead store.
+    /// Wipe the value's bytes and its token ends (which say where its
+    /// words break) before they are freed, as a client wipes the plaintext
+    /// it derives (`Zeroizing`). Best effort: `black_box` keeps the wipes
+    /// from being dropped as dead stores.
     fn drop(&mut self) {
         self.text.fill(0);
-        std::hint::black_box(&self.text);
+        self.ends.fill(0);
+        std::hint::black_box((&self.text, &self.ends));
     }
 }
 
@@ -139,9 +141,9 @@ impl TokenCache {
             {
                 // The same value again: newest now.
                 let kept = self.kept.remove(at);
-                let ends = kept.ends.clone();
+                let tokens = slices(text, &kept.ends);
                 self.kept.push(kept);
-                return slices(text, &ends);
+                return tokens;
             }
             Some((shared, at, prefix, suffix)) if shared > 0 => {
                 let kept = &self.kept[at];
