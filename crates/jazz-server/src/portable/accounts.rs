@@ -763,6 +763,13 @@ pub struct DeviceAccountKeyRequest {
 pub struct DeviceAccountKeysRequest {}
 
 /// `device-account-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `deviceAccounts.classicalKeys` (row
+/// `classical-keys`): which sign-in proofs a device account may use. It is
+/// not `encryption-settings`' `classicalKeys` ([`EncryptionSettingsRequest`],
+/// `encryption.classicalKeys`), which says how far E2EE device keys may
+/// still be classical; the two share their values and raise-only rule but
+/// neither reads or moves the other.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceAccountSettingsRequest {
@@ -783,6 +790,14 @@ pub struct DeviceAccountSettings {
 }
 
 /// `encryption-settings`: sets what it names; `{}` only reads.
+///
+/// Its `classicalKeys` is the app's `encryption.classicalKeys` (row
+/// `encryption.classical-keys`): how far E2EE device keys may still be
+/// classical (E2EE §2.13). It is not `device-account-settings`'
+/// `classicalKeys` ([`DeviceAccountSettingsRequest`],
+/// `deviceAccounts.classicalKeys`), which says which sign-in proofs a device
+/// account may use; the two share their values and raise-only rule but
+/// neither reads or moves the other.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncryptionSettingsRequest {

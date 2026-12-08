@@ -119,6 +119,15 @@ apart from the device-account setting's row:
 | `encryption.refuse-from`      | the refusal cut, a decimal `u64`                 |
 | `encryption.earlier`          | the stages lowered from (below)                  |
 
+The two settings are separate and independent. The device-account row
+(`classical-keys`, `deviceAccounts.classicalKeys`, route
+`device-account-settings`) says which sign-in proofs a device account may
+use. The `encryption.` rows (`encryption.classicalKeys`, route
+`encryption-settings`) say how far E2EE device keys may still be classical.
+Both requests and answers name their stage `classicalKeys`, with the same
+three values and the same raise-only rule, but neither one reads or moves
+the other.
+
 A cut is the core's accepted position when the backend moved to that stage.
 `unpublished-from` is present while the stage is `"unpublished-only"` or
 `"refuse"`, `refuse-from` while it is `"refuse"`; moving from `"refuse"` to
