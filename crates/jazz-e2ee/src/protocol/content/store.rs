@@ -1380,49 +1380,6 @@ mod tests {
         assert_eq!(space.verified_through, Some(1), "the gap at 2 ends the run");
     }
 
-    /// Keeping reports a change exactly when what is stored of the space
-    /// must be written again: a longer lineage, a new key, another key or
-    /// mark at a held depth, or a lowered verified depth. The same keys
-    /// again, a shorter lineage, or a key over a `refused` mark change
-    /// nothing.
-    #[test]
-    fn keeping_reports_whether_the_space_changed() {
-        let mut rng = cycling_random();
-        let alice = Alice::new(&mut rng);
-        let full = alice.space(10, &mut rng);
-        let mut space = truncated(&full, 9);
-        space.verified_through = Some(9);
-        let before = space.clone();
-        assert!(!space.keep(space.clone()).unwrap(), "the same keys");
-        assert!(
-            !space.keep(truncated(&full, 4)).unwrap(),
-            "a shorter lineage"
-        );
-        assert!(space.same_stored_state(&before));
-
-        let mut lineage_only = full.clone();
-        lineage_only.keys.retain(|&depth, _| depth <= 3);
-        let mut longer = space.clone();
-        assert!(longer.keep(lineage_only).unwrap(), "a longer lineage");
-        assert_eq!(longer.successors.len(), 10);
-
-        assert!(space.keep(full.clone()).unwrap(), "one more rotation");
-        assert_eq!(space.successors.len(), 10);
-        assert!(!space.keep(full.clone()).unwrap(), "kept already");
-
-        let mut other_key = full.clone();
-        other_key.keys.get_mut(&7).unwrap().key = Zeroizing::new([0xee; 32]);
-        assert!(space.keep(other_key).unwrap(), "another key");
-        assert_eq!(space.verified_through, Some(6), "verified below it only");
-
-        let mut refused = full.clone();
-        refused.keys.get_mut(&3).unwrap().mark = KeyMark::Refused;
-        assert!(space.keep(refused).unwrap(), "another mark");
-        let after = space.clone();
-        assert!(!space.keep(full.clone()).unwrap(), "refused is final");
-        assert!(space.same_stored_state(&after));
-    }
-
     /// Alice reopens her space and keeps the key of one more rotation: the
     /// rewrite seals only that key and reuses the other records byte for
     /// byte. A key whose mark changes is sealed again.

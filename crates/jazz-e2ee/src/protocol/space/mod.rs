@@ -23,8 +23,7 @@ pub mod ledger;
 pub mod members;
 
 pub use chain::{
-    Divergence, InvalidSpaceRoot, LostRoot, Resumed, SpaceChain, SpaceRoots, SpaceVersion,
-    Unresolved, VerifiedPrefix,
+    InvalidSpaceRoot, LostRoot, SpaceChain, SpaceRoots, SpaceVersion, Unresolved, VerifiedPrefix,
 };
 pub use keys::{
     Acquisition, BrokenHistory, HeldVersion, InvalidDelivery, KeyCheck, NonDerivedDelivery,

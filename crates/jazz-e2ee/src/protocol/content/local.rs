@@ -15,8 +15,7 @@
 //!                    rootKeys, epochId, epochPosition: "<decimal>",
 //!                    activeDevice?, signature }
 //! held chain:      { format: "jazz-e2ee-held-chain-v1", binding, rootId,
-//!                    depth: "<decimal>", prefix,
-//!                    positions: ["<decimal>" …], through: "<decimal>",
+//!                    depth: "<decimal>", prefix, positions: ["<decimal>" …],
 //!                    mechanisms: [ { id, version } … ], signature }
 //! ```
 //!
@@ -33,15 +32,11 @@
 //! binding is this device's, it names the expected account and its
 //! signature verifies.
 //!
-//! A held-chain record says how far this device verified a space's chain:
-//! the root and the first `depth` successors of the held lineage, whose
-//! lineage prefix hash is `prefix`, accepted at `positions` (root first),
-//! in a read at cut `through`, by a reader routing the signing
-//! `mechanisms` (by ID then version). It is signed like a floor record and
-//! accepted on load only for this device's binding, with a valid
-//! signature, against a lineage whose root is `rootId` and whose first
-//! `depth` successors hash to `prefix`, with one strictly increasing
-//! position per version, none after `through`.
+//! A held-chain record says how far this device verified a space's chain
+//! (§6.2): the root and the first `depth` successors of the held lineage,
+//! whose lineage prefix hash is `prefix`, accepted at `positions` (root
+//! first), by a reader routing the signing `mechanisms`. It is signed like
+//! a floor record.
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -499,8 +494,6 @@ pub struct HeldChainRecord {
     pub prefix: String,
     /// The position of the root, then of each successor.
     pub positions: Vec<Position>,
-    /// The cut of the read they were verified in.
-    pub through: Position,
     /// The signing mechanisms the verifier routed, by ID then version.
     pub mechanisms: Vec<MechanismId>,
     pub signature: Vec<u8>,
@@ -523,7 +516,6 @@ impl HeldChainRecord {
                         .collect(),
                 )),
             ),
-            ("through", Some(decimal(self.through.0))),
             (
                 "mechanisms",
                 Some(Value::Array(
@@ -572,7 +564,6 @@ impl HeldChainRecord {
                 .iter()
                 .map(|position| parse_decimal(position).map(Position))
                 .collect::<ProtocolResult<_>>()?,
-            through: Position(parse_decimal(fields.get("through")?)?),
             mechanisms: fields
                 .get("mechanisms")?
                 .as_array()?
@@ -620,7 +611,6 @@ impl StoreOwner<'_> {
                         .map(|successor| successor.position),
                 )
                 .collect(),
-            through: prefix.through(),
             mechanisms: prefix.signing_mechanisms().to_vec(),
             signature: Vec::new(),
         };
@@ -632,10 +622,9 @@ impl StoreOwner<'_> {
     /// `root`, `successors`, if it passes its checks: this device's
     /// binding and signature, the lineage's root, a depth the lineage
     /// reaches, the lineage prefix of that depth hashing to the record's,
-    /// and one strictly increasing position per version, none after the
-    /// cut. A lineage longer than the record is fine: an older runtime may
-    /// have extended it. A record that fails is skipped and reported; a
-    /// provider failure fails the load.
+    /// and one strictly increasing position per version. A longer lineage
+    /// is fine: an older runtime may have extended it. A provider failure
+    /// fails.
     pub fn load_held_chain(
         &self,
         record: &HeldChainRecord,
@@ -673,7 +662,6 @@ impl StoreOwner<'_> {
                 .zip(positions)
                 .map(|(successor, position)| Accepted::new(*position, successor.clone()))
                 .collect(),
-            record.through,
             record.mechanisms.clone(),
             self.domain.account(&root.creator_account_id)?,
         );
@@ -776,7 +764,6 @@ mod tests {
                     Accepted::new(Position(10 * (depth as u64 + 1)), successor.clone())
                 })
                 .collect(),
-            Position(9_007_199_254_740_993),
             alice.registry.signing_mechanisms(),
             alice.domain.account(&root.creator_account_id).unwrap(),
         )
@@ -832,9 +819,9 @@ mod tests {
     /// Contract: a stored record is used only by the device that signed
     /// it, unaltered, over a lineage whose root it names and whose prefix
     /// of its depth hashes to its own, with one strictly increasing
-    /// position per version, none after its cut. Any other record is
-    /// skipped (rejected, not an error). A longer lineage is fine: an older
-    /// runtime may have extended it.
+    /// position per version. Any other record is skipped (rejected, not an
+    /// error). A longer lineage is fine: an older runtime may have extended
+    /// it.
     ///
     /// ```text
     /// alice's device ──seal──► record ──load(lineage)──► prefix
@@ -906,10 +893,6 @@ mod tests {
         );
         assert_eq!(
             resealed(&|record| record.positions[2] = record.positions[1]),
-            Err(Rejection::Malformed)
-        );
-        assert_eq!(
-            resealed(&|record| record.through = Position(record.positions[2].0 - 1)),
             Err(Rejection::Malformed)
         );
         assert_eq!(

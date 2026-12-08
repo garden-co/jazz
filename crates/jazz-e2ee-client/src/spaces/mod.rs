@@ -18,22 +18,20 @@ use jazz::db::{Db, Error, ErrorCode};
 use jazz::e2ee::{SpaceAddress as DbSpaceAddress, Unreadable, UnreadableCode};
 use jazz::query::{Operand, OrderDirection, Predicate, Query, col, eq, lit};
 use jazz::tools::OpenTransactionId;
-use jazz_e2ee::protocol::Accepted;
 use jazz_e2ee::protocol::account::{AccountFloor, PublicAccountLedger};
 use jazz_e2ee::protocol::content::{HeldSpace, KeyMark, MissingKey};
 use jazz_e2ee::protocol::error::UnsupportedCapability;
-use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery};
-use jazz_e2ee::protocol::records::space::{SpaceRoot, SpaceSuccessor};
+use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery, SpaceSuccessor};
 use jazz_e2ee::protocol::space::build::SpaceWriter;
 use jazz_e2ee::protocol::space::members::{CurrentVersion, DeliveryChain, ReplayedSpaceChain};
 use jazz_e2ee::protocol::space::{
     AccountDirectory, SpaceChain, SpaceLedger, VerifiedPrefix, acquire,
 };
-use jazz_e2ee::protocol::{Position, ProtocolError};
+use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 
 use crate::account::has_removed_devices;
 use crate::account::rows::{self, account_id_cell, uuid_cell};
-use crate::client::{E2eeClient, WipeCheck};
+use crate::client::E2eeClient;
 use crate::error::ClientError;
 use crate::hooks::code;
 use crate::state::{Missing, Report, SettleBackoff, Shared, db_address};
@@ -47,8 +45,8 @@ pub use watch::{SpaceWatch, account_watch_queries, watch_queries};
 /// attempts.
 const ATTEMPTS: usize = 3;
 
-/// Predecessor-index reads a resumed chain read makes before it reads
-/// every successor instead.
+/// Predecessor reads a resumed chain read makes before it reads every
+/// successor instead.
 const SUFFIX_STEPS: usize = 16;
 
 /// Where this device stands with a space's keys after acquiring them
@@ -247,15 +245,12 @@ impl E2eeClient {
     /// Read the chain evidence first, then select deliveries by authenticated
     /// epoch at the same serializable cut.
     ///
-    /// An acquisition or write check of a space whose chain this device
-    /// verified and recorded before ([`E2eeClient::verified_prefix`])
-    /// reads only what follows that prefix: every root, the prefix's last
-    /// successor and the successors after it, and the accounts of the
-    /// rows it checks (`SpaceChain::resume`). The suffix is read in this
-    /// transaction, so a successor another writer adds to the same version
-    /// meanwhile conflicts with it. A read that does not hold the prefix as
-    /// verified is replayed in full; if that chain does not start with the
-    /// prefix, the read is a fork: it is reported once and refused.
+    /// A key acquisition of a space whose chain this device verified and
+    /// recorded resumes from that prefix (§3.3): it reads every root, the
+    /// prefix's last successor and the successors that follow it, in this
+    /// transaction, and the accounts of the rows it checks. Any other read
+    /// is replayed in full; one that does not start with the prefix is a
+    /// fork, reported and refused.
     pub(crate) async fn read_space_of<'registry>(
         &'registry self,
         db: &Db,
@@ -288,69 +283,53 @@ impl E2eeClient {
         if !all_members {
             members_query = members_query.filter(eq(col("accountId"), lit(account.clone())));
         }
-        let resume_from = self.verified_prefix(address).await?;
+        let prefix = if all_members {
+            None
+        } else {
+            self.verified_prefix(address).await?
+        };
+        let successors = async {
+            match &prefix {
+                Some(prefix) => self.read_suffix(db, tx, &skipped, address, prefix).await,
+                None => Ok(Some(self.read_successors(db, tx, &skipped, address).await?)),
+            }
+        };
+        // The root read pins the cut for both of these reads.
+        let (mut successors, (members, _)) =
+            futures::try_join!(successors, self.read_rows(db, tx, &skipped, members_query),)?;
         let mut ledger = if all_members {
             SpaceLedger::whole_space(address.clone(), Position(through))
         } else {
             SpaceLedger::one_account(address.clone(), Position(through), &own)
         };
         ledger.roots = roots;
-        // The root read pins the cut for every read that follows.
-        let mut all_successors = None;
-        if resume_from.is_some() {
-            (ledger.members, _) = self.read_rows(db, tx, &skipped, members_query).await?;
-        } else {
-            let (successors, (members, _)) = futures::try_join!(
-                self.read_successors(db, tx, &skipped, address),
-                self.read_rows(db, tx, &skipped, members_query),
-            )?;
-            ledger.members = members;
-            all_successors = Some(successors);
-        }
-        let batch: Option<Vec<String>> = match &purpose {
-            SpaceReadPurpose::RotationBatch(batch) => Some(batch.to_vec()),
-            _ => None,
-        };
-        let accounts_of = |ledger: &SpaceLedger, prefix: Option<&VerifiedPrefix>| {
-            let mut named = BTreeSet::from([own.clone()]);
-            named.extend(resume_accounts(ledger, prefix));
-            if let Some(batch) = &batch {
-                // Recipient selection already ran. This transaction only needs
-                // the histories of its recipients who are still members.
-                let members = ledger.member_accounts();
-                named.extend(
-                    batch
-                        .iter()
-                        .filter(|account| members.contains(*account))
-                        .cloned(),
-                );
-            } else if all_members {
-                named.extend(ledger.member_accounts());
-            }
-            named
-        };
+        ledger.members = members;
         let account_skipped = Cell::new(0);
-
-        // Resume from the verified prefix: the suffix first, and every
-        // successor once the suffix is too long to follow.
-        let mut divergence = None;
         let mut resumed = None;
-        if let Some(prefix) = &resume_from {
-            let suffix = match self.read_suffix(db, tx, &skipped, address, prefix).await? {
-                Some(successors) => {
-                    let mut suffix = ledger.clone().successors_from(prefix.tip_id());
-                    suffix.successors = successors;
-                    suffix
-                }
-                None => {
-                    let successors = self.read_successors(db, tx, &skipped, address).await?;
-                    let mut whole = ledger.clone();
-                    whole.successors = successors.clone();
-                    all_successors = Some(successors);
-                    whole
-                }
-            };
-            let named = accounts_of(&suffix, Some(prefix));
+        if let Some(prefix) = &prefix
+            && let Some(suffix) = successors.take()
+        {
+            let mut read = ledger.clone().successors_from(prefix.tip_id());
+            read.successors = suffix;
+            // A resume checks the roots ordered before the recorded one and
+            // the successors after the prefix.
+            let root = prefix.root();
+            let named: BTreeSet<String> = std::iter::once(own.clone())
+                .chain(
+                    read.roots
+                        .iter()
+                        .filter(|other| {
+                            (other.position, &other.row.id) < (root.position, &root.row.id)
+                        })
+                        .map(|other| other.row.creator_account_id.clone()),
+                )
+                .chain(
+                    read.successors
+                        .iter()
+                        .filter(|successor| successor.row.id != prefix.tip_id())
+                        .map(|successor| successor.row.author_account_id.clone()),
+                )
+                .collect();
             let named_ids: Vec<_> = named.iter().cloned().collect();
             let accounts = self
                 .read_public_many(db, tx, &account_skipped, &named_ids)
@@ -359,65 +338,55 @@ impl E2eeClient {
                 &accounts,
                 &self.shared.domain,
                 &self.shared.registry,
-                suffix.through,
+                read.through,
             )?;
             self.space_floors(&accounts, &directory).await?;
-            let resumed_chain = if let SpaceReadPurpose::Deliver(previous) = &mut purpose {
-                // A delivery pass reuses its chain while the read shows the
-                // same rows (`DeliveryChain::reuse`).
-                let reused = match previous.as_ref() {
-                    Some(previous) => previous.reuse(&suffix, &directory)?,
-                    None => None,
-                };
-                match reused {
-                    Some(chain) => Ok(chain),
-                    None => {
-                        #[cfg(any(test, feature = "testing"))]
-                        {
-                            self.shared.member_watch.borrow_mut().delivery_chain_replays += 1;
-                        }
-                        match DeliveryChain::resume(
-                            prefix,
-                            &suffix,
-                            &directory,
-                            &self.shared.registry,
-                        )? {
-                            Ok(delivery) => {
-                                let chain = delivery.verified();
-                                **previous = Some(delivery);
-                                Ok(chain)
-                            }
-                            Err(diverged) => Err(diverged),
-                        }
-                    }
+            if let Some(chain) = ReplayedSpaceChain::resume(prefix, &read, &directory)? {
+                drop(directory);
+                #[cfg(any(test, feature = "testing"))]
+                {
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .chain_read_counts
+                        .resumed += 1;
                 }
-            } else {
-                ReplayedSpaceChain::resume(prefix, &suffix, &directory)?
-            };
-            match resumed_chain {
-                Ok(chain) => {
-                    #[cfg(any(test, feature = "testing"))]
-                    {
-                        self.shared
-                            .member_watch
-                            .borrow_mut()
-                            .chain_read_counts
-                            .resumed += 1;
-                    }
-                    drop(directory);
-                    resumed = Some((suffix, named, accounts, chain));
-                }
-                Err(diverged) => divergence = Some(diverged),
+                resumed = Some((read, named, accounts, Some(chain)));
             }
         }
         let (mut ledger, named, mut accounts, chain) = match resumed {
-            Some((suffix, named, accounts, chain)) => (suffix, named, accounts, Some(chain)),
+            Some(resumed) => resumed,
             None => {
-                ledger.successors = match all_successors {
+                ledger.successors = match successors {
                     Some(successors) => successors,
                     None => self.read_successors(db, tx, &skipped, address).await?,
                 };
-                let named = accounts_of(&ledger, None);
+                let mut named = BTreeSet::from([own.clone()]);
+                named.extend(
+                    ledger
+                        .roots
+                        .iter()
+                        .map(|row| row.row.creator_account_id.clone()),
+                );
+                named.extend(
+                    ledger
+                        .successors
+                        .iter()
+                        .map(|row| row.row.author_account_id.clone()),
+                );
+                if let SpaceReadPurpose::RotationBatch(batch) = purpose {
+                    // Recipient selection already ran. This transaction only needs
+                    // the histories of its recipients who are still members.
+                    let members = ledger.member_accounts();
+                    named.extend(
+                        batch
+                            .iter()
+                            .filter(|account| members.contains(*account))
+                            .cloned(),
+                    );
+                } else if all_members {
+                    named.extend(ledger.member_accounts());
+                }
                 let named_ids: Vec<_> = named.iter().cloned().collect();
                 let accounts = self
                     .read_public_many(db, tx, &account_skipped, &named_ids)
@@ -458,35 +427,8 @@ impl E2eeClient {
                     ReplayedSpaceChain::replay(&ledger, &directory)?
                 };
                 drop(directory);
-                // Whatever stopped the resume, a replay is still compared
-                // with the verified prefix: other signing mechanisms can
-                // only leave the chain unresolved sooner, never choose
-                // another root or successor.
-                if let (Some(prefix), Some(_)) = (&resume_from, divergence)
-                    && let Some(fork) = fork_point(
-                        prefix,
-                        chain.as_deref(),
-                        ledger.through,
-                        ledger.is_member(&own),
-                    )
-                {
-                    self.shared.event(
-                        format!(
-                            "chain-fork:{}:{}:{}:{}",
-                            address.scope_id,
-                            address.identifier,
-                            fork.depth,
-                            fork.shown_epoch_id.as_deref().unwrap_or("-"),
-                        ),
-                        Report::ChainFork {
-                            space: db_address(address),
-                            depth: fork.depth,
-                            held_epoch_id: fork.held_epoch_id,
-                            shown_epoch_id: fork.shown_epoch_id,
-                        },
-                    );
-                    // Refuses this space only: the account stays verified.
-                    return Err(ClientError::ChainFork);
+                if let Some(prefix) = &prefix {
+                    self.refuse_fork(address, prefix, chain.as_deref())?;
                 }
                 (ledger, named, accounts, chain)
             }
@@ -522,12 +464,12 @@ impl E2eeClient {
                         .keys
                         .newest()
                         .map_or(0, |version| version.depth() + 1);
-                    let last = chain.versions().len() - 1;
+                    let last = chain.versions.len() - 1;
                     // Only a newer version can change which key recovery wraps.
                     if first < last {
                         // One read for every newer version, however far
                         // behind this device is.
-                        let newer: BTreeSet<String> = chain.versions()[first..last]
+                        let newer: BTreeSet<String> = chain.versions[first..last]
                             .iter()
                             .map(|version| version.epoch_id.clone())
                             .collect();
@@ -565,7 +507,7 @@ impl E2eeClient {
                         chain
                             .skipped()
                             .into_iter()
-                            .map(|depth| chain.versions()[depth].epoch_id.clone()),
+                            .map(|depth| chain.versions[depth].epoch_id.clone()),
                     );
                 }
                 ledger.deliveries = epoch_deliveries(&epochs, true).await?;
@@ -581,7 +523,7 @@ impl E2eeClient {
                         // If a newer key could not open its history, earlier
                         // deliveries may still give this device the missing keys.
                         let missing: BTreeSet<_> = chain
-                            .versions()
+                            .versions
                             .iter()
                             .map(|v| &v.epoch_id)
                             .filter(|id| !epochs.contains(*id) && !held.contains(id.as_str()))
@@ -652,26 +594,19 @@ impl E2eeClient {
         skipped: &Cell<usize>,
         address: &SpaceAddress,
     ) -> Result<Vec<Accepted<SpaceSuccessor>>, ClientError> {
-        let (mut successors, _) = self
-            .read_rows(
-                db,
-                tx,
-                skipped,
-                space_query(rows::SPACE_SUCCESSORS, address)?,
-            )
-            .await?;
-        self.server_view(&mut Vec::new(), &mut successors);
-        self.count_successor_read(successors.len());
-        Ok(successors)
+        self.read_successor_rows(
+            db,
+            tx,
+            skipped,
+            space_query(rows::SPACE_SUCCESSORS, address)?,
+        )
+        .await
     }
 
-    /// The successors of `address` after `prefix`: its last successor (by
-    /// ID), then, one predecessor-index read per step, every successor
-    /// naming as `predecessor` the epoch of the last version or of a
-    /// successor read, other than the prefix's own epochs. `None` once that
-    /// takes more than [`SUFFIX_STEPS`] reads: the caller reads every
-    /// successor instead. At most `SUFFIX_STEPS + 1` lookups, which read no
-    /// successor twice, all counted whether or not the walk is given up.
+    /// The successors of `address` after `prefix`: its last successor, by
+    /// ID, then those that follow it by `predecessor`, one read per
+    /// version. `None` after [`SUFFIX_STEPS`] reads: the caller then reads
+    /// every successor.
     async fn read_suffix(
         &self,
         db: &Db,
@@ -682,49 +617,37 @@ impl E2eeClient {
     ) -> Result<Option<Vec<Accepted<SpaceSuccessor>>>, ClientError> {
         let mut found = Vec::new();
         if prefix.depth() > 0 {
-            let (mut tip, _) = self
-                .read_rows(
-                    db,
-                    tx,
-                    skipped,
-                    by_id(rows::SPACE_SUCCESSORS, prefix.tip_id())?,
-                )
-                .await?;
-            self.server_view(&mut Vec::new(), &mut tip);
-            self.count_successor_read(tip.len());
-            found.extend(tip);
+            let tip = by_id(rows::SPACE_SUCCESSORS, prefix.tip_id())?;
+            found = self.read_successor_rows(db, tx, skipped, tip).await?;
         }
         let mut seen: BTreeSet<String> = std::iter::once(&prefix.root().row.epoch_id)
             .chain(prefix.successors().iter().map(|row| &row.row.epoch_id))
             .cloned()
             .collect();
-        let last = seen_last_epoch(prefix);
-        let mut ids: BTreeSet<String> = found.iter().map(|row| row.row.id.clone()).collect();
-        let mut next = BTreeSet::from([last]);
+        let last = prefix
+            .successors()
+            .last()
+            .map_or(&prefix.root().row.epoch_id, |tip| &tip.row.epoch_id);
+        let mut next = vec![last.clone()];
         for _ in 0..SUFFIX_STEPS {
-            let id = |epoch: &String| {
-                Ok::<_, ProtocolError>(Operand::Literal(
-                    uuid_cell(epoch).ok_or(ProtocolError::InconsistentEvidence)?,
-                ))
-            };
-            let epochs = next.iter().map(id).collect::<Result<Vec<_>, _>>()?;
+            let epochs = next
+                .iter()
+                .map(|epoch| {
+                    let epoch = uuid_cell(epoch).ok_or(ProtocolError::InconsistentEvidence)?;
+                    Ok::<_, ProtocolError>(Operand::Literal(epoch))
+                })
+                .collect::<Result<_, _>>()?;
             let query = space_query(rows::SPACE_SUCCESSORS, address)?.filter(Predicate::In(
                 Operand::Column("predecessor".to_owned()),
                 epochs,
             ));
-            let (mut step, _) = self.read_rows(db, tx, skipped, query).await?;
-            self.server_view(&mut Vec::new(), &mut step);
-            self.count_successor_read(step.len());
-            next.clear();
-            for successor in step {
-                if !ids.insert(successor.row.id.clone()) {
-                    continue;
-                }
-                if seen.insert(successor.row.epoch_id.clone()) {
-                    next.insert(successor.row.epoch_id.clone());
-                }
-                found.push(successor);
-            }
+            let step = self.read_successor_rows(db, tx, skipped, query).await?;
+            next = step
+                .iter()
+                .filter(|successor| seen.insert(successor.row.epoch_id.clone()))
+                .map(|successor| successor.row.epoch_id.clone())
+                .collect();
+            found.extend(step);
             if next.is_empty() {
                 return Ok(Some(found));
             }
@@ -732,15 +655,34 @@ impl E2eeClient {
         Ok(None)
     }
 
-    /// Tests: lets the test rewrite what the server shows (outside tests
-    /// it changes nothing).
+    async fn read_successor_rows(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        skipped: &Cell<usize>,
+        query: Query,
+    ) -> Result<Vec<Accepted<SpaceSuccessor>>, ClientError> {
+        let (mut successors, _) = self.read_rows(db, tx, skipped, query).await?;
+        self.server_view(&mut Vec::new(), &mut successors);
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.shared
+                .member_watch
+                .borrow_mut()
+                .chain_read_counts
+                .successor_rows += successors.len();
+        }
+        Ok(successors)
+    }
+
+    /// Tests: lets a test rewrite what the server shows.
     #[cfg_attr(
         not(any(test, feature = "testing")),
         allow(unused_variables, clippy::ptr_arg)
     )]
     fn server_view(
         &self,
-        roots: &mut Vec<Accepted<SpaceRoot>>,
+        roots: &mut Vec<Accepted<jazz_e2ee::protocol::records::space::SpaceRoot>>,
         successors: &mut Vec<Accepted<SpaceSuccessor>>,
     ) {
         #[cfg(any(test, feature = "testing"))]
@@ -752,15 +694,50 @@ impl E2eeClient {
         }
     }
 
-    /// Tests: counts one read of successors that returned `rows` rows.
-    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
-    fn count_successor_read(&self, rows: usize) {
-        #[cfg(any(test, feature = "testing"))]
-        {
-            let mut watch = self.shared.member_watch.borrow_mut();
-            watch.chain_read_counts.successor_rows += rows;
-            watch.chain_read_counts.successor_reads += 1;
-        }
+    /// Refuses a chain replayed in full that does not start with `prefix`
+    /// (§3.3, "Forks"): another root, or another version at a depth both
+    /// have. A chain that stops sooner shows less, not another chain.
+    fn refuse_fork(
+        &self,
+        address: &SpaceAddress,
+        prefix: &VerifiedPrefix,
+        chain: Option<&SpaceChain>,
+    ) -> Result<(), ClientError> {
+        let Some(chain) = chain else {
+            return Ok(());
+        };
+        let fork = if chain.root != *prefix.root() {
+            Some((0, &prefix.root().row.epoch_id, &chain.root.row.epoch_id))
+        } else {
+            prefix
+                .successors()
+                .iter()
+                .zip(&chain.versions[1..])
+                .position(|(held, shown)| shown.successor.as_ref() != Some(held))
+                .map(|index| {
+                    (
+                        index + 1,
+                        &prefix.successors()[index].row.epoch_id,
+                        &chain.versions[index + 1].epoch_id,
+                    )
+                })
+        };
+        let Some((depth, held, shown)) = fork else {
+            return Ok(());
+        };
+        self.shared.event(
+            format!(
+                "chain-fork:{}:{}:{depth}:{shown}",
+                address.scope_id, address.identifier
+            ),
+            Report::ChainFork {
+                space: db_address(address),
+                depth,
+                held_epoch_id: held.clone(),
+                shown_epoch_id: shown.clone(),
+            },
+        );
+        Err(ClientError::ChainFork)
     }
 
     /// Exposes the ledger's coverage to the rotation integration test.
@@ -859,7 +836,7 @@ impl E2eeClient {
                     if read.skipped != 0 {
                         return Err(ProtocolError::InconsistentEvidence.into());
                     }
-                    let acquired = self.take_space(db, space, read, WipeCheck::OnKeep).await?;
+                    let acquired = self.take_space(db, space, read).await?;
                     let Some(chain) = acquired.chain else {
                         return Ok(false);
                     };
@@ -1114,28 +1091,7 @@ impl E2eeClient {
             .state)
     }
 
-    /// Every outcome, a failure included, first checks that another
-    /// runtime has not wiped the store since this one opened it: a wiped
-    /// store closes this runtime, as a save into it would (one read of the
-    /// device document; the keep inside does not read it again).
     pub(crate) async fn acquire_full(
-        &self,
-        db: &Db,
-        space: &SpaceAddress,
-    ) -> Result<Acquired, ClientError> {
-        self.ensure_open()?;
-        let acquired = self.acquire_unchecked(db, space).await;
-        if matches!(acquired, Err(ClientError::Closed)) {
-            return acquired;
-        }
-        match self.ensure_not_wiped().await {
-            Ok(()) => acquired,
-            Err(ClientError::Closed) => Err(ClientError::Closed),
-            Err(error) => acquired.and(Err(error)),
-        }
-    }
-
-    async fn acquire_unchecked(
         &self,
         db: &Db,
         space: &SpaceAddress,
@@ -1170,7 +1126,7 @@ impl E2eeClient {
                 .map_err(|error| self.forget_account_on(error))
         })
         .await?;
-        self.take_space(db, space, read, WipeCheck::ByCaller).await
+        self.take_space(db, space, read).await
     }
 
     /// Takes what `read` shows of a space: the chain this device now knows,
@@ -1180,7 +1136,6 @@ impl E2eeClient {
         db: &Db,
         space: &SpaceAddress,
         mut read: SpaceRead,
-        wipe_check: WipeCheck,
     ) -> Result<Acquired, ClientError> {
         let (
             Replayed {
@@ -1256,10 +1211,10 @@ impl E2eeClient {
         let before = known(self);
         self.shared.keys.borrow_mut().held.observe_chain(&chain);
         if let Some(held) = held {
-            self.keep_with(held, wipe_check).await?;
+            self.keep(held).await?;
         }
         self.record_verified(&chain).await?;
-        self.settle_creations(db, space, Some(&chain.root().row.id))
+        self.settle_creations(db, space, Some(&chain.root.row.id))
             .await?;
         let state = match chain.current() {
             Err(ProtocolError::Unsupported(capability)) => SpaceKeyState::Unresolved(capability),
@@ -1657,67 +1612,26 @@ impl E2eeClient {
     }
 
     /// Grant a host's next retry the current key if a rotation still needs
-    /// attention. The normal seal checks the key again and consumes the
-    /// mark. The device document is read first, as an acquisition reads
-    /// it: when another runtime wiped the store, nothing is granted, the
-    /// runtime closes and its secrets are dropped before anything is
-    /// sealed (§6.4).
-    pub async fn retry_with_checked_key(
-        &self,
-        space: &DbSpaceAddress,
-        failure: &str,
-    ) -> Result<bool, ClientError> {
-        self.ensure_open()?;
-        if !self.current_key_grantable(&protocol_address(space)?) {
-            return Ok(false);
-        }
-        self.ensure_not_wiped().await?;
-        self.grant_current_key(space, failure)
-    }
-
-    /// [`Self::retry_with_checked_key`] without its read of the device
-    /// document, for tests of the grant itself.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "testing"))]
+    /// attention. The normal seal checks the key again and consumes the mark.
     pub fn retry_with_current_key(
-        &self,
-        space: &DbSpaceAddress,
-        failure: &str,
-    ) -> Result<bool, ClientError> {
-        self.grant_current_key(space, failure)
-    }
-
-    /// Whether a host's next retry may have the current key: a rotation of
-    /// the space still needs attention and the device holds that key.
-    fn current_key_grantable(&self, address: &SpaceAddress) -> bool {
-        let keys = self.shared.keys.borrow();
-        let pending = keys.rotation_pending.contains_key(address)
-            || keys.needs_evaluation(address)
-            || !self.shared.member_removals.borrow().is_empty();
-        pending
-            && crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, address)
-                .is_ok()
-    }
-
-    /// Grants the retry if it may still have the current key, deciding
-    /// again after any read before it. The host's write fallback takes it
-    /// directly when its read of the device document does not answer in
-    /// time.
-    pub(crate) fn grant_current_key(
         &self,
         space: &DbSpaceAddress,
         failure: &str,
     ) -> Result<bool, ClientError> {
         self.ensure_open()?;
         let address = protocol_address(space)?;
-        if !self.current_key_grantable(&address) {
+        let mut keys = self.shared.keys.borrow_mut();
+        let pending = keys.rotation_pending.contains_key(&address)
+            || keys.needs_evaluation(&address)
+            || !self.shared.member_removals.borrow().is_empty();
+        if !pending
+            || crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, &address)
+                .is_err()
+        {
             return Ok(false);
         }
-        self.shared
-            .keys
-            .borrow_mut()
-            .rotation_tried
-            .insert((None, address));
+        keys.rotation_tried.insert((None, address));
+        drop(keys);
         self.shared.flush(vec![Report::RotationFailed {
             space: space.clone(),
             reason: failure.to_owned(),
@@ -1870,14 +1784,14 @@ impl E2eeClient {
                     .is_ok()
             };
             if holds_current {
-                return self.grant_held_key().await;
+                return Ok(true);
             }
             if !online {
                 return Ok(false);
             }
         }
         if ready {
-            return self.grant_held_key().await;
+            return Ok(true);
         }
         if online {
             let acquired = self.acquire_full(db, space).await?;
@@ -1896,15 +1810,6 @@ impl E2eeClient {
             return Ok(false);
         }
         self.prepare_creation(space).await?;
-        Ok(true)
-    }
-
-    /// Grants a write the key this device holds without an acquisition,
-    /// after reading the device document as an acquisition does: when
-    /// another runtime wiped the store, the write fails closed and the
-    /// device's secrets are dropped before anything is sealed (§6.4).
-    async fn grant_held_key(&self) -> Result<bool, ClientError> {
-        self.ensure_not_wiped().await?;
         Ok(true)
     }
 
@@ -1962,124 +1867,6 @@ impl Drop for WritePreparation<'_> {
             .rotation_tried
             .retain(|(call, _)| *call != Some(id));
     }
-}
-
-/// The epoch of a verified prefix's last version.
-fn seen_last_epoch(prefix: &VerifiedPrefix) -> String {
-    prefix
-        .successors()
-        .last()
-        .map_or(&prefix.root().row.epoch_id, |successor| {
-            &successor.row.epoch_id
-        })
-        .clone()
-}
-
-/// The accounts whose histories checking `ledger`'s chain needs, this
-/// device's own aside. A full replay checks every root and successor. A
-/// resume from `prefix` checks only the roots ordered before the prefix's
-/// root (every root while the read lacks it as verified) and the
-/// successors that are not the prefix's: the prefix's own authors are not
-/// read again.
-fn resume_accounts(ledger: &SpaceLedger, prefix: Option<&VerifiedPrefix>) -> BTreeSet<String> {
-    let Some(prefix) = prefix else {
-        return ledger
-            .roots
-            .iter()
-            .map(|row| row.row.creator_account_id.clone())
-            .chain(
-                ledger
-                    .successors
-                    .iter()
-                    .map(|row| row.row.author_account_id.clone()),
-            )
-            .collect();
-    };
-    let pinned = prefix.root();
-    let held = ledger.roots.iter().any(|root| root == pinned);
-    let before = |root: &Accepted<SpaceRoot>| {
-        (root.position, &root.row.id) < (pinned.position, &pinned.row.id)
-    };
-    let verified: BTreeSet<&str> = prefix
-        .successors()
-        .iter()
-        .map(|successor| successor.row.id.as_str())
-        .collect();
-    ledger
-        .roots
-        .iter()
-        .filter(|root| !held || before(root))
-        .map(|row| row.row.creator_account_id.clone())
-        .chain(
-            ledger
-                .successors
-                .iter()
-                .filter(|row| !verified.contains(row.row.id.as_str()))
-                .map(|row| row.row.author_account_id.clone()),
-        )
-        .collect()
-}
-
-/// Where a chain replayed in full leaves the prefix this device verified.
-struct ForkPoint {
-    depth: usize,
-    held_epoch_id: String,
-    shown_epoch_id: Option<String>,
-}
-
-/// The first version at which `chain`, replayed in full from a read at
-/// cut `through`, differs from `prefix`: another root, or a version whose
-/// row or position differs. A chain that stops inside the prefix, or no
-/// chain, is a fork too when the read shows this account as a `member`:
-/// chain rows are only ever added, and a member reads them all. It is not
-/// when the read is older than the one the prefix was verified in (a stale
-/// read honestly shows less), when it shows no membership (a non-member
-/// reads no chain rows at all), or when the chain is unresolved there (it
-/// shows no version, not another one).
-fn fork_point(
-    prefix: &VerifiedPrefix,
-    chain: Option<&SpaceChain>,
-    through: Position,
-    member: bool,
-) -> Option<ForkPoint> {
-    let stale = through < prefix.through() || !member;
-    let held_root = prefix.root();
-    let Some(chain) = chain else {
-        return (!stale).then(|| ForkPoint {
-            depth: 0,
-            held_epoch_id: held_root.row.epoch_id.clone(),
-            shown_epoch_id: None,
-        });
-    };
-    if *chain.root() != *held_root {
-        return Some(ForkPoint {
-            depth: 0,
-            held_epoch_id: held_root.row.epoch_id.clone(),
-            shown_epoch_id: Some(chain.root().row.epoch_id.clone()),
-        });
-    }
-    for (index, held) in prefix.successors().iter().enumerate() {
-        let depth = index + 1;
-        match chain.versions().get(depth) {
-            Some(version) if version.successor.as_ref() == Some(held) => {}
-            Some(version) => {
-                return Some(ForkPoint {
-                    depth,
-                    held_epoch_id: held.row.epoch_id.clone(),
-                    shown_epoch_id: Some(version.epoch_id.clone()),
-                });
-            }
-            None if stale || chain.unresolved.is_some() => return None,
-            None => {
-                return Some(ForkPoint {
-                    depth,
-                    held_epoch_id: held.row.epoch_id.clone(),
-                    shown_epoch_id: None,
-                });
-            }
-        }
-    }
-    None
 }
 
 /// The entries a dropped [`E2eeClient::establish_keys`] took and had not

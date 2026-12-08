@@ -276,44 +276,33 @@ impl HeldSpace {
         self.keys.get(&depth).map(|entry| &*entry.key)
     }
 
-    /// Holds `entry` at `depth`, unless the depth is `refused` (final).
-    /// Whether the space changed: a new key, or another key or mark at the
-    /// depth, which may also lower the verified depth. The same key and
-    /// mark again changes nothing.
-    pub(super) fn keep_entry(&mut self, depth: usize, entry: HeldEntry) -> bool {
-        if self.mark(depth) == Some(&KeyMark::Refused) {
-            return false;
-        }
-        if self
-            .keys
-            .get(&depth)
-            .is_some_and(|held| held.mark == entry.mark && bool::from(held.key.ct_eq(&*entry.key)))
-        {
-            return false;
-        }
-        if let Some(verified) = self.verified_through {
-            if self
-                .keys
-                .last_key_value()
-                .is_some_and(|(&last, _)| depth > last + 1)
-            {
-                self.verified_through = None;
-            } else if depth <= verified {
-                self.verified_through = depth.checked_sub(1);
+    pub(super) fn keep_entry(&mut self, depth: usize, entry: HeldEntry) {
+        if self.mark(depth) != Some(&KeyMark::Refused) {
+            if let Some(verified) = self.verified_through {
+                if self
+                    .keys
+                    .last_key_value()
+                    .is_some_and(|(&last, _)| depth > last + 1)
+                {
+                    self.verified_through = None;
+                } else if depth <= verified
+                    && self
+                        .keys
+                        .get(&depth)
+                        .is_none_or(|held| held.key != entry.key || held.mark != entry.mark)
+                {
+                    self.verified_through = depth.checked_sub(1);
+                }
             }
+            self.keys.insert(depth, entry);
         }
-        self.keys.insert(depth, entry);
-        true
     }
 
     /// Keeps `other`, a later holding of the same root: the longer lineage
     /// is kept (one must extend the other), and each of its keys replaces
     /// the record of the same epoch (§6.2), except that a `refused` mark is
     /// final (§3.2): a refused key never becomes usable for writes again.
-    /// Whether this space changed (a longer lineage, a new key, or another
-    /// key or mark at a held depth): what is stored of it must then be
-    /// written again, and need not be otherwise.
-    pub fn keep(&mut self, other: HeldSpace) -> ProtocolResult<bool> {
+    pub fn keep(&mut self, other: HeldSpace) -> ProtocolResult<()> {
         if other.root != self.root {
             return Err(ProtocolError::InconsistentEvidence);
         }
@@ -325,15 +314,13 @@ impl HeldSpace {
         if long[..short.len()] != short[..] {
             return Err(ProtocolError::InconsistentEvidence);
         }
-        let mut changed = false;
         if other.successors.len() > self.successors.len() {
             self.successors = other.successors;
-            changed = true;
         }
         for (depth, entry) in other.keys {
-            changed |= self.keep_entry(depth, entry);
+            self.keep_entry(depth, entry);
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// Applies a creation's outcome to the `unpublished` keys of this root
@@ -531,7 +518,7 @@ impl HeldKeys {
             .iter_mut()
             .find(|held| held.root.id == space.root.id)
         {
-            Some(held) => held.keep(space).map(|_| ()),
+            Some(held) => held.keep(space),
             None => {
                 self.spaces.push(space);
                 Ok(())

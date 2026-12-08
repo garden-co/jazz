@@ -1486,7 +1486,7 @@ impl E2eeClient {
             records.deliveries.len(),
             PendingRotation {
                 epoch_id: records.successor.epoch_id.clone(),
-                depth: chain.versions().len(),
+                depth: chain.versions.len(),
                 accounts: recipients.rest,
                 ..Default::default()
             },

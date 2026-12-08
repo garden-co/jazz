@@ -119,19 +119,16 @@ pub enum Report {
         key_epoch_id: String,
         author: String,
     },
-    /// The server showed this device a chain of `space` that does not
-    /// start with the chain the device verified before (protocol §3.3,
-    /// "Forks"): at `depth`, the device verified version `held_epoch_id`
-    /// and the server shows `shown_epoch_id`, or no version there
-    /// (`None`). Nothing of that read is used; the device stays on the
-    /// chain it verified and refuses the space's acquisitions until the
-    /// server shows that chain again. Once per space, depth and shown
-    /// version.
+    /// The server showed a chain of `space` that does not start with the
+    /// prefix this device verified (protocol §3.3, "Forks"): at `depth` the
+    /// device verified `held_epoch_id`, and the server shows
+    /// `shown_epoch_id`. The read is refused; once per space, depth and
+    /// shown version.
     ChainFork {
         space: DbSpaceAddress,
         depth: usize,
         held_epoch_id: String,
-        shown_epoch_id: Option<String>,
+        shown_epoch_id: String,
     },
     /// A member account whose current generation is above 0: its encryption
     /// was reset (protocol §2.11), once per space, account and generation.
@@ -933,11 +930,10 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
-    /// Tests: what the server shows of a space's roots and successors,
-    /// applied to every read of them (a server altering its answers).
+    /// Tests: rewrites what the server shows of space roots and successors.
     #[cfg(any(test, feature = "testing"))]
     pub server_view: Option<std::rc::Rc<ServerView>>,
-    /// Tests: chain reads by kind, and successor rows read.
+    /// Tests: how chains were read.
     #[cfg(any(test, feature = "testing"))]
     pub chain_read_counts: ChainReadCounts,
     /// Tests: how many of the next batches of a rotation's rest fail, after
@@ -976,12 +972,8 @@ pub struct ChainReadCounts {
     pub resumed: usize,
     /// Chains replayed from every successor.
     pub replayed: usize,
-    /// Successor rows read, by either, a walk given up for a read of every
-    /// successor included.
+    /// Successor rows read.
     pub successor_rows: usize,
-    /// Successor reads: lookups of a resumed chain's walk, given up or
-    /// not, and reads of every successor.
-    pub successor_reads: usize,
     /// Held-chain records written.
     pub records_written: usize,
 }

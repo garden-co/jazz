@@ -10,7 +10,7 @@ use futures::lock::Mutex;
 use jazz::db::Db;
 use jazz::e2ee::{E2eeDeclarations, E2eeHooks};
 use jazz_e2ee::RandomSource;
-use jazz_e2ee::agility::{MechanismId, SecretKey};
+use jazz_e2ee::agility::SecretKey;
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::account::AccountFloor;
 use jazz_e2ee::protocol::account::build::LocalDevice;
@@ -39,7 +39,7 @@ use crate::store::{PrivateStore, ScopeDocuments, StoreError, Stored};
 const DEVICE_DOCUMENT: &str = "device";
 const HELD_PREFIX: &str = "held-";
 const FLOOR_PREFIX: &str = "floor-";
-/// Held-chain records, one per space root this device verified (§6.2).
+/// Held-chain records, one per space root (§6.2).
 const CHAIN_PREFIX: &str = "chain-";
 /// Attempts of a save that keeps meeting another writer's save.
 const SAVE_ATTEMPTS: usize = 3;
@@ -77,12 +77,8 @@ pub struct ClientConfig<'a> {
 struct HeldDocumentState {
     /// The store's revision of the document, `None` before it exists.
     revision: Option<u64>,
-    /// Whether the document at `revision` stores exactly the keys held in
-    /// memory for this root: after a clean load, or a save whose state
-    /// memory still matches. A keep that changes nothing in memory then
-    /// writes nothing. Every change to the held space in memory goes
-    /// through a save (`keep`) or clears this (`clear_verified_history`).
-    stored_as_held: bool,
+    /// Bytes confirmed by a save whose held state still matches memory.
+    confirmed_bytes: Option<Vec<u8>>,
     /// The document's own removal counter (§6.4).
     removals: u64,
     /// Records skipped as unsupported, carried over unchanged (§6.2).
@@ -99,44 +95,11 @@ struct HeldDocumentState {
 struct ChainDocumentState {
     /// The store's revision of the document, `None` before it exists.
     revision: Option<u64>,
-    /// The stored record, decoded but not checked yet.
-    unchecked: Option<HeldChainRecord>,
-    /// The verified prefix the record holds, once checked; `None` when it
-    /// failed its checks or there is none.
+    /// The record the store holds; `None` when there is none, or it failed
+    /// its checks and is written over.
+    record: Option<HeldChainRecord>,
+    /// The record's prefix, once checked against the held lineage.
     prefix: Option<VerifiedPrefix>,
-    /// A record this device signed that is deeper than this runtime's held
-    /// lineage: another runtime of the device recorded more. It is checked
-    /// again when the lineage may have reached it, and never replaced by a
-    /// shallower record.
-    deeper: Option<HeldChainRecord>,
-    /// What the record at `revision` verifies, once checked or saved: its
-    /// depth and signing mechanisms. `None` while that record is not
-    /// checked yet, is deeper than the lineage, failed its checks, or is
-    /// absent. A record save is decided from this, not from the pin: the
-    /// pin never goes back, so after a save that met a shallower record
-    /// and then failed, the pin is deeper than what the store holds.
-    stored: Option<(usize, Vec<MechanismId>)>,
-}
-
-impl ChainDocumentState {
-    /// Takes the stored record's prefix, once checked: what the store
-    /// holds, and the pin unless the pin is deeper.
-    fn checked_stored(&mut self, checked: VerifiedPrefix) {
-        self.stored = Some((checked.depth(), checked.signing_mechanisms().to_vec()));
-        self.adopt(checked);
-    }
-
-    /// Takes a checked record's prefix as the pin, unless the pin already
-    /// held is deeper: the pin never goes back to a shallower record.
-    fn adopt(&mut self, checked: VerifiedPrefix) {
-        if self
-            .prefix
-            .as_ref()
-            .is_none_or(|pinned| checked.depth() >= pinned.depth())
-        {
-            self.prefix = Some(checked);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -501,10 +464,9 @@ impl E2eeClient {
         Ok(())
     }
 
-    /// Decodes one held-chain record; it is checked against the held
-    /// lineage when an acquisition first needs it. A record of this format
-    /// that does not decode is damaged and replaced at the next write; one
-    /// of another format is a newer runtime's, never overwritten.
+    /// Decodes a held-chain record; it is checked against the held lineage
+    /// when first needed. One of another format is a newer runtime's: it is
+    /// never written over.
     fn read_chain_record(
         &self,
         documents: &mut Documents,
@@ -512,7 +474,7 @@ impl E2eeClient {
         root_id: &str,
         stored: Stored,
     ) {
-        let unchecked = match HeldChainRecord::decode(&stored.bytes) {
+        let record = match HeldChainRecord::decode(&stored.bytes) {
             Ok(record) => Some(record),
             Err(_) if floor_format(&stored.bytes).as_deref() == Some(HELD_CHAIN_FORMAT) => {
                 self.skipped(name, "a held-chain record that does not decode");
@@ -531,20 +493,52 @@ impl E2eeClient {
             root_id.to_owned(),
             ChainDocumentState {
                 revision: Some(stored.revision),
-                unchecked,
+                record,
                 prefix: None,
-                deeper: None,
-                stored: None,
             },
         );
     }
 
-    /// The prefix of `address`'s chain this device verified and recorded,
-    /// if any: the record of a held root of the address that passes its
-    /// checks against that root's held lineage (§6.2). A record is checked
-    /// once; one that fails is skipped and reported, and the next
-    /// acquisition replays in full and writes a new one. A provider failure
-    /// fails.
+    /// The prefix `state`'s record holds, checked against the held lineage
+    /// of `root_id` once. `None` when there is no record, the root is not
+    /// held, or the record is deeper than the lineage (another runtime of
+    /// this device verified more: kept, and checked again later). A record
+    /// that fails any other check is reported and written over later.
+    fn checked_prefix(
+        &self,
+        state: &mut ChainDocumentState,
+        root_id: &str,
+    ) -> Result<Option<VerifiedPrefix>, ClientError> {
+        if state.prefix.is_none()
+            && let Some(record) = &state.record
+        {
+            let checked = {
+                let keys = self.shared.keys.borrow();
+                let Some(space) = keys.held.space(root_id) else {
+                    return Ok(None);
+                };
+                let device = self.shared.device()?;
+                Self::owner_of(&self.shared, &device).load_held_chain(
+                    record,
+                    space.root(),
+                    space.successors(),
+                )?
+            };
+            match checked {
+                Ok(prefix) => state.prefix = Some(prefix),
+                Err(Rejection::Depth) => {}
+                Err(reason) => {
+                    state.record = None;
+                    self.skipped(&format!("{CHAIN_PREFIX}{root_id}"), format!("{reason:?}"));
+                }
+            }
+        }
+        Ok(state.prefix.clone())
+    }
+
+    /// The prefix of `address`'s chain this device recorded under a root
+    /// of the address it holds, if any (§3.3, "Resuming from a verified
+    /// prefix").
     pub(crate) async fn verified_prefix(
         &self,
         address: &SpaceAddress,
@@ -560,75 +554,32 @@ impl E2eeClient {
             .map(|space| space.root_id().to_owned())
             .collect();
         for root_id in roots {
-            let Some(state) = documents.chains.get_mut(&root_id) else {
-                continue;
-            };
-            // The record stays until its check passes or fails: a provider
-            // failure leaves it, and the pin it holds, for the next attempt.
-            if let Some(record) = state.unchecked.as_ref().or(state.deeper.as_ref()) {
-                let checked = {
-                    let keys = self.shared.keys.borrow();
-                    let space = keys
-                        .held
-                        .space(&root_id)
-                        .ok_or(ProtocolError::InconsistentEvidence)?;
-                    let device = self.shared.device()?;
-                    Self::owner_of(&self.shared, &device).load_held_chain(
-                        record,
-                        space.root(),
-                        space.successors(),
-                    )?
-                };
-                let record = state
-                    .unchecked
-                    .take()
-                    .or_else(|| state.deeper.take())
-                    .expect("the record just checked");
-                match checked {
-                    Ok(prefix) => state.checked_stored(prefix),
-                    // Signed by this device, but deeper than this runtime's
-                    // lineage: kept for when the lineage reaches it.
-                    Err(Rejection::Depth) => state.deeper = Some(record),
-                    Err(reason) => {
-                        self.skipped(&format!("{CHAIN_PREFIX}{root_id}"), format!("{reason:?}"))
-                    }
-                }
-            }
-            if let Some(prefix) = &state.prefix {
-                return Ok(Some(prefix.clone()));
+            if let Some(state) = documents.chains.get_mut(&root_id)
+                && let Some(prefix) = self.checked_prefix(state, &root_id)?
+            {
+                return Ok(Some(prefix));
             }
         }
         Ok(None)
     }
 
     /// Records how far this device verified `chain`: as deep as the held
-    /// lineage of its root that the chain shows (§6.2), signed by the
-    /// device. Written only when deeper than the record the store holds,
-    /// or as deep when that record was verified with other signing
-    /// mechanisms, so an acquisition that verified nothing new writes
-    /// nothing, and a record is never replaced by a shallower one, whatever
-    /// its mechanisms. The stored record decides, not the pin: after a
-    /// save that met a shallower record and then failed, the pin is deeper
-    /// than the store, and the next acquisition as deep as the pin writes
-    /// it. A stored record not checked yet is checked first: one that
-    /// passes is the record kept, one that fails is skipped and reported. A
-    /// save that meets another writer's reads that record and keeps the
-    /// deeper, in the store and as the pin. A record deeper than this
-    /// runtime's held lineage, which it cannot check yet, is never
-    /// replaced: a record never goes back.
+    /// lineage of its root that the chain shows (§6.2). Written only when
+    /// deeper than the record kept, or as deep when that record names other
+    /// signing mechanisms: never over a deeper record of this device.
     pub(crate) async fn record_verified(&self, chain: &SpaceChain) -> Result<(), ClientError> {
-        let root_id = chain.root().row.id.clone();
+        let root_id = &chain.root.row.id;
         let depth = {
             let keys = self.shared.keys.borrow();
-            let Some(held) = keys.held.space(&root_id) else {
+            let Some(held) = keys.held.space(root_id) else {
                 return Ok(());
             };
-            if *held.root() != chain.root().row {
+            if *held.root() != chain.root.row {
                 return Ok(());
             }
             held.successors()
                 .iter()
-                .zip(chain.versions().iter().skip(1))
+                .zip(&chain.versions[1..])
                 .take_while(|(held, version)| {
                     version
                         .successor
@@ -648,70 +599,41 @@ impl E2eeClient {
                 return Ok(());
             }
             let state = documents.chains.entry(root_id.clone()).or_default();
-            // A kept record is checked before anything is written over it:
-            // one not checked yet (its root was not held when it was read)
-            // as much as one deeper than the lineage.
-            if let Some(record) = state.unchecked.as_ref().or(state.deeper.as_ref()) {
-                let checked = {
-                    let keys = self.shared.keys.borrow();
-                    let Some(space) = keys.held.space(&root_id) else {
-                        return Ok(());
-                    };
-                    let device = self.shared.device()?;
-                    Self::owner_of(&self.shared, &device).load_held_chain(
-                        record,
-                        space.root(),
-                        space.successors(),
-                    )?
-                };
-                let record = state
-                    .unchecked
-                    .take()
-                    .or_else(|| state.deeper.take())
-                    .expect("the record just checked");
-                match checked {
-                    Ok(theirs) => state.checked_stored(theirs),
-                    // Deeper than the lineage, so deeper than `depth`; the
-                    // pin this runtime verified holds until it is checked.
-                    Err(Rejection::Depth) => {
-                        state.deeper = Some(record);
-                        return Ok(());
-                    }
-                    Err(reason) => self.skipped(&name, format!("{reason:?}")),
+            let kept = self.checked_prefix(state, root_id)?;
+            // A record that is kept but not checked is deeper than the lineage.
+            let deeper = match &kept {
+                None => state.record.is_some(),
+                Some(kept) => {
+                    kept.depth() > depth
+                        || (kept.depth() == depth
+                            && kept.signing_mechanisms() == prefix.signing_mechanisms())
                 }
-            }
-            // A kept record verified with other signing mechanisms no
-            // longer resumes: it is replaced at the same depth, never by a
-            // shallower read, which would unpin the versions past it. What
-            // the store holds decides, not the pin, which can be deeper.
-            if state.stored.as_ref().is_some_and(|(kept, mechanisms)| {
-                *kept > depth || (*kept == depth && mechanisms == prefix.signing_mechanisms())
-            }) {
+            };
+            if deeper {
                 return Ok(());
             }
-            let bytes = {
+            let record = {
                 let device = self.shared.device()?;
-                Self::owner_of(&self.shared, &device)
-                    .seal_held_chain(&prefix)?
-                    .encode()?
+                Self::owner_of(&self.shared, &device).seal_held_chain(&prefix)?
             };
-            match retry_save(
-                self.store
-                    .save(
-                        &self.scope,
-                        self.incarnation.get(),
-                        &name,
-                        &bytes,
-                        state.revision,
-                    )
-                    .await,
-            ) {
+            let saved = self
+                .store
+                .save(
+                    &self.scope,
+                    self.incarnation.get(),
+                    &name,
+                    &record.encode()?,
+                    state.revision,
+                )
+                .await;
+            match retry_save(saved) {
                 Ok(Some(revision)) => {
                     self.ensure_open()?;
-                    state.revision = Some(revision);
-                    state.unchecked = None;
-                    state.stored = Some((prefix.depth(), prefix.signing_mechanisms().to_vec()));
-                    state.adopt(prefix);
+                    *state = ChainDocumentState {
+                        revision: Some(revision),
+                        record: Some(record),
+                        prefix: Some(prefix),
+                    };
                     #[cfg(any(test, feature = "testing"))]
                     {
                         self.shared
@@ -722,29 +644,12 @@ impl E2eeClient {
                     }
                     return Ok(());
                 }
+                // Another runtime saved a record of this root: decide again.
                 Ok(None) => {
-                    // Another writer saved a record of this root: check it,
-                    // and keep it if it is as deep, or if it is deeper than
-                    // this runtime's lineage.
-                    // Load before dropping the record this runtime holds:
-                    // a failed load leaves it in place. The pin it verified
-                    // stays while the other record waits to be checked.
-                    let stored = self.store.load(&self.scope, &name).await?;
-                    let pinned = documents
-                        .chains
-                        .remove(&root_id)
-                        .and_then(|state| state.prefix);
-                    match stored {
-                        Some(stored) => {
-                            self.read_chain_record(&mut documents, &name, &root_id, stored);
-                        }
-                        None => {
-                            documents.chains.insert(root_id.clone(), Default::default());
-                        }
+                    documents.chains.remove(root_id);
+                    if let Some(stored) = self.store.load(&self.scope, &name).await? {
+                        self.read_chain_record(&mut documents, &name, root_id, stored);
                     }
-                    let state = documents.chains.get_mut(&root_id).expect("just inserted");
-                    state.deeper = state.unchecked.take();
-                    state.prefix = pinned;
                 }
                 Err(StoreError::Wiped) => return Err(self.close()),
                 Err(error) => return Err(error.into()),
@@ -785,15 +690,9 @@ impl E2eeClient {
         for rejected in &loaded.rejected {
             self.skipped(name, rejection(rejected));
         }
-        // On open, what loads is held as it is: the document stores it
-        // exactly when nothing was skipped and any advanced verification
-        // depth was saved. Otherwise the next keep writes the document.
-        let mut stored_as_held = advance_verification
-            && loaded.rejected.is_empty()
-            && self.shared.keys.borrow().held.space(root_id).is_none();
         let mut state = HeldDocumentState {
             revision: Some(stored.revision),
-            stored_as_held: false,
+            confirmed_bytes: None,
             removals: loaded.revision,
             carried: loaded.unsupported,
             lineage: None,
@@ -819,7 +718,7 @@ impl E2eeClient {
             {
                 Ok(revision) => state.revision = Some(revision),
                 Err(StoreError::Wiped) => return Err(self.close()),
-                Err(_) => stored_as_held = false,
+                Err(_) => {}
             }
         }
         let space = match loaded.space {
@@ -834,7 +733,6 @@ impl E2eeClient {
             }
             space => space,
         };
-        state.stored_as_held = stored_as_held && space.is_some();
         documents.held.insert(root_id.to_owned(), state);
         Ok(space)
     }
@@ -1210,14 +1108,6 @@ impl E2eeClient {
         self.shared.member_watch.borrow_mut().expire_next_rotation = true;
     }
 
-    /// Marks `address` as needing rotation, as a pass that read a member's
-    /// removal would.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "testing"))]
-    pub fn mark_rotation_pending_for_test(&self, address: &SpaceAddress) {
-        self.shared.keys.borrow_mut().mark_pending(address);
-    }
-
     /// Makes every delivery pass drop its writes instead of publishing
     /// them, as a server that hides them would make them look.
     #[doc(hidden)]
@@ -1444,8 +1334,6 @@ impl E2eeClient {
         self.shared.member_watch.borrow().delivery_mark_checks
     }
 
-    /// Chains a delivery pass verified afresh, by a full replay or by a
-    /// resume from the verified prefix, rather than reused.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn delivery_chain_replays(&self) -> usize {
@@ -1736,21 +1624,8 @@ impl E2eeClient {
     /// save, so a key the device could lose on a restart never seals a
     /// write; a failed save holds nothing. A save that meets another
     /// writer's reads its document again and merges, this device's keys
-    /// winning except over a `refused` mark. A keep that changes nothing
-    /// held in memory writes nothing when the document already stores
-    /// what is held (`HeldSpace::keep` reports the change); it still fails
-    /// closed when another runtime wiped the store.
+    /// winning except over a `refused` mark.
     pub async fn keep(&self, space: HeldSpace) -> Result<(), ClientError> {
-        self.keep_with(space, WipeCheck::OnKeep).await
-    }
-
-    /// [`Self::keep`], leaving the wipe check of a keep that saves nothing
-    /// to a caller that makes it for every outcome.
-    pub(crate) async fn keep_with(
-        &self,
-        space: HeldSpace,
-        wipe_check: WipeCheck,
-    ) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
         let root_id = space.root_id().to_owned();
@@ -1758,56 +1633,49 @@ impl E2eeClient {
         if documents.unrecognised.contains(&name) {
             return Err(ClientError::UnrecognisedDocument(name));
         }
-        let (mut staged, changed) = {
+        let mut staged = {
             let keys = self.shared.keys.borrow();
-            match keys.held.space(&root_id) {
-                Some(held) => {
-                    let mut base = held.clone();
-                    let changed = base.keep(space)?;
-                    (base, changed)
-                }
-                None => match documents
+            let base = keys.held.space(&root_id).cloned().or_else(|| {
+                documents
                     .held
                     .get(&root_id)
                     .and_then(|state| state.lineage.clone())
-                {
-                    Some(mut lineage) => {
-                        lineage.keep(space)?;
-                        (lineage, true)
-                    }
-                    None => (space, true),
-                },
+            });
+            match base {
+                Some(mut base) => {
+                    base.keep(space)?;
+                    base
+                }
+                None => space,
             }
         };
-        if !changed
-            && documents
-                .held
-                .get(&root_id)
-                .is_some_and(|state| state.stored_as_held)
-        {
-            // Nothing to save, but a wipe by another runtime is still
-            // noticed, as the save would have noticed it.
-            return match wipe_check {
-                WipeCheck::OnKeep => self.ensure_not_wiped().await,
-                WipeCheck::ByCaller => Ok(()),
-            };
-        }
-        let mut merged = false;
         for _ in 0..SAVE_ATTEMPTS {
             // A wipe that began while a save was in flight wins: nothing
             // more is written or held.
             self.ensure_open()?;
             let state = documents.held.entry(root_id.clone()).or_default();
-            let (bytes, sealed) = {
-                let device = self.shared.device()?;
-                Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
-                    &staged,
-                    &state.carried,
-                    state.removals,
-                    &state.sealed,
-                    &mut **self.shared.random.borrow_mut(),
-                )?
+            let unchanged = || {
+                self.shared
+                    .keys
+                    .borrow()
+                    .held
+                    .space(&root_id)
+                    .is_some_and(|held| held.same_stored_state(&staged))
             };
+            let (bytes, sealed) =
+                if let Some(bytes) = state.confirmed_bytes.take().filter(|_| unchanged()) {
+                    (bytes, state.sealed.clone())
+                } else {
+                    let device = self.shared.device()?;
+                    Self::owner_of(&self.shared, &device).seal_stored_document_reusing(
+                        &staged,
+                        &state.carried,
+                        state.removals,
+                        &state.sealed,
+                        &mut **self.shared.random.borrow_mut(),
+                    )?
+                };
+            // The store still checks the incarnation and revision for reused bytes.
             match retry_save(
                 self.store
                     .save(
@@ -1825,17 +1693,12 @@ impl E2eeClient {
                     state.sealed = sealed;
                     self.ensure_open()?;
                     self.shared.keys.borrow_mut().held.hold(staged.clone())?;
-                    // `staged` is what memory held plus `space`, so memory
-                    // now holds exactly what was saved, unless the save
-                    // merged another writer's document: then the next keep
-                    // writes.
-                    state.stored_as_held = !merged;
+                    state.confirmed_bytes = unchanged().then_some(bytes);
                     return Ok(());
                 }
                 Ok(None) => {
                     // Another writer saved this root's document: take its
                     // keys too, then write both.
-                    merged = true;
                     documents.held.remove(&root_id);
                     let theirs = match self.store.load(&self.scope, &name).await? {
                         Some(stored) => {
@@ -1862,22 +1725,6 @@ impl E2eeClient {
         Err(StoreError::Conflict.into())
     }
 
-    /// Fails closed, as a save into a wiped store does, when the store no
-    /// longer holds this runtime's device: another runtime wiped it, and
-    /// perhaps opened a new device since. One read of the small device
-    /// document; it never creates a scope. A device document this runtime
-    /// cannot read is left to the next save.
-    pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
-        let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
-        self.ensure_open()?;
-        let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
-            None | Some(Ok(None)) => false,
-            Some(Ok(Some(device))) => device.id == self.shared.device()?.id,
-            Some(Err(_)) => true,
-        };
-        if ours { Ok(()) } else { Err(self.close()) }
-    }
-
     /// Removes verification hints before publishing an account reset or
     /// recovering an account with the same local device.
     pub(crate) async fn clear_verified_history(&self) -> Result<(), ClientError> {
@@ -1885,7 +1732,7 @@ impl E2eeClient {
         self.ensure_open()?;
         self.shared.keys.borrow_mut().held.clear_verified_history();
         for state in documents.held.values_mut() {
-            state.stored_as_held = false;
+            state.confirmed_bytes = None;
         }
         for name in self.store.list(&self.scope).await? {
             let Some(root) = name.strip_prefix(HELD_PREFIX) else {
@@ -2086,14 +1933,4 @@ impl E2eeClient {
         self.store.delete(&self.scope).await?;
         Ok(())
     }
-}
-
-/// Who checks, on a keep that saves nothing, that another runtime has not
-/// wiped the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WipeCheck {
-    /// The keep reads the device document itself.
-    OnKeep,
-    /// The caller checks once for every outcome, the keep's included.
-    ByCaller,
 }

@@ -296,13 +296,14 @@ fn rotation_dispatches_the_remaining_deliveries_after_the_successor_commits() {
     );
     {
         let saved = saves.borrow();
+        assert_eq!(saved.len(), 2, "both saves must use compare-and-swap");
         assert_eq!(
             (
                 client.delivery_chain_replays() - replays_before,
-                saved.len()
+                saved[0] == saved[1]
             ),
-            (0, 1),
-            "expected the batch alone, without the pass's chain replay, and no second save of an unchanged document",
+            (0, true),
+            "expected the batch alone, without the pass's chain replay, and reuse of the first sealing",
         );
     }
     let reports = Rc::new(RefCell::new(Vec::new()));

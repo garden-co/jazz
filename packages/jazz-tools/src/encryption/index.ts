@@ -156,18 +156,17 @@ export type EncryptionReport =
   /**
    * The server showed this device a key chain for `space` that does not
    * start with the one it verified before: at `depth` it verified
-   * `heldEpochId` and was shown `shownEpochId` (null: nothing there). The
-   * device keeps the chain it verified and refuses the space's key reads
-   * until the server shows that chain again; only wiping the device's
-   * encryption state adopts another. Told once per space, depth and shown
-   * version.
+   * `heldEpochId` and was shown `shownEpochId`. The device keeps the chain
+   * it verified and refuses the space's key reads until the server shows
+   * that chain again; only wiping the device's encryption state adopts
+   * another. Told once per space, depth and shown version.
    */
   | {
       type: "chain-fork";
       space: ReportSpace;
       depth: number;
       heldEpochId: string;
-      shownEpochId: string | null;
+      shownEpochId: string;
     }
   /**
    * Two devices edited encrypted text column `column` of row `id` at once,
