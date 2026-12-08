@@ -601,12 +601,15 @@ impl E2eeClient {
         self.stage(db, tx, &records.account_key).await
     }
 
-    /// Commits `tx` and waits until the authority accepts it.
+    /// Commits `tx` and waits until the authority accepts it, if `tx` was
+    /// read and staged under the stage the core holds now
+    /// ([`Self::check_stage`]).
     pub(crate) async fn publish(
         &self,
         db: &Db,
         tx: OpenTransactionId,
     ) -> Result<(), jazz::db::Error> {
+        self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
         db.wait_for_transaction(receipt.0, DurabilityTier::Global)
             .await?;
@@ -804,6 +807,11 @@ impl E2eeClient {
     /// through the newest position accepted when it was lowered.
     pub(crate) fn observe_stage(&self, db: &Db) {
         use jazz::db::EncryptionStage;
+        // Taken first: a stage that arrives while this reads makes the
+        // version differ at the write.
+        self.shared
+            .classical_keys_version
+            .set(Some(db.encryption_stage_version()));
         use jazz_e2ee::protocol::post_quantum::EarlierStage;
         let after = |cut: u64| Position(cut.saturating_add(1));
         let keys = |stage: EncryptionStage| match stage {
@@ -834,6 +842,34 @@ impl E2eeClient {
             .classical_keys
             .set(stages.map(|stages| keys(stages.current)));
         *self.shared.earlier_classical_keys.borrow_mut() = earlier;
+    }
+
+    /// Whether this client may write under the stage it last took
+    /// ([`Self::observe_stage`]). A replica whose upstream sends the stage
+    /// (or whose link has not said yet) and that holds none does not know
+    /// it: nothing is written until it arrives (`not-observed`). A replica
+    /// whose core predates the stage writes under `accept`, and an
+    /// authority under the stage its host set. A stage that changed since
+    /// it was taken is taken again, and the write is a conflict, so the
+    /// caller reads and stages again under it.
+    pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
+        if db.encryption_stages().is_none()
+            && !db.is_authority()
+            && db.upstream_sends_encryption_stage() != Some(false)
+        {
+            return Err(jazz::db::Error::new(
+                ErrorCode::NotObserved,
+                "the core's encryption stage has not arrived yet",
+            ));
+        }
+        if self.shared.classical_keys_version.get() != Some(db.encryption_stage_version()) {
+            self.observe_stage(db);
+            return Err(jazz::db::Error::new(
+                ErrorCode::TransactionConflict,
+                "the core's encryption stage changed while this client read",
+            ));
+        }
+        Ok(())
     }
 
     /// The stricter stages the core lowered [`Self::classical_keys`] from.

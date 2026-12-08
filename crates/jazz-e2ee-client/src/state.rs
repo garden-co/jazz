@@ -1088,6 +1088,9 @@ pub(crate) struct Shared {
     /// force keep its rules (protocol §2.13).
     pub(crate) earlier_classical_keys:
         RefCell<Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>>,
+    /// The core's stage version (`Db::encryption_stage_version`) when
+    /// `classical_keys` was last taken; `None` before it was.
+    pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
     /// The collectors of the repair reads in flight, each registered for the
     /// duration of its read (protocol §3.2).
     pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
@@ -1143,6 +1146,7 @@ impl Shared {
             held_clock: Default::default(),
             classical_keys: Default::default(),
             earlier_classical_keys: Default::default(),
+            classical_keys_version: Default::default(),
             merges: Default::default(),
             collectors: Default::default(),
             next_write: Default::default(),

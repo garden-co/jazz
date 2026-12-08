@@ -33,6 +33,26 @@ impl Device {
         node: u8,
         settings: EncryptionSettings,
     ) -> Self {
+        // The link negotiates the stage, as a current build's does.
+        Self::open_over(
+            server,
+            who,
+            store,
+            node,
+            settings,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        )
+    }
+
+    /// [`Device::open`] over a link that negotiated `features`.
+    fn open_over(
+        server: &Db,
+        who: AuthorSubject,
+        store: Rc<dyn PrivateStore>,
+        node: u8,
+        settings: EncryptionSettings,
+        features: jazz::wire::WireFeatures,
+    ) -> Self {
         let client = jazz::db::block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
             store,
             declarations: declarations_with(settings.clone()),
@@ -42,16 +62,8 @@ impl Device {
             device_account: None,
         }))
         .unwrap();
-        // The link negotiates the stage, as a current build's does.
-        let (db, link, _) = session_with_features(
-            &client,
-            server,
-            who,
-            &settings,
-            node,
-            None,
-            jazz::wire::FEATURE_ENCRYPTION_STAGE,
-        );
+        let (db, link, _) =
+            session_with_features(&client, server, who, &settings, node, None, features);
         Self {
             client: Rc::new(client),
             db: Rc::new(db),
@@ -100,6 +112,15 @@ impl Device {
     }
 }
 
+/// An authority as a current core runs one: it holds the app's stage
+/// (`accept` here) from its start, and tells it to every link that
+/// negotiated it.
+fn current_core() -> Db {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    server
+}
+
 /// Settings whose allow-list has only the classical sealing and signing
 /// mechanisms, as an app with an explicit allow-list from before this
 /// version.
@@ -146,7 +167,7 @@ fn key_rows(server: &Db, kind: &str) -> usize {
 /// ```
 #[test]
 fn a_new_device_publishes_its_keys_with_its_request() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xb1);
     let laptop = Device::open(
         &server,
@@ -183,7 +204,7 @@ fn a_new_device_publishes_its_keys_with_its_request() {
 /// ```
 #[test]
 fn an_older_device_and_its_recovery_root_publish_their_keys_after_upgrade() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xb3);
     let store = MemoryStore::new();
     let secret = RecoverySecret::from_bytes([0x33; 32]);
@@ -296,15 +317,15 @@ impl Device {
     }
 }
 
-/// Contract: no `rotate-keys` successor under `accept` (members on older
-/// releases do not follow it) nor from a core that never sent the stage
-/// (its policy may predate the action); once the core tells
-/// `unpublished-only`, a published account moves its key to X-Wing in a new
-/// epoch.
+/// Contract: a client over a link that negotiated the stage writes
+/// nothing until the core's stage has arrived; under `accept` it writes no
+/// `rotate-keys` successor (members on older releases do not follow it);
+/// once the core tells `unpublished-only`, a published account moves its
+/// key to X-Wing in a new epoch.
 ///
 /// ```text
-/// laptop ──bootstrap──► root epoch, X25519 account key, no successor
-/// core ──stage: accept──► laptop: no successor
+/// laptop (no stage yet) ──bootstrap──✗ not-observed, nothing written
+/// core ──stage: accept──► laptop ──bootstrap──► root epoch, X25519 account key, no successor
 /// core ──stage: unpublished-only──► laptop ──rotate-keys──► epoch 2, X-Wing account key
 /// ```
 #[test]
@@ -318,9 +339,18 @@ fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
         1,
         EncryptionSettings::default(),
     );
-    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
-    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
-    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
+    let error = drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.ensure_account(&laptop.db),
+    )
+    .expect_err("no stage, no write");
+    assert!(
+        matches!(&error, jazz_e2ee_client::ClientError::Database(error)
+            if error.code == jazz::db::ErrorCode::NotObserved),
+        "{error:?}"
+    );
+    assert_eq!(count(&server, "__e2ee_device_requests"), 0);
 
     server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
     pump(&server, &laptop.db);
@@ -340,6 +370,31 @@ fn the_account_moves_to_x_wing_once_the_core_tells_a_stricter_stage() {
     laptop.status(&server, &[]);
     assert_eq!(count(&server, "__e2ee_account_successors"), 1);
     assert_eq!(laptop.account_key_mechanism(), xwing::MECHANISM.id);
+}
+
+/// Contract: a core that predates the stage (its link did not negotiate
+/// it) reads as `accept`, and gets no `rotate-keys` successor: its policy
+/// may predate the action.
+///
+/// ```text
+/// older core ◄── laptop ──bootstrap──► root epoch, X25519 account key, no successor
+/// ```
+#[test]
+fn a_core_that_predates_the_stage_reads_as_accept() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let laptop = Device::open_over(
+        &server,
+        account(0xb9),
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+        jazz::wire::WireFeatures::default(),
+    );
+    assert_eq!(laptop.db.upstream_sends_encryption_stage(), Some(false));
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+    assert_eq!(laptop.account_key_mechanism(), key_seal::MECHANISM.id);
 }
 
 /// Contract: under `accept`, removing a device after both published moves
@@ -450,6 +505,127 @@ fn under_refuse_a_new_account_starts_with_an_x_wing_key() {
     assert_eq!(count(&server, "__e2ee_account_successors"), 0);
 }
 
+/// Contract: a client writes nothing until the core's stage has arrived.
+/// A client that starts cold, with no stage held, and reads the account
+/// before the stage reaches it stages its bootstrap again under the stage
+/// once it has: under `refuse`, the first epoch has an X-Wing account key
+/// and no rotation follows.
+///
+/// ```text
+/// core (stage: refuse) ◄──read── laptop (no stage yet) ──bootstrap──✗
+/// core ──stage: refuse──► laptop ──bootstrap──► epoch 1, X-Wing account key
+/// ```
+#[test]
+fn a_client_without_the_stage_yet_writes_under_the_stage_once_it_arrives() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let alice = account(0xb7);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+    // No pump: the stage reaches the laptop during its first read.
+    assert_eq!(laptop.db.encryption_stage(), None);
+    assert_eq!(laptop.db.upstream_sends_encryption_stage(), Some(true));
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    laptop.status(&server, &[]);
+    // One account key, X-Wing: none was staged under `accept`.
+    let mechanisms = laptop
+        .client
+        .with_account(|account| {
+            account
+                .public
+                .account_keys
+                .iter()
+                .map(|key| key.row.mechanism.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(mechanisms, [xwing::MECHANISM.id]);
+    assert_eq!(count(&server, "__e2ee_account_successors"), 0);
+}
+
+/// Contract: a write staged under one stage is not published under
+/// another. A stage that reaches the client while it reads is taken, and
+/// the write is staged again under it: a removal the core sets `refuse`
+/// for while it is read seals the new epoch's account key to X-Wing
+/// alone, as `refuse` does, not to both keys as `accept` does.
+///
+/// ```text
+/// core (accept) ── laptop, phone active
+/// core ──stage: refuse──✕ (not yet at the laptop)
+/// laptop ──remove phone──► read under accept, stage arrives ──► staged again under refuse
+/// ```
+#[test]
+fn a_stage_that_arrives_during_a_write_is_written_under() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xb8);
+    let laptop = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        1,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = Device::open(
+        &server,
+        alice,
+        Rc::new(MemoryStore::new()),
+        2,
+        EncryptionSettings::default(),
+    );
+    assert_eq!(
+        phone.status(&server, &[&laptop]),
+        AccountStatus::AwaitingApproval
+    );
+    approve_device(&server, &laptop, &phone);
+    assert_eq!(phone.status(&server, &[&laptop]), AccountStatus::Active);
+    laptop.status(&server, &[&phone]);
+
+    let cut = server.accepted_through();
+    server.set_encryption_stage(jazz::db::EncryptionStage::Refuse {
+        unpublished_from: cut,
+        from: cut,
+    });
+    // No pump: the laptop still holds `accept` when it starts the removal.
+    assert_eq!(
+        laptop.db.encryption_stage(),
+        Some(jazz::db::EncryptionStage::Accept)
+    );
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.remove_device(&laptop.db, &phone.id()),
+    )
+    .unwrap();
+    laptop.status(&server, &[]);
+    let mechanisms = laptop
+        .client
+        .with_account(|account| {
+            let epoch = account.state.epoch_id();
+            account
+                .public
+                .account_keys
+                .iter()
+                .filter(|key| key.row.epoch_id == epoch)
+                .map(|key| key.row.mechanism.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(mechanisms, [xwing::MECHANISM.id]);
+    // The removal's own epoch: no `rotate-keys` had to follow it.
+    assert_eq!(count(&server, "__e2ee_account_successors"), 1);
+}
+
 /// Contract: under `refuse`, a new device account starts: its first device
 /// seals the account key to its own X-Wing key, and its recovery root
 /// publishes its keys in its registration, whose delivery is X-Wing.
@@ -508,7 +684,7 @@ fn under_refuse_a_new_device_account_starts() {
 /// ```
 #[test]
 fn a_key_row_that_does_not_count_does_not_stop_a_device_publishing() {
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xc7);
     let store = MemoryStore::new();
     let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
@@ -581,7 +757,7 @@ fn a_counting_key_that_is_not_the_devices_own_is_reported() {
     use jazz_e2ee::protocol::records::roster::SubjectKind;
     use jazz_e2ee_client::Report;
 
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xc8);
     let store = MemoryStore::new();
     let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
@@ -703,7 +879,7 @@ fn a_counting_key_that_is_not_the_devices_own_is_reported() {
 fn a_frozen_device_reports_it() {
     use jazz_e2ee_client::Report;
 
-    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let server = current_core();
     let alice = account(0xc9);
     let store = MemoryStore::new();
     let old = Device::open(&server, alice, Rc::new(store.clone()), 1, classical_only());
