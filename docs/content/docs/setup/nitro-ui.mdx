@@ -3,9 +3,8 @@ title: NitroUI
 description: "Use Jazz in NitroUI apps."
 ---
 
-<Callout type="warn">
-  Experimental. `jazz-nitro-ui` isn't published to npm yet: build it from the Jazz repository, as in
-  the [example
+<Callout type="warn" title="Experimental">
+  `jazz-nitro-ui` isn't published to npm yet: build it from the Jazz repository, as in the [example
   app](https://github.com/garden-co/jazz/tree/main/examples/todo-client-localfirst-nitro-ui).
 </Callout>
 
@@ -17,7 +16,7 @@ runtime. `jazz-tools/nitro-ui` has the same API as `jazz-tools/expo`.
 ## Setup
 
 Add `jazz-tools` and `jazz-nitro-ui` to your app. In `app.json`, list `jazz-nitro-ui` as a native
-module and add its bundler plugin:
+module and add its bundler plugin. These are the keys to add to your existing `app.json`:
 
 ```json title="app.json"
 {
@@ -38,6 +37,7 @@ in the iOS Keychain, or on Android in storage sealed with an Android Keystore ke
 import { JazzProvider, useAll } from "jazz-tools/nitro-ui";
 import { Text, View } from "nitro-ui-renderer";
 import { app } from "../jazz.generated";
+import { serverUrl } from "./server-url"; // your backend's Jazz endpoint, or null
 
 function Todos() {
   const { data: todos = [] } = useAll(app.todos.where({ done: false }));
