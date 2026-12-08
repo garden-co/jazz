@@ -5179,8 +5179,12 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
         };
         let (second_id, third_id) = (second.id(), third.id());
         // The retry waits on the real clock: turn the runtime until then.
+        // Only the time spent waiting counts against the budget: turning
+        // the runtime and the ticks is this thread's own work (signing and
+        // sealing in a debug build), whose real time measures the machine
+        // and its load, not the wait for the retry.
         let mut errors: Vec<String> = Vec::new();
-        let started = std::time::Instant::now();
+        let mut waited = std::time::Duration::ZERO;
         while !(removed(&second_id) && removed(&third_id)) {
             runtime.drive();
             if let Some(error) = runtime.state()["error"].as_str()
@@ -5191,12 +5195,14 @@ fn a_refused_removal_completion_is_not_retried_with_a_retryable_one() {
             block_on(db.tick()).unwrap();
             block_on(server.tick()).unwrap();
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                waited < std::time::Duration::from_secs(10),
                 "not removed: {} {:?}",
                 runtime.state(),
                 client.removal_completion_devices_for_test()
             );
+            let at = std::time::Instant::now();
             std::thread::sleep(std::time::Duration::from_millis(2));
+            waited += at.elapsed();
         }
         let attempts = client.removal_completion_devices_for_test();
         let (refused, failed) = (attempts[0].clone(), attempts[1].clone());
