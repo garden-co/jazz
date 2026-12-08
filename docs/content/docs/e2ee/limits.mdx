@@ -105,19 +105,29 @@ has the full list and the reasons.
 
 ## Post-quantum keys
 
-- Keys and data delivered before a device published its post-quantum keys stay as strong as
-  X25519. Someone who recorded them can try to open them later.
-- A space's current key stays as strong as X25519 until the space's key next changes. Call
-  `db.encryption.keys.rotate(space)` to move a space to post-quantum delivery sooner.
-- Under `"accept"`, an account's key stays as strong as X25519 until the account next removes a
-  device or retires a recovery key.
+- Post-quantum keys protect against someone who records today's traffic, or reads the server's
+  data, and decrypts it later with a quantum computer. They don't protect against a compromised
+  core: clients follow the setting their core sends, including a lowered one, without asking. And
+  each post-quantum key is vouched for only by its device's Ed25519 signature, so an attacker who
+  can already forge Ed25519 when the key is published can substitute their own.
+- Keys and data delivered before an account moved to a post-quantum key stay as strong as X25519,
+  even to devices that had published. Someone who recorded them can try to open them later.
+- A space's current key stays as strong as X25519 until the space's key next changes. Calling
+  `db.encryption.keys.rotate(space)` moves a space to post-quantum delivery only once its members'
+  accounts have moved to post-quantum keys; before that, it still delivers under X25519.
+- Under `"accept"`, an account's key never moves to post-quantum keys only. A device removal or
+  recovery key retirement gives it an X-Wing key only if every active device had published, and
+  even then it keeps a classical copy that members on older releases seal space keys to.
+- Recovery keys that haven't published receive the account's key under X25519 under `"accept"` and
+  `"unpublished-only"`. A recovery key publishes when it is registered or next used to restore.
 - Devices on releases older than post-quantum support can't open X-Wing deliveries. Under
-  `"unpublished-only"` or `"refuse"` the server refuses them (`update_required`) until they update.
-  Moving back to `"accept"` doesn't let them back in.
-  Under `"refuse"`, an account with an active device that never published gets no new keys on that
-  device.
-- Apps that pass an explicit list of allowed mechanisms must list the post-quantum ones, or their
-  devices can't use them.
+  `"unpublished-only"` or `"refuse"` the server refuses them with `post_quantum_required`, which
+  clients show as `update_required`, until they update. Moving back to `"accept"` doesn't let them
+  back in.
+- Under `"refuse"`, a device that hadn't published before the core took the setting is frozen:
+  publishing later doesn't count and it gets no new keys. Remove it and enroll it again.
+- Apps that pass an explicit list of allowed mechanisms must list the post-quantum ones,
+  `jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1, or their devices can't use them.
 
 ## Rust, Swift, Kotlin and Go
 

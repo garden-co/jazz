@@ -79,21 +79,31 @@ has published its post-quantum keys; a key gets them when it is registered or ne
 
 ## Post-quantum keys
 
-An updated client publishes its device's post-quantum keys once the device is approved: X-Wing
-(ML-KEM-768 with X25519) for receiving keys, and ML-DSA-65 together with Ed25519 for signing. You
-don't call anything. The account then moves to a new key that its devices receive under their
-post-quantum keys, and new space keys reach the account through it. Under `"accept"` that happens
-the next time the account removes a device or retires a recovery key. Under the stricter settings
-it happens once every active device has published (`"refuse"`: at once).
+An updated client publishes its device's post-quantum keys: X-Wing (ML-KEM-768 with X25519) for
+receiving keys, and ML-DSA-65 together with Ed25519 for signing. A new device publishes them with
+its request; a device enrolled on an earlier release publishes them at its next account read. You
+don't call anything. Publishing alone doesn't protect the account: its key has to move to a new
+one that only post-quantum keys receive, and new space keys reach the account through it.
 
-New apps are post-quantum from the start. The first time an app's core runs with its encrypted
-tables and finds no encrypted data in them, it settles on `"refuse"` and keeps it. An app that
-already holds encrypted data when its core updates settles on `"accept"`, so it upgrades silently:
-its users see no change, and you can tighten it later. The core decides once, and only when no
-setting was sent. With `sqlite()` or `memory()`, where your backend opens the core itself, a new
-store starts at the setting below instead.
+- Under `"unpublished-only"`, that happens once every active device has published, and under
+  `"refuse"` at once.
+- Under `"accept"`, there is no such move. The next time the account removes a device or retires a
+  recovery key, its new key goes to each device under its X-Wing key where it has one, but it becomes an X-Wing key only
+  if every active device had published. Even then the account keeps a classical copy of it, which
+  members on older releases seal space keys to.
+- A recovery key that hasn't published still receives the account's key under X25519, except under
+  `"refuse"`.
 
-Your backend can set how long classical-only keys stay allowed, overriding the core's choice:
+New apps are post-quantum from the start. The first time an app's core runs with the encryption
+system tables and finds no rows in them, it settles on `"refuse"` and keeps it. An app whose
+encryption system tables already hold rows when its core updates settles on `"accept"`, so it
+upgrades silently: its users see no change, and you can tighten it later. The core decides once,
+and only when no setting was sent. With `sqlite()` or `memory()`, where your backend opens the core
+itself, a new store starts at the setting below instead.
+
+Your backend can set how long classical-only keys stay allowed, overriding the core's choice. Only
+a TypeScript backend sets it, through `createJazz` or when it opens `sqlite()` or `memory()`; the
+other clients follow what their core sends.
 
 ```ts
 export const jazz = createJazz({
@@ -102,17 +112,23 @@ export const jazz = createJazz({
 });
 ```
 
-- `"accept"`, where an existing app starts: keys go to every device, and devices keep signing with
-  Ed25519, so clients on older releases keep working. The account's key stays as strong as X25519 until its
-  next device removal.
-- `"unpublished-only"`: a device that published receives post-quantum deliveries only and must
-  sign with its post-quantum key. A device that hasn't published is still served classically.
-  Clients on releases older than post-quantum support are refused and asked to update.
-- `"refuse"`, where a new app starts: post-quantum only, from the moment the core takes the setting,
-  and older clients are refused as under `"unpublished-only"`. Signatures made
-  before then stay valid. A device that never published gets no new keys, and its new
-  Ed25519-only signatures are refused, so it can't approve devices or write to spaces. A recovery
-  key that never published can't approve a device either.
+- `"accept"`, where an existing app starts: keys go to a device's X-Wing key when it has published
+  and to its X25519 key otherwise, and devices keep signing with Ed25519, so clients on older
+  releases keep working. The account's key stays as strong as X25519 (see above).
+- `"unpublished-only"`: keys are sealed as under `"accept"`, so a device that hasn't published is
+  still served classically. A device that published must sign with its post-quantum key, and once
+  every active device has published, the account moves to a post-quantum key. Clients on releases
+  older than post-quantum support are refused and asked to update.
+- `"refuse"`, where a new app starts: from the moment the core takes the setting, new keys are
+  sealed only to X-Wing keys and new signatures must be post-quantum, and older clients are refused
+  as under `"unpublished-only"`. Keys and signatures made before then stay as they are: existing
+  account and space keys stay classical until they next change. An account moves to a post-quantum
+  key the next time one of its devices runs; a space when its key next changes.
+
+  A device that hadn't published by then is **frozen**: publishing later doesn't count, it gets no
+  new keys, and its Ed25519-only signatures are refused, so it can't approve devices or change keys.
+  It can still read and write rows with the keys it already holds. To bring it back, remove it and
+  enroll it again. A recovery key that never published can't approve a device either.
 
 `createJazz` sends the setting to its core when it starts, and the core keeps it. The option only
 ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"refuse"`): a backend
@@ -136,7 +152,8 @@ core's current setting. The Inspector's Sessions page shows the same counts. Mov
 `unpublished` is zero or the remaining devices can be left behind. Moving back to `"accept"` later
 doesn't let clients on older releases back in.
 
-Apps that pass an explicit list of allowed mechanisms must add the post-quantum ones. See
+Apps that pass an explicit list of allowed mechanisms must add the post-quantum ones,
+`jazz.wrap.hpke-xwing` v1 and `jazz.sign.mldsa65-ed25519` v1. See
 [Encryption limits](/docs/e2ee/limits#post-quantum-keys) for what an upgrade doesn't cover.
 
 ## Remove a device
