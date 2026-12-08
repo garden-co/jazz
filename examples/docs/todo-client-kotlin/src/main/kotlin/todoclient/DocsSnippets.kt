@@ -58,6 +58,15 @@ suspend fun readOpenTodosByTitle(jazz: Jazz): List<Todo> =
     jazz.all(Todos.where(Todos.done eq false).orderBy(Todos.title.asc()))
 // #endregion reading-sorting-kotlin
 
+// #region reading-cursor-pagination-kotlin
+suspend fun readNextTodoPage(jazz: Jazz): List<Todo> {
+    val page = Todos.orderBy(Todos.title.asc()).limit(20)
+    val firstPage = jazz.all(page)
+    val lastRow = firstPage.lastOrNull() ?: return emptyList()
+    return jazz.all(page.after(lastRow))
+}
+// #endregion reading-cursor-pagination-kotlin
+
 // #region reading-pagination-kotlin
 suspend fun readTodoPage(jazz: Jazz, page: Int, pageSize: Int = 20): List<Todo> {
     val offset = maxOf(0, (page - 1) * pageSize)

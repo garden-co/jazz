@@ -8,8 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, SerializedReadResult,

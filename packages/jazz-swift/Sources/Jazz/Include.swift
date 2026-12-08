@@ -87,9 +87,15 @@ public final class Included<Value: Codable & Hashable & Sendable>: Codable, Hash
 public struct Selection<R: Row>: Sendable {
     let query: Query<R>
     let entries: [JSONValue]
+    /// Continue a selection using its last decoded row (including its sort and branch columns).
+    public func after<T: Encodable & Sendable>(_ lastRow: T) -> Selection<R> {
+        var next = query
+        next.cursor = lastRow
+        return Selection(query: next, entries: entries)
+    }
 
-    func json() throws -> String {
-        var object = try query.object(withTable: true)
+    func json(_ userInfo: [CodingUserInfoKey: any Sendable] = [:]) throws -> String {
+        var object = try query.object(withTable: true, userInfo: userInfo, selection: entries)
         object["select"] = .array(entries)
         return try Coding.json(JSONValue.object(object))
     }

@@ -3392,9 +3392,15 @@ has write access to the row, and it can be audited afterwards. The value as
 sent stays in history and the inputs stay in the mark row, so any key
 holder can recompute the merge and report `merge-mismatch`. That check is
 optional in apps (off by default) and always on in tests and the
-simulator. A `merged` value that does not
-decrypt is reported `invalid-ciphertext`, and the reader derives from the
-inputs instead.
+simulator. A `merged` value that does not decrypt under a key the reader
+holds is reported `merge-resolution-unreadable`, and the reader derives
+the mark from its inputs instead, fetching them when it does not hold
+them (`FetchMergeInputs` ships a resolved mark's own inputs when asked,
+SPEC 8 §8.4); until they arrive the cell is `merge-pending`. It never
+counts as an unreadable input: "Unreadable inputs" above concerns stored
+cells (`base`, `held`, `sent`, a chain value) as their writers sent them,
+never a resolution, and only an unreadable `sent` makes a mark resolve
+`unreadable`.
 
 **Writers.**
 
@@ -3446,6 +3452,9 @@ inputs instead.
 - Derivation inside a transaction uses the marks, resolutions and inputs
   visible at its snapshot. A resolution arriving later does not change the
   derived plaintext, so snapshot reads stay stable (SPEC 3 `INV-TX-14`).
+  A read that cannot derive a mark takes its stored resolution, wherever
+  its cut lies: the stored resolution wins, and such a read had shown no
+  other value for the cell.
 
 **Branches.**
 
@@ -3815,8 +3824,9 @@ flattened into a bare `refused`. The data-error codes are exactly
 `key-unavailable`, `key-pending`, `space-pending`, `unsupported-format`,
 `invalid-ciphertext`, `empty-cell`, `stale-space`, `merge-pending` and
 `encryption-failed`. `merge-fallback` (a text merge exceeded its budget, so
-the value stands as sent) and `merge-mismatch` (a stored resolution differs
-from the local recomputation) are diagnostics of text merges (§5.7), not
+the value stands as sent), `merge-mismatch` (a stored resolution differs
+from the local recomputation) and `merge-resolution-unreadable` (a stored
+resolution does not decrypt, so the mark is derived from its inputs) are diagnostics of text merges (§5.7), not
 data errors. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
 `conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with

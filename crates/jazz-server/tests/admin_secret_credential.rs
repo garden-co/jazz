@@ -163,3 +163,50 @@ async fn derives_the_backend_signing_key_from_the_admin_secret() {
         assert!(!body.contains("\"key\""), "{body}");
     }
 }
+
+/// `jazz.truncateHistory`'s route deletes data: only the admin secret
+/// reaches it. Without it, or with the backend secret, it is refused
+/// before the request is read.
+#[tokio::test]
+async fn history_truncation_takes_the_admin_secret() {
+    let server = JazzServer::builder().start().await.expect("server starts");
+    let http = jazz_server::http_client();
+    let route = format!(
+        "{}/apps/{}/admin/history/truncate",
+        server.base_url(),
+        server.app_id()
+    );
+    let body = r#"{"table":"todos","ids":[]}"#;
+    let post = |header: Option<(&'static str, String)>| {
+        let mut request = http
+            .post(&route)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        async move { request.send().await.unwrap().status() }
+    };
+
+    assert_eq!(post(None).await, 401);
+    assert_eq!(
+        post(Some(("X-Jazz-Admin-Secret", "not-the-secret".to_owned()))).await,
+        401
+    );
+    assert_eq!(
+        post(Some((
+            "X-Jazz-Admin-Secret",
+            server.backend_secret().to_owned()
+        )))
+        .await,
+        401
+    );
+    assert_ne!(
+        post(Some((
+            "X-Jazz-Admin-Secret",
+            server.admin_secret().to_owned()
+        )))
+        .await,
+        401
+    );
+}

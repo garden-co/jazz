@@ -245,6 +245,10 @@ async fn host(
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite's handshake callback fixes its error type to an HTTP response"
+)]
 async fn serve(
     stream: TcpStream,
     endpoint: Endpoint,

@@ -2,7 +2,7 @@
 
 #[cfg(any(test, feature = "testing"))]
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ mod delta;
 pub mod epoch;
 pub use delta::delta_attempt;
 mod inputs;
-pub use inputs::{AttemptError, ChunkInputs, LoadedChunk};
+pub use inputs::{AttemptError, ChunkInputs, LoadedChunk, LogicalKey};
 
 use crate::records::{EnumCase, EnumSchema, EnumValue, RecordDescriptor, Value, ValueType};
 use chunks::ChunkRequest;
@@ -858,11 +858,49 @@ impl ConsolidationContinuation {
         {
             return Err(Error::DescriptorMismatch.into());
         }
+        let staged_chunks = final_tree_chunks(&current, std::mem::take(&mut self.staged_chunks))?;
         Ok(Some(PreparedLargeValue {
             value_ref: current,
-            staged_chunks: std::mem::take(&mut self.staged_chunks),
+            staged_chunks,
         }))
     }
+}
+
+/// The chunks of `staged` that `value`'s tree holds, in their order, each
+/// once. A consolidation applies its tail one edit at a time, and each
+/// edit stages the nodes of an intermediate tree that the next replaces:
+/// only the final tree's are stored. Every new node of that tree is
+/// staged, and so is each of its ancestors (a node's hash names its
+/// children), so a walk down from the root through staged nodes finds them
+/// all.
+fn final_tree_chunks(
+    value: &LargeValueRef,
+    staged: Vec<StagedChunk>,
+) -> Result<Vec<StagedChunk>, Error> {
+    let by_hash: HashMap<[u8; 32], usize> = staged
+        .iter()
+        .enumerate()
+        .map(|(at, chunk)| (chunk.node_ref.object_hash.0, at))
+        .collect();
+    let mut kept = HashSet::new();
+    let mut walk = vec![value.root.object_hash.0];
+    while let Some(hash) = walk.pop() {
+        let Some(&at) = by_hash.get(&hash) else {
+            continue; // held already, with everything below it
+        };
+        if !kept.insert(hash) {
+            continue;
+        }
+        if let ChunkNode::Branch { children, .. } =
+            decode_node_untyped_verified(&staged[at].encoded)?
+        {
+            walk.extend(children.iter().map(|child| child.node_ref.object_hash.0));
+        }
+    }
+    Ok(staged
+        .into_iter()
+        .filter(|chunk| kept.remove(&chunk.node_ref.object_hash.0))
+        .collect())
 }
 
 /// A descriptor with one more tail edit, and whether that tail has reached
@@ -3078,6 +3116,43 @@ pub fn tail_base_descriptor(value: &LargeValueRef) -> Result<LargeValueRef, Erro
     Ok(replay)
 }
 
+/// The digest of `value`'s tail base (the descriptor with its tail undone)
+/// and, for each `k` that `want` asks for, the digest of that base with
+/// the first `k` edits of the tail: two descriptors whose digests at `k`
+/// match have the same base and the same first `k` edits. `want` is asked
+/// for each `k` from 1 to the tail's length, with the base digest.
+pub fn edit_tail_digests(
+    value: &LargeValueRef,
+    mut want: impl FnMut(&[u8; 32], usize) -> bool,
+) -> Result<([u8; 32], Vec<(usize, [u8; 32])>), Error> {
+    const DOMAIN: &[u8] = b"jazz-large-value-edit-tail-prefix-v1";
+    let base = encode_large_value_ref(&tail_base_descriptor(value)?)?;
+    let mut hasher = crate::sha256::Hasher::new();
+    hasher.update(&(DOMAIN.len() as u64).to_le_bytes());
+    hasher.update(DOMAIN);
+    hasher.update(&(base.len() as u64).to_le_bytes());
+    hasher.update(&base);
+    let base = *hasher.finalize().as_bytes();
+    let mut prefixes = Vec::new();
+    for (index, edit) in value.edit_tail.iter().enumerate() {
+        for field in [
+            edit.offset,
+            edit.delete_length,
+            edit.utf16_offset,
+            edit.delete_utf16_length,
+            edit.insert_utf16_length,
+            edit.insert_bytes.len() as u64,
+        ] {
+            hasher.update(&field.to_le_bytes());
+        }
+        hasher.update(&edit.insert_bytes);
+        if want(&base, index + 1) {
+            prefixes.push((index + 1, *hasher.finalize().as_bytes()));
+        }
+    }
+    Ok((base, prefixes))
+}
+
 /// Reconstruct and replay an untrusted descriptor's tail against its immutable
 /// base tree. Shape validation alone cannot prove that text UTF-16 coordinates
 /// describe the same byte splice, or that a JSON edit is a whole-value replace.
@@ -3085,9 +3160,47 @@ pub fn validate_edit_tail_attempt(
     value: &LargeValueRef,
     inputs: &mut ChunkInputs,
 ) -> Result<(), AttemptError> {
-    let mut replay = tail_base_descriptor(value)?;
+    validate_edit_tail_from_attempt(value, 0, inputs)
+}
 
-    for expected in &value.edit_tail {
+/// [`validate_edit_tail_attempt`] for a descriptor whose tail base and
+/// first `from` tail edits are those of a descriptor whose tail already
+/// replayed (matched by [`edit_tail_digests`]): the replay starts after
+/// them, from the state the full replay reaches there. Each replay step is
+/// a function of the descriptor it extends and the authenticated tree
+/// alone, so the outcome is the full replay's.
+pub fn validate_edit_tail_from_attempt(
+    value: &LargeValueRef,
+    from: usize,
+    inputs: &mut ChunkInputs,
+) -> Result<(), AttemptError> {
+    let mut replay = tail_base_descriptor(value)?;
+    let from = from.min(value.edit_tail.len());
+    // The full replay's state after the first `from` edits: the base with
+    // those edits pushed and the lengths they make, as
+    // `replace_tail_with_bounds_attempt` computes them.
+    for edit in &value.edit_tail[..from] {
+        let inserted = u64::try_from(edit.insert_bytes.len()).map_err(|_| Error::MetricOverflow)?;
+        replay.byte_length = replay
+            .byte_length
+            .checked_sub(edit.delete_length)
+            .and_then(|length| length.checked_add(inserted))
+            .ok_or(Error::MetricOverflow)?;
+        replay.utf16_length = match replay.kind {
+            LargeValueKind::Bytes => None,
+            LargeValueKind::String | LargeValueKind::Json => Some(
+                replay
+                    .utf16_length
+                    .ok_or(Error::MalformedScalar)?
+                    .checked_sub(edit.delete_utf16_length)
+                    .and_then(|length| length.checked_add(edit.insert_utf16_length))
+                    .ok_or(Error::MetricOverflow)?,
+            ),
+        };
+        replay.edit_tail.push(edit.clone());
+    }
+
+    for expected in &value.edit_tail[from..] {
         let outcome = replace_tail_with_bounds_attempt(
             &replay,
             expected.offset,
@@ -3215,13 +3328,24 @@ fn load_authenticated_node_attempt(
     let request = ChunkRequest {
         object_hash: node_ref.object_hash.0,
     };
-    let chunk = inputs.loaded_chunk(request)?;
+    let chunk = inputs.loaded_chunk(request.clone())?;
     let node = if chunk.verifies_object_hash(&node_ref.object_hash.0) {
         decode_object_verified_node_for_format(format_version, kind, chunk.bytes())?
     } else {
         decode_node_for_format(format_version, kind, node_ref.object_hash, chunk.bytes())?
     };
-    if node_logical_hash(&node) != expected_logical_hash {
+    // The decoded node's logical hash is a function of its bytes (which
+    // the object hash fixes), format and kind: hashed once per node.
+    let key = (request, format_version, kind);
+    let logical = match inputs.logical_hash(&key) {
+        Some(logical) => logical,
+        None => {
+            let logical = node_logical_hash(&node);
+            inputs.note_logical_hash(key, logical);
+            logical
+        }
+    };
+    if logical != expected_logical_hash {
         return Err(Error::DescriptorMismatch.into());
     }
     Ok(node)
@@ -6108,7 +6232,7 @@ mod tests {
 
     #[test]
     fn json_admission_matches_serde_for_ascii_whitespace() {
-        for whitespace in [b' ', b'\t', b'\n', b'\r', b'\x0b', b'\x0c'] {
+        for whitespace in *b" \t\n\r\x0b\x0c" {
             for (prefix, suffix) in [("", "0"), ("0", ""), ("[0,", "1]"), ("{\"key\":", "0}")] {
                 let bytes = [prefix.as_bytes(), &[whitespace], suffix.as_bytes()].concat();
                 assert_json_admission_matches_serde(&bytes);
@@ -7158,6 +7282,115 @@ mod tests {
         assert!(
             max_completed_before_block > 0,
             "at least one completed splice should survive a later chunk suspension"
+        );
+    }
+
+    /// A consolidation applies its tail one edit at a time, and each edit
+    /// makes an intermediate tree. Only the final tree's new nodes are
+    /// staged, each once, and with the source tree's nodes they are all a
+    /// read of the consolidated value needs.
+    #[test]
+    fn a_consolidation_stages_only_its_final_trees_new_nodes() {
+        let mut state = 0x05ee_d0fc_0ffe_e123_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let base = (0..LEAF_TARGET_BYTES * 6)
+            .map(|_| b'a' + (next() % 26) as u8)
+            .collect::<Vec<_>>();
+        let prepared = prepare(LargeValueKind::Bytes, &base).unwrap();
+        let source: std::collections::BTreeMap<_, _> = prepared
+            .staged_chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    ChunkRequest {
+                        object_hash: chunk.node_ref.object_hash.0,
+                    },
+                    bytes::Bytes::copy_from_slice(&chunk.encoded),
+                )
+            })
+            .collect();
+        let mut logical = base;
+        let mut with_tail = prepared.value_ref;
+        let mut no_reads = ChunkInputs::default();
+        for _ in 0..60 {
+            let offset = (next() as usize) % logical.len();
+            let insert = vec![b'A' + (next() % 26) as u8; 1 + (next() % 3) as usize];
+            let TailEditOutcome::Updated(updated) =
+                replace_tail_attempt(&with_tail, offset as u64, 0, insert.clone(), &mut no_reads)
+                    .unwrap()
+            else {
+                panic!("a keystroke fits the tail");
+            };
+            with_tail = updated;
+            logical.splice(offset..offset, insert);
+        }
+        let mut continuation = ConsolidationContinuation::new(with_tail).unwrap();
+        let mut inputs = ChunkInputs::default();
+        let consolidated = loop {
+            match continuation.step(&mut inputs) {
+                Ok(Some(value)) => break value,
+                Ok(None) => unreachable!(),
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        inputs.install_chunk(request.clone(), source[&request].clone());
+                    }
+                }
+                Err(error) => panic!("unexpected continuation failure: {error}"),
+            }
+        };
+        assert!(consolidated.value_ref.edit_tail.is_empty());
+        // Each staged node once, and each in the final tree: reached from its
+        // root through staged nodes, past which the source tree holds the rest.
+        let staged: std::collections::BTreeMap<_, _> = consolidated
+            .staged_chunks
+            .iter()
+            .map(|chunk| (chunk.node_ref.object_hash.0, chunk.encoded.clone()))
+            .collect();
+        assert_eq!(
+            staged.len(),
+            consolidated.staged_chunks.len(),
+            "staged twice"
+        );
+        let mut reached = std::collections::BTreeSet::new();
+        let mut walk = vec![consolidated.value_ref.root.object_hash.0];
+        while let Some(hash) = walk.pop() {
+            let Some(encoded) = staged.get(&hash) else {
+                assert!(source.contains_key(&ChunkRequest { object_hash: hash }));
+                continue;
+            };
+            reached.insert(hash);
+            if let ChunkNode::Branch { children, .. } =
+                decode_node_untyped_verified(encoded).unwrap()
+            {
+                walk.extend(children.iter().map(|child| child.node_ref.object_hash.0));
+            }
+        }
+        assert_eq!(
+            reached.len(),
+            staged.len(),
+            "a staged node outside the final tree"
+        );
+        // The source tree's nodes and the staged ones read it whole.
+        let mut inputs = ChunkInputs::default();
+        for (request, bytes) in &source {
+            inputs.install_chunk(request.clone(), bytes.clone());
+        }
+        for chunk in &consolidated.staged_chunks {
+            inputs.install_chunk(
+                ChunkRequest {
+                    object_hash: chunk.node_ref.object_hash.0,
+                },
+                bytes::Bytes::copy_from_slice(&chunk.encoded),
+            );
+        }
+        assert_eq!(
+            materialize_attempt(&consolidated.value_ref, &mut inputs).unwrap(),
+            logical
         );
     }
 
@@ -8253,5 +8486,689 @@ mod tests {
                 assert_eq!(mapped, logical[range]);
             }
         }
+    }
+}
+
+/// Unit tests, not black-box ones: resuming a replay is only reachable
+/// through an authority's cache of checked tails, whose hits no public API
+/// shows, so the equivalence is checked on the replay itself.
+#[cfg(test)]
+mod resumed_replay_tests {
+    use super::*;
+
+    struct Tree(PreparedLargeValue);
+
+    impl Tree {
+        fn run<T>(
+            &self,
+            mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+        ) -> Result<T, Error> {
+            let mut inputs = ChunkInputs::default();
+            loop {
+                match attempt(&mut inputs) {
+                    Ok(value) => return Ok(value),
+                    Err(AttemptError::Blocked) => {
+                        for request in inputs.take_missing_chunks() {
+                            let chunk = self
+                                .0
+                                .staged_chunks
+                                .iter()
+                                .find(|chunk| chunk.node_ref.object_hash.0 == request.object_hash)
+                                .expect("a node of the value");
+                            inputs.install_chunk(request, chunk.encoded.clone().into());
+                        }
+                    }
+                    Err(AttemptError::LargeValue(error)) => return Err(error),
+                }
+            }
+        }
+    }
+
+    /// A xorshift generator: deterministic cases without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound.max(1)
+        }
+    }
+
+    /// Resuming a replay after any prefix that replays (as a cached check
+    /// would) gives the full replay's verdict, for valid tails and for tails
+    /// with one field of one edit, or the value's lengths, altered.
+    ///
+    /// ```text
+    /// valid tail ── alter one field at edit i ──► verdict(from 0) == verdict(from k), k ≤ i
+    /// ```
+    #[test]
+    fn a_resumed_replay_matches_the_full_replay() {
+        let text: String = "zero 😀 one é two ".repeat(4_000);
+        let tree = Tree(prepare(LargeValueKind::String, text.as_bytes()).unwrap());
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..12 {
+            // A valid tail of 2 to 9 edits, at character boundaries.
+            let mut value = tree.0.value_ref.clone();
+            for _ in 0..(2 + rng.below(8)) {
+                let mut at = rng.below(value.byte_length);
+                let current = tree
+                    .run(|inputs| materialize_attempt(&value, inputs))
+                    .unwrap();
+                let current = String::from_utf8(current).unwrap();
+                while !current.is_char_boundary(at as usize) {
+                    at -= 1;
+                }
+                let mut end = (at + rng.below(6)).min(value.byte_length);
+                while !current.is_char_boundary(end as usize) {
+                    end += 1;
+                }
+                let insert = ["", "x", "é", "😀", "ab"][rng.below(5) as usize];
+                let outcome = tree
+                    .run(|inputs| {
+                        replace_tail_attempt(
+                            &value,
+                            at,
+                            end - at,
+                            insert.as_bytes().to_vec(),
+                            inputs,
+                        )
+                    })
+                    .unwrap();
+                let (TailEditOutcome::Updated(next) | TailEditOutcome::ConsolidationRequired(next)) =
+                    outcome;
+                value = next;
+            }
+            let n = value.edit_tail.len();
+            // Unaltered, then one alteration at a random edit.
+            let mut altered = value.clone();
+            let at = rng.below(n as u64) as usize;
+            let edit = &mut altered.edit_tail[at];
+            match case % 6 {
+                0 => edit.offset += 1,
+                1 => edit.utf16_offset += 1,
+                2 => {
+                    edit.delete_utf16_length += 1;
+                    altered.utf16_length = altered.utf16_length.map(|units| units - 1);
+                }
+                3 => edit.insert_utf16_length += 1,
+                4 => edit.delete_length += 1,
+                _ => altered.byte_length += 1,
+            }
+            // A cached check matches only with the same tail base: an
+            // alteration that moves the base (undoing the tail by its
+            // claimed lengths) leaves no checked prefix at all.
+            let same_base =
+                tail_base_descriptor(&altered).ok() == tail_base_descriptor(&value).ok();
+            let checked = if same_base { at } else { 0 };
+            for (candidate, valid_prefix) in [(&value, n), (&altered, checked)] {
+                let full = tree.run(|inputs| validate_edit_tail_attempt(candidate, inputs));
+                for from in 0..=valid_prefix {
+                    let resumed =
+                        tree.run(|inputs| validate_edit_tail_from_attempt(candidate, from, inputs));
+                    assert_eq!(
+                        resumed.is_ok(),
+                        full.is_ok(),
+                        "case {case}, from {from}: {resumed:?} vs {full:?}"
+                    );
+                }
+            }
+            assert!(
+                tree.run(|inputs| validate_edit_tail_attempt(&value, inputs))
+                    .is_ok()
+            );
+        }
+    }
+
+    /// Two descriptors share a digest at `k` exactly when they share the
+    /// tail base and the first `k` edits.
+    #[test]
+    fn tail_digests_name_the_base_and_the_edits() {
+        let tree = Tree(prepare(LargeValueKind::String, "abc ".repeat(30_000).as_bytes()).unwrap());
+        let edit = |value: &LargeValueRef, at: u64, insert: &str| match tree
+            .run(|inputs| replace_tail_attempt(value, at, 0, insert.as_bytes().to_vec(), inputs))
+            .unwrap()
+        {
+            TailEditOutcome::Updated(next) => next,
+            TailEditOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+        };
+        let one = edit(&tree.0.value_ref, 10, "x");
+        let two = edit(&one, 20, "y");
+        let other = edit(&one, 20, "z");
+        let digests = |value: &LargeValueRef| edit_tail_digests(value, |_, _| true).unwrap();
+        let (base_one, one) = digests(&one);
+        let (base_two, two) = digests(&two);
+        let (base_other, other) = digests(&other);
+        assert_eq!(base_one, base_two);
+        assert_eq!(base_two, base_other);
+        assert_eq!(one[0], two[0], "the same first edit");
+        assert_eq!(two[0], other[0]);
+        assert_ne!(two[1], other[1], "different second edits");
+
+        // Every field of an edit is in the digest: altering any one of them,
+        // with the value's lengths moved so the tail base stays put (as a
+        // cancelling lie would), changes it, or leaves a descriptor too
+        // malformed to digest at all (which then matches nothing).
+        let alter: [fn(&mut ReplaceEdit); 7] = [
+            |edit| edit.offset += 1,
+            |edit| edit.delete_length += 1,
+            |edit| edit.insert_bytes.push(b'q'),
+            |edit| edit.utf16_offset += 1,
+            |edit| edit.delete_utf16_length += 1,
+            |edit| edit.insert_utf16_length += 1,
+            |edit| edit.insert_bytes[0] = b'w',
+        ];
+        let genuine = match tree
+            .run(|inputs| replace_tail_attempt(&tree.0.value_ref, 10, 2, b"xy".to_vec(), inputs))
+            .unwrap()
+        {
+            TailEditOutcome::Updated(next) => next,
+            TailEditOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+        };
+        let (genuine_base, genuine_prefixes) = edit_tail_digests(&genuine, |_, _| true).unwrap();
+        let mut digested = 0;
+        for (index, alter) in alter.iter().enumerate() {
+            let mut altered = genuine.clone();
+            alter(&mut altered.edit_tail[0]);
+            let (base, base_utf16) = tail_base_lengths(&genuine).unwrap();
+            let (moved, moved_utf16) = tail_base_lengths(&altered).unwrap();
+            altered.byte_length = altered.byte_length + base - moved;
+            altered.utf16_length = altered
+                .utf16_length
+                .zip(base_utf16.zip(moved_utf16))
+                .map(|(units, (base, moved))| units + base - moved);
+            let Ok((altered_base, altered_prefixes)) = edit_tail_digests(&altered, |_, _| true)
+            else {
+                continue;
+            };
+            digested += 1;
+            assert_eq!(
+                altered_base, genuine_base,
+                "field {index}: the base is kept"
+            );
+            assert_ne!(altered_prefixes[0], genuine_prefixes[0], "field {index}");
+        }
+        assert!(digested >= 5, "{digested} alterations digested");
+    }
+}
+
+#[cfg(test)]
+mod review_tail_resume_equivalence {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    fn run<T>(
+        prepared: &PreparedLargeValue,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        let mut inputs = ChunkInputs::default();
+        for c in &prepared.staged_chunks {
+            inputs.install_chunk(
+                ChunkRequest {
+                    object_hash: c.node_ref.object_hash.0,
+                },
+                c.encoded.clone().into(),
+            );
+        }
+        loop {
+            match attempt(&mut inputs) {
+                Ok(value) => return Ok(value),
+                Err(AttemptError::Blocked) => {
+                    let missing = inputs.take_missing_chunks();
+                    if missing.is_empty() {
+                        panic!("blocked with nothing missing");
+                    }
+                    for request in missing {
+                        let chunk = prepared
+                            .staged_chunks
+                            .iter()
+                            .find(|c| c.node_ref.object_hash.0 == request.object_hash)
+                            .expect("node");
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Emulates `Chunks::{note_validated_tail, validated_prefix}`.
+    #[derive(Default)]
+    struct Noted(HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>);
+    impl Noted {
+        fn note(&mut self, value: &LargeValueRef) {
+            let n = value.edit_tail.len();
+            if n == 0 {
+                return;
+            }
+            let (base, p) = edit_tail_digests(value, |_, at| at == n).unwrap();
+            self.0
+                .entry(base)
+                .or_default()
+                .entry(n)
+                .or_default()
+                .insert(p.last().unwrap().1);
+        }
+        fn prefix(&self, value: &LargeValueRef) -> usize {
+            let Ok((base, p)) = edit_tail_digests(value, |_, _| true) else {
+                return 0;
+            };
+            let Some(lengths) = self.0.get(&base) else {
+                return 0;
+            };
+            p.iter()
+                .rev()
+                .find(|(k, d)| lengths.get(k).is_some_and(|s| s.contains(d)))
+                .map_or(0, |(k, _)| *k)
+        }
+    }
+
+    fn boundaries(s: &str) -> Vec<u64> {
+        let mut b: Vec<u64> = s.char_indices().map(|(i, _)| i as u64).collect();
+        b.push(s.len() as u64);
+        b
+    }
+
+    #[test]
+    fn resumed_validation_matches_full_validation() {
+        let alphabet = ["a", "b", "é", "😀", "z", "\n"];
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let mut checked = 0usize;
+        let mut resumed = 0usize;
+        let mut refused = 0usize;
+        for round in 0..4 {
+            let mut text = String::new();
+            for _ in 0..(LEAF_TARGET_BYTES + round * 101) / 2 {
+                text.push_str(alphabet[rng.below(alphabet.len() as u64) as usize]);
+            }
+            let prepared = prepare(LargeValueKind::String, text.as_bytes()).unwrap();
+            let mut noted = Noted::default();
+            let mut value = prepared.value_ref.clone();
+            let mut chain = vec![value.clone()];
+            for _ in 0..10 {
+                let b = boundaries(&text);
+                let at = b[rng.below(b.len() as u64) as usize];
+                let ends: Vec<u64> = b
+                    .iter()
+                    .copied()
+                    .filter(|e| *e >= at && *e <= at + 12)
+                    .collect();
+                let end = ends[rng.below(ends.len() as u64) as usize];
+                let ins: String = (0..rng.below(4))
+                    .map(|_| alphabet[rng.below(6) as usize])
+                    .collect();
+                let TailEditOutcome::Updated(next) = run(&prepared, |i| {
+                    replace_tail_attempt(&value, at, end - at, ins.as_bytes().to_vec(), i)
+                })
+                .unwrap() else {
+                    break;
+                };
+                text.replace_range(at as usize..end as usize, &ins);
+                value = next;
+                // Note some (not all) chain values, as admits/derivations would.
+                if rng.below(3) != 0 {
+                    noted.note(&value);
+                }
+                chain.push(value.clone());
+            }
+            for target in &chain {
+                for variant in 0..14 {
+                    let mut w = target.clone();
+                    let n = w.edit_tail.len();
+                    if n > 0 && variant > 0 {
+                        let j = rng.below(n as u64) as usize;
+                        let cancel = variant % 2 == 0;
+                        let e = &mut w.edit_tail[j];
+                        let (db, du): (i64, i64) = match variant / 2 {
+                            0 => {
+                                e.offset = e.offset.wrapping_add(1);
+                                (0, 0)
+                            }
+                            1 => {
+                                e.utf16_offset = e.utf16_offset.wrapping_add(1);
+                                (0, 0)
+                            }
+                            2 => {
+                                e.delete_utf16_length = e.delete_utf16_length.wrapping_add(1);
+                                (0, -1)
+                            }
+                            3 => {
+                                e.insert_utf16_length = e.insert_utf16_length.wrapping_add(1);
+                                (0, 1)
+                            }
+                            4 => {
+                                e.insert_bytes.push(b'q');
+                                e.insert_utf16_length += 1;
+                                (1, 1)
+                            }
+                            5 => {
+                                e.delete_length = e.delete_length.wrapping_add(1);
+                                (-1, 0)
+                            }
+                            _ => {
+                                e.offset = e.offset.saturating_sub(1);
+                                (0, 0)
+                            }
+                        };
+                        if !cancel {
+                            // leave final lengths alone: base shifts
+                        } else {
+                            w.byte_length = (w.byte_length as i64 + db) as u64;
+                            if let Some(u) = &mut w.utf16_length {
+                                *u = (*u as i64 + du) as u64;
+                            }
+                        }
+                    }
+                    let full = run(&prepared, |i| validate_edit_tail_attempt(&w, i));
+                    let from = noted.prefix(&w);
+                    let part = run(&prepared, |i| validate_edit_tail_from_attempt(&w, from, i));
+                    assert_eq!(
+                        full.is_ok(),
+                        part.is_ok(),
+                        "round {round} variant {variant} from {from}: {full:?} vs {part:?}"
+                    );
+                    checked += 1;
+                    if from > 0 {
+                        resumed += 1;
+                    }
+                    if full.is_err() {
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("checked {checked}, resumed {resumed}, refused {refused}");
+        assert!(resumed > 50 && refused > 50);
+    }
+}
+
+/// Unit tests, not black-box ones: which nodes an operation hashes is not
+/// visible through any public API, only its cost is.
+#[cfg(test)]
+mod logical_hash_tests {
+    use super::*;
+
+    fn text(len: usize) -> String {
+        (0..len)
+            .map(|at| char::from(b'a' + (at.wrapping_mul(7919) % 26) as u8))
+            .collect()
+    }
+
+    /// Run `attempt` to completion over `prepared`'s nodes.
+    fn run<T>(
+        prepared: &PreparedLargeValue,
+        inputs: &mut ChunkInputs,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        loop {
+            match attempt(inputs) {
+                Ok(value) => return Ok(value),
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        let chunk = prepared
+                            .staged_chunks
+                            .iter()
+                            .find(|chunk| chunk.node_ref.object_hash.0 == request.object_hash)
+                            .expect("a node of the value");
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// A tail replay loads the path to each edit's leaf for every edit:
+    /// each node is hashed once all the same.
+    ///
+    /// ```text
+    /// value ── 40 splices ──► tail of 40 ── validate ──► each node hashed once
+    /// ```
+    #[test]
+    fn a_tail_replay_hashes_each_node_once() {
+        let prepared =
+            prepare(LargeValueKind::String, text(LEAF_MAX_BYTES * 6).as_bytes()).unwrap();
+        let mut value = prepared.value_ref.clone();
+        for at in 0..40_u64 {
+            let mut inputs = ChunkInputs::default();
+            let outcome = run(&prepared, &mut inputs, |inputs| {
+                replace_tail_attempt(&value, at * 97, 1, b"xy".to_vec(), inputs)
+            })
+            .unwrap();
+            let TailEditOutcome::Updated(next) = outcome else {
+                panic!("the tail has room");
+            };
+            value = next;
+        }
+        let mut inputs = ChunkInputs::default();
+        run(&prepared, &mut inputs, |inputs| {
+            validate_edit_tail_attempt(&value, inputs)
+        })
+        .unwrap();
+        let hashed = inputs.take_fresh_logical_hashes();
+        let distinct: std::collections::BTreeSet<_> = hashed
+            .iter()
+            .map(|((request, ..), _)| request.clone())
+            .collect();
+        assert_eq!(hashed.len(), distinct.len(), "a node hashed twice");
+    }
+
+    /// A logical hash handed in from an earlier read stands for hashing the
+    /// node: it is still compared with what the descriptor expects, so a
+    /// descriptor naming the wrong logical hash for a known node is refused.
+    ///
+    /// ```text
+    /// read #1: materialize(value) ──► hashes kept
+    /// read #2: hashes handed in ──► materialize(value) ✓
+    ///                           └─► materialize(value, logical hash forged) ✗
+    /// ```
+    #[test]
+    fn a_handed_in_logical_hash_is_still_checked() {
+        let logical = text(LEAF_MAX_BYTES * 3);
+        let prepared = prepare(LargeValueKind::String, logical.as_bytes()).unwrap();
+        let mut first = ChunkInputs::default();
+        run(&prepared, &mut first, |inputs| {
+            materialize_attempt(&prepared.value_ref, inputs)
+        })
+        .unwrap();
+        let known = first.take_fresh_logical_hashes();
+        assert!(!known.is_empty());
+        let handed_in = || {
+            let mut inputs = ChunkInputs::default();
+            for (key, hash) in &known {
+                inputs.install_logical_hash(key.clone(), *hash);
+            }
+            inputs
+        };
+
+        let mut second = handed_in();
+        let again = run(&prepared, &mut second, |inputs| {
+            materialize_attempt(&prepared.value_ref, inputs)
+        })
+        .unwrap();
+        assert_eq!(again, logical.as_bytes());
+        assert!(
+            second.take_fresh_logical_hashes().is_empty(),
+            "no node hashed again"
+        );
+
+        let mut forged = prepared.value_ref.clone();
+        forged.logical_hash = ContentHash([0x5a; 32]);
+        let mut third = handed_in();
+        assert_eq!(
+            run(&prepared, &mut third, |inputs| materialize_attempt(
+                &forged, inputs
+            )),
+            Err(Error::DescriptorMismatch)
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_logical_cache_equivalence {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    /// Emulates `Chunks`' kept hashes: handed in on install, kept on success.
+    fn run<T>(
+        stores: &[&PreparedLargeValue],
+        cache: Option<&mut HashMap<LogicalKey, ContentHash>>,
+        mut attempt: impl FnMut(&mut ChunkInputs) -> Result<T, AttemptError>,
+    ) -> Result<T, Error> {
+        let mut inputs = ChunkInputs::default();
+        let mut cache = cache;
+        loop {
+            match attempt(&mut inputs) {
+                Ok(v) => {
+                    let fresh = inputs.take_fresh_logical_hashes();
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.extend(fresh);
+                    }
+                    return Ok(v);
+                }
+                Err(AttemptError::Blocked) => {
+                    for request in inputs.take_missing_chunks() {
+                        let chunk = stores
+                            .iter()
+                            .flat_map(|p| p.staged_chunks.iter())
+                            .find(|c| c.node_ref.object_hash.0 == request.object_hash)
+                            .expect("node");
+                        if let Some(c) = cache.as_deref() {
+                            for (key, hash) in c.iter().filter(|(k, _)| k.0 == request) {
+                                inputs.install_logical_hash(key.clone(), *hash);
+                            }
+                        }
+                        inputs.install_chunk(request, chunk.encoded.clone().into());
+                    }
+                }
+                Err(AttemptError::LargeValue(e)) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn cached_logical_hashes_give_the_same_answers() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut cache = HashMap::new();
+        let mut compared = 0;
+        let mut refused = 0;
+        let alphabet = ["a", "é", "😀", "q", " "];
+        let docs: Vec<PreparedLargeValue> = (0..4)
+            .map(|d| {
+                let t: String = (0..LEAF_MAX_BYTES * (2 + d))
+                    .map(|_| alphabet[rng.below(5) as usize])
+                    .collect();
+                prepare(
+                    if d == 3 {
+                        LargeValueKind::Bytes
+                    } else {
+                        LargeValueKind::String
+                    },
+                    t.as_bytes(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let all: Vec<&PreparedLargeValue> = docs.iter().collect();
+        for round in 0..60 {
+            let p = &docs[rng.below(docs.len() as u64) as usize];
+            let mut v = p.value_ref.clone();
+            for _ in 0..rng.below(6) {
+                let at = rng.below(v.byte_length / 4) * 4; // ascii-ish; may hit a boundary error
+                if let Ok(TailEditOutcome::Updated(n)) = run(&all, None, |i| {
+                    replace_tail_attempt(&v, at, 0, b"xy".to_vec(), i)
+                }) {
+                    v = n;
+                }
+            }
+            // Forgeries: wrong root logical hash, root swapped to another doc's root,
+            // root swapped to a child node, kind swapped.
+            let other = &docs[rng.below(docs.len() as u64) as usize];
+            let child = p
+                .staged_chunks
+                .iter()
+                .find(|c| c.node_ref != p.value_ref.root)
+                .map(|c| c.node_ref.clone());
+            let mut variants = vec![v.clone()];
+            let mut f = v.clone();
+            f.logical_hash = ContentHash([round as u8; 32]);
+            variants.push(f);
+            let mut f = v.clone();
+            f.root = other.value_ref.root.clone();
+            variants.push(f);
+            if let Some(c) = child {
+                let mut f = v.clone();
+                f.root = c;
+                variants.push(f);
+            }
+            let mut f = v.clone();
+            f.kind = if f.kind == LargeValueKind::Bytes {
+                LargeValueKind::String
+            } else {
+                LargeValueKind::Bytes
+            };
+            f.utf16_length = if f.kind == LargeValueKind::Bytes {
+                None
+            } else {
+                Some(f.byte_length)
+            };
+            if f.kind == LargeValueKind::Bytes {
+                for e in &mut f.edit_tail {
+                    e.utf16_offset = 0;
+                    e.delete_utf16_length = 0;
+                    e.insert_utf16_length = 0;
+                }
+            }
+            variants.push(f);
+            for w in &variants {
+                let a = run(&all, None, |i| materialize_attempt(w, i));
+                let b = run(&all, Some(&mut cache), |i| materialize_attempt(w, i));
+                assert_eq!(a, b, "materialize round {round}");
+                let a = run(&all, None, |i| validate_edit_tail_attempt(w, i));
+                let b = run(&all, Some(&mut cache), |i| validate_edit_tail_attempt(w, i));
+                assert_eq!(a, b, "validate round {round}");
+                let end = rng.below(w.byte_length.max(1));
+                let a = run(&all, None, |i| byte_range_attempt(w, 0..end, i));
+                let b = run(&all, Some(&mut cache), |i| byte_range_attempt(w, 0..end, i));
+                assert_eq!(a, b, "range round {round}");
+                compared += 3;
+                if a.is_err() {
+                    refused += 1;
+                }
+            }
+        }
+        eprintln!(
+            "compared {compared}, refused ranges {refused}, cached {}",
+            cache.len()
+        );
+        assert!(refused > 20 && !cache.is_empty());
     }
 }

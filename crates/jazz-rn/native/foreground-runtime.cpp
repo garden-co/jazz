@@ -395,6 +395,13 @@ const char *relayStatusCode(jazz_native_relay_status status) {
   throw JSError(runtime, Value(runtime, error));
 }
 
+/// Throw for a call the closed foreground runtime, or the native runtime
+/// whose lease has ended, refuses: code `"closed"`, as every other binding
+/// reports a closed database, so callers classify it alike.
+[[noreturn]] void throwClosed(Runtime &runtime, const char *message) {
+  throwCodedError(runtime, message, "closed");
+}
+
 [[noreturn]] void throwStatus(Runtime &runtime, jazz_native_relay_status status,
                               const char *operation) {
   switch (status) {
@@ -601,11 +608,11 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "tick"), 0,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *, size_t) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             const auto status = jazz_native_relay_host_lease_tick_attached_foreground(
                 self->lease_->nativeLease(), self->handle_);
@@ -628,7 +635,7 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "setTickScheduler"), 1,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *args, size_t count) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             if (count != 1 || !args[0].isObject() ||
                 !args[0].asObject(runtime).isFunction(runtime)) {
@@ -640,7 +647,7 @@ class ForegroundHandle final : public HostObject,
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
               self->wake_->removeCallback(runtime);
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             const auto status = self->wake_->activateNative(self->lease_->nativeLease());
             lease_lock.unlock();
@@ -656,14 +663,14 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "setWakeTrace"), 1,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *args, size_t count) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             if (count != 1 || !args[0].isBool()) {
               throw JSError(runtime, "Jazz native foreground wake trace requires a boolean");
             }
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             self->wake_->setTraceEnabled(args[0].getBool());
             return Value::undefined();
@@ -674,7 +681,7 @@ class ForegroundHandle final : public HostObject,
           runtime, PropNameID::forAscii(runtime, "execute"), 1,
           [self = shared_from_this()](Runtime &runtime, const Value &, const Value *args, size_t count) {
             if (self->closed_) {
-              throw JSError(runtime, "Jazz native foreground runtime is closed");
+              throwClosed(runtime, "Jazz native foreground runtime is closed");
             }
             if (count != 1) {
               throw JSError(runtime, "Jazz native foreground command requires a Uint8Array");
@@ -682,7 +689,7 @@ class ForegroundHandle final : public HostObject,
             const auto request = copyForegroundCommand(runtime, args[0]);
             auto lease_lock = self->lease_->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             jazz_native_relay_bytes response{};
             const auto status = jazz_native_relay_host_lease_execute_foreground(
@@ -785,7 +792,7 @@ class ForegroundFactory final : public HostObject {
               }
             }
             auto lock = lease->lockIfActive();
-            if (!lock.owns_lock()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
             jazz_native_relay_bytes output{nullptr, 0};
             jazz_native_relay_status status;
             if (property == "beginAccountSession") {
@@ -823,15 +830,19 @@ class ForegroundFactory final : public HostObject {
             if (count != 1 || !args[0].isObject() || !args[0].asObject(runtime).isFunction(runtime)) {
               throw JSError(runtime, "Jazz account store update requires a synchronous callback");
             }
-            if (!lease->active()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lease->active()) throwClosed(runtime, "Jazz native runtime is closed");
             try {
               AccountStoreLock lock(lease->storageRoot());
-              if (!lease->active()) throw JSError(runtime, "Jazz native runtime is closed");
+              if (!lease->active()) throwClosed(runtime, "Jazz native runtime is closed");
               const auto result = args[0].asObject(runtime).asFunction(runtime).call(runtime);
               if (!result.isUndefined()) {
                 throw JSError(runtime, "Jazz account store callback must return undefined synchronously");
               }
               return Value::undefined();
+            } catch (const JSError &) {
+              // A JS error (a closed runtime's, or the callback's own) keeps
+              // its `code`; only a lock failure becomes a new one.
+              throw;
             } catch (const std::exception &error) {
               throw JSError(runtime, error.what());
             }
@@ -843,7 +854,7 @@ class ForegroundFactory final : public HostObject {
           [lease = lease_](Runtime &runtime, const Value &, const Value *, size_t count) {
             if (count != 0) throw JSError(runtime, "Jazz accountSecret takes no arguments");
             auto lock = lease->lockIfActive();
-            if (!lock.owns_lock()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
             jazz_native_relay_bytes output{nullptr, 0};
             const auto status = jazz_native_relay_account_secret(&output);
             lock.unlock();
@@ -873,7 +884,7 @@ class ForegroundFactory final : public HostObject {
             }
             jazz_native_relay_bytes output{nullptr, 0};
             auto lock = lease->lockIfActive();
-            if (!lock.owns_lock()) throw JSError(runtime, "Jazz native runtime is closed");
+            if (!lock.owns_lock()) throwClosed(runtime, "Jazz native runtime is closed");
             const auto mint = composite ? jazz_native_relay_mint_local_first_composite_token
                                         : jazz_native_relay_mint_local_first_token;
             const auto status = mint(
@@ -914,7 +925,7 @@ class ForegroundFactory final : public HostObject {
             const auto capability = copyAdmittedCapability(runtime, args[0]);
             auto lease_lock = lease->lockIfActive();
             if (!lease_lock.owns_lock()) {
-              throw JSError(runtime, "Jazz native foreground runtime is unavailable after teardown");
+              throwClosed(runtime, "Jazz native foreground runtime is unavailable after teardown");
             }
             uint64_t handle = 0;
             const auto status = jazz_native_relay_host_lease_open_attached_foreground(

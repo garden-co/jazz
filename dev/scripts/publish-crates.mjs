@@ -34,7 +34,7 @@ import { appendFileSync, copyFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   cargoMetadata,
-  closureOf,
+  packagingClosureOf,
   INDEPENDENTLY_VERSIONED,
   publishPlan,
   withVendoredMembers,
@@ -165,7 +165,7 @@ async function main() {
       // version (the ruzstd fork): its dependents must lock crates.io's file,
       // as they do at publish, so it is fetched rather than packaged.
       const names = [];
-      for (const name of root ? closureOf(plan, root) : plan.order) {
+      for (const name of root ? packagingClosureOf(plan, root) : plan.order) {
         const { version } = plan.byName.get(name);
         if (name in INDEPENDENTLY_VERSIONED && (await registryState(name, version)).published)
           console.log(`==> ${name}@${version} is on crates.io; dependents lock that file`);

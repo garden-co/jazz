@@ -123,6 +123,7 @@ const FLAT_QUERY_KEYS = new Set([
   "include_deleted",
   "select_columns",
   "order_by",
+  "after",
   "limit",
   "offset",
 ]);
@@ -368,6 +369,13 @@ export class EncryptedGuard {
       if (!Array.isArray(conditions)) return { table: named };
       for (const condition of conditions) {
         const touch = predicateTouches(condition, plain, named);
+        if (touch) return touch;
+      }
+    }
+    if (query.after !== undefined) {
+      if (!isRecord(query.after)) return { table: named };
+      for (const column of Object.keys(query.after)) {
+        const touch = plain(column);
         if (touch) return touch;
       }
     }

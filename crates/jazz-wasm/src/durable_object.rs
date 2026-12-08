@@ -2712,6 +2712,9 @@ mod core_host {
                 ("GET", "admin/migrations/graph" | "admin/bundles") | ("POST", "admin/bundles") => {
                     credentials.admin(&self.secret)?
                 }
+                ("POST", jazz_server::portable::history::ROUTE) => {
+                    credentials.admin(&self.secret)?
+                }
                 ("GET", backend_signing_key::ROUTE) => credentials.admin(&self.secret)?,
                 #[cfg(feature = "durable-object-tests")]
                 (
@@ -2725,6 +2728,28 @@ mod core_host {
                 _ => return Err(not_found()),
             }
             Ok(route)
+        }
+
+        /// `jazz.truncateHistory`, as native's `POST admin/history/truncate`.
+        fn truncate_history(&mut self, body: &[u8]) -> HttpAnswer {
+            use jazz::tools::transport_error::ErrorResponse;
+            use jazz_server::portable::history::{
+                refusal_status, TruncateHistoryRequest, TruncateHistoryResponse,
+            };
+            let request = match serde_json::from_slice::<TruncateHistoryRequest>(body) {
+                Ok(request) => request,
+                Err(error) => return refusal(400, ErrorResponse::bad_request(error.to_string())),
+            };
+            let Some(core) = self.core.as_mut() else {
+                return refusal(503, ErrorResponse::internal("no admitted schema"));
+            };
+            match jazz::db::block_on(core.db().truncate_history(&request.table, &request.rows())) {
+                Ok(truncation) => answer(200, TruncateHistoryResponse::from(truncation)),
+                Err(error) => match refusal_status(&error) {
+                    400 => refusal(400, ErrorResponse::bad_request(error.message)),
+                    status => refusal(status, ErrorResponse::internal(error.message)),
+                },
+            }
         }
 
         fn serve(
@@ -2763,6 +2788,7 @@ mod core_host {
                     Ok(index) => answer(200, published_bundles(&index)),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
                 },
+                ("POST", jazz_server::portable::history::ROUTE) => self.truncate_history(body),
                 // The core secret is configured and outlives every
                 // deployment, so the key derives from it (jazz#5553).
                 ("GET", backend_signing_key::ROUTE) => HttpAnswer {

@@ -178,8 +178,7 @@ fn a_policy_comparing_auth_mode_with_local_first_fails_closed() {
         AuthorSubject::reserved(AuthorSubject::DEVICE_ACCOUNT_ISSUER, "guest-device").unwrap();
     for who in [guest, AuthorSubject::for_test_bytes([0x51; 16])] {
         let error = block_on(db.all_for_identity(&prepared, ReadOpts::default(), who))
-            .err()
-            .expect("the policy fails closed");
+            .expect_err("the policy fails closed");
         assert!(error.to_string().contains("\"device-account\""), "{error}");
     }
 }

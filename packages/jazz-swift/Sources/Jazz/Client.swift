@@ -253,7 +253,7 @@ public final class Client: Sendable {
     /// Every row `query` matches.
     public func all<R>(_ query: Query<R>, tier: ReadTier? = nil) async throws -> [R] {
         try await Self.typed {
-            let json = try query.json()
+            let json = try query.json(userInfo)
             let rows = try await self.controlled { handle in
                 if let tier { try handle.allAt(queryJson: json, tier: tier.rawValue) } else { try handle.all(queryJson: json) }
             }
@@ -267,7 +267,7 @@ public final class Client: Sendable {
         async throws -> [T]
     {
         try await Self.typed {
-            let json = try selection.json()
+            let json = try selection.json(userInfo)
             let rows = try await self.controlled { handle in try handle.all(queryJson: json) }
             return try Coding.decode([T].self, rows, userInfo)
         }
@@ -276,7 +276,7 @@ public final class Client: Sendable {
     /// The first row `query` matches, if any.
     public func one<R>(_ query: Query<R>, tier: ReadTier? = nil) async throws -> R? {
         try await Self.typed {
-            let json = try query.json()
+            let json = try query.json(userInfo)
             guard
                 let row = try await self.controlled( { handle in
                     if let tier { try handle.oneAt(queryJson: json, tier: tier.rawValue) } else { try handle.one(queryJson: json) }
@@ -485,7 +485,7 @@ public final class Client: Sendable {
         AsyncThrowingStream { continuation in
             let listener = Listener(continuation: continuation)
             do {
-                let json = try query.json()
+                let json = try query.json(userInfo)
                 let subscription =
                     if let tier {
                         try handle.subscribeAt(queryJson: json, tier: tier.rawValue, listener: listener)
