@@ -529,10 +529,11 @@ struct Owner<
     /// The [`Db::encryption_stage_version`] whose settings the open
     /// sessions were last checked against ([`admits_link`]).
     encryption_stage_checked: u64,
-    /// Whether an admitted version had Jazz's E2EE system tables when the
-    /// core last decided its encryption stage
-    /// ([`crate::portable::encryption_settings::decide`]).
-    encrypting: bool,
+    /// The accepted position through which a provisional encryption stage
+    /// was last checked for the app's first E2EE row
+    /// ([`crate::portable::encryption_settings::lock_at_first_row`]); `None`
+    /// once a stage is stored.
+    stage_lock_checked: std::cell::Cell<Option<u64>>,
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
@@ -1496,12 +1497,15 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             )?;
         }
         // The encryption stage the app's backend last set, or with none the
-        // one it configured for an in-process core, or else the one the core
-        // decides for an encrypting app, which every session that
-        // negotiated it is told after its `Welcome`.
-        let (encryption, _) =
-            crate::portable::encryption_settings::decide(&db, false, configured_encryption)?;
-        let encrypting = db.admits_table(jazz::tools::deployment::artifact::system_tables::MEMBERS);
+        // one it configured for an in-process core, or `accept` for an app
+        // that already holds E2EE rows, which every session that negotiated
+        // it is told after its `Welcome`. With none of those it stays
+        // provisional (`accept`, no cuts) until the app's first E2EE row
+        // locks it in (see `lock_encryption_stage`).
+        let stored = crate::portable::encryption_settings::decide(&db, configured_encryption)?;
+        let stage_lock_checked =
+            std::cell::Cell::new(stored.is_none().then(|| db.accepted_through()));
+        let encryption = stored.unwrap_or_default();
         db.set_encryption_stages(encryption.stages());
         let refuses_older_clients = std::cell::Cell::new(encryption.refuses_older_clients());
         db.require_session_pins();
@@ -1524,7 +1528,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             reconnects: ReconnectPacer::default(),
             refuses_older_clients,
             encryption_stage_checked: 0,
-            encrypting,
+            stage_lock_checked,
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
         })
@@ -1568,18 +1572,6 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     fn reload_catalogue(&mut self) -> Result<(), String> {
         self.catalogue =
             Catalogue::load(&block_on(self.db.catalogue()).map_err(|error| error.to_string())?)?;
-        // The first version that brings Jazz's E2EE system tables decides
-        // the stage of an app with none stored, as opening would have; its
-        // tables are new, so they hold no rows.
-        if !self.encrypting && self.encrypts() {
-            let (encryption, decided) =
-                crate::portable::encryption_settings::decide(&self.db, true, None)
-                    .map_err(|error| error.to_string())?;
-            self.encrypting = true;
-            if decided {
-                self.set_encryption_settings(encryption);
-            }
-        }
         Ok(())
     }
 
@@ -1787,7 +1779,32 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) {
         self.refuses_older_clients
             .set(settings.refuses_older_clients());
+        self.stage_lock_checked.set(None);
         self.db.set_encryption_stages(settings.stages());
+    }
+
+    /// While the encryption stage is provisional (none stored), lock it in
+    /// once the app holds its first E2EE row, after a tick that accepted
+    /// rows ([`crate::portable::encryption_settings::lock_at_first_row`]):
+    /// clients are told it, and older ones refused, from the next tick.
+    fn lock_encryption_stage(&self) {
+        let Some(checked) = self.stage_lock_checked.get() else {
+            return;
+        };
+        let through = self.db.accepted_through();
+        if through == checked {
+            return;
+        }
+        self.stage_lock_checked.set(Some(through));
+        match crate::portable::encryption_settings::lock_at_first_row(&self.db) {
+            Ok(Some(settings)) => self.set_encryption_settings(settings),
+            Ok(None) => {}
+            Err(error) => {
+                // Checked again at the next tick.
+                tracing::warn!(%error, "locking in the encryption stage failed");
+                self.stage_lock_checked.set(Some(checked));
+            }
+        }
     }
 
     /// Refuses to open a sync session over a link that negotiated
@@ -1976,6 +1993,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         if let Err(error) = ticked {
             tracing::error!(%error, "server runtime tick failed");
         }
+        self.lock_encryption_stage();
         self.retry_parked_thin();
         #[cfg(feature = "native")]
         if let Some(runner) = &self.chunk_io {
