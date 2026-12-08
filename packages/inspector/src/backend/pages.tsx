@@ -190,8 +190,11 @@ export function BackendSessions() {
         <p className={styles.note}>
           Encrypted devices: {answer.encryptionKeyCounts.total}, of which{" "}
           {answer.encryptionKeyCounts.published} published post-quantum keys and{" "}
-          {answer.encryptionKeyCounts.unpublished} didn't. Classical-only keys:{" "}
-          {answer.encryptionKeyCounts.classicalKeys}.
+          {answer.encryptionKeyCounts.unpublished} didn't
+          {answer.encryptionKeyCounts.unverified
+            ? ` (${answer.encryptionKeyCounts.unverified} with key rows that don't verify)`
+            : ""}
+          . Classical-only keys: {answer.encryptionKeyCounts.classicalKeys}.
         </p>
       ) : null}
       {answer && answer.sessions.length === 0 ? <p className={styles.note}>None open.</p> : null}

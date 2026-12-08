@@ -2691,6 +2691,8 @@ mod core_host {
     /// is a store with no schema, so no rows (position 0, no devices).
     struct EncryptionCoreView<'a> {
         core: Option<&'a ServerCore>,
+        /// The app's UUID, which its clients' key rows sign over.
+        app_id: String,
         /// The settings the route set, told to the core once it answered.
         told:
             std::cell::Cell<Option<jazz_server::portable::encryption_settings::EncryptionSettings>>,
@@ -2701,10 +2703,22 @@ mod core_host {
             Ok(self.core.map_or(0, |core| core.db().accepted_through()))
         }
 
-        fn device_key_counts(&self) -> Result<(u64, u64), accounts::RegistryError> {
-            self.core.map_or(Ok((0, 0)), |core| {
-                jazz_server::portable::encryption_settings::device_key_counts(core.db())
-                    .map_err(|error| accounts::RegistryError::Unavailable(error.to_string()))
+        fn device_key_counts(
+            &self,
+            environment: &str,
+            settings: &jazz_server::portable::encryption_settings::EncryptionSettings,
+        ) -> Result<
+            jazz_server::portable::encryption_key_counts::DeviceKeyCounts,
+            accounts::RegistryError,
+        > {
+            self.core.map_or(Ok(Default::default()), |core| {
+                jazz_server::portable::encryption_key_counts::device_key_counts(
+                    core.db(),
+                    &self.app_id,
+                    environment,
+                    settings,
+                )
+                .map_err(|error| accounts::RegistryError::Unavailable(error.to_string()))
             })
         }
 
@@ -2958,6 +2972,7 @@ mod core_host {
             let encrypts = self.encrypts();
             let core = EncryptionCoreView {
                 core: self.core.as_ref(),
+                app_id: app_id.to_string(),
                 told: std::cell::Cell::new(None),
             };
             let (reply, effects) = jazz::db::block_on(accounts::serve_with_core(

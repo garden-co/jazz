@@ -260,6 +260,8 @@ export interface InspectEncryptionKeyCounts {
   total: number;
   published: number;
   unpublished: number;
+  /** Of the unpublished, those whose key rows don't verify. */
+  unverified: number;
   classicalKeys: "accept" | "unpublished-only" | "refuse";
 }
 

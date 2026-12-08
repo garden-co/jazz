@@ -745,3 +745,130 @@ fn a_frozen_device_reports_it() {
         &[Report::DeviceFrozen { device_id: id }]
     );
 }
+
+/// Approves `device` from `approver`, the challenge, answer and approval.
+fn approve_device(server: &Db, approver: &Device, device: &Device) {
+    let both = [&*approver.db, &*device.db];
+    let pending = drive(
+        server,
+        &both,
+        approver.client.challenge_device(&approver.db, &device.id()),
+    )
+    .unwrap();
+    let shown = drive(server, &both, device.client.answer_challenge(&device.db)).unwrap();
+    drive(
+        server,
+        &both,
+        approver
+            .client
+            .approve_device(&approver.db, &pending, &shown),
+    )
+    .unwrap();
+    assert_eq!(device.status(server, &[approver]), AccountStatus::Active);
+}
+
+/// The core's `encryption-key-counts` over `server`'s rows, verified under
+/// `environment`: `(total, published, unverified)`.
+fn key_counts(server: &Db, environment: &str) -> (u64, u64, u64) {
+    let counts = jazz_server::portable::encryption_key_counts::device_key_counts(
+        server,
+        &app_id().as_object_id().uuid().to_string(),
+        environment,
+        &Default::default(),
+    )
+    .unwrap();
+    (counts.total, counts.published, counts.unverified)
+}
+
+/// Contract: the core's key counts are verified. A device removed by a
+/// verified successor is not counted; a key row its device did not sign
+/// (here forged by a session of the account, with a zero signature) does not
+/// make it published, and counts it as unverified. Under another environment
+/// label than the clients sign with, nothing verifies: no device is
+/// published, every device with key rows is unverified, and the removal no
+/// longer counts, so the counts err toward more unpublished devices.
+///
+/// ```text
+/// laptop, phone (publish) · tablet, desk (classical) ── laptop removes tablet
+/// desk's account ──forged X-Wing and composite rows for desk──► server
+/// counts under "test": 3 devices, 2 published, 1 unverified
+/// counts under "prod": 4 devices, 0 published, 3 unverified
+/// ```
+#[test]
+fn the_cores_key_counts_are_verified() {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+    let alice = account(0xca);
+    let open = |node: u8, settings: EncryptionSettings| {
+        let device = Device::open(&server, alice, Rc::new(MemoryStore::new()), node, settings);
+        pump(&server, &device.db);
+        device
+    };
+    let laptop = open(1, EncryptionSettings::default());
+    assert_eq!(laptop.status(&server, &[]), AccountStatus::Active);
+    let phone = open(2, EncryptionSettings::default());
+    phone.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &phone);
+    let tablet = open(3, classical_only());
+    tablet.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &tablet);
+    let desk = open(4, classical_only());
+    desk.status(&server, &[&laptop]);
+    approve_device(&server, &laptop, &desk);
+    assert_eq!(key_counts(&server, ENVIRONMENT), (4, 2, 0));
+
+    drive(
+        &server,
+        &[&laptop.db],
+        laptop.client.remove_device(&laptop.db, &tablet.id()),
+    )
+    .unwrap();
+    laptop.status(&server, &[]);
+    pump(&server, &laptop.db);
+    assert_eq!(
+        key_counts(&server, ENVIRONMENT),
+        (3, 2, 0),
+        "the removed tablet is not counted"
+    );
+
+    let uuid = |id: &str| jazz::records::Value::Uuid(uuid::Uuid::parse_str(id).unwrap());
+    for (mechanism, length) in [
+        (xwing::MECHANISM.id, 1216),
+        (
+            jazz_e2ee::mechanisms::composite_signature::MECHANISM.id,
+            1984,
+        ),
+    ] {
+        let row = std::collections::BTreeMap::from([
+            ("accountId".to_owned(), uuid(&account_id(alice))),
+            ("subjectKind".to_owned(), text("device")),
+            ("subjectId".to_owned(), uuid(&desk.id())),
+            ("mechanism".to_owned(), text(mechanism)),
+            ("version".to_owned(), jazz::records::Value::I64(1)),
+            (
+                "commitment".to_owned(),
+                jazz::records::Value::Bytes(vec![0u8; length]),
+            ),
+            (
+                "signature".to_owned(),
+                jazz::records::Value::Bytes(vec![0u8; 64]),
+            ),
+        ]);
+        jazz::db::block_on(
+            desk.db
+                .insert("__e2ee_commitments", row, Default::default()),
+        )
+        .unwrap();
+    }
+    pump(&server, &desk.db);
+    assert_eq!(
+        key_counts(&server, ENVIRONMENT),
+        (3, 2, 1),
+        "the forged rows publish nothing, and show desk as unverified"
+    );
+    assert_eq!(
+        key_counts(&server, "prod"),
+        (4, 0, 3),
+        "under another label nothing verifies"
+    );
+}

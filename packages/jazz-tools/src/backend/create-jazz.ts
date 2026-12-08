@@ -769,8 +769,20 @@ export interface Jazz {
     /**
      * How many active devices have published their post-quantum keys, and the
      * core's current `encryption.classicalKeys`. Counts only: nothing about who.
+     *
+     * The core verifies each device's key rows (signatures, the order they
+     * were accepted in, and the `"refuse"` cut), but doesn't replay each
+     * account in full. Where the two could disagree, the counts show more
+     * devices as unpublished, never fewer, so `unpublished: 0` is safe to act
+     * on.
+     *
+     * A key row's signature binds the environment label the app's clients
+     * open it in, which the core doesn't store. This backend sends the label
+     * it opens the app in (`"dev"`); pass `environment` when your clients use
+     * another. Under a wrong label nothing verifies, and devices with key
+     * rows show as `unverified`, not as published.
      */
-    keyCounts(): Promise<EncryptionKeyCounts>;
+    keyCounts(options?: { environment?: string }): Promise<EncryptionKeyCounts>;
     /**
      * Set the core's `encryption.classicalKeys` to exactly `stage`, lowering
      * it if need be (the option only ever raises it). Resolves with the stage
@@ -1265,6 +1277,12 @@ export interface EncryptionKeyCounts {
   published: number;
   /** Those that didn't. */
   unpublished: number;
+  /**
+   * Of the unpublished, those whose post-quantum key rows don't verify under
+   * the environment label sent: a wrong label (most of them at once), or rows
+   * their device didn't sign.
+   */
+  unverified: number;
   /** The core's `encryption.classicalKeys`. */
   classicalKeys: ClassicalKeys;
 }
@@ -1715,15 +1733,25 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     );
   }
 
-  /** `jazz.encryption.keyCounts()`: the core's counts and setting. */
-  async function encryptionKeyCounts(): Promise<EncryptionKeyCounts> {
-    const answer = (await adminAccountsCall("encryption-key-counts", {})) as EncryptionKeyCounts;
-    checkEncryptionKeys(answer.classicalKeys);
+  /**
+   * `jazz.encryption.keyCounts()`: the core's counts, verified under the
+   * environment label this backend opens the app in unless `environment`
+   * names another, and the setting.
+   */
+  async function encryptionKeyCounts(
+    countOptions: { environment?: string } = {},
+  ): Promise<EncryptionKeyCounts> {
+    const answer = (await adminAccountsCall("encryption-key-counts", {
+      environment: countOptions.environment ?? environment,
+    })) as EncryptionKeyCounts;
+    const classicalKeys = coreEncryptionKeys(answer.classicalKeys);
+    checkEncryptionKeys(classicalKeys);
     return {
       total: Number(answer.total),
       published: Number(answer.published),
       unpublished: Number(answer.unpublished),
-      classicalKeys: answer.classicalKeys,
+      unverified: Number(answer.unverified),
+      classicalKeys,
     };
   }
 

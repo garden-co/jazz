@@ -169,13 +169,17 @@ impl StoredAccountRegistry {
 
     /// The core's device counts (see [`HostJob::EncryptionKeyCounts`]) and
     /// the setting.
-    pub(crate) fn encryption_key_counts(&mut self) -> Result<EncryptionKeyCounts, RegistryError> {
-        let (total, published) = self
+    pub(crate) fn encryption_key_counts(
+        &mut self,
+        app_id: String,
+        environment: String,
+    ) -> Result<EncryptionKeyCounts, RegistryError> {
+        let settings = self.encryption_settings(None, false)?;
+        let counts = self
             .storage
-            .request(HostJob::EncryptionKeyCounts)
+            .request(|reply| HostJob::EncryptionKeyCounts(app_id, environment, settings, reply))
             .map_err(unavailable)?;
-        let classical_keys = self.encryption_settings(None, false)?.classical_keys;
-        Ok(EncryptionKeyCounts::new(total, published, classical_keys))
+        Ok(EncryptionKeyCounts::new(counts, settings.classical_keys))
     }
 
     /// The latest session revocation mark recorded for `principal`.

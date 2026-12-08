@@ -16,11 +16,6 @@ const STAGE_SETTING: &str = "encryption.classical-keys";
 const UNPUBLISHED_FROM_SETTING: &str = "encryption.unpublished-from";
 const REFUSE_FROM_SETTING: &str = "encryption.refuse-from";
 
-/// The `(mechanism, version)` device commitments in `__e2ee_commitments`
-/// that make a device published (E2EE_PROTOCOL.md §2.13).
-const PUBLISHED_WRAP: (&str, i64) = ("jazz.wrap.hpke-xwing", 1);
-const PUBLISHED_SIGN: (&str, i64) = ("jazz.sign.mldsa65-ed25519", 1);
-
 /// The stored setting and its cuts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncryptionSettings {
@@ -84,10 +79,34 @@ impl EncryptionSettings {
     }
 }
 
-/// `encryption-key-counts`, the shape of `device-account-keys`: `total` is the
-/// devices with a `__e2ee_device_keys` row, `published` those of them with
-/// both post-quantum device commitments. Rows are counted, never verified.
-pub type EncryptionKeyCounts = super::device_account_keys::KeyCounts;
+/// What `encryption-key-counts` answers: the counts of
+/// [`super::encryption_key_counts::device_key_counts`] (verified, not a full
+/// replay), `unpublished` the rest of `total` (`unverified` among them), and
+/// the setting.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EncryptionKeyCounts {
+    pub total: u64,
+    pub published: u64,
+    pub unpublished: u64,
+    pub unverified: u64,
+    pub classical_keys: ClassicalKeys,
+}
+
+impl EncryptionKeyCounts {
+    pub fn new(
+        counts: super::encryption_key_counts::DeviceKeyCounts,
+        classical_keys: ClassicalKeys,
+    ) -> Self {
+        Self {
+            total: counts.total,
+            published: counts.published,
+            unpublished: counts.total.saturating_sub(counts.published),
+            unverified: counts.unverified,
+            classical_keys,
+        }
+    }
+}
 
 /// The stored settings; none stored (or no settings table yet) is `accept`,
 /// and a stage this build doesn't know reads as `refuse` (fail closed).
@@ -281,65 +300,6 @@ fn holds_e2ee_rows<C: SqlConnection + Send>(db: &Db<C>) -> Result<bool, jazz::db
     Ok(false)
 }
 
-/// The `(total, published)` of [`EncryptionKeyCounts`] over `db`'s current
-/// rows; an app without the E2EE tables has none.
-pub fn device_key_counts<C: SqlConnection + Send>(
-    db: &Db<C>,
-) -> Result<(u64, u64), jazz::db::Error> {
-    use jazz::query::{Query, col, eq, lit};
-    use jazz::records::Value;
-    use jazz::tools::deployment::artifact::system_tables::{COMMITMENTS, DEVICE_KEYS};
-    use std::collections::BTreeSet;
-
-    if !db.admits_table(DEVICE_KEYS) {
-        return Ok((0, 0));
-    }
-    let local = jazz::db::ReadOpts {
-        tier: jazz::db::ReadTier::LocalOnly,
-        ..Default::default()
-    };
-    let uuid = |row: &jazz::db::CurrentRow, column: &str| match row.cell(column) {
-        Some(Value::Uuid(id)) => Some(id),
-        _ => None,
-    };
-    let query = db.prepare_query(&Query::from(DEVICE_KEYS))?;
-    let devices: BTreeSet<uuid::Uuid> = jazz::db::block_on(db.all(&query, local.clone()))?
-        .iter()
-        .filter_map(|row| uuid(row, "deviceId"))
-        .collect();
-    if devices.is_empty() || !db.admits_table(COMMITMENTS) {
-        return Ok((devices.len() as u64, 0));
-    }
-    let query = db.prepare_query(&Query::from(COMMITMENTS).filter(eq(
-        col("subjectKind"),
-        lit(Value::String("device".to_owned())),
-    )))?;
-    let mut wraps = BTreeSet::new();
-    let mut signs = BTreeSet::new();
-    for row in jazz::db::block_on(db.all(&query, local))? {
-        let version = match row.cell("version") {
-            Some(Value::I64(version)) => version,
-            Some(Value::I32(version)) => i64::from(version),
-            _ => continue,
-        };
-        let (Some(subject), Some(Value::String(mechanism))) =
-            (uuid(&row, "subjectId"), row.cell("mechanism"))
-        else {
-            continue;
-        };
-        if (mechanism.as_str(), version) == PUBLISHED_WRAP {
-            wraps.insert(subject);
-        } else if (mechanism.as_str(), version) == PUBLISHED_SIGN {
-            signs.insert(subject);
-        }
-    }
-    let published = devices
-        .iter()
-        .filter(|device| wraps.contains(*device) && signs.contains(*device))
-        .count();
-    Ok((devices.len() as u64, published as u64))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,8 +322,21 @@ mod tests {
         fn accepted_through(&self) -> Result<u64, RegistryError> {
             Ok(self.at.get())
         }
-        fn device_key_counts(&self) -> Result<(u64, u64), RegistryError> {
-            Ok((3, 1))
+        fn device_key_counts(
+            &self,
+            environment: &str,
+            _: &EncryptionSettings,
+        ) -> Result<crate::portable::encryption_key_counts::DeviceKeyCounts, RegistryError>
+        {
+            assert_eq!(
+                environment, "prod",
+                "the request's environment reaches the core"
+            );
+            Ok(crate::portable::encryption_key_counts::DeviceKeyCounts {
+                total: 3,
+                published: 1,
+                unverified: 1,
+            })
         }
         fn tell(&self, settings: EncryptionSettings) {
             self.told.set(Some(settings.stage()));
@@ -503,12 +476,14 @@ mod tests {
             let counts = serve(
                 &storage,
                 AccountRoute::EncryptionKeyCounts,
-                serde_json::json!({}),
+                serde_json::json!({ "environment": "prod" }),
                 &core,
             );
             assert_eq!(
                 counts.body,
-                json(r#"{"total":3,"published":1,"unpublished":2,"classicalKeys":"accept"}"#),
+                json(
+                    r#"{"total":3,"published":1,"unpublished":2,"unverified":1,"classicalKeys":"accept"}"#
+                ),
                 "{name}"
             );
             let without = serve(
