@@ -50,6 +50,19 @@ final class QueryTests: XCTestCase {
         )
     }
 
+    func testCursorDistinguishesSelectedNilFromAnUnselectedColumn() throws {
+        struct Due: Codable, Sendable {
+            let id: Jazz.ID
+            let due: Date?
+        }
+        let query = Query<Task>().orderBy(Tasks.due)
+        let row = Due(id: "last", due: nil)
+        let selected = try query.select(Tasks.due).after(row).json()
+        let omitted = try query.select(Tasks.title).after(row).json()
+        XCTAssertTrue(selected.contains(#""cursor":{"due":null,"id":"last"}"#))
+        XCTAssertTrue(omitted.contains(#""cursor":{"id":"last"}"#))
+    }
+
     func testDatesAreMilliseconds() throws {
         let query = Query<Task>().where(Tasks.due.gt(Date(timeIntervalSince1970: 1.5)))
         XCTAssertTrue(try query.json().contains(#""value":1500"#))

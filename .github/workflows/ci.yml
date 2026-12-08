@@ -189,20 +189,24 @@ jobs:
   # that merge. A new push to a covered PR moves its head off the covered SHA
   # and so voids coverage.
   #
-  # It reads the suite invocations directly rather than waiting for test-rust,
-  # one job hop (~12 s) earlier on every merge group. Each clause is exactly
-  # test-rust's success for that event: pushes and release PRs run only the
-  # trusted suite (untrusted is skipped for them), and a dispatch runs only the
-  # untrusted one. An untrusted result counts for dispatches alone, as before
-  # through test-rust; a pull request's untrusted run never posts full-suite.
+  # Only runs that tested a head together with main post it: merge-group/*
+  # pushes (cut on main), pushes to main and release themselves, and PRs into
+  # release. A workflow_dispatch run tests the branch as it is, however far
+  # behind main it is, so it never posts full-suite: a dispatched run on a PR
+  # head weeks behind main let that PR merge straight into main without ever
+  # running with main's code, and main stayed red (#5618). Dispatches still post
+  # test-rust (report-dispatched-test-rust), which is what release requires.
+  #
+  # It reads the trusted suite's result directly rather than waiting for
+  # test-rust, one job hop (~12 s) earlier on every merge group: pushes and
+  # release PRs run only the trusted suite, so its success is test-rust's.
   report-full-suite:
     if: >-
       always() && (
-        github.event_name == 'workflow_dispatch' && needs.untrusted.result == 'success' && needs.trusted.result == 'skipped' ||
         github.event_name == 'push' && needs.trusted.result == 'success' ||
         github.event_name == 'pull_request' && needs.trusted.result == 'success' && github.base_ref == 'release'
       )
-    needs: [untrusted, trusted]
+    needs: [trusted]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:

@@ -5,6 +5,7 @@ import { PostcardReader, PostcardWriter } from "./native-codec.js";
 import {
   CLIENT_WIRE_FEATURES,
   FEATURE_HEARTBEAT,
+  FEATURE_TYPED_ERROR_REASON,
   HEARTBEAT_SILENCE_MS,
   decodeWebSocketFrameBatch,
   encodeWireClientHello,
@@ -675,6 +676,51 @@ describe("NativeRuntimeAdapter server transport", () => {
     runtime.disconnect();
 
     expect(sockets[1]!.closed).toBe(true);
+  });
+
+  // SPEC 8 §8.1.1: an app with an encrypted text column refuses a link that
+  // did not negotiate FEATURE_ENCRYPTED_TEXT_MERGE, so a binding without
+  // session context still takes the features the Hellos agreed on.
+  it("gives a link without session context the features the server negotiated", async () => {
+    const sockets: FakeWebSocket[] = [];
+    globalThis.WebSocket = class extends FakeWebSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    } as unknown as typeof WebSocket;
+    const connected: unknown[][] = [];
+    const runtime = new NativeRuntimeAdapter(
+      {
+        openMemory: () =>
+          fakeDb({
+            connectUpstream: (...args: unknown[]) => {
+              connected.push(args);
+              return new FakeTransport([]);
+            },
+            tick: () => undefined,
+          }),
+        openBrowser: async () => {
+          throw new Error("not used");
+        },
+      } as never,
+      testSchema,
+      new Uint8Array(16),
+      new TextEncoder().encode('["urn:jazz:test","runtime-user"]'),
+      1,
+      true,
+    );
+
+    runtime.connect("ws://127.0.0.1:4200/apps/app-a/ws", "{}");
+    await waitForFakeWebSocketNegotiation();
+    await waitForServerPumpTimer();
+
+    expect(sockets).toHaveLength(1);
+    // The carrier keeps the heartbeat and typed reasons for itself.
+    expect(connected).toEqual([
+      [CLIENT_WIRE_FEATURES & ~FEATURE_HEARTBEAT & ~FEATURE_TYPED_ERROR_REASON],
+    ]);
+    runtime.disconnect();
   });
 
   it("reconnects an established upstream after a retryable server restart without publishing a terminal error", async () => {
@@ -4569,7 +4615,7 @@ function fakeDb<T extends object>(
     author?: Uint8Array;
   };
   const implementation = db as T & {
-    connectUpstream?(): Transport;
+    connectUpstream?(...args: unknown[]): Transport;
     tick?(): void | Promise<void>;
   };
   const openBatches = new Map<string, FakeOpenBatch>();
@@ -4624,8 +4670,8 @@ function fakeDb<T extends object>(
     ...db,
   };
   if (implementation.connectUpstream) {
-    result.connectUpstream = () => {
-      upstream = implementation.connectUpstream!();
+    result.connectUpstream = (...args: unknown[]) => {
+      upstream = implementation.connectUpstream!(...args);
       return upstream;
     };
   }

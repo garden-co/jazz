@@ -52,7 +52,7 @@
 //   at all; a fence is cleared by another instance only after
 //   `FENCE_STALE_MS`, well after that.
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { HANDOVER_AGENT, HANDOVER_PORT } from "./vercel-handover-agent.js";
 
 export { HANDOVER_PORT };
@@ -90,7 +90,15 @@ export const KEEP_AWAKE_STEP_MS = 2 * 60_000;
  */
 const RETIRE_MARGIN_MS = 30_000;
 /** How long the copy may take before the handover gives up. */
-const COPY_DEADLINE_MS = 30 * 60_000;
+export const COPY_DEADLINE_MS = 30 * 60_000;
+/**
+ * The successor's first session: long enough for a whole handover (the copy's
+ * deadline plus the cutover), so a driver that stalls never loses it to a
+ * session that ended; the driver extends it as well while it runs.
+ */
+export const SUCCESSOR_SESSION_MS = COPY_DEADLINE_MS + 15 * 60_000;
+/** Time a handover keeps after the copy for the cutover (fence, verify, serve, commit). */
+const CUTOVER_BUDGET_MS = 2 * 60_000;
 /** The source's agent writes its status every second; silence this long is failure. */
 const AGENT_SILENT_MS = 20_000;
 /** The cutover waits for the WAL copy to have reached the WAL's end this recently. */
@@ -169,6 +177,21 @@ const retiredFiles = (successor: string, base: string) => [
   { path: MOVED_FILE, content: Buffer.from(movedFile(successor, base)) },
   { path: VERSION_FILE, content: Buffer.from(`${RETIRED_VERSION}\n`) },
 ];
+
+/** Vercel's limit on a Drive name. */
+export const DRIVE_NAME_MAX = 64;
+
+/**
+ * The Drive a core keeps its data on: `<name>-data`, or, for a name too
+ * long for Vercel's Drive names, its first part and a hash of the whole.
+ */
+export function driveName(name: string): string {
+  const drive = `${name}-data`;
+  if (drive.length <= DRIVE_NAME_MAX) return drive;
+  const hash = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  const head = name.slice(0, DRIVE_NAME_MAX - "-data".length - hash.length - 1);
+  return `${head}-${hash}-data`;
+}
 
 /** The name of generation `n` of the core whose base Sandbox is `base`. */
 export const generationName = (base: string, n: number) => (n === 0 ? base : `${base}-g${n}`);
@@ -253,15 +276,21 @@ export interface HandoverSandbox {
     args: string[];
     detached?: boolean;
     env?: Record<string, string>;
-  }): Promise<{ readonly exitCode: number | null; stdout(): Promise<string> } | void>;
+  }): Promise<{
+    readonly exitCode: number | null;
+    stdout(): Promise<string>;
+  } | void>;
   writeFiles(files: { path: string; content: Buffer }[]): Promise<void>;
   readFileToBuffer(file: { path: string }): Promise<Buffer | null>;
   stop(): Promise<void>;
-  update?(params: {
-    tags?: Record<string, string>;
-    snapshotExpiration?: number;
-    keepLastSnapshots?: { count: number; expiration?: number };
-  }): Promise<void>;
+  update?(
+    params: {
+      tags?: Record<string, string>;
+      snapshotExpiration?: number;
+      keepLastSnapshots?: { count: number; expiration?: number };
+    },
+    opts?: { signal?: AbortSignal },
+  ): Promise<void>;
   delete?(): Promise<void>;
 }
 
@@ -311,6 +340,25 @@ export interface HandoverParams {
   healthy(base: string, timeoutMs: number): Promise<boolean>;
   /** Reports each phase. */
   onPhase?(phase: HandoverPhase, detail: string): void;
+  /**
+   * The latest the handover may still be running (ms since epoch): the copy
+   * gives up early enough for the cutover to fit before it. Default: none
+   * beyond the phases' own deadlines.
+   */
+  deadline?: number;
+  /**
+   * Checked throughout, before every phase and each second of the copy:
+   * a reason to give up (e.g. the API token runs out), or `undefined`.
+   */
+  precondition?(): string | undefined;
+  /**
+   * The handover runs inside the source (its driver; see
+   * vercel-handover-driver.ts): stopping or deleting the source ends it, so
+   * that comes last, after `retired` was reported, and a retired generation's
+   * Drive is left for the next handover's sweep (it can only be deleted once
+   * its Sandbox let go of it). Default: false (a function drives it).
+   */
+  insideSource?: boolean;
   /** @internal Clock, for tests. */
   now?: () => number;
   /** @internal Sleep, for tests. */
@@ -320,6 +368,36 @@ export interface HandoverParams {
 /** A handover that didn't happen, and why; the core keeps serving where it was. */
 export class HandoverAborted extends Error {}
 
+/**
+ * A handover whose commit's outcome isn't known (its call failed, and
+ * reading the base back didn't show the successor) or landed too late: the
+ * source stays fenced until the fence is stale and settled by the base's
+ * tags (`clearStaleFence`).
+ */
+export class HandoverUnsettled extends Error {}
+
+/**
+ * An error as a log line, with what Vercel's API answered when it was one
+ * of its answers (`@vercel/sandbox`'s `APIError`: the HTTP status and body).
+ */
+export function describeError(error: unknown): string {
+  const e = error as {
+    message?: unknown;
+    response?: { status?: unknown; statusText?: unknown };
+    json?: unknown;
+    text?: unknown;
+  } | null;
+  const status = typeof e?.response?.status === "number" ? e.response.status : undefined;
+  if (status === undefined) return String(error);
+  const body =
+    e?.json !== undefined ? JSON.stringify(e.json) : typeof e?.text === "string" ? e.text : "";
+  const message = typeof e?.message === "string" && e.message ? `${e.message} ` : "";
+  return `${message}(HTTP ${status}${e?.response?.statusText ? ` ${String(e.response.statusText)}` : ""}${body ? `: ${body.slice(0, 500)}` : ""})`;
+}
+
+/** How many retired generations below the live one a handover's sweep looks at. */
+const RETIRED_SWEEP = 3;
+
 /** Vercel's limit on a Sandbox name (as in vercel-store.ts). */
 const SANDBOX_NAME_MAX = 128;
 
@@ -328,7 +406,12 @@ interface AgentStatus {
   heartbeat: number;
   mainBytes: number;
   mainSent: number;
-  wal: { sent: number; fileBytes: number; frames: number; caughtUpAt?: number | null };
+  wal: {
+    sent: number;
+    fileBytes: number;
+    frames: number;
+    caughtUpAt?: number | null;
+  };
   error: string | null;
 }
 
@@ -349,6 +432,8 @@ export async function handOver(params: HandoverParams): Promise<string> {
     phase = next;
     params.onPhase?.(next, detail);
   };
+  /** Why the handover must give up now, if it must (see `precondition`). */
+  const blocked = () => params.precondition?.();
 
   const baseSbx =
     sourceName === base ? source : await sdk.Sandbox.get({ name: base, resume: false, ...creds });
@@ -376,6 +461,12 @@ export async function handOver(params: HandoverParams): Promise<string> {
   const statusFile = `/tmp/jazz-handover-${attempt}.json`;
   const finalizeFile = `/tmp/jazz-handover-${attempt}.finalize`;
   let successor: HandoverSandbox | undefined;
+  /**
+   * Whether this attempt began provisioning its successor (its Drive, then
+   * its Sandbox): an abort then removes whatever of it exists by name, even
+   * a Sandbox whose create call failed or timed out and landed anyway.
+   */
+  let provisioning = false;
   let fencedAt: number | undefined;
   let originalTrust: Buffer | null = null;
   /** The forwarding core's install during the copy (see `copying`). */
@@ -447,7 +538,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
     await run(
       source,
       `pkill -f ${AGENT_FILE} 2>/dev/null; rm -f /tmp/jazz-handover-*.finalize; exit 0`,
-    ).catch((error) => problems.push(`stopping the source's agent: ${String(error)}`));
+    ).catch((error) => problems.push(`stopping the source's agent: ${describeError(error)}`));
     if (fencedAt !== undefined) {
       // Unfence only our own fence: a stale-fence recovery may have cleared
       // it already, and a later handover may hold a new one.
@@ -461,17 +552,30 @@ export async function handOver(params: HandoverParams): Promise<string> {
           await run(source, `rm -f ${FENCE_FILE} ${TRUST_BEFORE_FENCE_FILE}`);
           await params.startServer(source);
         } catch (error) {
-          problems.push(`unfencing the source: ${String(error)}`);
+          problems.push(`unfencing the source: ${describeError(error)}`);
         }
       }
     }
-    if (successor) {
-      await successor.stop().catch(() => {});
-      await successor
-        .delete?.()
-        .catch((error) => problems.push(`deleting ${successorName}: ${String(error)}`));
+    if (provisioning) {
+      // Never live (the base names another Sandbox, or this commit never
+      // landed): it holds nothing anyone uses.
+      const created =
+        successor ??
+        (await sdk.Sandbox.get({ name: successorName, resume: false, ...creds }).catch(
+          (error: unknown) => {
+            if ((error as { response?: { status?: unknown } })?.response?.status !== 404)
+              problems.push(`looking up ${successorName}: ${describeError(error)}`);
+            return undefined;
+          },
+        ));
+      if (created) {
+        await created.stop().catch(() => {});
+        await created
+          .delete?.()
+          .catch((error) => problems.push(`deleting ${successorName}: ${describeError(error)}`));
+      }
       await deleteDrive(successorDrive).catch((error) =>
-        problems.push(`deleting Drive ${successorDrive}: ${String(error)}`),
+        problems.push(`deleting Drive ${successorDrive}: ${describeError(error)}`),
       );
     }
     enter("aborted", why);
@@ -483,9 +587,11 @@ export async function handOver(params: HandoverParams): Promise<string> {
 
   try {
     // ---- successor-created ----------------------------------------------
-    const existing = await sdk.Sandbox.get({ name: successorName, resume: false, ...creds }).catch(
-      () => null,
-    );
+    const existing = await sdk.Sandbox.get({
+      name: successorName,
+      resume: false,
+      ...creds,
+    }).catch(() => null);
     // The successor's name is a generation past the live one: never live,
     // never the source. Checked anyway before anything of that name goes.
     if (successorName === live || successorName === sourceName) {
@@ -501,6 +607,38 @@ export async function handOver(params: HandoverParams): Promise<string> {
     }
     // A Drive left without its Sandbox, too (a delete that came too early).
     await deleteDrive(successorDrive);
+    // Retired generations a driver in their own Sandbox left behind (see
+    // `insideSource`): below the live one, so never live again; the base
+    // stays. Best effort: a leftover costs storage, not correctness.
+    for (let g = Math.max(1, generation - 1 - RETIRED_SWEEP); g < generation - 1; g++) {
+      const retired = generationName(base, g);
+      if (retired === live || retired === sourceName || retired === base) continue;
+      // Only what is verifiably there or gone: a lookup that failed for
+      // another reason leaves this generation to the next sweep.
+      const leftover = await sdk.Sandbox.get({ name: retired, resume: false, ...creds }).then(
+        (sbx) => ({ sbx }),
+        (error: unknown) =>
+          (error as { response?: { status?: unknown } })?.response?.status === 404
+            ? { sbx: null }
+            : undefined,
+      );
+      if (!leftover) continue;
+      try {
+        if (leftover.sbx) await leftover.sbx.delete?.();
+        await deleteDrive(params.driveName(retired));
+      } catch (error) {
+        params.onPhase?.(
+          "claimed",
+          `deleting retired generation ${retired} failed; the next handover tries again: ${describeError(error)}`,
+        );
+      }
+    }
+    // Nothing is created that the attempt has no time left to use.
+    if (params.deadline !== undefined && now() > params.deadline - CUTOVER_BUDGET_MS - 60_000) {
+      return await abort("too little time is left before the handover's deadline to start it");
+    }
+    if (blocked()) return await abort(blocked()!);
+    provisioning = true;
     await sdk.Drive.getOrCreate({
       name: successorDrive,
       region: params.region,
@@ -513,7 +651,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
       image: "vercel/sandbox/node:24",
       ports: [VERCEL_CORE_PORT_FOR_HANDOVER, HANDOVER_PORT],
       resources: { vcpus: params.vcpus },
-      timeout: 15 * 60_000,
+      timeout: SUCCESSOR_SESSION_MS,
       persistent: true,
       // Its snapshot never expires: Vercel removes a Sandbox whose snapshot
       // expired, and the base would then name one that is gone.
@@ -544,6 +682,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
     });
     if (!receiverUp) return await abort(`the successor's agent did not answer at ${receiver}`);
     enter("successor-created", successorName);
+    if (blocked()) return await abort(blocked()!);
 
     // ---- copying ----------------------------------------------------------
     originalTrust = await source.readFileToBuffer({ path: TRUST_FILE });
@@ -564,7 +703,10 @@ export async function handOver(params: HandoverParams): Promise<string> {
       sourceName === base && params.installForwarder
         ? params.installForwarder(source, false).catch(() => {})
         : Promise.resolve();
-    const copyDeadline = now() + COPY_DEADLINE_MS;
+    const copyDeadline = Math.min(
+      now() + COPY_DEADLINE_MS,
+      (params.deadline ?? Infinity) - CUTOVER_BUDGET_MS,
+    );
     let status: AgentStatus | undefined;
     for (;;) {
       await keepAwake(source);
@@ -572,6 +714,8 @@ export async function handOver(params: HandoverParams): Promise<string> {
       status = await agentStatus();
       if (status?.state === "failed")
         return await abort(`the source's agent failed: ${status.error}`);
+      const why = blocked();
+      if (why) return await abort(why);
       if (status && now() - status.heartbeat > AGENT_SILENT_MS) {
         return await abort(`the source's agent went silent ${now() - status.heartbeat} ms ago`);
       }
@@ -585,7 +729,9 @@ export async function handOver(params: HandoverParams): Promise<string> {
       )
         break;
       if (now() > copyDeadline)
-        return await abort(`the copy did not catch up in ${COPY_DEADLINE_MS} ms`);
+        return await abort(
+          `the copy did not catch up by its deadline (${COPY_DEADLINE_MS} ms, or ${CUTOVER_BUDGET_MS} ms before the handover's own)`,
+        );
       await sleep(1_000);
     }
     enter(
@@ -594,6 +740,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
     );
 
     // ---- fenced -----------------------------------------------------------
+    if (blocked()) return await abort(blocked()!);
     // The source must still be the session this handover claimed.
     if (source.currentSession().startedAt.getTime() !== sourceSession) {
       return await abort("the source's session changed during the copy");
@@ -605,7 +752,10 @@ export async function handOver(params: HandoverParams): Promise<string> {
         content: Buffer.from(fenceFile(attempt, successorName, fencedAt)),
       },
       ...(originalTrust ? [{ path: TRUST_BEFORE_FENCE_FILE, content: originalTrust }] : []),
-      { path: TRUST_FILE, content: Buffer.from(`${fencedTrust(successorName)}\n`) },
+      {
+        path: TRUST_FILE,
+        content: Buffer.from(`${fencedTrust(successorName)}\n`),
+      },
     ]);
     const stopped = await run(source, stopCoreScript(), "30");
     if (stopped.exitCode !== 0) return await abort("the source's core did not stop");
@@ -651,22 +801,35 @@ export async function handOver(params: HandoverParams): Promise<string> {
         `the cutover took ${now() - fencedAt} ms, past the ${FENCE_COMMIT_DEADLINE_MS} ms commit deadline`,
       );
     }
-    const update = baseSbx.update({
-      tags: { ...baseSbx.tags, [LIVE_TAG]: successorName, [GENERATION_TAG]: String(generation) },
-      // The base is never resumed again, and Vercel removes a Sandbox whose
-      // snapshot expired: its snapshot never expires, so its tags, the
-      // core's address, stay.
-      snapshotExpiration: 0,
-      keepLastSnapshots: { count: 1, expiration: 0 },
-    });
+    // Aborted when it times out, so it can't land much later (the driver,
+    // unlike a frozen function, is still there to settle the fence after).
+    const commitCall = new AbortController();
+    const update = baseSbx.update(
+      {
+        tags: {
+          ...baseSbx.tags,
+          [LIVE_TAG]: successorName,
+          [GENERATION_TAG]: String(generation),
+        },
+        // The base is never resumed again, and Vercel removes a Sandbox whose
+        // snapshot expired: its snapshot never expires, so its tags, the
+        // core's address, stay.
+        snapshotExpiration: 0,
+        keepLastSnapshots: { count: 1, expiration: 0 },
+      },
+      { signal: commitCall.signal },
+    );
     const failed = await Promise.race([
       update.then(
         () => undefined,
         (error: unknown) => ({ error }),
       ),
-      sleep(COMMIT_CALL_TIMEOUT_MS).then(() => ({
-        error: new Error(`the commit's API call took over ${COMMIT_CALL_TIMEOUT_MS} ms`),
-      })),
+      sleep(COMMIT_CALL_TIMEOUT_MS).then(() => {
+        commitCall.abort();
+        return {
+          error: new Error(`the commit's API call took over ${COMMIT_CALL_TIMEOUT_MS} ms`),
+        };
+      }),
     ]);
     if (failed) {
       // A failed call may still have been applied (a timeout, a 5xx after
@@ -676,13 +839,17 @@ export async function handOver(params: HandoverParams): Promise<string> {
       // runs on it), the successor and its Drive in place. An instance that
       // finds the fence stale settles it by the base's tags then (see
       // `clearStaleFence`).
-      const readBack = await sdk.Sandbox.get({ name: base, resume: false, ...creds }).then(
+      const readBack = await sdk.Sandbox.get({
+        name: base,
+        resume: false,
+        ...creds,
+      }).then(
         (b) => liveName(base, b.tags),
         () => undefined,
       );
       if (readBack !== successorName) {
         phase = "committed";
-        throw new Error(
+        throw new HandoverUnsettled(
           `vercel(): handing core ${base} over to ${successorName}: the commit failed (${String(failed.error)}), and the base names ${readBack ?? "nothing readable"}; nothing was deleted, and the source stays fenced until a wake settles it by the base's tags in ${FENCE_STALE_MS / 1000} s`,
         );
       }
@@ -703,7 +870,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
   } catch (error) {
     if (COMMITTED.has(phase)) throw error;
     if (error instanceof HandoverAborted) throw error;
-    return await abort(String(error));
+    return await abort(describeError(error));
   }
 
   // ---- retired ------------------------------------------------------------
@@ -734,7 +901,7 @@ export async function handOver(params: HandoverParams): Promise<string> {
         (error: unknown) => {
           params.onPhase?.(
             "committed",
-            `installing the forwarding core on ${sourceName} failed, so older deployments can't reach the core through it: ${String(error)}`,
+            `installing the forwarding core on ${sourceName} failed, so older deployments can't reach the core through it: ${describeError(error)}`,
           );
           return false;
         },
@@ -763,14 +930,23 @@ export async function handOver(params: HandoverParams): Promise<string> {
         (error: unknown) => {
           params.onPhase?.(
             "committed",
-            `starting the forwarder on ${sourceName} failed; it starts when an older deployment wakes it: ${String(error)}`,
+            `starting the forwarder on ${sourceName} failed; it starts when an older deployment wakes it: ${describeError(error)}`,
           );
           return false;
         },
       ));
-    if (!forwarderStarted) await source.stop();
     // Generation 0 stays: older versions look a core up by its name only, and
     // must find a Sandbox that says it moved, not none (which would create one).
+    if (params.insideSource) {
+      // The driver runs in the source: whatever ends the source ends it too,
+      // so `retired` is reported first. A later generation's Drive outlives
+      // its Sandbox here; the next handover's sweep deletes it.
+      enter("retired", sourceName);
+      if (sourceName !== base) await source.delete?.();
+      else if (!forwarderStarted) await source.stop();
+      return successorName;
+    }
+    if (!forwarderStarted) await source.stop();
     if (sourceName !== base) {
       await source.delete?.();
       await deleteDrive(params.driveName(sourceName));
@@ -780,7 +956,10 @@ export async function handOver(params: HandoverParams): Promise<string> {
     // Still committed; the source stays as it is (fenced unless it says
     // where it moved), and a wake that finds its fence stale settles it by
     // the base's tags (see `clearStaleFence`).
-    params.onPhase?.("committed", `retiring ${sourceName} failed, so it stays: ${String(error)}`);
+    params.onPhase?.(
+      "committed",
+      `retiring ${sourceName} failed, so it stays: ${describeError(error)}`,
+    );
   }
   return successorName;
 }
@@ -863,7 +1042,7 @@ export async function clearStaleFence(
       await successor.stop(next);
     } catch (error) {
       console.warn(
-        `jazz: vercel(): not unfencing ${self}: its handover's successor ${next} couldn't be stopped (${String(error)})`,
+        `jazz: vercel(): not unfencing ${self}: its handover's successor ${next} couldn't be stopped (${describeError(error)})`,
       );
       return "unknown";
     }
@@ -878,7 +1057,7 @@ export async function clearStaleFence(
       await successor.deleteSandbox(next);
     } catch (error) {
       console.warn(
-        `jazz: vercel(): not unfencing ${self}: its handover's successor ${next} couldn't be deleted (${String(error)})`,
+        `jazz: vercel(): not unfencing ${self}: its handover's successor ${next} couldn't be deleted (${describeError(error)})`,
       );
       return "unknown";
     }

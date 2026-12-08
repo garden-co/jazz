@@ -49,6 +49,27 @@ export async function vercelWebSocketUpgrade(handler: "fetch" | "next") {
   return (await vercelUpgradesSockets()) ? upgradeVercel : undefined;
 }
 
+/**
+ * When this Vercel invocation ends (the route's `maxDuration`), for `next()`
+ * on Vercel's hosts, as `getDeadline()` from `@vercel/functions` tells it.
+ * HTTP stream sessions close a little before it (see `openStream` in
+ * create-jazz), as sockets do. Undefined elsewhere, or when the package
+ * can't say: the stream then lasts as long as the host lets it.
+ */
+export async function vercelRequestDeadline(
+  handler: "fetch" | "next",
+): Promise<number | undefined> {
+  if (handler !== "next" || !onVercelHost()) return undefined;
+  try {
+    const functions = (await backendNative().importPeer("@vercel/functions")) as unknown as {
+      getDeadline?(): Date | undefined;
+    };
+    return functions.getDeadline?.()?.getTime();
+  } catch {
+    return undefined;
+  }
+}
+
 const upgradeVercel: JazzWebSocketUpgrade = async (_request, accept, { maxPayload }) => {
   let vercelFunctions: {
     upgradeWebSocket(

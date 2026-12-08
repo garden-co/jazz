@@ -199,7 +199,10 @@ extension Query {
 extension Client {
     /// Every row `query` (a hop, gather or union) reads.
     public func all<Q: ReadQuery>(_ query: Q, tier: ReadTier? = nil) async throws -> [Q.Row] {
-        try await Self.typed {
+        if let tableQuery = query as? Query<Q.Row> {
+            return try await all(tableQuery, tier: tier)
+        }
+        return try await Self.typed {
             let json = try Coding.json(JSONValue.object(try query.object()))
             let rows = try await self.controlled { handle in
                 if let tier { try handle.allAt(queryJson: json, tier: tier.rawValue) } else { try handle.all(queryJson: json) }

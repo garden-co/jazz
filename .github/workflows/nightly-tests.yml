@@ -18,9 +18,17 @@ name: Nightly tests
 #   Jazz Cloud runs) take turns on one store, and the commit seq row
 #   (jazz#6367) must follow every commit of either. It builds the older tag
 #   from source, so it is too slow for every PR.
+# - e2ee-text-merge-load: the encrypted text merge load bench
+#   (crates/jazz-sim/benches/e2ee_text_merge_load.rs) under
+#   JAZZ_TM_ASSERT_EXACT=1: concurrent writers on large notes must end with
+#   exactly what they typed, on every device, in both worlds. Its corruption
+#   configs (4+ writers on 100 KB+ notes) failed before jazz#6589.
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
+# - e2ee-text-merge-clippy: Clippy over every workspace target with the
+#   e2ee-text-merge gate on. PR CI lints the gate-off build only (the lint
+#   partition); gate-on code would cost every merge group a second compile.
 #
 # A scheduled failure opens (or reopens) one issue per job.
 
@@ -85,6 +93,91 @@ jobs:
           JAZZ_E2EE_MERGE_FUZZ_SEEDS: "200"
           JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
         run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_equivalence -- --nocapture
+
+  e2ee-text-merge-editors:
+    name: Encrypted text merge editors at scale
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # Editors typing into one note, checked against what each typed
+      # (tests/e2ee_text_merge_editors.rs), past CI's two seeds of 3 writers
+      # on 80 KB. A failing seed prints the line that replays it.
+      - name: Run 6 seeds of 4 writers on 200 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "6"
+          JAZZ_E2EE_EDITORS_WRITERS: "4"
+          JAZZ_E2EE_EDITORS_KB: "200"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_editors -- --nocapture
+      - name: Run 4 seeds of 8 writers on 100 KB
+        env:
+          JAZZ_E2EE_EDITORS_SEEDS: "4"
+          JAZZ_E2EE_EDITORS_WRITERS: "8"
+          JAZZ_E2EE_EDITORS_KB: "100"
+          JAZZ_E2EE_EDITORS_SECS: "10"
+        run: cargo test --release -p jazz-sim --features e2ee-text-merge --test e2ee_text_merge_editors -- --nocapture
+
+  e2ee-text-merge-load:
+    name: Encrypted text merges under concurrent load, exact text
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # Each line: writers, note KB, seconds of typing, seed. A failing run
+      # prints which paragraphs lost or doubled text; JAZZ_TM_DUMP keeps the
+      # notes. The 100 KB+ lines with 4+ writers corrupted text before jazz#6589.
+      - name: Run the load configs with exact text asserted
+        env:
+          JAZZ_TM_ASSERT_EXACT: "1"
+          JAZZ_TM_DRAIN_SECS: "15"
+        shell: bash
+        # GitHub runs bash with -e: each config's failure is caught below so
+        # every config runs, and the step fails at the end if any did.
+        run: |
+          set -uo pipefail
+          cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load --no-run
+          failed=0
+          while read -r writers kb secs seed; do
+            echo "::group::${writers} writers, ${kb} KB, ${secs} s, seed ${seed}"
+            if ! JAZZ_TM_WRITERS="$writers" JAZZ_TM_DOC_KB="$kb" JAZZ_TM_SECS="$secs" JAZZ_SEED="$seed" \
+              cargo bench -p jazz-sim --features e2ee-text-merge --bench e2ee_text_merge_load </dev/null; then
+              echo "::error::not exact: ${writers} writers, ${kb} KB, seed ${seed}"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<'CONFIGS'
+          2 10 10 1146439
+          8 10 10 1146439
+          2 875 5 1146439
+          4 100 10 1146439
+          4 100 10 99
+          8 100 10 1146439
+          4 875 5 1146439
+          CONFIGS
+          exit "$failed"
 
   browser-soak:
     name: Worker-bridge browser soak
@@ -213,6 +306,31 @@ jobs:
       - name: One hour of differential fuzz
         run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 3600 "${GITHUB_RUN_ID}"
 
+  e2ee-text-merge-clippy:
+    name: Clippy with the e2ee-text-merge gate on
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      # The lint partition's CI features plus the e2ee-text-merge gate's test
+      # features (dev/gates/local-ci-equivalent.mjs).
+      - name: Clippy every target with the gate on
+        run: >-
+          cargo clippy --workspace --all-targets
+          --features jazz-core/testing,jazz-core/transport-compression-zstd,jazz-server/test,jazz-tools/test,jazz-app-support/axum,jazz-app-support/test-relay,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge,jazz-model/testing,jazz-protocol/testing,jazz-db/testing,jazz-codegen/e2ee-text-merge
+          -- -D warnings
+
   report:
     name: Report nightly failures
     if: ${{ always() && github.event_name == 'schedule' }}
@@ -220,11 +338,14 @@ jobs:
       [
         oracle-300,
         e2ee-text-merge-fuzz,
+        e2ee-text-merge-editors,
+        e2ee-text-merge-load,
         browser-soak,
         benchmark-api,
         durable-object-release-host,
         commit-seq-older-core,
         text-merge-differential-fuzz,
+        e2ee-text-merge-clippy,
       ]
     runs-on: ubuntu-latest
     permissions:

@@ -606,6 +606,10 @@ async fn account_of(backend: &Backend, user: &str) -> String {
     response["account"].as_str().unwrap().to_owned()
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite's handshake callback fixes its error type to an HTTP response"
+)]
 async fn relay_socket(
     stream: TcpStream,
     backend: Backend,

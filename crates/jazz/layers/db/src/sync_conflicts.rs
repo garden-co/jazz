@@ -863,6 +863,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok((Knowledge { floor, also }, window))
     }
 
+    /// The lowest version a write built on `built` names through its
+    /// writer's chain of unsettled links ([`Self::chain_window`]): the
+    /// version a merge of it falls back on. 0 when a link of the chain is
+    /// no longer held.
+    pub(crate) async fn chain_floor(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        built: Built,
+    ) -> Result<u64, Error> {
+        let (Built::Seq(top) | Built::On(top)) = built;
+        let (knew, _) = self
+            .chain_window((table, row, key), built, top.saturating_add(1))
+            .await?;
+        Ok(knew.floor)
+    }
+
     /// The value stored column `column` of a row had in the version a write
     /// landing after `before` was built on, when merging the write needs it
     /// (SPEC 4 §4.6): a version before `before` the writer never saw

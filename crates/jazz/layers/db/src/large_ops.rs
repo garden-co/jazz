@@ -877,6 +877,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let next = match outcome {
             lv::TailOutcome::Updated(next) => {
                 self.derived.borrow_mut().push(next.clone());
+                // One edit replayed over the held value: a write its writer
+                // builds on `next` (a merge's splice, which every other
+                // writer then edits) replays only what it adds. Only when
+                // the held value's own tail was proven here (replayed, or
+                // empty): a cell stored without a replay never vouches for
+                // an extension of it.
+                if self.client().is_none() {
+                    self.chunks.note_derived_tail(&value, &next);
+                }
                 next
             }
             lv::TailOutcome::ConsolidationRequired(transient) => {
@@ -1332,7 +1341,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<StreamingValueUpload<Driver>, Error> {
         if self.inner.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }
@@ -1373,7 +1382,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<StreamingValueUpload<Driver>, Error> {
         if self.inner.mutation_admission_closed.get() {
             return Err(Error::new(
-                ErrorCode::Storage,
+                ErrorCode::Closed,
                 "database is closing or closed",
             ));
         }

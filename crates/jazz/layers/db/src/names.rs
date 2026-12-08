@@ -950,6 +950,13 @@ impl Names {
         // take the default by name instead (`_jazz_enum_defaults`).
         let key = (table.to_owned(), column.to_owned());
         let already_recorded = self.enum_defaults.borrow().contains_key(&key);
+        // Reads the stored table's `DEFAULT`s. A fresh store opened along
+        // the app's migrations defers its tables' DDL (see
+        // `crate::values::DeferredDdl`) and aligns only its first version
+        // meanwhile, whose tags are minted in order (no read): were it to
+        // read, it would find no table and so no default, as replaying
+        // finds a fresh `CREATE TABLE` without defaults. Tests panic on a
+        // statement naming a deferred table, should that ever change.
         let stale_default = match already_recorded {
             true => None,
             false => ddl_default(conn, table, column)
